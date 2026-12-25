@@ -371,8 +371,17 @@ fn approve(
         ));
     }
     let mut tty = terminal::open().map_err(|e| e.to_string())?;
+    service.store_mut().take_damage();
+    let shown = service
+        .store()
+        .at_one_commit(|| operator::approval(&service, &request))
+        .unwrap_or_else(|e| Err(format!("the ledger cannot be read: {e}")));
     let store = service.store_mut();
-    store.take_damage();
+    let with_tables = |store: &SqliteStore, e: String| match damaged_rows(store) {
+        Some(tables) => format!("{e} ({tables})"),
+        None => e,
+    };
+    let shown = shown.map_err(|e| with_tables(store, e))?;
     let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
     let node = store
         .node_id(fresh)
@@ -383,16 +392,14 @@ fn approve(
         &mut tty,
         &os::OsRandom,
         &request,
+        &shown,
         &receipt,
         ttl,
         kernel,
         os::now(),
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
     );
-    let out = approved.map_err(|e| match damaged_rows(store) {
-        Some(tables) => format!("{e} ({tables})"),
-        None => e,
-    })?;
+    let out = approved.map_err(|e| with_tables(store, e))?;
     emit(&out)
 }
 

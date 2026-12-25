@@ -159,15 +159,8 @@ fn resolve_params(op: &str, id: &str, action: &str) -> Value {
     json!({"intent_id": id, "action": action, "operation_id": op})
 }
 
-/// The operator's grant for one `intent.resolve` call.
-fn grant(params: &Value) -> Value {
-    json!({"operator": "operator", "kind": "operation", "method": "intent.resolve",
-        "operation_id": params.get("operation_id").cloned(),
-        "request": {"method": "intent.resolve", "params": params}})
-}
-
 fn resolve(name: &str, params: &Value) -> Value {
-    json!({"name": name, "caller": "operator", "method": "intent.resolve", "params": params})
+    json!({"name": name, "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": params})
 }
 
 fn pin(driver: &str, kind: &str) -> Value {
@@ -414,12 +407,11 @@ fn a_retry_keeps_the_pin() {
         json!({"state": "uncertain", "lease_epoch": 1, "driver_epoch": 1,
             "outcome_unknown": true}),
     );
-    let mut f = fixture(json!([uncertain]));
+    let f = fixture(json!([uncertain]));
     let retry = with(
         resolve_params("op-retry", I1, "retry"),
         json!({"accept_duplicate": true}),
     );
-    f["grants"] = json!([grant(&retry)]);
     run(
         "retry",
         json!({"fixture": f, "steps": [
@@ -461,12 +453,11 @@ fn abandon_ends_every_open_intent_without_cleanup() {
         ("uncertain", resolve_params("op-3", I3, "abandon")),
         ("again", resolve_params("op-4", I3, "abandon")),
     ];
-    let mut f = fixture(json!([
+    let f = fixture(json!([
         intent(I1, "create", "carol"),
         dispatching,
         uncertain
     ]));
-    f["grants"] = json!(calls.iter().map(|(_, p)| grant(p)).collect::<Vec<_>>());
     let steps: Vec<Value> = calls.iter().map(|(n, p)| resolve(n, p)).collect();
     let abandoned = |kind: &str| json!({"kind": kind, "state": "failed", "reason": "abandoned"});
     run(
@@ -502,8 +493,7 @@ fn abandon_ends_every_open_intent_without_cleanup() {
             );
         }
         let params = resolve_params("op-x", id, "abandon");
-        let mut f = fixture(json!([open]));
-        f["grants"] = json!([grant(&params)]);
+        let f = fixture(json!([open]));
         let risk = "operator accepts a possible native leftover or duplicate";
         let detail = if ran {
             json!({"includes": [domain, "may_have_run true", risk]})
@@ -528,8 +518,7 @@ fn a_report_after_abandon_is_conflict_and_audited() {
         json!({"state": "dispatching", "lease_epoch": 1, "driver_epoch": 1}),
     );
     let params = resolve_params("op-1", I1, "abandon");
-    let mut f = fixture(json!([dispatching]));
-    f["grants"] = json!([grant(&params)]);
+    let f = fixture(json!([dispatching]));
     run(
         "report after abandon",
         json!({"fixture": f, "steps": [
@@ -572,11 +561,10 @@ fn a_settled_pinned_intent_answers_only_its_domain() {
         )
     };
     let params = resolve_params("op-1", I1, "abandon");
-    let mut f = fixture(json!([
+    let f = fixture(json!([
         dispatching(I1, "reset", "alice"),
         dispatching(I2, "archive", "bob")
     ]));
-    f["grants"] = json!([grant(&params)]);
     let done = || json!({"kind": "done"});
     run(
         "settled pin",

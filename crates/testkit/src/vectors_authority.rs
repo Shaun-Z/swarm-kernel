@@ -156,7 +156,6 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
     BindingKind, CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
 };
-use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
 use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
@@ -309,8 +308,9 @@ fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
 /// as the authority runner builds it: for tests outside this crate that drive a
 /// `kernel` Swarm without the step engine (the `swarm downgrade` CLI tests).
 pub fn authority_harness<S: FixtureStore>(fixture: &Value) -> Result<Harness<S>, String> {
-    let mut h = Harness::<S>::from_fixture(fixture)?;
+    let mut h = Harness::<S>::without_grants(fixture, |_| {})?;
     seed(&mut h, fixture)?;
+    h.seed_grants(fixture)?;
     Ok(h)
 }
 
@@ -387,9 +387,6 @@ struct Runner<S: FixtureStore> {
     default_version: Version,
     conns: BTreeMap<String, Conn>,
     next_conn: u64,
-    /// The last grant ID byte an `approve` step used: they count down, those of the
-    /// fixture up.
-    next_grant: u8,
     next_request: u64,
 }
 
@@ -486,39 +483,6 @@ impl<S: FixtureStore> Runner<S> {
         Ok(())
     }
 
-    /// Stores the grant that `operator approve` would write for `method` and `params`.
-    fn approve(&mut self, label: &str, method: &str, params: &Value) -> R {
-        use swarm_kernel_core::traits::Clock as _;
-        let PrincipalRef::Operator(principal) = self.h.caller(label)?.principal else {
-            return Err(format!("`{label}` is not an operator"));
-        };
-        let map = params.as_object().ok_or("params")?;
-        self.next_grant = self.next_grant.checked_sub(1).ok_or("too many grants")?;
-        let now = self.h.clock.wall();
-        let instance = self.h.service.config().kernel_instance;
-        let grant = Grant {
-            grant_id: GrantId::from_bytes([self.next_grant; 32]),
-            principal,
-            node: self.h.node,
-            instance: instance.ok_or("no kernel instance")?,
-            kind: GrantKind::Operation,
-            method: method.to_owned(),
-            swarm: match map.get("swarm_id") {
-                Some(_) => Some(parse(text(params, "swarm_id")?)?),
-                None => None,
-            },
-            operation_id: Some(parse(text(params, "operation_id")?)?),
-            request_digest: Some(
-                swarm_kernel_proto::canonical::request_digest_bytes(method, map)
-                    .map_err(|e| format!("approve: {e:?}"))?,
-            ),
-            issued_at: now,
-            expires_at: WallMs(now.0.saturating_add(300_000)),
-            consumed_at: None,
-        };
-        self.h.service.store_mut().seed_grant(&grant)
-    }
-
     fn request(
         &mut self,
         step: &Value,
@@ -565,7 +529,7 @@ impl<S: FixtureStore> Runner<S> {
         }
         crate::vectors_lifecycle::substitute(&mut params, results)?;
         if let Some(label) = step.get("approve").and_then(Value::as_str) {
-            self.approve(label, text(step, "method")?, &params)?;
+            self.h.approve(label, text(step, "method")?, &params)?;
         }
         let point = match step.get("fail_point").and_then(Value::as_str) {
             // The write is stored and only its answer is lost.
@@ -1275,7 +1239,6 @@ fn silent_step<S: FixtureStore>(
             default_version,
             conns: BTreeMap::new(),
             next_conn: 1_000_000,
-            next_grant: u8::MAX,
             next_request: 0,
         };
         return Ok((runner, true));
@@ -1289,8 +1252,9 @@ fn run_one<S: FixtureStore>(
     expected: &Value,
     vector_input: &Value,
 ) -> R {
-    let mut h = Harness::<S>::from_fixture(fixture)?;
+    let mut h = Harness::<S>::without_grants(fixture, |_| {})?;
     seed(&mut h, fixture)?;
+    h.seed_grants(fixture)?;
     let default_version = version(
         fixture
             .get("version")
@@ -1303,7 +1267,6 @@ fn run_one<S: FixtureStore>(
         default_version,
         conns: BTreeMap::new(),
         next_conn: 0,
-        next_grant: u8::MAX,
         next_request: 0,
     };
     let exp = Expect::new(expected)?;

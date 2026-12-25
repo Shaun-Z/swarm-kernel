@@ -27,6 +27,7 @@ mod tests {
         lines: VecDeque<Vec<u8>>,
         shown: String,
         reads: usize,
+        columns: Option<u16>,
     }
 
     impl Script {
@@ -38,6 +39,7 @@ mod tests {
                     .collect(),
                 shown: String::new(),
                 reads: 0,
+                columns: None,
             }
         }
 
@@ -63,6 +65,10 @@ mod tests {
             let line = self.lines.pop_front().ok_or(TerminalError::Cancelled)?;
             let mut it = line.into_iter();
             read_line(|| Ok(it.next()))
+        }
+
+        fn columns(&self) -> Option<u16> {
+            self.columns
         }
     }
 
@@ -137,6 +143,14 @@ mod tests {
         t.recovery_code()
     }
 
+    /// What the human was shown; `approval_facts.rs` tests what goes into it.
+    fn shown() -> operator::Approval {
+        operator::Approval {
+            text: "Approve this kernel request?\n".into(),
+            facts_digest: Some([7; 32]),
+        }
+    }
+
     fn approve(
         s: &mut SqliteStore,
         t: &mut Script,
@@ -149,6 +163,7 @@ mod tests {
             t,
             &random(),
             r,
+            &shown(),
             Path::new("/receipt"),
             300_000,
             kernel(),
@@ -194,13 +209,12 @@ mod tests {
         let out = approve(&mut s, &mut t, &r, NOW, &mut receipts).unwrap();
         let gid = out["grant_id"].as_str().unwrap().to_owned();
         assert_eq!(out["expires_at_ms"], json!(NOW + 300_000));
-        // The summary came from the params, before the passphrase was read.
-        assert!(t.shown.contains("policy.commit") && t.shown.contains("pc-1"));
-        assert!(t.shown.contains("<"), "objects are summarized");
+        assert!(t.shown.contains(&shown().text), "{}", t.shown);
         let grants = s.operation_grants(&op(), &r.digest).unwrap();
         assert_eq!(grants.len(), 1);
         let g = &grants[0];
         assert_eq!(g.grant_id.to_string(), gid);
+        assert_eq!(g.facts_digest, shown().facts_digest);
         assert_eq!((g.node, g.instance), (kernel().node, kernel().instance));
         assert_eq!(g.swarm, Some(SWARM.parse().unwrap()));
         assert_eq!(g.operation_id.as_ref().map(|o| o.as_str()), Some("pc-1"));
@@ -208,6 +222,23 @@ mod tests {
         assert_eq!(receipt["operationId"], json!("pc-1"));
         assert_eq!(receipt["grantId"], json!(gid));
         assert!(receipt["digest"].as_str().unwrap().starts_with("sha256:"));
+    }
+
+    /// Nobody types a passphrase under a text that the terminal cannot show row by row.
+    #[test]
+    fn a_narrow_terminal_is_refused_before_the_passphrase() {
+        let (mut s, _h) = store("narrow");
+        set(&mut s);
+        let r = request(commit_params());
+        for (columns, asked) in [(39, 0), (40, 1)] {
+            let mut t = Script::new(&[PASS]);
+            t.columns = Some(columns);
+            let out = approve(&mut s, &mut t, &r, NOW, &mut Vec::new());
+            assert_eq!((out.is_ok(), t.reads), (asked == 1, asked), "{out:?}");
+            assert_eq!(t.shown.is_empty(), asked == 0);
+            let grants = s.operation_grants(&op(), &r.digest).unwrap();
+            assert_eq!(grants.len(), asked);
+        }
     }
 
     #[test]
@@ -221,6 +252,7 @@ mod tests {
             &mut t,
             &random(),
             &r,
+            &shown(),
             Path::new("/receipt"),
             300_000,
             kernel(),
@@ -392,12 +424,6 @@ mod tests {
             r#"{{"format":1,"format":1,"operator":"{OP}","kind":"read","method":"shadow.report","params":{{"swarm_id":"{SWARM}"}}}}"#
         );
         assert!(operator::parse_request(dup.as_bytes()).is_err());
-        // Values reach the terminal JSON-encoded: no raw control characters.
-        let mut r = request(commit_params());
-        r.params
-            .insert("operation_id".into(), json!("pc-\u{1b}[2J"));
-        let shown = operator::summary(&r);
-        assert!(!shown.contains('\u{1b}'), "{shown}");
     }
 
     #[test]
@@ -417,8 +443,15 @@ mod tests {
 mod create_summary {
     use serde_json::{Value, json};
     use swarm_kernel::operator;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+
+    fn shown(r: &operator::Request) -> String {
+        let h = authority_harness::<SqliteStore>(&json!({})).unwrap();
+        operator::summary_of(&h.service, r).unwrap()
+    }
 
     fn digest(byte: &str) -> String {
         format!("sha256:{}", byte.repeat(32))
@@ -484,24 +517,29 @@ mod create_summary {
             "  orchestrator:   \"lead\" (display only)",
             "  pool caps:      \"fast\" 2 (any other pool is uncapped)",
             "  expiry_minutes: 30",
-            "  spawn_policy (absent: defaults): auto_approve false max_generated_members 6 max_depth 2 allowed_pools [] rate (none) out_of_policy refuse",
+            "  spawn_policy:   (absent: defaults) auto_approve false max_generated_members 6 max_depth 2 allowed_pools [] rate (none) out_of_policy refuse",
             "  plan:           1 entries",
-            "    create \"alice\" binding_kind \"acme.chat\"",
+            &format!(
+                "    create \"alice\" binding_kind \"acme.chat\" launch_digest {} prompt_digest {} \
+                 replay_key \"rk-alice\"",
+                digest("bb"),
+                digest("cc")
+            ),
             "  request digest: sha256:943d6d8368cf334c95ba1b6e11a6d81c9c3475476ed11b85510044fa0da012ae",
             "",
         ]
         .join("\n");
-        assert_eq!(operator::summary(&r), want);
+        assert_eq!(shown(&r), want);
 
         // A given spawn_policy is shown with every field.
         let mut given = params();
         given["policy"]["spawn_policy"] = json!({"auto_approve": true,
             "max_generated_members": 3, "max_depth": 1, "allowed_pools": ["fast"],
             "rate": {"window_minutes": 10, "max_spawns": 2}, "out_of_policy": "propose"});
-        let shown = operator::summary(&operator::parse_request(&file(given)).unwrap());
+        let shown = shown(&operator::parse_request(&file(given)).unwrap());
         assert!(
             shown.contains(
-                "  spawn_policy (given): auto_approve true max_generated_members 3 max_depth 1 \
+                "  spawn_policy:   (given) auto_approve true max_generated_members 3 max_depth 1 \
                  allowed_pools [\"fast\"] rate 2 per 10 minutes out_of_policy propose"
             ),
             "{shown}"

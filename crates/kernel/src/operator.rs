@@ -5,25 +5,18 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::authority::SwarmOrigin;
-use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperationId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
     DEFAULT_GRANT_TTL_MS, GateKind, Grant, GrantId, GrantKind, MAX_GRANT_TTL_MS, OperatorStore,
-    PASSPHRASE_FORMAT, PassphraseRecord, READ_METHODS, gate_kind,
+    PASSPHRASE_FORMAT, PassphraseRecord, gate_kind,
 };
-use swarm_kernel_core::policy::Grant as PolicyGrant;
-use swarm_kernel_core::traits::{
-    AuditEvent, AuthorityStore, ControlStore, PrincipalRef, PrincipalStore, RandomSource,
-    SessionRecord, StoreError, WallMs,
-};
-use swarm_kernel_proto::credential::{SessionCredentialIssueParams, SessionOpenParams};
-use swarm_kernel_proto::envelope::{self, Method, Params};
-use swarm_kernel_proto::text::Uint53;
-use swarm_kernel_proto::wire::{GrantWire, grant_to_core};
+use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, PrincipalStore, RandomSource, WallMs};
+use swarm_kernel_proto::envelope::{self, Method};
 use zeroize::Zeroizing;
 
 use crate::passphrase;
+pub use crate::summary::{Approval, approval, create_summary, message, shown_path, summary_of};
+pub(crate) use crate::summary::{fitted, quoted, shown};
 use crate::terminal::{Terminal, TerminalError};
 
 /// The largest request file (SPEC §12.4).
@@ -392,399 +385,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What [`approve`] shows for `r`. A request that lets its operator act as a member
-/// needs facts that its params only point to (SPEC §15.3 "What `operator approve` shows
-/// for impersonation"): they are read from the ledger, and an error means that there is
-/// nothing to approve. Every other request has its [`summary`].
-pub fn summary_of<S: ControlStore + AuthorityStore>(
-    store: &S,
-    r: &Request,
-) -> Result<String, String> {
-    let (facts, issues) = match envelope::parse_params(r.method, r.params.clone()) {
-        Ok(Params::SessionCredentialIssue(p)) => (issue_facts(store, &p)?, true),
-        Ok(Params::SessionOpen(p)) => (open_facts(store, &p)?, p.credential.is_some()),
-        _ => return Ok(summary(r)),
-    };
-    let op = r.params.get("operation_id").map(Value::to_string);
-    let mut lines = vec![
-        "Approve this kernel request?".to_owned(),
-        format!("  operator:       {}", r.operator),
-        format!("  kind:           {}", r.kind.as_str()),
-        format!("  method:         {}", r.method.as_str()),
-        format!("  operation_id:   {}", op.unwrap_or_else(|| "-".to_owned())),
-    ];
-    if issues {
-        lines.push("  Whoever holds the credential acts as this member.".to_owned());
-    }
-    lines.extend(facts);
-    lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
-    lines.push(String::new());
-    Ok(shown(&lines))
-}
-
-fn issue_facts<S: ControlStore + AuthorityStore>(
-    store: &S,
-    p: &SessionCredentialIssueParams,
-) -> Result<Vec<String>, String> {
-    let mut lines = vec![swarm_line(store, &p.swarm_id.0)?];
-    let session = store
-        .session(&p.session.session_id.0)
-        .map_err(unreadable)?
-        .filter(|s| s.swarm == p.swarm_id.0 && s.epoch.get() == p.session.epoch.get())
-        .ok_or("the request names a session that this Swarm does not have")?;
-    let current = store
-        .current_session(&session.swarm, &session.member)
-        .map_err(unreadable)?;
-    if current.as_ref() != Some(&session) {
-        return Err("the request names a session that is no longer current".into());
-    }
-    lines.push(format!(
-        "  member_id:      {}",
-        quoted(session.member.as_str())
-    ));
-    lines.push(format!("  session:        {}", session_text(&session)));
-    lines.extend(credential_lines(p.ceiling.as_deref(), p.ttl_ms)?);
-    Ok(lines)
-}
-
-fn open_facts<S: ControlStore + AuthorityStore>(
-    store: &S,
-    p: &SessionOpenParams,
-) -> Result<Vec<String>, String> {
-    let current = store
-        .current_session(&p.swarm_id.0, &p.member_id.0)
-        .map_err(unreadable)?;
-    let named = p
-        .expected_session
-        .as_ref()
-        .map(|s| (s.session_id.0, s.epoch.get()));
-    // The kernel would refuse the call, and the human would approve a replacement
-    // other than the one shown.
-    if current.as_ref().map(|s| (s.session_id, s.epoch.get())) != named {
-        return Err("expected_session is not the member's current session".into());
-    }
-    let mut lines = vec![
-        swarm_line(store, &p.swarm_id.0)?,
-        format!("  member_id:      {}", quoted(p.member_id.0.as_str())),
-        "  session:        a new pull-only session".to_owned(),
-        format!(
-            "  replaces:       {}",
-            current.as_ref().map_or("none".to_owned(), session_text)
-        ),
-    ];
-    match &p.credential {
-        Some(c) => lines.extend(credential_lines(c.ceiling.as_deref(), c.ttl_ms)?),
-        None => lines.push("  credential:     none is issued".to_owned()),
-    }
-    Ok(lines)
-}
-
-/// The lines of a summary as one text. JSON encoding leaves some characters that act on
-/// a terminal instead of showing: the ones that reorder or hide text, which a request may
-/// contain, and the C1 controls, which only a damaged ledger has. They are escaped here,
-/// so what a human approves is what is stored.
-pub(crate) fn shown(lines: &[String]) -> String {
-    let lines = lines.iter().map(|line| {
-        line.chars()
-            .map(|c| match c {
-                '\u{ad}'
-                | '\u{34f}'
-                | '\u{61c}'
-                | '\u{115f}'..='\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}' => c.escape_unicode().to_string(),
-                c if c.is_control() => c.escape_unicode().to_string(),
-                c => c.to_string(),
-            })
-            .collect::<String>()
-    });
-    lines.collect::<Vec<_>>().join("\n")
-}
-
-/// `path` as a message shows it: what a request file names may hold any character.
-pub fn shown_path(path: &std::path::Path) -> String {
-    shown(&[path.display().to_string()])
-}
-
-/// A message for stderr. It may have several lines; nothing else in it acts on the
-/// terminal.
-pub fn message(text: &str) -> String {
-    let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-    shown(&lines)
-}
-
-fn unreadable(_: StoreError) -> String {
-    "the ledger cannot be read, so the request cannot be shown".to_owned()
-}
-
-/// JSON-encoded, so no control character reaches the terminal.
-pub(crate) fn quoted(text: &str) -> String {
-    json!(text).to_string()
-}
-
-/// The Swarm by ID and, when the ledger has one, its title.
-fn swarm_line<S: AuthorityStore>(store: &S, swarm: &SwarmId) -> Result<String, String> {
-    let record = store
-        .authority(swarm)
-        .map_err(unreadable)?
-        .ok_or("the request names a Swarm that this kernel does not have")?;
-    let title = match record.origin {
-        SwarmOrigin::Created(c) => c.title,
-        SwarmOrigin::Registered => record.registration.map(|r| r.team_title),
-    };
-    Ok(format!(
-        "  swarm:          {swarm} title {}",
-        title.map_or("(none recorded)".to_owned(), |t: String| quoted(&t))
-    ))
-}
-
-fn session_text(s: &SessionRecord) -> String {
-    let (id, epoch) = (s.session_id, s.epoch.get());
-    format!("{id} epoch {epoch} owner {}", s.owner)
-}
-
-/// What the credential may do and for how long. The time is what is approved: it runs
-/// from the issue, not from the approval.
-fn credential_lines(
-    ceiling: Option<&[GrantWire]>,
-    ttl_ms: Option<Uint53>,
-) -> Result<Vec<String>, String> {
-    let mut lines = match ceiling {
-        None => vec!["  ceiling:        follows the member's grants".to_owned()],
-        Some([]) => vec!["  ceiling:        receive only".to_owned()],
-        Some(entries) => {
-            let mut shown = vec!["  ceiling:".to_owned()];
-            for g in entries {
-                let g = grant_to_core(g).map_err(|_| "a ceiling entry is not a valid grant")?;
-                shown.push(format!("    {}", grant_text(&g)));
-            }
-            shown
-        }
-    };
-    let (ttl, from) = match ttl_ms {
-        Some(ms) => (ms.get(), "given"),
-        None => (TTL_DEFAULT_MS, "absent: default"),
-    };
-    let minutes = ttl / 60_000;
-    lines.push(format!(
-        "  ttl_ms ({from}): {ttl} (about {} h {} min, from the issue on)",
-        minutes / 60,
-        minutes % 60
-    ));
-    Ok(lines)
-}
-
-/// One effective grant with its scope; JSON-encoded parts.
-fn grant_text(g: &PolicyGrant) -> String {
-    match g.scope_values() {
-        None => format!("{} unscoped", json!(g.kind())),
-        Some(scope) => format!("{} scope {}", json!(g.kind()), json!(scope)),
-    }
-}
-
-/// The text shown to the human before the passphrase is read, derived from the
-/// request's method and params only; values are JSON-encoded, so no control
-/// character reaches the terminal.
-pub fn summary(r: &Request) -> String {
-    let mut lines = vec![
-        "Approve this kernel request?".to_owned(),
-        format!("  operator:       {}", r.operator),
-        format!("  kind:           {}", r.kind.as_str()),
-        format!("  method:         {}", r.method.as_str()),
-    ];
-    if r.kind == GrantKind::Read {
-        lines.push(format!(
-            "  covers:         {} (15 minutes at most)",
-            READ_METHODS.join(", ")
-        ));
-    }
-    if r.method == Method::SwarmCreate {
-        let op = r.params.get("operation_id").map(Value::to_string);
-        lines.push(format!(
-            "  operation_id:   {}",
-            op.unwrap_or_else(|| "-".to_owned())
-        ));
-        match create_summary(&r.params) {
-            Ok(more) => lines.extend(more),
-            Err(e) => lines.push(format!("  (no summary: {})", json!(e))),
-        }
-        lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
-        lines.push(String::new());
-        return shown(&lines);
-    }
-    for (k, v) in &r.params {
-        let shown = match v {
-            Value::Object(_) | Value::Array(_) => {
-                let bytes = serde_json::to_vec(v).unwrap_or_default();
-                format!("<{} bytes of JSON>", bytes.len())
-            }
-            other => other.to_string(),
-        };
-        lines.push(format!("  {:<15} {shown}", format!("{k}:")));
-    }
-    lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
-    lines.push(String::new());
-    shown(&lines)
-}
-
-/// The authority a `swarm.create` definition grants, computed from the exact params
-/// the request digest covers, with every omitted default written out (SPEC §15.5
-/// "Gate", R3 #104 item 5): the natural key, title and placement; every member with
-/// its Role, pool and effective grants (each with its scope or "unscoped", or the
-/// default rules with the capabilities they imply); `contact_members` and the
-/// Orchestrator (display only); pool caps and `expiry_minutes`; `spawn_policy` with
-/// every field; and every plan entry with its member and `binding_kind`. Values are
-/// JSON-encoded, so no control character reaches the terminal. A definition the
-/// kernel would refuse (an invalid policy, a format-1 policy, generated members, a
-/// plan entry other than a `create` with a kind) has no summary.
-pub fn create_summary(params: &Map<String, Value>) -> Result<Vec<String>, String> {
-    use swarm_kernel_core::lineage::SpawnPolicy;
-    use swarm_kernel_core::policy::{IMPLIED_BY_OMITTED, PolicyFormat};
-    use swarm_kernel_proto::lifecycle::PlanAction;
-    use swarm_kernel_proto::wire::SwarmCreateParams;
-    let p: SwarmCreateParams = serde_json::from_value(Value::Object(params.clone()))
-        .map_err(|e| format!("request file: params: {e}"))?;
-    let policy = p
-        .policy
-        .to_core()
-        .map_err(|e| format!("request file: the policy is invalid: {e:?}"))?;
-    if policy.format() != PolicyFormat::V2 {
-        return Err("request file: swarm.create takes only a format 2 policy".into());
-    }
-    if policy.has_generated_members() {
-        return Err("request file: the policy names generated members".into());
-    }
-    // JSON-encoded, so no control character reaches the terminal.
-    macro_rules! j {
-        ($v:expr) => {
-            serde_json::to_string($v).unwrap_or_else(|_| "\"?\"".to_owned())
-        };
-    }
-    let list = |items: Vec<String>| {
-        if items.is_empty() {
-            "(none)".to_owned()
-        } else {
-            items.join(", ")
-        }
-    };
-    let reg = &p.registration;
-    let mut lines = vec![
-        "  The new Swarm is kernel from its start and never switches (SPEC §15.5).".to_owned(),
-        format!(
-            "  natural key:    locator {} team_id {}",
-            j!(&reg.locator),
-            j!(&reg.team_id)
-        ),
-        format!(
-            "  title:          {}",
-            reg.title.as_ref().map_or("(none)".to_owned(), |t| j!(t))
-        ),
-        format!(
-            "  placement:      {}",
-            reg.placement
-                .as_ref()
-                .map_or("(none)".to_owned(), |t| j!(t))
-        ),
-        "  members:".to_owned(),
-    ];
-    for m in policy.members() {
-        let grants = match policy.role(&m.role).map(|r| r.grants.as_ref()) {
-            // A missing Role never passes validation; fail closed all the same.
-            None => "none".to_owned(),
-            Some(None) => format!(
-                "default rules: {} (unscoped)",
-                IMPLIED_BY_OMITTED.join(", ")
-            ),
-            Some(Some(g)) if g.is_empty() => "none".to_owned(),
-            Some(Some(g)) => g.iter().map(grant_text).collect::<Vec<_>>().join("; "),
-        };
-        lines.push(format!(
-            "    {} role {} pool {} grants: {grants}",
-            j!(&m.id.as_str()),
-            j!(&m.role.as_str()),
-            m.pool
-                .as_ref()
-                .map_or("(none: uncapped)".to_owned(), |p| j!(&p.as_str()))
-        ));
-    }
-    lines.push(format!(
-        "  contact_members: {}",
-        list(
-            policy
-                .contact_members()
-                .iter()
-                .map(|m| j!(&m.as_str()))
-                .collect()
-        )
-    ));
-    lines.push(format!(
-        "  orchestrator:   {} (display only)",
-        policy
-            .orchestrator()
-            .map_or("(none)".to_owned(), |m| j!(&m.as_str()))
-    ));
-    let c = policy.concurrency();
-    lines.push(format!(
-        "  pool caps:      {} (any other pool is uncapped)",
-        list(
-            c.pools
-                .iter()
-                .map(|(p, cap)| format!("{} {cap}", j!(&p.as_str())))
-                .collect()
-        )
-    ));
-    lines.push(format!("  expiry_minutes: {}", c.expiry_minutes));
-    let (sp, given) = match policy.spawn_policy() {
-        Some(sp) => (sp.clone(), "given"),
-        None => (SpawnPolicy::default(), "absent: defaults"),
-    };
-    lines.push(format!(
-        "  spawn_policy ({given}): auto_approve {} max_generated_members {} max_depth {} allowed_pools [{}] rate {} out_of_policy {}",
-        sp.auto_approve,
-        sp.max_generated_members,
-        sp.max_depth,
-        sp.allowed_pools
-            .iter()
-            .map(|p| j!(&p.as_str()))
-            .collect::<Vec<_>>()
-            .join(", "),
-        sp.rate.map_or("(none)".to_owned(), |r| format!(
-            "{} per {} minutes",
-            r.max_spawns, r.window_minutes
-        )),
-        sp.out_of_policy.as_str()
-    ));
-    let plan = p.plan.unwrap_or_default();
-    lines.push(format!("  plan:           {} entries", plan.len()));
-    for e in &plan {
-        let kind = match (&e.action, &e.binding_kind) {
-            (PlanAction::Create, Some(k)) => k,
-            _ => {
-                return Err(
-                    "request file: every plan entry must be a create with a binding_kind".into(),
-                );
-            }
-        };
-        lines.push(format!(
-            "    create {} binding_kind {}",
-            j!(&e.member_id),
-            j!(kind)
-        ));
-    }
-    Ok(lines)
-}
-
 /// The running kernel a grant is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kernel {
@@ -798,11 +398,12 @@ pub type WriteReceipt<'a> = dyn FnMut(&Path, &str) -> Result<(), String> + 'a;
 /// `operator approve` steps 3–7 (SPEC §12.4): summary, backoff, passphrase, the
 /// grant with its audit event, the receipt (or the grant's deletion), the output.
 #[allow(clippy::too_many_arguments)]
-pub fn approve<S: OperatorStore + PrincipalStore + ControlStore + AuthorityStore, T: Terminal>(
+pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     store: &mut S,
     t: &mut T,
     random: &dyn RandomSource,
     request: &Request,
+    shown: &Approval,
     receipt: &Path,
     ttl_ms: u64,
     kernel: Kernel,
@@ -814,7 +415,8 @@ pub fn approve<S: OperatorStore + PrincipalStore + ControlStore + AuthorityStore
     }
     let op = request.operator;
     let epoch = live_operator(store, &op)?;
-    t.show(&summary_of(store, request)?).map_err(term)?;
+    let text = fitted(&shown.text, t.columns())?;
+    t.show(&text).map_err(term)?;
     verify(store, t, &op, Secret::Passphrase, "approve", now)?;
     let grant_id = GrantId::generate(random).map_err(|_| "the randomness source failed")?;
     let operation = (request.kind == GrantKind::Operation).then(|| request.operation_id());
@@ -828,6 +430,7 @@ pub fn approve<S: OperatorStore + PrincipalStore + ControlStore + AuthorityStore
         swarm: request.swarm()?,
         operation_id: operation.flatten(),
         request_digest: (request.kind == GrantKind::Operation).then_some(request.digest),
+        facts_digest: shown.facts_digest,
         issued_at: now,
         expires_at: WallMs(now.0.saturating_add(ttl_ms)),
         consumed_at: None,

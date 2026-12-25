@@ -261,6 +261,7 @@ mod tests {
                 request_digest: Some(
                     request_digest_bytes(name, params.as_object().unwrap()).unwrap(),
                 ),
+                facts_digest: Some(self.h.facts_digest(name, params)),
                 issued_at: WallMs(issued),
                 expires_at: WallMs(issued.saturating_add(FIVE_MINUTES)),
                 consumed_at: None,
@@ -602,10 +603,10 @@ mod tests {
     fn resolve_after_a_termination<S: FixtureStore>() {
         let mut f = with_kid(fixture(false));
         f["intents"] = json!([uncertain(pinned(I1, "reset", "reset", "rk-reset"))]);
-        let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
         k.attach();
         k.terminate_kid();
+        k.grant_now("intent.resolve", &retry(I1));
         k.resolve_is_closed(I1);
         k.cleaned_up("rk-reset", SUPERSEDED, "terminate");
     }

@@ -105,6 +105,7 @@ mod tests {
                 )
                 .expect("digest"),
             ),
+            facts_digest: Some(h.facts_digest(method, p)),
             issued_at: h.clock.wall(),
             expires_at: WallMs(h.clock.wall().0.saturating_add(300_000)),
             consumed_at: None,

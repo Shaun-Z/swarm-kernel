@@ -6,8 +6,8 @@
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{OperationId, SwarmId};
-use swarm_kernel_core::operator::{Auth, GateKind, gate_kind, needs_grant};
-use swarm_kernel_core::traits::{PrincipalRef, StoreError};
+use swarm_kernel_core::operator::{Auth, GateKind, Grant, gate_kind, needs_grant};
+use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 
 use crate::Caller;
@@ -85,6 +85,23 @@ impl<S: Store> Service<S> {
         Ok(named?.filter(|s| self.is_damaged(s)))
     }
 
+    /// Consumes the grant in its own transaction. The audit event says why.
+    fn consume(&mut self, g: &Grant, outcome: &str, now: WallMs) -> Result<(), KernelError> {
+        let event = audit(
+            "operator.grant.consumed",
+            format!(
+                "grant_id {} method {} operation_id {} outcome {outcome}",
+                g.grant_id,
+                g.method,
+                g.operation_id.as_ref().map_or("-", |o| o.as_str())
+            ),
+        );
+        match self.store.consume_grant(&g.grant_id, event, now) {
+            Err(StoreError::Conflict) => Err(approval_required()),
+            other => Ok(other?),
+        }
+    }
+
     /// SPEC §12.4 "When a request needs a grant". Sets `self.auth` for the
     /// request's operation record: `token` when a gated method needed no grant,
     /// `token+passphrase` with the grant when it used one. `member.terminate` is not
@@ -109,8 +126,14 @@ impl<S: Store> Service<S> {
             }
             return Ok(());
         };
-        let named = self.gated_swarm(caller, params)?;
         let has_passphrase = self.store.has_passphrase(&operator)?;
+        // With a passphrase `intent.resolve` needs a grant on every Swarm. So the intent is
+        // read only for a caller that has one, and nobody else learns that it is damaged.
+        let named = if method == Method::IntentResolve && has_passphrase {
+            None
+        } else {
+            self.gated_swarm(caller, params)?
+        };
         if !needs_grant(
             method.as_str(),
             named.as_ref().map(|(_, a)| a),
@@ -158,32 +181,32 @@ impl<S: Store> Service<S> {
                     Named::Window(_) | Named::None => None,
                 };
                 let op = operation_id(params);
-                let grant = self
-                    .store
-                    .operation_grants(&operator, &digest)?
-                    .into_iter()
-                    .find(|g| {
-                        g.usable(now, node, instance)
-                            && g.method == method.as_str()
-                            && g.swarm == swarm
-                            && g.operation_id.as_ref() == op
-                    })
-                    .ok_or_else(approval_required)?;
-                let event = audit(
-                    "operator.grant.consumed",
-                    format!(
-                        "grant_id {} method {} operation_id {} outcome consumed",
-                        grant.grant_id,
-                        method.as_str(),
-                        operation_id(params).map_or("-", |o| o.as_str())
-                    ),
-                );
-                // Consumed before the operation runs, and whatever its outcome.
-                match self.store.consume_grant(&grant.grant_id, event, now) {
-                    Ok(()) => {}
-                    Err(StoreError::Conflict) => return Err(approval_required()),
-                    Err(e) => return Err(e.into()),
+                let mut usable = self.store.operation_grants(&operator, &digest)?;
+                usable.retain(|g| {
+                    g.usable(now, node, instance)
+                        && g.method == method.as_str()
+                        && g.swarm == swarm
+                        && g.operation_id.as_ref() == op
+                });
+                if usable.is_empty() {
+                    return Err(approval_required());
                 }
+                // Facts that cannot be read cannot be compared: the only refusal that
+                // leaves the grant as it is.
+                let facts = self.approval_facts(params)?;
+                let facts = facts.map(|f| f.digest(method)).transpose()?;
+                let Some(grant) = usable
+                    .iter()
+                    .find(|g| facts.is_some() && g.facts_digest == facts)
+                else {
+                    // None of them may count later either, when the facts are back.
+                    for g in &usable {
+                        self.consume(g, "facts_changed", now)?;
+                    }
+                    return Err(approval_required());
+                };
+                // Consumed before the operation runs, and whatever its outcome.
+                self.consume(grant, "consumed", now)?;
                 self.auth = Some(Auth {
                     method: AuthMethod::TokenPassphrase,
                     grant: Some(grant.grant_id),

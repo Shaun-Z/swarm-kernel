@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_core::traits::{NoFaults, PrincipalStore as _};
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::handshake::{HelloParams, HelloResult, transcript, verify_proof};
+    use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::SqliteStore;
 
     const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
@@ -1524,6 +1525,14 @@ mod tests {
             "method": method, "params": params});
         let request = operator::parse_request(request.to_string().as_bytes()).unwrap();
         let mut store = SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap();
+        let service = Service::without_leases(
+            SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap(),
+            Arc::new(os::SystemClock::new()),
+            Arc::new(OsRandom),
+            Arc::new(NoFaults),
+            Config::new(NodeId::from_u128(0)),
+        );
+        let shown = operator::approval(&service, &request).unwrap();
         let kernel = operator::Kernel {
             node: store.node_id(NodeId::from_u128(1)).unwrap(),
             instance: home.instance().unwrap().parse().unwrap(),
@@ -1534,6 +1543,7 @@ mod tests {
             &mut human,
             &OsRandom,
             &request,
+            &shown,
             Path::new("/receipt"),
             300_000,
             kernel,

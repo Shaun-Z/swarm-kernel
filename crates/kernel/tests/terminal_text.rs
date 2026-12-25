@@ -97,9 +97,14 @@ mod tests {
                 "concurrency": {"pools": {}, "expiry_minutes": 30}}})
     }
 
+    fn shown(r: &operator::Request) -> Result<String, String> {
+        let h = authority_harness::<SqliteStore>(&json!({})).unwrap();
+        operator::summary_of(&h.service, r)
+    }
+
     #[test]
     fn a_definition_and_a_registration() {
-        let shown = |p: &Value| operator::summary(&request("swarm.create", p).unwrap());
+        let shown = |p: &Value| shown(&request("swarm.create", p).unwrap()).unwrap();
         check(
             &shown(&create(&sent)),
             &shown(&create(&str::to_owned)),
@@ -107,7 +112,7 @@ mod tests {
         );
         let register = |locator: String| {
             let p = json!({"operation_id": "o", "team_id": "t", "locator": locator});
-            operator::summary(&request("swarm.register", &p).unwrap())
+            self::shown(&request("swarm.register", &p).unwrap()).unwrap()
         };
         check(
             &register(sent("LOCATOR")),
@@ -143,7 +148,7 @@ mod tests {
                     "ceiling": [{"capability": "web.fetch", "scope": [text("FETCH")]},
                         {"capability": "acme:tools", "scope": [text("TOOLS")]}]}),
             );
-            operator::summary_of(h.service.store(), &r.unwrap()).unwrap()
+            operator::summary_of(&h.service, &r.unwrap()).unwrap()
         };
         let harmless = shown(&str::to_owned, "TITLE".into());
         // What a driver chose is not shown at all.
@@ -222,13 +227,7 @@ mod tests {
             assert_eq!(p.pointer(at), Some(&json!(name)));
             for c in ACTIVE {
                 *p.pointer_mut(at).unwrap() = json!(format!("{name}{c}"));
-                let shown = request("swarm.create", &p).map(|r| operator::summary(&r));
-                let refused = shown.as_ref().map_or(true, |s| s.contains("(no summary: "));
-                assert!(refused, "{at} {c:?}: {shown:?}");
-                let safe = shown.map_or(true, |s| {
-                    ACTIVE.iter().all(|c| *c == '\n' || !s.contains(*c))
-                });
-                assert!(safe, "{at} {c:?}");
+                assert!(request("swarm.create", &p).is_err(), "{at} {c:?}");
             }
         }
     }

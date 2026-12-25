@@ -1,0 +1,482 @@
+//! What a human reads before the passphrase (SPEC §12.4 "Summary"): every gated operation
+//! shows every field of its request, and what it is about in the ledger. Without Paseo.
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use swarm_kernel::{operator, summary};
+    use swarm_kernel_core::traits::{ControlStore as _, PolicyRecord};
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    /// Never switched: the comparison windows need one.
+    const NATIVE: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+    const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+    const DELIVERY: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
+    const PROPOSAL: &str = "prop_0123456789ABCDEFGHJKMNPQRS";
+    const OBSERVER: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    fn role(id: &str, grants: Value) -> Value {
+        json!({"role_id": id, "grants": grants})
+    }
+
+    fn member(id: &str, role: &str) -> Value {
+        json!({"member_id": id, "role_id": role})
+    }
+
+    fn committed() -> Value {
+        json!({"format": 2,
+            "roles": [{"role_id": "plain"}, role("mute", json!([])),
+                role("spawner", json!([{"capability": "swarm.spawn"}])),
+                role("spare", json!([{"capability": "shell"}]))],
+            "members": [member("lead", "spawner"), member("bob", "mute"), member("carol", "plain"),
+                member("dave", "mute")],
+            "concurrency": {"pools": {"fast": 2}, "expiry_minutes": 30}})
+    }
+
+    /// `lead` spawned `kid`, which has a session and a credential without a ceiling, `wait`,
+    /// which has none yet, and `old`, which has ended and still has a message; `asked` waits
+    /// for an approval. Below `kid` is `grandkid`.
+    fn world() -> Harness<SqliteStore> {
+        let spawned = |id: &str, parent: &str, state: &str, depth: u8| {
+            json!({"member_id": id, "parent_member_id": parent, "state": state, "depth": depth,
+                "provider": "fast", "grants": [{"capability": "web.search"}], "generation": 1,
+                "activated_epoch": if state == "admitted" {Value::Null} else {json!(1)}})
+        };
+        let message = |seq: u64, to: &str| {
+            json!({"message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
+                "thread_id": "t1", "summary": "SECRET", "body": "SECRET",
+                "from_member_id": "lead", "to_member_id": to, "admitted_at_utc_ms": NOW})
+        };
+        let delivery = |id: &str, seq: u64, state: &str| {
+            json!({"delivery_id": id, "message_id": {"swarm_id": SWARM, "origin_node": NODE,
+                "origin_seq": seq}, "state": state, "outcome_unknown": state == "uncertain",
+                "lease_epoch": 1, "lease_open": false, "lease_holder": "driver",
+                "expires_at_utc_ms": NOW + 1_800_000})
+        };
+        authority_harness(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": committed(),
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM, NATIVE]},
+                "observer": {"kind": "observer", "id": OBSERVER, "scopes": [NATIVE],
+                    "operator": OP},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["lifecycle"]}},
+            "authority": {SWARM: {"origin": "created", "created_title": "Release",
+                    "authority": "kernel", "native_mode": "off",
+                    "created_placement": "w-old"},
+                NATIVE: {"authority": "native", "native_mode": "off"}},
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
+                {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
+            "lineage": [spawned("kid", "lead", "active", 1), spawned("wait", "lead", "admitted", 1),
+                spawned("grandkid", "kid", "active", 2), spawned("old", "lead", "terminated", 1)],
+            "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": "lead",
+                "member_id": "asked", "provider": "slow", "replay_key": "rk-asked",
+                "grants": [{"capability": "files.read", "scope": ["src/**"]}],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "reasons": ["disabled", "provider"]}],
+            "messages": [message(1, "bob"), message(2, "old")],
+            "deliveries": [delivery(DELIVERY, 1, "uncertain"),
+                delivery("dlv_1123456789ABCDEFGHJKMNPQRS", 2, "uncertain")],
+            "intents": [{"intent_id": INTENT, "kind": "create", "member_id": "wait",
+                "generation": 1, "origin": "spawn", "replay_key": "rk-wait",
+                "launch_digest": digest("dd"), "prompt_digest": digest("ee"),
+                "state": "uncertain", "lease_epoch": 3, "driver_epoch": 1, "driver_id": DRV,
+                "outcome_unknown": true}],
+        }))
+        .unwrap()
+    }
+
+    fn request(method: &str, params: &Value) -> Result<operator::Request, String> {
+        let file = json!({"format": 1, "operator": OP, "kind": "operation",
+            "method": method, "params": params});
+        operator::parse_request(file.to_string().as_bytes())
+    }
+
+    fn text(h: &Harness<SqliteStore>, method: &str, params: &Value) -> Result<String, String> {
+        operator::summary_of(&h.service, &request(method, params)?)
+    }
+
+    /// Without what differs for every request.
+    fn told(text: &str) -> String {
+        let own =
+            |l: &&str| !l.starts_with("  request digest:") && !l.starts_with("  operation_id:");
+        text.lines().filter(own).collect::<Vec<_>>().join("\n")
+    }
+
+    fn plan() -> Value {
+        json!([
+            {"action": "create", "member_id": "new", "launch_digest": digest("11"),
+                "prompt_digest": digest("12"), "binding_kind": "acme.chat", "replay_key": "rk-1"},
+            {"action": "reset", "member_id": "bob", "launch_digest": digest("13"),
+                "prompt_digest": digest("14"), "replay_key": "rk-2",
+                "expected_session": {"session_id": LEAD, "epoch": 7}},
+            {"action": "archive", "member_id": "lead", "replay_key": "rk-3",
+                "expected_session": {"session_id": LEAD, "epoch": 1}}])
+    }
+
+    fn commit() -> Value {
+        json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+            "operation_id": "o", "plan": plan(),
+            "publication": {"publication_digest": digest("15"), "replay_key": "rk-4"},
+            "workspace": {"project_ref": "p-new", "replay_key": "rk-5"},
+            "policy": {"format": 2, "orchestrator_member_id": "bob", "contact_members": ["bob"],
+                "roles": [role("plain", json!([{"capability": "team.message", "scope": ["bob"]},
+                        {"capability": "acme:tools", "scope": ["grep", "ls"]}])),
+                    role("mute", json!([])), role("unused", json!([{"capability": "shell"}]))],
+                "members": [member("bob", "mute"), member("carol", "plain"),
+                    member("kid", "plain"), member("old", "plain"), member("new", "mute"),
+                    {"member_id": "dave", "role_id": "mute", "pool": "fast"}],
+                "concurrency": {"pools": {"fast": 3, "slow": 1}, "expiry_minutes": 31},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 5, "max_depth": 3,
+                    "allowed_pools": ["fast", "slow"], "out_of_policy": "propose",
+                    "rate": {"window_minutes": 9, "max_spawns": 2}}}})
+    }
+
+    /// One request of every gated operation, with every field it can have.
+    fn requests(h: &mut Harness<SqliteStore>) -> Vec<(&'static str, Value)> {
+        // The comparison is about the same policy as the kernel Swarm has.
+        let store = h.service.store_mut();
+        let policy = store.policy(&SWARM.parse().unwrap()).unwrap().unwrap();
+        store
+            .seed_policy(&PolicyRecord {
+                swarm: NATIVE.parse().unwrap(),
+                ..policy
+            })
+            .unwrap();
+        let open = json!({"swarm_id": NATIVE, "observer": OBSERVER, "operation_id": "w",
+            "policy_revision": 1, "control_revision": 4, "mode_revision": 0,
+            "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                "members_sandboxed": true},
+            "scope": {"project_ref": "p", "workspace_ref": "w"}, "observed_from": NOW - 1});
+        let mut call = |method: &str, p: Value| {
+            h.approve("operator", method, &p).unwrap();
+            let c = h.caller("operator").unwrap().on(ConnectionId(1));
+            let r = h.call_at(&c, "0.3".parse().unwrap(), method, &p);
+            r.ok()
+                .unwrap_or_else(|| panic!("{method}: {}", r.code().unwrap_or_default()))
+                .clone()
+        };
+        // One closed window and an open one.
+        let ids = [true, false].map(|closed| {
+            let mut p = open.clone();
+            p["operation_id"] = json!(format!("open-{closed}"));
+            let id = call("shadow.window.open", p)["window_id"].clone();
+            if closed {
+                let p = json!({"window_id": id, "operation_id": "close", "reason": "done"});
+                call("shadow.window.close", p);
+            }
+            id
+        });
+        let refs = json!({"project_ref": "p", "workspace_ref": "w"});
+        let ceiling = json!([{"capability": "web.fetch", "scope": ["a.example", "b.example"]}]);
+        let mut create = commit()["policy"].clone();
+        create["members"][0]["pool"] = json!("fast");
+        vec![
+            (
+                "swarm.register",
+                json!({"locator": "l", "team_id": "t", "operation_id": "o",
+                "registration": {"project_ref": "p", "workspace_ref": "w", "team_title": "T"}}),
+            ),
+            (
+                "swarm.create",
+                json!({"operation_id": "o", "policy": create, "plan": [plan()[0]],
+                "registration": {"locator": "l", "team_id": "t", "title": "T", "placement": "p"}}),
+            ),
+            ("policy.commit", commit()),
+            (
+                "member.approve",
+                json!({"swarm_id": SWARM, "proposal_id": PROPOSAL,
+                "proposal_digest": proposal_digest(h), "operation_id": "o"}),
+            ),
+            (
+                "intent.resolve",
+                json!({"intent_id": INTENT, "action": "retry",
+                "accept_duplicate": true, "operation_id": "o"}),
+            ),
+            (
+                "delivery.resolve",
+                json!({"swarm_id": SWARM, "delivery_id": DELIVERY,
+                "action": "requeue", "accept_duplicate": true, "operation_id": "o"}),
+            ),
+            (
+                "placement.change",
+                json!({"swarm_id": SWARM, "expected_placement_revision": 1,
+                "placement": refs, "operation_id": "o", "rebind": [{"member_id": "lead",
+                    "expected_session": {"session_id": LEAD, "epoch": 1}, "replay_key": "rk"}]}),
+            ),
+            ("shadow.window.open", open),
+            (
+                "shadow.window.close",
+                json!({"window_id": ids[1], "operation_id": "o",
+                "reason": "done"}),
+            ),
+            (
+                "shadow.window.discard",
+                json!({"window_id": ids[0], "operation_id": "o"}),
+            ),
+            (
+                "swarm.mode.begin",
+                json!({"swarm_id": NATIVE, "operation_id": "o", "to": "kernel",
+                "expected_mode_revision": 0, "expected_policy_revision": 0,
+                "expected_lineage_revision": 0, "expected_placement_revision": 0,
+                "expected_driver_epoch": 0, "drain_timeout_ms": 5_000, "manifest_count": 0,
+                "host": {"control_revision": 1, "worker_ref": "wk", "barrier": {
+                    "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}},
+                "manifest_digest": digest("21"), "placement": refs, "import": [],
+                "parentless_generated": [], "resulting_policy_digest": digest("22"),
+                "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 3}),
+            ),
+            (
+                "session.open",
+                json!({"swarm_id": SWARM, "member_id": "kid", "operation_id": "o",
+                "expected_session": {"session_id": KID, "epoch": 1},
+                "credential": {"ceiling": ceiling, "ttl_ms": 600_000}}),
+            ),
+            (
+                "session.credential.issue",
+                json!({"swarm_id": SWARM, "operation_id": "o",
+                "session": {"session_id": KID, "epoch": 1}, "ceiling": ceiling,
+                "ttl_ms": 600_000}),
+            ),
+        ]
+    }
+
+    fn proposal_digest(h: &Harness<SqliteStore>) -> String {
+        use swarm_kernel_core::lineage::LifecycleStore as _;
+        let p = h
+            .service
+            .store()
+            .proposal(&PROPOSAL.parse().unwrap())
+            .unwrap();
+        let hex = p.unwrap().proposal_digest.map(|b| format!("{b:02x}"));
+        format!("sha256:{}", hex.concat())
+    }
+
+    /// Every value and every entry in `v`, as a JSON pointer.
+    fn places(v: &Value, at: &str, out: &mut Vec<String>) {
+        if !at.is_empty() {
+            out.push(at.to_owned());
+        }
+        match v {
+            Value::Object(o) => {
+                for (k, v) in o {
+                    places(v, &format!("{at}/{k}"), out);
+                }
+            }
+            Value::Array(a) => {
+                for (n, v) in a.iter().enumerate() {
+                    places(v, &format!("{at}/{n}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Other values for the one at `at`, and the request without it.
+    fn others(p: &Value, at: &str) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let old = p.pointer(at).unwrap();
+        let new = match old {
+            Value::Bool(b) => vec![json!(!b)],
+            Value::Number(n) => vec![json!(n.as_u64().unwrap().saturating_add(1))],
+            Value::String(s) => {
+                let mut new = vec![
+                    json!(format!("{s}x")),
+                    json!(s.replacen(['1', '0'], "7", 1)),
+                    json!(format!("{}77", s.get(..s.len().saturating_sub(2)).unwrap())),
+                ];
+                new.extend(
+                    [
+                        "bob",
+                        "mute",
+                        "plain",
+                        "slow",
+                        "create",
+                        "archive",
+                        "abandon",
+                        "refuse",
+                        "native",
+                        "isolated",
+                        "web.search",
+                        "acme.other",
+                    ]
+                    .map(|w| json!(w)),
+                );
+                new
+            }
+            _ => Vec::new(),
+        };
+        for v in new.into_iter().filter(|v| v != old) {
+            let mut q = p.clone();
+            *q.pointer_mut(at).unwrap() = v.clone();
+            out.push((v.to_string(), q));
+        }
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        let mut q = p.clone();
+        match q.pointer_mut(parent).unwrap() {
+            Value::Object(o) => drop(o.remove(key)),
+            Value::Array(a) => drop(a.remove(key.parse().unwrap())),
+            _ => unreachable!(),
+        }
+        out.push(("left out".into(), q));
+        out
+    }
+
+    /// Whatever somebody changes in a request, the human sees another text, or there is
+    /// nothing to approve.
+    #[test]
+    fn every_field_of_every_operation_is_shown() {
+        let mut h = world();
+        let requests = requests(&mut h);
+        let gated: Vec<&str> = requests.iter().map(|(m, _)| *m).collect();
+        for m in swarm_kernel_proto::envelope::Method::ALL {
+            let gate = swarm_kernel_core::operator::gate_kind(m.as_str());
+            let operation = gate == Some(swarm_kernel_core::operator::GateKind::Operation);
+            assert_eq!(operation, gated.contains(&m.as_str()), "{}", m.as_str());
+        }
+        let mut silent = Vec::new();
+        for (method, p) in &requests {
+            let base = text(&h, method, p).unwrap_or_else(|e| panic!("{method}: {e}"));
+            assert!(!base.contains("bytes of JSON"), "{base}");
+            assert_eq!(base.contains("NOT SHOWN"), *method == "swarm.mode.begin");
+            let mut all = Vec::new();
+            places(p, "", &mut all);
+            // The text says itself that it does not show the entries of these (#944).
+            let hidden = |at: &str| *method == "swarm.mode.begin" && at.starts_with("/drivers/");
+            for at in all
+                .iter()
+                .filter(|at| *at != "/operation_id" && !hidden(at))
+            {
+                for (what, q) in others(p, at) {
+                    match text(&h, method, &q) {
+                        Ok(t) if told(&t) == told(&base) => {
+                            silent.push(format!("{method} {at}: {what}"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => assert!(!e.is_empty()),
+                    }
+                }
+            }
+        }
+        assert!(silent.is_empty(), "{silent:#?}");
+    }
+
+    /// The whole text of a commit in which every part changes.
+    #[test]
+    fn a_commit_says_what_happens_to_whom() {
+        let h = world();
+        let shown = text(&h, "policy.commit", &commit()).unwrap();
+        let own = |l: &&str| !l.starts_with("  request digest:");
+        let got: Vec<&str> = shown.lines().filter(own).collect();
+        let want = include_str!("summary/policy-commit.txt");
+        assert_eq!(got, want.lines().collect::<Vec<_>>(), "{shown}");
+    }
+
+    /// The first policy of a Swarm on the native path, in the old format, and the change from
+    /// it to the new one. There are no generated members and no plan.
+    #[test]
+    fn a_commit_on_a_native_swarm_in_the_old_format() {
+        let v1 = |lead: Value| {
+            json!({"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "o", "grants": lead}, {"role_id": "r"}],
+                "members": [{"member_id": "lead", "role_id": "o", "provider": "claude"},
+                    {"member_id": "bob", "role_id": "r", "provider": "codex"}],
+                "concurrency": {"per_provider": {"claude": 2}, "expiry_minutes": 30}})
+        };
+        let v2 = json!({"format": 2, "roles": [role("r", json!([]))],
+            "members": [{"member_id": "bob", "role_id": "r", "pool": "codex"}],
+            "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}});
+        let first = v1(json!([{"capability": "team.message"}]));
+        for (revision, before, next, want) in [
+            (0, Value::Null, &first, include_str!("summary/first.txt")),
+            (1, first.clone(), &v2, include_str!("summary/format-2.txt")),
+        ] {
+            let h: Harness<SqliteStore> = authority_harness(&json!({
+                "clock": {"now_utc_ms": NOW}, "policy": before,
+                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}},
+                "authority": {SWARM: {"authority": "native", "native_mode": "off"}}}))
+            .unwrap();
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "operation_id": "o", "policy": next});
+            let shown = text(&h, "policy.commit", &p).unwrap();
+            assert_eq!(told(&shown), told(want), "{shown}");
+        }
+    }
+
+    /// A commit closes the pending proposals when its policy no longer asks the human.
+    #[test]
+    fn a_commit_says_how_many_proposals_it_closes() {
+        let h = world();
+        for (rule, closes) in [("propose", false), ("refuse", true)] {
+            let mut p = commit();
+            p["policy"]["spawn_policy"]["out_of_policy"] = json!(rule);
+            let shown = text(&h, "policy.commit", &p).unwrap();
+            let line = "\n  closes:         1 pending proposals (out_of_policy refuse)\n";
+            assert_eq!(shown.contains(line), closes, "{shown}");
+        }
+    }
+
+    /// A long value goes on in marked rows, and none of its parts begins a row unmarked, at
+    /// any width. Too narrow a terminal shows nothing.
+    #[test]
+    fn no_part_of_a_value_begins_a_row() {
+        let scope = "x ".repeat(20)
+            + &" ".repeat(200)
+            + "  removed:        0"
+            + "\u{5d0}\u{4f60}\u{1f600}\u{301}";
+        let mut p = commit();
+        p["policy"]["roles"][0]["grants"][1]["scope"] = json!([scope]);
+        let shown = text(&world(), "policy.commit", &p).unwrap();
+        assert!(
+            shown.contains("\\u{5d0}\u{4f60}\\u{1f600}\\u{301}"),
+            "{shown}"
+        );
+        let lines: Vec<&str> = shown.lines().collect();
+        for width in 40..300 {
+            let rows = summary::fitted(&shown, Some(width)).unwrap();
+            let mut starts = Vec::new();
+            for row in rows.lines() {
+                let wide = row.chars().filter(|c| !c.is_ascii()).count();
+                assert!(
+                    row.chars().count() + wide < usize::from(width),
+                    "{width}: {row}"
+                );
+                if let Some(rest) = row.strip_prefix("\u{21b3} ") {
+                    assert!(!rest.is_empty());
+                } else {
+                    starts.push(row);
+                }
+            }
+            assert_eq!(starts.len(), lines.len(), "{width}");
+            assert!(starts.iter().zip(&lines).all(|(s, l)| l.starts_with(s)));
+            // Nothing is lost.
+            assert_eq!(rows.replace("\n\u{21b3} ", ""), shown);
+        }
+        assert!(!lines.iter().any(|l| l.contains("x   ")), "{shown}");
+        assert_eq!(
+            summary::fitted(&shown, None),
+            summary::fitted(&shown, Some(80))
+        );
+        for width in [0, 1, 39] {
+            assert!(
+                summary::fitted(&shown, Some(width))
+                    .unwrap_err()
+                    .contains("40")
+            );
+        }
+    }
+}

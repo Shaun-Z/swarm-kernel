@@ -546,6 +546,12 @@ impl<S: Store> Service<S> {
         self.wall.now()
     }
 
+    /// The time for a command that only reads: it does not observe the clock, and a command
+    /// runs right after its start.
+    pub fn wall(&self) -> WallMs {
+        self.wall_now().max(self.clock.wall())
+    }
+
     pub(crate) fn mono(&self) -> MonoMs {
         self.clock.monotonic()
     }
@@ -945,12 +951,22 @@ impl<S: Store> Service<S> {
         {
             return Ok(Some(policy.clone()));
         }
-        let wire: PolicyWire =
-            self.decoded(swarm, "policy", serde_json::from_slice(&record.policy))?;
-        let policy = Arc::new(self.decoded(swarm, "policy", wire.to_core())?);
+        let Some(policy) = self.committed_policy(swarm)?.map(Arc::new) else {
+            return Ok(None);
+        };
         self.policies
             .insert(*swarm, (record.revision, policy.clone()));
         Ok(Some(policy))
+    }
+
+    /// The committed policy, decoded without the cache.
+    pub fn committed_policy(&self, swarm: &SwarmId) -> Result<Option<Policy>, KernelError> {
+        let Some(record) = self.store.policy(swarm)? else {
+            return Ok(None);
+        };
+        let wire: PolicyWire =
+            self.decoded(swarm, "policy", serde_json::from_slice(&record.policy))?;
+        self.decoded(swarm, "policy", wire.to_core()).map(Some)
     }
 
     /// Members with a current session; on a `kernel` Swarm only sessions of an

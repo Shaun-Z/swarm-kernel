@@ -1036,5 +1036,28 @@ DROP TABLE sessions;
 ALTER TABLE sessions_v19 RENAME TO sessions;
 CREATE INDEX sessions_open_by_driver ON sessions (driver)
     WHERE ended_at IS NULL AND replaced_at IS NULL;
+
+-- The approval of an operation also names the facts that the human was shown. The old rows
+-- are not kept: they count only for the kernel that they were given to, and every start
+-- deletes them.
+DROP TABLE operator_grants;
+CREATE TABLE operator_grants (
+    grant_id BLOB PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    method TEXT NOT NULL,
+    swarm_id TEXT,
+    operation_id TEXT,
+    request_digest BLOB,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER,
+    facts_digest BLOB CHECK (facts_digest IS NULL OR length(facts_digest) = 32),
+    CHECK ((kind = 'operation') = (facts_digest IS NOT NULL))
+) STRICT;
+CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
+    WHERE consumed_at IS NULL;
 "
 );

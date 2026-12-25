@@ -844,6 +844,7 @@ mod tests {
                     swarm: Some(SWARM.parse().unwrap()),
                     operation_id: Some("p1".parse().unwrap()),
                     request_digest: Some([9; 32]),
+                    facts_digest: Some([9; 32]),
                     issued_at: WallMs(NOW),
                     expires_at: WallMs(NOW + 300_000),
                     consumed_at: None,

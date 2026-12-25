@@ -124,6 +124,9 @@ pub struct Grant {
     pub swarm: Option<SwarmId>,
     pub operation_id: Option<OperationId>,
     pub request_digest: Option<[u8; 32]>,
+    /// `operation` only, and always there: the digest of the ledger facts that the human
+    /// was shown and that the request does not fix.
+    pub facts_digest: Option<[u8; 32]>,
     pub issued_at: WallMs,
     pub expires_at: WallMs,
     pub consumed_at: Option<WallMs>,
@@ -388,6 +391,7 @@ mod tests {
             swarm: Some(SwarmId::from_u128(4)),
             operation_id: None,
             request_digest: Some([0; 32]),
+            facts_digest: Some([0; 32]),
             issued_at: WallMs(issued),
             expires_at: WallMs(expires),
             consumed_at: None,

@@ -6,6 +6,7 @@
 //! [`conn::Connection`] is the per-connection state machine in front of the service:
 //! handshake, envelope rules, role checks and request ids in flight.
 
+pub mod approval;
 pub mod auth;
 pub mod caller;
 pub mod config;
@@ -27,5 +28,6 @@ pub use methods::adopt::{AdoptCheck, AdoptView};
 pub use methods::offline::{
     LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
 };
+pub use methods::open::Openable;
 pub use methods::status::{DriverStatus, OwnerStatus, Ownership};
 pub use service::{Service, Store};

@@ -610,6 +610,15 @@ impl SqliteStore {
         Ok(self)
     }
 
+    /// Everything that `read` reads comes from one commit, also while a kernel writes.
+    pub fn at_one_commit<T>(&self, read: impl FnOnce() -> T) -> Result<T, StoreError> {
+        let run = |sql| self.conn.execute_batch(sql).map_err(|e| sql_err(&e));
+        run("BEGIN")?;
+        let done = read();
+        run("COMMIT")?;
+        Ok(done)
+    }
+
     fn unchecked(
         dir: &Path,
         faults: Arc<dyn FaultInjector>,

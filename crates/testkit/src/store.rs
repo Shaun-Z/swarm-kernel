@@ -3271,6 +3271,24 @@ impl CredentialStore for MemoryStore {
         })
     }
 
+    fn live_credentials(
+        &self,
+        swarm: &SwarmId,
+        session: &SessionId,
+    ) -> Result<Vec<Credential>, StoreError> {
+        let mut live: Vec<Credential> = self
+            .read()?
+            .credentials
+            .values()
+            .filter(|(c, _)| {
+                c.state == CredentialState::Live && c.swarm == *swarm && c.session == *session
+            })
+            .map(|(c, _)| c.clone())
+            .collect();
+        live.sort_by_key(|c| c.credential_id);
+        Ok(live)
+    }
+
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError> {
         let mut due: Vec<Credential> = self
             .read()?

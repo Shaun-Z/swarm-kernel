@@ -81,9 +81,18 @@ impl Members {
 impl<S: Store> Service<S> {
     /// The members of `swarm`, or `None` without a committed policy.
     pub(crate) fn members(&mut self, swarm: &SwarmId) -> Result<Option<Members>, KernelError> {
-        let Some(policy) = self.policy(swarm)? else {
-            return Ok(None);
-        };
+        match self.policy(swarm)? {
+            Some(policy) => self.members_under(swarm, policy).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// As [`Self::members`], for the committed `policy` that the caller has read.
+    pub(crate) fn members_under(
+        &self,
+        swarm: &SwarmId,
+        policy: Arc<Policy>,
+    ) -> Result<Members, KernelError> {
         let kernel = self
             .store
             .authority(swarm)?
@@ -124,13 +133,13 @@ impl<S: Store> Service<S> {
                 },
             );
         }
-        Ok(Some(Members {
+        Ok(Members {
             policy,
             kernel,
             latest,
             entries,
             retired: BTreeMap::new(),
-        }))
+        })
     }
 
     /// The latest generation of one lineage member, terminated or not: one indexed

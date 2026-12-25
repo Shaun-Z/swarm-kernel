@@ -5,7 +5,7 @@ use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::binding::{SessionOwner, pull_only_binding_bytes};
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{Epoch, MemberId, SessionId};
+use swarm_kernel_core::ids::{Epoch, MemberId, SessionId, SwarmId};
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, IntentKind, IntentOrigin, IntentState, IntentUpsert, LifecycleWrite,
     LineageMember, LineageState, SettlementReason,
@@ -229,6 +229,42 @@ impl<S: Store> Service<S> {
     }
 }
 
+/// Whom [`Service::openable`] finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Openable {
+    Configured,
+    Generated { parent: MemberId },
+}
+
+impl<S: Store> Service<S> {
+    /// The member that a `session.open` for `member` would be for now, for `operator
+    /// approve`. `None`: the call would be refused.
+    pub fn openable(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<Openable>, KernelError> {
+        if let Some(policy) = self.committed_policy(swarm)?
+            && policy.member(member).is_some()
+        {
+            return Ok(Some(Openable::Configured));
+        }
+        let now = self.wall();
+        let live = self.latest_lineage(swarm, member)?;
+        let live = live.filter(|m| may_have_session(m, now));
+        Ok(live.map(|m| Openable::Generated { parent: m.parent }))
+    }
+}
+
+/// A lineage member that is `active`, or `admitted` before its admission deadline.
+fn may_have_session(m: &LineageMember, now: WallMs) -> bool {
+    match m.state {
+        LineageState::Active => true,
+        LineageState::Admitted => now.0 < m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS),
+        LineageState::Terminated => false,
+    }
+}
+
 /// SPEC §15.4 "Which members": a policy member (`None`), or a lineage member that is
 /// `active`, or `admitted` before its admission deadline.
 fn openable<'m>(
@@ -239,10 +275,7 @@ fn openable<'m>(
     if members.policy.member(member).is_some() {
         return Ok(None);
     }
-    let live = members.latest.get(member).filter(|m| match m.state {
-        LineageState::Active => true,
-        LineageState::Admitted => now.0 < m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS),
-        LineageState::Terminated => false,
-    });
+    let live = members.latest.get(member);
+    let live = live.filter(|m| may_have_session(m, now));
     live.map(Some).ok_or_else(|| refused(Reason::NotLive))
 }

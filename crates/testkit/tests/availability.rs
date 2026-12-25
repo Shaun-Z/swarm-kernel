@@ -1169,7 +1169,7 @@ mod tests {
             "op-r",
             json!({"action": "requeue", "accept_duplicate": true}),
         );
-        let f = granted(probing(), "delivery.resolve", &requeue);
+        let f = probing();
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -1179,7 +1179,7 @@ mod tests {
                 occupancy("idle", ALICE, "idle"),
                 lease("second"),
                 // Late evidence for the first one, and an Operator.
-                {"name": "requeue", "caller": "operator", "method": "delivery.resolve",
+                {"name": "requeue", "caller": "operator", "approve": "operator", "method": "delivery.resolve",
                     "params": requeue},
                 lease("second_still_open"),
                 handed_off("handoff", D4),

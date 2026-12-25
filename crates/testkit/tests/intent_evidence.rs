@@ -409,17 +409,14 @@ mod tests {
     fn a_retry_closes_the_old_lease() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
+        let f = fixture(json!([leased(I1, "archive", "uncertain")]));
         let old = [(I1, 1, "done")];
         run(
             "retry",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 evidence("e1", "w", "driver_a", &old),
                 list("pending"),
                 lease("lease", "w", "driver_a"),
@@ -740,16 +737,13 @@ mod tests {
     fn a_refusal_after_an_operator_retry_cleans_up_the_first_attempt() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([
+        let f = fixture(json!([
             intent(I1, "reset"),
             with(
                 intent(I2, "create"),
                 json!({"member_id": "bob", "depends_on": [I1]})
             )
         ]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
         let bind = json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I1,
             "binding": {"kind": "paseo", "agent_id": "agent-late"}, "operation_id": "op-late"});
         let cleaned = json!({"lease_epoch": 1, "outcome": {"kind": "done"},
@@ -762,7 +756,7 @@ mod tests {
                 lease("first", "w", "driver_a"),
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 lease("second", "w", "driver_a"),
                 refusal("refused", I1, 2),
                 step("late", "w", "driver_a", "session.bind", bind),
@@ -873,10 +867,7 @@ mod tests {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
         for by_report in [true, false] {
-            let mut f = fixture(json!([leased(I1, "reset", "uncertain")]));
-            f["grants"] = json!([{"operator": "operator", "kind": "operation",
-                "method": "intent.resolve", "operation_id": "op-retry",
-                "request": {"method": "intent.resolve", "params": retry}}]);
+            let f = fixture(json!([leased(I1, "reset", "uncertain")]));
             let refuse = |name: &str| {
                 if by_report {
                     refusal(name, I1, 2)
@@ -889,7 +880,7 @@ mod tests {
                 &f,
                 &json!([
                     attach("attach", "w", "driver_a", 1),
-                    {"name": "retry", "caller": "operator", "method": "intent.resolve",
+                    {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve",
                         "params": retry},
                     lease("lease", "w", "driver_a"),
                     with(refuse("failed"), json!({"fail_point": "store.lifecycle.commit"})),

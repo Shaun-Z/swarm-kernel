@@ -13,4 +13,5 @@ pub mod os;
 pub mod passphrase;
 pub mod prepare;
 pub mod reading;
+pub mod summary;
 pub mod terminal;

@@ -969,6 +969,19 @@ impl CredentialStore for SqliteStore {
         )
     }
 
+    fn live_credentials(
+        &self,
+        swarm: &SwarmId,
+        session: &SessionId,
+    ) -> Result<Vec<Credential>, StoreError> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM credentials
+             WHERE state = 'live' AND swarm_id = ?1 AND session_id = ?2 ORDER BY credential_id"
+        );
+        let args: [&dyn rusqlite::ToSql; 2] = [&swarm.to_string(), &session.to_string()];
+        self.list_of(swarm, "credential", &sql, &args, |r| Ok(decode(r)))
+    }
+
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError> {
         self.read(Of::All("credential"), |c| {
             // Every Swarm, also one that is no longer served: an expiry only removes power.

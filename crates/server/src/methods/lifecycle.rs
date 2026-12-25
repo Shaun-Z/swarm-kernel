@@ -288,6 +288,24 @@ struct LostRows {
     without_swarm: BTreeMap<MemberId, bool>,
 }
 
+/// The live generated members below the configured ones that `next` removes, deepest first. The operator named an adopted member in the policy: it stays, and
+/// the cascade does not go through it (SPEC §14.8).
+pub(crate) fn below_removed(members: &Members, next: &Policy) -> Vec<MemberId> {
+    let effective = members.effective();
+    let adopted = |id: &MemberId| next.member(id).is_some();
+    let mut found: BTreeMap<MemberId, u32> = BTreeMap::new();
+    for removed in members.policy.members().filter(|m| !adopted(&m.id)) {
+        for id in effective.descendants_not_through(&removed.id, adopted) {
+            let depth = effective.depth(&id).unwrap_or(0);
+            found.insert(id, depth);
+        }
+    }
+    let mut found: Vec<(MemberId, u32)> = found.into_iter().collect();
+    // By member ID already.
+    found.sort_by_key(|(_, depth)| std::cmp::Reverse(*depth));
+    found.into_iter().map(|(id, _)| id).collect()
+}
+
 impl<S: Store> Service<S> {
     pub(super) fn busy(&self) -> KernelError {
         KernelError::Busy {
@@ -1472,35 +1490,20 @@ impl<S: Store> Service<S> {
         let members = self.members(swarm)?;
         if let Some(members) = &members {
             self.removed_are_known(swarm, members, next)?;
-            let effective = members.effective();
-            let mut targets: Vec<(u32, MemberId)> = Vec::new();
-            for removed in members
-                .policy
-                .members()
-                .filter(|m| next.member(&m.id).is_none())
-            {
+            let removed = members.policy.members().map(|m| &m.id);
+            for id in removed.filter(|id| next.member(id).is_none()) {
                 write.availability.extend(self.availability_end(
                     swarm,
-                    &removed.id,
+                    id,
                     AvailableCause::Removed,
                 )?);
-                // The operator named an adopted member in the approved policy: it stays,
-                // and the cascade does not go through it (SPEC §14.8).
-                let adopted = |id: &MemberId| next.member(id).is_some();
-                for id in effective.descendants_not_through(&removed.id, adopted) {
-                    let depth = effective.depth(&id).unwrap_or(0);
-                    if !targets.iter().any(|(_, t)| *t == id) {
-                        targets.push((depth, id));
-                    }
-                }
             }
             // A lineage member whose ID the new policy adopts stays in the lineage
             // until terminated; it is shadowed by the policy member (§14.3). It ends
             // with that policy member (`end_adopted_generations`).
-            targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let targets: Vec<(MemberId, TerminationReason)> = targets
+            let targets: Vec<(MemberId, TerminationReason)> = below_removed(members, next)
                 .into_iter()
-                .map(|(_, id)| (id, TerminationReason::ParentRemoved))
+                .map(|id| (id, TerminationReason::ParentRemoved))
                 .collect();
             self.settle_terminations(
                 &mut write,
@@ -1535,7 +1538,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The live generation that the policy member `member` had before the policy adopted it.
-    pub(super) fn adopted(
+    pub(crate) fn adopted(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
@@ -1579,15 +1582,19 @@ impl<S: Store> Service<S> {
         if !again {
             return Ok(());
         }
-        match self.store.open_rows(swarm)? {
-            OpenRows::Sound => {}
-            OpenRows::Damaged(kind) => return Err(self.damaged(swarm, kind)),
-            OpenRows::WithoutSwarm(kind) => return Err(self.damaged_unnamed(kind)),
-        }
+        self.open_rows_are_sound(swarm)?;
         for p in self.store.pending_proposals(swarm)? {
             self.check_proposal(&p)?;
         }
         self.check_messages_of(swarm)
+    }
+
+    pub(crate) fn open_rows_are_sound(&self, swarm: &SwarmId) -> Result<(), KernelError> {
+        match self.store.open_rows(swarm)? {
+            OpenRows::Sound => Ok(()),
+            OpenRows::Damaged(kind) => Err(self.damaged(swarm, kind)),
+            OpenRows::WithoutSwarm(kind) => Err(self.damaged_unnamed(kind)),
+        }
     }
 
     /// Refuses to remove a configured member for whom no open session is found while the

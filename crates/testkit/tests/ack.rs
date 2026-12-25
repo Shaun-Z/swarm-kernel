@@ -619,20 +619,14 @@ mod tests {
             json!({"swarm_id": SWARM, "delivery_id": dlv(1), "action": action,
                 "operation_id": action})
         };
-        f["grants"] = ["abandon", "requeue"]
-            .iter()
-            .map(|a| {
-                json!({"operator": "operator", "kind": "operation", "method": "delivery.resolve",
-                    "swarm_id": SWARM, "operation_id": a,
-                    "request": {"method": "delivery.resolve", "params": resolve(a)}})
-            })
-            .collect();
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
         assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
         let d = stored(&h, 1);
         for action in ["abandon", "requeue"] {
-            let r = call(&mut h, "operator", "delivery.resolve", &resolve(action));
+            let p = resolve(action);
+            h.approve("operator", "delivery.resolve", &p).unwrap();
+            let r = call(&mut h, "operator", "delivery.resolve", &p);
             assert_eq!(r.code(), Some("conflict"), "{action}");
         }
         assert_eq!(stored(&h, 1), d);

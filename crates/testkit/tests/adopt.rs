@@ -951,6 +951,7 @@ mod tests {
                 swarm: Some(swarm()),
                 operation_id: Some(operation),
                 request_digest: Some(request_digest_bytes(method, fields).unwrap()),
+                facts_digest: Some(self.h.facts_digest(method, &json!(fields))),
                 issued_at: issued,
                 expires_at: WallMs(issued.0.saturating_add(300_000)),
                 consumed_at: None,

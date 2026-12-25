@@ -103,7 +103,7 @@ fn surely_none(c: &Connection) -> Result<(), StoreError> {
 }
 
 const GRANT_COLUMNS: &str = "grant_id, principal_id, node_id, instance_id, kind, method, swarm_id,
-    operation_id, request_digest, issued_at, expires_at, consumed_at";
+    operation_id, request_digest, issued_at, expires_at, consumed_at, facts_digest";
 
 type GrantRow = (
     Vec<u8>,
@@ -118,6 +118,7 @@ type GrantRow = (
     i64,
     i64,
     Option<i64>,
+    Option<Vec<u8>>,
 );
 
 fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
@@ -134,6 +135,7 @@ fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
         r.get(9)?,
         r.get(10)?,
         r.get(11)?,
+        r.get(12)?,
     ))
 }
 
@@ -142,14 +144,30 @@ fn digest(bytes: &[u8]) -> Result<[u8; 32], StoreError> {
 }
 
 fn grant(row: GrantRow) -> Result<Grant, StoreError> {
-    let (id, principal, node, instance, kind, method, swarm, op, request, issued, expires, used) =
-        row;
+    let (
+        id,
+        principal,
+        node,
+        instance,
+        kind,
+        method,
+        swarm,
+        op,
+        request,
+        issued,
+        expires,
+        used,
+        facts,
+    ) = row;
     let kind = GrantKind::parse(&kind).ok_or_else(corrupt)?;
     let request_digest = request.as_deref().map(digest).transpose()?;
+    let facts_digest = facts.as_deref().map(digest).transpose()?;
     // An operation grant is bound to one request; a read grant to one Swarm.
     let consistent = match kind {
-        GrantKind::Operation => request_digest.is_some(),
-        GrantKind::Read => swarm.is_some() && request_digest.is_none() && op.is_none(),
+        GrantKind::Operation => request_digest.is_some() && facts_digest.is_some(),
+        GrantKind::Read => {
+            swarm.is_some() && request_digest.is_none() && op.is_none() && facts_digest.is_none()
+        }
     };
     if !consistent {
         return Err(corrupt());
@@ -164,6 +182,7 @@ fn grant(row: GrantRow) -> Result<Grant, StoreError> {
         swarm: swarm.as_deref().map(parse).transpose()?,
         operation_id: op.as_deref().map(parse).transpose()?,
         request_digest,
+        facts_digest,
         issued_at: WallMs(uint(issued)?),
         expires_at: WallMs(uint(expires)?),
         consumed_at: used.map(uint).transpose()?.map(WallMs),
@@ -375,7 +394,7 @@ impl OperatorStore for SqliteStore {
                 tx.execute(
                     &format!(
                         "INSERT INTO operator_grants ({GRANT_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)"
                     ),
                     params![
                         &g.grant_id.as_bytes()[..],
@@ -389,6 +408,7 @@ impl OperatorStore for SqliteStore {
                         g.request_digest.as_ref().map(|d| d.to_vec()),
                         int(g.issued_at.0)?,
                         int(g.expires_at.0)?,
+                        g.facts_digest.as_ref().map(|d| d.to_vec()),
                     ],
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -524,7 +544,7 @@ impl SqliteStore {
         tx.execute(
             &format!(
                 "INSERT INTO operator_grants ({GRANT_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
             ),
             params![
                 &g.grant_id.as_bytes()[..],
@@ -539,6 +559,7 @@ impl SqliteStore {
                 int(g.issued_at.0)?,
                 int(g.expires_at.0)?,
                 g.consumed_at.map(|t| int(t.0)).transpose()?,
+                g.facts_digest.as_ref().map(|d| d.to_vec()),
             ],
         )
         .map_err(|e| sql_err(&e))?;

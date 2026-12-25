@@ -60,6 +60,10 @@ pub struct Secret {
 pub trait Terminal {
     /// Shows text on the terminal (never on stdout).
     fn show(&mut self, text: &str) -> Result<(), TerminalError>;
+    /// How many columns a row has, or `None` when the terminal does not say.
+    fn columns(&self) -> Option<u16> {
+        None
+    }
     /// Prompts and reads one line without echo.
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError>;
 }
@@ -177,6 +181,11 @@ impl Terminal for Tty {
         write_text(&self.file, text)
     }
 
+    fn columns(&self) -> Option<u16> {
+        let size = rustix::termios::tcgetwinsize(&self.file).ok()?;
+        (size.ws_col > 0).then_some(size.ws_col)
+    }
+
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
         use rustix::termios::{
             LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr,
@@ -254,6 +263,10 @@ impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> OnDemand<T, F> {
 impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> Terminal for OnDemand<T, F> {
     fn show(&mut self, text: &str) -> Result<(), TerminalError> {
         self.get()?.show(text)
+    }
+
+    fn columns(&self) -> Option<u16> {
+        self.term.as_ref()?.columns()
     }
 
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {

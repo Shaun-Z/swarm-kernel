@@ -2560,6 +2560,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An approval of an older kernel does not say what the human was shown, so it counts for
+    /// nothing after the upgrade. A new one for an operation always says it.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_keeps_no_approval() {
+        let grant = "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
+                         kind, method, request_digest, issued_at, expires_at)
+                     VALUES (zeroblob(32), 'op', 'n', 'i', 'operation', 'policy.commit',
+                         zeroblob(32), 1, 2)";
+        let dir = ledger_at("grants", 18, grant);
+        let store = serve(&dir).unwrap();
+        let left: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operator_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        let refused = store.conn.execute_batch(grant).unwrap_err().to_string();
+        assert!(refused.contains("facts_digest"), "{refused}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// What an older kernel left out is written out by the upgrade and reads as before.
     #[cfg(unix)]
     #[test]

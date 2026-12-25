@@ -1375,9 +1375,6 @@ mod tests {
             ("retry", resolve("op-r3", I1, "retry", Some(true))),
             ("abandon", resolve("op-r4", I2, "abandon", None)),
         ];
-        for (_, params) in &calls {
-            grant(&mut f, "intent.resolve", params);
-        }
         let mut steps = vec![
             attach(),
             lease("l"),
@@ -1391,7 +1388,7 @@ mod tests {
             json!({"name": "ttl", "tick": true, "advance_ms": 1}),
         ];
         for (name, params) in &calls {
-            steps.push(json!({"name": name, "caller": "operator", "method": "intent.resolve", "params": params}));
+            steps.push(json!({"name": name, "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": params}));
         }
         steps.extend([
             json!({"name": "list", "caller": "operator", "method": "intent.list",
@@ -1764,7 +1761,7 @@ mod tests {
     /// stays refused.
     #[test]
     fn a_member_id_reused_after_removal_binds_a_new_epoch() {
-        let mut f = fixture();
+        let f = fixture();
         let full = f["policy"].clone();
         let mut without = full.clone();
         without["members"]
@@ -1782,9 +1779,6 @@ mod tests {
             "publication": {"publication_digest": d("ee"), "replay_key": "rk-pub"}});
         let mut readd_busy = readd.clone();
         readd_busy["operation_id"] = json!("op-readd-busy");
-        grant(&mut f, "policy.commit", &remove);
-        grant(&mut f, "policy.commit", &readd_busy);
-        grant(&mut f, "policy.commit", &readd);
         let old_send = json!({"name": "old_epoch", "connection": "w", "caller": "driver_a",
             "method": "message.send",
             "params": {"swarm_id": SWARM, "from": {"session_id": ALICE, "epoch": 1}, "to": "lead",
@@ -1792,12 +1786,12 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                {"name": "remove", "caller": "operator", "method": "policy.commit", "params": remove},
+                {"name": "remove", "caller": "operator", "approve": "operator", "method": "policy.commit", "params": remove},
                 // While the archive is open the member is busy for a create.
-                {"name": "readd_busy", "caller": "operator", "method": "policy.commit", "params": readd_busy},
+                {"name": "readd_busy", "caller": "operator", "approve": "operator", "method": "policy.commit", "params": readd_busy},
                 lease("l1"),
                 report("archive_done", json!("l1.intents.0.intent_id"), 1, json!({"kind": "done"})),
-                {"name": "readd", "caller": "operator", "method": "policy.commit", "params": readd},
+                {"name": "readd", "caller": "operator", "approve": "operator", "method": "policy.commit", "params": readd},
                 lease("l2"),
                 report("pub_done", json!("l2.intents.0.intent_id"), 1, json!({"kind": "done"})),
                 lease("l3"),
@@ -1841,7 +1835,7 @@ mod tests {
     /// stays open for the owner. Bob, kept, still sends.
     #[test]
     fn a_member_id_reused_after_removal_does_not_inherit_the_old_session() {
-        let mut f = fixture();
+        let f = fixture();
         let full = f["policy"].clone();
         let mut without = full.clone();
         without["members"]
@@ -1854,8 +1848,6 @@ mod tests {
                 "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-a-alice"}]});
         let readd = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": d("de"),
             "policy": full, "operation_id": "op-readd", "plan": []});
-        grant(&mut f, "policy.commit", &remove);
-        grant(&mut f, "policy.commit", &readd);
         let send = |name: &str, from: &str, to: &str| {
             json!({"name": name, "connection": "w", "caller": "driver_a", "method": "message.send",
                 "params": {"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1}, "to": to,
@@ -1865,8 +1857,8 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                {"name": "remove", "caller": "operator", "method": "policy.commit", "params": remove},
-                {"name": "readd", "caller": "operator", "method": "policy.commit", "params": readd},
+                {"name": "remove", "caller": "operator", "approve": "operator", "method": "policy.commit", "params": remove},
+                {"name": "readd", "caller": "operator", "approve": "operator", "method": "policy.commit", "params": readd},
                 send("old_epoch", ALICE, "lead"),
                 send("kept", BOB, "lead")
             ]}),

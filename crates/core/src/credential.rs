@@ -225,6 +225,12 @@ pub trait CredentialStore {
         at: WallMs,
         audit: AuditEvent,
     ) -> Result<bool, StoreError>;
+    /// The live credentials of one session of `swarm`, by ID.
+    fn live_credentials(
+        &self,
+        swarm: &SwarmId,
+        session: &SessionId,
+    ) -> Result<Vec<Credential>, StoreError>;
     /// Live rows whose `expires_at` has passed at `now` (the expiry timer).
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError>;
     /// Deletes revoked or expired records older than `before`, and beyond

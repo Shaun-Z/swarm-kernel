@@ -149,18 +149,6 @@ fn requeue_params(op: &str, id: &str) -> Value {
         "accept_duplicate": true})
 }
 
-/// The fixture with the operator's grant for `params`.
-fn granted(mut f: Value, params: &Value) -> Value {
-    let grant = json!([{"operator": "operator", "kind": "operation",
-        "method": "delivery.resolve", "swarm_id": SWARM,
-        "operation_id": params.get("operation_id").cloned(),
-        "request": {"method": "delivery.resolve", "params": params}}]);
-    if let Some(map) = f.as_object_mut() {
-        map.insert("grants".to_owned(), grant);
-    }
-    f
-}
-
 fn domain(handle: &str) -> Value {
     json!({"driver_id": DRV_A, "kind": "paseo", "handle": handle})
 }
@@ -223,13 +211,13 @@ fn the_same_handle_keeps_the_domain() {
     ];
     steps.extend(rebind("w", OLD));
     steps.extend([
-        json!({"name": "requeue", "caller": "operator", "method": "delivery.resolve",
+        json!({"name": "requeue", "caller": "operator", "approve": "operator", "method": "delivery.resolve",
             "params": params}),
         lease("again", "w"),
     ]);
     run(
         "same handle",
-        json!({"fixture": granted(fixture(false), &params), "steps": steps}),
+        json!({"fixture": fixture(false), "steps": steps}),
         json!({
             "step_expectations": [
                 {"name": "bind", "result_fields": {"session.epoch": 2}},
@@ -256,10 +244,10 @@ fn a_requeue_outside_the_domain_is_owner_changed() {
     ];
     steps.extend(rebind("w", "h-2"));
     steps.push(json!({"name": "requeue", "caller": "operator",
-        "method": "delivery.resolve", "params": params}));
+        "approve": "operator", "method": "delivery.resolve", "params": params}));
     run(
         "requeue refused",
-        json!({"fixture": granted(fixture(false), &params), "steps": steps}),
+        json!({"fixture": fixture(false), "steps": steps}),
         json!({
             "step_expectations": [
                 {"name": "requeue", "error_code": "conflict", "error_reason": "owner_changed"}
@@ -293,7 +281,7 @@ fn an_open_lease_is_checked_when_it_ends() {
             steps.extend([
                 report("uncertain", "w", D1, 1, json!({"kind": "uncertain"})),
                 json!({"name": "requeue", "caller": "operator",
-                    "method": "delivery.resolve", "params": params}),
+                    "approve": "operator", "method": "delivery.resolve", "params": params}),
                 lease("lease_2", "w"),
             ]);
             epoch = 2;
@@ -326,7 +314,7 @@ fn an_open_lease_is_checked_when_it_ends() {
         };
         run(
             case,
-            json!({"fixture": granted(fixture(idempotent), &params), "steps": steps}),
+            json!({"fixture": fixture(idempotent), "steps": steps}),
             json!({
                 "step_expectations": [
                     {"name": "lease", "leases": [D1]},
@@ -671,7 +659,7 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
             lease("lease", "w"),
             report("uncertain", "w", D1, 1, json!({"kind": "uncertain"})),
             json!({"name": "requeue", "caller": "operator",
-                "method": "delivery.resolve", "params": params}),
+                "approve": "operator", "method": "delivery.resolve", "params": params}),
             lease("lease_2", "w"),
         ];
         steps.extend(rebind("w", "h-2"));
@@ -707,7 +695,7 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         };
         run(
             &format!("{case}, then a report"),
-            json!({"fixture": granted(fixture(false), &params), "steps": by_report}),
+            json!({"fixture": fixture(false), "steps": by_report}),
             json!({
                 "step_expectations": with(json!([
                     {"name": "check", "result_fields": {"messages.0.delivery.state": "uncertain"}},
@@ -732,7 +720,7 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         };
         run(
             &format!("{case}, then evidence"),
-            json!({"fixture": granted(fixture(false), &params), "steps": by_evidence}),
+            json!({"fixture": fixture(false), "steps": by_evidence}),
             json!({
                 "step_expectations": with(json!([
                     {"name": "other", "result": none},
@@ -744,7 +732,7 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         // The disposition itself, right after the exit.
         run(
             &format!("{case}, disposition"),
-            json!({"fixture": granted(fixture(false), &params), "steps": steps}),
+            json!({"fixture": fixture(false), "steps": steps}),
             json!({"step_expectations": base, "delivery_states": {D1: stranded}}),
         );
     }

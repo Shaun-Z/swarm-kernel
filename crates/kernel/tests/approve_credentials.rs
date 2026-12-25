@@ -4,13 +4,9 @@
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use serde_json::{Value, json};
-    use swarm_kernel::operator::{self, Kernel};
-    use swarm_kernel::terminal::{Secret, Terminal, TerminalError};
-    use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
-    use swarm_kernel_core::traits::{RandomError, RandomSource, WallMs};
+    use swarm_kernel::operator;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -71,7 +67,7 @@ mod tests {
 
     /// The facts between the fixed head and the digest.
     fn facts(h: &Harness<SqliteStore>, r: &operator::Request) -> Vec<String> {
-        let shown = operator::summary_of(h.service.store(), r).unwrap();
+        let shown = operator::summary_of(&h.service, r).unwrap();
         let mut lines: Vec<&str> = shown.lines().collect();
         let digest = lines.pop().unwrap();
         assert!(digest.starts_with("  request digest: sha256:"), "{digest}");
@@ -138,7 +134,7 @@ mod tests {
             facts(&h, &open("bob", Value::Null, json!({}))),
             [
                 &swarm(),
-                "  member_id:      \"bob\"",
+                "  member_id:      \"bob\" (configured member)",
                 "  session:        a new pull-only session",
                 "  replaces:       none",
                 "  credential:     none is issued",
@@ -154,7 +150,7 @@ mod tests {
             facts(&h, &r),
             [
                 &swarm(),
-                "  member_id:      \"alice\"",
+                "  member_id:      \"alice\" (configured member)",
                 "  session:        a new pull-only session",
                 &replaces,
                 "  ceiling:        follows the member's grants",
@@ -163,32 +159,11 @@ mod tests {
         );
     }
 
-    struct Closed(String);
-
-    impl Terminal for Closed {
-        fn show(&mut self, text: &str) -> Result<(), TerminalError> {
-            self.0.push_str(text);
-            Ok(())
-        }
-
-        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
-            panic!("asked for the passphrase")
-        }
-    }
-
-    struct Zero;
-
-    impl RandomSource for Zero {
-        fn fill(&self, buf: &mut [u8]) -> Result<(), RandomError> {
-            buf.fill(0);
-            Ok(())
-        }
-    }
-
-    /// What cannot be shown is not approved: nothing is asked, stored or written.
+    /// What cannot be shown is not approved: without an [`operator::Approval`] nothing is asked,
+    /// stored or written.
     #[test]
     fn a_request_that_points_to_nothing_is_not_approved() {
-        let mut h = harness();
+        let h = harness();
         let mut elsewhere = json!({"swarm_id": REGISTERED});
         let other = issue(ALICE, 2, elsewhere.clone());
         elsewhere["swarm_id"] = json!("swarm_2123456789ABCDEFGHJKMNPQRS");
@@ -212,24 +187,8 @@ mod tests {
             ),
             (open("bob", Value::Null, elsewhere), "does not have"),
         ] {
-            let mut t = Closed(String::new());
-            let e = operator::approve(
-                h.service.store_mut(),
-                &mut t,
-                &Zero,
-                &r,
-                Path::new("/receipt"),
-                300_000,
-                Kernel {
-                    node: NodeId::from_u128(5),
-                    instance: KernelInstanceId::from_u128(6),
-                },
-                WallMs(1_700_000_000_000),
-                &mut |_, _| panic!("wrote a receipt"),
-            )
-            .unwrap_err();
+            let e = operator::approval(&h.service, &r).unwrap_err();
             assert!(e.contains(why), "{e}: {:?}", r.params);
-            assert_eq!(t.0, "");
         }
     }
 }
