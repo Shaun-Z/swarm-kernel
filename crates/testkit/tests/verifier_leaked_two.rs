@@ -1093,16 +1093,17 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A switch to `kernel` retired `kid`. An earlier one may have brought it, of which nothing
-    /// is kept: without an answer that names it, its mail stays. An answer to `driver_a` ends
-    /// it all the same, and so does any other end without an answer.
+    /// The mail of a member that is over goes by who asked for the member. Neither the way in
+    /// which it ended nor a stored answer decides.
     #[test]
     fn a_retired_member_that_nobody_asked_for_keeps_its_mail() {
         for (by_a, answered, reason, ends) in [
             (false, false, "switch_retired", false),
-            (false, false, "stop_all", true),
+            (false, false, "stop_all", false),
             (false, true, "switch_retired", false),
             (true, true, "switch_retired", true),
+            (true, false, "switch_retired", true),
+            (true, false, "stop_all", true),
         ] {
             let mut h = harness::<SqliteStore>();
             let mut a = Driver::attached(&mut h, "driver_a", 1);

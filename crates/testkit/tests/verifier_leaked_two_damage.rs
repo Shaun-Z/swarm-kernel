@@ -277,7 +277,10 @@ mod tests {
             .collect();
         open(&file)
             .execute_batch(&format!(
-                "INSERT INTO policies ({}) SELECT {} FROM policies WHERE swarm_id = '{SWARM}'",
+                "INSERT INTO policies ({}) SELECT {} FROM policies WHERE swarm_id = '{SWARM}';
+                 DELETE FROM used_members WHERE swarm_id = '{SWARM2}';
+                 INSERT INTO used_members (swarm_id, member_id, asked_by)
+                 SELECT '{SWARM2}', member_id, asked_by FROM used_members",
                 columns.join(", "),
                 taken.join(", ")
             ))
@@ -1206,7 +1209,7 @@ mod tests {
     }
 
     /// Two drivers spawned the same member ID in the same millisecond, each in its own Swarm.
-    /// The answer to one says nothing about the other, also when its `create` is gone.
+    /// What is known of one says nothing about the other, also when its `create` is gone.
     #[test]
     fn the_same_member_of_another_swarm_spares_nobody() {
         for (own, other) in [(0, 1), (1, 0)] {
@@ -1229,17 +1232,13 @@ mod tests {
                 rotate(w.h.service.store().dir().unwrap()).unwrap();
                 let mut want = ["admitted"; 2];
                 want[own] = "terminated";
-                if gone == Some(other) {
-                    // Nothing says whose it is, and nothing can start it any more.
-                    want[other] = "terminated";
-                }
                 assert_eq!(states(&file, "twin"), want, "gone {gone:?}");
             }
         }
     }
 
     /// A generated member that a switch brought and that has no session yet is nobody's
-    /// spawn. Only the last switch counts, and only for its own time and Swarm.
+    /// spawn. The list of its ID says so, and no switch, answer or time does.
     #[test]
     fn a_member_that_a_switch_brought_stays() {
         let digest = format!("sha256:{}", "aa".repeat(32));
@@ -1254,65 +1253,72 @@ mod tests {
             .to_string()
         };
         let committed = i64::try_from(NOW).unwrap();
-        for (name, switches, stays) in [
-            ("none", vec![], false),
-            ("this one", vec![(0, "guest", committed)], true),
-            ("another member", vec![(0, "other", committed)], false),
-            ("another time", vec![(0, "guest", committed - 1)], false),
-            ("another Swarm", vec![(1, "guest", committed)], false),
-            (
-                "a later one without it",
-                vec![(0, "guest", committed), (0, "other", committed)],
-                false,
-            ),
-            (
-                "a later one that cannot be read",
-                vec![(0, "guest", committed), (0, "", committed)],
-                false,
-            ),
+        for (list, stays) in [
+            (Some("[]".to_owned()), true),
+            (Some(format!("[\"{DRV_B}\"]")), true),
+            (Some(format!("[\"{DRV_A}\"]")), false),
+            (Some(format!("[\"{DRV_A}\",\"{DRV_B}\"]")), false),
+            (Some("[".to_owned()), false),
+            (None, false),
         ] {
-            let h = world();
-            let file = file_of(&h);
-            let db = open(&file);
-            // As `a-direct` stands, but nobody asked for it.
-            let columns = texts(&db, "SELECT name FROM pragma_table_info('lineage')");
-            let taken: Vec<String> = columns
-                .iter()
-                .map(|c| {
-                    if c == "member_id" {
-                        "'guest'".to_owned()
+            for (name, switches) in [
+                ("no switch", vec![]),
+                ("this one", vec![(0, "guest", committed)]),
+                ("another member", vec![(0, "other", committed)]),
+                ("another time", vec![(0, "guest", committed - 1)]),
+                ("another Swarm", vec![(1, "guest", committed)]),
+                (
+                    "a later one that cannot be read",
+                    vec![(0, "guest", committed), (0, "", committed)],
+                ),
+            ] {
+                let h = world();
+                let file = file_of(&h);
+                let db = open(&file);
+                // As `a-direct` stands.
+                let columns = texts(&db, "SELECT name FROM pragma_table_info('lineage')");
+                let taken: Vec<String> = columns
+                    .iter()
+                    .map(|c| {
+                        if c == "member_id" {
+                            "'guest'".to_owned()
+                        } else {
+                            c.clone()
+                        }
+                    })
+                    .collect();
+                let sql = format!(
+                    "INSERT INTO lineage ({}) SELECT {} FROM lineage
+                     WHERE member_id = 'a-direct' AND swarm_id = '{SWARM}'",
+                    columns.join(", "),
+                    taken.join(", ")
+                );
+                assert_eq!(db.execute(&sql, []), Ok(1));
+                let sql = "INSERT INTO used_members (swarm_id, member_id, asked_by)
+                    VALUES (?1, 'guest', ?2)";
+                assert_eq!(db.execute(sql, rusqlite::params![SWARM, list]), Ok(1));
+                db.execute("DELETE FROM swarm_transitions", []).unwrap();
+                for (n, (swarm, import, at)) in switches.iter().enumerate() {
+                    let params = if import.is_empty() {
+                        "{".to_owned()
                     } else {
-                        c.clone()
-                    }
-                })
-                .collect();
-            let sql = format!(
-                "INSERT INTO lineage ({}) SELECT {} FROM lineage
-                 WHERE member_id = 'a-direct' AND swarm_id = '{SWARM}'",
-                columns.join(", "),
-                taken.join(", ")
-            );
-            assert_eq!(db.execute(&sql, []), Ok(1));
-            db.execute("DELETE FROM swarm_transitions", []).unwrap();
-            for (n, (swarm, import, at)) in switches.iter().enumerate() {
-                let params = if import.is_empty() {
-                    "{".to_owned()
-                } else {
-                    begin(import)
-                };
-                let sql = "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
-                        from_authority, to_authority, phase, started_at, drain_deadline,
-                        committed_at, begin_params, mode_revision)
-                    VALUES (?1, ?2, 'op', 'native', 'kernel', 'committed', 1, 1, ?3, ?4, ?5)";
-                let n = i64::try_from(n).unwrap();
-                let id = format!("trn_{n}123456789ABCDEFGHJKMNPQRS");
-                let values = rusqlite::params![id, SWARMS[*swarm], at, params.into_bytes(), n + 1];
-                assert_eq!(db.execute(sql, values), Ok(1));
+                        begin(import)
+                    };
+                    let sql = "INSERT INTO swarm_transitions (transition_id, swarm_id,
+                            operation_id, from_authority, to_authority, phase, started_at,
+                            drain_deadline, committed_at, begin_params, mode_revision)
+                        VALUES (?1, ?2, 'op', 'native', 'kernel', 'committed', 1, 1, ?3, ?4, ?5)";
+                    let n = i64::try_from(n).unwrap();
+                    let id = format!("trn_{n}123456789ABCDEFGHJKMNPQRS");
+                    let values =
+                        rusqlite::params![id, SWARMS[*swarm], at, params.into_bytes(), n + 1];
+                    assert_eq!(db.execute(sql, values), Ok(1));
+                }
+                drop(db);
+                rotate(h.service.store().dir().unwrap()).unwrap();
+                let want = if stays { "admitted" } else { "terminated" };
+                assert_eq!(states(&file, "guest"), [want], "{name} {list:?}");
             }
-            drop(db);
-            rotate(h.service.store().dir().unwrap()).unwrap();
-            let want = if stays { "admitted" } else { "terminated" };
-            assert_eq!(states(&file, "guest"), [want], "{name}");
         }
     }
 

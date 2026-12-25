@@ -1212,6 +1212,23 @@ mod tests {
         assert!(found > 100, "{found} of {}", cases.len());
     }
 
+    /// The row of a used ID or a proposal without who asked, and who that is.
+    fn asked(row: &str) -> Option<(String, Option<String>)> {
+        let at = if row.starts_with("used_members ") {
+            // Swarm and name before it, `restored` after it.
+            3
+        } else if row.starts_with("proposals ") {
+            row.split(' ').count().checked_sub(1)?
+        } else {
+            return None;
+        };
+        let mut parts: Vec<&str> = row.split(' ').collect();
+        let list = parts.get(at).copied()?;
+        let list = (list != "NULL").then(|| list.to_owned());
+        parts.remove(at);
+        Some((parts.join(" "), list))
+    }
+
     impl World {
         /// A start as `serve` does it, without a request.
         fn started(self) -> Self {
@@ -1301,6 +1318,8 @@ mod tests {
 
     /// Whatever the upgrade deletes or rewrites, a damaged row does not decide it for good: after
     /// the repair and a start the ledger is the one of an upgrade without damage (SPEC §15.11).
+    /// Only who asked for a member or a proposal can be lost: beside damage the upgrade proves
+    /// less, and nobody can say it later. It is never somebody else, and never more.
     /// Any cell of the tables that say what a Swarm is; `VERIFIER_PART=n/of` chooses the cells.
     #[test]
     fn an_upgrade_beside_damage_is_the_same_after_the_repair() {
@@ -1389,7 +1408,33 @@ mod tests {
             if !w.all_served() {
                 return (true, Some("not served after the repair".to_owned()));
             }
-            let (now, then) = (w.sorted(), &sound[usize::from(*written == V18)]);
+            let then = &sound[usize::from(*written == V18)];
+            let mut now = w.sorted();
+            for row in &mut now {
+                // Without its list the row is the one of the sound ledger without its list.
+                if !then.contains(row)
+                    && let Some((unsaid, None)) = asked(row)
+                    && let Some(was) = then
+                        .iter()
+                        .find(|t| asked(t).is_some_and(|(t, list)| t == unsaid && list.is_some()))
+                {
+                    row.clone_from(was);
+                }
+            }
+            // A `cleanup` whose Swarm could not be read at the upgrade: nobody could say whose it
+            // was, so in a registered Swarm it counts as the extension's (schema 21).
+            if *table == "intents" && column == "swarm_id" {
+                for row in &mut now {
+                    let as_sound = row.replacen(" 'placement' ", " 'terminate' ", 1);
+                    if row.contains(" 'cleanup' ")
+                        && !then.contains(row)
+                        && then.contains(&as_sound)
+                    {
+                        *row = as_sound;
+                    }
+                }
+            }
+            now.sort();
             let of = |a: &[String], b: &[String]| -> Vec<String> {
                 let not = a.iter().filter(|r| !b.contains(r));
                 not.map(|r| r.chars().take(150).collect()).collect()
