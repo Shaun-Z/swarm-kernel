@@ -2281,6 +2281,21 @@ mod tests {
         }
     }
 
+    /// W1: a `cleanup` is there because a driver may have left something. Its pin says where,
+    /// also before anybody has leased it (SPEC §15.8).
+    #[test]
+    fn vc_an_abandoned_cleanup_is_shown_with_its_domain() {
+        let mut w = World::new();
+        w.spawn("alice", "kid");
+        w.lease("create", "kid");
+        w.end("kid");
+        let p = json!({"intent_id": w.intent_of("cleanup"), "action": "abandon",
+            "operation_id": w.op()});
+        let seen = w.approved("intent.resolve", &p);
+        assert!(!seen.contains("no driver has acted on it"), "{seen}");
+        assert!(seen.contains(DRV), "{seen}");
+    }
+
     // ------------------------------------- the ordinary work of drivers and agents (#1013)
 
     impl World {
@@ -2579,7 +2594,7 @@ mod tests {
             [id],
             "{case}"
         );
-        assert!(seen.contains("until the call"), "{case}: {seen}");
+        assert!(seen.contains("still finish it"), "{case}: {seen}");
         assert_eq!(w.grants(), "0", "{case}");
     }
 
