@@ -861,6 +861,11 @@ mod tests {
 
         /// A `kernel` Swarm with a session of every member and `intents`.
         fn seeded(intents: &[Value]) -> Self {
+            Self::seeded_with(intents, &json!({}))
+        }
+
+        /// `extra`: further fields of the fixture.
+        fn seeded_with(intents: &[Value], extra: &Value) -> Self {
             let sessions: Vec<Value> = MEMBERS
                 .iter()
                 .map(|m| {
@@ -875,10 +880,13 @@ mod tests {
                     "prompt_digest": digest("cc")})
                 })
                 .collect();
-            Self::of(&json!({"sessions": sessions, "intents": intents,
+            let mut fixture = json!({"sessions": sessions, "intents": intents,
                 "launches": launches,
                 "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
-                    "mode_revision": 1}}}))
+                    "mode_revision": 1}}});
+            let extra = extra.as_object().unwrap().clone();
+            fixture.as_object_mut().unwrap().extend(extra);
+            Self::of(&fixture)
         }
 
         /// `rob` has open intents: a hidden `rebind`, or a `reset` of the core.
@@ -1016,6 +1024,9 @@ mod tests {
         let approve = w.proposed("rk-late");
 
         let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        // `done` checks that nothing names the open transition.
+        assert!(w.record()["transition"].is_object());
+        w.done("operator", "swarm.status", &json!({"swarm_id": ON}));
         let kid = w.kid("kid2", "p2", "rk-kid2");
         let message = json!({"swarm_id": ON, "from": w.session("lead"), "to": "alice",
             "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "late"});
@@ -1214,6 +1225,23 @@ mod tests {
             }
         }
         assert_eq!(w.h.service.store().all_intents(&w.h.swarm).unwrap(), before);
+
+        // An operator without a passphrase: the Swarm of the intent decides about the
+        // approval, and only an intent that the caller sees names one.
+        let mut open = World::<S>::seeded_with(
+            &[invisible("move", "rebind", json!({}))],
+            &json!({"passphrases": []}),
+        );
+        open.approve = false;
+        let [hidden, unknown] = ["move", "never"].map(|id| {
+            let id = intent_id(id);
+            let p = json!({"intent_id": id, "action": "abandon", "operation_id": "op-end"});
+            let r = open.call("operator", "intent.resolve", &p);
+            (reason(&r).to_owned(), r.to_string().replace(&id, "ID"))
+        });
+        assert_eq!(hidden.0, "not_found");
+        assert_eq!(hidden, unknown);
+
         // The approval of the refused call is still open, and works with the echo.
         let p = json!({"intent_id": ids[0], "action": "abandon", "operation_id": "op-end"});
         let c = w.who("operator", true);
