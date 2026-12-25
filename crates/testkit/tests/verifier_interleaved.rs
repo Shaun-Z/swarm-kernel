@@ -17,7 +17,7 @@ mod tests {
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
-    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -111,12 +111,12 @@ mod tests {
             &[("agent_id", "driver.lease")],
         ),
         (
-            "no other driver gets the member's deliveries",
+            "No other driver gets the member's deliveries",
             &[MoveByAnother],
             &[("leases", "driver.lease")],
         ),
         (
-            "no other driver gets the member's deliveries or its `reset`",
+            "No other driver gets the member's deliveries or its `reset`",
             &[MoveByAnother],
             &[("missing reset", "driver.intents")],
         ),
@@ -785,7 +785,7 @@ mod tests {
             self.begin(&json!({"to": "native", "native_mode": "off"}))
         }
 
-        fn back_to_kernel(&mut self, import: &[&str]) {
+        fn back_to_kernel(&mut self, import: &[&str], driver: &str) {
             let now = self.ext("operator", "policy.get", &on())["policy"].clone();
             let mut members: Vec<Value> = now["members"].as_array().unwrap().clone();
             let mut all: Vec<Value> = members.iter().map(|m| m["member_id"].clone()).collect();
@@ -807,12 +807,12 @@ mod tests {
             let id = self.begin(&json!({"to": "kernel", "import": import,
                 "manifest_digest": manifest_digest(std::iter::empty()).unwrap().as_str(),
                 "manifest_count": 0, "parentless_generated": [], "confirmed_differences": [],
-                "placement": {"project_ref": "p", "workspace_ref": "w"}, "drivers": [DRV],
+                "placement": {"project_ref": "p", "workspace_ref": "w"}, "drivers": [driver],
                 "resulting_policy_digest": wire.digest().unwrap().as_str(), "last_native_seq": 99}));
             let bindings: Vec<Value> = all
                 .iter()
                 .map(|m| {
-                    json!({"member_id": m, "driver_id": DRV,
+                    json!({"member_id": m, "driver_id": driver,
                         "binding": {"kind": "paseo", "agent_id": m}})
                 })
                 .collect();
@@ -861,7 +861,7 @@ mod tests {
                         let p = json!({"transition_id": id, "operation_id": "op-away"});
                         self.ext("operator", "paseo.swarm.mode.commit", &p);
                         let import: &[&str] = if step == AwayAndBack { &[] } else { &["kid"] };
-                        self.back_to_kernel(import);
+                        self.back_to_kernel(import, DRV);
                     }
                     self.attach("driver", false, 70);
                 }
@@ -1428,10 +1428,7 @@ mod tests {
     /// Every core method whose params have an `operation_id`.
     fn with_operation_id() -> BTreeSet<String> {
         let mut all = BTreeSet::new();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/schema");
-        for file in std::fs::read_dir(dir).unwrap() {
-            let schema: Value =
-                serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        for schema in schemas() {
             for (k, v) in schema["$defs"].as_object().into_iter().flatten() {
                 let name = k.split_once(".params").map(|(n, _)| n.to_owned());
                 let named = v["properties"].get("operation_id").is_some();
@@ -1445,6 +1442,288 @@ mod tests {
     /// On the memory store at every position. SQLite takes ten times as long, and gets some.
     fn some_positions(at: usize) -> bool {
         matches!(at, 4 | 7 | 9 | 13)
+    }
+
+    /// How a member gets another session.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Moved {
+        /// A hidden `rebind`, done by the driver of the old session or by another one.
+        Rebind,
+        RebindByAnother,
+        /// A switch away and back whose commit names another driver.
+        SwitchToAnother,
+    }
+
+    /// Every call with which a driver acts for a session, with the current one of `member`.
+    fn acts<S: FixtureStore>(w: &World<S>, member: &str) -> Vec<(&'static str, Value)> {
+        let s = w.session(member);
+        let to = if member == "lead" { "alice" } else { "lead" };
+        // `lead` sent it to `rob`, so both have it in their history.
+        let message = w.delivery(0)["message"]["message_id"].clone();
+        vec![
+            (
+                "message.send",
+                json!({"swarm_id": SWARM, "from": s, "to": to, "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": "k-act"}),
+            ),
+            ("message.get", json!({"message_id": message, "viewer": s})),
+            ("message.list", json!({"swarm_id": SWARM, "viewer": s})),
+            (
+                "member.spawn",
+                json!({"swarm_id": SWARM, "parent": s, "member_id": "new",
+                "provider": "p2", "grants": [], "request_digest": digest("aa"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": "rk-new", "operation_id": "op-act"}),
+            ),
+            (
+                "member.terminate",
+                json!({"swarm_id": SWARM, "scope": "one", "actor": s,
+                "target_member_id": "kid", "operation_id": "op-act"}),
+            ),
+            (
+                "capability.check",
+                json!({"swarm_id": SWARM, "actor": s, "scope": to,
+                "capability": "team.message", "purpose": "other"}),
+            ),
+            (
+                "driver.availability",
+                json!({"swarm_id": SWARM, "session": s, "report_id": "r",
+                "state": "unavailable", "reason": "usage_limit", "retry_after_ms": 60_000}),
+            ),
+            (
+                "driver.occupancy",
+                json!({"sessions": [{"session": s, "state": "running"}]}),
+            ),
+            (
+                "driver.reconcile",
+                json!({"sessions": [{"session": s, "state": "running"}],
+                "deliveries": []}),
+            ),
+            (
+                "session.credential.issue",
+                json!({"swarm_id": SWARM, "session": s}),
+            ),
+            (
+                "session.credential.revoke",
+                json!({"swarm_id": SWARM, "session": s}),
+            ),
+            (
+                "session.end",
+                json!({"swarm_id": SWARM, "session": s, "reason": "exited",
+                "operation_id": "op-act"}),
+            ),
+            (
+                "driver.detach",
+                json!({"swarm_id": SWARM, "end_sessions": true,
+                "operation_id": "op-act"}),
+            ),
+        ]
+    }
+
+    /// Two worlds with a member `kid`, both drivers attached, and a credential of `member` from
+    /// before. In the second one `member` has got another session.
+    fn moved<S: FixtureStore>(how: Moved, member: &str) -> [(World<S>, Caller); 2] {
+        [false, true].map(|hidden| {
+            let mut w = World::<S>::new();
+            for n in 0..=3 {
+                w.script(n);
+            }
+            w.work("driver", false);
+            w.bind("rk-kid", "kid");
+            let p = json!({"swarm_id": SWARM, "session": w.session(member)});
+            let old = w.ext("driver", "session.credential.issue", &p)["credential_id"].clone();
+            let swarm = SWARM.parse().unwrap();
+            let old = Caller::session(old.as_str().unwrap().parse().unwrap(), swarm);
+            let old = old.on(ConnectionId(2)).at(Version::V0_3);
+            let by = if how == Moved::Rebind {
+                "driver"
+            } else {
+                "driver2"
+            };
+            if how == Moved::SwitchToAnother {
+                let id = hidden.then(|| w.begin_native());
+                w.wait(700_000);
+                if let Some(id) = id {
+                    let p = json!({"transition_id": id, "operation_id": "op-away"});
+                    w.ext("operator", "paseo.swarm.mode.commit", &p);
+                    w.back_to_kernel(&["kid"], DRV2);
+                }
+            } else {
+                w.attach(by, true, 50);
+                if hidden {
+                    let of = w.ext("operator", "paseo.swarm.mode.get", &on())["record"].clone();
+                    let p = json!({"swarm_id": SWARM, "operation_id": "op-move",
+                        "expected_placement_revision": of["placement_revision"],
+                        "placement": {"project_ref": "proj-9", "workspace_ref": "w"},
+                        "rebind": [{"member_id": member, "expected_session": w.session(member),
+                            "replay_key": "rk-hidden-move"}]});
+                    w.ext("operator", "paseo.placement.change", &p);
+                    let i = w.work(by, true)[0].clone();
+                    let p = json!({"swarm_id": SWARM, "member_id": member,
+                        "operation_id": "op-moved", "intent_id": i["intent_id"],
+                        "binding": {"kind": "paseo", "agent_id": "moved"}});
+                    w.ext(by, "session.bind", &p);
+                }
+            }
+            w.attach("driver", false, 60);
+            w.attach("driver2", false, 60);
+            (w, old)
+        })
+    }
+
+    /// Who may act for the session of a member after it got another one. Each call is made in
+    /// worlds of its own. Those that the former driver loses are the places of `not_found`.
+    fn acts_for_a_session<S: FixtureStore>(how: Moved, members: &[&str]) {
+        let spec = spec();
+        let places: BTreeSet<String> = table(&spec)
+            .into_iter()
+            .filter_map(|(name, place)| (name == "not_found").then_some(place))
+            .collect();
+        for sentence in [
+            "the credentials of the old one stop working",
+            "The new session belongs to the driver that completed the `rebind`, as a session that \
+             a switch binds belongs to the driver that the commit names",
+            "a call that names it gets `not_found`, `driver.reconcile` lists it in \
+             `stale_sessions`, and `driver.occupancy` and `driver.detach` pass over it",
+        ] {
+            assert!(spec.contains(sentence), "not in SPEC §15.12: {sentence}");
+        }
+        let (mut lost, mut named) = (BTreeSet::new(), BTreeSet::new());
+        for member in members {
+            let [(twin, _), _] = moved::<S>(how, member);
+            for (n, (method, p)) in acts(&twin, member).into_iter().enumerate() {
+                if p.to_string()
+                    .contains(twin.session(member)["session_id"].as_str().unwrap())
+                {
+                    named.insert(method.to_owned());
+                }
+                for who in ["driver", "driver2"] {
+                    let [(mut a, old_a), (mut b, old_b)] = moved::<S>(how, member);
+                    if n == 0 && who == "driver" {
+                        let info = |w: &mut World<S>, c: &Caller| {
+                            w.h.call(c, "session.info", &json!({})).result.is_ok()
+                        };
+                        assert!(info(&mut a, &old_a));
+                        assert!(!info(&mut b, &old_b), "{how:?}: the old credential works");
+                    }
+                    let before = (occupied(&mut a), occupied(&mut b));
+                    let x = a.say(who, method, &acts(&a, member)[n].1);
+                    let y = b.say(who, method, &acts(&b, member)[n].1);
+                    let case = format!("{how:?} {member} {who} {method}: {x} | {y}");
+                    // The driver of the session in the first world, and in the second one.
+                    let owner = if how == Moved::Rebind {
+                        "driver"
+                    } else {
+                        "driver2"
+                    };
+                    let (was, is) = (who == "driver", who == owner);
+                    let of = |v: &Value, m: &str| {
+                        let all = v["result"]["ended_sessions"].as_array().unwrap();
+                        all.iter().any(|e| e["member_id"] == m)
+                    };
+                    match method {
+                        "driver.occupancy" => {
+                            assert_eq!(x, json!({"result": {}}), "{case}");
+                            assert_eq!(y, x, "{case}");
+                            // Nothing else of the pool of `lead` is in use.
+                            let more = |w: &mut World<S>, before: u64| occupied(w) > before;
+                            let counts = (more(&mut a, before.0), more(&mut b, before.1));
+                            assert!(
+                                *member == "rob" || counts == (was, is),
+                                "{case}: {counts:?}"
+                            );
+                        }
+                        "driver.detach" => {
+                            assert_eq!((of(&x, member), of(&y, member)), (was, is), "{case}");
+                        }
+                        "driver.reconcile" => {
+                            let stale = |v: &Value| {
+                                !v["result"]["stale_sessions"].as_array().unwrap().is_empty()
+                            };
+                            assert_eq!((stale(&x), stale(&y)), (!was, !is), "{case}");
+                        }
+                        _ => {
+                            // `rob` may not spawn or terminate, whoever asks for him.
+                            let none = Some("not_found");
+                            let (x, y) = (reason(&x), reason(&y));
+                            assert_eq!(x == none, !was, "{case}");
+                            assert_eq!(y == none, !is, "{case}");
+                            if was && is {
+                                assert_eq!(x, y, "{case}");
+                            }
+                            if x.is_none() && y == none {
+                                lost.insert(method.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let expected = if how == Moved::Rebind {
+            BTreeSet::new()
+        } else {
+            places
+        };
+        assert_eq!(lost, expected, "{how:?}: the places of `not_found`");
+        // An operator's: these do not act for a session, whoever owns it.
+        named.extend(
+            [
+                "member.reset",
+                "policy.commit",
+                "session.open",
+                "swarm.create",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(named, with_a_session());
+    }
+
+    /// How many members of the pool of `lead` a driver has reported as at work.
+    fn occupied<S: FixtureStore>(w: &mut World<S>) -> u64 {
+        let all = w.say("operator", "swarm.status", &on());
+        let mut pools = all["result"]["providers"].as_array().unwrap().iter();
+        let of = pools.find(|p| p["provider"] == "p1").unwrap();
+        of["occupied"].as_u64().unwrap()
+    }
+
+    /// Every core method whose params name a session.
+    fn with_a_session() -> BTreeSet<String> {
+        fn names(v: &Value, all: &BTreeMap<String, Value>, seen: &mut BTreeSet<String>) -> bool {
+            match v {
+                Value::Object(o) => o.iter().any(|(k, v)| {
+                    let Some(of) = v.as_str().filter(|_| k == "$ref") else {
+                        return names(v, all, seen);
+                    };
+                    let of = of.rsplit('/').next().unwrap().to_owned();
+                    let next = all.get(&of);
+                    of == "session_ref"
+                        || seen.insert(of) && next.is_some_and(|v| names(v, all, seen))
+                }),
+                Value::Array(a) => a.iter().any(|v| names(v, all, seen)),
+                _ => false,
+            }
+        }
+        let mut all = BTreeMap::new();
+        for schema in schemas() {
+            for (k, v) in schema["$defs"].as_object().into_iter().flatten() {
+                all.insert(k.clone(), v.clone());
+            }
+        }
+        let params = all
+            .iter()
+            .filter(|(k, _)| k.contains(".params") && !k.starts_with("paseo."));
+        let params = params.filter(|(_, v)| names(v, &all, &mut BTreeSet::new()));
+        params
+            .map(|(k, _)| k.split_once(".params").unwrap().0.to_owned())
+            .collect()
+    }
+
+    fn schemas() -> Vec<Value> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/schema");
+        let files = std::fs::read_dir(dir).unwrap();
+        files
+            .map(|f| serde_json::from_slice(&std::fs::read(f.unwrap().path()).unwrap()).unwrap())
+            .collect()
     }
 
     macro_rules! each_step {
@@ -1488,6 +1767,51 @@ mod tests {
         #[test]
         fn sqlite() {
             super::used_on_hidden_work::<super::SqliteStore>();
+        }
+    }
+
+    mod acts_after_a_rebind {
+        #[test]
+        fn memory() {
+            super::acts_for_a_session::<super::MemoryStore>(super::Moved::Rebind, &["rob", "lead"]);
+        }
+        #[test]
+        fn sqlite() {
+            super::acts_for_a_session::<super::SqliteStore>(super::Moved::Rebind, &["lead"]);
+        }
+    }
+
+    mod acts_after_a_rebind_by_another {
+        #[test]
+        fn memory() {
+            super::acts_for_a_session::<super::MemoryStore>(
+                super::Moved::RebindByAnother,
+                &["rob", "lead"],
+            );
+        }
+        #[test]
+        fn sqlite() {
+            super::acts_for_a_session::<super::SqliteStore>(
+                super::Moved::RebindByAnother,
+                &["lead"],
+            );
+        }
+    }
+
+    mod acts_after_a_switch_to_another {
+        #[test]
+        fn memory() {
+            super::acts_for_a_session::<super::MemoryStore>(
+                super::Moved::SwitchToAnother,
+                &["rob", "lead"],
+            );
+        }
+        #[test]
+        fn sqlite() {
+            super::acts_for_a_session::<super::SqliteStore>(
+                super::Moved::SwitchToAnother,
+                &["lead"],
+            );
         }
     }
 }
