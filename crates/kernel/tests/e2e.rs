@@ -234,6 +234,7 @@ mod tests {
                 "capabilities": match (role, version) {
                     ("driver", "0.3") => json!(["ack", "lifecycle"]),
                     ("driver", _) => json!(["ack"]),
+                    ("operator" | "observer", "0.3") => json!(["ext.paseo"]),
                     _ => json!([]),
                 },
                 "client_nonce": b64::encode(&[7u8; 32])});
@@ -353,10 +354,10 @@ mod tests {
     fn setup(home: &Home) -> Setup {
         let (op_id, op_token) = home.principal("operator", None);
         let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
-        let mut op = Client::connect(home, "operator", &op_token).unwrap();
+        let mut op = Client::connect_at(home, "operator", &op_token, "0.3").unwrap();
         let reg = op
             .call(
-                "swarm.register",
+                "paseo.swarm.register",
                 json!({"locator": "loc", "team_id": SWARM_TEAM, "operation_id": "r1"}),
             )
             .unwrap();
@@ -460,11 +461,11 @@ mod tests {
         let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 1})));
         let _kernel = home.serve();
         let (_, token) = home.principal("operator", None);
-        let mut first = Client::connect(&home, "operator", &token).unwrap();
+        let mut first = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
         let err = Client::connect(&home, "operator", &token).err().unwrap();
         assert_eq!(code(&err), "busy");
         let reg = json!({"locator": "l", "team_id": "t", "operation_id": "o"});
-        assert!(first.call("swarm.register", reg).is_ok());
+        assert!(first.call("paseo.swarm.register", reg).is_ok());
     }
 
     #[test]
@@ -708,7 +709,7 @@ mod tests {
             let mut s = setup(&home);
             send(&mut s, "k1");
             let reg = json!({"locator": "loc2", "team_id": "t2", "operation_id": "r2"});
-            let other = s.op.call("swarm.register", reg).unwrap()["swarm_id"].clone();
+            let other = s.op.call("paseo.swarm.register", reg).unwrap()["swarm_id"].clone();
             kernel.signal("TERM");
             assert!(kernel.wait().0);
             let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
@@ -1098,7 +1099,7 @@ mod tests {
         let mut old = Client::connect(&home, "operator", &s.op_token).unwrap();
         assert_eq!(
             code(
-                &old.call("shadow.windows", json!({"swarm_id": s.swarm}))
+                &old.call("paseo.shadow.windows", json!({"swarm_id": s.swarm}))
                     .unwrap_err()
             ),
             "protocol_error"
@@ -1106,15 +1107,19 @@ mod tests {
         assert!(old.closed());
         let swarm = s.swarm.clone();
         let messages = |s: &mut Setup| {
-            s.op.call("message.list", json!({"swarm_id": swarm}))
-                .unwrap()
+            let mut listed =
+                s.op.call("message.list", json!({"swarm_id": swarm}))
+                    .unwrap();
+            let read_at = listed["as_of"].as_object_mut().unwrap();
+            assert!(read_at.remove("read_at_ms").is_some());
+            listed
         };
         let before = messages(&mut s);
 
-        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.2").unwrap();
+        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.3").unwrap();
         let opened = op
             .call(
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 json!({"swarm_id": s.swarm, "observer": obs_id,
                 "operation_id": "w1", "policy_revision": 1, "control_revision": 1,
                 "mode_revision": 1, "trust": {"host": "sandboxed",
@@ -1122,7 +1127,7 @@ mod tests {
             )
             .unwrap();
         let window = opened["window_id"].as_str().unwrap().to_owned();
-        let mut obs = Client::connect_at(&home, "observer", &obs_token, "0.2").unwrap();
+        let mut obs = Client::connect_at(&home, "observer", &obs_token, "0.3").unwrap();
         assert_eq!(
             code(
                 &obs.call("policy.get", json!({"swarm_id": s.swarm}))
@@ -1171,7 +1176,7 @@ mod tests {
         ]);
         let r = obs
             .call(
-                "shadow.submit",
+                "paseo.shadow.submit",
                 json!({"window_id": window, "observations": observations}),
             )
             .unwrap();
@@ -1184,7 +1189,7 @@ mod tests {
         assert_eq!(statuses, vec!["recorded"; 3]);
         let report = op
             .call(
-                "shadow.report",
+                "paseo.shadow.report",
                 json!({"swarm_id": s.swarm, "window_id": window}),
             )
             .unwrap();
@@ -1201,13 +1206,13 @@ mod tests {
         // No message, delivery or sequence number came from the observations.
         assert_eq!(messages(&mut s), before);
         op.call(
-            "shadow.window.close",
+            "paseo.shadow.window.close",
             json!({"window_id": window, "operation_id": "x1", "reason": "done"}),
         )
         .unwrap();
         let late = obs
             .call(
-                "shadow.submit",
+                "paseo.shadow.submit",
                 json!({"window_id": window,
                 "observations": [with(head("f-9", 9), json!({"kind": "fact",
                     "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "ag-bob",
@@ -1332,7 +1337,7 @@ mod tests {
                 "registration": {"project_ref": "p", "workspace_ref": "w",
                     "team_title": "T"}}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack"]}}});
         let home = Home::new(None);
@@ -1437,7 +1442,7 @@ mod tests {
         // the test support crate makes the ledger, and the rest is the real binary.
         let fixture = json!({"policy": policy(), "authority": {SWARM: {
                 "authority": "kernel", "native_mode": "off", "mode_revision": 1}},
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}}});
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}}});
         let mut made = swarm_kernel_testkit::vectors::authority_harness::<
             swarm_kernel_store::SqliteStore,
         >(&fixture)
@@ -1530,7 +1535,7 @@ mod tests {
         let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
         let mut answers = || {
             let swarm = json!({"swarm_id": SWARM});
-            let mode = client.call("swarm.mode.get", swarm.clone()).unwrap();
+            let mode = client.call("paseo.swarm.mode.get", swarm.clone()).unwrap();
             let policy = client.call("policy.get", swarm).unwrap();
             json!({"format": 1, "mode": mode, "policy": policy})
         };
@@ -1557,12 +1562,12 @@ mod tests {
         let kernel = home.serve();
         let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
         let swarm = json!({"swarm_id": SWARM});
-        let mode = client.call("swarm.mode.get", swarm).unwrap();
+        let mode = client.call("paseo.swarm.mode.get", swarm).unwrap();
         assert_eq!(Value::Object(mode), answered["mode"]);
         assert_eq!(receipt(), consumed);
         let registered = client
             .call(
-                "swarm.register",
+                "paseo.swarm.register",
                 json!({"locator": "loc", "team_id": "t-new", "operation_id": "op-new"}),
             )
             .unwrap();

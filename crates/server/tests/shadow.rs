@@ -36,10 +36,10 @@ macro_rules! shadow_tests {
         json!({
             "policy": policy(), "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM]},
-                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]},
-                "observer2": {"kind": "observer", "id": OBS2, "operator": OP, "scopes": [SWARM]}},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "observer2": {"kind": "observer", "id": OBS2, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV}],
             "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}
@@ -74,13 +74,13 @@ macro_rules! shadow_tests {
 
     fn open(h: &mut Harness<S>, op: &str, revision: u64) -> String {
         let o = who(h, "operator");
-        let r = h.call(&o, "shadow.window.open", &open_params(op, revision, 1));
+        let r = h.call(&o, "paseo.shadow.window.open", &open_params(op, revision, 1));
         r.ok().unwrap()["window_id"].as_str().unwrap().to_owned()
     }
 
     fn report(h: &mut Harness<S>, window: &str) -> Map<String, Value> {
         let o = who(h, "operator");
-        h.call(&o, "shadow.report", &json!({"swarm_id": SWARM, "window_id": window}))
+        h.call(&o, "paseo.shadow.report", &json!({"swarm_id": SWARM, "window_id": window}))
             .ok()
             .unwrap()
             .clone()
@@ -131,7 +131,7 @@ macro_rules! shadow_tests {
 
     fn submit(h: &mut Harness<S>, caller: &str, window: &str, obs: Vec<Value>) -> Response {
         let c = who(h, caller);
-        h.call(&c, "shadow.submit", &json!({"window_id": window, "observations": obs}))
+        h.call(&c, "paseo.shadow.submit", &json!({"window_id": window, "observations": obs}))
     }
 
     fn statuses(r: &Response) -> Vec<(String, Option<String>)> {
@@ -158,7 +158,7 @@ macro_rules! shadow_tests {
             .unwrap_or(Value::Null)
     }
 
-    /// Lead ruling #1693 D1 (P3-11b): `shadow.windows` and `shadow.stages` cursors
+    /// Lead ruling #1693 D1 (P3-11b): `paseo.shadow.windows` and `paseo.shadow.stages` cursors
     /// are opaque and bound to the principal and params at 0.2 and 0.3. Another
     /// operator's cursor, other params, or a raw window ID / sequence number (the
     /// pre-11b format) get `invalid_params`; the owner continues the listing.
@@ -166,7 +166,7 @@ macro_rules! shadow_tests {
     fn shadow_cursors_are_bound_to_the_principal_and_params() {
         const OP2: &str = "op_1123456789ABCDEFGHJKMNPQRS";
         let mut fx = fixture();
-        fx["principals"]["operator2"] = json!({"kind": "operator", "id": OP2, "scopes": [SWARM]});
+        fx["principals"]["operator2"] = json!({"kind": "operator", "id": OP2, "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         commit(&mut h);
         let w1 = open(&mut h, "w1", 2);
@@ -178,73 +178,58 @@ macro_rules! shadow_tests {
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{:?}", statuses(&r));
         let o = who(&h, "operator");
-        h.call(&o, "shadow.window.close",
+        h.call(&o, "paseo.shadow.window.close",
             &json!({"window_id": w1, "operation_id": "x1", "reason": "done"})).ok().unwrap();
         let _w2 = open(&mut h, "w2", 2);
-        for version in [Version::V0_2, Version::V0_3] {
-            let mut o = who(&h, "operator");
-            o.version = version;
-            let mut o2 = who(&h, "operator2");
-            o2.version = version;
-            // shadow.windows
-            let first = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM, "limit": 1}));
-            let first = first.ok().unwrap().clone();
-            let cursor = first["next_cursor"].as_str().unwrap().to_owned();
-            assert_ne!(cursor, first["windows"][0]["window_id"].as_str().unwrap());
-            let next = json!({"swarm_id": SWARM, "limit": 1, "cursor": cursor});
-            let page = h.call(&o, "shadow.windows", &next).ok().unwrap().clone();
-            assert_eq!(page["windows"].as_array().unwrap().len(), 1);
-            assert_ne!(page["windows"][0]["window_id"], first["windows"][0]["window_id"]);
-            assert_eq!(h.call(&o2, "shadow.windows", &next).code(), Some("invalid_params"));
-            let other = json!({"swarm_id": SWARM, "limit": 2, "cursor": cursor});
-            assert_eq!(h.call(&o, "shadow.windows", &other).code(), Some("invalid_params"));
-            let raw = json!({"swarm_id": SWARM, "limit": 1,
-                "cursor": first["windows"][0]["window_id"]});
-            assert_eq!(h.call(&o, "shadow.windows", &raw).code(), Some("invalid_params"));
-            // shadow.stages
-            let params = json!({"swarm_id": SWARM, "window_id": w1, "limit": 1});
-            let first = h.call(&o, "shadow.stages", &params).ok().unwrap().clone();
-            let cursor = first["next_cursor"].as_str().unwrap().to_owned();
-            let mut next = params.clone();
-            next["cursor"] = json!(cursor);
-            let page = h.call(&o, "shadow.stages", &next).ok().unwrap().clone();
-            assert_ne!(page["stages"][0]["observation_id"], first["stages"][0]["observation_id"]);
-            assert_eq!(h.call(&o2, "shadow.stages", &next).code(), Some("invalid_params"));
-            let mut other = next.clone();
-            other["limit"] = json!(2);
-            assert_eq!(h.call(&o, "shadow.stages", &other).code(), Some("invalid_params"));
-            let mut raw = params.clone();
-            raw["cursor"] = json!("1");
-            assert_eq!(h.call(&o, "shadow.stages", &raw).code(), Some("invalid_params"));
-        }
+        let o2 = who(&h, "operator2");
+        // shadow.windows
+        let first = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM, "limit": 1}));
+        let first = first.ok().unwrap().clone();
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        assert_ne!(cursor, first["windows"][0]["window_id"].as_str().unwrap());
+        let next = json!({"swarm_id": SWARM, "limit": 1, "cursor": cursor});
+        let page = h.call(&o, "paseo.shadow.windows", &next).ok().unwrap().clone();
+        assert_eq!(page["windows"].as_array().unwrap().len(), 1);
+        assert_ne!(page["windows"][0]["window_id"], first["windows"][0]["window_id"]);
+        assert_eq!(h.call(&o2, "paseo.shadow.windows", &next).code(), Some("invalid_params"));
+        let other = json!({"swarm_id": SWARM, "limit": 2, "cursor": cursor});
+        assert_eq!(h.call(&o, "paseo.shadow.windows", &other).code(), Some("invalid_params"));
+        let raw = json!({"swarm_id": SWARM, "limit": 1,
+            "cursor": first["windows"][0]["window_id"]});
+        assert_eq!(h.call(&o, "paseo.shadow.windows", &raw).code(), Some("invalid_params"));
+        // shadow.stages
+        let params = json!({"swarm_id": SWARM, "window_id": w1, "limit": 1});
+        let first = h.call(&o, "paseo.shadow.stages", &params).ok().unwrap().clone();
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        let mut next = params.clone();
+        next["cursor"] = json!(cursor);
+        let page = h.call(&o, "paseo.shadow.stages", &next).ok().unwrap().clone();
+        assert_ne!(page["stages"][0]["observation_id"], first["stages"][0]["observation_id"]);
+        assert_eq!(h.call(&o2, "paseo.shadow.stages", &next).code(), Some("invalid_params"));
+        let mut other = next.clone();
+        other["limit"] = json!(2);
+        assert_eq!(h.call(&o, "paseo.shadow.stages", &other).code(), Some("invalid_params"));
+        let mut raw = params.clone();
+        raw["cursor"] = json!("1");
+        assert_eq!(h.call(&o, "paseo.shadow.stages", &raw).code(), Some("invalid_params"));
     }
 
     /// SPEC §12.4 "Recording", Lead ruling #1647 R4 (P3-11b): window records carry
     /// how the opening was authorized in 0.3 sessions only; 0.2 records keep their
     /// exact shape and `grant_id` is never on the wire.
     #[test]
-    fn window_records_carry_auth_method_only_at_0_3() {
+    fn window_records_carry_auth_method() {
         let mut h = harness();
         commit(&mut h);
         let w = open(&mut h, "w1", 2);
-        let mut o3 = who(&h, "operator");
-        o3.version = Version::V0_3;
-        let o2 = who(&h, "operator");
-        assert_eq!(o2.version, Version::V0_2);
-        let list = h.call(&o3, "shadow.windows", &json!({"swarm_id": SWARM})).ok().unwrap().clone();
+        let o3 = who(&h, "operator");
+        let list = h.call(&o3, "paseo.shadow.windows", &json!({"swarm_id": SWARM})).ok().unwrap().clone();
         let rec = &list["windows"][0];
         // An operator without a passphrase: the plain-token method (SPEC §12.4).
         assert_eq!(rec["auth_method"], json!("token"), "{rec}");
         assert!(rec.get("grant_id").is_none());
-        let rep = h.call(&o3, "shadow.report", &json!({"swarm_id": SWARM, "window_id": w}));
+        let rep = h.call(&o3, "paseo.shadow.report", &json!({"swarm_id": SWARM, "window_id": w}));
         assert_eq!(rep.ok().unwrap()["window"]["auth_method"], json!("token"));
-        let low = h.call(&o2, "shadow.windows", &json!({"swarm_id": SWARM})).ok().unwrap().clone();
-        assert!(low["windows"][0].get("auth_method").is_none(), "{low:?}");
-        let mut without = rec.clone();
-        without.as_object_mut().unwrap().remove("auth_method");
-        assert_eq!(low["windows"][0], without);
-        let rep = h.call(&o2, "shadow.report", &json!({"swarm_id": SWARM, "window_id": w}));
-        assert!(rep.ok().unwrap()["window"].get("auth_method").is_none());
     }
 
     #[test]
@@ -255,20 +240,20 @@ macro_rules! shadow_tests {
         let w0 = open(&mut h, "w0", 1);
         commit(&mut h);
         // A window over a stale revision is refused.
-        let stale = h.call(&o, "shadow.window.open", &open_params("w-stale", 1, 1));
+        let stale = h.call(&o, "paseo.shadow.window.open", &open_params("w-stale", 1, 1));
         assert_eq!(stale.code(), Some("conflict"));
-        let r = h.call(&o, "shadow.window.open", &open_params("w1", 2, 1));
+        let r = h.call(&o, "paseo.shadow.window.open", &open_params("w1", 2, 1));
         let w1 = r.ok().unwrap()["window_id"].as_str().unwrap().to_owned();
         assert_eq!(r.ok().unwrap()["closed_window_id"], json!(w0), "one open window per swarm");
         // Replaying the operation returns the stored result.
-        let again = h.call(&o, "shadow.window.open", &open_params("w1", 2, 1));
+        let again = h.call(&o, "paseo.shadow.window.open", &open_params("w1", 2, 1));
         assert_eq!(again.ok(), r.ok());
         let w = report(&mut h, &w1);
         assert_eq!(w["window"]["baseline_trusted"], json!(true));
         assert_eq!(w["window"]["observer"], json!(OBS));
         assert_eq!(report(&mut h, &w0)["window"]["baseline_trusted"], json!(false));
         // A control revision below the previous window's is a rollback: not trusted.
-        let rolled = h.call(&o, "shadow.window.open", &open_params("w2", 2, 0));
+        let rolled = h.call(&o, "paseo.shadow.window.open", &open_params("w2", 2, 0));
         let w2 = rolled.ok().unwrap()["window_id"].as_str().unwrap().to_owned();
         let w = report(&mut h, &w2);
         assert_eq!(
@@ -278,17 +263,17 @@ macro_rules! shadow_tests {
         // Unknown or foreign observers are not found.
         let mut bad = open_params("w3", 2, 1);
         bad["observer"] = json!("obs_7923456789ABCDEFGHJKMNPQRS");
-        assert_eq!(h.call(&o, "shadow.window.open", &bad).code(), Some("not_found"));
+        assert_eq!(h.call(&o, "paseo.shadow.window.open", &bad).code(), Some("not_found"));
         // observed_from at most 600,000 ms before the open.
         let mut far = open_params("w4", 2, 1);
         far["observed_from"] = json!(NOW - 600_001);
-        assert_eq!(h.call(&o, "shadow.window.open", &far).code(), Some("invalid_params"));
+        assert_eq!(h.call(&o, "paseo.shadow.window.open", &far).code(), Some("invalid_params"));
         // Close, then discard; listing is newest first.
         let close = json!({"window_id": w2, "operation_id": "x2", "reason": "done"});
-        h.call(&o, "shadow.window.close", &close).ok().unwrap();
+        h.call(&o, "paseo.shadow.window.close", &close).ok().unwrap();
         let discard = json!({"window_id": w2, "operation_id": "d2"});
-        h.call(&o, "shadow.window.discard", &discard).ok().unwrap();
-        let list = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        h.call(&o, "paseo.shadow.window.discard", &discard).ok().unwrap();
+        let list = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         let ids: Vec<&str> = list.ok().unwrap()["windows"]
             .as_array()
             .unwrap()
@@ -346,7 +331,7 @@ macro_rules! shadow_tests {
             assert_eq!(c["no_evidence"], json!(paired == 0), "{st}: {c}");
         }
         let o = who(&h, "operator");
-        let stages = h.call(&o, "shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
+        let stages = h.call(&o, "paseo.shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
         let rows = stages.ok().unwrap()["stages"].as_array().unwrap().clone();
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|s| s["observer"] == OBS && s["attempt_id"] == "a-1"));
@@ -361,7 +346,7 @@ macro_rules! shadow_tests {
             send_handoff("s-6", 7, "a-2", 1),
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"));
-        let stages = h.call(&o, "shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
+        let stages = h.call(&o, "paseo.shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
         let reused = stages.ok().unwrap()["stages"]
             .as_array()
             .unwrap()
@@ -378,7 +363,7 @@ macro_rules! shadow_tests {
 
     fn stage_row(h: &mut Harness<S>, w: &str, id: &str) -> Value {
         let o = who(h, "operator");
-        let r = h.call(&o, "shadow.stages", &json!({"swarm_id": SWARM, "window_id": w, "limit": 200}));
+        let r = h.call(&o, "paseo.shadow.stages", &json!({"swarm_id": SWARM, "window_id": w, "limit": 200}));
         r.ok().unwrap()["stages"]
             .as_array()
             .unwrap()
@@ -392,7 +377,7 @@ macro_rules! shadow_tests {
         let o = who(h, "operator");
         let mut params = open_params(op, 2, 1);
         params["scope"] = json!({"project_ref": "proj-1", "workspace_ref": "ws-1"});
-        let r = h.call(&o, "shadow.window.open", &params);
+        let r = h.call(&o, "paseo.shadow.window.open", &params);
         r.ok().unwrap()["window_id"].as_str().unwrap().to_owned()
     }
 
@@ -427,12 +412,12 @@ macro_rules! shadow_tests {
         commit(&mut h);
         let w = open_scoped(&mut h, "w1");
         let o = who(&h, "operator");
-        let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let r = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         let windows = r.ok().unwrap()["windows"].as_array().unwrap().clone();
         let record = windows.iter().find(|x| x["window_id"] == w.as_str()).unwrap();
         assert_eq!(record["scope"], json!({"project_ref": "proj-1", "workspace_ref": "ws-1"}));
         let w2 = open(&mut h, "w2", 2);
-        let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let r = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         let windows = r.ok().unwrap()["windows"].as_array().unwrap().clone();
         let record = windows.iter().find(|x| x["window_id"] == w2.as_str()).unwrap();
         assert!(record.get("scope").is_none(), "{record}");
@@ -790,7 +775,7 @@ macro_rules! shadow_tests {
             for (k, v) in filter.as_object().unwrap() {
                 params[k] = v.clone();
             }
-            let r = h.call(&o, "shadow.stages", &params);
+            let r = h.call(&o, "paseo.shadow.stages", &params);
             let stages = r.ok().unwrap()["stages"].as_array().unwrap().clone();
             assert!(stages.iter().all(|s| s.get("data").is_none()));
             let mut v: Vec<String> = stages.iter()
@@ -943,7 +928,7 @@ macro_rules! shadow_tests {
         let o = who(&h, "operator");
         let open_at = |h: &mut Harness<S>, op: &str, at: u64| {
             h.clock.set_wall(swarm_kernel_core::traits::WallMs(at));
-            let r = h.call(&o, "shadow.window.open", &open_params(op, 2, 1));
+            let r = h.call(&o, "paseo.shadow.window.open", &open_params(op, 2, 1));
             r.ok().unwrap().clone()
         };
         let _w1 = open_at(&mut h, "w1", NOW);
@@ -988,7 +973,7 @@ macro_rules! shadow_tests {
             assert_eq!(r.code(), Some("invalid_params"), "{member}");
         }
         let o = who(&h, "operator");
-        let stages = h.call(&o, "shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
+        let stages = h.call(&o, "paseo.shadow.stages", &json!({"swarm_id": SWARM, "window_id": w}));
         assert_eq!(stages.ok().unwrap()["stages"], json!([]));
     }
 
@@ -1048,7 +1033,7 @@ macro_rules! shadow_tests {
         assert_eq!(statuses(&r), vec![("refused".into(), Some("too_large".into()))]);
         // A closed window refuses every item.
         let o = who(&h, "operator");
-        h.call(&o, "shadow.window.close",
+        h.call(&o, "paseo.shadow.window.close",
             &json!({"window_id": w, "operation_id": "x1", "reason": "done"})).ok().unwrap();
         let r = submit(&mut h, "observer", &w, vec![occupancy("c-1", 9), occupancy("c-2", 10)]);
         assert_eq!(statuses(&r), vec![
@@ -1068,41 +1053,43 @@ macro_rules! shadow_tests {
         let obs = who(&h, "observer");
         assert_eq!(h.call(&obs, "policy.get", &json!({"swarm_id": SWARM})).code(), Some("forbidden"));
         assert_eq!(
-            h.call(&obs, "shadow.report", &json!({"swarm_id": SWARM})).code(),
+            h.call(&obs, "paseo.shadow.report", &json!({"swarm_id": SWARM})).code(),
             Some("forbidden")
         );
         let o = who(&h, "operator");
-        let r = h.call(&o, "shadow.submit", &json!({"window_id": w, "observations": [occupancy("f-2", 2)]}));
+        let r = h.call(&o, "paseo.shadow.submit", &json!({"window_id": w, "observations": [occupancy("f-2", 2)]}));
         assert_eq!(r.code(), Some("forbidden"));
         let d = who(&h, "driver");
         assert_eq!(
-            h.call(&d, "shadow.windows", &json!({"swarm_id": SWARM})).code(),
+            h.call(&d, "paseo.shadow.windows", &json!({"swarm_id": SWARM})).code(),
             Some("forbidden")
         );
         // Gaps are idempotent per gap ID.
         let gap = json!({"window_id": w, "gap_id": "g-1", "reason": "restart",
             "count": 4, "from": NOW - 5_000, "to": NOW - 1_000});
-        let first = h.call(&obs, "shadow.gap", &gap);
-        let second = h.call(&obs, "shadow.gap", &gap);
+        let first = h.call(&obs, "paseo.shadow.gap", &gap);
+        let second = h.call(&obs, "paseo.shadow.gap", &gap);
         assert!(first.ok().is_some() && second.ok().is_some());
         assert_ne!(first.ok().unwrap()["status"], second.ok().unwrap()["status"]);
         let mut changed = gap.clone();
         changed["count"] = json!(5);
-        assert_eq!(h.call(&obs, "shadow.gap", &changed).code(), Some("conflict"));
+        assert_eq!(h.call(&obs, "paseo.shadow.gap", &changed).code(), Some("conflict"));
     }
 
     #[test]
-    fn protocol_0_1_sessions_do_not_know_the_shadow_methods() {
+    fn only_0_3_sessions_know_the_shadow_methods() {
         let h = harness();
         let r = SeededRandom::new(1);
-        let mut conn = Connection::authenticated_at(who(&h, "operator"), Version::V0_1);
-        let report = br#"{"id":1,"method":"shadow.report","params":{"swarm_id":"swarm_0123456789ABCDEFGHJKMNPQRS"}}"#;
-        assert!(matches!(
-            conn.on_payload(report, &r, &NoTokens),
-            Step::Respond { reply: Some(_), close: true }
-        ));
-        // The same request in 0.2 is executed.
-        let mut conn = Connection::authenticated_at(who(&h, "operator"), Version::V0_2);
+        let report = br#"{"id":1,"method":"paseo.shadow.report","params":{"swarm_id":"swarm_0123456789ABCDEFGHJKMNPQRS"}}"#;
+        for version in [Version::V0_1, Version::V0_2] {
+            let mut conn = Connection::authenticated_at(who(&h, "operator"), version);
+            assert!(matches!(
+                conn.on_payload(report, &r, &NoTokens),
+                Step::Respond { reply: Some(_), close: true }
+            ));
+        }
+        // The same request in 0.3 is executed.
+        let mut conn = Connection::authenticated_at(who(&h, "operator"), Version::V0_3);
         assert!(matches!(conn.on_payload(report, &r, &NoTokens), Step::Execute { .. }));
     }
 
@@ -1539,10 +1526,10 @@ macro_rules! shadow_tests {
         commit(&mut h);
         atomic(&mut h, points::SHADOW_WINDOW, |h| {
             let o = who(h, "operator");
-            h.call(&o, "shadow.window.open", &open_params("w1", 2, 1))
+            h.call(&o, "paseo.shadow.window.open", &open_params("w1", 2, 1))
         });
         let o = who(&h, "operator");
-        let list = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let list = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         let w = list.ok().unwrap()["windows"][0]["window_id"].as_str().unwrap().to_owned();
         let wc = w.clone();
         atomic(&mut h, points::SHADOW_RECORD, move |h| {
@@ -1551,12 +1538,12 @@ macro_rules! shadow_tests {
         let wc = w.clone();
         atomic(&mut h, points::SHADOW_RECORD, move |h| {
             let obs = who(h, "observer");
-            h.call(&obs, "shadow.gap", &json!({"window_id": wc, "gap_id": "g-1",
+            h.call(&obs, "paseo.shadow.gap", &json!({"window_id": wc, "gap_id": "g-1",
                 "reason": "restart", "count": 1, "from": NOW - 5_000, "to": NOW - 1_000}))
         });
         atomic(&mut h, points::SHADOW_WINDOW, move |h| {
             let o = who(h, "operator");
-            h.call(&o, "shadow.window.close",
+            h.call(&o, "paseo.shadow.window.close",
                 &json!({"window_id": w, "operation_id": "x1", "reason": "done"}))
         });
     }

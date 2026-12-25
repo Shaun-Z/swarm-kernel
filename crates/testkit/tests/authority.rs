@@ -69,8 +69,8 @@ fn fixture() -> Value {
             "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         },
         "principals": {
-            "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
-            "driver_a": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack"]},
+            "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+            "driver_a": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack", "ext.paseo"]},
             "driver_b": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack"]}
         },
         "sessions": [
@@ -118,9 +118,9 @@ fn transition(phase: &str, from: &str, to: &str) -> Value {
 fn existing_swarms_read_native_off_revision_zero() {
     run(
         json!({"fixture": fixture(), "steps": [
-            {"name": "get", "method": "swarm.mode.get", "params": {"swarm_id": SWARM}},
-            {"name": "get_driver", "caller": "driver_a", "method": "swarm.mode.get", "params": {"swarm_id": SWARM}},
-            {"name": "unknown", "method": "swarm.mode.get", "params": {"swarm_id": OTHER}}
+            {"name": "get", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
+            {"name": "get_driver", "caller": "driver_a", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
+            {"name": "unknown", "method": "paseo.swarm.mode.get", "params": {"swarm_id": OTHER}}
         ]}),
         json!({"step_expectations": [
             {"name": "get", "result": {
@@ -144,7 +144,7 @@ fn lower_sessions_get_bare_forbidden_on_kernel_swarms_and_no_0_3_methods() {
                 "swarm_id": SWARM, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
                 "to": "bob", "thread_id": "t1", "summary": "s", "body": "b", "idempotency_key": "k1"}},
             {"name": "lease", "version": "0.2", "caller": "driver_a", "method": "driver.lease", "params": {}},
-            {"name": "mode_get_0_2", "connection": "c", "version": "0.2", "method": "swarm.mode.get", "params": {"swarm_id": SWARM}},
+            {"name": "mode_get_0_2", "connection": "c", "version": "0.2", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
             {"name": "policy_get_0_3", "method": "policy.get", "params": {"swarm_id": SWARM}}
         ]}),
         json!({"step_expectations": [
@@ -164,18 +164,18 @@ fn registration_refs_are_0_3_only_and_a_natural_key_hit_keeps_them() {
     let other = json!({"project_ref": "proj-b", "workspace_ref": "ws-2", "team_title": "Other"});
     run(
         json!({"fixture": fixture(), "steps": [
-            {"name": "low", "version": "0.2", "method": "swarm.register", "params": {
+            {"name": "low", "version": "0.2", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r0", "registration": refs}},
-            {"name": "reg", "method": "swarm.register", "params": {
+            {"name": "reg", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r1", "registration": refs}},
-            {"name": "hit", "method": "swarm.register", "params": {
+            {"name": "hit", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r2", "registration": other}},
-            {"name": "plain", "method": "swarm.register", "params": {
+            {"name": "plain", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-y", "operation_id": "r3"}},
             {"name": "list", "method": "swarm.list", "params": {"team_id": "team-x"}}
         ]}),
         json!({"step_expectations": [
-            {"name": "low", "error_code": "invalid_params"},
+            {"name": "low", "error_code": "protocol_error"},
             {"name": "reg", "result_fields": {"created": true}},
             {"name": "hit", "result_fields": {"created": false}},
             {"name": "plain", "result_fields": {"created": true}}
@@ -188,9 +188,9 @@ fn registration_refs_are_0_3_only_and_a_natural_key_hit_keeps_them() {
         applies_to: "kernel".into(),
         area: "authority".into(),
         input: json!({"fixture": fixture(), "steps": [
-            {"name": "reg", "method": "swarm.register", "params": {
+            {"name": "reg", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r1", "registration": refs}},
-            {"name": "hit", "method": "swarm.register", "params": {
+            {"name": "hit", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r2", "registration": other}},
             {"name": "list", "method": "swarm.list", "params": {"team_id": "team-x"}}
         ]}),
@@ -237,7 +237,7 @@ fn swarm_list_pages_oldest_first_and_filters_by_team() {
 #[test]
 fn operation_lookup_committed_absent_and_pre_v6() {
     let mut f = fixture();
-    f["operations"] = json!([{"method": "swarm.register", "operation_id": "old",
+    f["operations"] = json!([{"method": "paseo.swarm.register", "operation_id": "old",
         "params": {"locator": "/q", "team_id": "t", "operation_id": "old"},
         "result": {"project_id": "proj_0123456789ABCDEFGHJKMNPQRS", "swarm_id": SWARM, "created": true},
         "pre_v6": true}]);
@@ -245,16 +245,16 @@ fn operation_lookup_committed_absent_and_pre_v6() {
     // cross-checked with an independent RFC 8785 implementation.
     run(
         json!({"fixture": f, "steps": [
-            {"name": "reg", "method": "swarm.register", "params": {"locator": "/p", "team_id": "team-x", "operation_id": "r1"}},
-            {"name": "found", "method": "operation.lookup", "params": {"method": "swarm.register", "operation_id": "r1"}},
-            {"name": "absent", "method": "operation.lookup", "params": {"method": "swarm.register", "operation_id": "r9"}},
+            {"name": "reg", "method": "paseo.swarm.register", "params": {"locator": "/p", "team_id": "team-x", "operation_id": "r1"}},
+            {"name": "found", "method": "operation.lookup", "params": {"method": "paseo.swarm.register", "operation_id": "r1"}},
+            {"name": "absent", "method": "operation.lookup", "params": {"method": "paseo.swarm.register", "operation_id": "r9"}},
             {"name": "not_a_method", "method": "operation.lookup", "params": {"method": "no.such", "operation_id": "r1"}},
-            {"name": "other_principal", "caller": "driver_a", "method": "operation.lookup", "params": {"method": "swarm.register", "operation_id": "r1"}},
-            {"name": "old", "method": "operation.lookup", "params": {"method": "swarm.register", "operation_id": "old"}}
+            {"name": "other_principal", "caller": "driver_a", "method": "operation.lookup", "params": {"method": "paseo.swarm.register", "operation_id": "r1"}},
+            {"name": "old", "method": "operation.lookup", "params": {"method": "paseo.swarm.register", "operation_id": "old"}}
         ]}),
         json!({"step_expectations": [
             {"name": "found", "result_fields": {"status": "committed",
-                "params_digest": "sha256:b052dc0c46a8eba79ac0b121d72b79822577027a3aaa70373d7cdcda1e4061a0"}},
+                "params_digest": "sha256:d1552f5bac72d80501632970d924fec6361e723984dbb3a1a7799db88c5db406"}},
             {"name": "absent", "result": {"status": "absent"}},
             {"name": "not_a_method", "result": {"status": "absent"}},
             {"name": "other_principal", "result": {"status": "absent"}},
@@ -631,7 +631,7 @@ fn missing_or_unreadable_authority_fails_closed() {
             json!({"fixture": f, "steps": [
                 {"name": "get", "method": "policy.get", "params": {"swarm_id": SWARM}},
                 {"name": "low", "version": "0.2", "method": "policy.get", "params": {"swarm_id": SWARM}},
-                {"name": "mode", "method": "swarm.mode.get", "params": {"swarm_id": SWARM}},
+                {"name": "mode", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
                 {"name": "list", "method": "swarm.list", "params": {}},
                 {"name": "lease", "caller": "driver_a", "method": "driver.lease", "params": {}}
             ]}),
@@ -683,7 +683,7 @@ fn shadow_window_open_on_a_kernel_swarm_is_not_native() {
     let f = with(fixture(), "authority", kernel(1));
     run(
         json!({"fixture": f, "steps": [
-            {"name": "open", "method": "shadow.window.open", "params": {"swarm_id": SWARM,
+            {"name": "open", "method": "paseo.shadow.window.open", "params": {"swarm_id": SWARM,
                 "observer": "obs_0123456789ABCDEFGHJKMNPQRS", "operation_id": "w1", "policy_revision": 1,
                 "control_revision": 0, "mode_revision": 1,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true, "members_sandboxed": true}}}

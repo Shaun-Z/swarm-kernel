@@ -20,17 +20,12 @@ fn approval_required() -> KernelError {
 /// The `operation_id` of a gated operation's params.
 fn operation_id(params: &Params) -> Option<&OperationId> {
     match params {
-        Params::SwarmRegister(p) => Some(&p.operation_id.0),
+        Params::Extension(p) => p.operation(),
         Params::SwarmCreate(p) => Some(&p.operation_id.0),
         Params::PolicyCommit(p) => Some(&p.operation_id.0),
         Params::DeliveryResolve(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowOpen(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowClose(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowDiscard(p) => Some(&p.operation_id.0),
         Params::MemberApprove(p) => Some(&p.operation_id.0),
-        Params::PlacementChange(p) => Some(&p.operation_id.0),
         Params::IntentResolve(p) => Some(&p.operation_id.0),
-        Params::SwarmModeBegin(p) => Some(&p.operation_id.0),
         Params::SessionOpen(p) => Some(&p.operation_id.0),
         Params::SessionCredentialIssue(p) => p.operation_id.as_ref().map(|o| &o.0),
         _ => None,
@@ -205,7 +200,7 @@ impl<S: Store> Service<S> {
                 }
                 let digest = self.request_digest.ok_or_else(approval_required)?;
                 // The digest covers method and params; the stored method, the Swarm
-                // the params name (none for `swarm.register` and window-addressed
+                // the params name (none for `paseo.swarm.register` and window-addressed
                 // methods, as `operator approve` records it) and operation_id must
                 // agree as well, so a grant never authorizes another method or Swarm.
                 let swarm = match params.named() {

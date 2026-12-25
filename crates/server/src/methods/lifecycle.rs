@@ -33,9 +33,9 @@ use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
 use swarm_kernel_core::traits::{
     OpenRows, PolicyRecord, SessionRecord, SessionsOf, UsedId, WallMs, policy_digest,
 };
-use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
 use swarm_kernel_proto::lifecycle::{
     AsOf, DriverIntentsParams, DriverIntentsResult, IntentWire, LineageGetParams, LineageGetResult,
     LineageMemberWire, MemberApproveParams, MemberApproveResult, MemberProposalsParams,

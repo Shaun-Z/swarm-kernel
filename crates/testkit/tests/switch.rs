@@ -6,8 +6,8 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::SettlementKind;
-    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::store::MemoryStore;
@@ -103,8 +103,8 @@ mod tests {
             "policy": policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "shadow", "mode_revision": 0}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
                 "driver_b": {"kind": "driver", "id": DRV_OTHER, "scopes": [SWARM], "operator": OP2,
@@ -129,11 +129,11 @@ mod tests {
             "drivers": [DRV], "last_native_seq": 0})
     }
 
-    /// Adds a single-use `swarm.mode.begin` grant for `params` to `f`.
+    /// Adds a single-use `paseo.swarm.mode.begin` grant for `params` to `f`.
     fn grant(f: &mut Value, caller: &str, params: &Value) {
-        let g = json!({"operator": caller, "kind": "operation", "method": "swarm.mode.begin",
+        let g = json!({"operator": caller, "kind": "operation", "method": "paseo.swarm.mode.begin",
             "operation_id": params["operation_id"].clone(), "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": params}});
+            "request": {"method": "paseo.swarm.mode.begin", "params": params}});
         match f.get_mut("grants").and_then(Value::as_array_mut) {
             Some(list) => list.push(g),
             None => f["grants"] = json!([g]),
@@ -145,7 +145,7 @@ mod tests {
     }
 
     fn settle(name: &str, op: &str, items: Value) -> Value {
-        json!({"name": name, "caller": "operator", "method": "swarm.mode.settle",
+        json!({"name": name, "caller": "operator", "method": "paseo.swarm.mode.settle",
             "params": {"operation_id": op, "items": items,
                 "use_results": {"transition_id": "b.transition_id"}}})
     }
@@ -158,7 +158,7 @@ mod tests {
                 p.insert(k.clone(), v.clone());
             }
         }
-        json!({"name": name, "caller": "operator", "method": "swarm.mode.commit", "params": params})
+        json!({"name": name, "caller": "operator", "method": "paseo.swarm.mode.commit", "params": params})
     }
 
     /// Begin is gated for every operator, in both directions (§12.4); its checks run
@@ -221,23 +221,23 @@ mod tests {
         dup["confirmed_differences"] = json!(["round_robin_order", "round_robin_order"]);
         run(
             json!({"fixture": f, "steps": [
-                step("no_grant", "other", "swarm.mode.begin", {
+                step("no_grant", "other", "paseo.swarm.mode.begin", {
                     let mut p = ok.clone();
                     p["operation_id"] = json!("op-other");
                     p
                 }),
-                step("dup", "operator", "swarm.mode.begin", dup),
-                step("no_drv", "operator", "swarm.mode.begin", no_drv),
-                step("dup_drv", "operator", "swarm.mode.begin", dup_drv),
-                step("stale", "operator", "swarm.mode.begin", stale),
-                step("native", "operator", "swarm.mode.begin", native),
-                step("foreign_drv", "operator", "swarm.mode.begin", foreign_drv),
-                step("unknown_drv", "operator", "swarm.mode.begin", unknown_drv),
-                step("missing", "operator", "swarm.mode.begin", missing),
-                step("parentless", "operator", "swarm.mode.begin", parentless),
-                step("digest", "operator", "swarm.mode.begin", digest),
-                step("b", "operator", "swarm.mode.begin", ok.clone()),
-                step("b_again", "operator", "swarm.mode.begin", ok),
+                step("dup", "operator", "paseo.swarm.mode.begin", dup),
+                step("no_drv", "operator", "paseo.swarm.mode.begin", no_drv),
+                step("dup_drv", "operator", "paseo.swarm.mode.begin", dup_drv),
+                step("stale", "operator", "paseo.swarm.mode.begin", stale),
+                step("native", "operator", "paseo.swarm.mode.begin", native),
+                step("foreign_drv", "operator", "paseo.swarm.mode.begin", foreign_drv),
+                step("unknown_drv", "operator", "paseo.swarm.mode.begin", unknown_drv),
+                step("missing", "operator", "paseo.swarm.mode.begin", missing),
+                step("parentless", "operator", "paseo.swarm.mode.begin", parentless),
+                step("digest", "operator", "paseo.swarm.mode.begin", digest),
+                step("b", "operator", "paseo.swarm.mode.begin", ok.clone()),
+                step("b_again", "operator", "paseo.swarm.mode.begin", ok),
             ]}),
             json!({
                 "step_expectations": [
@@ -257,7 +257,7 @@ mod tests {
                     {"name": "b_again", "result_fields": {"phase": "fencing_in"}}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 0}},
-                "operation_auth": [{"caller": "operator", "method": "swarm.mode.begin",
+                "operation_auth": [{"caller": "operator", "method": "paseo.swarm.mode.begin",
                     "operation_id": "op-b", "auth_method": "token+passphrase"}],
                 "audit_counts": {"swarm.mode.begin": 1}
             }),
@@ -281,9 +281,9 @@ mod tests {
             json!([{"item_ref": "m1", "kind": "message", "disposition": "abandoned"}]);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
-                step("b2", "operator", "swarm.mode.begin", b2),
-                {"name": "foreign", "caller": "other", "method": "swarm.mode.settle",
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("b2", "operator", "paseo.swarm.mode.begin", b2),
+                {"name": "foreign", "caller": "other", "method": "paseo.swarm.mode.settle",
                     "params": {"operation_id": "op-f", "items": items.clone(),
                         "use_results": {"transition_id": "b.transition_id"}}},
                 commit("early", "op-c0", json!({})),
@@ -291,14 +291,14 @@ mod tests {
                 settle("s2", "op-s2", items.clone()),
                 settle("s2_retry", "op-s2", items.clone()),
                 settle("s3", "op-s3", conflicting),
-                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a", "reason": "human cancelled",
                         "use_results": {"transition_id": "b.transition_id"}}},
-                {"name": "abort_again", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort_again", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a2", "reason": "again",
                         "use_results": {"transition_id": "b.transition_id"}}},
                 commit("late", "op-c1", json!({})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -344,7 +344,7 @@ mod tests {
             binding("alice", DRV, "agent-alice")]});
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 settle("s", "op-s", items),
                 commit("c_unlisted", "op-c1", json!({"bindings": [binding("kid", DRV_OTHER, "agent-kid")]})),
                 commit("c_unknown", "op-c2", json!({"bindings": [binding("ghost", DRV, "agent-x")]})),
@@ -353,7 +353,7 @@ mod tests {
                 commit("c", "op-c", good.clone()),
                 commit("c_retry", "op-c", good),
                 step("policy", "operator", "policy.get", json!({"swarm_id": SWARM})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -390,11 +390,11 @@ mod tests {
         grant(&mut f, "operator", &b);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 settle("s", "op-s", items),
                 {"name": "revoke", "revoke": "driver_a"},
                 commit("c_revoked", "op-c1", json!({"bindings": [binding("kid", DRV, "agent-kid")]})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                 commit("c", "op-c2", json!({}))
             ]}),
             json!({
@@ -433,7 +433,7 @@ mod tests {
         grant(&mut f, "operator", &b);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 commit("c", "op-c", json!({}))
             ]}),
             json!({
@@ -476,10 +476,10 @@ mod tests {
             faulty["fail_point"] = json!(point);
             run(
                 json!({"fixture": f, "steps": [
-                    step("b", "operator", "swarm.mode.begin", b),
+                    step("b", "operator", "paseo.swarm.mode.begin", b),
                     settle("s", "op-s", items),
                     faulty,
-                    step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                    step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                     commit("c", "op-c", json!({}))
                 ]}),
                 json!({
@@ -527,7 +527,7 @@ mod tests {
         grant(&mut f, "operator", &open);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", open),
+                step("b", "operator", "paseo.swarm.mode.begin", open),
                 settle("s", "op-s", items),
                 commit("c", "op-c", json!({"bindings": [binding("kid", DRV, "agent-kid")]}))
             ]}),
@@ -572,12 +572,12 @@ mod tests {
         grant(&mut f, "operator", &b);
         let mut h = authority_harness::<SqliteStore>(&f).unwrap();
         let op = h.caller("operator").unwrap().on(ConnectionId(1));
-        let begun = h.call_at(&op, Version::V0_3, "swarm.mode.begin", &b);
+        let begun = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.begin", &b);
         let transition = begun.ok().unwrap()["transition_id"].clone();
         let settled = h.call_at(
             &op,
             Version::V0_3,
-            "swarm.mode.settle",
+            "paseo.swarm.mode.settle",
             &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
         );
         assert!(settled.ok().is_some(), "{settled:?}");
@@ -602,7 +602,7 @@ mod tests {
                 .map_err(|e| e.to_string());
             *out.lock().unwrap() = Some(r);
         });
-        let committed = h.call_at(&op, Version::V0_3, "swarm.mode.commit",
+        let committed = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c", "transition_id": transition,
                 "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
         assert_eq!(slot.lock().unwrap().take(), Some(Ok(())));
@@ -616,7 +616,7 @@ mod tests {
         let get = h.call_at(
             &op,
             Version::V0_3,
-            "swarm.mode.get",
+            "paseo.swarm.mode.get",
             &json!({"swarm_id": SWARM}),
         );
         let get = get.ok().unwrap();
@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(get["record"]["transition"]["transition_id"], transition);
         assert_eq!(get["record"]["transition"]["phase"], "fencing_in");
         // Field for field the refusal a commit gets once the revocation is stored.
-        let again = h.call_at(&op, Version::V0_3, "swarm.mode.commit",
+        let again = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c2", "transition_id": transition,
                 "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
         let error = |r: &swarm_kernel_testkit::harness::Response| {
@@ -694,12 +694,12 @@ mod tests {
         grant(&mut f, "operator", &b);
         let mut h = authority_harness::<SqliteStore>(&f).unwrap();
         let op = h.caller("operator").unwrap().on(ConnectionId(1));
-        let begun = h.call_at(&op, Version::V0_3, "swarm.mode.begin", &b);
+        let begun = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.begin", &b);
         let transition = begun.ok().unwrap()["transition_id"].clone();
         let settled = h.call_at(
             &op,
             Version::V0_3,
-            "swarm.mode.settle",
+            "paseo.swarm.mode.settle",
             &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
         );
         assert!(settled.ok().is_some(), "{settled:?}");
@@ -740,7 +740,7 @@ mod tests {
         let (unauthenticated, closed) = wire_call_closing(
             &mut h,
             &op.clone().at(Version::V0_3),
-            "swarm.mode.commit",
+            "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c", "transition_id": transition, "bindings": []}),
         );
         let outcome = {
@@ -760,7 +760,7 @@ mod tests {
         );
         let key = OperationKey {
             principal: PrincipalRef::Operator(OP.parse().expect("operator id")),
-            method: "swarm.mode.commit",
+            method: "paseo.swarm.mode.commit",
             operation_id: "op-c".parse().expect("operation id"),
         };
         assert!(store.operation(&key).unwrap().is_none(), "operation landed");

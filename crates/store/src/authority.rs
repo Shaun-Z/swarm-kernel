@@ -6,10 +6,13 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
-    ADOPTED_EVENT, AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration,
-    HandbackConsume, HandbackMeta, HandbackPart, ManifestItem, NativeMode, Placement, Registration,
-    SettlementRecord, SwarmOrigin, SwitchWrite, TransitionDetail, TransitionRecord, adopter_in,
+    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
     validate_binding_kinds,
+};
+use swarm_kernel_core::ext_paseo::switch::{
+    ADOPTED_EVENT, HandbackConsume, HandbackMeta, HandbackPart, ManifestItem, NativeMode,
+    Placement, Registration, SettlementRecord, SwitchWrite, TransitionDetail, TransitionRecord,
+    adopter_in,
 };
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, HandbackId, MAX_SAFE_INTEGER, OperatorId, SwarmId, TransitionId,
@@ -525,7 +528,7 @@ impl AuthorityStore for SqliteStore {
             let registered: Option<String> = c
                 .query_row(
                     "SELECT principal FROM operations
-                     WHERE method = 'swarm.register' AND instr(CAST(result AS TEXT), ?1) > 0
+                     WHERE method = 'paseo.swarm.register' AND instr(CAST(result AS TEXT), ?1) > 0
                      ORDER BY at, rowid LIMIT 1",
                     [swarm.to_string()],
                     |r| r.get(0),

@@ -6,6 +6,7 @@
 use std::fmt;
 
 use crate::authority::{AuthMethod, AuthorityRecord};
+use crate::ext_paseo;
 use crate::ids::{KernelInstanceId, NodeId, OperationId, OperatorId, SwarmId};
 use crate::traits::{AuditEvent, RandomError, RandomSource, StoreError, WallMs};
 
@@ -19,9 +20,6 @@ pub const FREE_ATTEMPTS: u32 = 3;
 pub const MAX_BACKOFF_MS: u64 = 60_000;
 /// The record format of a stored passphrase.
 pub const PASSPHRASE_FORMAT: u32 = 1;
-
-/// The read set a `read` grant covers for one Swarm (ruling #761).
-pub const READ_METHODS: [&str; 3] = ["shadow.report", "shadow.windows", "shadow.stages"];
 
 /// `grt_` followed by 64 hex characters of 256 random bits. Not a bearer secret:
 /// nothing presents it to the kernel, which matches grants by request digest.
@@ -120,7 +118,7 @@ pub struct Grant {
     pub kind: GrantKind,
     /// The gated method (`operation`) or the read method the human approved (`read`).
     pub method: String,
-    /// `None` only for an operation that names no Swarm (`swarm.register`).
+    /// `None` only for an operation that names no Swarm (`paseo.swarm.register`).
     pub swarm: Option<SwarmId>,
     pub operation_id: Option<OperationId>,
     pub request_digest: Option<[u8; 32]>,
@@ -216,25 +214,17 @@ pub enum GateKind {
     Read,
 }
 
-/// The methods §12.4 can gate today, with their grant kind. Gated methods of later
-/// tasks (`swarm.reconcile`) are added when they land.
+/// The methods §12.4 gates, with their grant kind.
 pub fn gate_kind(method: &str) -> Option<GateKind> {
     match method {
-        "swarm.register"
-        | "policy.commit"
+        "policy.commit"
         | "delivery.resolve"
-        | "shadow.window.open"
-        | "shadow.window.close"
-        | "shadow.window.discard"
         | "member.approve"
-        | "placement.change"
         | "intent.resolve"
-        | "swarm.mode.begin"
         | "swarm.create"
         | "session.open"
         | "session.credential.issue" => Some(GateKind::Operation),
-        m if READ_METHODS.contains(&m) => Some(GateKind::Read),
-        _ => None,
+        other => ext_paseo::gate_kind(other),
     }
 }
 
@@ -252,7 +242,7 @@ pub fn needs_grant(
     // Every switch, in both directions, by every operator (ATK-036); and every
     // creation, gated as `policy.commit` on a `kernel` Swarm through a pre-creation
     // grant (SPEC §15.5).
-    if method == "swarm.mode.begin" || method == "swarm.create" {
+    if method == "swarm.create" || ext_paseo::switches(method) {
         return true;
     }
     // A new impersonation power: every operator call, with or without a
@@ -263,18 +253,14 @@ pub fn needs_grant(
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());
     let always = matches!(
         method,
-        "policy.commit"
-            | "delivery.resolve"
-            | "member.approve"
-            | "placement.change"
-            | "intent.resolve"
-    );
+        "policy.commit" | "delivery.resolve" | "member.approve" | "intent.resolve"
+    ) || ext_paseo::changes_placement(method);
     match authority {
         // Every operator, with or without a passphrase.
         Some(a) if a.is_kernel() => always,
         _ if switched && always => true,
-        // Never-switched `native` (and the shadow methods of a managed one, and
-        // `swarm.register`): only operators that have a passphrase.
+        // Never-switched `native` (and the shadow methods of a managed one, and the
+        // registration of one): only operators that have a passphrase.
         _ => has_passphrase,
     }
 }
@@ -367,7 +353,8 @@ pub trait OperatorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authority::{Authority, NativeMode};
+    use crate::authority::Authority;
+    use crate::ext_paseo::switch::NativeMode;
 
     #[test]
     fn grant_ids_round_trip_as_lower_hex() {
@@ -470,13 +457,13 @@ mod tests {
             ("delivery.resolve", Some(&managed), false, true),
             ("policy.commit", Some(&native), false, false),
             ("policy.commit", Some(&native), true, true),
-            ("swarm.register", None, false, false),
-            ("swarm.register", None, true, true),
-            ("shadow.window.open", Some(&kernel), true, false),
-            ("shadow.window.open", Some(&managed), false, false),
-            ("shadow.window.open", Some(&managed), true, true),
-            ("shadow.report", Some(&native), true, true),
-            ("shadow.stages", Some(&native), false, false),
+            ("paseo.swarm.register", None, false, false),
+            ("paseo.swarm.register", None, true, true),
+            ("paseo.shadow.window.open", Some(&kernel), true, false),
+            ("paseo.shadow.window.open", Some(&managed), false, false),
+            ("paseo.shadow.window.open", Some(&managed), true, true),
+            ("paseo.shadow.report", Some(&native), true, true),
+            ("paseo.shadow.stages", Some(&native), false, false),
             ("message.list", Some(&kernel), true, false),
             ("driver.attach", Some(&kernel), true, false),
             // Remove and Stop All run with the token alone (§14.6).
@@ -488,7 +475,10 @@ mod tests {
             assert_eq!(needs_grant(method, a, pass), want, "{method} {pass}");
         }
         assert_eq!(gate_kind("member.terminate"), None);
-        assert_eq!(gate_kind("shadow.windows"), Some(GateKind::Read));
-        assert_eq!(gate_kind("shadow.window.close"), Some(GateKind::Operation));
+        assert_eq!(gate_kind("paseo.shadow.windows"), Some(GateKind::Read));
+        assert_eq!(
+            gate_kind("paseo.shadow.window.close"),
+            Some(GateKind::Operation)
+        );
     }
 }

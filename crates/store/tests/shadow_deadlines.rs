@@ -25,8 +25,8 @@ mod tests {
                 "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}},
             "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]}},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
             "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}}))
         .unwrap()
     }
@@ -105,7 +105,7 @@ mod tests {
                     "policy_revision": 1, "control_revision": 1, "mode_revision": 1,
                     "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                         "members_sandboxed": true}});
-                let window = call(&mut h, "operator", "shadow.window.open", &p);
+                let window = call(&mut h, "operator", "paseo.shadow.window.open", &p);
                 let mut flow = flow(operation, deadline);
                 let last = flow.pop().unwrap();
                 let submit = |h: &mut H, n: usize, (stage, outcome, data)| {
@@ -114,7 +114,7 @@ mod tests {
                         "capture": {"run_id": "r", "ordinal": n}, "kind": "stage",
                         "attempt_id": "a", "operation": operation, "stage": stage,
                         "policy_revision": 1, "native": {"outcome": outcome}, "data": data}]});
-                    let r = call(h, "observer", "shadow.submit", &p);
+                    let r = call(h, "observer", "paseo.shadow.submit", &p);
                     assert_eq!(r["results"][0]["status"], "recorded", "{case}: {r}");
                 };
                 let n = flow.len();

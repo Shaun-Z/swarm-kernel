@@ -67,7 +67,7 @@ mod tests {
                 "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": driver(DRV_A, &["ack", "lifecycle"]),
                 "driver_b": driver(DRV_B, &["ack", "lifecycle"]),
                 "driver_plain": driver(DRV_PLAIN, &["ack"])},
@@ -577,8 +577,8 @@ mod tests {
             leased(I2, "publish", "uncertain")
         ]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let of_transition = |name: &str, method: &str, params: Value| {
             let params = with(
                 params,
@@ -592,13 +592,13 @@ mod tests {
             &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
                 evidence("reconcile", "w", "driver_a", &[(I1, 1, "done"), (I2, 1, "refused")]),
-                of_transition("manifest", "swarm.mode.manifest", json!({"swarm_id": SWARM})),
-                of_transition("c", "swarm.mode.commit", json!({"operation_id": "op-c"})),
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                of_transition("manifest", "paseo.swarm.mode.manifest", json!({"swarm_id": SWARM})),
+                of_transition("c", "paseo.swarm.mode.commit", json!({"operation_id": "op-c"})),
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),
@@ -941,21 +941,21 @@ mod tests {
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(json!([leased_again(I1, "reset", "uncertain", true)]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let key = format!("rk-{I1}");
         run(
             "drain",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 evidence("refused", "w", "driver_a", &[(I1, 2, "refused")]),
                 lease("lease", "w", "driver_a"),
-                {"name": "c", "caller": "operator", "method": "swarm.mode.commit",
+                {"name": "c", "caller": "operator", "method": "paseo.swarm.mode.commit",
                     "params": {"operation_id": "op-c",
                         "use_results": {"transition_id": "b.transition_id"}}},
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),

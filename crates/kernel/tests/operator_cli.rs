@@ -426,21 +426,21 @@ mod tests {
 
     #[test]
     fn request_files_are_strict() {
-        let ok = json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report",
+        let ok = json!({"format": 1, "operator": OP, "kind": "read", "method": "paseo.shadow.report",
         "params": {"swarm_id": SWARM}, "receipt": "/tmp/r"});
         let r = operator::parse_request(ok.to_string().as_bytes()).unwrap();
         assert_eq!(r.receipt.as_deref(), Some(Path::new("/tmp/r")));
         let bad: Vec<Value> = vec![
-            json!({"format": 2, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM}}),
-            json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM}, "extra": 1}),
+            json!({"format": 2, "operator": OP, "kind": "read", "method": "paseo.shadow.report", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "paseo.shadow.report", "params": {"swarm_id": SWARM}, "extra": 1}),
             json!({"format": 1, "operator": OP, "kind": "read", "method": "policy.commit", "params": {"swarm_id": SWARM}}),
-            json!({"format": 1, "operator": OP, "kind": "operation", "method": "shadow.report", "params": {"swarm_id": SWARM}}),
-            json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM, "x": 1}}),
+            json!({"format": 1, "operator": OP, "kind": "operation", "method": "paseo.shadow.report", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "paseo.shadow.report", "params": {"swarm_id": SWARM, "x": 1}}),
             json!({"format": 1, "operator": OP, "kind": "read", "method": "message.list", "params": {"swarm_id": SWARM}}),
             json!({"format": 1, "operator": OP, "kind": "operation", "method": "policy.commit",
             "params": {"swarm_id": SWARM, "expected_revision": 1}}),
             json!({"format": 1, "operator": "drv_0123456789ABCDEFGHJKMNPQRS", "kind": "read",
-            "method": "shadow.report", "params": {"swarm_id": SWARM}}),
+            "method": "paseo.shadow.report", "params": {"swarm_id": SWARM}}),
         ];
         for b in bad {
             assert!(
@@ -460,7 +460,7 @@ mod tests {
             assert!(refused.contains("not a gated method"), "{refused}");
         }
         let dup = format!(
-            r#"{{"format":1,"format":1,"operator":"{OP}","kind":"read","method":"shadow.report","params":{{"swarm_id":"{SWARM}"}}}}"#
+            r#"{{"format":1,"format":1,"operator":"{OP}","kind":"read","method":"paseo.shadow.report","params":{{"swarm_id":"{SWARM}"}}}}"#
         );
         assert!(operator::parse_request(dup.as_bytes()).is_err());
     }

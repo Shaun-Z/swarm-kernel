@@ -1,5 +1,5 @@
-//! The online switch (SPEC §14.9): `swarm.mode.begin`, `swarm.mode.settle`,
-//! `swarm.mode.abort` and `swarm.mode.commit` toward `kernel`. Every step is one
+//! The online switch (SPEC §14.9): `paseo.swarm.mode.begin`, `paseo.swarm.mode.settle`,
+//! `paseo.swarm.mode.abort` and `paseo.swarm.mode.commit` toward `kernel`. Every step is one
 //! store transaction, idempotent per `operation_id`. Only the operator that began a
 //! transition may settle, commit or abort it; begin is gated (§12.4), and its grant
 //! binds the canonical params the commit later relies on.
@@ -10,12 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::binding::SessionOwner;
 
-use swarm_kernel_core::authority::{
-    Authority, ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
-};
+use swarm_kernel_core::authority::{Authority, AuthorityRecord};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::{
+    ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord,
+};
 use swarm_kernel_core::ids::{
     DriverId, Epoch, MemberId, OperatorId, RoleId, SessionId, SwarmId, TransitionId,
 };
@@ -25,13 +26,16 @@ use swarm_kernel_core::lineage::{
     TerminationReason,
 };
 use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs};
-use swarm_kernel_proto::authority::{
-    CommitBindingWire, CommitSessionWire, SettledCount, SettledKind, SwarmModeAbortParams,
-    SwarmModeAbortResult, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
-    SwarmModeCommitResult, SwarmModeSettleParams, SwarmModeSettleResult, manifest_digest,
-};
+use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::text::{Str, Uint53};
+use swarm_kernel_proto::ext_paseo::ExtMethod;
+use swarm_kernel_proto::ext_paseo::switch::{
+    CommitBindingWire, CommitSessionWire, HandbackRefWire, SettledCount, SettledKind,
+    SwarmModeAbortParams, SwarmModeAbortResult, SwarmModeBeginParams, SwarmModeBeginResult,
+    SwarmModeCommitParams, SwarmModeCommitResult, SwarmModeGetParams, SwarmModeGetResult,
+    SwarmModeSettleParams, SwarmModeSettleResult, TransitionView, manifest_digest,
+};
+use swarm_kernel_proto::text::{Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{DriverBinding, MemberWire, PolicyWire};
 
 use crate::caller::Caller;
@@ -100,6 +104,56 @@ fn check_commit_bindings(
 }
 
 impl<S: Store> Service<S> {
+    pub(crate) fn swarm_mode_get(&mut self, caller: &Caller, p: SwarmModeGetParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        Ok((to_object(&self.mode_view(&swarm)?)?, Vec::new()))
+    }
+
+    /// The `paseo.swarm.mode.get` result of `swarm`, for the caller to authorize.
+    pub(crate) fn mode_view(&self, swarm: &SwarmId) -> Result<SwarmModeGetResult, KernelError> {
+        let record = self.authority_of(swarm)?;
+        let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
+        let last_transition = self
+            .store
+            .last_transition(swarm)?
+            .map(|t| self.decoded(swarm, "transition", TransitionView::from_core(&t)))
+            .transpose()?;
+        Ok(SwarmModeGetResult {
+            record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
+            policy_revision: uint(policy_revision)?,
+            lineage_revision: uint(record.lineage_revision)?,
+            last_transition,
+            last_handback: self.last_handback(swarm, &record)?,
+        })
+    }
+
+    /// The hand-back record that made a managed `native` Swarm `native`: the one whose
+    /// `mode_revision` after is the Swarm's, online or offline, whatever the wall clock
+    /// did. A managed `native` Swarm without one is a damaged store.
+    fn last_handback(
+        &self,
+        swarm: &SwarmId,
+        record: &AuthorityRecord,
+    ) -> Result<Option<HandbackRefWire>, KernelError> {
+        if !record.is_managed_native() {
+            return Ok(None);
+        }
+        for id in self.store.handbacks_of(swarm)? {
+            let (revisions, meta) = self
+                .handback_place(swarm, &id)?
+                .ok_or_else(|| self.missing("handback"))?;
+            if revisions.mode_revision.after.get() == record.mode_revision {
+                let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
+                return Ok(Some(HandbackRefWire {
+                    handback_id: Str(id),
+                    handback_digest: digest,
+                }));
+            }
+        }
+        Err(self.missing("handback"))
+    }
+
     /// The transition `id` and its detail, for the operator that began it: unknown or
     /// out of scope is `not_found`; another operator gets `forbidden`.
     fn own_transition(
@@ -115,12 +169,16 @@ impl<S: Store> Service<S> {
         Ok(detail)
     }
 
-    /// `swarm.mode.begin` (SPEC §14.9; gated, the grant is consumed before this runs).
+    /// `paseo.swarm.mode.begin` (SPEC §14.9; gated, the grant is consumed before this runs).
     pub(crate) fn swarm_mode_begin(&mut self, caller: &Caller, p: SwarmModeBeginParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
-        let key = Self::op_key(caller, Method::SwarmModeBegin, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::SwarmModeBegin),
+            &p.operation_id.0,
+        );
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
@@ -310,7 +368,7 @@ impl<S: Store> Service<S> {
         Ok((result, Vec::new()))
     }
 
-    /// `swarm.mode.settle` (SPEC §14.9; `fencing_in` only): records the host's
+    /// `paseo.swarm.mode.settle` (SPEC §14.9; `fencing_in` only): records the host's
     /// settlement of old-path items, idempotent per (transition, `item_ref`).
     pub(crate) fn swarm_mode_settle(
         &mut self,
@@ -318,7 +376,11 @@ impl<S: Store> Service<S> {
         p: SwarmModeSettleParams,
     ) -> Outcome {
         let detail = self.own_transition(caller, &p.transition_id.0)?;
-        let key = Self::op_key(caller, Method::SwarmModeSettle, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::SwarmModeSettle),
+            &p.operation_id.0,
+        );
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
@@ -393,11 +455,15 @@ impl<S: Store> Service<S> {
         Ok((result, Vec::new()))
     }
 
-    /// `swarm.mode.abort` (SPEC §14.9): closes an open transition without changing
+    /// `paseo.swarm.mode.abort` (SPEC §14.9): closes an open transition without changing
     /// authority.
     pub(crate) fn swarm_mode_abort(&mut self, caller: &Caller, p: SwarmModeAbortParams) -> Outcome {
         let detail = self.own_transition(caller, &p.transition_id.0)?;
-        let key = Self::op_key(caller, Method::SwarmModeAbort, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::SwarmModeAbort),
+            &p.operation_id.0,
+        );
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
@@ -459,7 +525,7 @@ fn role_grants_json(policy: &PolicyWire, role: &RoleId) -> Result<Option<Vec<u8>
 }
 
 impl<S: Store> Service<S> {
-    /// `swarm.mode.commit` (SPEC §14.9). Toward `kernel`: the recorded settlement
+    /// `paseo.swarm.mode.commit` (SPEC §14.9). Toward `kernel`: the recorded settlement
     /// must match the begin manifest; then one transaction commits the policy
     /// without the imported members, retires every earlier lineage generation
     /// (`switch_retired`), ends every open intent of an earlier kernel period
@@ -472,7 +538,11 @@ impl<S: Store> Service<S> {
         p: SwarmModeCommitParams,
     ) -> Outcome {
         let detail = self.own_transition(caller, &p.transition_id.0)?;
-        let key = Self::op_key(caller, Method::SwarmModeCommit, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::SwarmModeCommit),
+            &p.operation_id.0,
+        );
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));

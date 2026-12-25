@@ -19,7 +19,6 @@ use swarm_kernel_core::policy::{
     PolicyError, PolicyFormat, PolicyParts, Role,
 };
 
-pub use crate::ext_paseo::register::{SwarmRegisterParams, SwarmRegisterResult};
 use crate::text::{
     Body, Cursor, Digest, Locator, NativeAgentId, Positive, Reason, Str, Summary, ThreadTitle,
     Uint53, present,
@@ -859,13 +858,13 @@ pub struct PolicyCommitParams {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub publication: Option<crate::lifecycle::PublicationWire>,
+    pub publication: Option<crate::ext_paseo::plan::PublicationWire>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub workspace: Option<crate::lifecycle::WorkspaceWire>,
+    pub workspace: Option<crate::ext_paseo::plan::WorkspaceWire>,
 }
 
 impl PolicyCommitParams {
@@ -891,7 +890,7 @@ impl Limits for PolicyCommitParams {
     }
 }
 
-/// `registration_v0_4` (SPEC §15.5): the natural key of `swarm.register`, plus a
+/// `registration_v0_4` (SPEC §15.5): the natural key of `paseo.swarm.register`, plus a
 /// title and the Project location recorded as opaque data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -909,7 +908,7 @@ pub struct CreateRegistrationWire {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub placement: Option<crate::shadow::OpaqueRef>,
+    pub placement: Option<crate::text::OpaqueRef>,
 }
 
 /// `swarm.create.params` (SPEC §15.5). Served in 0.3 sessions until H1-7 negotiates

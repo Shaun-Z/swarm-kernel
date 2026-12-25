@@ -7,7 +7,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel::{adopt, operator};
-    use swarm_kernel_core::authority::{Authority, Revisions};
+    use swarm_kernel_core::authority::Authority;
+    use swarm_kernel_core::ext_paseo::switch::Revisions;
     use swarm_kernel_core::traits::SwarmRecord;
     use swarm_kernel_server::AdoptView;
     use swarm_kernel_store::SqliteStore;
@@ -112,7 +113,7 @@ mod tests {
         );
         let register = |locator: String| {
             let p = json!({"operation_id": "o", "team_id": "t", "locator": locator});
-            self::shown(&request("swarm.register", &p).unwrap()).unwrap()
+            self::shown(&request("paseo.swarm.register", &p).unwrap()).unwrap()
         };
         check(
             &register(sent("LOCATOR")),

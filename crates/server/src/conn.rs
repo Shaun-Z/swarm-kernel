@@ -193,6 +193,7 @@ impl Connection {
             },
             Phase::Ready(caller) => {
                 let role = caller.role();
+                let extension = caller.extension;
                 match envelope::decode(payload) {
                     // No valid id: close without a response (SPEC §3 rule 6).
                     Err(e) => self.close_with(e.id, &e.error),
@@ -231,7 +232,9 @@ impl Connection {
                             return respond(self.encode_error(id, &busy), false);
                         }
                         // A defined method the role may not call: forbidden, stay open.
-                        if !method.allowed(role) {
+                        // The same answer without the extension, and before the params are
+                        // read, so that they do not change it (SPEC §15.12).
+                        if !method.allowed(role) || method.is_extension() && !extension {
                             let reply = self.encode_error(id, &KernelError::Forbidden);
                             return respond(reply, false);
                         }

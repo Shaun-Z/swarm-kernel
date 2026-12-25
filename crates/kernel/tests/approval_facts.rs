@@ -348,7 +348,7 @@ mod tests {
         let mut w = World::new();
         let p = w.commit(&["lead", "bob", "carol"], json!([]));
         let of_another_method = w.h.facts_digest(
-            "swarm.register",
+            "paseo.swarm.register",
             &json!({"locator": "l",
             "team_id": "t", "operation_id": "o"}),
         );

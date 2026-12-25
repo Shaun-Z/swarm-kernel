@@ -353,7 +353,7 @@ entry point while preserving the existing Off and Shadow paths.
   `downgrade_request`, the receipt file against `downgrade_receipt`, and
   the record returned by `swarm downgrade` or `swarm receipt` against
   `handback_record` before accepting it as hand-back evidence.
-  [CLI schemas](../protocol/schema/authority.json)
+  [CLI schemas](../protocol/schema/ext-paseo.json)
 - **Restart a listing after a stale cursor is refused.** Once the plugin
   pins a kernel release, retry a page request once without the cursor
   when it returns `invalid_params` and the request carried a non-empty

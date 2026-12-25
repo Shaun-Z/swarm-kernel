@@ -1,9 +1,10 @@
 //! The I/O seams of the kernel. `core` defines them; concrete implementations live in
 //! the store, transport and binary crates, and deterministic ones in `testkit`.
 
-use crate::authority::{AuthorityRecord, Registration, TransitionRecord};
+use crate::authority::AuthorityRecord;
 use crate::availability::{AvailabilityWrite, Deadline, Hold};
 use crate::delivery::{DeliveryState, DeliveryStatus};
+use crate::ext_paseo::switch::{Registration, TransitionRecord};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
     CredentialId, DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId,
@@ -562,7 +563,7 @@ pub struct DrainAtStart {
     pub transition: crate::ids::TransitionId,
     /// `item_ref` and kind of every stored item, as text: the row may be damaged.
     pub items: Vec<(String, String)>,
-    /// The stored answers to `swarm.mode.begin` that name this switch or that the switch
+    /// The stored answers to `paseo.swarm.mode.begin` that name this switch or that the switch
     /// names as its own, with whether it does.
     pub answers: Vec<(bool, Vec<u8>)>,
 }
@@ -632,7 +633,7 @@ pub struct OperationRecord {
     pub auth: Option<crate::operator::Auth>,
 }
 
-/// A registered swarm (SPEC §7.1 `swarm.register`). `locator` is opaque.
+/// A registered swarm (SPEC §7.1 `paseo.swarm.register`). `locator` is opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwarmRecord {
     pub swarm_id: SwarmId,
@@ -973,33 +974,33 @@ pub trait AuthorityStore {
     fn transition_detail(
         &self,
         id: &TransitionId,
-    ) -> Result<Option<crate::authority::TransitionDetail>, StoreError>;
+    ) -> Result<Option<crate::ext_paseo::switch::TransitionDetail>, StoreError>;
     /// The settlement rows recorded for a switch, by `item_ref`.
     fn settlements(
         &self,
         id: &TransitionId,
-    ) -> Result<Vec<crate::authority::SettlementRecord>, StoreError>;
+    ) -> Result<Vec<crate::ext_paseo::switch::SettlementRecord>, StoreError>;
     /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
     /// compared value changed or the transition is not open.
-    fn switch(&mut self, write: crate::authority::SwitchWrite) -> Result<(), StoreError>;
+    fn switch(&mut self, write: crate::ext_paseo::switch::SwitchWrite) -> Result<(), StoreError>;
     /// Who had the Swarm before an adoption (SPEC §12.6): the adopter of its last
-    /// `swarm.adopted` audit event, otherwise the principal of the `swarm.register`
+    /// `swarm.adopted` audit event, otherwise the principal of the `paseo.swarm.register`
     /// that created it. `None` when neither names an operator. Information only.
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
     /// The manifest a `to: native` switch froze at begin, by `item_ref`.
     fn manifest(
         &self,
         id: &TransitionId,
-    ) -> Result<Vec<crate::authority::ManifestItem>, StoreError>;
+    ) -> Result<Vec<crate::ext_paseo::switch::ManifestItem>, StoreError>;
     /// At most `limit` manifest rows of `id` whose `item_ref` is bytewise greater
     /// than `after` (all from the start when `None`), by `item_ref` (SPEC §14.9
-    /// `swarm.mode.manifest`, P3-17): one range read on the primary key.
+    /// `paseo.swarm.mode.manifest`, P3-17): one range read on the primary key.
     fn manifest_page(
         &self,
         id: &TransitionId,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<crate::authority::ManifestItem>, StoreError>;
+    ) -> Result<Vec<crate::ext_paseo::switch::ManifestItem>, StoreError>;
     /// As [`Self::manifest_page`], over the settlement rows a `to: kernel` host
     /// recorded.
     fn settlements_page(
@@ -1007,7 +1008,7 @@ pub trait AuthorityStore {
         id: &TransitionId,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<crate::authority::SettlementRecord>, StoreError>;
+    ) -> Result<Vec<crate::ext_paseo::switch::SettlementRecord>, StoreError>;
     /// The number of settlement rows recorded for `id` (at most 16,384, §14.9).
     fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError>;
     /// A hand-back record of `swarm` without its items; `None` if unknown there.
@@ -1015,7 +1016,7 @@ pub trait AuthorityStore {
         &self,
         swarm: &SwarmId,
         id: &crate::ids::HandbackId,
-    ) -> Result<Option<crate::authority::HandbackMeta>, StoreError>;
+    ) -> Result<Option<crate::ext_paseo::switch::HandbackMeta>, StoreError>;
     /// The hand-back records of `swarm`. A store may return the newest first to keep
     /// the search short, but no caller relies on the order.
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
@@ -1025,26 +1026,27 @@ pub trait AuthorityStore {
     /// Every readable open switch to `native`, for the check of a start (SPEC §15.11).
     fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError>;
     /// Every readable hand-back record, for the check of a start (SPEC §15.11).
-    fn handbacks_at_start(&self) -> Result<Vec<crate::authority::HandbackMeta>, StoreError>;
+    fn handbacks_at_start(&self)
+    -> Result<Vec<crate::ext_paseo::switch::HandbackMeta>, StoreError>;
     /// Up to `limit` canonical items of `part` of record `id` from position `from`,
     /// in order (`header` and `policy` have exactly one, at 0).
     fn handback_items(
         &self,
         id: &crate::ids::HandbackId,
-        part: crate::authority::HandbackPart,
+        part: crate::ext_paseo::switch::HandbackPart,
         from: u64,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, StoreError>;
     /// Marks a hand-back record consumed in one transaction with its audit.
     fn consume_handback(
         &mut self,
-        consume: crate::authority::HandbackConsume,
+        consume: crate::ext_paseo::switch::HandbackConsume,
     ) -> Result<(), StoreError>;
 }
 
 /// A principal of SPEC §12.2: an operator, or a driver created under one operator.
 /// Scopes are the swarms granted to it (by creation, for a driver, or by
-/// `swarm.register`). Tokens exist only as their SHA-256 hash.
+/// `paseo.swarm.register`). Tokens exist only as their SHA-256 hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrincipalRecord {
     pub id: PrincipalRef,

@@ -1,22 +1,15 @@
 //! Wire types of the authority methods of protocol 0.3 (SPEC §14.2,
-//! `schema/authority.json`): `swarm.mode.get`, `swarm.list`, `operation.lookup` and
-//! `driver.attach`, plus the `registration` refs of `swarm.register`.
+//! `schema/authority.json`): `paseo.swarm.mode.get`, `swarm.list`, `operation.lookup` and
+//! `driver.attach`, plus the `registration` refs of `paseo.swarm.register`.
 
+use crate::ext_paseo::switch::{PlacementWire, RegistrationWire, TransitionView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use swarm_kernel_core::authority::{Authority, AuthorityRecord, NativeMode};
+use swarm_kernel_core::authority::{Authority, AuthorityRecord};
+use swarm_kernel_core::ext_paseo::switch::NativeMode;
 use swarm_kernel_core::ids::{BindingKind, MemberId, OperationId, ProjectId, SwarmId, TeamId};
 
-pub use crate::ext_paseo::switch::{
-    BarrierWire, CommitBindingWire, CommitSessionWire, DRAIN_TIMEOUT_MS, HandbackRefWire, HostWire,
-    ItemStateWire, KernelBegin, MAX_BEGIN_DRIVERS, MAX_LAST_NATIVE_SEQ, MAX_MANIFEST,
-    ManifestEntryWire, ManifestItemsWire, PlacementWire, RecordedSettlementWire, RegistrationWire,
-    SettledCount, SettledKind, SettlementItemWire, SwarmModeAbortParams, SwarmModeAbortResult,
-    SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams, SwarmModeCommitResult,
-    SwarmModeGetParams, SwarmModeGetResult, SwarmModeManifestParams, SwarmModeManifestResult,
-    SwarmModeSettleParams, SwarmModeSettleResult, TransitionView, manifest_digest,
-};
-use crate::shadow::OpaqueRef;
+use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, TextError, Uint53, present};
 use crate::wire::SessionRef;
 

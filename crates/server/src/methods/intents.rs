@@ -2,7 +2,7 @@
 //! the intent evidence of `driver.reconcile`, lease lapse and revocation,
 //! `intent.resolve`, `intent.list`, dependencies (`dependency_failed`, `workspace`
 //! placement), `lifecycle.available`, the Apply plan of `policy.commit`,
-//! `member.reset` and `placement.change`.
+//! `member.reset` and `paseo.placement.change`.
 //!
 //! Every write goes through [`Service::commit_intents`], which cancels the
 //! dependents of failed or cancelled intents in the same transaction and wakes the
@@ -10,11 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::{AuthorityRecord, Placement};
+use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
@@ -23,13 +24,14 @@ use swarm_kernel_core::lineage::{
 };
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWrite, WallMs};
-use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::ext_paseo::ExtMethod;
+use swarm_kernel_proto::ext_paseo::plan::{PlacementChangeParams, PlacementChangeResult};
+use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
 use swarm_kernel_proto::lifecycle::{
     DriverIntentReportParams, IntentEvidence, IntentEvidenceWire, IntentListParams,
     IntentListResult, IntentOutcomeWire, IntentResolveParams, IntentStateResult, MemberIntentWire,
-    MemberResetParams, MemberResetResult, PlacementChangeParams, PlacementChangeResult, PlanAction,
-    PlanEntryWire, ResolveAction,
+    MemberResetParams, MemberResetResult, PlanAction, PlanEntryWire, ResolveAction,
 };
 use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
@@ -233,8 +235,8 @@ pub(crate) struct KernelCommit {
 #[derive(Clone, Copy)]
 pub(crate) struct PlanRequest<'a> {
     pub plan: Option<&'a [swarm_kernel_proto::lifecycle::PlanEntryWire]>,
-    pub publication: Option<&'a swarm_kernel_proto::lifecycle::PublicationWire>,
-    pub workspace: Option<&'a swarm_kernel_proto::lifecycle::WorkspaceWire>,
+    pub publication: Option<&'a swarm_kernel_proto::ext_paseo::plan::PublicationWire>,
+    pub workspace: Option<&'a swarm_kernel_proto::ext_paseo::plan::WorkspaceWire>,
 }
 
 impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
@@ -1313,7 +1315,11 @@ impl<S: Store> Service<S> {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
-        let key = Self::op_key(caller, Method::PlacementChange, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::PlacementChange),
+            &p.operation_id.0,
+        );
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));

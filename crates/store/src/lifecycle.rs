@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use swarm_kernel_core::authority::{AuthMethod, Placement};
+use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::EffectDomain;
+use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
     SessionId, SwarmId,

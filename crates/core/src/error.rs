@@ -140,6 +140,9 @@ pub enum Reason {
     /// 0.4 (SPEC §15.5, §15.12): an extension method on a Swarm made by
     /// `swarm.create`.
     NotExtensionSwarm,
+    /// 0.4 (SPEC §15.12): `policy.commit` or `policy.get` on a `native` Swarm from a
+    /// connection that did not ask for the extension.
+    NotKernelAuthority,
     /// 0.4 (SPEC §15.5): `swarm.create` with the natural key of a Swarm in the
     /// caller's scopes; the error carries that Swarm ([`KernelError::SwarmExists`]).
     SwarmExists,
@@ -152,7 +155,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 51] = [
+    pub const ALL: [Reason; 52] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -201,6 +204,7 @@ impl Reason {
         Reason::KindChangeGated,
         Reason::OwnerChanged,
         Reason::NotExtensionSwarm,
+        Reason::NotKernelAuthority,
         Reason::SwarmExists,
         Reason::CeilingExceeds,
         Reason::CredentialLimit,
@@ -256,6 +260,7 @@ impl Reason {
             Reason::KindChangeGated => "kind_change_gated",
             Reason::OwnerChanged => "owner_changed",
             Reason::NotExtensionSwarm => "not_extension_swarm",
+            Reason::NotKernelAuthority => "not_kernel_authority",
             Reason::SwarmExists => "swarm_exists",
             Reason::CeilingExceeds => "ceiling_exceeds",
             Reason::CredentialLimit => "credential_limit",

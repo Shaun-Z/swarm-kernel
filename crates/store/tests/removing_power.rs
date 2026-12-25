@@ -48,7 +48,7 @@ mod tests {
     fn harness() -> H {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
-                "capabilities": ["ack", "lifecycle"]})
+                "capabilities": ["ack", "lifecycle", "ext.paseo"]})
         };
         let generated = |id: &str| {
             json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
@@ -64,7 +64,7 @@ mod tests {
                 "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
                     "max_depth": 2, "allowed_providers": ["codex"]}},
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}},
@@ -848,7 +848,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(raw(&h).execute(&sql(set), []).unwrap(), 1);
                 let read = json!({"swarm_id": SWARM});
-                let r = call(&mut h, label, "swarm.mode.get", &read);
+                let r = call(&mut h, label, "paseo.swarm.mode.get", &read);
                 assert_eq!(r.code(), Some("unauthenticated"), "{label} {set}");
                 // Nothing goes to it, and the pass over idle connections closes it.
                 let c = caller(&h, label);
@@ -860,10 +860,10 @@ mod tests {
                     Some("operator")
                 };
                 if let Some(other) = other {
-                    ok(&call(&mut h, other, "swarm.mode.get", &read));
+                    ok(&call(&mut h, other, "paseo.swarm.mode.get", &read));
                 }
                 let mut h = repaired(h, &sql(&format!("{column} = {old}")));
-                ok(&call(&mut h, label, "swarm.mode.get", &read));
+                ok(&call(&mut h, label, "paseo.swarm.mode.get", &read));
             }
         }
     }

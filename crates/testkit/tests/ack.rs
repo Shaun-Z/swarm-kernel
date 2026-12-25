@@ -107,7 +107,7 @@ mod tests {
         json!({
             "clock": {"now_utc_ms": NOW},
             "policy": policy(&members),
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -645,17 +645,17 @@ mod tests {
         add(&mut f, 1, "bob", "queued", &json!({}));
         add(&mut f, 2, "bob", "queued", &json!({}));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "swarm_id": SWARM, "operation_id": "begin",
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "swarm_id": SWARM, "operation_id": "begin",
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
-        let begun = ok(&call(&mut h, "operator", "swarm.mode.begin", &begin));
+        let begun = ok(&call(&mut h, "operator", "paseo.swarm.mode.begin", &begin));
         assert_eq!(begun["manifest_count"], 2);
         let transition = begun["transition_id"].clone();
         let p = json!({"swarm_id": SWARM, "transition_id": transition});
         // What the switch froze, without the states of now that the items show beside it.
         let frozen = |h: &mut Harness<S>| {
-            let mut m = ok(&call(h, "operator", "swarm.mode.manifest", &p));
+            let mut m = ok(&call(h, "operator", "paseo.swarm.mode.manifest", &p));
             for item in m["items"].as_array_mut().unwrap() {
                 let item = item.as_object_mut().unwrap();
                 item.retain(|k, _| !["state", "outcome_unknown"].contains(&k.as_str()));
@@ -664,14 +664,19 @@ mod tests {
         };
         let before = frozen(&mut h);
         let commit = json!({"operation_id": "commit", "transition_id": transition});
-        let early = call(&mut h, "operator", "swarm.mode.commit", &commit);
+        let early = call(&mut h, "operator", "paseo.swarm.mode.commit", &commit);
         assert!(String::from_utf8_lossy(&early.raw).contains("drain_pending"));
 
         assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
         assert_eq!(lease(&mut h), [dlv(2)]);
         assert_eq!(ack(&mut h, &who, &[2]), ["consumed"]);
         assert_eq!(frozen(&mut h), before);
-        let done = ok(&call(&mut h, "operator", "swarm.mode.commit", &commit));
+        let done = ok(&call(
+            &mut h,
+            "operator",
+            "paseo.swarm.mode.commit",
+            &commit,
+        ));
         assert_eq!(done["settled"], json!([]), "{done}");
         for n in [1, 2] {
             assert_eq!(state(&h, n).0, DeliveryState::Consumed);

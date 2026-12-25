@@ -4,7 +4,10 @@
 //! uses one of these.
 
 pub mod handback;
+pub mod method;
 pub mod plan;
 pub mod register;
 pub mod shadow;
 pub mod switch;
+
+pub use method::{CAPABILITY, ExtMethod, ExtParams, serves_extension};

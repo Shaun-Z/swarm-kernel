@@ -10,14 +10,14 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
-use swarm_kernel_core::shadow::{
+use swarm_kernel_core::ext_paseo::shadow::{
     AggregateKey, CaptureRow, GapRow, ShadowBatch, WindowRecord, WindowScope, WindowState,
 };
+use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
 use swarm_kernel_core::traits::{Clock, OperationKey, OperationRecord, PrincipalRef, WallMs};
 use swarm_kernel_proto::handshake::Version;
+use swarm_kernel_server::comparison::compare::COMPARATOR_VERSION;
 use swarm_kernel_server::conn::{Connection, Step};
-use swarm_kernel_server::shadow::compare::COMPARATOR_VERSION;
 
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
@@ -187,7 +187,7 @@ fn seed_window<S: FixtureStore>(
     let op = OperationRecord {
         key: OperationKey {
             principal: PrincipalRef::Operator(operator),
-            method: "shadow.window.open",
+            method: "paseo.shadow.window.open",
             // Several seeded windows may share an open_operation_id; only the
             // window record keeps it, the operation table needs a unique key.
             operation_id: parse(&format!("seed-{}", &id[4..]))?,
@@ -587,7 +587,7 @@ fn expect_response(
         return;
     }
     match (r.ok(), w.get("result")) {
-        (Some(got), Some(want)) if method == "shadow.stages" => {
+        (Some(got), Some(want)) if method == "paseo.shadow.stages" => {
             stages_subset(name, got, want, binds, diffs);
         }
         (Some(got), Some(want)) => {
@@ -621,9 +621,9 @@ fn strings(v: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The README step assertions on stage rows: for `shadow.submit`, the stage of the
-/// submitted stage observation (the last one) looked up in `shadow.stages`; for
-/// `shadow.stages`, the filtered result itself.
+/// The README step assertions on stage rows: for `paseo.shadow.submit`, the stage of the
+/// submitted stage observation (the last one) looked up in `paseo.shadow.stages`; for
+/// `paseo.shadow.stages`, the filtered result itself.
 fn expect_stages<S: FixtureStore>(
     h: &mut Harness<S>,
     name: &str,
@@ -642,7 +642,7 @@ fn expect_stages<S: FixtureStore>(
     if !unknown.is_empty() {
         diffs.push(format!("{name}: expectations not executed: {unknown:?}"));
     }
-    if method == "shadow.stages" {
+    if method == "paseo.shadow.stages" {
         let rows: Vec<Value> = r
             .ok()
             .and_then(|x| x.get("stages")?.as_array().cloned())
@@ -691,7 +691,7 @@ fn expect_stages<S: FixtureStore>(
     let op = h.caller("operator")?;
     let stages = h.call(
         &op,
-        "shadow.stages",
+        "paseo.shadow.stages",
         &json!({"swarm_id": h.swarm.to_string(), "window_id": at(params, "window_id"),
             "limit": 200}),
     );
@@ -740,7 +740,7 @@ fn expect_stages<S: FixtureStore>(
     Ok(())
 }
 
-/// `shadow.stages` is a row subset (README): each expected row is matched by
+/// `paseo.shadow.stages` is a row subset (README): each expected row is matched by
 /// `(window_id, observation_id)` and compared exactly; other fields compare as usual.
 fn stages_subset(
     name: &str,
@@ -811,7 +811,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         let obs = h.caller("observer")?;
         let r = h.call(
             &obs,
-            "shadow.submit",
+            "paseo.shadow.submit",
             &json!({"window_id": window, "observations": observations}),
         );
         let e = field(case, "expected")?;
@@ -851,7 +851,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         let op = h.caller("operator")?;
         let stages = h.call(
             &op,
-            "shadow.stages",
+            "paseo.shadow.stages",
             &json!({"swarm_id": h.swarm.to_string(), "window_id": window, "limit": 200}),
         );
         let records: Vec<Value> = stages
@@ -891,7 +891,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             } else {
                 let report = h.call(
                     &op,
-                    "shadow.report",
+                    "paseo.shadow.report",
                     &json!({"swarm_id": h.swarm.to_string(), "window_id": window}),
                 );
                 let counted: Vec<Value> = report
@@ -917,7 +917,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             }
             let r = h.call(
                 &obs,
-                "shadow.submit",
+                "paseo.shadow.submit",
                 &json!({"window_id": window, "observations": [again]}),
             );
             let reason = r
@@ -939,19 +939,19 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
 fn default_params(v: &Vector, method: &str) -> Result<Value, String> {
     let swarm = crate::harness::SWARM;
     Ok(match method {
-        "shadow.window.open" => {
+        "paseo.shadow.window.open" => {
             json!({"swarm_id": swarm, "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
             "operation_id": "case-open", "policy_revision": 3, "control_revision": 2,
             "mode_revision": 1, "trust": {"host": "sandboxed", "operator_approved_baseline": true,
             "members_sandboxed": true}})
         }
-        "shadow.submit" => {
+        "paseo.shadow.submit" => {
             json!({"window_id": first_window(v).unwrap_or_default(), "observations": [
             {"observation_id": "case-1", "observed_at": 1_050_000, "capture": {"run_id": "r", "ordinal": 1},
              "kind": "fact", "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "agent-bob",
              "state": "idle", "reserved": false}}]})
         }
-        "shadow.windows" | "shadow.report" => json!({"swarm_id": swarm}),
+        "paseo.shadow.windows" | "paseo.shadow.report" => json!({"swarm_id": swarm}),
         "message.send" => {
             json!({"swarm_id": swarm, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
             "to": "bob", "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "case"})
@@ -989,11 +989,8 @@ fn call_at<S: FixtureStore>(
 }
 
 fn version_of(case: &Value) -> Result<Version, String> {
-    match text(case, "version")? {
-        "0.1" => Ok(Version::V0_1),
-        "0.2" => Ok(Version::V0_2),
-        other => Err(format!("version {other}")),
-    }
+    let v = text(case, "version")?;
+    v.parse().map_err(|_| format!("version {v}"))
 }
 
 fn version_cases<S: FixtureStore>(v: &Vector) -> Out {
@@ -1085,12 +1082,12 @@ fn observer_cases<S: FixtureStore>(v: &Vector) -> Out {
         };
         let (mut h, _) = harness::<S>(v)?;
         let mut params = default_params(v, method).unwrap_or(json!({}));
-        if method == "shadow.submit" && first_window(v).is_err() {
+        if method == "paseo.shadow.submit" && first_window(v).is_err() {
             let op = h.caller("operator")?;
             let open = h.call(
                 &op,
-                "shadow.window.open",
-                &default_params(v, "shadow.window.open")?,
+                "paseo.shadow.window.open",
+                &default_params(v, "paseo.shadow.window.open")?,
             );
             let id = open
                 .ok()

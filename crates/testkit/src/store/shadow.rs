@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 
 use super::{MemoryStore, Tables, points, record_operation, row};
-use swarm_kernel_core::ids::{SwarmId, WindowId};
-use swarm_kernel_core::shadow::{
+use swarm_kernel_core::ext_paseo::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, LineageRow,
     ObservationBody, ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowState,
 };
+use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

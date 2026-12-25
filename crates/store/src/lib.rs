@@ -63,13 +63,14 @@ use std::sync::Arc;
 
 use crate::damage::served;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
+use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord};
 use swarm_kernel_core::availability::AvailabilityWrite;
 use swarm_kernel_core::binding::{
     DeliveryDomain, SessionEndReason, SessionOwner, owner_fits_bytes,
 };
 use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
+use swarm_kernel_core::ext_paseo::switch::Registration;
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq,
     SessionId, SwarmId, TeamId,
@@ -4006,7 +4007,7 @@ impl SqliteStore {
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
         key: &str,
-        g: &swarm_kernel_core::shadow::GapRow,
+        g: &swarm_kernel_core::ext_paseo::shadow::GapRow,
     ) -> Result<(), StoreError> {
         let (gap_id, digest) = if g.source == "observer" {
             (format!("observer:{key}"), Some(vec![0u8; 32]))
@@ -4036,7 +4037,7 @@ impl SqliteStore {
     pub fn seed_capture(
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
-        c: &swarm_kernel_core::shadow::CaptureRow,
+        c: &swarm_kernel_core::ext_paseo::shadow::CaptureRow,
     ) -> Result<(), StoreError> {
         self.conn
             .execute(

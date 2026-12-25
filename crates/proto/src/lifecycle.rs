@@ -2,7 +2,7 @@
 //! `schema/lifecycle.json`): `member.spawn`, `member.approve`, `member.reject`,
 //! `member.terminate`, `lineage.get`, `member.proposals`, `driver.intents`,
 //! `driver.intent_report`, `intent.resolve`, `intent.list`, `member.reset` and
-//! `placement.change`, the Apply plan of `policy.commit`, with the lineage member,
+//! `paseo.placement.change`, the Apply plan of `policy.commit`, with the lineage member,
 //! proposal and intent views and `as_of` (`common.json`).
 
 use serde::{Deserialize, Serialize};
@@ -16,11 +16,8 @@ use swarm_kernel_core::lineage::{
     SpawnReason, TerminateScope, TerminationReason,
 };
 
-use crate::authority::PlacementWire;
-pub use crate::ext_paseo::plan::{
-    PlacementChangeParams, PlacementChangeResult, PublicationWire, RebindEntryWire, WorkspaceWire,
-};
-use crate::shadow::OpaqueRef;
+use crate::ext_paseo::switch::PlacementWire;
+use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Positive, Reason, Str, Uint53, present};
 use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
 
@@ -641,7 +638,7 @@ impl PlanEntryWire {
     }
 }
 
-/// `{member_id, intent_id}` of the `policy.commit` and `placement.change` results.
+/// `{member_id, intent_id}` of the `policy.commit` and `paseo.placement.change` results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberIntentWire {

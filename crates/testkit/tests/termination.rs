@@ -10,9 +10,9 @@ mod tests {
     use swarm_kernel_core::lineage::Intent;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuthorityStore, Clock, PrincipalRef, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
-    use swarm_kernel_proto::handback::DOWNGRADE_METHOD;
+    use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
@@ -70,7 +70,7 @@ mod tests {
                     "max_depth": 2, "allowed_providers": ["codex"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": capabilities}},
             "passphrases": ["operator"],
@@ -274,7 +274,7 @@ mod tests {
             let n = self.now();
             let closed_at = self.h.clock.wall().0;
             let begin = self.operator_granted(
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 &json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
                     "native_mode": "off", "expected_mode_revision": n.mode,
                     "expected_policy_revision": n.policy, "expected_lineage_revision": n.lineage,
@@ -285,7 +285,7 @@ mod tests {
             );
             self.wait(DRAIN);
             self.operator(
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 &json!({"transition_id": begin["transition_id"], "operation_id": "op-out-2"}),
             );
         }
@@ -338,7 +338,7 @@ mod tests {
             let closed_at = self.h.clock.wall().0;
             let none = manifest_digest(std::iter::empty()).unwrap();
             let begin = self.operator_granted(
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 &json!({"swarm_id": SWARM, "operation_id": "op-back", "to": "kernel",
                     "expected_mode_revision": n.mode, "expected_policy_revision": n.policy,
                     "expected_lineage_revision": n.lineage,
@@ -363,7 +363,7 @@ mod tests {
                     "binding": {"kind": "paseo", "agent_id": agent}})
             };
             self.operator(
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 &json!({"transition_id": transition, "operation_id": "op-back-2",
                     "bindings": [bound("lead", "agent-lead"), bound("alice", "agent-alice"),
                         bound("kid", "fixture-agent")]}),
@@ -719,10 +719,10 @@ mod tests {
             "operation_id": "op-place"});
         let mut f = with_kid(fixture(idempotent));
         f["intents"] = json!([uncertain(pinned(I1, "rebind", "placement", "rk-first"))]);
-        let f = granted(f, "placement.change", &change);
+        let f = granted(f, "paseo.placement.change", &change);
         let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
-        k.operator("placement.change", &change);
+        k.operator("paseo.placement.change", &change);
         k.attach();
         assert_eq!(k.lease(), ["rk-second"]);
         k.lapse("rk-second");
@@ -784,10 +784,10 @@ mod tests {
             "rebind": [{"member_id": "kid", "expected_session": kid_session(),
                 "replay_key": "rk-rebind"}],
             "operation_id": "op-place"});
-        let f = granted(with_kid(fixture(true)), "placement.change", &change);
+        let f = granted(with_kid(fixture(true)), "paseo.placement.change", &change);
         let mut k = Kit::<S>::new(&f);
         k.attach();
-        k.operator("placement.change", &change);
+        k.operator("paseo.placement.change", &change);
         assert_eq!(k.lease(), ["rk-rebind"]);
         k.lapse("rk-rebind");
         k.wait(QUARTER_HOUR);
@@ -1041,7 +1041,7 @@ mod tests {
         let (mut k, policy) = after_a_downgrade::<S>(false);
         let transition = k.begin_return(&policy);
         k.operator(
-            "swarm.mode.abort",
+            "paseo.swarm.mode.abort",
             &json!({"transition_id": transition, "operation_id": "op-abort", "reason": "test"}),
         );
         for (_, kind, _, key) in OLD {
@@ -1053,7 +1053,7 @@ mod tests {
     /// `last_transition` is still the later switch (P3-28).
     fn clock_back_between_switches<S: FixtureStore>() {
         let (mut k, policy) = after_a_downgrade::<S>(false);
-        let first = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let first = k.operator("paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         assert_eq!(first["last_transition"]["to"], "native", "{first}");
         k.h.clock.set_wall(WallMs(NOW.saturating_sub(86_400_000)));
         k.h =
@@ -1061,7 +1061,7 @@ mod tests {
                 .unwrap();
         let transition = k.begin_return(&policy);
         k.commit_return(&transition);
-        let last = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let last = k.operator("paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         assert!(
             last["last_transition"]["committed_at_ms"].as_u64().unwrap()
                 < first["last_transition"]["committed_at_ms"]

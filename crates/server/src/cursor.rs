@@ -157,7 +157,7 @@ pub fn params_tag<T: serde::Serialize>(
     bound_tag(label, principal, params)
 }
 
-/// The longest opaque position: `swarm.mode.manifest` stores a 4-byte count and an
+/// The longest opaque position: `paseo.swarm.mode.manifest` stores a 4-byte count and an
 /// `item_ref` of up to 128 bytes (P3-17). 8 + 132 bytes encode to 187 base64url
 /// characters, within the 256 of the wire `cursor`.
 pub const MAX_POSITION: usize = 132;

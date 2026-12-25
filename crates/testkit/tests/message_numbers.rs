@@ -6,14 +6,15 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::{
-        Authority, ModeChange, NativeMode, OwnCounter, Revisions, SwitchCommit, SwitchStep,
-        SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    use swarm_kernel_core::authority::Authority;
+    use swarm_kernel_core::ext_paseo::switch::{
+        ModeChange, NativeMode, OwnCounter, Revisions, SwitchCommit, SwitchStep, SwitchWrite,
+        TransitionDetail, TransitionPhase, TransitionRecord,
     };
     use swarm_kernel_core::ids::{NodeId, SwarmId, TransitionId};
     use swarm_kernel_core::lineage::LifecycleWrite;
     use swarm_kernel_core::traits::{StoreError, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -101,9 +102,9 @@ mod tests {
         ]
         .into_iter()
         .map(|p| {
-            json!({"operator": "operator", "kind": "operation", "method": "swarm.mode.begin",
+            json!({"operator": "operator", "kind": "operation", "method": "paseo.swarm.mode.begin",
                 "operation_id": p["operation_id"].clone(), "swarm_id": SWARM,
-                "request": {"method": "swarm.mode.begin", "params": p}})
+                "request": {"method": "paseo.swarm.mode.begin", "params": p}})
         })
         .collect();
         json!({
@@ -111,7 +112,7 @@ mod tests {
             "authority": {SWARM: {"authority": "native", "native_mode": "off",
                 "mode_revision": 0}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
@@ -128,7 +129,7 @@ mod tests {
     }
 
     fn begin(name: &str, params: Value) -> Value {
-        step(name, "swarm.mode.begin", params)
+        step(name, "paseo.swarm.mode.begin", params)
     }
 
     /// Commits the transition step `of` began; toward `kernel` with both sessions.
@@ -142,7 +143,7 @@ mod tests {
             };
             p["bindings"] = json!([bound("lead"), bound("alice")]);
         }
-        step(name, "swarm.mode.commit", p)
+        step(name, "paseo.swarm.mode.commit", p)
     }
 
     fn attach(mode: u64) -> Value {
@@ -177,7 +178,7 @@ mod tests {
             faulty["fail_point"] = json!(point);
             let abort = step(
                 "abort",
-                "swarm.mode.abort",
+                "paseo.swarm.mode.abort",
                 json!({"operation_id": "op-x", "reason": "cancelled",
                     "use_results": {"transition_id": "b.transition_id"}}),
             );
@@ -232,8 +233,8 @@ mod tests {
                 begin("b", to_kernel("op-b", 41, FIRST)),
                 {"name": "old", "forget_message_numbers": true},
                 commit("refused", "op-c", "b", true),
-                step("get", "swarm.mode.get", json!({"swarm_id": SWARM})),
-                step("abort", "swarm.mode.abort", json!({"operation_id": "op-x",
+                step("get", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("abort", "paseo.swarm.mode.abort", json!({"operation_id": "op-x",
                     "reason": "begun by an earlier kernel",
                     "use_results": {"transition_id": "b.transition_id"}})),
                 begin("b2", to_kernel("op-b2", 41, FIRST)),
@@ -261,7 +262,7 @@ mod tests {
         let get = |name: &str, part: &str| {
             step(
                 name,
-                "swarm.handback.get",
+                "paseo.swarm.handback.get",
                 json!({"swarm_id": SWARM, "part": part,
                     "use_results": {"handback_id": "o2.handback_id"}}),
             )
@@ -276,8 +277,8 @@ mod tests {
                 get("header", "header"),
                 get("policy", "policy"),
                 get("lineage", "lineage"),
-                step("mode", "swarm.mode.get", json!({"swarm_id": SWARM})),
-                step("consume", "swarm.handback.consume", json!({"swarm_id": SWARM,
+                step("mode", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("consume", "paseo.swarm.handback.consume", json!({"swarm_id": SWARM,
                     "consumer_operation_id": "op-plugin",
                     "use_results": {"handback_id": "mode.last_handback.handback_id",
                         "handback_digest": "mode.last_handback.handback_digest"}})),

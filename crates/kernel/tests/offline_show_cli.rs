@@ -17,10 +17,9 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel::home::{self, Lock, LockState};
-    use swarm_kernel_core::authority::{
-        Authority, AuthorityRecord, CreatedRegistration, HandbackPart,
-    };
+    use swarm_kernel_core::authority::{Authority, AuthorityRecord, CreatedRegistration};
     use swarm_kernel_core::error::KernelError;
+    use swarm_kernel_core::ext_paseo::switch::HandbackPart;
     use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
     use swarm_kernel_core::operator::{OperatorStore, PassphraseRecord};
     use swarm_kernel_core::traits::{
@@ -85,13 +84,13 @@ mod tests {
                 "worker_generation": 5,
                 "placement": {"project_ref": "p", "workspace_ref": "w"}}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
             "grants": [{"operator": "operator", "kind": "operation",
-                "method": "swarm.mode.begin", "operation_id": "op-out", "swarm_id": SWARM,
-                "request": {"method": "swarm.mode.begin", "params": to_native()}}],
+                "method": "paseo.swarm.mode.begin", "operation_id": "op-out", "swarm_id": SWARM,
+                "request": {"method": "paseo.swarm.mode.begin", "params": to_native()}}],
             "messages": [{"message_id":
                     {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                 "thread_id": "t1", "summary": "CANARY-summary", "body": "CANARY-body",
@@ -400,10 +399,10 @@ mod tests {
         idle["deliveries"] = json!([]);
         let nothing: Prepare = |_| {};
         let online: Prepare = |h| {
-            let begun = ask(h, "swarm.mode.begin", to_native()).unwrap();
+            let begun = ask(h, "paseo.swarm.mode.begin", to_native()).unwrap();
             let id = begun["transition_id"].clone();
             let params = json!({"operation_id": "op-commit", "transition_id": id});
-            ask(h, "swarm.mode.commit", params).unwrap();
+            ask(h, "paseo.swarm.mode.commit", params).unwrap();
         };
         let offline: Prepare = |h| {
             downgrade(h);
@@ -421,7 +420,7 @@ mod tests {
             let mut h = harness(fixture);
             prepare(&mut h);
             let params = json!({"swarm_id": SWARM});
-            let mode = ask(&mut h, "swarm.mode.get", params.clone()).unwrap();
+            let mode = ask(&mut h, "paseo.swarm.mode.get", params.clone()).unwrap();
             let policy = match ask(&mut h, "policy.get", params) {
                 Err(KernelError::NotFound) => Value::Null,
                 answer => answer.unwrap(),
@@ -507,7 +506,7 @@ mod tests {
             .remove("last_origin_seq")
             .unwrap();
         let header = swarm_kernel_proto::canonical::to_vec(&header).unwrap();
-        let digest = swarm_kernel_proto::handback::handback_digest(
+        let digest = swarm_kernel_proto::ext_paseo::handback::handback_digest(
             &header,
             &items(HandbackPart::Policy)[0],
             items(HandbackPart::Lineage).iter().map(Vec::as_slice),

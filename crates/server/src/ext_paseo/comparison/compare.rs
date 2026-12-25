@@ -4,12 +4,12 @@
 //! decision. It never reads or writes delivery state.
 
 use swarm_kernel_core::authz::{Action, Decision as CoreDecision, DenyReason, Liveness, authorize};
+use swarm_kernel_core::ext_paseo::shadow::{CapturePoint, WindowScope};
 use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
 use swarm_kernel_core::ids::MemberId;
 use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{Grant, Policy};
-use swarm_kernel_core::shadow::{CapturePoint, WindowScope};
-use swarm_kernel_proto::shadow::{
+use swarm_kernel_proto::ext_paseo::shadow::{
     Apply, Check, Classification, Code, Drain, DrainBlock, DrainPriorState, EndpointBinding,
     Expiry, ExpiryTrigger, FactKind, KernelOutcome, ModelGuide, ModelGuideAction, NativeOutcome,
     Operation, PlacementChange, Projection, SendSubmit, Spawn, SpawnApproval, StageData, StageName,
@@ -520,7 +520,7 @@ fn provider_counts(
     policy: &Policy,
     facts: &dyn Facts,
     at: &CapturePoint,
-    counts: &[swarm_kernel_proto::shadow::ProviderCount],
+    counts: &[swarm_kernel_proto::ext_paseo::shadow::ProviderCount],
     draft: &mut Draft,
 ) {
     use std::collections::{BTreeMap, BTreeSet};
@@ -847,7 +847,7 @@ pub const PLACEMENT_FACTS: [FactKind; 4] = [
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use swarm_kernel_proto::shadow::Observation;
+    use swarm_kernel_proto::ext_paseo::shadow::Observation;
 
     fn stage(op: &str, stage: &str, native: &str, mut data: Value) -> StageObservation {
         // `prior_state` is required on drain data; these cases are fresh items.
@@ -917,7 +917,7 @@ mod tests {
         .unwrap()
         .to_core()
         .unwrap();
-        let corrupt = vec![swarm_kernel_core::shadow::LineageRow {
+        let corrupt = vec![swarm_kernel_core::ext_paseo::shadow::LineageRow {
             key: "member:x".into(),
             at: CapturePoint {
                 run_id: "run-1".into(),

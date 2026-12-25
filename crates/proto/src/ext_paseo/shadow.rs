@@ -1,5 +1,5 @@
 //! Wire types of shadow comparison (protocol 0.2, SPEC §13), mirroring
-//! `protocol/schema/shadow.json`. The plain structs and enums below the marker were
+//! `protocol/schema/ext-paseo.json`. The plain structs and enums below the marker were
 //! produced from that schema field for field; the observation union, whose data shape
 //! depends on (`fact`) or (`operation`, `stage`), is decoded by hand. Every type
 //! rejects unknown members, and [`Bounded`] checks the list sizes serde cannot.
@@ -14,12 +14,14 @@ use swarm_kernel_core::ids::{
     IdempotencyKey, MemberId, ObserverId, OperationId, PoolId, SwarmId, ThreadId, WindowId,
 };
 
-use crate::text::{Cursor, Digest, Positive, Reason, Str, TextError, Uint53, present};
+use crate::text::{
+    Cursor, Digest, OpaqueRef, Positive, Reason, Str, TextError, Uint53, pattern_text, present,
+};
 use crate::wire::{GrantWire, OccupancyState, PolicyWire};
 
 /// Encoded size limit of one observation (SPEC §13.4).
 pub const MAX_OBSERVATION_BYTES: usize = 16 * 1024;
-/// Observations per `shadow.submit` (SPEC §13.7).
+/// Observations per `paseo.shadow.submit` (SPEC §13.7).
 pub const MAX_SUBMIT: usize = 256;
 
 /// List-size and range rules the schema expresses and serde types cannot.
@@ -34,51 +36,6 @@ fn unique<T: PartialEq>(items: &[T]) -> bool {
         .all(|(i, a)| items.iter().skip(i.saturating_add(1)).all(|b| a != b))
 }
 
-macro_rules! pattern_text {
-    ($(#[$doc:meta])* $name:ident, $check:expr) => {
-        $(#[$doc])*
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
-        pub struct $name(String);
-
-        impl TryFrom<String> for $name {
-            type Error = TextError;
-            fn try_from(text: String) -> Result<Self, TextError> {
-                let check: fn(&str) -> Result<(), TextError> = $check;
-                check(&text).map(|()| Self(text))
-            }
-        }
-
-        impl From<$name> for String {
-            fn from(value: $name) -> String {
-                value.0
-            }
-        }
-
-        impl $name {
-            pub fn new(text: &str) -> Result<Self, TextError> {
-                Self::try_from(text.to_owned())
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({:?})", stringify!($name), self.0)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-    };
-}
-
 fn code_rule(text: &str) -> Result<(), TextError> {
     let bytes = text.as_bytes();
     let Some((first, rest)) = bytes.split_first() else {
@@ -91,19 +48,6 @@ fn code_rule(text: &str) -> Result<(), TextError> {
         && rest
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
-    if ok { Ok(()) } else { Err(TextError::Control) }
-}
-
-fn opaque_rule(text: &str) -> Result<(), TextError> {
-    if text.is_empty() {
-        return Err(TextError::Empty);
-    }
-    if text.len() > 128 {
-        return Err(TextError::TooLong);
-    }
-    let ok = text
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
     if ok { Ok(()) } else { Err(TextError::Control) }
 }
 
@@ -144,12 +88,6 @@ pattern_text!(
     code_rule
 );
 pattern_text!(
-    /// An opaque plugin reference (`delivery_ref`, `proposal_ref`, Project and
-    /// Workspace references): 1–128 of `[A-Za-z0-9._:-]`, never a path.
-    OpaqueRef,
-    opaque_rule
-);
-pattern_text!(
     /// The plugin's agent reference: 1–128 code points, no C0/C1 controls.
     AgentRef,
     agent_ref_rule
@@ -168,7 +106,7 @@ impl Code {
     }
 }
 
-/// A gap reason in a report (observer `shadow.gap` reasons and kernel-counted
+/// A gap reason in a report (observer `paseo.shadow.gap` reasons and kernel-counted
 /// reasons are both codes).
 pub type ShortReason = Code;
 
@@ -253,7 +191,7 @@ pub enum FactData {
     PlacementRetired(FactPlacementRetiredData),
 }
 
-/// A stage's `data`, by its (operation, stage) shape (schema/shadow.json).
+/// A stage's `data`, by its (operation, stage) shape (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageData {
     SendSubmit(SendSubmit),
@@ -465,7 +403,7 @@ impl Observation {
     }
 }
 
-/// `shadow.submit` params: the observations stay encoded until each item's size is
+/// `paseo.shadow.submit` params: the observations stay encoded until each item's size is
 /// checked (SPEC §13.4: an item over 16 KiB is refused, not the request).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -474,7 +412,7 @@ pub struct ShadowSubmitParams {
     pub observations: Vec<Value>,
 }
 
-/// One decoded `shadow.submit` item with its encoded size.
+/// One decoded `paseo.shadow.submit` item with its encoded size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubmitItem {
     pub observation: Observation,
@@ -510,8 +448,8 @@ impl ShadowSubmitParams {
     }
 }
 
-// ---------------------------------------------------------------- generated from schema/shadow.json
-/// `Capture` (schema/shadow.json).
+// ---------------------------------------------------------------- generated from schema/ext-paseo.json
+/// `Capture` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
@@ -525,7 +463,7 @@ impl Bounded for Capture {
     }
 }
 
-/// `Trust` (schema/shadow.json).
+/// `Trust` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trust {
@@ -540,7 +478,7 @@ impl Bounded for Trust {
     }
 }
 
-/// `Native` (schema/shadow.json).
+/// `Native` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Native {
@@ -559,7 +497,7 @@ impl Bounded for Native {
     }
 }
 
-/// `FactSessionBoundData` (schema/shadow.json).
+/// `FactSessionBoundData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactSessionBoundData {
@@ -575,7 +513,7 @@ impl Bounded for FactSessionBoundData {
     }
 }
 
-/// `FactSessionEpochData` (schema/shadow.json).
+/// `FactSessionEpochData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactSessionEpochData {
@@ -590,7 +528,7 @@ impl Bounded for FactSessionEpochData {
     }
 }
 
-/// `FactTurnData` (schema/shadow.json).
+/// `FactTurnData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactTurnData {
@@ -611,7 +549,7 @@ impl Bounded for FactTurnData {
     }
 }
 
-/// `FactArchiveData` (schema/shadow.json).
+/// `FactArchiveData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactArchiveData {
@@ -631,7 +569,7 @@ impl Bounded for FactArchiveData {
     }
 }
 
-/// `FactOccupancyData` (schema/shadow.json).
+/// `FactOccupancyData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactOccupancyData {
@@ -647,7 +585,7 @@ impl Bounded for FactOccupancyData {
     }
 }
 
-/// `SnapshotPlacement` (schema/shadow.json).
+/// `SnapshotPlacement` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotPlacement {
@@ -669,7 +607,7 @@ impl Bounded for SnapshotPlacement {
     }
 }
 
-/// `FactSnapshotData` (schema/shadow.json).
+/// `FactSnapshotData` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactSnapshotData {
@@ -684,7 +622,7 @@ impl Bounded for FactSnapshotData {
     }
 }
 
-/// `SendSubmitReplyTo` (schema/shadow.json).
+/// `SendSubmitReplyTo` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendSubmitReplyTo {
@@ -699,7 +637,7 @@ impl Bounded for SendSubmitReplyTo {
     }
 }
 
-/// `SendSubmit` (schema/shadow.json).
+/// `SendSubmit` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendSubmit {
@@ -800,7 +738,7 @@ impl Bounded for SendSubmit {
     }
 }
 
-/// `SendEnqueue` (schema/shadow.json).
+/// `SendEnqueue` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendEnqueue {
@@ -841,7 +779,7 @@ impl Bounded for SendEnqueue {
     }
 }
 
-/// `SendHandoff` (schema/shadow.json).
+/// `SendHandoff` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendHandoff {
@@ -882,7 +820,7 @@ impl Bounded for SendHandoff {
     }
 }
 
-/// `SendOutcome` (schema/shadow.json).
+/// `SendOutcome` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendOutcome {
@@ -915,7 +853,7 @@ impl Bounded for SendOutcome {
     }
 }
 
-/// `NativeChecks` (schema/shadow.json).
+/// `NativeChecks` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeChecks {
@@ -932,7 +870,7 @@ impl Bounded for NativeChecks {
     }
 }
 
-/// `Drain` (schema/shadow.json).
+/// `Drain` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drain {
@@ -1042,7 +980,7 @@ impl Bounded for Drain {
     }
 }
 
-/// `Expiry` (schema/shadow.json).
+/// `Expiry` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expiry {
@@ -1079,7 +1017,7 @@ impl Bounded for Expiry {
     }
 }
 
-/// `AgentEvent` (schema/shadow.json).
+/// `AgentEvent` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEvent {
@@ -1125,7 +1063,7 @@ impl Bounded for AgentEvent {
     }
 }
 
-/// `Spawn` (schema/shadow.json).
+/// `Spawn` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spawn {
@@ -1211,7 +1149,7 @@ impl Bounded for Spawn {
     }
 }
 
-/// `SpawnApproval` (schema/shadow.json).
+/// `SpawnApproval` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnApproval {
@@ -1245,7 +1183,7 @@ impl Bounded for SpawnApproval {
     }
 }
 
-/// `TerminateTarget` (schema/shadow.json).
+/// `TerminateTarget` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminateTarget {
@@ -1259,7 +1197,7 @@ impl Bounded for TerminateTarget {
     }
 }
 
-/// `Terminate` (schema/shadow.json).
+/// `Terminate` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Terminate {
@@ -1323,7 +1261,7 @@ impl Bounded for Terminate {
     }
 }
 
-/// `ModelGuide` (schema/shadow.json).
+/// `ModelGuide` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelGuide {
@@ -1368,7 +1306,7 @@ impl Bounded for ModelGuide {
     }
 }
 
-/// `Apply` (schema/shadow.json).
+/// `Apply` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Apply {
@@ -1415,7 +1353,7 @@ impl Bounded for Apply {
     }
 }
 
-/// `PlacementChange` (schema/shadow.json).
+/// `PlacementChange` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementChange {
@@ -1449,7 +1387,7 @@ impl Bounded for PlacementChange {
     }
 }
 
-/// `Projection` (schema/shadow.json).
+/// `Projection` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Projection {
@@ -1523,7 +1461,7 @@ impl Bounded for Projection {
     }
 }
 
-/// One entry of `Projection.provider_counts` (schema/shadow.json).
+/// One entry of `Projection.provider_counts` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCount {
@@ -1538,7 +1476,7 @@ pub struct ProviderCount {
     pub cap: Option<Uint53>,
 }
 
-/// `PlacementChanges` (schema/shadow.json).
+/// `PlacementChanges` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementChanges {
@@ -1663,7 +1601,7 @@ impl Bounded for FactPlacementRetiredData {
     }
 }
 
-/// `DrainOutcome` (schema/shadow.json).
+/// `DrainOutcome` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainOutcome {
@@ -1702,7 +1640,7 @@ impl Bounded for DrainOutcome {
     }
 }
 
-/// `ExpiryOutcome` (schema/shadow.json).
+/// `ExpiryOutcome` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpiryOutcome {
@@ -1741,7 +1679,7 @@ impl Bounded for ExpiryOutcome {
     }
 }
 
-/// `CaptureSummary` (schema/shadow.json).
+/// `CaptureSummary` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSummary {
@@ -1759,7 +1697,7 @@ impl Bounded for CaptureSummary {
     }
 }
 
-/// `WindowRecord` (schema/shadow.json).
+/// `WindowRecord` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowRecord {
@@ -1832,7 +1770,7 @@ impl Bounded for WindowRecord {
     }
 }
 
-/// `WindowScope` (schema/shadow.json).
+/// `WindowScope` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowScope {
@@ -1840,7 +1778,7 @@ pub struct WindowScope {
     pub workspace_ref: OpaqueRef,
 }
 
-/// `ShadowWindowOpenParams` (schema/shadow.json).
+/// `ShadowWindowOpenParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowOpenParams {
@@ -1873,7 +1811,7 @@ impl Bounded for ShadowWindowOpenParams {
     }
 }
 
-/// `ShadowWindowOpenResult` (schema/shadow.json).
+/// `ShadowWindowOpenResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowOpenResult {
@@ -1893,7 +1831,7 @@ impl Bounded for ShadowWindowOpenResult {
     }
 }
 
-/// `ShadowWindowCloseParams` (schema/shadow.json).
+/// `ShadowWindowCloseParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowCloseParams {
@@ -1908,7 +1846,7 @@ impl Bounded for ShadowWindowCloseParams {
     }
 }
 
-/// `ShadowWindowCloseResult` (schema/shadow.json).
+/// `ShadowWindowCloseResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowCloseResult {
@@ -1921,7 +1859,7 @@ impl Bounded for ShadowWindowCloseResult {
     }
 }
 
-/// `ShadowWindowDiscardParams` (schema/shadow.json).
+/// `ShadowWindowDiscardParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowDiscardParams {
@@ -1935,7 +1873,7 @@ impl Bounded for ShadowWindowDiscardParams {
     }
 }
 
-/// `ShadowWindowDiscardResult` (schema/shadow.json).
+/// `ShadowWindowDiscardResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowDiscardResult {
@@ -1949,7 +1887,7 @@ impl Bounded for ShadowWindowDiscardResult {
     }
 }
 
-/// `ShadowGapParams` (schema/shadow.json).
+/// `ShadowGapParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowGapParams {
@@ -1967,7 +1905,7 @@ impl Bounded for ShadowGapParams {
     }
 }
 
-/// `ShadowGapResult` (schema/shadow.json).
+/// `ShadowGapResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowGapResult {
@@ -1980,7 +1918,7 @@ impl Bounded for ShadowGapResult {
     }
 }
 
-/// `ShadowReportParams` (schema/shadow.json).
+/// `ShadowReportParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowReportParams {
@@ -1999,7 +1937,7 @@ impl Bounded for ShadowReportParams {
     }
 }
 
-/// `ReportCounts` (schema/shadow.json).
+/// `ReportCounts` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportCounts {
@@ -2024,7 +1962,7 @@ impl Bounded for ReportCounts {
     }
 }
 
-/// `ReportRow` (schema/shadow.json).
+/// `ReportRow` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportRow {
@@ -2039,7 +1977,7 @@ impl Bounded for ReportRow {
     }
 }
 
-/// `ReportGap` (schema/shadow.json).
+/// `ReportGap` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportGap {
@@ -2056,7 +1994,7 @@ impl Bounded for ReportGap {
     }
 }
 
-/// `ShadowReportResult` (schema/shadow.json).
+/// `ShadowReportResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowReportResult {
@@ -2073,7 +2011,7 @@ impl Bounded for ShadowReportResult {
     }
 }
 
-/// `ShadowStagesParams` (schema/shadow.json).
+/// `ShadowStagesParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowStagesParams {
@@ -2135,7 +2073,7 @@ impl Bounded for ShadowStagesParams {
     }
 }
 
-/// `KernelDecision` (schema/shadow.json).
+/// `KernelDecision` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelDecision {
@@ -2154,7 +2092,7 @@ impl Bounded for KernelDecision {
     }
 }
 
-/// `StageRecord` (schema/shadow.json).
+/// `StageRecord` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageRecord {
@@ -2193,7 +2131,7 @@ impl Bounded for StageRecord {
     }
 }
 
-/// `ShadowStagesResult` (schema/shadow.json).
+/// `ShadowStagesResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowStagesResult {
@@ -2212,7 +2150,7 @@ impl Bounded for ShadowStagesResult {
     }
 }
 
-/// `ShadowWindowsParams` (schema/shadow.json).
+/// `ShadowWindowsParams` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowsParams {
@@ -2237,7 +2175,7 @@ impl Bounded for ShadowWindowsParams {
     }
 }
 
-/// `ShadowWindowsResult` (schema/shadow.json).
+/// `ShadowWindowsResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowWindowsResult {
@@ -2257,7 +2195,7 @@ impl Bounded for ShadowWindowsResult {
     }
 }
 
-/// `SubmitItemResult` (schema/shadow.json).
+/// `SubmitItemResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitItemResult {
@@ -2277,7 +2215,7 @@ impl Bounded for SubmitItemResult {
     }
 }
 
-/// `ShadowSubmitResult` (schema/shadow.json).
+/// `ShadowSubmitResult` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowSubmitResult {
@@ -2292,7 +2230,7 @@ impl Bounded for ShadowSubmitResult {
     }
 }
 
-/// `TrustHost` (schema/shadow.json).
+/// `TrustHost` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustHost {
@@ -2302,7 +2240,7 @@ pub enum TrustHost {
     Unknown,
 }
 
-/// `FactTurnDataEvent` (schema/shadow.json).
+/// `FactTurnDataEvent` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactTurnDataEvent {
@@ -2311,7 +2249,7 @@ pub enum FactTurnDataEvent {
     Failed,
 }
 
-/// `SnapshotProvenance` (schema/shadow.json).
+/// `SnapshotProvenance` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotProvenance {
@@ -2320,7 +2258,7 @@ pub enum SnapshotProvenance {
     CaptureRestart,
 }
 
-/// `SendSubmitTargetCount` (schema/shadow.json).
+/// `SendSubmitTargetCount` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendSubmitTargetCount {
@@ -2329,7 +2267,7 @@ pub enum SendSubmitTargetCount {
     Many,
 }
 
-/// `Persisted` (schema/shadow.json).
+/// `Persisted` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Persisted {
@@ -2338,7 +2276,7 @@ pub enum Persisted {
     NotApplicable,
 }
 
-/// `ExpiryTrigger` (schema/shadow.json): an `authorization` expiry is
+/// `ExpiryTrigger` (schema/ext-paseo.json): an `authorization` expiry is
 /// `recorded_only`, paired at its drain stage instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2347,7 +2285,7 @@ pub enum ExpiryTrigger {
     Authorization,
 }
 
-/// `DrainPriorState` (schema/shadow.json): `sending` already holds a slot.
+/// `DrainPriorState` (schema/ext-paseo.json): `sending` already holds a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainPriorState {
@@ -2355,7 +2293,7 @@ pub enum DrainPriorState {
     Sending,
 }
 
-/// `DrainBlock` (schema/shadow.json).
+/// `DrainBlock` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainBlock {
@@ -2368,7 +2306,7 @@ pub enum DrainBlock {
     Unknown,
 }
 
-/// `AgentEventWakeSource` (schema/shadow.json).
+/// `AgentEventWakeSource` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentEventWakeSource {
@@ -2381,7 +2319,7 @@ pub enum AgentEventWakeSource {
     None,
 }
 
-/// `TerminateScope` (schema/shadow.json).
+/// `TerminateScope` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminateScope {
@@ -2390,7 +2328,7 @@ pub enum TerminateScope {
     StopAll,
 }
 
-/// `TerminateResult` (schema/shadow.json).
+/// `TerminateResult` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminateResult {
@@ -2400,7 +2338,7 @@ pub enum TerminateResult {
     Skipped,
 }
 
-/// `ModelGuideAction` (schema/shadow.json).
+/// `ModelGuideAction` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelGuideAction {
@@ -2410,7 +2348,7 @@ pub enum ModelGuideAction {
     List,
 }
 
-/// `PlacementChangeResult` (schema/shadow.json).
+/// `PlacementChangeResult` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementChangeResult {
@@ -2420,7 +2358,7 @@ pub enum PlacementChangeResult {
     Refused,
 }
 
-/// `ProjectionSource` (schema/shadow.json).
+/// `ProjectionSource` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionSource {
@@ -2429,7 +2367,7 @@ pub enum ProjectionSource {
     Partial,
 }
 
-/// `PlacementChangesScope` (schema/shadow.json).
+/// `PlacementChangesScope` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementChangesScope {
@@ -2437,7 +2375,7 @@ pub enum PlacementChangesScope {
     Workspace,
 }
 
-/// `DriftSource` (schema/shadow.json).
+/// `DriftSource` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriftSource {
@@ -2449,7 +2387,7 @@ pub enum DriftSource {
     Other,
 }
 
-/// `FactProvenance` (schema/shadow.json).
+/// `FactProvenance` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactProvenance {
@@ -2458,7 +2396,7 @@ pub enum FactProvenance {
     CaptureRestart,
 }
 
-/// `RetiredCause` (schema/shadow.json).
+/// `RetiredCause` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetiredCause {
@@ -2469,7 +2407,7 @@ pub enum RetiredCause {
     Other,
 }
 
-/// `OutboxState` (schema/shadow.json).
+/// `OutboxState` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboxState {
@@ -2480,7 +2418,7 @@ pub enum OutboxState {
     Uncertain,
 }
 
-/// `TerminalState` (schema/shadow.json).
+/// `TerminalState` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalState {
@@ -2490,7 +2428,7 @@ pub enum TerminalState {
     Uncertain,
 }
 
-/// `WindowState` (schema/shadow.json).
+/// `WindowState` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowState {
@@ -2499,7 +2437,7 @@ pub enum WindowState {
     Discarded,
 }
 
-/// `GapReason` (schema/shadow.json).
+/// `GapReason` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapReason {
@@ -2511,7 +2449,7 @@ pub enum GapReason {
     Other,
 }
 
-/// `GapStatus` (schema/shadow.json).
+/// `GapStatus` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapStatus {
@@ -2519,7 +2457,7 @@ pub enum GapStatus {
     Duplicate,
 }
 
-/// `GapSource` (schema/shadow.json).
+/// `GapSource` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapSource {
@@ -2527,7 +2465,7 @@ pub enum GapSource {
     Kernel,
 }
 
-/// `ClassificationKind` (schema/shadow.json).
+/// `ClassificationKind` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClassificationKind {
@@ -2538,7 +2476,7 @@ pub enum ClassificationKind {
     RecordedOnly,
 }
 
-/// `SubmitStatus` (schema/shadow.json).
+/// `SubmitStatus` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubmitStatus {
@@ -2548,7 +2486,7 @@ pub enum SubmitStatus {
     Refused,
 }
 
-/// `Check` (schema/shadow.json).
+/// `Check` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Check {
@@ -2559,7 +2497,7 @@ pub enum Check {
     NotApplicable,
 }
 
-/// `EndpointBinding` (schema/shadow.json).
+/// `EndpointBinding` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndpointBinding {
@@ -2570,7 +2508,7 @@ pub enum EndpointBinding {
     Unchecked,
 }
 
-/// `NativeOutcome` (schema/shadow.json).
+/// `NativeOutcome` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeOutcome {
@@ -2583,7 +2521,7 @@ pub enum NativeOutcome {
     Error,
 }
 
-/// `KernelOutcome` (schema/shadow.json).
+/// `KernelOutcome` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelOutcome {
@@ -2597,7 +2535,7 @@ pub enum KernelOutcome {
     Unavailable,
 }
 
-/// `ResultReason` (schema/shadow.json).
+/// `ResultReason` (schema/ext-paseo.json).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultReason {

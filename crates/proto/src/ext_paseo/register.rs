@@ -1,4 +1,4 @@
-//! `swarm.register` (SPEC §14.2, `schema/registry.json`): a Swarm that another
+//! `paseo.swarm.register` (SPEC §14.2, `schema/ext-paseo.json`): a Swarm that another
 //! orchestrator owns.
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ pub struct SwarmRegisterParams {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub registration: Option<crate::authority::RegistrationWire>,
+    pub registration: Option<crate::ext_paseo::switch::RegistrationWire>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ mod tests {
             "policy": policy(30),
             "principals": {
                 "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS",
-                    "scopes": [SWARM]},
+                    "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS",
                     "scopes": [SWARM]}}
         }))
@@ -39,10 +39,19 @@ mod tests {
                 "binding": {"kind": "paseo", "agent_id": agent}})
         };
         for (who, method, first, other) in [
-            ("operator", "swarm.register", register("a"), register("b")),
+            (
+                "operator",
+                "paseo.swarm.register",
+                register("a"),
+                register("b"),
+            ),
             ("operator", "policy.commit", commit(31), commit(32)),
             ("driver", "session.bind", bind("a"), bind("b")),
         ] {
+            // Only a 0.3 session has the methods of the extension.
+            if version < Version::V0_3 && method.starts_with("paseo.") {
+                continue;
+            }
             let caller = h.caller(who).expect("caller");
             let done = h.call_at(&caller, version, method, &first);
             let result = done

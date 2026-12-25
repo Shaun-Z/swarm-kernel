@@ -9,8 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::authority::{AuthMethod, Placement};
+use crate::authority::AuthMethod;
 use crate::authz::{Entry, Membership};
+use crate::ext_paseo::switch::Placement;
 use crate::ids::{
     BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
     SessionId, SwarmId,
@@ -53,7 +54,7 @@ pub const MAX_INTENTS_PER_SWARM: usize = 1024;
 /// non-terminal state) at which every spawn, approval and counted issuance answers
 /// `busy` (Lead rulings #1510, #1516). Terminations, binds, reports, resolutions, the
 /// drain and a switch to `kernel` stay unrefusable. The bounds this gate gives are
-/// derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::handback`.
+/// derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::ext_paseo::handback`.
 pub const EXEMPT_INTENT_GATE: usize = 512;
 
 /// Whether the open cap-exempt intents among `intents` reached [`EXEMPT_INTENT_GATE`].
@@ -679,7 +680,7 @@ pub struct ApprovedLaunch {
 }
 
 /// A placement change inside a lifecycle transaction (§14.7 `workspace` done,
-/// §14.8 `placement.change`): the stored `placement_revision` must equal `expected`;
+/// §14.8 `paseo.placement.change`): the stored `placement_revision` must equal `expected`;
 /// it becomes `expected + 1` with `placement`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacementWrite {

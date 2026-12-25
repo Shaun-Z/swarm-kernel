@@ -81,7 +81,7 @@ mod tests {
                 "members": [{"member_id": "alice", "role_id": "w", "provider": "codex"},
                     {"member_id": "bob", "role_id": "w", "provider": "codex"}],
                 "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": driver(DRV), "stranger": driver(OTHER_DRV)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}},
@@ -329,13 +329,13 @@ mod tests {
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(&["queued", "queued"]);
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "swarm_id": SWARM, "operation_id": "begin",
-            "request": {"method": "swarm.mode.begin", "params": p}}]);
+            "method": "paseo.swarm.mode.begin", "swarm_id": SWARM, "operation_id": "begin",
+            "request": {"method": "paseo.swarm.mode.begin", "params": p}}]);
         let mut h = harness::<S>(&f);
         ack(&mut h, 1);
-        let begun = ok(&call(&mut h, "operator", "swarm.mode.begin", &p));
+        let begun = ok(&call(&mut h, "operator", "paseo.swarm.mode.begin", &p));
         let p = json!({"swarm_id": SWARM, "transition_id": begun["transition_id"]});
-        let manifest = ok(&call(&mut h, "operator", "swarm.mode.manifest", &p)).to_string();
+        let manifest = ok(&call(&mut h, "operator", "paseo.swarm.mode.manifest", &p)).to_string();
         assert!(manifest.contains(&dlv(2)), "{manifest}");
         assert!(!manifest.contains(&dlv(1)), "{manifest}");
     }

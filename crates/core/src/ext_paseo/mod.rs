@@ -12,6 +12,7 @@ pub mod switch;
 
 use crate::authz::{Decision, DenyReason, Liveness, Membership, actor_chain, holds};
 use crate::ids::MemberId;
+use crate::operator::GateKind;
 use crate::policy::{Grant, PolicyFormat};
 
 /// `paseo:read`: format 1's `paseo.read`, whose scope strings are the plugin's tool
@@ -19,6 +20,36 @@ use crate::policy::{Grant, PolicyFormat};
 pub const READ: &str = "paseo:read";
 /// `paseo:swarm.propose`: format 1's `swarm.propose`.
 pub const PROPOSE: &str = "paseo:swarm.propose";
+
+/// Methods of the extension that a read grant covers (SPEC §12.4).
+pub const READ_METHODS: [&str; 3] = [
+    "paseo.shadow.report",
+    "paseo.shadow.windows",
+    "paseo.shadow.stages",
+];
+
+/// The methods of the extension that §12.4 gates, with their grant kind.
+pub fn gate_kind(method: &str) -> Option<GateKind> {
+    match method {
+        "paseo.swarm.register"
+        | "paseo.shadow.window.open"
+        | "paseo.shadow.window.close"
+        | "paseo.shadow.window.discard" => Some(GateKind::Operation),
+        m if switches(m) || changes_placement(m) => Some(GateKind::Operation),
+        m if READ_METHODS.contains(&m) => Some(GateKind::Read),
+        _ => None,
+    }
+}
+
+/// Every switch needs a grant, in both directions and by every operator (SPEC §12.4).
+pub fn switches(method: &str) -> bool {
+    method == "paseo.swarm.mode.begin"
+}
+
+/// Gated as `policy.commit` is (SPEC §12.4).
+pub fn changes_placement(method: &str) -> bool {
+    method == "paseo.placement.change"
+}
 
 /// The 0.4 name of a format-1 capability name: `paseo.read` and `swarm.propose`
 /// become extension capabilities; every other name is unchanged.

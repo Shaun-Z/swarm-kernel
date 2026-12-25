@@ -261,7 +261,7 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
             .any(|c| c.as_str() == Some(name))
     };
     let idempotent = has("idempotent_deliver");
-    match text(p, "kind")? {
+    let caller = match text(p, "kind")? {
         "operator" => Ok(
             Caller::operator(parse::<OperatorId>(text(p, "id")?)?, scopes)
                 .with_availability(has("availability")),
@@ -276,7 +276,13 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
             scopes,
         )),
         other => Err(format!("principal {label}: unknown kind `{other}`")),
-    }
+    }?;
+    // Only a 0.3 session gets the extension.
+    Ok(if has("ext.paseo") {
+        caller.with_extension(true).at(Version::V0_3)
+    } else {
+        caller.with_extension(false)
+    })
 }
 
 impl<S: FixtureStore> Harness<S> {
@@ -371,7 +377,7 @@ impl<S: FixtureStore> Harness<S> {
         }
 
         // Every operator lives in the store, as an authenticated one always does:
-        // `swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
+        // `paseo.swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
         // window binds one, SPEC §13.3), created under their operator, and so does a
         // driver that names its `operator` (a switch Driver, SPEC §14.9); the others
         // follow below. Each gets a placeholder token hash.
@@ -438,7 +444,7 @@ impl<S: FixtureStore> Harness<S> {
         seed_passphrases(&mut store, fixture, &principals, now)?;
         store_callers(&mut store, &principals)?;
         // A stored principal holds its fixture scopes in the store too, as after
-        // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes. As in a
+        // `paseo.swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes. As in a
         // real ledger (SPEC §12.2) one operator has each Swarm, the one with a driver or an
         // observer there before others, and an operator has the Swarms of both.
         let mut holders: BTreeMap<SwarmId, PrincipalRef> = BTreeMap::new();
@@ -812,7 +818,7 @@ impl<S: FixtureStore> Harness<S> {
 
     // ------------------------------------------------------------ requests
 
-    /// Sends `method` with `params` as `caller` through a [`Connection`].
+    /// Sends `method` with `params` as `caller` through a [`Connection`] of its version.
     pub fn call(&mut self, caller: &Caller, method: &str, params: &Value) -> Response {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -838,7 +844,11 @@ impl<S: FixtureStore> Harness<S> {
 
     /// Sends a raw payload as `caller` on a fresh authenticated connection.
     pub fn send(&mut self, caller: &Caller, payload: &[u8]) -> Response {
-        self.send_on(caller, Connection::authenticated(caller.clone()), payload)
+        self.send_on(
+            caller,
+            Connection::authenticated_at(caller.clone(), caller.version),
+            payload,
+        )
     }
 
     fn send_on(&mut self, caller: &Caller, mut conn: Connection, payload: &[u8]) -> Response {
@@ -1021,7 +1031,7 @@ impl<S: FixtureStore> Harness<S> {
         let instance = instance.ok_or("no kernel instance")?.to_string();
         let grant = json!({"kernel_instance_id": instance, "grant_id": format!("grt_{:0>64x}", nth.saturating_add(0xA00)),
             "operator": label, "kind": "operation", "method": method,
-            "swarm_id": params.get("swarm_id"), "operation_id": params.get("operation_id"),
+            "swarm_id": params.get("swarm_id"), "operation_id": params.get("operation_id").or_else(|| params.get("consumer_operation_id")),
             "request": {"method": method, "params": params}});
         self.seed_grants(&json!({"grants": [grant]}))
     }
@@ -1038,7 +1048,7 @@ impl<S: FixtureStore> Harness<S> {
 }
 
 fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
-    let result = match envelope::decode(&raw) {
+    let result = match envelope::decode_at(&raw, Version::V0_3) {
         Ok(Envelope::Response { result, .. }) => Ok(result),
         Ok(Envelope::Error { error, .. }) => Err(error),
         _ => Err(ErrorWire::from_error(

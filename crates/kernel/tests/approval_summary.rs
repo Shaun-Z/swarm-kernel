@@ -77,9 +77,9 @@ mod tests {
         authority_harness(&json!({
             "clock": {"now_utc_ms": NOW},
             "policy": committed(),
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM, NATIVE]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM, NATIVE], "capabilities": ["ext.paseo"]},
                 "observer": {"kind": "observer", "id": OBSERVER, "scopes": [NATIVE],
-                    "operator": OP},
+                    "operator": OP, "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]}},
             "authority": {SWARM: {"origin": "created", "created_title": "Release",
@@ -183,10 +183,10 @@ mod tests {
         let ids = [true, false].map(|closed| {
             let mut p = open.clone();
             p["operation_id"] = json!(format!("open-{closed}"));
-            let id = call("shadow.window.open", p)["window_id"].clone();
+            let id = call("paseo.shadow.window.open", p)["window_id"].clone();
             if closed {
                 let p = json!({"window_id": id, "operation_id": "close", "reason": "done"});
-                call("shadow.window.close", p);
+                call("paseo.shadow.window.close", p);
             }
             id
         });
@@ -196,7 +196,7 @@ mod tests {
         create["members"][0]["pool"] = json!("fast");
         vec![
             (
-                "swarm.register",
+                "paseo.swarm.register",
                 json!({"locator": "l", "team_id": "t", "operation_id": "o",
                 "registration": {"project_ref": "p", "workspace_ref": "w", "team_title": "T"}}),
             ),
@@ -222,23 +222,23 @@ mod tests {
                 "action": "requeue", "accept_duplicate": true, "operation_id": "o"}),
             ),
             (
-                "placement.change",
+                "paseo.placement.change",
                 json!({"swarm_id": SWARM, "expected_placement_revision": 1,
                 "placement": refs, "operation_id": "o", "rebind": [{"member_id": "lead",
                     "expected_session": {"session_id": LEAD, "epoch": 1}, "replay_key": "rk"}]}),
             ),
-            ("shadow.window.open", open),
+            ("paseo.shadow.window.open", open),
             (
-                "shadow.window.close",
+                "paseo.shadow.window.close",
                 json!({"window_id": ids[1], "operation_id": "o",
                 "reason": "done"}),
             ),
             (
-                "shadow.window.discard",
+                "paseo.shadow.window.discard",
                 json!({"window_id": ids[0], "operation_id": "o"}),
             ),
             (
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 json!({"swarm_id": NATIVE, "operation_id": "o", "to": "kernel",
                 "expected_mode_revision": 0, "expected_policy_revision": 0,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
@@ -361,11 +361,15 @@ mod tests {
         for (method, p) in &requests {
             let base = text(&h, method, p).unwrap_or_else(|e| panic!("{method}: {e}"));
             assert!(!base.contains("bytes of JSON"), "{base}");
-            assert_eq!(base.contains("NOT SHOWN"), *method == "swarm.mode.begin");
+            assert_eq!(
+                base.contains("NOT SHOWN"),
+                *method == "paseo.swarm.mode.begin"
+            );
             let mut all = Vec::new();
             places(p, "", &mut all);
             // The text says itself that it does not show the entries of these (#944).
-            let hidden = |at: &str| *method == "swarm.mode.begin" && at.starts_with("/drivers/");
+            let hidden =
+                |at: &str| *method == "paseo.swarm.mode.begin" && at.starts_with("/drivers/");
             for at in all
                 .iter()
                 .filter(|at| *at != "/operation_id" && !hidden(at))
@@ -416,7 +420,7 @@ mod tests {
         ] {
             let h: Harness<SqliteStore> = authority_harness(&json!({
                 "clock": {"now_utc_ms": NOW}, "policy": before,
-                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}},
+                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
                 "authority": {SWARM: {"authority": "native", "native_mode": "off"}}}))
             .unwrap();
             let p = json!({"swarm_id": SWARM, "expected_revision": revision,
@@ -498,7 +502,7 @@ mod tests {
         ] {
             let mut h: Harness<SqliteStore> = authority_harness(&json!({
                 "clock": {"now_utc_ms": NOW}, "policy": committed(),
-                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}},
+                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
                 "authority": {SWARM: {"origin": "created", "authority": "kernel",
                     "native_mode": "off"}},
                 "intents": [
@@ -559,7 +563,7 @@ mod tests {
         };
         let mut h: Harness<SqliteStore> = authority_harness(&json!({
             "clock": {"now_utc_ms": NOW}, "policy": without("none"),
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]}},
             "authority": {SWARM: {"authority": "native", "native_mode": "off"}},

@@ -2,12 +2,12 @@
 //! their own transactions; only window open, close and discard write audit events.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use swarm_kernel_core::ids::{SwarmId, WindowId};
-use swarm_kernel_core::shadow::{
+use swarm_kernel_core::ext_paseo::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, LineageRow,
     ObservationBody, ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowScope,
     WindowState,
 };
+use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, corrupt, int, parse, sql_err, uint};

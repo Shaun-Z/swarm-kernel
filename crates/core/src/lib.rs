@@ -22,4 +22,3 @@ pub mod policy;
 pub mod traits;
 
 pub use error::{ErrorCode, KernelError};
-pub use ext_paseo::shadow;

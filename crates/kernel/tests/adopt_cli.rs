@@ -103,8 +103,8 @@ mod tests {
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "first": {"kind": "operator", "id": FIRST, "scopes": [SWARM]},
-                "next": {"kind": "operator", "id": NEXT, "scopes": []}}
+                "first": {"kind": "operator", "id": FIRST, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "next": {"kind": "operator", "id": NEXT, "scopes": [], "capabilities": ["ext.paseo"]}}
         });
         let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
         let mut t = Script::new(&[PASS, PASS]);
@@ -267,7 +267,7 @@ mod tests {
         let mode = h.call_at(
             &c,
             Version::V0_3,
-            "swarm.mode.get",
+            "paseo.swarm.mode.get",
             &json!({"swarm_id": SWARM}),
         );
         let body: Value = serde_json::from_slice(&mode.raw).unwrap();

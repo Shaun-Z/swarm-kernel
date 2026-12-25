@@ -69,7 +69,7 @@ mod tests {
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM],
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -296,7 +296,7 @@ mod tests {
     }
 
     /// No contrary Observer facts can enter for a `kernel` Swarm (§14.12, Lead
-    /// ruling #1661): `shadow.window.open`, `shadow.submit` and `shadow.gap` get
+    /// ruling #1661): `paseo.shadow.window.open`, `paseo.shadow.submit` and `paseo.shadow.gap` get
     /// `conflict` / `not_native` in a 0.3 session and `forbidden` without data in a
     /// lower one (§14.1), even for a window left open (a state the switch commit
     /// never leaves: it closes the window; reached here by rewriting the record).
@@ -307,11 +307,11 @@ mod tests {
         f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
             "mode_revision": 2}});
         f["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
-            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let window = json!({"window_id": "open.window_id"});
         let submit = |name: &str, version: &str| {
             json!({"name": name, "version": version, "caller": "observer",
-                "method": "shadow.submit", "params": {"use_results": window,
+                "method": "paseo.shadow.submit", "params": {"use_results": window,
                 "observations": [{"observation_id": format!("obs-{name}"),
                     "observed_at": NOW, "capture": {"run_id": "run-1", "ordinal": 1},
                     "kind": "stage", "attempt_id": "attempt-1", "operation": "direct_send",
@@ -327,12 +327,12 @@ mod tests {
         };
         let gap = |name: &str, version: &str| {
             json!({"name": name, "version": version, "caller": "observer",
-                "method": "shadow.gap", "params": {"use_results": window,
+                "method": "paseo.shadow.gap", "params": {"use_results": window,
                 "gap_id": format!("gap-{name}"), "reason": "other", "count": 1,
                 "from": NOW - 1_000, "to": NOW}})
         };
         let open = |name: &str| {
-            json!({"name": name, "caller": "operator", "method": "shadow.window.open",
+            json!({"name": name, "caller": "operator", "method": "paseo.shadow.window.open",
                 "params": {"swarm_id": SWARM, "observer": OBS, "operation_id": format!("w-{name}"),
                     "policy_revision": 1, "control_revision": 0, "mode_revision": 2,
                     "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -348,16 +348,16 @@ mod tests {
                 gap("gap_03", "0.3"),
                 gap("gap_02", "0.2"),
                 open("reopen"),
-                {"name": "close", "caller": "operator", "method": "shadow.window.close",
+                {"name": "close", "caller": "operator", "method": "paseo.shadow.window.close",
                     "params": {"use_results": window, "operation_id": "w-close",
                     "reason": "switched"}}
             ]}),
             json!({"step_expectations": [
                 {"name": "open", "result_has": ["window_id"]},
                 refused("submit_03", "conflict", "not_native"),
-                {"name": "submit_02", "error_code": "forbidden", "error_data_absent": true},
+                {"name": "submit_02", "error_code": "protocol_error", "error_data_absent": true},
                 refused("gap_03", "conflict", "not_native"),
-                {"name": "gap_02", "error_code": "forbidden", "error_data_absent": true},
+                {"name": "gap_02", "error_code": "protocol_error", "error_data_absent": true},
                 refused("reopen", "conflict", "not_native"),
                 {"name": "close", "result_has": ["closed_at"]}
             ]}),

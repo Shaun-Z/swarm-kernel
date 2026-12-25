@@ -11,13 +11,14 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
+use swarm_kernel_proto::ext_paseo::shadow::{
+    ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
+};
+use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::inbox::{InboxAvailableParams, MessageStateParamsV04};
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
-use swarm_kernel_proto::shadow::{
-    ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
-};
 use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
@@ -713,7 +714,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
 }
 
 /// Answers an observer request that does not fit in the shadow share at once (SPEC
-/// §13.7): `shadow.submit` with every item `dropped` / `queue_share`, `shadow.gap`
+/// §13.7): `paseo.shadow.submit` with every item `dropped` / `queue_share`, `paseo.shadow.gap`
 /// with `busy`, and any other method with `forbidden` (not an observer method). Returns the frame and, for a submission, the drops to count.
 fn shadow_full(
     request: u64,
@@ -722,9 +723,9 @@ fn shadow_full(
     retry_after_ms: u64,
 ) -> (Vec<u8>, Option<(WindowId, u64)>) {
     match method {
-        Method::ShadowSubmit => {}
+        Method::Extension(ExtMethod::ShadowSubmit) => {}
         // The observer's other method waits for room.
-        Method::ShadowGap => {
+        Method::Extension(ExtMethod::ShadowGap) => {
             let busy = KernelError::Busy { retry_after_ms };
             return (error_frame(request, &busy), None);
         }
@@ -733,7 +734,7 @@ fn shadow_full(
         _ => return (error_frame(request, &KernelError::Forbidden), None),
     }
     let decoded = match envelope::parse_params(method, params) {
-        Ok(Params::ShadowSubmit(p)) => p.decode(),
+        Ok(Params::Extension(ExtParams::ShadowSubmit(p))) => p.decode(),
         Ok(_) => Err(KernelError::Internal),
         Err(e) => Err(e),
     };
@@ -1884,7 +1885,8 @@ mod tests {
                 kit.received.insert(conn, received);
                 kit.engine.open(conn, shared);
                 let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
-                    "versions": [version], "role": role, "capabilities": [],
+                    "versions": [version], "role": role,
+                    "capabilities": if role == "observer" { &["ext.paseo"][..] } else { &[] },
                     "client_nonce": b64::encode(&[1; 32])}});
                 kit.engine
                     .frame(conn, hello.to_string().as_bytes(), Some(1));

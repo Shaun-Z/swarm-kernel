@@ -7,22 +7,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{ObserverId, OperationId, SwarmId, WindowId};
-use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::shadow::{
+use swarm_kernel_core::ext_paseo::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, FactRow, GapRow, ObservationBody,
     ObservationWrite, ShadowBatch, StageFilter, WindowRecord as Window, WindowScope,
     WindowState as StoredState,
 };
+use swarm_kernel_core::ids::{ObserverId, OperationId, SwarmId, WindowId};
+use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{
     AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, Reader, StoreError, WallMs,
 };
 use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::handshake::Version;
-use swarm_kernel_proto::shadow::{
+use swarm_kernel_proto::ext_paseo::ExtMethod;
+use swarm_kernel_proto::ext_paseo::shadow::{
     CaptureSummary, Classification, ComparatorVersion, FactData, FactKind, GapSource, GapStatus,
-    KernelDecision, Observation, OpaqueRef, Operation, PlacementChangesScope, ReportCounts,
-    ReportGap, ReportRow, ResultReason, ShadowGapParams, ShadowGapResult, ShadowReportParams,
+    KernelDecision, Observation, Operation, PlacementChangesScope, ReportCounts, ReportGap,
+    ReportRow, ResultReason, ShadowGapParams, ShadowGapResult, ShadowReportParams,
     ShadowReportResult, ShadowStagesParams, ShadowStagesResult, ShadowSubmitParams,
     ShadowSubmitResult, ShadowWindowCloseParams, ShadowWindowCloseResult,
     ShadowWindowDiscardParams, ShadowWindowDiscardResult, ShadowWindowOpenParams,
@@ -30,6 +30,7 @@ use swarm_kernel_proto::shadow::{
     StageRecord, SubmitItem, SubmitItemResult, SubmitStatus, Trust, WindowRecord as WireWindow,
     WindowScope as WireScope, WindowState as WireState,
 };
+use swarm_kernel_proto::text::OpaqueRef;
 use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire};
 
@@ -129,7 +130,7 @@ fn name<T: serde::Serialize>(value: &T) -> Result<String, KernelError> {
 }
 
 /// Capture order across runs (SPEC §13.5).
-/// The classification's code and missing inputs (the `shadow.stages` `code` filter).
+/// The classification's code and missing inputs (the `paseo.shadow.stages` `code` filter).
 fn codes_of(c: &Classification) -> Vec<String> {
     match c {
         Classification::Match | Classification::RecordedOnly => Vec::new(),
@@ -144,7 +145,7 @@ fn codes_of(c: &Classification) -> Vec<String> {
 
 use crate::ext_paseo::comparison::lineage::{self, Overlay, precedes};
 
-fn point(head: &swarm_kernel_proto::shadow::ObservationHead) -> CapturePoint {
+fn point(head: &swarm_kernel_proto::ext_paseo::shadow::ObservationHead) -> CapturePoint {
     CapturePoint {
         run_id: head.capture.run_id.0.as_str().to_owned(),
         ordinal: head.capture.ordinal.get(),
@@ -290,7 +291,8 @@ impl<S: Store> Facts for View<'_, S> {
             }
         };
         if let Some(f) = self.latest("session_bound", Some(member), before)
-            && let Some(d) = self.data::<swarm_kernel_proto::shadow::FactSessionBoundData>(&f)
+            && let Some(d) =
+                self.data::<swarm_kernel_proto::ext_paseo::shadow::FactSessionBoundData>(&f)
         {
             consider(f.at, Some(true), Some(d.agent_ref.as_str().to_owned()));
         }
@@ -300,7 +302,8 @@ impl<S: Store> Facts for View<'_, S> {
             }
         }
         if let Some(f) = self.latest("snapshot", None, before)
-            && let Some(d) = self.data::<swarm_kernel_proto::shadow::FactSnapshotData>(&f)
+            && let Some(d) =
+                self.data::<swarm_kernel_proto::ext_paseo::shadow::FactSnapshotData>(&f)
         {
             let entry = d
                 .placements
@@ -315,7 +318,9 @@ impl<S: Store> Facts for View<'_, S> {
         let (live, agent_ref) = best.map_or((None, None), |(_, l, a)| (l, a));
         let occupancy = self
             .latest("occupancy", Some(member), before)
-            .and_then(|f| self.data::<swarm_kernel_proto::shadow::FactOccupancyData>(&f));
+            .and_then(|f| {
+                self.data::<swarm_kernel_proto::ext_paseo::shadow::FactOccupancyData>(&f)
+            });
         MemberFacts {
             live,
             agent_ref,
@@ -373,7 +378,7 @@ impl<S: Store> Facts for View<'_, S> {
                 .filter_map(|f| f.member.clone()),
         );
         if let Some(f) = self.latest("snapshot", None, before) {
-            let d: swarm_kernel_proto::shadow::FactSnapshotData = self.data(&f)?;
+            let d: swarm_kernel_proto::ext_paseo::shadow::FactSnapshotData = self.data(&f)?;
             members.extend(
                 d.placements
                     .iter()
@@ -393,7 +398,7 @@ impl<S: Store> Facts for View<'_, S> {
 
     fn bound(&self, member: &str, before: &CapturePoint) -> Option<(CapturePoint, String)> {
         let f = self.latest("session_bound", Some(member), before)?;
-        let d: swarm_kernel_proto::shadow::FactSessionBoundData = self.data(&f)?;
+        let d: swarm_kernel_proto::ext_paseo::shadow::FactSessionBoundData = self.data(&f)?;
         Some((f.at, d.provider.0.as_str().to_owned()))
     }
 
@@ -501,7 +506,11 @@ impl<S: Store> Service<S> {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
-        let key = Self::op_key(caller, Method::ShadowWindowOpen, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::ShadowWindowOpen),
+            &p.operation_id.0,
+        );
         let params_digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &params_digest)? {
             return Ok((result, Vec::new()));
@@ -603,7 +612,11 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: ShadowWindowCloseParams,
     ) -> Outcome {
-        let key = Self::op_key(caller, Method::ShadowWindowClose, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::ShadowWindowClose),
+            &p.operation_id.0,
+        );
         let params_digest = Self::params_digest(&p)?;
         let window = self.operator_window(caller, &p.window_id.0)?;
         if let Some(result) = self.replay(&key, &params_digest)? {
@@ -645,7 +658,11 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: ShadowWindowDiscardParams,
     ) -> Outcome {
-        let key = Self::op_key(caller, Method::ShadowWindowDiscard, &p.operation_id.0);
+        let key = Self::op_key(
+            caller,
+            Method::Extension(ExtMethod::ShadowWindowDiscard),
+            &p.operation_id.0,
+        );
         let params_digest = Self::params_digest(&p)?;
         let window = self.operator_window(caller, &p.window_id.0)?;
         if let Some(result) = self.replay(&key, &params_digest)? {
@@ -793,7 +810,7 @@ impl<S: Store> Service<S> {
                 Observation::Fact { .. } => (None, None),
             };
             let verdict = 'v: {
-                if encoded_len > swarm_kernel_proto::shadow::MAX_OBSERVATION_BYTES {
+                if encoded_len > swarm_kernel_proto::ext_paseo::shadow::MAX_OBSERVATION_BYTES {
                     break 'v Verdict::Refused(ResultReason::TooLarge);
                 }
                 if head.observed_at.get() < lower || head.observed_at.get() > upper {
@@ -903,15 +920,17 @@ impl<S: Store> Service<S> {
                                 "",
                             );
                             eval.classification = Classification::incomplete([
-                                swarm_kernel_proto::shadow::Code::from_static("expired"),
+                                swarm_kernel_proto::ext_paseo::shadow::Code::from_static("expired"),
                             ]);
                         } else if placement.out_of_order {
                             eval.classification = Classification::incomplete([
-                                swarm_kernel_proto::shadow::Code::from_static("out_of_order"),
+                                swarm_kernel_proto::ext_paseo::shadow::Code::from_static(
+                                    "out_of_order",
+                                ),
                             ]);
                         } else if let Some(p) = placement.predecessor_missing {
                             // Missing the predecessor's name (stage-flow.md).
-                            let code = swarm_kernel_proto::shadow::Code::new(&name(&p)?)
+                            let code = swarm_kernel_proto::ext_paseo::shadow::Code::new(&name(&p)?)
                                 .map_err(|_| KernelError::Internal)?;
                             eval.classification = Classification::incomplete([code]);
                         }
@@ -945,13 +964,14 @@ impl<S: Store> Service<S> {
                                 });
                                 if reused || not_monotone {
                                     eval.classification = Classification::Mismatch {
-                                        code: swarm_kernel_proto::shadow::Code::from_static(
-                                            if reused {
-                                                "alias_reused"
-                                            } else {
-                                                "alias_not_monotone"
-                                            },
-                                        ),
+                                        code:
+                                            swarm_kernel_proto::ext_paseo::shadow::Code::from_static(
+                                                if reused {
+                                                    "alias_reused"
+                                                } else {
+                                                    "alias_not_monotone"
+                                                },
+                                            ),
                                     };
                                 }
                                 aliases.push(AliasRow {
@@ -968,7 +988,7 @@ impl<S: Store> Service<S> {
                             Operation::DirectSend | Operation::CappedSend
                         ) && stage.stage == StageName::Submit
                             && eval.kernel.outcome
-                                == swarm_kernel_proto::shadow::KernelOutcome::Allow
+                                == swarm_kernel_proto::ext_paseo::shadow::KernelOutcome::Allow
                         {
                             simulated = simulated.saturating_add(1);
                             Some(uint53(simulated)?)
@@ -977,7 +997,7 @@ impl<S: Store> Service<S> {
                         };
                         if stage.operation == Operation::Spawn
                             && stage.native.outcome
-                                == swarm_kernel_proto::shadow::NativeOutcome::Queued
+                                == swarm_kernel_proto::ext_paseo::shadow::NativeOutcome::Queued
                             && let StageData::Spawn(d) = &stage.data
                             && let Some(r) = &d.proposal_ref
                         {
@@ -1202,19 +1222,14 @@ impl<S: Store> Service<S> {
     // ---------------------------------------------------------------- reports
 
     /// How the window's opening was authorized, from its open operation's record
-    /// (SPEC §12.4 "Recording"); `None` for a lower session or an operation that
-    /// recorded none (before store V7, or an operator without a passphrase gate).
+    /// (SPEC §12.4 "RecordingX (before store V7, or an operator without a passphrase gate).
     fn window_auth(
         &self,
         w: &Window,
-        version: Version,
     ) -> Result<Option<Str<swarm_kernel_core::authority::AuthMethod>>, KernelError> {
-        if version < Version::V0_3 {
-            return Ok(None);
-        }
         let key = OperationKey {
             principal: PrincipalRef::Operator(w.operator),
-            method: Method::ShadowWindowOpen.as_str(),
+            method: ExtMethod::ShadowWindowOpen.as_str(),
             operation_id: self.of_window(w, OperationId::parse(&w.open_operation))?,
         };
         Ok(self
@@ -1229,8 +1244,8 @@ impl<S: Store> Service<S> {
         self.decoded(&w.swarm, "shadow window", value)
     }
 
-    fn wire_window(&self, w: &Window, version: Version) -> Result<WireWindow, KernelError> {
-        let auth_method = self.window_auth(w, version)?;
+    fn wire_window(&self, w: &Window) -> Result<WireWindow, KernelError> {
+        let auth_method = self.window_auth(w)?;
         let captures = self.store.shadow_captures(&w.window_id, REPORT_CAPTURES)?;
         let total = self.store.shadow_capture_count(&w.window_id)?;
         let trust: Trust = self.of_window(w, serde_json::from_slice(&w.trust))?;
@@ -1304,7 +1319,7 @@ impl<S: Store> Service<S> {
             }
             None => self.store.latest_window(&swarm)?.ok_or_else(not_found)?,
         };
-        let wire = self.wire_window(&window, caller.version)?;
+        let wire = self.wire_window(&window)?;
         let aggregates = self.store.shadow_aggregates(&window.window_id)?;
         // A count that no row of the report shows would be lost without a word.
         if !aggregates.iter().all(|(k, _)| is_reported(k)) {
@@ -1315,7 +1330,7 @@ impl<S: Store> Service<S> {
             for stage in flow::stages(op) {
                 let (op_name, stage_name) = (op.as_str(), stage.as_str());
                 let mut plain: BTreeMap<&str, u64> = BTreeMap::new();
-                let mut by_code: BTreeMap<swarm_kernel_proto::shadow::Code, Uint53> =
+                let mut by_code: BTreeMap<swarm_kernel_proto::ext_paseo::shadow::Code, Uint53> =
                     BTreeMap::new();
                 let mut codes_truncated = false;
                 for (k, n) in aggregates
@@ -1326,7 +1341,7 @@ impl<S: Store> Service<S> {
                         let e = plain.entry(k.counter.as_str()).or_insert(0);
                         *e = e.saturating_add(*n);
                     } else {
-                        let code = swarm_kernel_proto::shadow::Code::new(&k.code);
+                        let code = swarm_kernel_proto::ext_paseo::shadow::Code::new(&k.code);
                         let code = self.decoded(&swarm, "shadow count", code)?;
                         let prev = by_code.get(&code).map_or(0, |v| v.get());
                         if by_code.len() >= REPORT_CODES && !by_code.contains_key(&code) {
@@ -1382,7 +1397,7 @@ impl<S: Store> Service<S> {
                     reason: self.decoded(
                         &swarm,
                         "shadow gap",
-                        swarm_kernel_proto::shadow::Code::new(&g.reason),
+                        swarm_kernel_proto::ext_paseo::shadow::Code::new(&g.reason),
                     )?,
                     count: uint53(g.count)?,
                     from: uint53(g.from.0)?,
@@ -1446,7 +1461,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = self.wire_window(row, caller.version)?;
+            let wire = self.wire_window(row)?;
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;

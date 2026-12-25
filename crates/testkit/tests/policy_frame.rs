@@ -100,7 +100,7 @@ mod tests {
         let f = json!({
             "config": {"max_frame": FRAME},
             "principals": {"operator": {"kind": "operator",
-                "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]}}
+                "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]}}
         });
         run(
             json!({"fixture": f, "steps": [
@@ -111,7 +111,7 @@ mod tests {
                 {"name": "get_lowered", "connection": "c", "caller": "operator",
                     "method": "policy.get", "params": {"swarm_id": SWARM}},
                 {"name": "status", "connection": "c", "caller": "operator",
-                    "method": "swarm.mode.get", "params": {"swarm_id": SWARM}}
+                    "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}}
             ]}),
             json!({
                 "step_expectations": [

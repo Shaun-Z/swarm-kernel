@@ -8,12 +8,13 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::KernelError;
-    use swarm_kernel_core::authority::{
-        Authority, AuthorityRecord, HandbackMeta, HandbackRecord, ModeChange, NativeMode,
-        OfflineDowngrade, OwnCounter, Revisions, SwitchCommit, SwitchStep, SwitchWrite,
-        TransitionDetail, TransitionPhase, TransitionRecord,
-    };
+    use swarm_kernel_core::authority::{Authority, AuthorityRecord};
     use swarm_kernel_core::error::Reason;
+    use swarm_kernel_core::ext_paseo::switch::{
+        HandbackMeta, HandbackRecord, ModeChange, NativeMode, OfflineDowngrade, OwnCounter,
+        Revisions, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
+        TransitionRecord,
+    };
     use swarm_kernel_core::ids::{HandbackId, NodeId, OperatorId, SwarmId, TransitionId};
     use swarm_kernel_core::lineage::LifecycleWrite;
     use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};

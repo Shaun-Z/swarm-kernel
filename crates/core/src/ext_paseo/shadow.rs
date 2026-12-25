@@ -112,13 +112,13 @@ pub struct LineageRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageRow {
     pub window_id: WindowId,
-    /// Insertion order within the store (cursor for `shadow.stages`).
+    /// Insertion order within the store (cursor for `paseo.shadow.stages`).
     pub seq: u64,
     pub operation: String,
     pub stage: String,
     pub attempt_id: String,
     pub classification: String,
-    /// The encoded stage record as `shadow.stages` returns it.
+    /// The encoded stage record as `paseo.shadow.stages` returns it.
     pub record: Vec<u8>,
 }
 
@@ -204,7 +204,7 @@ pub struct AliasRow {
     pub ordinal: u64,
 }
 
-/// Everything one `shadow.submit` (or one missing-stage pass) changes in one
+/// Everything one `paseo.shadow.submit` (or one missing-stage pass) changes in one
 /// transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShadowBatch {
@@ -385,7 +385,7 @@ pub trait ShadowStore {
     fn prune_shadow(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError>;
 }
 
-/// `shadow.stages` filters.
+/// `paseo.shadow.stages` filters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StageFilter {
     pub operation: Option<String>,

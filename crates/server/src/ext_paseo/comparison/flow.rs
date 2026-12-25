@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
-use swarm_kernel_proto::shadow::{NativeOutcome, Operation, StageName};
+use swarm_kernel_proto::ext_paseo::shadow::{NativeOutcome, Operation, StageName};
 
 use Operation as O;
 use StageName as N;

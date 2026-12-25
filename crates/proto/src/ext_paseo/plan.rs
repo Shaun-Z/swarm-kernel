@@ -1,12 +1,12 @@
-//! The parts of the Apply plan that only the plugin has, and `placement.change`
+//! The parts of the Apply plan that only the plugin has, and `paseo.placement.change`
 //! (SPEC §14.6, `schema/lifecycle.json`).
 
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::ids::{MemberId, OperationId, ReplayKey, SwarmId};
 
-use crate::authority::PlacementWire;
+use crate::ext_paseo::switch::PlacementWire;
 use crate::lifecycle::{MAX_PLAN_ENTRIES, MemberIntentWire};
-use crate::shadow::OpaqueRef;
+use crate::text::OpaqueRef;
 use crate::text::{Digest, Str, Uint53};
 use crate::wire::{Limits, SessionRef};
 

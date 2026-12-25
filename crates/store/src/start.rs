@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension};
-use swarm_kernel_core::authority::{Authority, HandbackPart, NativeMode, TransitionPhase};
+use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::availability::EXPIRY_MAX_MS;
 use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
+use swarm_kernel_core::ext_paseo::switch::{HandbackPart, NativeMode, TransitionPhase};
 use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
 use swarm_kernel_core::traits::{
@@ -242,7 +243,7 @@ const METHODS: [&str; 59] = [
     "auth",
     "policy.commit",
     "policy.get",
-    "swarm.register",
+    "paseo.swarm.register",
     "swarm.create",
     "session.bind",
     "message.send",
@@ -254,15 +255,15 @@ const METHODS: [&str; 59] = [
     "driver.occupancy",
     "driver.availability",
     "delivery.resolve",
-    "shadow.window.open",
-    "shadow.window.close",
-    "shadow.window.discard",
-    "shadow.submit",
-    "shadow.gap",
-    "shadow.report",
-    "shadow.windows",
-    "shadow.stages",
-    "swarm.mode.get",
+    "paseo.shadow.window.open",
+    "paseo.shadow.window.close",
+    "paseo.shadow.window.discard",
+    "paseo.shadow.submit",
+    "paseo.shadow.gap",
+    "paseo.shadow.report",
+    "paseo.shadow.windows",
+    "paseo.shadow.stages",
+    "paseo.swarm.mode.get",
     "swarm.list",
     "operation.lookup",
     "driver.attach",
@@ -286,15 +287,15 @@ const METHODS: [&str; 59] = [
     "session.info",
     "message.ack",
     "message.inbox",
-    "placement.change",
-    "swarm.mode.begin",
-    "swarm.mode.settle",
-    "swarm.mode.commit",
-    "swarm.mode.abort",
-    "swarm.handback.get",
-    "swarm.handback.consume",
+    "paseo.placement.change",
+    "paseo.swarm.mode.begin",
+    "paseo.swarm.mode.settle",
+    "paseo.swarm.mode.commit",
+    "paseo.swarm.mode.abort",
+    "paseo.swarm.handback.get",
+    "paseo.swarm.handback.consume",
     "capability.check",
-    "swarm.mode.manifest",
+    "paseo.swarm.mode.manifest",
     "swarm.status",
     "swarm.downgrade",
 ];
@@ -1308,7 +1309,7 @@ impl SqliteStore {
             let sql = "SELECT principal, operation_id, result,
                            CASE WHEN json_valid(CAST(result AS TEXT))
                                THEN json_extract(CAST(result AS TEXT), '$.transition_id') END
-                       FROM operations NOT INDEXED WHERE method = 'swarm.mode.begin'";
+                       FROM operations NOT INDEXED WHERE method = 'paseo.swarm.mode.begin'";
             table_rows(c, sql, &mut |r| {
                 let request = (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
                 let result: Vec<u8> = r.get(2).unwrap_or_default();
@@ -2215,9 +2216,9 @@ mod tests {
     #[test]
     fn the_words_are_those_of_the_protocol() {
         use serde_json::Value;
-        let schema = include_str!("../../../protocol/schema/shadow.json");
+        let schema = include_str!("../../../protocol/schema/ext-paseo.json");
         let schema: Value = serde_json::from_str(schema).unwrap();
-        let filter = &schema["$defs"]["shadow.stages.params"]["properties"];
+        let filter = &schema["$defs"]["paseo.shadow.stages.params"]["properties"];
         for (name, known) in [
             ("operation", &OPERATIONS[..]),
             ("stage", &STAGES),
@@ -2225,7 +2226,7 @@ mod tests {
         ] {
             assert_eq!(filter[name]["enum"], serde_json::json!(known));
         }
-        let result = schema["$defs"]["shadow.report.result"].to_string();
+        let result = schema["$defs"]["paseo.shadow.report.result"].to_string();
         for counter in COUNTS {
             assert!(result.contains(&format!("\"{counter}\":")), "{counter}");
         }
@@ -2234,7 +2235,7 @@ mod tests {
         let facts: Vec<&Value> = facts.map(|f| &f["properties"]["fact"]["const"]).collect();
         assert_eq!(facts, FACTS);
         let methods = swarm_kernel_proto::envelope::Method::ALL.map(|m| m.as_str());
-        let offline = swarm_kernel_proto::handback::DOWNGRADE_METHOD;
+        let offline = swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
         let known: BTreeSet<&str> = methods.into_iter().chain([offline]).collect();
         assert_eq!(BTreeSet::from(METHODS), known);
     }
@@ -2599,7 +2600,7 @@ mod tests {
         store.conn.execute_batch(sql).unwrap();
         let grant = "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
                          kind, method, issued_at, expires_at)
-                     VALUES (zeroblob(32), 'op', 'n', NULL, 'read', 'shadow.report', 1, 2)";
+                     VALUES (zeroblob(32), 'op', 'n', NULL, 'read', 'paseo.shadow.report', 1, 2)";
         store.conn.execute_batch(grant).unwrap();
         let instance = "inst_2123456789ABCDEFGHJKMNPQRS".parse().unwrap();
         assert_eq!(

@@ -103,7 +103,7 @@ macro_rules! closed_enum {
 }
 
 closed_enum!(
-    /// A settlement item's kind (SPEC §14.9 `swarm.mode.settle`).
+    /// A settlement item's kind (SPEC §14.9 `paseo.swarm.mode.settle`).
     SettlementKind {
         Message => "message",
         SpawnProposal => "spawn_proposal",
@@ -129,7 +129,7 @@ closed_enum!(
 
 closed_enum!(
     /// The closed set of §13.5 expected-difference codes a human may confirm at
-    /// `swarm.mode.begin` (SPEC §14.9). Adding one needs a SPEC change.
+    /// `paseo.swarm.mode.begin` (SPEC §14.9). Adding one needs a SPEC change.
     ConfirmedDifference {
         MemberLevelLeaseAuthorization => "member_level_lease_authorization",
         LabelRoutingRecovery => "label_routing_recovery",
@@ -148,7 +148,7 @@ pub struct Revisions {
     pub placement: u64,
 }
 
-/// What `swarm.mode.begin` stored about a switch, beyond its [`TransitionRecord`]:
+/// What `paseo.swarm.mode.begin` stored about a switch, beyond its [`TransitionRecord`]:
 /// who began it (only that operator may settle, commit or abort, SPEC §14.9), the
 /// grant that authorized it, and the begin params as canonical JSON, which bind the
 /// commit to what the human approved.
@@ -168,7 +168,7 @@ pub struct TransitionDetail {
     pub abort_reason: Option<String>,
 }
 
-/// One old-path item the host settled (SPEC §14.9 `swarm.mode.settle`).
+/// One old-path item the host settled (SPEC §14.9 `paseo.swarm.mode.settle`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettlementRecord {
     pub item_ref: String,
@@ -188,7 +188,7 @@ pub struct ManifestItem {
     pub outcome_unknown: bool,
 }
 
-/// A part of a hand-back record (SPEC §14.10 `swarm.handback.get` `part`).
+/// A part of a hand-back record (SPEC §14.10 `paseo.swarm.handback.get` `part`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandbackPart {
     Header,
@@ -248,7 +248,7 @@ pub struct HandbackMeta {
     pub deliveries: u64,
 }
 
-/// Who consumed a hand-back record, once (SPEC §14.10 `swarm.handback.consume`).
+/// Who consumed a hand-back record, once (SPEC §14.10 `paseo.swarm.handback.consume`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandbackConsumption {
     pub at: WallMs,

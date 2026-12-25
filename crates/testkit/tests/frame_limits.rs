@@ -27,7 +27,7 @@ mod tests {
     /// The bytes of a page the kernel leaves free for the response envelope.
     const RESERVE: usize = 512;
     const ITEMS: u32 = 120;
-    /// The most gaps one `shadow.report` lists.
+    /// The most gaps one `paseo.shadow.report` lists.
     const GAPS: usize = 256;
 
     struct Answer {
@@ -121,7 +121,7 @@ mod tests {
             "policy": policy(),
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": scopes},
+                "operator": {"kind": "operator", "id": OP, "scopes": scopes, "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -221,8 +221,7 @@ mod tests {
         let mut f = fixture();
         f.as_object_mut().unwrap().remove("authority");
         f.as_object_mut().unwrap().remove("passphrases");
-        f["principals"]["observer"] =
-            json!({"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]});
+        f["principals"]["observer"] = json!({"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let mut h = authority_harness::<S>(&f).unwrap();
         for i in 0..ITEMS {
             open_window(&mut h, i);
@@ -235,7 +234,7 @@ mod tests {
         h.clock.advance(1);
         let opened = call(
             h,
-            "shadow.window.open",
+            "paseo.shadow.window.open",
             &json!({"swarm_id": SWARM, "observer": OBS, "operation_id": format!("open-{i}"),
                 "policy_revision": 1, "control_revision": 1, "mode_revision": 1,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -244,14 +243,14 @@ mod tests {
         assert!(opened.code().is_none(), "{}", opened.body);
     }
 
-    /// `shadow.report` has no pages: an empty window's fits the minimum frame, and one
+    /// `paseo.shadow.report` has no pages: an empty window's fits the minimum frame, and one
     /// with many gaps is answered `internal` there while the same connection works on.
     fn shadow_report<S: FixtureStore>() {
         let swarm = json!({"swarm_id": SWARM});
         let mut h = at_frame(shadowed::<S>(), MIN_FRAME);
         // The restart closed the last window.
         open_window(&mut h, ITEMS);
-        let report = call(&mut h, "shadow.report", &swarm);
+        let report = call(&mut h, "paseo.shadow.report", &swarm);
         println!("shadow.report of an empty window: {} bytes", report.bytes);
         assert!(report.code().is_none(), "{}", report.body);
         assert!(report.bytes <= MIN_FRAME);
@@ -262,21 +261,24 @@ mod tests {
         for i in 0..GAPS {
             let gap = json!({"window_id": window, "gap_id": format!("gap-{i}"),
                 "reason": "baseline_missing", "count": 1, "from": NOW - 1, "to": NOW});
-            let noted = call_by(&mut h, &mut conn, &observer, 1, "shadow.gap", &gap);
+            let noted = call_by(&mut h, &mut conn, &observer, 1, "paseo.shadow.gap", &gap);
             assert!(noted.code().is_none(), "{}", noted.body);
         }
         let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
-        let report = call_on(&mut h, &mut conn, "shadow.report", &swarm);
+        let report = call_on(&mut h, &mut conn, "paseo.shadow.report", &swarm);
         assert_eq!(report.code(), Some("internal"));
         assert!(
-            report.notes.iter().any(|n| n.contains("shadow.report")),
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("paseo.shadow.report")),
             "{:?}",
             report.notes
         );
-        let next = call_on(&mut h, &mut conn, "swarm.mode.get", &swarm);
+        let next = call_on(&mut h, &mut conn, "paseo.swarm.mode.get", &swarm);
         assert!(next.code().is_none(), "{}", next.body);
         let mut h = at_frame(h, MAX_FRAME);
-        let report = call(&mut h, "shadow.report", &swarm);
+        let report = call(&mut h, "paseo.shadow.report", &swarm);
         println!("shadow.report with {GAPS} gaps: {} bytes", report.bytes);
         assert_eq!(
             report.body["result"]["gaps"].as_array().map(Vec::len),
@@ -334,7 +336,11 @@ mod tests {
             } else {
                 too_large(&a, "lineage.get");
             }
-            assert!(call(&mut h, "swarm.mode.get", &swarm).code().is_none());
+            assert!(
+                call(&mut h, "paseo.swarm.mode.get", &swarm)
+                    .code()
+                    .is_none()
+            );
         }
     }
 
@@ -374,7 +380,7 @@ mod tests {
         let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
         let over = lineage(&mut h, &mut conn);
         assert_eq!(over.code(), Some("internal"), "one byte too many");
-        let next = call_on(&mut h, &mut conn, "swarm.mode.get", &swarm);
+        let next = call_on(&mut h, &mut conn, "paseo.swarm.mode.get", &swarm);
         assert!(next.code().is_none(), "{}", next.body);
     }
 
@@ -571,7 +577,7 @@ mod tests {
         proposal_pages_fit => |S, step| lists::<S>("member.proposals", "proposals", step);
         intent_pages_fit => |S, step| lists::<S>("intent.list", "intents", step);
         window_pages_fit =>
-            |S, step| sweep(shadowed::<S>(), "shadow.windows", "windows", step);
+            |S, step| sweep(shadowed::<S>(), "paseo.shadow.windows", "windows", step);
         near_cap_proposals_page_at_both_frame_sizes => |S, _step| near_cap_proposals::<S>();
         a_shadow_report_too_large_for_a_frame_answers_internal =>
             |S, _step| shadow_report::<S>();

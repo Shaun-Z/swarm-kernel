@@ -408,7 +408,7 @@ mod tests {
         for (key, value) in [
             ("format", json!(2)),
             ("kind", json!("grant")),
-            ("method", json!("swarm.mode.commit")),
+            ("method", json!("paseo.swarm.mode.commit")),
             ("operator", json!("drv_0123456789ABCDEFGHJKMNPQRS")),
             ("extra", json!(1)),
             ("receipt", json!(7)),

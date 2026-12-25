@@ -101,8 +101,8 @@ mod tests {
     /// take at their longest.
     #[test]
     fn the_reserves_cover_the_fields_around_the_items() {
+        use swarm_kernel_proto::ext_paseo::shadow::ShadowStagesResult;
         use swarm_kernel_proto::lifecycle::{AsOf, DriverIntentsResult};
-        use swarm_kernel_proto::shadow::ShadowStagesResult;
         use swarm_kernel_proto::text::{Cursor, Uint53};
         use swarm_kernel_proto::wire::{DriverLeaseResult, MessageListResult};
 
@@ -151,7 +151,11 @@ mod tests {
                 }),
                 RESPONSE_OVERHEAD,
             ),
-            ("shadow.stages", encoded_len(&stages), RESPONSE_OVERHEAD),
+            (
+                "paseo.shadow.stages",
+                encoded_len(&stages),
+                RESPONSE_OVERHEAD,
+            ),
         ] {
             let longest = around.unwrap().saturating_add(ENVELOPE);
             println!("{name}: {longest} of {reserve} bytes");
@@ -196,7 +200,7 @@ mod tests {
     }
 
     /// A window record with every field at its longest.
-    fn largest_window(captures: usize) -> swarm_kernel_proto::shadow::WindowRecord {
+    fn largest_window(captures: usize) -> swarm_kernel_proto::ext_paseo::shadow::WindowRecord {
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let id = |prefix: &str| format!("{prefix}0123456789ABCDEFGHJKMNPQRS");
         let (name, key, opaque) = ("m".repeat(64), "\\".repeat(128), "r".repeat(128));
@@ -216,12 +220,12 @@ mod tests {
         .unwrap()
     }
 
-    /// `shadow.report` has no pages. SPEC §4 gives two bounds, checked here with every
+    /// `paseo.shadow.report` has no pages. SPEC §4 gives two bounds, checked here with every
     /// other field at its longest: an empty window's report, and one full to every cap,
     /// which must fit the largest frame so that some `max_frame` lets an operator read it.
     #[test]
     fn shadow_reports_stay_under_the_documented_bounds() {
-        use swarm_kernel_proto::shadow::{Operation, ShadowReportResult};
+        use swarm_kernel_proto::ext_paseo::shadow::{Operation, ShadowReportResult};
 
         use crate::ext_paseo::shadow::{REPORT_CAPTURES, REPORT_CODES, REPORT_GAPS};
 
@@ -238,7 +242,7 @@ mod tests {
                 .iter()
                 .flat_map(|op| {
                     let counts = &counts;
-                    let stages = crate::shadow::flow::stages(*op).iter();
+                    let stages = crate::ext_paseo::comparison::flow::stages(*op).iter();
                     stages.map(move |s| json!({"operation": op, "stage": s, "counts": counts}))
                 })
                 .collect();
@@ -319,7 +323,7 @@ mod tests {
                 encoded_len(&proposal).map(|n| n.saturating_add(MAX_LINEAGE_GRANTS_BYTES)),
             ),
             ("intent.list", encoded_len(&intent)),
-            ("shadow.windows", encoded_len(&window)),
+            ("paseo.shadow.windows", encoded_len(&window)),
         ] {
             let len = len.unwrap();
             println!("{read}: largest item {len} bytes");

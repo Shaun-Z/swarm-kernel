@@ -1,4 +1,4 @@
-//! Protocol 0.3 authority methods and gates (SPEC §14.1, §14.2): `swarm.mode.get`,
+//! Protocol 0.3 authority methods and gates (SPEC §14.1, §14.2):
 //! `swarm.list`, `operation.lookup`, `driver.attach`, the attached Driver connections
 //! of a `kernel` Swarm (one per driver principal, SPEC §15.4), lease revocation, and
 //! the version, managed-native, attachment and admission gates in front of the
@@ -21,11 +21,12 @@ use swarm_kernel_core::traits::{
     AttachWrite, Damage, DriverRef, OperationKey, PrincipalRef, SwarmRecord, Whose,
 };
 use swarm_kernel_proto::authority::{
-    AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
-    OperationLookupParams, OperationLookupResult, RegistrationWire, SwarmListEntry,
-    SwarmListParams, SwarmListResult, SwarmModeGetParams, SwarmModeGetResult, TransitionView,
+    DriverAttachParams, DriverAttachResult, OperationLookupParams, OperationLookupResult,
+    SwarmListEntry, SwarmListParams, SwarmListResult,
 };
 use swarm_kernel_proto::envelope::{Method, Named, Params};
+
+use swarm_kernel_proto::ext_paseo::switch::RegistrationWire;
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 
@@ -35,6 +36,7 @@ use super::page::{PageBudget, encoded_len};
 use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
 use crate::event::Event;
+use crate::ext_paseo;
 use crate::service::{Service, Store, audit, holder_traits, invalid, to_object};
 
 /// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
@@ -102,33 +104,6 @@ fn uint(value: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(value).map_err(|_| KernelError::Internal)
 }
 
-/// The methods of the Paseo migration extension (SPEC §15.12), under their 0.3
-/// names until H1-6 moves them to `paseo.*`: the switch and hand-back, the
-/// observer, placement and registration.
-fn is_extension(method: Method) -> bool {
-    matches!(
-        method,
-        Method::SwarmModeGet
-            | Method::SwarmModeBegin
-            | Method::SwarmModeSettle
-            | Method::SwarmModeCommit
-            | Method::SwarmModeAbort
-            | Method::SwarmModeManifest
-            | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume
-            | Method::PlacementChange
-            | Method::SwarmRegister
-            | Method::ShadowWindowOpen
-            | Method::ShadowWindowClose
-            | Method::ShadowWindowDiscard
-            | Method::ShadowSubmit
-            | Method::ShadowGap
-            | Method::ShadowReport
-            | Method::ShadowWindows
-            | Method::ShadowStages
-    )
-}
-
 /// The viewer of a session's read is its credential's member (SPEC §15.3).
 pub(super) const SESSION_VIEWER: &str = "sessions must not send viewer";
 
@@ -142,8 +117,7 @@ fn is_admission(method: Method) -> bool {
             | Method::MemberSpawn
             | Method::MemberApprove
             | Method::MemberReset
-            | Method::PlacementChange
-    )
+    ) || matches!(method, Method::Extension(m) if ext_paseo::admits(m))
 }
 
 /// The member and lifecycle methods (SPEC §14.6, §14.7): `conflict` /
@@ -163,7 +137,6 @@ fn is_kernel_only(method: Method) -> bool {
             | Method::IntentResolve
             | Method::IntentList
             | Method::MemberReset
-            | Method::PlacementChange
             // SPEC §14.11 reads of kernel state (P3-11b: fail closed on `native`).
             | Method::CapabilityCheck
             | Method::SwarmStatus
@@ -171,7 +144,7 @@ fn is_kernel_only(method: Method) -> bool {
             // SPEC §15.4. `driver.detach` checks its attachment after its repeat.
             | Method::DriverDetach
             | Method::SessionEnd
-    )
+    ) || matches!(method, Method::Extension(m) if ext_paseo::kernel_only(m))
 }
 
 /// Driver binding and admission methods that name their Swarm: refused on a managed
@@ -456,12 +429,9 @@ impl<S: Store> Service<S> {
                 Some(window) => window.swarm,
                 None => return Ok(()),
             },
-            // `swarm.register` names its Swarm by the natural key: on the key of a
-            // created Swarm in scope it is refused as the extension's method (SPEC
-            // §15.12); every other register keeps its 0.1 answer.
             Named::None => {
-                if let Params::SwarmRegister(p) = params {
-                    return self.register_gate(caller, p);
+                if let Params::Extension(p) = params {
+                    return self.unnamed_gate(caller, p);
                 }
                 // A session's own calls act in its credential's one Swarm.
                 match (caller.credential_id(), caller.scopes.first()) {
@@ -492,9 +462,20 @@ impl<S: Store> Service<S> {
         };
         // Created Swarms never had a Paseo host: the extension's methods refuse them
         // before the operation replay, any passphrase and any effect (SPEC §15.12,
-        // R2 item 5). A lower session gets its usual `forbidden` below.
-        if record.is_created() && is_extension(method) && caller.version >= Version::V0_3 {
+        // R2 item 5).
+        if record.is_created() && method.is_extension() {
             return Err(refused(Reason::NotExtensionSwarm));
+        }
+        // The policy of a `native` Swarm belongs to the extension (SPEC §15.12): before the
+        // replay and the gate, so that nothing stored is answered and no grant is spent.
+        // Sessions below 0.3 cannot ask for the echo and keep their rules; H1-7 ends them and
+        // with them this version test. Nothing else decides this rule.
+        if !record.is_kernel()
+            && !caller.extension
+            && caller.version >= Version::V0_3
+            && matches!(method, Method::PolicyCommit | Method::PolicyGet)
+        {
+            return Err(refused(Reason::NotKernelAuthority));
         }
         // A driver's Feed read (a `viewer`) counts as a write here: on a managed
         // `native` Swarm drivers cannot read (SPEC §14.11 Feed view proof).
@@ -509,15 +490,9 @@ impl<S: Store> Service<S> {
             if managed_write || (is_kernel_only(method) && !record.is_kernel()) {
                 return Err(refused(Reason::NotKernelPrimary));
             }
-            // No contrary Observer facts can enter for a `kernel` Swarm (§14.12,
-            // Lead ruling #1661): opening a window and both submissions refuse,
-            // whatever the window's state. Closing or discarding an old window
-            // stays allowed: it adds nothing.
-            if record.is_kernel()
-                && matches!(
-                    method,
-                    Method::ShadowWindowOpen | Method::ShadowSubmit | Method::ShadowGap
-                )
+            if let Method::Extension(m) = method
+                && ext_paseo::native_only(m)
+                && record.is_kernel()
             {
                 return Err(refused(Reason::NotNative));
             }
@@ -532,47 +507,6 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::TransitionInProgress));
         }
         Ok(())
-    }
-
-    /// `swarm.register` on the natural key of a created Swarm in the caller's
-    /// scopes: `conflict` / `not_extension_swarm` (`forbidden` in a lower session),
-    /// before the replay and any passphrase. Out of scope it answers as before.
-    fn register_gate(
-        &self,
-        caller: &Caller,
-        p: &swarm_kernel_proto::wire::SwarmRegisterParams,
-    ) -> Result<(), KernelError> {
-        let Some(existing) = self
-            .store
-            .swarm_id_by_key(p.locator.as_str(), &p.team_id.0)?
-        else {
-            return Ok(());
-        };
-        match self.registrable(caller, &existing) {
-            Err(KernelError::NotFound) => Ok(()),
-            other => other,
-        }
-    }
-
-    /// Whether `swarm.register` may answer with the existing Swarm on its natural
-    /// key: `not_found` outside the caller's scopes, and for a created Swarm
-    /// `conflict` / `not_extension_swarm` (`forbidden` in a lower session, as for
-    /// every `kernel` Swarm, §14.1). The gate and the method itself both decide
-    /// here, so a register that loses the key to a concurrent `swarm.create` gets
-    /// the answer the gate would have given (Lead #334 B1).
-    pub(crate) fn registrable(
-        &self,
-        caller: &Caller,
-        existing: &SwarmId,
-    ) -> Result<(), KernelError> {
-        self.in_scope(caller, existing)?;
-        if !self.authority_of(existing)?.is_created() {
-            return Ok(());
-        }
-        if caller.version < Version::V0_3 {
-            return Err(KernelError::Forbidden);
-        }
-        Err(refused(Reason::NotExtensionSwarm))
     }
 
     // ------------------------------------------------------------ revocation
@@ -708,56 +642,6 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ methods
-
-    pub(crate) fn swarm_mode_get(&mut self, caller: &Caller, p: SwarmModeGetParams) -> Outcome {
-        let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
-        Ok((to_object(&self.mode_view(&swarm)?)?, Vec::new()))
-    }
-
-    /// The `swarm.mode.get` result of `swarm`, for the caller to authorize.
-    pub(crate) fn mode_view(&self, swarm: &SwarmId) -> Result<SwarmModeGetResult, KernelError> {
-        let record = self.authority_of(swarm)?;
-        let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
-        let last_transition = self
-            .store
-            .last_transition(swarm)?
-            .map(|t| self.decoded(swarm, "transition", TransitionView::from_core(&t)))
-            .transpose()?;
-        Ok(SwarmModeGetResult {
-            record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
-            policy_revision: uint(policy_revision)?,
-            lineage_revision: uint(record.lineage_revision)?,
-            last_transition,
-            last_handback: self.last_handback(swarm, &record)?,
-        })
-    }
-
-    /// The hand-back record that made a managed `native` Swarm `native`: the one whose
-    /// `mode_revision` after is the Swarm's, online or offline, whatever the wall clock
-    /// did. A managed `native` Swarm without one is a damaged store.
-    fn last_handback(
-        &self,
-        swarm: &SwarmId,
-        record: &AuthorityRecord,
-    ) -> Result<Option<HandbackRefWire>, KernelError> {
-        if !record.is_managed_native() {
-            return Ok(None);
-        }
-        for id in self.store.handbacks_of(swarm)? {
-            let (revisions, meta) = self
-                .handback_place(swarm, &id)?
-                .ok_or_else(|| self.missing("handback"))?;
-            if revisions.mode_revision.after.get() == record.mode_revision {
-                let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
-                return Ok(Some(HandbackRefWire {
-                    handback_id: Str(id),
-                    handback_digest: digest,
-                }));
-            }
-        }
-        Err(self.missing("handback"))
-    }
 
     fn list_entry(
         &self,

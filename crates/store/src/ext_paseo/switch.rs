@@ -5,12 +5,12 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, Adoption, AuthMethod, Authority, AuthorityRecord, Disposition,
-    HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
-    OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions, SettlementKind,
-    SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
-    TransitionRecord,
+use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord};
+use swarm_kernel_core::ext_paseo::switch::{
+    ADOPTED_ABORT_REASON, Adoption, Disposition, HandbackConsumption, HandbackMeta, HandbackPart,
+    HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions,
+    SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail,
+    TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::operator::GrantId;

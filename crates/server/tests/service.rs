@@ -59,7 +59,7 @@ macro_rules! service_tests {
         json!({
             "policy": policy(), "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": caps}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
@@ -131,7 +131,7 @@ macro_rules! service_tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "swarm.register",
+                "paseo.swarm.register",
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         });
@@ -390,9 +390,11 @@ macro_rules! service_tests {
         assert!(create_principal(store, &rng, Some(ghost), PrincipalKind::Driver, at).is_err());
 
         // The operator registers a swarm: it and its driver gain it.
-        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
+            .at(swarm_kernel_proto::handshake::Version::V0_3)
+            .with_extension(true);
         operator.credential_epoch = Some(1);
-        let reg = h.call(&operator, "swarm.register",
+        let reg = h.call(&operator, "paseo.swarm.register",
             &json!({"locator": "loc", "team_id": "t", "operation_id": "r"}));
         let swarm: swarm_kernel_core::ids::SwarmId =
             reg.ok().unwrap()["swarm_id"].as_str().unwrap().parse().unwrap();
@@ -577,7 +579,7 @@ macro_rules! service_tests {
         }
     }
 
-    /// `swarm.register` refuses, inside its own transaction, an operator revoked after
+    /// `paseo.swarm.register` refuses, inside its own transaction, an operator revoked after
     /// the request's credential was checked (SPEC §12.2). A caller without a credential
     /// epoch skips that check, which puts the test in the same position. A rotation in
     /// between does not matter: the operator and its Swarms survive it. An operator the
@@ -597,12 +599,14 @@ macro_rules! service_tests {
             .unwrap()
             .principal;
         let PrincipalRef::Operator(op_id) = op else { panic!() };
-        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
+            .at(swarm_kernel_proto::handshake::Version::V0_3)
+            .with_extension(true);
         assert_eq!(operator.credential_epoch, None);
         let reg = |team: &str, id: &str| json!({"locator": "loc", "team_id": team, "operation_id": id});
 
         rotate_principal(h.service.store_mut(), &rng, &op, at).unwrap();
-        let first = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        let first = h.call(&operator, "paseo.swarm.register", &reg("a", "r1"));
         assert_eq!(first.ok().unwrap()["created"], json!(true));
 
         let done = revoke_principal(h.service.store_mut(), &op, at).unwrap();
@@ -610,9 +614,11 @@ macro_rules! service_tests {
 
         // An operator without a stored row is refused as well: its identity is uncertain.
         let ghost_id = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-        let ghost = swarm_kernel_server::Caller::operator(ghost_id, []);
+        let ghost = swarm_kernel_server::Caller::operator(ghost_id, [])
+            .at(swarm_kernel_proto::handshake::Version::V0_3)
+            .with_extension(true);
         let swarms = h.service.store().swarms().unwrap().len();
-        let unknown = h.call(&ghost, "swarm.register", &reg("c", "r3"));
+        let unknown = h.call(&ghost, "paseo.swarm.register", &reg("c", "r3"));
         assert_eq!(unknown.code(), Some("unauthenticated"));
         assert_eq!(h.service.store().swarms().unwrap().len(), swarms);
 
@@ -623,18 +629,18 @@ macro_rules! service_tests {
         let before = state(&h);
         assert!(before.1.is_empty());
         let late = reg("b", "r2");
-        assert_eq!(h.call(&operator, "swarm.register", &late).code(), Some("unauthenticated"));
+        assert_eq!(h.call(&operator, "paseo.swarm.register", &late).code(), Some("unauthenticated"));
         assert_eq!(state(&h), before, "nothing was written");
         let key = OperationKey {
             principal: op,
-            method: "swarm.register",
+            method: "paseo.swarm.register",
             operation_id: OperationId::parse("r2").unwrap(),
         };
         assert!(h.service.store().operation(&key).unwrap().is_none());
 
         // The connection then closes, as for any request of a revoked principal.
-        let mut conn = Connection::authenticated(operator.clone());
-        let frame = json!({"id": 1, "method": "swarm.register", "params": late}).to_string();
+        let mut conn = Connection::authenticated_at(operator.clone(), operator.version);
+        let frame = json!({"id": 1, "method": "paseo.swarm.register", "params": late}).to_string();
         let step = conn.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { id, method, params } = step else { panic!("{step:?}") };
         let reply = h.service.handle(&operator, method, params);
@@ -644,7 +650,7 @@ macro_rules! service_tests {
         // A real connection carries its epoch: the stored result of an operation that
         // committed before the revocation is not returned either.
         operator.credential_epoch = Some(2);
-        let again = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        let again = h.call(&operator, "paseo.swarm.register", &reg("a", "r1"));
         assert_eq!(again.code(), Some("unauthenticated"));
     }
 

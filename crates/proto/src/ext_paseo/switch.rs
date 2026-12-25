@@ -1,16 +1,17 @@
 //! Wire types of registration, placement and the switch (SPEC §14.2, §14.9,
-//! `schema/authority.json`): `swarm.mode.*`.
+//! `schema/ext-paseo.json`): `swarm.mode.*`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use swarm_kernel_core::authority::{
-    AuthMethod, Authority, ConfirmedDifference, Disposition, NativeMode, Placement, Registration,
-    SettlementKind, TransitionPhase, TransitionRecord,
+use swarm_kernel_core::authority::{AuthMethod, Authority};
+use swarm_kernel_core::ext_paseo::switch::{
+    ConfirmedDifference, Disposition, NativeMode, Placement, Registration, SettlementKind,
+    TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperationId, SwarmId, TransitionId};
 
 use crate::authority::{AuthorityRecordWire, StoredMismatch, opaque, uint};
-use crate::shadow::OpaqueRef;
+use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, ThreadTitle, Uint53, present};
 use crate::wire::{DriverBinding, SessionRef};
 
@@ -134,7 +135,7 @@ pub struct SwarmModeGetResult {
 }
 
 /// Names the hand-back record that made a Swarm `native` (SPEC §14.2): what
-/// `swarm.handback.get` and `swarm.handback.consume` take.
+/// `paseo.swarm.handback.get` and `paseo.swarm.handback.consume` take.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandbackRefWire {
@@ -277,7 +278,7 @@ pub struct SwarmModeBeginParams {
 /// enough that the numbers after it stay exact in JSON.
 pub const MAX_LAST_NATIVE_SEQ: u64 = 1 << 40;
 
-/// At most this many Drivers in `swarm.mode.begin` `drivers`.
+/// At most this many Drivers in `paseo.swarm.mode.begin` `drivers`.
 pub const MAX_BEGIN_DRIVERS: usize = 16;
 
 impl SwarmModeBeginParams {
@@ -309,7 +310,7 @@ impl SwarmModeBeginParams {
     }
 }
 
-/// The `to: kernel` fields of `swarm.mode.begin`.
+/// The `to: kernel` fields of `paseo.swarm.mode.begin`.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelBegin<'a> {
     pub manifest_digest: &'a Digest,
@@ -492,7 +493,7 @@ pub struct SwarmModeAbortResult {
     pub mode_revision: Uint53,
 }
 
-/// `swarm.mode.manifest` (SPEC §14.9, P3-17): one page of an open transition's
+/// `paseo.swarm.mode.manifest` (SPEC §14.9, P3-17): one page of an open transition's
 /// frozen manifest (`to: native`) or recorded settlements (`to: kernel`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -555,7 +556,7 @@ pub struct ManifestEntryWire {
     pub reason: Option<Str<swarm_kernel_core::lineage::SettlementReason>>,
 }
 
-/// One settlement a `to: kernel` host recorded with `swarm.mode.settle`.
+/// One settlement a `to: kernel` host recorded with `paseo.swarm.mode.settle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedSettlementWire {

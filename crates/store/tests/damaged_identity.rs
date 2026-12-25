@@ -48,7 +48,7 @@ mod tests {
     fn harness() -> H {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
-                "capabilities": ["ack", "lifecycle"]})
+                "capabilities": ["ack", "lifecycle", "ext.paseo"]})
         };
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
@@ -58,7 +58,7 @@ mod tests {
                 "members": [{"member_id": "alice", "role_id": "r"},
                     {"member_id": "bob", "role_id": "r"}],
                 "concurrency": {"pools": {}, "expiry_minutes": 30}},
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B), "idle": driver(IDLE)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}},
@@ -528,11 +528,11 @@ mod tests {
             let driver = driver_caller(&h, "driver_a");
             let get = json!({"swarm_id": SWARM});
             assert!(authenticates(&h, 9));
-            assert_eq!(call(&mut h, &driver, "swarm.mode.get", &get), Ok(()));
+            assert_eq!(call(&mut h, &driver, "paseo.swarm.mode.get", &get), Ok(()));
 
             damage(&h, &sql);
             assert!(!authenticates(&h, 9), "{sql}");
-            let code = call(&mut h, &driver, "swarm.mode.get", &get).unwrap_err();
+            let code = call(&mut h, &driver, "paseo.swarm.mode.get", &get).unwrap_err();
             assert_eq!(code, "unauthenticated", "{sql}");
             assert_eq!(asks(&mut h, 1, "damaged"), refused(), "{sql}");
             let fence = |principal| {
@@ -568,7 +568,7 @@ mod tests {
             damage(&h, &repair);
             assert!(authenticates(&h, 9), "{sql}");
             assert_eq!(
-                call(&mut h, &driver, "swarm.mode.get", &get),
+                call(&mut h, &driver, "paseo.swarm.mode.get", &get),
                 Ok(()),
                 "{sql}"
             );

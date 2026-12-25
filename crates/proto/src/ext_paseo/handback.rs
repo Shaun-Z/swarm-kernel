@@ -1,6 +1,6 @@
-//! The downgrade's hand-back record (SPEC §14.10, `schema/authority.json`): the
-//! record the kernel stores as canonical JSON, and `swarm.handback.get` /
-//! `swarm.handback.consume`.
+//! The downgrade's hand-back record (SPEC §14.10, `schema/ext-paseo.json`): the
+//! record the kernel stores as canonical JSON, and `paseo.swarm.handback.get` /
+//! `paseo.swarm.handback.consume`.
 //!
 //! The stored canonical form is [`HandbackRecordWire`]: the header without
 //! `handback_digest` and `consumed`, and the four parts. `handback_digest` is
@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use swarm_kernel_core::authority::NativeMode;
+use swarm_kernel_core::ext_paseo::switch::NativeMode;
 use swarm_kernel_core::ids::{
     DeliveryId, HandbackId, IntentId, MemberId, NodeId, OperationId, PoolId, ReplayKey, SwarmId,
     TransitionId,
@@ -18,8 +18,8 @@ use swarm_kernel_core::lineage::{
 };
 use swarm_kernel_core::traits::QueueLimits;
 
-use crate::authority::{SettledCount, SwarmModeGetResult};
 use crate::canonical::CanonicalError;
+use crate::ext_paseo::switch::{SettledCount, SwarmModeGetResult};
 use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
 use crate::wire::{
     DriverBinding, GrantWire, MessageIdWire, PolicyGetResult, PolicyWire, SessionRef, StateWire,
@@ -327,8 +327,8 @@ pub enum HandbackPart {
 }
 
 impl HandbackPart {
-    pub const fn to_core(self) -> swarm_kernel_core::authority::HandbackPart {
-        use swarm_kernel_core::authority::HandbackPart as P;
+    pub const fn to_core(self) -> swarm_kernel_core::ext_paseo::switch::HandbackPart {
+        use swarm_kernel_core::ext_paseo::switch::HandbackPart as P;
         match self {
             Self::Header => P::Header,
             Self::Policy => P::Policy,
@@ -412,7 +412,7 @@ pub struct SwarmHandbackConsumeResult {
 /// grant exists for it; Lead ruling #1504 item 1).
 pub const DOWNGRADE_METHOD: &str = "swarm.downgrade";
 
-/// The `params` of an offline downgrade request file (`schema/authority.json`
+/// The `params` of an offline downgrade request file (`schema/ext-paseo.json`
 /// `downgrade_request`, "not a wire method").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,7 +428,7 @@ pub struct DowngradeRequest {
 }
 
 /// What `swarm downgrade`, `swarm receipt show` and `swarm receipt consume` print
-/// (`schema/authority.json` `handback_record`, Lead ruling #1504 item 12): the whole
+/// (`schema/ext-paseo.json` `handback_record`, Lead ruling #1504 item 12): the whole
 /// record, its digest and its consumption state (`null` while unconsumed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -440,8 +440,8 @@ pub struct HandbackRecordOutput {
     pub consumed: Option<HandbackConsumedWire>,
 }
 
-/// What `swarm show` prints (`schema/authority.json` `swarm_show_record`, P3-39): the
-/// `swarm.mode.get` and `policy.get` results of one Swarm, read from the ledger.
+/// What `swarm show` prints (`schema/ext-paseo.json` `swarm_show_record`, P3-39): the
+/// `paseo.swarm.mode.get` and `policy.get` results of one Swarm, read from the ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmShowOutput {
@@ -703,7 +703,8 @@ mod tests {
     /// other field at its longest.
     #[test]
     fn the_largest_swarm_show_fits_the_documented_size() {
-        use swarm_kernel_core::authority::{AuthMethod, Authority, TransitionPhase};
+        use swarm_kernel_core::authority::{AuthMethod, Authority};
+        use swarm_kernel_core::ext_paseo::switch::TransitionPhase;
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let opaque = "r".repeat(128);
         let transition = json!({"transition_id": "trn_0123456789ABCDEFGHJKMNPQRS",

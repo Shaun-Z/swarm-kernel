@@ -8,7 +8,7 @@ mod tests {
     use swarm_kernel_core::lineage::LineageState;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
@@ -59,7 +59,7 @@ mod tests {
             "clock": {"now_utc_ms": NOW},
             "policy": policy(&["lead", "alice", "bob"]),
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]}},
             "authority": {SWARM: {"authority": authority, "native_mode": "off",
@@ -486,11 +486,11 @@ mod tests {
                 "expected_mode_revision": 0, "expected_policy_revision": 2,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
                 "expected_driver_epoch": 0});
-            let begun = ok(&approved(&mut h, "swarm.mode.begin", &p, 7));
+            let begun = ok(&approved(&mut h, "paseo.swarm.mode.begin", &p, 7));
             let p = json!({"operation_id": "end", "transition_id": begun["transition_id"],
                 "bindings": [{"member_id": "lead", "driver_id": DRV,
                     "binding": {"kind": "paseo", "agent_id": "lead"}}]});
-            let done = ok(&call(&mut h, "operator", "swarm.mode.commit", &p));
+            let done = ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
             let settled = [
                 row("from-dispatching", "uncertain", true),
                 row("from-queued", "expired", false),

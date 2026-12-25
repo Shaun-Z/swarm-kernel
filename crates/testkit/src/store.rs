@@ -7,12 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, AttachmentRecord, Authority, AuthorityRecord,
-    HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
-    OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions, SettlementRecord, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
-};
+use swarm_kernel_core::authority::{AttachmentRecord, Authority, AuthorityRecord};
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
 };
@@ -22,6 +17,12 @@ use swarm_kernel_core::credential::{
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
+use swarm_kernel_core::ext_paseo::switch::{
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, HandbackConsume, HandbackMeta, HandbackPart,
+    HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
+    SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    adopter_in,
+};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
     CredentialId, DeliveryId, Epoch, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId,
@@ -1062,7 +1063,8 @@ impl AuthorityStore for MemoryStore {
         Ok(t.operations
             .values()
             .filter(|o| {
-                o.key.method == "swarm.register" && String::from_utf8_lossy(&o.result).contains(&id)
+                o.key.method == "paseo.swarm.register"
+                    && String::from_utf8_lossy(&o.result).contains(&id)
             })
             .min_by_key(|o| o.at)
             .and_then(|o| match o.key.principal {
@@ -1102,7 +1104,7 @@ impl AuthorityStore for MemoryStore {
     /// Nothing in memory is damaged from outside.
     fn handbacks_at_start(
         &self,
-    ) -> Result<Vec<swarm_kernel_core::authority::HandbackMeta>, StoreError> {
+    ) -> Result<Vec<swarm_kernel_core::ext_paseo::switch::HandbackMeta>, StoreError> {
         Ok(Vec::new())
     }
 

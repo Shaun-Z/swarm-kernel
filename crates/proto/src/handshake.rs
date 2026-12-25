@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::ext_paseo;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -121,7 +122,7 @@ pub const ACCEPTED_DRIVER_CAPABILITIES: [&str; 4] =
 /// Driver capabilities accepted only in sessions negotiated at 0.3 (SPEC §14.1).
 pub const ACCEPTED_DRIVER_CAPABILITIES_0_3: [&str; 2] = [AVAILABILITY, "idempotent_lifecycle"];
 
-/// Member availability (SPEC §14.15): the only capability an operator can declare.
+/// Member availability (SPEC §14.15), for drivers and operators.
 pub const AVAILABILITY: &str = "availability";
 
 /// The kernel's echoed capabilities: accepted names the client offered, sorted
@@ -131,13 +132,18 @@ pub fn negotiate_capabilities(
     version: Version,
     offered: &[Str<CapabilityName>],
 ) -> Vec<Str<CapabilityName>> {
+    let extension = |name: &str| version >= Version::V0_3 && name == ext_paseo::CAPABILITY;
     let accepted = |name: &&str| match role {
         ClientRole::Driver => {
             ACCEPTED_DRIVER_CAPABILITIES.contains(name)
                 || (version >= Version::V0_3 && ACCEPTED_DRIVER_CAPABILITIES_0_3.contains(name))
+                || extension(name)
         }
-        ClientRole::Operator => version >= Version::V0_3 && *name == AVAILABILITY,
-        ClientRole::Session | ClientRole::Observer => false,
+        ClientRole::Operator => {
+            version >= Version::V0_3 && *name == AVAILABILITY || extension(name)
+        }
+        ClientRole::Observer => extension(name),
+        ClientRole::Session => false,
     };
     let set: BTreeSet<&str> = offered
         .iter()

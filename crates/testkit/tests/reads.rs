@@ -555,7 +555,7 @@ mod tests {
     /// Lead ruling #1693 D1 (SPEC §7.1, every version): a cursor is valid only for
     /// the principal it was issued to and its params; another principal with the
     /// same scope gets the existing `invalid_params`. Shadow pagers and
-    /// `swarm.handback.get` are covered in the server shadow tests and the downgrade
+    /// `paseo.swarm.handback.get` are covered in the server shadow tests and the downgrade
     /// tests.
     #[test]
     fn cursors_are_bound_to_the_principal_on_every_paged_read() {

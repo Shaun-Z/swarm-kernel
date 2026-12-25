@@ -25,10 +25,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use swarm_kernel_core::ext_paseo::shadow::{CapturePoint, LineageRow};
 use swarm_kernel_core::ids::{MemberId, PoolId, RoleId};
 use swarm_kernel_core::policy::{Member, MemberOrigin, Policy, Role};
-use swarm_kernel_core::shadow::{CapturePoint, LineageRow};
-use swarm_kernel_proto::shadow::{
+use swarm_kernel_proto::ext_paseo::shadow::{
     KernelOutcome, NativeOutcome, Operation, StageData, StageName, StageObservation, TerminateScope,
 };
 use swarm_kernel_proto::wire::{GrantWire, grant_to_core};

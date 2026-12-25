@@ -4,12 +4,8 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-pub use crate::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, ConfirmedDifference, Disposition,
-    HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
-    ModeChange, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Placement,
-    Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
+use crate::ext_paseo::switch::{
+    NativeMode, Placement, Registration, TransitionPhase, TransitionRecord,
 };
 use crate::ids::{BindingKind, MAX_SAFE_INTEGER, SwarmId};
 use crate::traits::WallMs;
@@ -115,7 +111,7 @@ pub struct AuthorityRecord {
 /// How a Swarm came to exist (SPEC §15.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SwarmOrigin {
-    /// By `swarm.register` (`paseo.swarm.register` in 0.4): born `native`.
+    /// By `paseo.swarm.register` (`paseo.swarm.register` in 0.4): born `native`.
     #[default]
     Registered,
     /// By `swarm.create`: `kernel` from birth.

@@ -24,13 +24,13 @@ use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::LifecycleStore;
 use swarm_kernel_core::operator::OperatorStore;
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
     LedgerStore, Lookups, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore,
@@ -130,14 +130,17 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
             .map(|b| Sha256::digest(&b).into())
     }
     match params {
-        Params::SwarmRegister(p) => digest(p),
+        Params::Extension(p) => {
+            if crate::ext_paseo::takes_operation_id(p) {
+                digest(p)
+            } else {
+                None
+            }
+        }
         Params::SwarmCreate(p) => digest(&**p),
         Params::PolicyCommit(p) => digest(&**p),
         Params::SessionBind(p) => digest(p),
         Params::DeliveryResolve(p) => digest(p),
-        Params::ShadowWindowOpen(p) => digest(p),
-        Params::ShadowWindowClose(p) => digest(p),
-        Params::ShadowWindowDiscard(p) => digest(p),
         Params::MemberSpawn(p) => digest(&**p),
         Params::MemberApprove(p) => digest(p),
         Params::MemberReject(p) => digest(p),
@@ -145,11 +148,6 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::IntentResolve(p) => digest(p),
         Params::MemberReset(p) => digest(p),
         Params::MemberRelease(p) => digest(p),
-        Params::PlacementChange(p) => digest(&**p),
-        Params::SwarmModeBegin(p) => digest(&**p),
-        Params::SwarmModeSettle(p) => digest(p),
-        Params::SwarmModeCommit(p) => digest(p),
-        Params::SwarmModeAbort(p) => digest(p),
         _ => None,
     }
 }
@@ -158,14 +156,11 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
 /// response.
 fn operation_name(params: &Params) -> Option<OperationId> {
     let id = match params {
-        Params::SwarmRegister(p) => &p.operation_id,
+        Params::Extension(p) => return p.operation().cloned(),
         Params::SwarmCreate(p) => &p.operation_id,
         Params::PolicyCommit(p) => &p.operation_id,
         Params::SessionBind(p) => &p.operation_id,
         Params::DeliveryResolve(p) => &p.operation_id,
-        Params::ShadowWindowOpen(p) => &p.operation_id,
-        Params::ShadowWindowClose(p) => &p.operation_id,
-        Params::ShadowWindowDiscard(p) => &p.operation_id,
         Params::OperationLookup(p) => &p.operation_id,
         Params::DriverAttach(p) => &p.operation_id,
         Params::MemberSpawn(p) => &p.operation_id,
@@ -175,12 +170,6 @@ fn operation_name(params: &Params) -> Option<OperationId> {
         Params::IntentResolve(p) => &p.operation_id,
         Params::MemberReset(p) => &p.operation_id,
         Params::MemberRelease(p) => &p.operation_id,
-        Params::PlacementChange(p) => &p.operation_id,
-        Params::SwarmModeBegin(p) => &p.operation_id,
-        Params::SwarmModeSettle(p) => &p.operation_id,
-        Params::SwarmModeCommit(p) => &p.operation_id,
-        Params::SwarmModeAbort(p) => &p.operation_id,
-        Params::SwarmHandbackConsume(p) => &p.consumer_operation_id,
         _ => return None,
     };
     Some(id.0.clone())
@@ -290,9 +279,8 @@ struct Fenced<'a, S: Store>(&'a mut Service<S>);
 fn lookups(params: &Params) -> Lookups {
     match params {
         _ if only_removes_power(params) => Lookups::PastDamage,
-        Params::MemberTerminate(_) | Params::PolicyCommit(_) | Params::SwarmModeCommit(_) => {
-            Lookups::Tables
-        }
+        Params::MemberTerminate(_) | Params::PolicyCommit(_) => Lookups::Tables,
+        Params::Extension(p) if crate::ext_paseo::ends_sessions(p) => Lookups::Tables,
         _ => Lookups::Indexed,
     }
 }
@@ -575,7 +563,7 @@ impl<S: Store> Service<S> {
         params: Params,
         request_digest: Option<[u8; 32]>,
     ) -> Reply {
-        if !method.allowed(caller.role()) {
+        if !method.allowed(caller.role()) || method.is_extension() && !caller.extension {
             return Reply::error(KernelError::Forbidden);
         }
         // A method of a later version is unknown in this session (SPEC §13.1, §14.1);
@@ -676,7 +664,7 @@ impl<S: Store> Service<S> {
         // (SPEC §12.4 check order).
         self.operator_gate(caller, method, &params)?;
         match params {
-            Params::SwarmRegister(p) => self.swarm_register(caller, p),
+            Params::Extension(p) => self.extension(caller, p),
             Params::SwarmCreate(p) => self.swarm_create(caller, *p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
             Params::PolicyGet(p) => self.policy_get(caller, p),
@@ -691,15 +679,6 @@ impl<S: Store> Service<S> {
             Params::DriverOccupancy(p) => self.driver_occupancy(caller, p),
             Params::DriverAvailability(p) => self.driver_availability(caller, p),
             Params::DeliveryResolve(p) => self.delivery_resolve(caller, p),
-            Params::ShadowWindowOpen(p) => self.shadow_window_open(caller, p),
-            Params::ShadowWindowClose(p) => self.shadow_window_close(caller, p),
-            Params::ShadowWindowDiscard(p) => self.shadow_window_discard(caller, p),
-            Params::ShadowSubmit(p) => self.shadow_submit(caller, p),
-            Params::ShadowGap(p) => self.shadow_gap(caller, p),
-            Params::ShadowReport(p) => self.shadow_report(caller, p),
-            Params::ShadowWindows(p) => self.shadow_windows(caller, p),
-            Params::ShadowStages(p) => self.shadow_stages(caller, p),
-            Params::SwarmModeGet(p) => self.swarm_mode_get(caller, p),
             Params::SwarmList(p) => self.swarm_list(caller, p),
             Params::OperationLookup(p) => self.operation_lookup(caller, p),
             Params::DriverAttach(p) => self.driver_attach(caller, p),
@@ -720,14 +699,6 @@ impl<S: Store> Service<S> {
             Params::IntentList(p) => self.intent_list(caller, p),
             Params::MemberReset(p) => self.member_reset(caller, p),
             Params::MemberRelease(p) => self.member_release(caller, p),
-            Params::PlacementChange(p) => self.placement_change(caller, *p),
-            Params::SwarmModeBegin(p) => self.swarm_mode_begin(caller, *p),
-            Params::SwarmModeSettle(p) => self.swarm_mode_settle(caller, p),
-            Params::SwarmModeCommit(p) => self.swarm_mode_commit(caller, p),
-            Params::SwarmModeAbort(p) => self.swarm_mode_abort(caller, p),
-            Params::SwarmHandbackGet(p) => self.swarm_handback_get(caller, p),
-            Params::SwarmModeManifest(p) => self.swarm_mode_manifest(caller, p),
-            Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
             Params::SessionCapabilityCheck(p) => self.session_capability_check(caller, p),
             Params::SessionInfo(_) => self.session_info(caller),

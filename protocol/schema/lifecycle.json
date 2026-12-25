@@ -1056,88 +1056,6 @@
       ],
       "additionalProperties": false
     },
-    "placement.change.params": {
-      "type": "object",
-      "properties": {
-        "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
-        },
-        "expected_placement_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "placement": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
-        },
-        "rebind": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-              },
-              "expected_session": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
-              },
-              "replay_key": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
-              }
-            },
-            "required": [
-              "member_id",
-              "expected_session",
-              "replay_key"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 512
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        }
-      },
-      "required": [
-        "swarm_id",
-        "expected_placement_revision",
-        "placement",
-        "rebind",
-        "operation_id"
-      ],
-      "additionalProperties": false
-    },
-    "placement.change.result": {
-      "type": "object",
-      "properties": {
-        "placement_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "intents": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-              },
-              "intent_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
-              }
-            },
-            "required": [
-              "member_id",
-              "intent_id"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 512
-        }
-      },
-      "required": [
-        "placement_revision",
-        "intents"
-      ],
-      "additionalProperties": false
-    },
     "driver.intents.params": {
       "type": "object",
       "properties": {
@@ -1400,12 +1318,6 @@
       ]
     },
     "member.reset": {
-      "since": "0.3",
-      "roles": [
-        "operator"
-      ]
-    },
-    "placement.change": {
       "since": "0.3",
       "roles": [
         "operator"

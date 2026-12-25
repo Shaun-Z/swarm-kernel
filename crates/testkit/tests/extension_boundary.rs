@@ -5,9 +5,14 @@
 //! with why it stays. The numbers there only go down: a new use fails, and so does an
 //! exception that is larger than what is left.
 //!
-//! Every table, every column of a kernel table and every method of the mixed store trait is
-//! on the list of the kernel or on that of the extension. A new one fails until somebody
-//! says whose it is.
+//! Every table of a fresh ledger, every column of a kernel table and every method of the
+//! mixed store trait is on the list of the kernel or on that of the extension. A new one
+//! fails until somebody says whose it is.
+//!
+//! What this does not see: a method for the extension in another store trait than
+//! `AuthorityStore` (`LifecycleStore`, `ControlStore`), unless its name is one of the names
+//! above; an exported function whose name is one word; and `crates/kernel`, which is not
+//! read yet (H1-6 part 5).
 //!
 //! Comments and `#[cfg(test)]` modules do not count. Neither do files under `tests/`.
 
@@ -16,6 +21,12 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use rusqlite::Connection;
+    use swarm_kernel_core::traits::NoFaults;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::temp_store_dir;
 
     /// The crates whose sources are split.
     const CRATES: [&str; 4] = ["core", "proto", "server", "store"];
@@ -210,22 +221,23 @@ mod tests {
     /// one `pub use` of extension names at their old path.
     type Exception = (&'static str, &'static str, &'static [(&'static str, usize)]);
     const EXCEPTIONS: &[Exception] = &[
-        ("core/src/authority.rs", "H1-6 part 2", &[("re-export", 1)]),
         (
             "core/src/authority.rs",
             "H1-6 part 3",
             &[
-                ("NativeMode", 4),
-                ("Placement", 1),
-                ("Registration", 2),
-                ("TransitionPhase", 3),
-                ("TransitionRecord", 1),
+                ("NativeMode", 5),
+                ("Placement", 2),
+                ("Registration", 3),
+                ("TransitionPhase", 4),
+                ("TransitionRecord", 2),
                 ("mode_revision", 9),
                 ("native_mode", 4),
+                ("paseo", 1),
                 ("placement", 7),
                 ("placement_revision", 6),
                 ("registration", 6),
                 ("registration_revision", 6),
+                ("switch", 1),
                 ("transition", 6),
             ],
         ),
@@ -241,7 +253,6 @@ mod tests {
             "stays: the types of all IDs are made in one place",
             &[("HandbackId", 1), ("TransitionId", 1), ("WindowId", 1)],
         ),
-        ("core/src/lib.rs", "H1-6 part 2", &[("re-export", 1)]),
         (
             "core/src/lib.rs",
             "stays: the module of the extension is declared here",
@@ -252,15 +263,17 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("Placement", 4),
+                ("paseo", 1),
                 ("placement", 7),
                 ("project_ref", 1),
                 ("publication_digest", 1),
+                ("switch", 1),
             ],
         ),
         (
             "core/src/operator.rs",
-            "H1-6 part 2",
-            &[("placement", 2), ("shadow", 6)],
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("changes_placement", 1), ("gate_kind", 3), ("paseo", 4)],
         ),
         (
             "core/src/traits.rs",
@@ -286,12 +299,13 @@ mod tests {
                 ("last_transition", 1),
                 ("manifest", 1),
                 ("manifest_page", 1),
+                ("paseo", 11),
                 ("previous_operator", 1),
                 ("registration", 1),
                 ("settlement_count", 1),
                 ("settlements", 1),
                 ("settlements_page", 1),
-                ("switch", 1),
+                ("switch", 12),
                 ("transition", 1),
                 ("transition_detail", 1),
                 ("was_switched", 1),
@@ -304,80 +318,60 @@ mod tests {
                 ("TransitionId", 2),
                 ("TransitionPhase", 2),
                 ("mode_revision", 1),
+                ("paseo", 1),
                 ("placement_revision", 1),
                 ("previous_operator", 1),
+                ("switch", 1),
             ],
-        ),
-        (
-            "proto/src/authority.rs",
-            "H1-6 part 2",
-            &[("re-export", 1), ("shadow", 1)],
         ),
         (
             "proto/src/authority.rs",
             "H1-6 part 3",
             &[
                 ("NativeMode", 3),
-                ("PlacementWire", 2),
-                ("RegistrationWire", 1),
-                ("TransitionView", 2),
+                ("PlacementWire", 3),
+                ("RegistrationWire", 2),
+                ("TransitionView", 3),
                 ("mode_revision", 5),
                 ("native_mode", 4),
                 ("placement", 3),
                 ("placement_revision", 3),
                 ("registration", 1),
                 ("registration_revision", 1),
+                ("switch", 2),
                 ("transition", 3),
             ],
         ),
         (
             "proto/src/authority.rs",
             "H1-7",
-            &[("format1_capability", 1), ("paseo", 7)],
+            &[("format1_capability", 1), ("paseo", 9)],
         ),
         ("proto/src/credential.rs", "H1-7", &[("paseo", 1)]),
         (
             "proto/src/envelope.rs",
-            "H1-6 part 2",
+            "stays: a request of the extension can name its Swarm by a window",
+            &[("WindowId", 1)],
+        ),
+        (
+            "proto/src/envelope.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
             &[
-                ("Bounded", 1),
-                ("PlacementChange", 9),
-                ("PlacementChangeParams", 1),
-                ("ShadowGapParams", 1),
-                ("ShadowReportParams", 1),
-                ("ShadowStagesParams", 1),
-                ("ShadowSubmitParams", 1),
-                ("ShadowWindowCloseParams", 1),
-                ("ShadowWindowDiscardParams", 1),
-                ("ShadowWindowOpenParams", 1),
-                ("ShadowWindowsParams", 1),
-                ("SwarmHandbackConsumeParams", 1),
-                ("SwarmHandbackGetParams", 1),
-                ("SwarmModeAbortParams", 1),
-                ("SwarmModeBeginParams", 1),
-                ("SwarmModeCommitParams", 1),
-                ("SwarmModeGetParams", 1),
-                ("SwarmModeManifestParams", 1),
-                ("SwarmModeSettleParams", 1),
-                ("SwarmRegisterParams", 1),
-                ("WindowId", 1),
-                ("handback", 5),
-                ("manifest", 1),
-                ("placement", 1),
-                ("registration", 1),
-                ("shadow", 18),
+                ("ExtMethod", 4),
+                ("ExtParams", 3),
+                ("is_submission", 2),
+                ("paseo", 1),
             ],
         ),
-        ("proto/src/lib.rs", "H1-6 part 2", &[("re-export", 1)]),
+        (
+            "proto/src/handshake.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("CAPABILITY", 1), ("paseo", 2)],
+        ),
         (
             "proto/src/lib.rs",
             "stays: the module of the extension is declared here",
             &[("paseo", 1)],
-        ),
-        (
-            "proto/src/lifecycle.rs",
-            "H1-6 part 2",
-            &[("re-export", 1), ("shadow", 1)],
         ),
         (
             "proto/src/lifecycle.rs",
@@ -389,15 +383,17 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("PlacementWire", 3),
+                ("paseo", 1),
                 ("placement", 2),
                 ("project_ref", 1),
                 ("publication_digest", 1),
+                ("switch", 1),
             ],
         ),
         (
-            "proto/src/wire.rs",
-            "H1-6 part 2",
-            &[("re-export", 1), ("shadow", 1)],
+            "proto/src/preauth.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("paseo", 1), ("serves_extension", 2)],
         ),
         (
             "proto/src/wire.rs",
@@ -407,7 +403,7 @@ mod tests {
         (
             "proto/src/wire.rs",
             "H1-7",
-            &[("PROPOSE", 1), ("paseo", 19)],
+            &[("PROPOSE", 1), ("paseo", 21)],
         ),
         (
             "proto/src/wire.rs",
@@ -420,13 +416,18 @@ mod tests {
             &[("registration", 1)],
         ),
         (
+            "server/src/caller.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("paseo", 1), ("serves_extension", 2)],
+        ),
+        (
             "server/src/config.rs",
             "stays: the limits of shadow comparison are configuration",
             &[("shadow", 2)],
         ),
         (
             "server/src/lib.rs",
-            "stays: adoption and the offline downgrade are commands of the CLI (the old path of the comparison ends with H1-6 part 2)",
+            "stays: adoption and the offline downgrade are commands of the CLI",
             &[("re-export", 3)],
         ),
         (
@@ -436,20 +437,10 @@ mod tests {
         ),
         (
             "server/src/methods/authority.rs",
-            "H1-6 part 2",
-            &[
-                ("PlacementChange", 3),
-                ("SwarmModeGetParams", 2),
-                ("SwarmModeGetResult", 3),
-                ("SwarmRegisterParams", 1),
-            ],
-        ),
-        (
-            "server/src/methods/authority.rs",
             "H1-6 part 3",
             &[
                 ("RegistrationWire", 2),
-                ("mode_revision", 8),
+                ("mode_revision", 6),
                 ("native_mode", 2),
                 ("registration", 2),
                 ("registration_revision", 2),
@@ -458,16 +449,17 @@ mod tests {
         (
             "server/src/methods/authority.rs",
             "H1-6 part 5",
+            &[("shadow_window", 1)],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
             &[
-                ("HandbackRefWire", 3),
-                ("TransitionView", 2),
-                ("handback", 3),
-                ("handback_digest", 1),
-                ("handback_place", 1),
-                ("handbacks_of", 1),
-                ("last_transition", 3),
-                ("shadow_window", 1),
-                ("transition", 1),
+                ("kernel_only", 1),
+                ("native_only", 1),
+                ("paseo", 5),
+                ("switch", 1),
+                ("unnamed_gate", 1),
             ],
         ),
         (
@@ -477,17 +469,8 @@ mod tests {
         ),
         (
             "server/src/methods/control.rs",
-            "H1-6 part 2",
-            &[
-                ("RegistrationWire", 1),
-                ("SwarmRegisterParams", 3),
-                ("SwarmRegisterResult", 3),
-            ],
-        ),
-        (
-            "server/src/methods/control.rs",
-            "stays: `swarm.create` has fields of these names (`swarm.register` beside it ends with H1-6 part 2)",
-            &[("placement", 2), ("registration", 7)],
+            "stays: `swarm.create` has fields of these names",
+            &[("placement", 2), ("registration", 4)],
         ),
         (
             "server/src/methods/domain.rs",
@@ -515,12 +498,19 @@ mod tests {
                 ("PlacementWire", 2),
                 ("PublicationWire", 1),
                 ("WorkspaceWire", 1),
+                ("paseo", 6),
                 ("placement", 22),
                 ("placement_revision", 6),
                 ("project_ref", 8),
                 ("publication_digest", 6),
+                ("switch", 2),
                 ("workspace_ref", 2),
             ],
+        ),
+        (
+            "server/src/methods/intents.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("ExtMethod", 2)],
         ),
         (
             "server/src/methods/lifecycle.rs",
@@ -532,20 +522,17 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("PlacementWire", 2),
+                ("paseo", 1),
                 ("placement", 3),
                 ("project_ref", 3),
                 ("publication_digest", 3),
+                ("switch", 1),
             ],
         ),
         (
             "server/src/methods/lifecycle.rs",
             "H1-6 part 5",
             &[("drain_manifest", 2)],
-        ),
-        (
-            "server/src/methods/operator.rs",
-            "H1-6 part 2",
-            &[("PlacementChange", 1)],
         ),
         (
             "server/src/methods/operator.rs",
@@ -558,31 +545,14 @@ mod tests {
             &[("shadow_window", 1)],
         ),
         (
+            "server/src/methods/operator.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("gate_kind", 2)],
+        ),
+        (
             "server/src/methods/status.rs",
             "H1-7",
             &[("GuideAction", 3), ("authorize_guide", 3), ("paseo", 2)],
-        ),
-        (
-            "server/src/service.rs",
-            "H1-6 part 2",
-            &[
-                ("PlacementChange", 3),
-                ("shadow_gap", 1),
-                ("shadow_report", 1),
-                ("shadow_stages", 1),
-                ("shadow_submit", 1),
-                ("shadow_window_close", 1),
-                ("shadow_window_discard", 1),
-                ("shadow_window_open", 1),
-                ("shadow_windows", 1),
-                ("swarm_handback_consume", 1),
-                ("swarm_handback_get", 1),
-                ("swarm_mode_abort", 1),
-                ("swarm_mode_begin", 1),
-                ("swarm_mode_commit", 1),
-                ("swarm_mode_manifest", 1),
-                ("swarm_mode_settle", 1),
-            ],
         ),
         (
             "server/src/service.rs",
@@ -590,9 +560,18 @@ mod tests {
             &[
                 ("ShadowState", 1),
                 ("ShadowStore", 3),
-                ("paseo", 1),
                 ("shadow", 4),
                 ("shadow_tick", 1),
+            ],
+        ),
+        (
+            "server/src/service.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[
+                ("ends_sessions", 1),
+                ("kernel_only", 2),
+                ("paseo", 4),
+                ("takes_operation_id", 1),
             ],
         ),
         (
@@ -662,14 +641,14 @@ mod tests {
                 ("manifest_page", 1),
                 ("manifest_rows", 3),
                 ("open_transition", 2),
-                ("paseo", 2),
+                ("paseo", 4),
                 ("previous_operator", 1),
                 ("settlement_count", 1),
                 ("settlement_rows", 3),
                 ("settlements", 1),
                 ("settlements_page", 1),
                 ("swarm_transitions", 3),
-                ("switch", 3),
+                ("switch", 4),
                 ("switch_in", 2),
                 ("switch_settlements", 1),
                 ("transition", 9),
@@ -702,11 +681,11 @@ mod tests {
                 ("shadow_windows", 1),
             ],
         ),
-        ("store/src/lib.rs", "H1-7", &[("paseo", 2)]),
+        ("store/src/lib.rs", "H1-7", &[("paseo", 5)]),
         (
             "store/src/lib.rs",
             "stays: names of failpoints of the tests",
-            &[("switch", 4)],
+            &[("switch", 5)],
         ),
         (
             "store/src/lib.rs",
@@ -729,12 +708,14 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("Placement", 2),
+                ("paseo", 1),
                 ("placement", 7),
                 ("placement_project", 2),
                 ("placement_revision", 2),
                 ("placement_workspace", 2),
                 ("project_ref", 7),
                 ("publication_digest", 3),
+                ("switch", 1),
                 ("workspace_ref", 4),
             ],
         ),
@@ -756,7 +737,8 @@ mod tests {
                 ("handbacks", 3),
                 ("mode_revision", 4),
                 ("native_mode", 2),
-                ("paseo", 2),
+                ("paseo", 3),
+                ("placement", 1),
                 ("placement_project", 2),
                 ("placement_revision", 3),
                 ("placement_workspace", 2),
@@ -765,6 +747,7 @@ mod tests {
                 ("registration_revision", 2),
                 ("registration_title", 1),
                 ("registration_workspace", 1),
+                ("shadow", 3),
                 ("shadow_aggregates", 1),
                 ("shadow_aliases", 2),
                 ("shadow_attempts", 3),
@@ -798,7 +781,6 @@ mod tests {
                 ("manifest", 2),
                 ("mode_revision", 7),
                 ("native_mode", 1),
-                ("paseo", 3),
                 ("placement_revision", 1),
                 ("shadow", 22),
                 ("shadow_aggregates", 4),
@@ -812,12 +794,17 @@ mod tests {
                 ("shadow_scope_changes", 1),
                 ("shadow_windows", 5),
                 ("swarm_transitions", 8),
-                ("switch", 1),
+                ("switch", 2),
                 ("switch_manifest", 2),
                 ("switch_settlements", 1),
                 ("transition", 14),
                 ("window_from", 1),
             ],
+        ),
+        (
+            "store/src/start.rs",
+            "stays: the methods that a stored operation or approval can name",
+            &[("paseo", 23)],
         ),
     ];
 
@@ -957,42 +944,26 @@ mod tests {
         );
     }
 
-    /// The tables that the schema creates and that are left at its end, with their columns.
-    fn tables(schema: &str) -> BTreeMap<String, BTreeSet<String>> {
+    /// The tables of a fresh ledger, with their columns.
+    fn tables() -> BTreeMap<String, BTreeSet<String>> {
+        let dir = temp_store_dir().unwrap();
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let db = Connection::open(dir.join("ledger.sqlite3")).unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT t.name, c.name FROM sqlite_schema AS t, pragma_table_xinfo(t.name) AS c
+                 WHERE t.type IN ('table', 'view') AND t.name NOT LIKE 'sqlite~_%' ESCAPE '~'",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut open: Option<String> = None;
-        for line in schema.lines() {
-            let mut w = words(line);
-            let mut next = || w.next().unwrap_or_default().to_owned();
-            if let Some(table) = &open {
-                if line.starts_with(')') {
-                    open = None;
-                } else if line.starts_with("    ") && !line.starts_with("     ") {
-                    let column = next();
-                    if column.chars().next().is_some_and(char::is_lowercase) {
-                        out.entry(table.clone()).or_default().insert(column);
-                    }
-                }
-            } else if line.starts_with("CREATE TABLE ") {
-                let table = [next(), next(), next()]
-                    .concat()
-                    .split_off("CREATETABLE".len());
-                out.insert(table.clone(), BTreeSet::new());
-                open = (!line.ends_with(';')).then_some(table);
-            } else if line.starts_with("DROP TABLE ") {
-                let (_, _, table) = (next(), next(), next());
-                out.remove(&table).unwrap();
-            } else if line.starts_with("ALTER TABLE ") {
-                let (_, _, table, _, what, name) = (next(), next(), next(), next(), next(), next());
-                if what == "TO" {
-                    let columns = out.remove(&table).unwrap();
-                    out.insert(name, columns);
-                } else {
-                    assert_eq!(what, "COLUMN", "{line}");
-                    out.get_mut(&table).unwrap().insert(name);
-                }
-            }
+        for row in rows {
+            let (table, column): (String, String) = row.unwrap();
+            out.entry(table).or_default().insert(column);
         }
+        drop(stmt);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
         out
     }
 
@@ -1000,7 +971,7 @@ mod tests {
     /// a check that every one of them is on a list.
     fn stored(files: &[(String, String)]) -> BTreeSet<String> {
         let read = |name: &str| &files.iter().find(|(f, _)| f == name).unwrap().1;
-        let tables = tables(read("store/src/schema.rs"));
+        let tables = tables();
         let shadow: Vec<&str> = tables
             .keys()
             .map(String::as_str)
@@ -1189,16 +1160,6 @@ mod tests {
         }
         let own = "store.attach(w); \"SELECT created_placement FROM swarm_authority, sessions\"";
         assert_eq!(uses(own, &names), BTreeMap::new());
-    }
-
-    /// The reader of the schema: what is created, renamed and dropped.
-    #[test]
-    fn the_schema_is_read_to_its_end() {
-        let schema = "CREATE TABLE a (\n    x TEXT,\n    y INTEGER CHECK (\n        z IS y),\n    \
-                      CHECK (x > 1)\n) STRICT;\nALTER TABLE a ADD COLUMN w TEXT;\n\
-                      CREATE TABLE b (\n    v TEXT\n);\nDROP TABLE b;\nALTER TABLE a RENAME TO c;";
-        let want = [("c".to_owned(), set("x y w"))].into();
-        assert_eq!(tables(schema), want);
     }
 
     /// The reader itself: what it counts and what it leaves out.

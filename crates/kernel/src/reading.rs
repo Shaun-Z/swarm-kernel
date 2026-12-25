@@ -12,7 +12,7 @@ use serde_json::Value;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
 use swarm_kernel_core::traits::NoFaults;
-use swarm_kernel_proto::handback::{MAX_RECEIPT_SHOW_BYTES, MAX_SWARM_SHOW_BYTES};
+use swarm_kernel_proto::ext_paseo::handback::{MAX_RECEIPT_SHOW_BYTES, MAX_SWARM_SHOW_BYTES};
 use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
 

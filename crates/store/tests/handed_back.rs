@@ -9,11 +9,11 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::SettlementKind;
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
@@ -108,7 +108,7 @@ mod tests {
                         "max_depth": 2, "allowed_providers": ["p"]}},
                 "authority": {SWARM: authority},
                 "principals": {
-                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                     "a": driver(A), "b": driver(B)},
                 "passphrases": ["operator"],
                 "sessions": [
@@ -289,7 +289,7 @@ mod tests {
             match how {
                 Back::Online => {
                     let p = self.switch_params(&to);
-                    let t = self.gated("swarm.mode.begin", &p).unwrap();
+                    let t = self.gated("paseo.swarm.mode.begin", &p).unwrap();
                     self.h.clock.advance(60_000);
                     json!({"operation_id": self.op(), "transition_id": t["transition_id"]})
                 }
@@ -305,7 +305,7 @@ mod tests {
         /// another process: it knows of no damage that the kernel met.
         fn finish(&mut self, change: Change, p: &Value) -> Result<String, String> {
             if change != Change::Offline {
-                let r = self.call("operator", "swarm.mode.commit", p);
+                let r = self.call("operator", "paseo.swarm.mode.commit", p);
                 return r.map(|r| r.to_string()).map_err(|(code, _)| code);
             }
             let faults = Arc::new(Failpoints::new());
@@ -361,7 +361,11 @@ mod tests {
         }
 
         fn switch_params(&mut self, more: &Value) -> Value {
-            let now = self.done("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let now = self.done(
+                "operator",
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
             let mut p = json!({"swarm_id": SWARM, "operation_id": self.op(),
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
@@ -404,7 +408,7 @@ mod tests {
             bindings: &[(&str, &str, &str)],
         ) -> Result<Value, Refused> {
             let p = self.before_take_over(import, bindings);
-            let r = self.call("operator", "swarm.mode.commit", &p)?;
+            let r = self.call("operator", "paseo.swarm.mode.commit", &p)?;
             for who in ["a", "b"] {
                 self.attach(who);
             }
@@ -424,7 +428,7 @@ mod tests {
                 "confirmed_differences": [], "drivers": [A, B], "last_native_seq": 0,
                 "drain_timeout_ms": 60_000, "host": host()});
             let p = self.switch_params(&to);
-            let t = self.gated("swarm.mode.begin", &p).unwrap();
+            let t = self.gated("paseo.swarm.mode.begin", &p).unwrap();
             let bindings: Vec<Value> = bindings
                 .iter()
                 .map(|(m, d, a)| json!({"member_id": m, "driver_id": d, "binding": agent(a)}))
@@ -759,12 +763,16 @@ mod tests {
     fn no_rebind_of_a_session_that_was_handed_back() {
         for how in BACK {
             let (mut w, old) = unbound_bob(how);
-            let now = w.done("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let now = w.done(
+                "operator",
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
             let p = json!({"swarm_id": SWARM, "operation_id": "place",
                 "expected_placement_revision": now["record"]["placement_revision"],
                 "placement": {"project_ref": "p", "workspace_ref": "w2"},
                 "rebind": [{"member_id": "bob", "replay_key": "rb", "expected_session": old}]});
-            let r = w.gated("placement.change", &p);
+            let r = w.gated("paseo.placement.change", &p);
             assert!(r.is_err(), "{how:?}: {r:?}");
         }
     }
@@ -1283,7 +1291,7 @@ mod tests {
                     if named_before_the_repair {
                         let abort = json!({"transition_id": p["transition_id"],
                             "operation_id": w.op(), "reason": "damage"});
-                        w.done("operator", "swarm.mode.abort", &abort);
+                        w.done("operator", "paseo.swarm.mode.abort", &abort);
                         let r = w.commit(std::slice::from_ref(&bob), "", None);
                         // Not while a row that may be his names no Swarm (SPEC §15.11).
                         let expected = damaged.then(|| refused("corrupt_store", ""));

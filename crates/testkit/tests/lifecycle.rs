@@ -82,7 +82,7 @@ mod tests {
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
                     "capabilities": ["ack", "lifecycle"]},
                 "driver_plain": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     /// `member.reset` (token-only, §14.8) pins the approved launch and the current
-    /// session; its bind revokes the old epoch. `placement.change` (gated) commits
+    /// session; its bind revokes the old epoch. `paseo.placement.change` (gated) commits
     /// the placement and one `rebind` per entry.
     #[test]
     fn reset_reuses_the_approved_launch_and_placement_change_issues_rebinds() {
@@ -1240,8 +1240,12 @@ mod tests {
                 "replay_key": "rk-rebind-bob"}],
             "operation_id": op})
         };
-        grant(&mut f, "placement.change", &placement("op-pc-stale", 5));
-        grant(&mut f, "placement.change", &placement("op-pc", 0));
+        grant(
+            &mut f,
+            "paseo.placement.change",
+            &placement("op-pc-stale", 5),
+        );
+        grant(&mut f, "paseo.placement.change", &placement("op-pc", 0));
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -1260,9 +1264,9 @@ mod tests {
                     "params": {"swarm_id": SWARM, "member_id": "alice",
                         "binding": {"kind": "paseo", "agent_id": "agent-alice-2"},
                         "operation_id": "op-rebound", "use_results": {"intent_id": "reset.intent_id"}}},
-                {"name": "pc_stale", "caller": "operator", "method": "placement.change",
+                {"name": "pc_stale", "caller": "operator", "method": "paseo.placement.change",
                     "params": placement("op-pc-stale", 5)},
-                {"name": "pc", "caller": "operator", "method": "placement.change", "params": placement("op-pc", 0)}
+                {"name": "pc", "caller": "operator", "method": "paseo.placement.change", "params": placement("op-pc", 0)}
             ]}),
             json!({
                 "step_expectations": [
@@ -1421,8 +1425,8 @@ mod tests {
         );
     }
 
-    /// A plan or `placement.change` on a native Swarm is refused; `intent.*`,
-    /// `member.reset` and `placement.change` are kernel-only.
+    /// A plan or `paseo.placement.change` on a native Swarm is refused; `intent.*`,
+    /// `member.reset` and `paseo.placement.change` are kernel-only.
     #[test]
     fn plans_and_intent_methods_are_refused_on_native_swarms() {
         let mut f = fixture();
@@ -1495,7 +1499,7 @@ mod tests {
                 "action": "abandon", "operation_id": op})
         };
         grant(&mut f, "member.approve", &approve);
-        grant(&mut f, "placement.change", &placement);
+        grant(&mut f, "paseo.placement.change", &placement);
         grant(&mut f, "intent.resolve", &resolve("op-r1", 0));
         grant(&mut f, "intent.resolve", &resolve("op-r2", 1));
         run(
@@ -1510,7 +1514,7 @@ mod tests {
                 {"name": "reset", "caller": "operator", "method": "member.reset",
                     "params": {"swarm_id": SWARM, "member_id": "alice", "replay_key": "rk-reset",
                         "operation_id": "op-reset", "use_results": {"expected_session": "bind.session"}}},
-                {"name": "pc", "caller": "operator", "method": "placement.change", "params": placement},
+                {"name": "pc", "caller": "operator", "method": "paseo.placement.change", "params": placement},
                 terminate("t", "kid"),
                 {"name": "r1", "caller": "operator", "method": "intent.resolve", "params": resolve("op-r1", 0)},
                 spawn("still_busy", LEAD, "k8"),

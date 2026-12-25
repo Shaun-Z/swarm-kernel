@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord, TransitionRecord};
+use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
+use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{Intent, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
@@ -38,7 +39,10 @@ pub trait FixtureStore: Store + Sized {
     /// Adds the lineage records of ended members with their used IDs, in one step.
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String>;
     /// Inserts a shadow window record exactly as given, closing nothing.
-    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String>;
+    fn seed_window(
+        &mut self,
+        w: swarm_kernel_core::ext_paseo::shadow::WindowRecord,
+    ) -> Result<(), String>;
     /// Records who committed the swarm's current policy (shadow fixtures).
     fn seed_policy_committer(
         &mut self,
@@ -50,13 +54,13 @@ pub trait FixtureStore: Store + Sized {
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
         key: &str,
-        row: swarm_kernel_core::shadow::GapRow,
+        row: swarm_kernel_core::ext_paseo::shadow::GapRow,
     ) -> Result<(), String>;
     /// Sets a window's capture summary for one run (shadow fixtures).
     fn seed_capture(
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
-        row: swarm_kernel_core::shadow::CaptureRow,
+        row: swarm_kernel_core::ext_paseo::shadow::CaptureRow,
     ) -> Result<(), String>;
     /// Replaces a Swarm's authority record and its open switch exactly as given
     /// (0.3 fixtures: the only way a test gets a `kernel` Swarm before P3-10).
@@ -268,7 +272,7 @@ impl FixtureStore for MemoryStore {
     fn seed_capture(
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
-        row: swarm_kernel_core::shadow::CaptureRow,
+        row: swarm_kernel_core::ext_paseo::shadow::CaptureRow,
     ) -> Result<(), String> {
         MemoryStore::seed_capture(self, window, row);
         Ok(())
@@ -277,7 +281,7 @@ impl FixtureStore for MemoryStore {
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
         key: &str,
-        row: swarm_kernel_core::shadow::GapRow,
+        row: swarm_kernel_core::ext_paseo::shadow::GapRow,
     ) -> Result<(), String> {
         MemoryStore::seed_gap(self, window, key, row);
         Ok(())
@@ -290,7 +294,10 @@ impl FixtureStore for MemoryStore {
         MemoryStore::seed_policy_committer(self, swarm, who);
         Ok(())
     }
-    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String> {
+    fn seed_window(
+        &mut self,
+        w: swarm_kernel_core::ext_paseo::shadow::WindowRecord,
+    ) -> Result<(), String> {
         MemoryStore::seed_window(self, w);
         Ok(())
     }
@@ -427,7 +434,7 @@ impl FixtureStore for SqliteStore {
     fn seed_capture(
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
-        row: swarm_kernel_core::shadow::CaptureRow,
+        row: swarm_kernel_core::ext_paseo::shadow::CaptureRow,
     ) -> Result<(), String> {
         SqliteStore::seed_capture(self, window, &row).map_err(err)
     }
@@ -435,7 +442,7 @@ impl FixtureStore for SqliteStore {
         &mut self,
         window: &swarm_kernel_core::ids::WindowId,
         key: &str,
-        row: swarm_kernel_core::shadow::GapRow,
+        row: swarm_kernel_core::ext_paseo::shadow::GapRow,
     ) -> Result<(), String> {
         SqliteStore::seed_gap(self, window, key, &row).map_err(err)
     }
@@ -446,7 +453,10 @@ impl FixtureStore for SqliteStore {
     ) -> Result<(), String> {
         SqliteStore::seed_policy_committer(self, swarm, &who).map_err(err)
     }
-    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String> {
+    fn seed_window(
+        &mut self,
+        w: swarm_kernel_core::ext_paseo::shadow::WindowRecord,
+    ) -> Result<(), String> {
         SqliteStore::seed_window(self, &w).map_err(err)
     }
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String> {

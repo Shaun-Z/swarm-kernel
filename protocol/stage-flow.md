@@ -48,7 +48,7 @@ Drafted by kernel-dev and integration-dev (capture answers in #324), reviewed by
 | | | | submit | `deny`, `error` | closed |
 | | | | outcome | any | closed |
 
-## Data the table relies on (in `schema/shadow.json`)
+## Data the table relies on (in `schema/ext-paseo.json`)
 
 - `direct_send` and `drain` `handoff` (`stage.send.handoff`): `paseo_attempted` (required); `paseo_accepted` only when Paseo was called. When the pending ledger write fails, the plugin sends `handoff` with outcome `error` and `paseo_attempted: false`, then `outcome` `error`.
 - `drain` `outcome` (`stage.drain.outcome`): `delivery_ref`, the resulting outbox state and the persistence result.

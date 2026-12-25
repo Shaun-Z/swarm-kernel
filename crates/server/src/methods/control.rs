@@ -1,4 +1,4 @@
-//! `swarm.register`, `policy.commit`, `policy.get`, `session.bind` (SPEC §7.1).
+//! `policy.commit`, `policy.get`, `session.bind` (SPEC §7.1).
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::authority::{AuthorityRecord, CreatedRegistration};
@@ -16,7 +16,6 @@ use swarm_kernel_proto::text::{Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
     PolicyCommitParams, PolicyCommitResult, PolicyGetParams, PolicyGetResult, PolicyWire,
     SessionBindParams, SessionBindResult, SessionRef, SwarmCreateParams, SwarmCreateResult,
-    SwarmRegisterParams, SwarmRegisterResult,
 };
 
 use super::intents::PlanRequest;
@@ -27,75 +26,11 @@ use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, invalid, not_found, to_object};
 
-fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
+pub(crate) fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
     KernelError::Internal
 }
 
 impl<S: Store> Service<S> {
-    pub(crate) fn swarm_register(&mut self, caller: &Caller, p: SwarmRegisterParams) -> Outcome {
-        match self.register_once(caller, &p) {
-            // Another connection registered this natural key or the first Swarm of
-            // this locator, or committed this operation, after the checks: once
-            // more, which answers as they do (the existing registered Swarm, the
-            // refusal of a created one, `not_found` outside the scopes, or the
-            // replay), never with a bare conflict, or registers the Swarm in that
-            // Project (verifier #319, Lead #334 B1, #342).
-            Err(KernelError::Conflict(_)) => self.register_once(caller, &p),
-            other => other,
-        }
-    }
-
-    fn register_once(&mut self, caller: &Caller, p: &SwarmRegisterParams) -> Outcome {
-        let key = Self::op_key(caller, Method::SwarmRegister, &p.operation_id.0);
-        let digest = Self::params_digest(p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
-            return Ok((result, Vec::new()));
-        }
-        let locator = p.locator.as_str();
-        let team = p.team_id.0.clone();
-        if let Some(existing) = self.store.swarm_id_by_key(locator, &team)? {
-            // An existing swarm outside the caller's scopes is not revealed, and a
-            // created one is never answered as registered.
-            self.registrable(caller, &existing)?;
-            let existing = self.store.swarm(&existing)?.ok_or_else(not_found)?;
-            let result = to_object(&SwarmRegisterResult {
-                project_id: Str(existing.project_id),
-                swarm_id: Str(existing.swarm_id),
-                created: false,
-            })?;
-            // Record the operation so a reuse with other params is a conflict.
-            let op = self.operation(key, digest, &result)?;
-            self.store.apply(&[], &[], Some(op))?;
-            self.committed()?;
-            return Ok((result, Vec::new()));
-        }
-        let project_id = match self.store.project_by_locator(locator)? {
-            Some(project) => project,
-            None => ProjectId::generate(self.random.as_ref()).map_err(random_error)?,
-        };
-        let swarm_id = SwarmId::generate(self.random.as_ref()).map_err(random_error)?;
-        let result = to_object(&SwarmRegisterResult {
-            project_id: Str(project_id),
-            swarm_id: Str(swarm_id),
-            created: true,
-        })?;
-        let record = SwarmRecord {
-            swarm_id,
-            project_id,
-            locator: locator.to_owned(),
-            team_id: team,
-        };
-        let op = self.operation(key, digest, &result)?;
-        let registration = p
-            .registration
-            .as_ref()
-            .map(swarm_kernel_proto::authority::RegistrationWire::to_core);
-        self.store
-            .register_swarm(record, registration, caller.principal, op)?;
-        self.committed()?;
-        Ok((result, Vec::new()))
-    }
-
     /// `swarm.create` (SPEC §15.5): a Swarm with kernel authority from birth, its
     /// policy revision 1 and its plan's `create` intents, in one transaction. The
     /// gate (a pre-creation grant) ran before; the order here is replay, natural

@@ -73,8 +73,8 @@ mod tests {
         json!({
             "authority": {SWARM: {"authority": "native", "native_mode": "off"}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "other": {"kind": "operator", "id": OP2, "scopes": []},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "other": {"kind": "operator", "id": OP2, "scopes": [], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -285,7 +285,7 @@ mod tests {
             "authority": {SWARM: {"origin": "created", "created_title": "A team",
                 "created_placement": "proj-1"}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -297,9 +297,9 @@ mod tests {
         };
         run(
             json!({"fixture": f, "steps": [
-                {"name": "mode_get", "caller": "operator", "method": "swarm.mode.get",
+                {"name": "mode_get", "caller": "operator", "method": "paseo.swarm.mode.get",
                     "params": {"swarm_id": SWARM}},
-                {"name": "begin", "caller": "operator", "method": "swarm.mode.begin",
+                {"name": "begin", "caller": "operator", "method": "paseo.swarm.mode.begin",
                     "params": {"swarm_id": SWARM, "operation_id": "op-b", "to": "kernel",
                         "expected_mode_revision": 0, "expected_policy_revision": 1,
                         "expected_lineage_revision": 0, "expected_placement_revision": 1,
@@ -312,17 +312,17 @@ mod tests {
                         "import": [], "parentless_generated": [],
                         "resulting_policy_digest": d("ab"),
                         "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}},
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS",
                         "part": "header"}},
-                {"name": "placement", "caller": "operator", "method": "placement.change",
+                {"name": "placement", "caller": "operator", "method": "paseo.placement.change",
                     "params": {"swarm_id": SWARM, "operation_id": "op-p",
                         "expected_placement_revision": 1,
                         "placement": {"project_ref": "p", "workspace_ref": "w"}, "rebind": []}},
-                {"name": "register", "caller": "operator", "method": "swarm.register",
+                {"name": "register", "caller": "operator", "method": "paseo.swarm.register",
                     "params": {"locator": "fixture-locator-0", "team_id": "fixture-team",
                         "operation_id": "op-r"}},
-                {"name": "windows", "caller": "operator", "method": "shadow.windows",
+                {"name": "windows", "caller": "operator", "method": "paseo.shadow.windows",
                     "params": {"swarm_id": SWARM}},
                 {"name": "get", "caller": "operator", "method": "policy.get",
                     "params": {"swarm_id": SWARM}},
@@ -497,7 +497,7 @@ mod tests {
                 let operation = OperationRecord {
                     key: OperationKey {
                         principal: PrincipalRef::Operator(op),
-                        method: "swarm.register",
+                        method: "paseo.swarm.register",
                         operation_id: format!("op-{n}").parse().unwrap(),
                     },
                     params_digest: [0; 32],
@@ -727,7 +727,7 @@ mod tests {
     /// (`loc-1`, `team-a`) after this request's checks, while its write waits.
     /// The answer is the one the checks would have given: in the caller's scopes,
     /// `swarm.create` gets `conflict`/`swarm_exists` with that Swarm's id and
-    /// `swarm.register` gets it with `created: false`; outside them, both get
+    /// `paseo.swarm.register` gets it with `created: false`; outside them, both get
     /// `not_found` without data, as for any Swarm the caller may not see. Never a
     /// bare `conflict`. SQLite only (two connections); a hook, no sleeps.
     mod natural_key_race {
@@ -780,7 +780,7 @@ mod tests {
                 let op = OperationRecord {
                     key: OperationKey {
                         principal: PrincipalRef::Operator(owner),
-                        method: "swarm.register",
+                        method: "paseo.swarm.register",
                         operation_id: "op-racer".parse().unwrap(),
                     },
                     params_digest: [0; 32],
@@ -854,7 +854,7 @@ mod tests {
             let project = json!(ProjectId::from_u128(RACER).to_string());
             for (method, at) in [
                 ("swarm.create", points::LIFECYCLE),
-                ("swarm.register", points::REGISTER_SWARM),
+                ("paseo.swarm.register", points::REGISTER_SWARM),
             ] {
                 for owner in [OP, OP2] {
                     let mut f = fixture();
@@ -885,11 +885,11 @@ mod tests {
             let p = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"});
             let mut f = fixture();
             f["grants"] = json!([{"operator": "operator", "kind": "operation",
-                "method": "swarm.register", "operation_id": "op-reg",
-                "request": {"method": "swarm.register", "params": p}}]);
+                "method": "paseo.swarm.register", "operation_id": "op-reg",
+                "request": {"method": "paseo.swarm.register", "params": p}}]);
             let mut h = authority_harness::<SqliteStore>(&f).unwrap();
             let done = race(&h, points::REGISTER_SWARM, owner);
-            let r = call(&mut h, "swarm.register", &p);
+            let r = call(&mut h, "paseo.swarm.register", &p);
             assert!(*done.lock().unwrap(), "the other connection ran");
             (r, h)
         }
@@ -912,7 +912,7 @@ mod tests {
             assert_eq!(swarm_ids(&h).len(), 2);
         }
 
-        /// Lead #334 B1: a `swarm.register` at `version` whose natural key another
+        /// Lead #334 B1: a `paseo.swarm.register` at `version` whose natural key another
         /// connection takes with a real `swarm.create` by `creator`, after the
         /// register's checks and before its write. Returns the register's error,
         /// after checking that the refused call recorded nothing and that the
@@ -934,8 +934,8 @@ mod tests {
             );
             let mut f = fixture();
             f["grants"] = json!([{"operator": "operator", "kind": "operation",
-                "method": "swarm.register", "operation_id": "op-reg",
-                "request": {"method": "swarm.register", "params": reg}}]);
+                "method": "paseo.swarm.register", "operation_id": "op-reg",
+                "request": {"method": "paseo.swarm.register", "params": reg}}]);
             grant(&mut f, creator, &make);
             let mut h = authority_harness::<SqliteStore>(&f).unwrap();
             let (dir, node, clock) = (
@@ -968,12 +968,12 @@ mod tests {
                     Some(created["swarm_id"].as_str().unwrap().parse().unwrap());
             });
             let c = h.caller("operator").unwrap().on(ConnectionId(1));
-            let r = h.call_at(&c, version, "swarm.register", &reg);
+            let r = h.call_at(&c, version, "paseo.swarm.register", &reg);
             let made = made.lock().unwrap().take().expect("the create ran");
 
             let key = OperationKey {
                 principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
+                method: "paseo.swarm.register",
                 operation_id: "op-reg".parse().unwrap(),
             };
             let store = h.service.store();
@@ -995,7 +995,7 @@ mod tests {
             if creator == "operator" {
                 // In scope, the gate now sees the created Swarm: the same call gets
                 // the same answer from it, so both passes decide alike.
-                let again = h.call_at(&c, version, "swarm.register", &reg);
+                let again = h.call_at(&c, version, "paseo.swarm.register", &reg);
                 assert_eq!(error(&again), raced, "the gate and the retry differ");
             }
             raced
@@ -1008,12 +1008,19 @@ mod tests {
             assert_eq!(e["data"]["reason"], json!("not_extension_swarm"), "{e}");
         }
 
+        /// A lower session has no `paseo.swarm.register` (SPEC §15.12), so there is no
+        /// race that it could lose.
         #[test]
-        fn a_lower_register_that_loses_the_race_to_a_create_is_forbidden() {
+        fn a_lower_session_has_no_register() {
             for version in [Version::V0_1, Version::V0_2] {
-                let e = register_against_create("operator", version);
-                assert_eq!(e["code"], json!("forbidden"), "{version:?}: {e}");
-                assert!(e.get("data").is_none(), "{version:?}: {e}");
+                let mut h = authority_harness::<SqliteStore>(&fixture()).unwrap();
+                let before = swarm_ids(&h);
+                let c = h.caller("operator").unwrap().on(ConnectionId(1));
+                let p = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"});
+                let r = h.call_at(&c, version, "paseo.swarm.register", &p);
+                assert_eq!(r.code(), Some("protocol_error"), "{version:?}");
+                assert!(r.closed, "{version:?}");
+                assert_eq!(swarm_ids(&h), before, "{version:?}");
             }
         }
 

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use swarm_kernel_core::ids::{CredentialId, DriverId, MemberId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
+use swarm_kernel_proto::ext_paseo::serves_extension;
 use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
 use swarm_kernel_proto::preauth::Authenticated;
 
@@ -23,6 +24,9 @@ pub struct Caller {
     /// The caller declared `availability`, accepted from 0.3 for drivers and operators
     /// (SPEC §14.15).
     pub availability: bool,
+    /// The connection asked for the migration extension and the kernel serves it (SPEC
+    /// §15.12): its methods, its fields and the `native` side of the policy methods.
+    pub extension: bool,
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
@@ -50,6 +54,7 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -69,6 +74,7 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -84,6 +90,7 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -100,6 +107,7 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -145,7 +153,12 @@ impl Caller {
             }
             _ => None,
         }
-        .map(|caller| caller.at(auth.version).with_availability(has(AVAILABILITY)))
+        .map(|caller| {
+            caller
+                .at(auth.version)
+                .with_availability(has(AVAILABILITY))
+                .with_extension(serves_extension(&auth.capabilities))
+        })
     }
 
     /// The same caller in a session negotiated at `version`.
@@ -165,6 +178,12 @@ impl Caller {
     /// The same caller with or without the `availability` capability.
     pub fn with_availability(mut self, availability: bool) -> Self {
         self.availability = availability;
+        self
+    }
+
+    /// The same caller with or without the migration extension.
+    pub fn with_extension(mut self, extension: bool) -> Self {
+        self.extension = extension;
         self
     }
 

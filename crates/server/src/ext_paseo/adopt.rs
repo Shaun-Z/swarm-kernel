@@ -5,11 +5,12 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AuthMethod, Authority, Revisions, SwitchStep,
-    SwitchWrite, TransitionRecord,
-};
+use swarm_kernel_core::authority::{AuthMethod, Authority};
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::{
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, Revisions, SwitchStep, SwitchWrite,
+    TransitionRecord,
+};
 use swarm_kernel_core::ids::{OperatorId, SwarmId};
 use swarm_kernel_core::traits::{PrincipalRef, StoreError, SwarmRecord};
 use swarm_kernel_proto::adopt::{AdoptRecord, ClosedTransition};

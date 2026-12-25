@@ -1,4 +1,4 @@
-//! `shadow.submit` counts the stored observations of the whole kernel (SPEC §13.4). One
+//! `paseo.shadow.submit` counts the stored observations of the whole kernel (SPEC §13.4). One
 //! damaged or wrong count of another Swarm stops no observer (SPEC §15.11,
 //! verifier-critical V1 of H1-5-VC3). SQLite, without Paseo.
 
@@ -8,7 +8,7 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::shadow::ShadowStore;
+    use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
     use swarm_kernel_core::traits::DamageStore;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -29,8 +29,8 @@ mod tests {
                 "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}},
             "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]}},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
             "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}}))
         .unwrap();
         let p = json!({"swarm_id": SWARM, "observer": OBS, "operation_id": "w",
@@ -38,7 +38,7 @@ mod tests {
             "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                 "members_sandboxed": true}});
         let c = h.caller("operator").unwrap();
-        let r = h.call(&c, "shadow.window.open", &p);
+        let r = h.call(&c, "paseo.shadow.window.open", &p);
         let window = r.ok().unwrap()["window_id"].clone();
         (h, window)
     }
@@ -94,7 +94,7 @@ mod tests {
                     "stage": "submit", "policy_revision": 1,
                     "native": {"outcome": "allow"}, "data": {}}]});
                 let c = h.caller("observer").unwrap();
-                let r = h.call(&c, "shadow.submit", &p);
+                let r = h.call(&c, "paseo.shadow.submit", &p);
                 let raw = String::from_utf8_lossy(&r.raw).into_owned();
                 assert!(r.ok().is_some(), "{count}: {raw}");
                 assert_eq!(
@@ -173,7 +173,7 @@ mod tests {
                 sent.extend(new.map(|n| format!("a{n}")));
                 let c = h.caller("observer").unwrap();
                 let p = json!({"window_id": window, "observations": items});
-                let r = h.call(&c, "shadow.submit", &p);
+                let r = h.call(&c, "paseo.shadow.submit", &p);
                 let results = r.ok().unwrap()["results"].as_array().unwrap();
                 assert!(
                     results.iter().all(|r| r["status"] == "recorded"),
@@ -188,7 +188,7 @@ mod tests {
                     if !cursor.is_null() {
                         p["cursor"] = cursor;
                     }
-                    let r = h.call(&c, "shadow.stages", &p);
+                    let r = h.call(&c, "paseo.shadow.stages", &p);
                     let raw = String::from_utf8_lossy(&r.raw).into_owned();
                     let page = r.ok().unwrap_or_else(|| panic!("{wrong:?}: {raw}"));
                     for s in page["stages"].as_array().unwrap() {

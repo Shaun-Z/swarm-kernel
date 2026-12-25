@@ -169,6 +169,14 @@ mod tests {
         }
     }
 
+    /// The capabilities that a client of `role` asks for: the extension, where it exists.
+    fn extension(role: &str, version: &str) -> &'static [&'static str] {
+        match (role, version) {
+            ("operator" | "observer", "0.3") => &["ext.paseo"],
+            _ => &[],
+        }
+    }
+
     struct Client(UnixStream);
 
     impl Client {
@@ -185,7 +193,7 @@ mod tests {
             let mut c = Self(s);
             c.send(
                 json!({"id": 0, "method": "hello", "params": {"versions": [version],
-                "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                "role": "operator", "capabilities": extension("operator", version), "client_nonce": b64::encode(&[1; 32])}}),
             );
             assert!(c.read().unwrap().get("result").is_some());
             c.send(json!({"id": 0, "method": "auth", "params": {"token": k.token}}));
@@ -193,14 +201,14 @@ mod tests {
             c
         }
 
-        /// Connects as the observer (protocol 0.2); `None` if the kernel refused `auth`.
+        /// Connects as the observer (from 0.3 on, with the extension); `None` if the kernel refused `auth`.
         fn observer(k: &Kernel) -> Result<Self, Value> {
             let s = UnixStream::connect(&k.path).unwrap();
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let mut c = Self(s);
             c.send(
-                json!({"id": 0, "method": "hello", "params": {"versions": ["0.2"],
-                "role": "observer", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+                "role": "observer", "capabilities": ["ext.paseo"], "client_nonce": b64::encode(&[1; 32])}}),
             );
             assert!(c.read().unwrap().get("result").is_some());
             c.send(json!({"id": 0, "method": "auth", "params": {"token": k.observer_token}}));
@@ -239,7 +247,7 @@ mod tests {
         }
 
         fn register(&mut self, id: u64) {
-            self.send(json!({"id": id, "method": "swarm.register", "params": {
+            self.send(json!({"id": id, "method": "paseo.swarm.register", "params": {
                 "locator": format!("loc-{id}"), "team_id": "t", "operation_id": format!("op-{id}")}}));
         }
     }
@@ -247,7 +255,7 @@ mod tests {
     #[test]
     fn the_65th_in_flight_request_is_busy_and_the_connection_stays_open() {
         let k = start("busy");
-        let mut c = Client::connect(&k);
+        let mut c = Client::connect_at(&k, "0.3");
         k.gate.set(true);
         for id in 1..=64 {
             c.register(id);
@@ -309,7 +317,7 @@ mod tests {
             } else {
                 assert_eq!(first["error"]["code"], json!("internal"));
             }
-            c.send(json!({"id": 2, "method": "swarm.mode.get", "params": params}));
+            c.send(json!({"id": 2, "method": "paseo.swarm.mode.get", "params": params}));
             let next = c.read().unwrap();
             assert_eq!(next["id"], json!(2));
             assert!(next.get("result").is_some(), "{next}");
@@ -533,7 +541,8 @@ mod tests {
         }
         for id in 1..=50 {
             let start = Instant::now();
-            let get = json!({"id": id, "method": "swarm.mode.get", "params": {"swarm_id": SWARM}});
+            let get =
+                json!({"id": id, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}});
             assert!(other.ask(get).unwrap().get("result").is_some());
             let took = start.elapsed();
             assert!(took < Duration::from_secs(2), "request {id}: {took:?}");
@@ -590,7 +599,7 @@ mod tests {
     #[test]
     fn a_duplicate_in_flight_id_closes_with_protocol_error() {
         let k = start("dup");
-        let mut c = Client::connect(&k);
+        let mut c = Client::connect_at(&k, "0.3");
         k.gate.set(true);
         c.register(7);
         std::thread::sleep(Duration::from_millis(100));
@@ -623,7 +632,7 @@ mod tests {
     }
 
     fn submission(id: u64) -> Value {
-        json!({"id": id, "method": "shadow.submit", "params": {
+        json!({"id": id, "method": "paseo.shadow.submit", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
             "observations": [
                 {"observation_id": format!("o-{id}-1"), "observed_at": 1_700_000_000_000_u64,
@@ -656,7 +665,7 @@ mod tests {
             ..Limits::default()
         };
         let k = start_with("share", limits);
-        let mut op = Client::connect(&k);
+        let mut op = Client::connect_at(&k, "0.3");
         let mut obs = Client::observer(&k).unwrap();
         // Block the service thread inside an operator request.
         k.gate.set(true);
@@ -677,7 +686,7 @@ mod tests {
             assert_eq!(r["reason"], json!("queue_share"));
         }
         // A gap is answered `busy`; a malformed submission `invalid_params`.
-        obs.send(json!({"id": 4, "method": "shadow.gap", "params": {
+        obs.send(json!({"id": 4, "method": "paseo.shadow.gap", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "gap_id": "g", "reason": "restart",
             "count": 1, "from": 1, "to": 2}}));
         let busy = obs.read().unwrap();
@@ -686,7 +695,7 @@ mod tests {
             (json!(4), json!("busy"))
         );
         // A method that is not the observer's is `forbidden`, as from the service.
-        obs.send(json!({"id": 6, "method": "shadow.report", "params": {
+        obs.send(json!({"id": 6, "method": "paseo.shadow.report", "params": {
             "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS"}}));
         let forbidden = obs.read().unwrap();
@@ -694,7 +703,7 @@ mod tests {
             (forbidden["id"].clone(), forbidden["error"]["code"].clone()),
             (json!(6), json!("forbidden"))
         );
-        obs.send(json!({"id": 5, "method": "shadow.submit", "params": {
+        obs.send(json!({"id": 5, "method": "paseo.shadow.submit", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "observations": []}}));
         let invalid = obs.read().unwrap();
         assert_eq!(invalid["error"]["code"], json!("invalid_params"));
@@ -826,7 +835,7 @@ mod tests {
         let mut c = Client(s);
         c.send(
             json!({"id": 0, "method": "hello", "params": {"versions": [version],
-            "role": role, "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+            "role": role, "capabilities": extension(role, version), "client_nonce": b64::encode(&[1; 32])}}),
         );
         assert!(
             c.read().unwrap().get("result").is_some(),
@@ -882,7 +891,7 @@ mod tests {
                 connect_role(
                     &rk.kernel,
                     "observer",
-                    "0.2",
+                    "0.3",
                     &rk.observer_tokens[i % rk.observer_tokens.len()],
                 )
             })
@@ -935,7 +944,7 @@ mod tests {
             );
         }
         for c in &mut obss {
-            let r = c.ask(json!({"id": 1, "method": "shadow.windows",
+            let r = c.ask(json!({"id": 1, "method": "paseo.shadow.windows",
                 "params": {"swarm_id": SWARM}}));
             assert!(r.is_some(), "observer closed");
         }
@@ -956,7 +965,7 @@ mod tests {
             exact,
         );
         let obs_req = padded_json(
-            &json!({"id": 1, "method": "shadow.windows", "params": {"swarm_id": SWARM}}),
+            &json!({"id": 1, "method": "paseo.shadow.windows", "params": {"swarm_id": SWARM}}),
             exact,
         );
         for (role, ver, tok, req) in [
@@ -964,7 +973,7 @@ mod tests {
             ("driver", "0.3", rk.driver_token.as_str(), &op_req),
             (
                 "observer",
-                "0.2",
+                "0.3",
                 rk.kernel.observer_token.as_str(),
                 &obs_req,
             ),

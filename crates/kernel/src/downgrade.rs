@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::OperatorId;
 use swarm_kernel_core::traits::WallMs;
-use swarm_kernel_proto::handback::{
+use swarm_kernel_proto::ext_paseo::handback::{
     DOWNGRADE_METHOD, DowngradeReceipt, DowngradeRequest, HandbackRecordOutput,
 };
 use swarm_kernel_proto::text::Str;

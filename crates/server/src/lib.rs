@@ -25,7 +25,7 @@ pub use caller::Caller;
 pub use config::Config;
 pub use event::{Event, Reply};
 pub use ext_paseo::adopt::{AdoptCheck, AdoptView};
-pub use ext_paseo::comparison as shadow;
+pub use ext_paseo::comparison;
 pub use ext_paseo::offline::{
     LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
 };

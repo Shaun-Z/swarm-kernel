@@ -15,26 +15,26 @@ use swarm_kernel_core::lineage::SpawnReason;
 use crate::authority;
 use crate::availability;
 use crate::credential;
-use crate::handback;
+use crate::ext_paseo::{ExtMethod, ExtParams};
 use crate::handshake::{ClientRole, Version};
 use crate::inbox;
 use crate::lifecycle;
-use crate::shadow;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
 use crate::wire::{self, Limits};
 
 pub type Object = Map<String, Value>;
 
-/// The 0.1 methods, the 0.2 shadow methods (SPEC §13) and the 0.3 authority
-/// methods implemented so far (SPEC §14.2).
+/// Every method of the protocol: those of the kernel, and in one variant those of the
+/// migration extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
+    /// A method of the migration extension (SPEC §15.12).
+    Extension(ExtMethod),
     Hello,
     Auth,
     PolicyCommit,
     PolicyGet,
-    SwarmRegister,
     SwarmCreate,
     SessionBind,
     MessageSend,
@@ -46,15 +46,6 @@ pub enum Method {
     DriverOccupancy,
     DriverAvailability,
     DeliveryResolve,
-    ShadowWindowOpen,
-    ShadowWindowClose,
-    ShadowWindowDiscard,
-    ShadowSubmit,
-    ShadowGap,
-    ShadowReport,
-    ShadowWindows,
-    ShadowStages,
-    SwarmModeGet,
     SwarmList,
     OperationLookup,
     DriverAttach,
@@ -70,16 +61,8 @@ pub enum Method {
     IntentList,
     MemberReset,
     MemberRelease,
-    PlacementChange,
-    SwarmModeBegin,
-    SwarmModeSettle,
-    SwarmModeCommit,
-    SwarmModeAbort,
-    SwarmHandbackGet,
-    SwarmHandbackConsume,
     CapabilityCheck,
     SwarmStatus,
-    SwarmModeManifest,
     DriverDetach,
     SessionEnd,
     SessionOpen,
@@ -91,12 +74,11 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Method; 58] = [
+    const CORE: [Method; 40] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
         Method::PolicyGet,
-        Method::SwarmRegister,
         Method::SwarmCreate,
         Method::SessionBind,
         Method::MessageSend,
@@ -108,15 +90,6 @@ impl Method {
         Method::DriverOccupancy,
         Method::DriverAvailability,
         Method::DeliveryResolve,
-        Method::ShadowWindowOpen,
-        Method::ShadowWindowClose,
-        Method::ShadowWindowDiscard,
-        Method::ShadowSubmit,
-        Method::ShadowGap,
-        Method::ShadowReport,
-        Method::ShadowWindows,
-        Method::ShadowStages,
-        Method::SwarmModeGet,
         Method::SwarmList,
         Method::OperationLookup,
         Method::DriverAttach,
@@ -132,16 +105,8 @@ impl Method {
         Method::IntentList,
         Method::MemberReset,
         Method::MemberRelease,
-        Method::PlacementChange,
-        Method::SwarmModeBegin,
-        Method::SwarmModeSettle,
-        Method::SwarmModeCommit,
-        Method::SwarmModeAbort,
-        Method::SwarmHandbackGet,
-        Method::SwarmHandbackConsume,
         Method::CapabilityCheck,
         Method::SwarmStatus,
-        Method::SwarmModeManifest,
         Method::DriverDetach,
         Method::SessionEnd,
         Method::SessionOpen,
@@ -152,13 +117,26 @@ impl Method {
         Method::MessageInbox,
     ];
 
+    /// Every method, those of the extension last.
+    pub const ALL: [Method; 58] = {
+        let mut all = [Method::Hello; 58];
+        let (core, mut slots) = all.split_at_mut(Self::CORE.len());
+        core.copy_from_slice(&Self::CORE);
+        let mut left: &[ExtMethod] = &ExtMethod::ALL;
+        while let ([m, more @ ..], [slot, rest @ ..]) = (left, slots) {
+            *slot = Method::Extension(*m);
+            (left, slots) = (more, rest);
+        }
+        all
+    };
+
     pub const fn as_str(self) -> &'static str {
         match self {
+            Method::Extension(m) => m.as_str(),
             Method::Hello => "hello",
             Method::Auth => "auth",
             Method::PolicyCommit => "policy.commit",
             Method::PolicyGet => "policy.get",
-            Method::SwarmRegister => "swarm.register",
             Method::SwarmCreate => "swarm.create",
             Method::SessionBind => "session.bind",
             Method::MessageSend => "message.send",
@@ -170,15 +148,6 @@ impl Method {
             Method::DriverOccupancy => "driver.occupancy",
             Method::DriverAvailability => "driver.availability",
             Method::DeliveryResolve => "delivery.resolve",
-            Method::ShadowWindowOpen => "shadow.window.open",
-            Method::ShadowWindowClose => "shadow.window.close",
-            Method::ShadowWindowDiscard => "shadow.window.discard",
-            Method::ShadowSubmit => "shadow.submit",
-            Method::ShadowGap => "shadow.gap",
-            Method::ShadowReport => "shadow.report",
-            Method::ShadowWindows => "shadow.windows",
-            Method::ShadowStages => "shadow.stages",
-            Method::SwarmModeGet => "swarm.mode.get",
             Method::SwarmList => "swarm.list",
             Method::OperationLookup => "operation.lookup",
             Method::DriverAttach => "driver.attach",
@@ -202,15 +171,7 @@ impl Method {
             Method::SessionInfo => "session.info",
             Method::MessageAck => "message.ack",
             Method::MessageInbox => "message.inbox",
-            Method::PlacementChange => "placement.change",
-            Method::SwarmModeBegin => "swarm.mode.begin",
-            Method::SwarmModeSettle => "swarm.mode.settle",
-            Method::SwarmModeCommit => "swarm.mode.commit",
-            Method::SwarmModeAbort => "swarm.mode.abort",
-            Method::SwarmHandbackGet => "swarm.handback.get",
-            Method::SwarmHandbackConsume => "swarm.handback.consume",
             Method::CapabilityCheck => "capability.check",
-            Method::SwarmModeManifest => "swarm.mode.manifest",
             Method::SwarmStatus => "swarm.status",
         }
     }
@@ -219,15 +180,7 @@ impl Method {
     /// at an earlier version it is an unknown method (SPEC §13.1).
     pub const fn since(self) -> Version {
         match self {
-            Method::ShadowWindowOpen
-            | Method::ShadowWindowClose
-            | Method::ShadowWindowDiscard
-            | Method::ShadowSubmit
-            | Method::ShadowGap
-            | Method::ShadowReport
-            | Method::ShadowWindows
-            | Method::ShadowStages => Version::V0_2,
-            Method::SwarmModeGet
+            Method::Extension(_)
             | Method::SwarmList
             | Method::OperationLookup
             | Method::DriverAttach
@@ -242,16 +195,8 @@ impl Method {
             | Method::IntentResolve
             | Method::IntentList
             | Method::MemberReset
-            | Method::PlacementChange
-            | Method::SwarmModeBegin
-            | Method::SwarmModeSettle
-            | Method::SwarmModeCommit
-            | Method::SwarmModeAbort
-            | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume
             | Method::CapabilityCheck
             | Method::SwarmStatus
-            | Method::SwarmModeManifest
             | Method::DriverAvailability
             | Method::MemberRelease
             // 0.4 methods (SPEC §15.4), served in 0.3 sessions until H1-7 negotiates
@@ -270,10 +215,16 @@ impl Method {
         }
     }
 
+    /// Whether the method belongs to the migration extension, which only a connection
+    /// that asked for it may use (SPEC §15.12).
+    pub const fn is_extension(self) -> bool {
+        matches!(self, Method::Extension(_))
+    }
+
     /// Whether the method is answered from the shadow share of the request queue
     /// (SPEC §13.7): the observer methods.
-    pub const fn is_shadow_submission(self) -> bool {
-        matches!(self, Method::ShadowSubmit | Method::ShadowGap)
+    pub const fn is_submission(self) -> bool {
+        matches!(self, Method::Extension(m) if m.is_submission())
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -285,9 +236,9 @@ impl Method {
     pub fn allowed(self, role: ClientRole) -> bool {
         match self {
             Method::Hello | Method::Auth => false,
+            Method::Extension(m) => m.allowed(role),
             Method::PolicyCommit
             | Method::PolicyGet
-            | Method::SwarmRegister
             | Method::SwarmCreate
             | Method::DeliveryResolve => role == ClientRole::Operator,
             // A session's own calls: `message.json`, `credential.json` `x-methods`
@@ -309,16 +260,8 @@ impl Method {
                     ClientRole::Operator | ClientRole::Driver | ClientRole::Session
                 )
             }
-            Method::ShadowWindowOpen
-            | Method::ShadowWindowClose
-            | Method::ShadowWindowDiscard
-            | Method::ShadowReport
-            | Method::ShadowWindows
-            | Method::ShadowStages => role == ClientRole::Operator,
-            // An observer may call only these (SPEC §13.2).
-            Method::ShadowSubmit | Method::ShadowGap => role == ClientRole::Observer,
             // SPEC §14.2, `authority.json` `x-methods`; observers get none (§14.12).
-            Method::SwarmModeGet | Method::OperationLookup => {
+            Method::OperationLookup => {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
             }
             Method::SwarmList => role == ClientRole::Operator,
@@ -341,16 +284,7 @@ impl Method {
             Method::MemberApprove
             | Method::MemberReject
             | Method::IntentResolve
-            | Method::MemberReset
-            | Method::PlacementChange => role == ClientRole::Operator,
-            // SPEC §14.9, `authority.json` `x-methods`.
-            Method::SwarmModeBegin
-            | Method::SwarmModeSettle
-            | Method::SwarmModeCommit
-            | Method::SwarmModeAbort
-            | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume
-            | Method::SwarmModeManifest => role == ClientRole::Operator,
+            | Method::MemberReset => role == ClientRole::Operator,
             // SPEC §14.11, `authority.json` `x-methods`.
             Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
             Method::MemberTerminate
@@ -742,7 +676,8 @@ pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Params {
-    SwarmRegister(wire::SwarmRegisterParams),
+    /// Of a method of the migration extension (SPEC §15.12).
+    Extension(ExtParams),
     SwarmCreate(Box<wire::SwarmCreateParams>),
     PolicyCommit(Box<wire::PolicyCommitParams>),
     PolicyGet(wire::PolicyGetParams),
@@ -756,15 +691,6 @@ pub enum Params {
     DriverOccupancy(wire::DriverOccupancyParams),
     DriverAvailability(availability::DriverAvailabilityParams),
     DeliveryResolve(wire::DeliveryResolveParams),
-    ShadowWindowOpen(shadow::ShadowWindowOpenParams),
-    ShadowWindowClose(shadow::ShadowWindowCloseParams),
-    ShadowWindowDiscard(shadow::ShadowWindowDiscardParams),
-    ShadowSubmit(shadow::ShadowSubmitParams),
-    ShadowGap(shadow::ShadowGapParams),
-    ShadowReport(shadow::ShadowReportParams),
-    ShadowWindows(shadow::ShadowWindowsParams),
-    ShadowStages(shadow::ShadowStagesParams),
-    SwarmModeGet(authority::SwarmModeGetParams),
     SwarmList(authority::SwarmListParams),
     OperationLookup(authority::OperationLookupParams),
     DriverAttach(authority::DriverAttachParams),
@@ -792,15 +718,7 @@ pub enum Params {
     SessionMessageSend(Box<credential::SessionMessageSendParams>),
     /// `capability.check` from a session principal (SPEC §15.3).
     SessionCapabilityCheck(credential::SessionCapabilityCheckParams),
-    PlacementChange(Box<lifecycle::PlacementChangeParams>),
-    SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
-    SwarmModeSettle(authority::SwarmModeSettleParams),
-    SwarmModeCommit(authority::SwarmModeCommitParams),
-    SwarmModeAbort(authority::SwarmModeAbortParams),
-    SwarmHandbackGet(handback::SwarmHandbackGetParams),
-    SwarmHandbackConsume(handback::SwarmHandbackConsumeParams),
     CapabilityCheck(authority::CapabilityCheckParams),
-    SwarmModeManifest(authority::SwarmModeManifestParams),
     SwarmStatus(authority::SwarmStatusParams),
 }
 
@@ -825,11 +743,6 @@ impl Params {
             Params::MessageGet(p) => Named::Swarm(p.message_id.swarm_id.0),
             Params::MessageList(p) => Named::Swarm(p.swarm_id.0),
             Params::DeliveryResolve(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindowOpen(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowReport(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindows(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowStages(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeGet(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAttach(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAvailability(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberSpawn(p) => Named::Swarm(p.swarm_id.0),
@@ -847,20 +760,11 @@ impl Params {
             Params::SessionOpen(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionCredentialIssue(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionCredentialRevoke(p) => Named::Swarm(p.swarm_id.0),
-            Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmHandbackConsume(p) => Named::Swarm(p.swarm_id.0),
             Params::CapabilityCheck(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeManifest(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmStatus(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
-            Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
-            Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
-            Params::ShadowGap(p) => Named::Window(p.window_id.0),
-            Params::SwarmRegister(_)
+            Params::Extension(p) => p.named(),
             // A pre-creation request: its Swarm does not exist yet (SPEC §15.5).
-            | Params::SwarmCreate(_)
+            Params::SwarmCreate(_)
             | Params::DriverLease(_)
             | Params::DriverReport(_)
             | Params::DriverReconcile(_)
@@ -874,11 +778,7 @@ impl Params {
             | Params::MessageAck(_)
             | Params::MessageInbox(_)
             | Params::SessionMessageSend(_)
-            | Params::SessionCapabilityCheck(_)
-            // Name their Swarm through the transition.
-            | Params::SwarmModeSettle(_)
-            | Params::SwarmModeCommit(_)
-            | Params::SwarmModeAbort(_) => Named::None,
+            | Params::SessionCapabilityCheck(_) => Named::None,
         }
     }
 
@@ -887,7 +787,6 @@ impl Params {
     /// (`invalid_params`).
     pub fn min_version(&self) -> Version {
         match self {
-            Params::SwarmRegister(p) if p.registration.is_some() => Version::V0_3,
             Params::SessionBind(p) if p.intent_id.is_some() => Version::V0_3,
             Params::PolicyCommit(p) if p.has_plan_fields() => Version::V0_3,
             Params::DriverReconcile(p) if p.intents.is_some() => Version::V0_3,
@@ -923,7 +822,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::Hello | Method::Auth => {
             return Err(protocol("handshake method after authentication"));
         }
-        Method::SwarmRegister => Params::SwarmRegister(typed(params)?),
+        Method::Extension(m) => Params::Extension(ExtParams::parse(m, params)?),
         Method::SwarmCreate => Params::SwarmCreate(Box::new(typed_checked(params)?)),
         Method::PolicyCommit => Params::PolicyCommit(Box::new(typed_checked(params)?)),
         Method::PolicyGet => Params::PolicyGet(typed(params)?),
@@ -937,15 +836,6 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::DriverOccupancy => Params::DriverOccupancy(typed_checked(params)?),
         Method::DriverAvailability => Params::DriverAvailability(typed_checked(params)?),
         Method::DeliveryResolve => Params::DeliveryResolve(typed_checked(params)?),
-        Method::ShadowWindowOpen => Params::ShadowWindowOpen(bounded(params)?),
-        Method::ShadowWindowClose => Params::ShadowWindowClose(bounded(params)?),
-        Method::ShadowWindowDiscard => Params::ShadowWindowDiscard(bounded(params)?),
-        Method::ShadowSubmit => Params::ShadowSubmit(typed(params)?),
-        Method::ShadowGap => Params::ShadowGap(bounded(params)?),
-        Method::ShadowReport => Params::ShadowReport(bounded(params)?),
-        Method::ShadowWindows => Params::ShadowWindows(bounded(params)?),
-        Method::ShadowStages => Params::ShadowStages(bounded(params)?),
-        Method::SwarmModeGet => Params::SwarmModeGet(typed(params)?),
         Method::SwarmList => Params::SwarmList(typed_checked(params)?),
         Method::OperationLookup => Params::OperationLookup(typed(params)?),
         Method::DriverAttach => Params::DriverAttach(typed(params)?),
@@ -971,29 +861,9 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::SessionInfo => Params::SessionInfo(typed(params)?),
         Method::MessageAck => Params::MessageAck(typed_checked(params)?),
         Method::MessageInbox => Params::MessageInbox(typed_checked(params)?),
-        Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
-        Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
-        Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
-        Method::SwarmModeCommit => Params::SwarmModeCommit(typed_checked(params)?),
-        Method::SwarmModeAbort => Params::SwarmModeAbort(typed(params)?),
-        Method::SwarmHandbackGet => Params::SwarmHandbackGet(typed(params)?),
-        Method::SwarmHandbackConsume => Params::SwarmHandbackConsume(typed(params)?),
         Method::CapabilityCheck => Params::CapabilityCheck(typed(params)?),
-        Method::SwarmModeManifest => Params::SwarmModeManifest(typed(params)?),
         Method::SwarmStatus => Params::SwarmStatus(typed(params)?),
     })
-}
-
-/// [`typed`] plus the shadow schema's list and range rules.
-fn bounded<T: DeserializeOwned + shadow::Bounded>(object: Object) -> Result<T, KernelError> {
-    let value: T = typed(object)?;
-    if value.within_limits() {
-        Ok(value)
-    } else {
-        Err(KernelError::InvalidParams(
-            "params are outside the schema limits".into(),
-        ))
-    }
 }
 
 fn to_object<T: Serialize>(value: &T) -> Result<Object, KernelError> {
@@ -1248,7 +1118,6 @@ mod tests {
     #[test]
     fn authority_methods_are_0_3_with_their_roles() {
         for m in [
-            Method::SwarmModeGet,
             Method::SwarmList,
             Method::OperationLookup,
             Method::DriverAttach,
@@ -1265,12 +1134,6 @@ mod tests {
             Method::DriverAttach.allowed(ClientRole::Driver)
                 && !Method::DriverAttach.allowed(ClientRole::Operator)
         );
-        let with_refs = parse_params(
-            Method::SwarmRegister,
-            serde_json::from_str(r#"{"locator":"l","team_id":"t","operation_id":"o","registration":{"project_ref":"p","workspace_ref":"w","team_title":"T"}}"#).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(with_refs.min_version(), Version::V0_3);
     }
 
     #[test]
@@ -1319,26 +1182,11 @@ mod tests {
                 ),
                 "{m:?}"
             );
-            // An observer may call only the two shadow submissions (SPEC §13.2).
-            assert_eq!(
-                m.allowed(ClientRole::Observer),
-                m.is_shadow_submission(),
-                "{m:?}"
-            );
-            if m.is_shadow_submission() {
+            // An observer may call only the two submissions (SPEC §13.2).
+            assert_eq!(m.allowed(ClientRole::Observer), m.is_submission(), "{m:?}");
+            if m.is_submission() {
                 assert!(!m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
             }
-        }
-        for m in [
-            Method::ShadowWindowOpen,
-            Method::ShadowWindowClose,
-            Method::ShadowWindowDiscard,
-            Method::ShadowReport,
-            Method::ShadowWindows,
-            Method::ShadowStages,
-        ] {
-            assert!(m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
-            assert_eq!(m.since(), Version::V0_2);
         }
         assert_eq!(Method::PolicyCommit.since(), Version::V0_1);
         assert!(!Method::Hello.allowed(ClientRole::Operator));

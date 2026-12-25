@@ -60,7 +60,7 @@ mod tests {
         json!({
             "policy": policy(), "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
@@ -497,7 +497,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 20);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_v3_database_migrates_to_v4_and_old_proposals_have_no_capture_point() {
-        use swarm_kernel_core::shadow::ShadowStore;
+        use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
         const WIN: &str = "win_0123456789ABCDEFGHJKMNPQRS";
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_v2_database_migrates_to_the_current_schema_keeping_principals_and_policies() {
-        use swarm_kernel_core::shadow::ShadowStore;
+        use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
         use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
         const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
         const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
@@ -730,7 +730,7 @@ mod tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "swarm.register",
+                "paseo.swarm.register",
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         }
@@ -1085,12 +1085,12 @@ mod tests {
         const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
         let mut fx = fixture();
         fx["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
-            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let open = |h: &mut H, op: &str| {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 &json!({"swarm_id": SWARM, "observer": OBS,
                 "operation_id": op, "policy_revision": 1, "control_revision": 1,
                 "mode_revision": 1, "trust": {"host": "unknown",
@@ -1099,7 +1099,7 @@ mod tests {
         };
         let window = |h: &mut H| {
             let o = h.caller("operator").unwrap();
-            let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+            let r = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
             r.ok().unwrap()["windows"][0]["window_id"]
                 .as_str()
                 .unwrap()
@@ -1110,7 +1110,7 @@ mod tests {
             let obs = h.caller("observer").unwrap();
             h.call(
                 &obs,
-                "shadow.submit",
+                "paseo.shadow.submit",
                 &json!({"window_id": w, "observations": [
                 {"observation_id": "f-1", "observed_at": NOW - 1_000,
                  "capture": {"run_id": "r", "ordinal": 1}, "kind": "fact",
@@ -1129,7 +1129,7 @@ mod tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "shadow.window.close",
+                "paseo.shadow.window.close",
                 &json!({"window_id": w, "operation_id": "x1", "reason": "done"}),
             )
         };
@@ -1206,7 +1206,7 @@ mod tests {
         h.clock.advance_monotonic(10);
         h.tick().unwrap();
         let o = h.caller("operator").unwrap();
-        let listed = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let listed = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         assert_eq!(
             listed.ok().unwrap()["windows"],
             json!([]),
@@ -1599,7 +1599,8 @@ mod tests {
     /// operations carry no request digest, and earlier deliveries no driver epoch.
     #[test]
     fn a_v5_database_migrates_to_v6_with_native_authority_records() {
-        use swarm_kernel_core::authority::{Authority, NativeMode};
+        use swarm_kernel_core::authority::Authority;
+        use swarm_kernel_core::ext_paseo::switch::NativeMode;
         use swarm_kernel_core::traits::{
             AuthorityStore, ControlStore, OperationKey, OutboxStore, PrincipalRef,
         };
@@ -1662,7 +1663,7 @@ mod tests {
         let op = store
             .operation(&OperationKey {
                 principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
+                method: "paseo.swarm.register",
                 operation_id: "r1".parse().unwrap(),
             })
             .unwrap()
@@ -1784,7 +1785,7 @@ mod tests {
         let op = store
             .operation(&OperationKey {
                 principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
+                method: "paseo.swarm.register",
                 operation_id: "r1".parse().unwrap(),
             })
             .unwrap()
@@ -1826,7 +1827,7 @@ mod tests {
         let op = store
             .operation(&OperationKey {
                 principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
+                method: "paseo.swarm.register",
                 operation_id: "r1".parse().unwrap(),
             })
             .unwrap()

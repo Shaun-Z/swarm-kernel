@@ -596,7 +596,7 @@ fn prepare(
     let args = steps::Args {
         home: home.to_path_buf(),
         swarm: swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?,
-        native_mode: swarm_kernel_core::authority::NativeMode::parse(native_mode)
+        native_mode: swarm_kernel_core::ext_paseo::switch::NativeMode::parse(native_mode)
             .ok_or("--native-mode is off or shadow")?,
         operation: operation_id
             .parse()

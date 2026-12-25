@@ -46,12 +46,12 @@ mod tests {
                     "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose"}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "plain": {"kind": "operator", "id": PLAIN, "scopes": [SWARM]},
-                "stranger": {"kind": "operator", "id": STRANGER, "scopes": [OTHER_SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "plain": {"kind": "operator", "id": PLAIN, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "stranger": {"kind": "operator", "id": STRANGER, "scopes": [OTHER_SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
-                "observer": {"kind": "observer", "id": OBS, "operator": PLAIN, "scopes": [SWARM]}},
+                "observer": {"kind": "observer", "id": OBS, "operator": PLAIN, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
             "passphrases": ["operator"],
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
@@ -275,7 +275,7 @@ mod tests {
                 "host": {"control_revision": 7, "worker_ref": "worker-1",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
             let mut f = fixture();
-            grant(&mut f, "swarm.mode.begin", &begin);
+            grant(&mut f, "paseo.swarm.mode.begin", &begin);
             let mut k = Kit::<S>::new(&f);
             if let Some(id) = committer {
                 let (swarm, who) = (k.h.swarm, PrincipalRef::Operator(id.parse().unwrap()));
@@ -288,20 +288,20 @@ mod tests {
                 &json!({"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
                     "operation_id": "op-attach"}),
             );
-            let begun = k.ok("operator", "swarm.mode.begin", &begin);
+            let begun = k.ok("operator", "paseo.swarm.mode.begin", &begin);
             let out = k.ok("plain", "member.terminate", &stop_all("op-x"));
             assert_eq!(out["terminated"][0]["member_id"], json!("kid"), "{out}");
             k.h.clock.advance(DRAIN.saturating_add(1));
             k.h.tick().unwrap();
             let done = k.ok(
                 "operator",
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 &json!({"transition_id": begun["transition_id"], "operation_id": "op-c"}),
             );
             assert_eq!(done["policy_revision"], json!(2), "{done}");
             let record = k.ok(
                 "plain",
-                "swarm.handback.get",
+                "paseo.swarm.handback.get",
                 &json!({"swarm_id": SWARM, "handback_id": done["handback_id"], "part": "policy"}),
             );
             let spawn = &record["policy"]["spawn_policy"];
@@ -309,13 +309,13 @@ mod tests {
 
             k.ok(
                 "plain",
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 &json!({"swarm_id": SWARM, "observer": OBS, "operation_id": "op-w",
                     "policy_revision": 2, "control_revision": 1, "mode_revision": 2,
                     "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                         "members_sandboxed": true}}),
             );
-            let windows = k.ok("plain", "shadow.windows", &json!({"swarm_id": SWARM}));
+            let windows = k.ok("plain", "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
             let window = &windows["windows"][0];
             assert_eq!(
                 window["baseline_trusted"],

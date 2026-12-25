@@ -60,7 +60,7 @@ mod tests {
                     {"member_id": "bob", "role_id": "plain"}],
                 "concurrency": {"pools": {}, "expiry_minutes": 30}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -283,7 +283,9 @@ mod tests {
             let mut c = Self(s);
             c.send(
                 json!({"id": 0, "method": "hello", "params": {"versions": [version],
-                "role": role, "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                "role": role,
+                "capabilities": if (role, version) == ("operator", "0.3") { &["ext.paseo"][..] } else { &[] },
+                "client_nonce": b64::encode(&[1; 32])}}),
             );
             let hello = c.read().unwrap();
             if hello.get("result").is_none() {
@@ -431,7 +433,7 @@ mod tests {
         let refused = Client::session(&k, 2).err().unwrap();
         assert_eq!(refused["error"]["code"], json!("busy"), "{refused}");
         let mut op = Client::operator(&k);
-        op.send(json!({"id": 2, "method": "swarm.mode.get", "params": {"swarm_id": SWARM}}));
+        op.send(json!({"id": 2, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}}));
         assert!(op.read().unwrap().get("result").is_some());
     }
 
@@ -455,7 +457,7 @@ mod tests {
         a.closed_within(Duration::from_secs(1));
         // b is still open: a request reaches it (and is refused by role, not by
         // authentication, until session methods exist).
-        b.send(json!({"id": 3, "method": "swarm.mode.get", "params": {"swarm_id": SWARM}}));
+        b.send(json!({"id": 3, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}}));
         let answer = b.read().unwrap();
         assert_ne!(
             answer["error"]["code"],
@@ -474,7 +476,7 @@ mod tests {
         let mut b = Client::session(&k, 2).unwrap();
         k.clock.advance(TTL - 1);
         std::thread::sleep(Duration::from_millis(300));
-        b.send(json!({"id": 3, "method": "swarm.mode.get", "params": {"swarm_id": SWARM}}));
+        b.send(json!({"id": 3, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}}));
         assert!(b.read().is_some(), "open just before expiry");
         k.clock.advance(1);
         let took = a.closed_within(Duration::from_secs(2));

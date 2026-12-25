@@ -5,13 +5,13 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 /// The first version with the table `used_members`.
 pub const USED_MEMBERS: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 19] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
+pub const MIGRATIONS: [&str; 20] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
 ];
 
 const V1: &str = r"
@@ -327,7 +327,7 @@ CREATE TABLE shadow_gaps (
 ///
 /// Also (P2-7): the window's operator-supplied `scope` (both columns NULL when not
 /// given),
-/// stage `codes` (`,code,…,` for the `shadow.stages` `code` filter; NULL on v3 rows,
+/// stage `codes` (`,code,…,` for the `paseo.shadow.stages` `code` filter; NULL on v3 rows,
 /// which that filter then never matches), the capture points of Workspace-scope
 /// placement changes, and an index for the `attempt_id` filter.
 const V4: &str = r"
@@ -807,7 +807,7 @@ ALTER TABLE deliveries ADD COLUMN lease_session_epoch INTEGER;
 ";
 
 /// H1-3 (SPEC §15.5): how each Swarm came to exist. Every Swarm before this version
-/// was made by `swarm.register`, so the default is exact. A Swarm made by
+/// was made by `paseo.swarm.register`, so the default is exact. A Swarm made by
 /// `swarm.create` records its title and its opaque placement; both stay NULL for a
 /// registered one.
 const V16: &str = r"
@@ -1061,3 +1061,13 @@ CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
     WHERE consumed_at IS NULL;
 "
 );
+
+/// H1-6: the methods of the migration extension have new names (SPEC §15.12). A repeat of an
+/// operation finds its result under the new one. The other methods of the extension store no
+/// operation. A row that would meet another one stays, and the start reports its name.
+const V20: &str = r"
+UPDATE OR IGNORE operations NOT INDEXED SET method = 'paseo.' || method
+WHERE method IN ('swarm.register', 'swarm.mode.begin', 'swarm.mode.settle', 'swarm.mode.commit',
+    'swarm.mode.abort', 'shadow.window.open', 'shadow.window.close', 'shadow.window.discard',
+    'placement.change');
+";

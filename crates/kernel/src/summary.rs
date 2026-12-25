@@ -12,36 +12,42 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::authority::{AuthorityRecord, Placement, SwarmOrigin};
+use swarm_kernel_core::authority::{AuthorityRecord, SwarmOrigin};
 use swarm_kernel_core::binding::intent_may_have_run;
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::delivery::DeliveryState;
+use swarm_kernel_core::ext_paseo::READ_METHODS;
+use swarm_kernel_core::ext_paseo::shadow::{WindowRecord, WindowState};
+use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{MemberId, SwarmId, WindowId};
 use swarm_kernel_core::lineage::{
     Intent, IntentKind, IntentState, LaunchDigests, Proposal, ProposalState, SpawnPolicy,
 };
-use swarm_kernel_core::operator::{GrantKind, READ_METHODS};
+use swarm_kernel_core::operator::GrantKind;
 use swarm_kernel_core::policy::{Grant, IMPLIED_BY_OMITTED, Member, Policy, PolicyFormat};
-use swarm_kernel_core::shadow::{WindowRecord, WindowState};
 use swarm_kernel_core::traits::{AuthorityStore, ControlStore, SessionRecord};
-use swarm_kernel_proto::authority::{
-    BarrierWire, HostWire, PlacementWire, RegistrationWire, SwarmModeBeginParams,
-};
 use swarm_kernel_proto::credential::{
     OpenCredential, SessionCredentialIssueParams, SessionOpenParams,
 };
 use swarm_kernel_proto::envelope::{self, Params};
-use swarm_kernel_proto::lifecycle::{
-    self, IntentResolveParams, MemberApproveParams, PlacementChangeParams, PlanAction,
-    PlanEntryWire, PublicationWire, RebindEntryWire, WorkspaceWire,
+use swarm_kernel_proto::ext_paseo::ExtParams;
+use swarm_kernel_proto::ext_paseo::plan::{
+    PlacementChangeParams, PublicationWire, RebindEntryWire, WorkspaceWire,
 };
-use swarm_kernel_proto::shadow::{
+use swarm_kernel_proto::ext_paseo::register::SwarmRegisterParams;
+use swarm_kernel_proto::ext_paseo::shadow::{
     ShadowWindowCloseParams, ShadowWindowDiscardParams, ShadowWindowOpenParams, Trust, WindowScope,
+};
+use swarm_kernel_proto::ext_paseo::switch::{
+    BarrierWire, HostWire, PlacementWire, RegistrationWire, SwarmModeBeginParams,
+};
+use swarm_kernel_proto::lifecycle::{
+    self, IntentResolveParams, MemberApproveParams, PlanAction, PlanEntryWire,
 };
 use swarm_kernel_proto::text::{Digest, Uint53};
 use swarm_kernel_proto::wire::{
     self, CreateRegistrationWire, DeliveryResolveParams, GrantWire, PolicyCommitParams, SessionRef,
-    SwarmCreateParams, SwarmRegisterParams, grant_to_core,
+    SwarmCreateParams, grant_to_core,
 };
 use swarm_kernel_server::approval::{Adopted, Facts, RightsBefore};
 use swarm_kernel_server::{Openable, Service, Store};
@@ -294,16 +300,18 @@ fn body<S: Store>(
     let store = service.store();
     Ok(match params {
         Params::SwarmCreate(p) => create_lines(*p)?.into(),
-        Params::SwarmRegister(p) => register_lines(store, p)?.into(),
+        Params::Extension(ExtParams::SwarmRegister(p)) => register_lines(store, p)?.into(),
+        Params::Extension(ExtParams::PlacementChange(p)) => placement_lines(store, *p)?.into(),
+        Params::Extension(ExtParams::ShadowWindowOpen(p)) => window_open_lines(store, p)?.into(),
+        Params::Extension(ExtParams::ShadowWindowClose(p)) => window_close_lines(store, p)?.into(),
+        Params::Extension(ExtParams::ShadowWindowDiscard(p)) => {
+            window_discard_lines(store, p)?.into()
+        }
+        Params::Extension(ExtParams::SwarmModeBegin(p)) => begin_lines(store, *p)?.into(),
         Params::PolicyCommit(p) => return commit_lines(service, *p, facts),
         Params::MemberApprove(p) => approve_lines(service, p)?.into(),
         Params::IntentResolve(p) => intent_lines(service, p)?.into(),
         Params::DeliveryResolve(p) => delivery_lines(store, p)?.into(),
-        Params::PlacementChange(p) => placement_lines(store, *p)?.into(),
-        Params::ShadowWindowOpen(p) => window_open_lines(store, p)?.into(),
-        Params::ShadowWindowClose(p) => window_close_lines(store, p)?.into(),
-        Params::ShadowWindowDiscard(p) => window_discard_lines(store, p)?.into(),
-        Params::SwarmModeBegin(p) => begin_lines(store, *p)?.into(),
         Params::SessionOpen(p) => open_lines(service, *p)?.into(),
         Params::SessionCredentialIssue(p) => issue_lines(store, *p)?.into(),
         _ => {

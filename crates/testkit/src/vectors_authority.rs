@@ -147,19 +147,22 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{
-    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, CreatedRegistration,
-    HandbackPart as StorePart, NativeMode, Placement, Registration, SwarmOrigin, TransitionPhase,
-    TransitionRecord,
+    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
 };
 use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ext_paseo::switch::{
+    HandbackPart as StorePart, NativeMode, Placement, Registration, TransitionPhase,
+    TransitionRecord,
+};
 use swarm_kernel_core::ids::{
     BindingKind, CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
 };
 use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
-use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
+use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
-use swarm_kernel_proto::handback::DOWNGRADE_METHOD;
+use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
+use swarm_kernel_proto::ext_paseo::switch::RegistrationWire;
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::Digest;
 use swarm_kernel_server::caller::ConnectionId;
@@ -1437,7 +1440,7 @@ fn forget_message_numbers<S: FixtureStore>(h: &mut Harness<S>) -> R {
         };
         let header = items(StorePart::Header)?.pop().ok_or("no header")?;
         let header = without(&header, "last_origin_seq")?;
-        let digest = swarm_kernel_proto::handback::handback_digest(
+        let digest = swarm_kernel_proto::ext_paseo::handback::handback_digest(
             &header,
             &items(StorePart::Policy)?.pop().ok_or("no policy")?,
             items(StorePart::Lineage)?.iter().map(Vec::as_slice),

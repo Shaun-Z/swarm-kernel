@@ -91,7 +91,7 @@ mod tests {
                 "grants": [{"capability": "team.message", "scope": ["bob"]}],
                 "state": "active", "admitted_at_ms": NOW}],
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },

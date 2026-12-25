@@ -2,7 +2,8 @@
 //! `adopt_record`). Output only: no request file, no wire method and no stored copy.
 
 use serde::Serialize;
-use swarm_kernel_core::authority::{Authority, TransitionPhase};
+use swarm_kernel_core::authority::Authority;
+use swarm_kernel_core::ext_paseo::switch::TransitionPhase;
 use swarm_kernel_core::ids::{OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::traits::PrincipalRef;
 
@@ -42,6 +43,6 @@ pub struct ClosedTransition {
     pub transition_id: Str<TransitionId>,
     pub to: Str<Authority>,
     pub phase: Str<TransitionPhase>,
-    /// The `operation_id` of the `swarm.mode.begin` that opened it.
+    /// The `operation_id` of the `paseo.swarm.mode.begin` that opened it.
     pub operation_id: Str<OperationId>,
 }

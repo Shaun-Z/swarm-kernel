@@ -671,31 +671,6 @@
       ]
     },
 
-    "swarm.register.params": {
-      "type": "object",
-      "properties": {
-        "locator": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/locator" },
-        "team_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id" },
-        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" },
-        "registration": {
-          "x-since": "0.3",
-          "description": "Optional non-secret registration refs, recorded and never interpreted (SPEC §14.2).",
-          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/registration"
-        }
-      },
-      "required": ["locator", "team_id", "operation_id"],
-      "additionalProperties": false
-    },
-    "swarm.register.result": {
-      "type": "object",
-      "properties": {
-        "project_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id" },
-        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
-        "created": { "type": "boolean" }
-      },
-      "required": ["project_id", "swarm_id", "created"],
-      "additionalProperties": false
-    },
 
     "policy.commit.params": {
       "type": "object",

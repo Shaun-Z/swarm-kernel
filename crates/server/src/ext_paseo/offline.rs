@@ -12,18 +12,18 @@
 //! names the offline `operation_id` and `offline: true`.
 
 use serde_json::{Value, json};
-use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, HandbackMeta, HandbackPart as StorePart,
-    HandbackRecord, ModeChange, OfflineDowngrade, OwnCounter, Revisions, SwitchStep, SwitchWrite,
-    TransitionPhase, TransitionRecord,
-};
+use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord};
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::{
+    HandbackMeta, HandbackPart as StorePart, HandbackRecord, ModeChange, OfflineDowngrade,
+    OwnCounter, Revisions, SwitchStep, SwitchWrite, TransitionPhase, TransitionRecord,
+};
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{MAX_LINEAGE_GRANTS_BYTES, ProposalState, SettlementReason};
 use swarm_kernel_core::traits::{
     OperationKey, OperationRecord, PolicyRecord, PrincipalRef, SwarmRecord,
 };
-use swarm_kernel_proto::handback::{
+use swarm_kernel_proto::ext_paseo::handback::{
     DOWNGRADE_METHOD, DowngradeRequest, HandbackConsumedWire, HandbackDeliveryWire,
     HandbackHeaderWire, HandbackIntentWire, HandbackRecordOutput, HandbackRecordWire,
     HandbackRevisions, LineageRecordWire, MAX_HANDBACK_DELIVERIES, MAX_OPEN_INTENTS,
@@ -275,7 +275,7 @@ impl<S: Store> Service<S> {
             )));
         }
         // Lineage rows above the grants cap exist only in unreleased stores; the
-        // hand-back could not carry them (as `swarm.mode.begin`, ruling #1438).
+        // hand-back could not carry them (as `paseo.swarm.mode.begin`, ruling #1438).
         for m in self.handback_lineage(swarm, live, &intents)? {
             if m.grants_json
                 .as_ref()
@@ -438,7 +438,7 @@ impl<S: Store> Service<S> {
                 "swarm.mode.abort",
                 format!(
                     "transition {t} phase draining_out by {by} reason {} offline true",
-                    swarm_kernel_core::authority::OFFLINE_ABORT_REASON
+                    swarm_kernel_core::ext_paseo::switch::OFFLINE_ABORT_REASON
                 ),
             ));
         }
@@ -604,7 +604,7 @@ impl<S: Store> Service<S> {
         Ok(items)
     }
 
-    /// `swarm show --swarm <id>` (SPEC §12.5): the `swarm.mode.get` and `policy.get`
+    /// `swarm show --swarm <id>` (SPEC §12.5): the `paseo.swarm.mode.get` and `policy.get`
     /// results of any Swarm in the ledger. The caller's store gives one snapshot. Writes
     /// nothing.
     pub fn swarm_show(&self, swarm: &SwarmId) -> Result<SwarmShowOutput, KernelError> {
@@ -663,7 +663,7 @@ impl<S: Store> Service<S> {
                 })
             })
             .transpose()?;
-        // The header as `swarm.handback.get` serves it: with its digest and
+        // The header as `paseo.swarm.handback.get` serves it: with its digest and
         // consumption state, which the stored canonical form leaves out.
         let item = "handback item";
         let mut header = complete(self.decoded(swarm, item, stored_header(&header))?)?;
@@ -687,10 +687,10 @@ impl<S: Store> Service<S> {
         })
     }
 
-    /// `swarm receipt consume` (SPEC §12.5, §14.10): the `swarm.handback.consume`
+    /// `swarm receipt consume` (SPEC §12.5, §14.10): the `paseo.swarm.handback.consume`
     /// transaction for the reserved consumer [`LOCAL_CLI_CONSUMER`], after checking
     /// that record `id` belongs to `swarm` and to the downgrade `operation_id` (the
-    /// offline `operation_id`, or the `swarm.mode.begin` `operation_id` of an online
+    /// offline `operation_id`, or the `paseo.swarm.mode.begin` `operation_id` of an online
     /// transition; ruling #1504 item 9). Returns the consumed record.
     pub fn handback_consume_local(
         &mut self,

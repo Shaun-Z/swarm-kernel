@@ -19,8 +19,6 @@ pub mod strict;
 pub mod text;
 pub mod wire;
 
-pub use ext_paseo::{handback, shadow};
-
 /// Protocol versions this implementation supports.
 pub const SUPPORTED_VERSIONS: [handshake::Version; 3] = [
     handshake::Version::V0_1,

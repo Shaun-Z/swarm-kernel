@@ -101,7 +101,7 @@ mod tests {
                 "depth": 1, "state": "active", "activated_epoch": 1, "grants": grants}],
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER],
-                    "capabilities": ["availability"]},
+                    "capabilities": ["availability", "ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM, OTHER],
                     "capabilities": ["ack", "lifecycle", "availability"]},
                 "driver_old": {"kind": "driver", "id": DRV, "scopes": [SWARM, OTHER],
@@ -850,16 +850,16 @@ mod tests {
     #[test]
     fn a_switch_to_native_ends_every_record() {
         for commits in [true, false] {
-            let mut f = granted(fixture(), "swarm.mode.begin", &begin());
+            let mut f = granted(fixture(), "paseo.swarm.mode.begin", &begin());
             f["principals"]["driver_a"]["operator"] = json!(OP);
             let end = if commits {
-                "swarm.mode.commit"
+                "paseo.swarm.mode.commit"
             } else {
-                "swarm.mode.abort"
+                "paseo.swarm.mode.abort"
             };
             let mut steps = vec![
                 attach(),
-                json!({"name": "b", "caller": "operator", "method": "swarm.mode.begin",
+                json!({"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin",
                     "params": begin()}),
                 out("draining", ALICE, "turn-1", None),
                 out("second", BOB, "turn-1", Some(0)),
@@ -1568,7 +1568,7 @@ mod tests {
     fn a_release_is_checked_in_order() {
         let mut f = with(fixture(), "availability", waiting());
         f["principals"]["viewer"] = json!({"kind": "operator",
-            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         f["authority"][FOREIGN] = json!({"authority": "kernel", "native_mode": "off",
             "mode_revision": 1});
         let elsewhere = |name: &str, caller: &str, swarm: &str, op: &str| {
@@ -1654,7 +1654,7 @@ mod tests {
     fn the_status_shows_who_is_out() {
         let mut f = fixture();
         f["principals"]["viewer"] = json!({"kind": "operator",
-            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -1817,7 +1817,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut f = granted(fixture(), "swarm.mode.begin", &begin());
+            let mut f = granted(fixture(), "paseo.swarm.mode.begin", &begin());
             f["principals"]["driver_a"]["operator"] = json!(OP);
             f["availability"] = json!({"alice": {"state": alice}});
             if !bob.is_empty() {
@@ -1847,9 +1847,9 @@ mod tests {
             run(
                 json!({"fixture": f, "steps": [
                     attach(),
-                    {"name": "b", "caller": "operator", "method": "swarm.mode.begin",
+                    {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin",
                         "params": begin()},
-                    {"name": "end", "caller": "operator", "method": "swarm.mode.commit",
+                    {"name": "end", "caller": "operator", "method": "paseo.swarm.mode.commit",
                         "params": {"operation_id": "op-end",
                             "use_results": {"transition_id": "b.transition_id"}}}
                 ]}),

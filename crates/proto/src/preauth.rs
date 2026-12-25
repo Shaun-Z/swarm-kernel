@@ -5,6 +5,7 @@
 //! the connection; schema violations in `hello` or `auth` are `protocol_error`. The
 //! handshake deadline and the unauthenticated-connection cap belong to the transport.
 
+use crate::ext_paseo::serves_extension;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
 use swarm_kernel_core::traits::RandomSource;
@@ -53,7 +54,7 @@ pub struct Authenticated {
     /// The negotiated, proof-bound protocol version (SPEC §5, §13.1).
     pub version: Version,
     pub auth: AuthResult,
-    /// Driver capabilities the kernel accepted (empty for operators).
+    /// The capabilities the kernel accepted.
     pub capabilities: Vec<Str<CapabilityName>>,
     pub max_frame: u32,
 }
@@ -177,11 +178,20 @@ impl PreAuth {
                 .collect();
             return close(Some(id), &KernelError::UnsupportedVersion { supported });
         };
+        let capabilities = negotiate_capabilities(hello.role, version, &hello.capabilities);
+        // Observers belong to the extension (SPEC §15.12). The refusal comes before any
+        // token, so it says nothing about one. In 0.1 the role is reserved (SPEC §5) and
+        // its `auth` is refused.
+        if hello.role == ClientRole::Observer
+            && version >= Version::V0_2
+            && !serves_extension(&capabilities)
+        {
+            return close(Some(id), &KernelError::Forbidden);
+        }
         let mut nonce = [0u8; 32];
         if random.fill(&mut nonce).is_err() {
             return close(Some(id), &KernelError::Internal);
         }
-        let capabilities = negotiate_capabilities(hello.role, version, &hello.capabilities);
         let mut result = HelloResult {
             version: Str(version),
             kernel_instance_id: Str(self.kernel.instance),
@@ -229,7 +239,7 @@ impl PreAuth {
         let expected = match role {
             ClientRole::Operator => PrincipalKind::Operator,
             ClientRole::Driver => PrincipalKind::Driver,
-            // Defined from 0.2 (SPEC §13.1); reserved in a 0.1 session.
+            // Reserved in a 0.1 session (SPEC §5).
             ClientRole::Observer if version >= Version::V0_2 => PrincipalKind::Observer,
             // A session credential (SPEC §15.3), served from 0.3 until H1-7
             // negotiates 0.4 (Lead #330 Q1).
@@ -299,8 +309,12 @@ mod tests {
     }
 
     fn kernel() -> PreAuth {
+        kernel_of(vec![Version::V0_1])
+    }
+
+    fn kernel_of(versions: Vec<Version>) -> PreAuth {
         PreAuth::new(KernelHello {
-            versions: vec![Version::V0_1],
+            versions,
             instance: KernelInstanceId::from_u128(5),
             node: NodeId::from_u128(6),
             max_frame: MAX_FRAME,
@@ -422,6 +436,50 @@ mod tests {
             PreAuthStep::Close { reply: None },
             "closed stays closed"
         );
+    }
+
+    /// SPEC §15.1, §15.12: who gets the echo, and that an observer needs it. It is refused
+    /// before `auth`, so the answer says nothing about a token. In 0.1 the role is reserved.
+    #[test]
+    fn the_extension_echo_and_the_observer() {
+        for version in ["0.1", "0.2", "0.3"] {
+            for role in ["operator", "driver", "observer", "session"] {
+                for asked in [true, false] {
+                    let case = format!("{role} {version} asked {asked}");
+                    let mut k = kernel_of(vec![Version::V0_1, Version::V0_2, Version::V0_3]);
+                    let mut h = hello(role);
+                    h["params"]["versions"] = json!([version]);
+                    h["params"]["capabilities"] = match asked {
+                        true => json!(["ext.paseo"]),
+                        false => json!([]),
+                    };
+                    let step = send(&mut k, h);
+                    let given = asked && version == "0.3" && role != "session";
+                    if role == "observer" && version != "0.1" && !given {
+                        assert_eq!(error_code(&step).as_deref(), Some("forbidden"), "{case}");
+                        // Closed: a token that follows is not looked at.
+                        for token in ["MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM", "x"] {
+                            let auth = json!({"id":2,"method":"auth","params":{"token":token}});
+                            assert_eq!(
+                                send(&mut k, auth),
+                                PreAuthStep::Close { reply: None },
+                                "{case}"
+                            );
+                        }
+                        continue;
+                    }
+                    let PreAuthStep::Continue { reply } = step else {
+                        panic!("{case}: {step:?}")
+                    };
+                    let reply: Value = serde_json::from_slice(&reply).unwrap();
+                    let echoed = &reply["result"]["capabilities"];
+                    let echo = echoed
+                        .as_array()
+                        .is_some_and(|c| c.contains(&json!("ext.paseo")));
+                    assert_eq!(echo, given, "{case}: {reply}");
+                }
+            }
+        }
     }
 
     #[test]

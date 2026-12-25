@@ -1,6 +1,6 @@
-//! The online downgrade (SPEC §14.9–§14.10): `swarm.mode.begin` and
-//! `swarm.mode.commit` with `to: native`, and the hand-back record they leave
-//! (`swarm.handback.get`, `swarm.handback.consume`).
+//! The online downgrade (SPEC §14.9–§14.10): `paseo.swarm.mode.begin` and
+//! `paseo.swarm.mode.commit` with `to: native`, and the hand-back record they leave
+//! (`paseo.swarm.handback.get`, `paseo.swarm.handback.consume`).
 //!
 //! Begin freezes the Swarm's non-terminal deliveries and intents as the manifest
 //! (phase `draining_out`): admission closes, pending proposals are superseded and the
@@ -12,15 +12,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::{
-    Authority, AuthorityRecord, HandbackConsume, HandbackConsumption, HandbackMeta,
-    HandbackPart as StorePart, HandbackRecord, ManifestItem, ModeChange, OwnCounter, Revisions,
-    SettlementKind, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
-    TransitionRecord,
-};
+use swarm_kernel_core::authority::{Authority, AuthorityRecord};
 use swarm_kernel_core::availability::{AvailableCause, OutageState};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::{
+    HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart as StorePart, HandbackRecord,
+    ManifestItem, ModeChange, OwnCounter, Revisions, SettlementKind, SwitchCommit, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+};
 use swarm_kernel_core::ids::{
     DeliveryId, HandbackId, IntentId, MemberId, OperatorId, SwarmId, TransitionId,
 };
@@ -29,17 +29,17 @@ use swarm_kernel_core::lineage::{
     ProposalState, SettlementReason,
 };
 use swarm_kernel_core::traits::{DeliveryRecord, DrainAtStart, OperationKey, PrincipalRef, WallMs};
-use swarm_kernel_proto::authority::{
-    SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
-    SwarmModeCommitResult, manifest_digest,
-};
-use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::handback::{
+use swarm_kernel_proto::ext_paseo::ExtMethod;
+use swarm_kernel_proto::ext_paseo::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
     HandbackIntentWire, HandbackPart, HandbackRevisions, LineageRecordWire,
     MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE, MAX_OPEN_INTENTS,
     SwarmHandbackConsumeParams, SwarmHandbackConsumeResult, SwarmHandbackGetParams,
     SwarmHandbackGetResult, handback_digest, item_canonical,
+};
+use swarm_kernel_proto::ext_paseo::switch::{
+    SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
+    SwarmModeCommitResult, manifest_digest,
 };
 use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
@@ -202,7 +202,7 @@ impl Place {
 }
 
 /// Where a stored header belongs, and its revisions, checked like [`stored_header`] but
-/// also for a record without `last_origin_seq`, which `swarm.mode.get` still has to name.
+/// also for a record without `last_origin_seq`, which `paseo.swarm.mode.get` still has to name.
 pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), Unreadable> {
     let mut object = header_object(bytes)?;
     // Only for the check: the header and this value are dropped here.
@@ -239,7 +239,7 @@ pub(super) struct Settled {
 }
 
 impl<S: Store> Service<S> {
-    /// `swarm.mode.begin` with `to: native` (SPEC §14.9), after the shared checks:
+    /// `paseo.swarm.mode.begin` with `to: native` (SPEC §14.9), after the shared checks:
     /// freezes the manifest and opens the `draining_out` transition.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_native(
@@ -458,7 +458,7 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// `swarm.mode.commit` with `to: native` (SPEC §14.9–§14.10), after replay and the
+    /// `paseo.swarm.mode.commit` with `to: native` (SPEC §14.9–§14.10), after replay and the
     /// closed-transition check.
     pub(crate) fn commit_native(
         &mut self,
@@ -510,7 +510,7 @@ impl<S: Store> Service<S> {
         let manifest = self.store.manifest(&detail.record.transition_id)?;
         let answer = self.store.operation(&OperationKey {
             principal: PrincipalRef::Operator(detail.principal),
-            method: Method::SwarmModeBegin.as_str(),
+            method: ExtMethod::SwarmModeBegin.as_str(),
             operation_id: detail.record.operation_id.clone(),
         })?;
         let begun = DrainAtStart {
@@ -1015,7 +1015,7 @@ impl<S: Store> Service<S> {
             .ok_or_else(|| self.missing("handback item"))
     }
 
-    /// `swarm.handback.get` (SPEC §14.10; operator, not gated): one part per page,
+    /// `paseo.swarm.handback.get` (SPEC §14.10; operator, not gated): one part per page,
     /// read from the item rows (Lead ruling #1438).
     pub(crate) fn swarm_handback_get(
         &mut self,
@@ -1183,7 +1183,7 @@ impl<S: Store> Service<S> {
     }
 
     /// Marks the Swarms with an open drain whose manifest is not the one that the answer to
-    /// `swarm.mode.begin` names (SPEC §15.11): the commit would not wait for an item that
+    /// `paseo.swarm.mode.begin` names (SPEC §15.11): the commit would not wait for an item that
     /// is still open.
     pub(crate) fn check_manifests(&mut self) {
         match self.store.drains_at_start() {
@@ -1203,7 +1203,7 @@ impl<S: Store> Service<S> {
 
     /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
     /// of (SPEC §15.11), or whose row says another place than its header: then both Swarms.
-    /// `swarm.handback.get` shows the items without another comparison, so a check that
+    /// `paseo.swarm.handback.get` shows the items without another comparison, so a check that
     /// fails is an error of the start.
     pub(crate) fn check_handbacks(&mut self) -> Result<(), KernelError> {
         let checked = self
@@ -1255,7 +1255,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The single-use consumption of record `h` by `consumer` (SPEC §14.10), shared by
-    /// `swarm.handback.consume` and `swarm receipt consume` (`principal` is
+    /// `paseo.swarm.handback.consume` and `swarm receipt consume` (`principal` is
     /// `local:cli` there). Idempotency is keyed on `consumer` alone (Lead ruling #1504
     /// item 10): the same one gets the stored consumption back and nothing is
     /// written; another gets `already_consumed`; a different digest
@@ -1306,7 +1306,7 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// `swarm.handback.consume` (SPEC §14.10; operator, not gated): single use. The
+    /// `paseo.swarm.handback.consume` (SPEC §14.10; operator, not gated): single use. The
     /// first consumer wins; the same `consumer_operation_id` replays the stored result;
     /// another gets `already_consumed`; a different digest `digest_differs`.
     pub(crate) fn swarm_handback_consume(

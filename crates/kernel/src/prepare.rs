@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::authority::NativeMode;
+use swarm_kernel_core::ext_paseo::switch::NativeMode;
 use swarm_kernel_core::ids::{OperationId, SwarmId};
-use swarm_kernel_proto::handback::{DOWNGRADE_METHOD, DowngradeRequest};
+use swarm_kernel_proto::ext_paseo::handback::{DOWNGRADE_METHOD, DowngradeRequest};
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 use swarm_kernel_server::{OfflineCheck, OfflineState, OfflineView, Service, Store};
 

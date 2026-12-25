@@ -54,11 +54,11 @@ mod tests {
                     {"member_id": "alice", "role_id": "plain", "provider": "codex"}],
                 "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
                 "observer": {"kind": "observer", "id": WATCHER, "scopes": [SWARM],
-                    "operator": OP}},
+                    "operator": OP, "capabilities": ["ext.paseo"]}},
             "authority": {SWARM: {"authority": authority, "native_mode": native_mode,
                 "mode_revision": u8::from(authority == "kernel")}},
             "sessions": [session(LEAD, "lead"), session(ALICE, "alice"), session(KID, "kid")],
@@ -854,7 +854,7 @@ mod tests {
                 "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                     "members_sandboxed": true}});
-            let r = call(&mut h, "operator", "shadow.window.open", &open);
+            let r = call(&mut h, "operator", "paseo.shadow.window.open", &open);
             assert!(r.ok().is_some(), "{r:?}");
             let sql = "INSERT INTO shadow_aggregates
                 SELECT window_id, 'spawn', 'submit', 'mismatch', '', 1 FROM shadow_windows";
@@ -865,7 +865,7 @@ mod tests {
         };
         let report = |h: &mut H| {
             let p = json!({"swarm_id": SWARM});
-            let r = call(h, "operator", "shadow.report", &p);
+            let r = call(h, "operator", "paseo.shadow.report", &p);
             r.code().map(str::to_owned)
         };
         for sound in [

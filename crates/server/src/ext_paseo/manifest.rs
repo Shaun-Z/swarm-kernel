@@ -1,20 +1,21 @@
-//! `swarm.mode.manifest` (SPEC §14.9, P3-17; design note
+//! `paseo.swarm.mode.manifest` (SPEC §14.9, P3-17; design note
 //! `docs/phase3-manifest-read.md`): one bounded, principal-bound page of an open
 //! transition's frozen manifest (`to: native`) or of the settlements a `to: kernel`
 //! host recorded. Read-only; reads only existing rows.
 
-use swarm_kernel_core::authority::{Authority, SettlementKind, TransitionPhase};
+use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::switch::{SettlementKind, TransitionPhase};
 use swarm_kernel_core::ids::{DeliveryId, IntentId};
 use swarm_kernel_core::lineage::IntentState;
 use swarm_kernel_core::traits::{OperationKey, PrincipalRef};
-use swarm_kernel_proto::authority::{
+use swarm_kernel_proto::ext_paseo::ExtMethod;
+use swarm_kernel_proto::ext_paseo::switch::{
     ItemStateWire, ManifestEntryWire, ManifestItemsWire, RecordedSettlementWire,
     SwarmModeBeginResult, SwarmModeManifestParams, SwarmModeManifestResult,
 };
-use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::shadow::OpaqueRef;
+use swarm_kernel_proto::text::OpaqueRef;
 use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::StateWire;
 
@@ -51,7 +52,7 @@ fn begin_state(kind: SettlementKind, text: &str) -> Result<ItemStateWire, Unread
 }
 
 impl<S: Store> Service<S> {
-    /// SPEC §14.9 `swarm.mode.manifest` (operator; not gated). Reads, per page: the
+    /// SPEC §14.9 `paseo.swarm.mode.manifest` (operator; not gated). Reads, per page: the
     /// transition and its begin result (two point reads), at most `limit` rows of
     /// the manifest or settlement range on its primary key, and for `to: native`
     /// one delivery or intent point read per item; `to: kernel` also counts its
@@ -82,7 +83,7 @@ impl<S: Store> Service<S> {
         // Begin's digest and count, from its stored result: never recomputed.
         let key = OperationKey {
             principal: PrincipalRef::Operator(detail.principal),
-            method: Method::SwarmModeBegin.as_str(),
+            method: ExtMethod::SwarmModeBegin.as_str(),
             operation_id: detail.record.operation_id.clone(),
         };
         let begin_op = self
@@ -229,7 +230,7 @@ impl<S: Store> Service<S> {
     fn manifest_entry(
         &self,
         swarm: &SwarmId,
-        m: &swarm_kernel_core::authority::ManifestItem,
+        m: &swarm_kernel_core::ext_paseo::switch::ManifestItem,
     ) -> Result<ManifestEntryWire, KernelError> {
         let state_at_begin = self.decoded(swarm, "manifest item", begin_state(m.kind, &m.state))?;
         let (state, outcome_unknown, reason) = match m.kind {
