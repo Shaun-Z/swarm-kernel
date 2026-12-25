@@ -32,6 +32,7 @@ mod tests {
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const DRV2: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
     const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
     const MEMBERS: [&str; 4] = ["lead", "alice", "bob", "rob"];
 
@@ -452,6 +453,16 @@ mod tests {
 
         /// `import`: the generated members that the switch takes over.
         fn begin_kernel_with(&mut self, last_native_seq: u64, import: &[&str]) -> Value {
+            self.begin_kernel_for(last_native_seq, import, DRV)
+        }
+
+        /// `driver`: who gets the members.
+        fn begin_kernel_for(
+            &mut self,
+            last_native_seq: u64,
+            import: &[&str],
+            driver: &str,
+        ) -> Value {
             let now = self.ext("policy.get", &json!({"swarm_id": SWARM}))["policy"].clone();
             let mut now = now;
             let members = now["members"].as_array_mut().unwrap();
@@ -462,7 +473,7 @@ mod tests {
                 "manifest_count": 0, "placement": {"project_ref": "p", "workspace_ref": "w"},
                 "import": import, "parentless_generated": [],
                 "resulting_policy_digest": wire.digest().unwrap().as_str(),
-                "confirmed_differences": [], "drivers": [DRV],
+                "confirmed_differences": [], "drivers": [driver],
                 "last_native_seq": last_native_seq}))
         }
 
@@ -492,10 +503,14 @@ mod tests {
         }
 
         fn commit_binding(&mut self, id: &Value, members: &[&str]) {
+            self.commit_binding_for(id, members, DRV);
+        }
+
+        fn commit_binding_for(&mut self, id: &Value, members: &[&str], driver: &str) {
             let bindings: Vec<Value> = members
                 .iter()
                 .map(|m| {
-                    json!({"member_id": m, "driver_id": DRV,
+                    json!({"member_id": m, "driver_id": driver,
                         "binding": {"kind": "paseo", "agent_id": m}})
                 })
                 .collect();
@@ -1460,10 +1475,14 @@ mod tests {
 
     /// The hidden `rebind` of `rob` is done, by `who`.
     fn moved_by<S: FixtureStore>(w: &mut World<S>, who: &str) {
+        moved_to(w, who, "rob");
+    }
+
+    fn moved_to<S: FixtureStore>(w: &mut World<S>, who: &str, member: &str) {
         w.echo = true;
         let all = w.done(who, "driver.intents", &json!({"swarm_id": ON}));
         assert_eq!(all["intents"][0]["kind"], "rebind", "{all}");
-        let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+        let p = json!({"swarm_id": ON, "member_id": member, "operation_id": "op-bind",
             "intent_id": all["intents"][0]["intent_id"],
             "binding": {"kind": "paseo", "agent_id": "new"}});
         w.done(who, "session.bind", &p);
@@ -1478,7 +1497,7 @@ mod tests {
         };
         let principals = json!({"operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
                 "capabilities": ["ext.paseo", "availability"]},
-            "driver": driver(DRV), "driver2": driver("drv_2123456789ABCDEFGHJKMNPQRS")});
+            "driver": driver(DRV), "driver2": driver(DRV2)});
         let mut w = World::<S>::seeded_with(intents, &json!({"principals": principals}));
         w.echo = true;
         w.attach(1);
@@ -1570,7 +1589,6 @@ mod tests {
             assert_eq!(r["error"]["code"], "not_found", "{who}: {r}");
             w.done(owner, "session.end", &end);
         }
-        used(set, "not_found", "session.end");
         // A `reset` that had started ends too, and its driver cleans up.
         let ran = json!({"state": "uncertain", "lease_epoch": 1, "driver_id": DRV});
         let mut w = World::<S>::seeded(&[intent("core", "reset", "rob", ran)]);
@@ -1607,6 +1625,140 @@ mod tests {
         let hidden = w.call("driver", "session.bind", &bind("move", "op-1"));
         let never = w.call("driver", "session.bind", &bind("never", "op-2"));
         assert_eq!((reason(&hidden), &hidden), ("intent_stale", &never));
+    }
+
+    /// Another driver than before owns the session of a member, after a hidden `rebind` that it
+    /// completed or a switch whose commit named it. The former one acts for it no more.
+    fn of_another_driver<S: FixtureStore>(set: &mut Used) {
+        for (way, member) in [
+            ("move", "rob"),
+            ("move", "lead"),
+            ("switch", "rob"),
+            ("switch", "lead"),
+        ] {
+            for owner in ["nobody", "driver", "driver2"] {
+                let intents: &[Value] = if way == "move" {
+                    &[intent(
+                        "move",
+                        "rebind",
+                        member,
+                        json!({"replay_key": "rk-hidden-move"}),
+                    )]
+                } else {
+                    &[]
+                };
+                let mut w = with_two_drivers::<S>(intents);
+                let sent = w.send("bob", member, "m1")["message_id"].clone();
+                let p = json!({"swarm_id": ON, "session": w.session(member),
+                    "operation_id": "op-cred"});
+                let own = w.done("operator", "session.credential.issue", &p);
+                if owner != "nobody" && way == "move" {
+                    moved_to(&mut w, owner, member);
+                } else if owner != "nobody" {
+                    let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+                    w.h.clock.advance(61_000);
+                    w.h.tick().unwrap();
+                    let p = json!({"transition_id": id, "operation_id": "op-back"});
+                    w.ext("paseo.swarm.mode.commit", &p);
+                    let to = if owner == "driver" { DRV } else { DRV2 };
+                    let id = w.begin_kernel_for(99, &[], to);
+                    w.commit_binding_for(&id, &MEMBERS, to);
+                    w.attach(9);
+                }
+                let at = format!("{way} {member} {owner}");
+                // The credential of the old session ends, whoever has the new one.
+                let id = own["credential_id"].as_str().unwrap().parse().unwrap();
+                let c = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
+                let info = w.call_as(&c.at(Version::V0_3), member, "session.info", &json!({}));
+                let ended = reason(&info) == "unauthenticated";
+                assert_eq!(ended, owner != "nobody", "{at}: {info}");
+
+                let s = w.session(member);
+                let mut calls = vec![
+                    (
+                        "message.send",
+                        json!({"swarm_id": ON, "from": s, "to": "bob",
+                        "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "z"}),
+                    ),
+                    ("message.get", json!({"message_id": sent, "viewer": s})),
+                    ("message.list", json!({"swarm_id": ON, "viewer": s})),
+                    (
+                        "capability.check",
+                        json!({"swarm_id": ON, "actor": s,
+                        "capability": "team.message", "scope": "bob", "purpose": "other"}),
+                    ),
+                    (
+                        "driver.availability",
+                        json!({"swarm_id": ON, "session": s,
+                        "report_id": "r", "state": "unavailable", "reason": "usage_limit",
+                        "retry_after_ms": 60_000}),
+                    ),
+                    (
+                        "session.credential.issue",
+                        json!({"swarm_id": ON, "session": s}),
+                    ),
+                    (
+                        "session.credential.revoke",
+                        json!({"swarm_id": ON, "session": s}),
+                    ),
+                ];
+                if member == "lead" {
+                    calls.push((
+                        "member.spawn",
+                        json!({"swarm_id": ON, "parent": s,
+                        "member_id": "kid", "provider": "p2", "grants": [],
+                        "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                        "prompt_digest": digest("cc"), "replay_key": "rk-kid",
+                        "operation_id": "op-kid"}),
+                    ));
+                    calls.push((
+                        "member.terminate",
+                        json!({"swarm_id": ON, "scope": "one",
+                        "actor": s, "target_member_id": "kid", "operation_id": "op-one"}),
+                    ));
+                }
+                // What a driver says of a session that another one owns is no evidence.
+                let running = json!([{"session": s, "state": "running"}]);
+                let r = w.done(
+                    "driver",
+                    "driver.reconcile",
+                    &json!({"sessions": running, "deliveries": []}),
+                );
+                let stale = if owner == "driver2" {
+                    json!([s])
+                } else {
+                    json!([])
+                };
+                assert_eq!(r["stale_sessions"], stale, "{at}: {r}");
+                w.done("driver", "driver.occupancy", &json!({"sessions": running}));
+                let status = w.done("operator", "swarm.status", &json!({"swarm_id": ON}));
+                let mut all = status["members"].as_array().unwrap().iter();
+                let of = all.find(|m| m["member_id"] == member).unwrap();
+                assert_eq!(
+                    of.get("occupancy").is_none(),
+                    owner == "driver2",
+                    "{at}: {of}"
+                );
+
+                calls.push((
+                    "session.end",
+                    json!({"swarm_id": ON, "session": s,
+                    "reason": "exited", "operation_id": "op-end"}),
+                ));
+                for (method, p) in &calls {
+                    let r = w.call("driver", method, p);
+                    let refused = r["error"]["code"] == "not_found";
+                    assert_eq!(refused, owner == "driver2", "{at} {method}: {r}");
+                    assert_eq!(r.get("result").is_none(), refused, "{at} {method}: {r}");
+                    used(set, "not_found", method);
+                }
+                if owner == "driver2" {
+                    let p = json!({"swarm_id": ON, "end_sessions": true, "operation_id": "op-off"});
+                    w.done("driver", "driver.detach", &p);
+                    assert_eq!(w.session(member), s, "{at}");
+                }
+            }
+        }
     }
 
     /// A generated member that a switch imports has no launch, so nothing can start it again.
@@ -1786,6 +1938,7 @@ mod tests {
         old_attach::<S>(&mut set);
         ended_by_a_switch::<S>(&mut set);
         after_a_move::<S>(&mut set);
+        of_another_driver::<S>(&mut set);
         without_a_launch::<S>(&mut set);
         never_leased::<S>(&mut set);
         used_operation::<S>(&mut set);

@@ -1080,7 +1080,9 @@ WHERE method IN ('swarm.register', 'swarm.mode.begin', 'swarm.mode.settle', 'swa
 /// registered Swarm it counts as the extension's, and the ledger says how many of them there
 /// are. A limit: retention goes by `settled_at`, so it can delete the owner and keep an older
 /// intent with the key only when the wall clock went back over a restart. Then the older one
-/// is taken for the owner. The copy has an index of its own, because those of `intents` can
+/// is taken for the owner. The same can come from a kernel before `2d17ae0`, which deleted
+/// settled intents in no order, and from damage: a last owner whose `replay_key` cannot be
+/// read leaves the decision to an older one. The copy has an index of its own, because those of `intents` can
 /// be damaged.
 const V21: &str = r"
 ALTER TABLE intents ADD COLUMN placement TEXT;

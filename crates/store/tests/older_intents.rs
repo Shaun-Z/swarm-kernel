@@ -324,7 +324,8 @@ mod tests {
         }
     }
 
-    /// A value that cannot be read stays as it is, and the other rows are upgraded.
+    /// A value that cannot be read stays as it is, and the other rows are upgraded. One value is
+    /// written over: the `origin` of a `cleanup` of the extension, because its owner gives it.
     #[test]
     fn a_damaged_row_stops_nothing() {
         for (name, damage, still_known) in [
