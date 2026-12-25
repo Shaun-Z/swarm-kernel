@@ -62,6 +62,8 @@ mod tests {
         a_native_session_ends_as_at_a_revocation => native;
         accepted_or_replaced_a_member_gets_its_mail_in_order => ways_out;
         mail_from_a_member_that_the_driver_asked_for_ends => below;
+        an_old_member_counts_for_whoever_asked_for_it => long_ago;
+        the_mail_of_an_ended_member_is_over_too => ended_before;
         a_rebind_that_waited_keeps_the_mark_and_its_number => rebind_waited;
         only_what_was_seen_is_accepted => accepted;
         a_driver_can_refuse_an_agent_that_it_did_not_start => key_in_use;
@@ -893,6 +895,95 @@ mod tests {
             assert!(seen(&h, "kid").is_some());
             assert_eq!(drain(&mut h, &[&a, &b]), Vec::<String>::new());
             assert_eq!(state(&h, &id), (DeliveryState::Expired, false));
+        }
+    }
+
+    /// Two old members, one that each driver asked for; `driver_b` runs both. Retention has
+    /// removed the work that started them. That alone makes nobody the holder's.
+    fn long_ago<S: FixtureStore>() {
+        let mut h = harness::<S>();
+        let mut a = Driver::attached(&mut h, "driver_a", 1);
+        let mut b = Driver::attached(&mut h, "driver_b", 2);
+        let mut asked = Vec::new();
+        for (theirs, parent, name) in [(true, LEAD, "of-a"), (false, BOB, "of-b")] {
+            let new = spawn(
+                &mut h,
+                if theirs { &mut a } else { &mut b },
+                parent,
+                name,
+                "codex",
+            );
+            assert_eq!(b.work(&mut h).len(), 1);
+            let op = b.operation();
+            let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": new["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": format!("h-{name}")},
+                "operation_id": op});
+            b.ok(&mut h, "session.bind", p);
+            asked.push(new["intent_id"].as_str().expect("id").to_owned());
+        }
+        h.clock.advance(40 * 24 * 3_600_000);
+        for _ in 0..4 {
+            h.tick().expect("tick");
+            h.clock.advance(3_600_000);
+        }
+        for id in asked {
+            let id = id.parse().expect("id");
+            let row = h.service.store().intent(&id).expect("read");
+            assert!(row.is_none(), "retention keeps {row:?}");
+        }
+        rotate(&mut h, "driver_a");
+        assert!(seen(&h, "of-a").is_some(), "one that the driver asked for");
+        assert_eq!(seen(&h, "of-b"), None, "one of another driver");
+    }
+
+    /// `driver_b` ran `kid`, which `driver_a` asked for. Before the rotation the holder, or a
+    /// human who did not know the agent, ended it: one message was handed over, one is with
+    /// `driver_b`, one waits. The end saves nothing of what it sent.
+    fn ended_before<S: FixtureStore>() {
+        for by_the_holder in [true, false] {
+            let mut h = harness::<S>();
+            let mut a = Driver::attached(&mut h, "driver_a", 1);
+            let mut b = Driver::attached(&mut h, "driver_b", 2);
+            let kid = spawn(&mut h, &mut a, LEAD, "kid", "codex");
+            assert_eq!(b.work(&mut h).len(), 1);
+            let op = b.operation();
+            let bound = b.ok(
+                &mut h,
+                "session.bind",
+                json!({"swarm_id": SWARM, "member_id": "kid", "intent_id": kid["intent_id"],
+                    "binding": {"kind": "paseo", "agent_id": "h-kid"}, "operation_id": op}),
+            );
+            let session = bound["session"]["session_id"].as_str().expect("id");
+            let honest = b.send(&mut h, CAROL, "bob", "honest");
+            let read = b.send(&mut h, session, "bob", "read");
+            for _ in 0..2 {
+                for (id, epoch, _) in b.lease(&mut h) {
+                    b.report(&mut h, &id, epoch, "handed_off").expect("report");
+                }
+            }
+            let with_b = b.send(&mut h, session, "bob", "with B");
+            assert_eq!(b.lease(&mut h).len(), 1);
+            let waits = b.send(&mut h, session, "bob", "waits");
+            if by_the_holder {
+                let p = json!({"swarm_id": SWARM, "scope": "one",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                    "operation_id": "ends"});
+                a.ask(&mut h, "member.terminate", &p).expect("terminate");
+            } else {
+                let p = json!({"swarm_id": SWARM, "scope": "remove",
+                    "target_member_id": "kid", "operation_id": "ends"});
+                let operator = h.caller("operator").expect("caller");
+                let r = h.call_at(&operator, Version::V0_3, "member.terminate", &p);
+                assert_eq!(r.code(), None);
+            }
+            assert_eq!(state(&h, &waits), (DeliveryState::Expired, false));
+            assert_eq!(state(&h, &with_b), (DeliveryState::Uncertain, true));
+            let who = bob(&mut h);
+            rotate(&mut h, "driver_a");
+            assert_eq!(shown(&mut h, &who), ["honest"], "holder: {by_the_holder}");
+            assert_eq!(state(&h, &read), (DeliveryState::HandedOff, false));
+            assert_eq!(state(&h, &with_b), (DeliveryState::Expired, true));
+            assert_eq!(state(&h, &honest), (DeliveryState::HandedOff, false));
         }
     }
 

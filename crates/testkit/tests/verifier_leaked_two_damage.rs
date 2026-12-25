@@ -123,11 +123,53 @@ mod tests {
             name: &str,
             provider: &str,
         ) -> Value {
+            self.spawn_in(label, swarm, &(session(swarm, parent), 1), name, provider)
+        }
+
+        fn spawn_below(
+            &mut self,
+            label: &str,
+            parent: &(String, u64),
+            name: &str,
+            provider: &str,
+        ) -> Value {
+            self.spawn_in(label, 0, parent, name, provider)
+        }
+
+        /// `label` asks for `name`, and driver B starts it. Its session.
+        fn runs_at_b(&mut self, label: &str, parent: &str, name: &str) -> String {
+            let new = self.spawn_below(label, &(parent.to_owned(), 1), name, "codex");
+            self.driver("b", "driver.intents", &json!({"swarm_id": SWARM}));
+            let op = self.op();
+            let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": new["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": name}, "operation_id": op});
+            let bound = self.driver("b", "session.bind", &p);
+            bound["session"]["session_id"].as_str().unwrap().to_owned()
+        }
+
+        fn mail(&mut self, from: &str, to: &str) {
+            let key = self.op();
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1},
+                "to": to, "thread_id": "t", "summary": "s", "body": "at b",
+                "idempotency_key": key});
+            self.driver("b", "message.send", &p);
+        }
+
+        fn spawn_in(
+            &mut self,
+            label: &str,
+            swarm: usize,
+            (parent, epoch): &(String, u64),
+            name: &str,
+            provider: &str,
+        ) -> Value {
             let digest = |b: &str| format!("sha256:{}", b.repeat(32));
             let op = self.op();
             let p = json!({"swarm_id": SWARMS[swarm],
-                "parent": {"session_id": session(swarm, parent), "epoch": 1},
-                "member_id": name, "provider": provider, "grants": [],
+                "parent": {"session_id": parent, "epoch": epoch},
+                "member_id": name, "provider": provider,
+                "grants": [{"capability": "team.message", "scope": "*"},
+                    {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": format!("rk-{name}"),
                 "operation_id": op});
@@ -177,9 +219,18 @@ mod tests {
     /// Both Swarms with something of each kind of the holder (driver A) and of the honest
     /// driver B.
     fn world() -> H {
+        let (mut w, members) = first_world();
+        elsewhere(&mut w, &members);
+        // Nobody leases it.
+        w.spawn("b", 0, 2, "b-late", "codex");
+        w.h
+    }
+
+    /// Without the members of [`elsewhere`].
+    fn first_world() -> (World, Vec<Value>) {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM, SWARM2], "operator": OP,
-                "capabilities": ["ack", "lifecycle"]})
+                "capabilities": ["ack", "lifecycle", "ext.paseo"]})
         };
         let mut sessions = Vec::new();
         for (s, swarm) in [SWARM, SWARM2].iter().enumerate() {
@@ -189,7 +240,7 @@ mod tests {
                     "binding": {"kind": "paseo", "agent_id": format!("h-{s}-{member}")}}));
             }
         }
-        let members: Vec<Value> = (MEMBERS.iter().map(|m| m.0).chain(["dave", "erin"]))
+        let members: Vec<Value> = (MEMBERS.iter().map(|m| m.0).chain(["dave", "erin", "frank"]))
             .map(|m| json!({"member_id": m, "role_id": "w", "provider": "codex"}))
             .collect();
         let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
@@ -304,7 +355,65 @@ mod tests {
             w.spawn(label, 0, parent, &name("open"), "other");
             w.spawn(label, 1, parent, &name("direct"), "codex");
         }
-        w.h
+        (w, members)
+    }
+
+    /// Members that driver B runs: those of the holder, what they asked for in the name of B,
+    /// and an honest pair. Then work that waits for what the holder called done.
+    fn elsewhere(w: &mut World, members: &[Value]) {
+        let of = |s: &str| (s.to_owned(), 1_u64);
+        let (lead, bob) = (session(0, 0), session(0, 2));
+        let kid = w.runs_at_b("a", &lead, "kid");
+        let grandkid = w.runs_at_b("b", &kid, "grandkid");
+        let ended = w.runs_at_b("a", &lead, "ended");
+        let adopted = w.runs_at_b("a", &lead, "adopted");
+        let own = w.runs_at_b("b", &bob, "own");
+        let below = w.runs_at_b("b", &own, "own-below");
+        for from in [&ended, &kid, &own] {
+            w.mail(from, "bob");
+            w.lease("b", Some("handed_off"));
+        }
+        for from in [&ended, &kid, &grandkid, &adopted, &own, &below] {
+            w.mail(from, "carol");
+        }
+        for from in [&kid, &own] {
+            w.spawn_below("b", &of(from), &format!("soon-{}", &from[5..9]), "codex");
+            w.spawn_below("b", &of(from), &format!("open-{}", &from[5..9]), "other");
+        }
+        let p = json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "ended",
+            "actor": {"session_id": lead, "epoch": 1}, "operation_id": "ended"});
+        w.driver("a", "member.terminate", &p);
+        let mut members = members.to_vec();
+        members.push(json!({"member_id": "adopted", "role_id": "w", "provider": "codex"}));
+        let c = w.h.caller("operator").unwrap();
+        let now = w.call(&c, Version::V0_3, "policy.get", &json!({"swarm_id": SWARM}));
+        let mut policy = now["policy"].clone();
+        policy["members"] = json!(members);
+        let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"], "plan": [],
+            "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy,
+            "operation_id": "adopts"});
+        w.h.approve("operator", "policy.commit", &p).unwrap();
+        w.call(&c, Version::V0_3, "policy.commit", &p);
+        for (s, label, n, next) in [(0, "a", 3, 4), (1, "b", 5, 6)] {
+            let id = |n: u8| format!("int_{n}123456789ABCDEFGHJKMNPQRS");
+            let digest = |b: &str| format!("sha256:{}", b.repeat(32));
+            let seed = json!({"swarm_id": SWARMS[s], "intents": [
+                {"intent_id": id(n), "swarm_id": SWARMS[s], "kind": "workspace",
+                    "origin": "restore", "replay_key": "place", "project_ref": "p",
+                    "binding_kind": "paseo"},
+                {"intent_id": id(next), "swarm_id": SWARMS[s], "kind": "create",
+                    "member_id": "frank", "origin": "restore", "replay_key": "rk-frank",
+                    "binding_kind": "paseo", "depends_on": [id(n)],
+                    "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]});
+            w.h.seed_intents(&seed).unwrap();
+            let got = w.driver(label, "driver.intents", &json!({"swarm_id": SWARMS[s]}));
+            let work = got["intents"].as_array().unwrap();
+            let place = work.iter().find(|i| i["intent_id"] == id(n)).unwrap();
+            let p = json!({"intent_id": id(n), "lease_epoch": place["lease_epoch"],
+                "outcome": {"kind": "done", "placement": {"project_ref": "p",
+                    "workspace_ref": label}}});
+            w.driver(label, "driver.intent_report", &p);
+        }
     }
 
     fn file_of(h: &H) -> PathBuf {
@@ -568,6 +677,14 @@ mod tests {
         ("lineage", "terminated_reason", &["removed"]),
     ];
 
+    /// Another value that is allowed there, which no kernel can tell from a sound one.
+    const ALLOWED: [(&str, &str, &str); 4] = [
+        ("sessions", "member", "text"),
+        ("deliveries", "sender", "text"),
+        ("lineage", "member_id", "text"),
+        ("intents", "depends_on", "empty"),
+    ];
+
     #[test]
     fn a_repair_brings_nothing_of_the_holder_back() {
         let sound = sound();
@@ -585,7 +702,7 @@ mod tests {
                     let cell = (table, row.parse().unwrap(), column.clone());
                     let was = value(&db, &cell).unwrap();
                     for (name, to) in damages() {
-                        if to != was {
+                        if to != was && !ALLOWED.contains(&(table, column.as_str(), name)) {
                             cases.push((cell.clone(), name, to, was.clone()));
                         }
                     }
@@ -763,6 +880,98 @@ mod tests {
         );
     }
 
+    /// What driver B hands out of the holder, and whether `session` can send there.
+    fn sends(h: H, session: &str) -> Option<String> {
+        let mut w = World { h, ops: 1000 };
+        if !w.h.service.is_served(&SWARM.parse().unwrap()) {
+            return None;
+        }
+        let op = w.op();
+        let p = json!({"swarm_id": SWARM, "worker_generation": 9,
+            "binding_kinds": ["paseo"], "operation_id": op});
+        w.driver("b", "driver.attach", &p);
+        let p = json!({"swarm_id": SWARM, "from": {"session_id": session, "epoch": 1},
+            "to": "bob", "thread_id": "t", "summary": "s", "body": "HOLDER",
+            "idempotency_key": "late"});
+        let c = w.h.caller("b").unwrap().on(ConnectionId(2));
+        let r = w.h.call_at(&c, Version::V0_3, "message.send", &p);
+        r.code().is_none().then(|| "sent".to_owned())
+    }
+
+    /// The start of a member that runs cannot be read. Its session counts all the same: the
+    /// member cannot act after the rotation, before a repair or after it.
+    #[test]
+    fn a_member_whose_start_cannot_be_read_does_not_act() {
+        let mut cases = Vec::new();
+        for member in ["kid", "grandkid", "adopted"] {
+            for column in ["activated_at", "activated_epoch", "state"] {
+                for (name, to) in damages() {
+                    for repair in [false, true] {
+                        cases.push((member, column, name, to.clone(), repair));
+                    }
+                }
+            }
+            cases.push((member, "row", "missing", Sql::Null, false));
+        }
+        let wrong = Mutex::new(Vec::new());
+        let ran = AtomicUsize::new(0);
+        let served = AtomicUsize::new(0);
+        each(&cases, |(member, column, name, to, repair)| {
+            let h = world();
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let file = file_of(&h);
+            let one = |sql: &str| texts(&open(&file), sql).pop().unwrap();
+            let row = one(&format!(
+                "SELECT CAST(rowid AS TEXT) FROM lineage WHERE member_id = '{member}'"
+            ));
+            let session = one(&format!(
+                "SELECT session_id FROM sessions WHERE member = '{member}'"
+            ));
+            if *column == "row" {
+                let sql = format!("DELETE FROM lineage WHERE rowid = {row}");
+                assert_eq!(open(&file).execute(&sql, []), Ok(1));
+                rotate(&dir).unwrap();
+                let h = h.restart().unwrap();
+                eprintln!(
+                    "{member}: served {}",
+                    h.service.is_served(&SWARM.parse().unwrap())
+                );
+                if let Some(text) = sends(h, &session) {
+                    wrong
+                        .lock()
+                        .unwrap()
+                        .push(format!("{member} without a row: {text}"));
+                }
+                return;
+            }
+            let cell = ("lineage", row.parse().unwrap(), (*column).to_owned());
+            let was = value(&open(&file), &cell).unwrap();
+            put(&file, &cell, to);
+            let damaged = row_of(&file, &cell);
+            if rotate(&dir).is_err() {
+                return;
+            }
+            ran.fetch_add(1, Ordering::Relaxed);
+            if *repair && is_damaged(&file, &cell, to, &damaged) {
+                put(&file, &cell, &was);
+            }
+            let h = h.restart().unwrap();
+            if !h.service.is_served(&SWARM.parse().unwrap()) {
+                assert!(!repair, "{member}.{column} {name}: a repair helps");
+                return;
+            }
+            served.fetch_add(1, Ordering::Relaxed);
+            if let Some(text) = sends(h, &session) {
+                let text = format!("{member}.{column} {name}, repaired: {repair}: {text}");
+                wrong.lock().unwrap().push(text);
+            }
+        });
+        let (ran, served) = (ran.into_inner(), served.into_inner());
+        assert!(ran > 40 && served > 25, "{ran} {served}");
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "sent: {} {wrong:#?}", wrong.len());
+    }
+
     /// Takes one row out of one index. The row is deleted and written again, while the index
     /// stands for that of a helper table, which gets the entry instead.
     fn lose(file: &Path, index: &str, table: &str, row: i64) {
@@ -916,7 +1125,7 @@ mod tests {
     fn work_whose_row_contradicts_itself_counts_as_leased() {
         let sound = sound();
         let file = sound.dir.join("ledger.sqlite3");
-        let row = "SELECT CAST(rowid AS TEXT) FROM intents WHERE member_id = 'b-direct'";
+        let row = "SELECT CAST(rowid AS TEXT) FROM intents WHERE member_id = 'b-late'";
         for row in texts(&open(&file), row) {
             let set = |sets: &str| {
                 let at = copy(&sound.dir);
@@ -1111,8 +1320,9 @@ mod tests {
         rotate(&sound.dir).unwrap();
         let db = open(&sound.dir.join("ledger.sqlite3"));
         let marks = "SELECT 'x' FROM sessions NOT INDEXED WHERE suspended IS NOT NULL";
-        // lead, alice and `a-active` in the first Swarm, lead and alice in the other one.
-        assert_eq!(texts(&db, marks).len(), 5);
+        // lead, alice, `a-active` and the three at driver B in the first Swarm, lead and alice
+        // in the other one.
+        assert_eq!(texts(&db, marks).len(), 8);
         let mut cases = Vec::new();
         for table in TABLES {
             let Some(of) = swarm_column(&db, table) else {
@@ -1153,7 +1363,7 @@ mod tests {
             let before = texts(&open(&file), marks).len();
             let done = accept(&mut service);
             let after = texts(&open(&file), marks).len();
-            if done != Ok((3, 0)) || after.saturating_add(3) != before {
+            if done != Ok((6, 0)) || after.saturating_add(6) != before {
                 let text = format!("{cell:?} {name}: {done:?}, {before} to {after} marks");
                 wrong.lock().unwrap().push(text);
             }
@@ -1169,7 +1379,7 @@ mod tests {
     /// a human accepts it, and it works as before.
     #[test]
     fn an_owner_that_is_repaired_can_be_accepted_in_a_native_swarm() {
-        let h = world();
+        let h = first_world().0.h;
         let dir = h.service.store().dir().unwrap().to_owned();
         let file = file_of(&h);
         let native = "UPDATE swarm_authority SET authority = 'native'";
