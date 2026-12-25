@@ -62,7 +62,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         },
         "driver_b": {
@@ -72,7 +73,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         }
       },

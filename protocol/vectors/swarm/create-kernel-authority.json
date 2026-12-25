@@ -14,7 +14,10 @@
         "operator_a": {
           "kind": "operator",
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
-          "scopes": []
+          "scopes": [],
+          "capabilities": [
+            "ext.paseo"
+          ]
         }
       },
       "passphrases": [

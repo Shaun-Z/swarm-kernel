@@ -87,7 +87,8 @@
           ],
           "capabilities": [
             "ack",
-            "lifecycle"
+            "lifecycle",
+            "ext.paseo"
           ]
         },
         "driver_plain": {
@@ -97,7 +98,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         }
       },
