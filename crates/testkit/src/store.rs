@@ -2642,6 +2642,7 @@ impl LifecycleStore for MemoryStore {
             .values()
             .filter(|i| &i.swarm == swarm)
             .filter(|i| filter.before.is_none_or(|b| i.seq < b))
+            .filter(|i| !(filter.kernel_only && i.kind.is_extension()))
             .filter(|i| filter.state.is_none_or(|s| s == i.state))
             .filter(|i| {
                 filter

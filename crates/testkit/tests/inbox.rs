@@ -302,7 +302,8 @@ mod tests {
         assert_eq!(numbers(&r), [1, 2, 4, 6]);
         assert!(r.get("next_cursor").is_none());
         assert_eq!(r["as_of"]["read_at_ms"], NOW);
-        assert_eq!(r["as_of"]["mode_revision"], 1);
+        // A session never has the echo of the extension (SPEC §15.12).
+        assert!(r["as_of"].get("mode_revision").is_none());
         for (i, s) in ["queued", "dispatching", "handed_off", "uncertain"]
             .iter()
             .enumerate()

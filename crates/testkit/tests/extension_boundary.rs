@@ -223,23 +223,33 @@ mod tests {
     const EXCEPTIONS: &[Exception] = &[
         (
             "core/src/authority.rs",
-            "H1-6 part 3",
+            "H1-7: the 0.3 form of `driver.attach` names it",
+            &[("mode_revision", 2)],
+        ),
+        (
+            "core/src/authority.rs",
+            "stays: `placement` of `swarm.create` is one opaque text",
+            &[("placement", 3)],
+        ),
+        (
+            "core/src/authority.rs",
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
             &[
-                ("NativeMode", 5),
-                ("Placement", 2),
-                ("Registration", 3),
+                ("Registration", 2),
+                ("SwitchState", 5),
                 ("TransitionPhase", 4),
-                ("TransitionRecord", 2),
-                ("mode_revision", 9),
-                ("native_mode", 4),
+                ("is_sound", 1),
+                ("open_phase", 5),
                 ("paseo", 1),
-                ("placement", 7),
-                ("placement_revision", 6),
-                ("registration", 6),
-                ("registration_revision", 6),
+                ("registration", 2),
                 ("switch", 1),
-                ("transition", 6),
+                ("was_switched", 2),
             ],
+        ),
+        (
+            "core/src/authority.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 6)],
         ),
         ("core/src/binding.rs", "H1-7", &[("paseo", 3)]),
         (
@@ -269,6 +279,11 @@ mod tests {
                 ("publication_digest", 1),
                 ("switch", 1),
             ],
+        ),
+        (
+            "core/src/lineage.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("kernel_only", 1)],
         ),
         (
             "core/src/operator.rs",
@@ -313,20 +328,29 @@ mod tests {
         ),
         (
             "proto/src/adopt.rs",
-            "H1-6 part 3",
+            "stays: `swarm adopt` shows the operator the whole record",
             &[
                 ("TransitionId", 2),
                 ("TransitionPhase", 2),
                 ("mode_revision", 1),
                 ("paseo", 1),
-                ("placement_revision", 1),
                 ("previous_operator", 1),
                 ("switch", 1),
             ],
         ),
         (
+            "proto/src/adopt.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 1)],
+        ),
+        (
             "proto/src/authority.rs",
-            "H1-6 part 3",
+            "H1-7",
+            &[("format1_capability", 1), ("paseo", 9)],
+        ),
+        (
+            "proto/src/authority.rs",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[
                 ("NativeMode", 3),
                 ("PlacementWire", 3),
@@ -335,7 +359,6 @@ mod tests {
                 ("mode_revision", 5),
                 ("native_mode", 4),
                 ("placement", 3),
-                ("placement_revision", 3),
                 ("registration", 1),
                 ("registration_revision", 1),
                 ("switch", 2),
@@ -344,8 +367,8 @@ mod tests {
         ),
         (
             "proto/src/authority.rs",
-            "H1-7",
-            &[("format1_capability", 1), ("paseo", 9)],
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 3)],
         ),
         ("proto/src/credential.rs", "H1-7", &[("paseo", 1)]),
         (
@@ -375,11 +398,6 @@ mod tests {
         ),
         (
             "proto/src/lifecycle.rs",
-            "H1-6 part 3",
-            &[("mode_revision", 1), ("placement_revision", 1)],
-        ),
-        (
-            "proto/src/lifecycle.rs",
             "H1-6 part 4",
             &[
                 ("PlacementWire", 3),
@@ -387,8 +405,17 @@ mod tests {
                 ("placement", 2),
                 ("project_ref", 1),
                 ("publication_digest", 1),
-                ("switch", 1),
             ],
+        ),
+        (
+            "proto/src/lifecycle.rs",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
+            &[("mode_revision", 1), ("switch", 1)],
+        ),
+        (
+            "proto/src/lifecycle.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 1)],
         ),
         (
             "proto/src/preauth.rs",
@@ -437,10 +464,15 @@ mod tests {
         ),
         (
             "server/src/methods/authority.rs",
-            "H1-6 part 3",
+            "H1-6 part 5",
+            &[("shadow_window", 1), ("was_switched", 1)],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[
                 ("RegistrationWire", 2),
-                ("mode_revision", 6),
+                ("mode_revision", 5),
                 ("native_mode", 2),
                 ("registration", 2),
                 ("registration_revision", 2),
@@ -448,8 +480,8 @@ mod tests {
         ),
         (
             "server/src/methods/authority.rs",
-            "H1-6 part 5",
-            &[("shadow_window", 1)],
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("carries_extension", 2)],
         ),
         (
             "server/src/methods/authority.rs",
@@ -457,10 +489,15 @@ mod tests {
             &[
                 ("kernel_only", 1),
                 ("native_only", 1),
-                ("paseo", 5),
+                ("paseo", 6),
                 ("switch", 1),
                 ("unnamed_gate", 1),
             ],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
+            &[("open_phase", 1)],
         ),
         (
             "server/src/methods/availability.rs",
@@ -498,9 +535,8 @@ mod tests {
                 ("PlacementWire", 2),
                 ("PublicationWire", 1),
                 ("WorkspaceWire", 1),
-                ("paseo", 6),
+                ("paseo", 7),
                 ("placement", 22),
-                ("placement_revision", 6),
                 ("project_ref", 8),
                 ("publication_digest", 6),
                 ("switch", 2),
@@ -509,20 +545,25 @@ mod tests {
         ),
         (
             "server/src/methods/intents.rs",
-            "stays: the kernel asks the extension which of its rules hold for a method",
-            &[("ExtMethod", 2)],
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("KnownKinds", 2), ("intent_for", 3), ("intent_shown", 1)],
         ),
         (
-            "server/src/methods/lifecycle.rs",
-            "H1-6 part 3",
-            &[("mode_revision", 2), ("placement_revision", 2)],
+            "server/src/methods/intents.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("ExtMethod", 2), ("kernel_only", 1)],
+        ),
+        (
+            "server/src/methods/intents.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 6)],
         ),
         (
             "server/src/methods/lifecycle.rs",
             "H1-6 part 4",
             &[
                 ("PlacementWire", 2),
-                ("paseo", 1),
+                ("paseo", 2),
                 ("placement", 3),
                 ("project_ref", 3),
                 ("publication_digest", 3),
@@ -535,9 +576,19 @@ mod tests {
             &[("drain_manifest", 2)],
         ),
         (
-            "server/src/methods/operator.rs",
-            "H1-6 part 3",
-            &[("mode_revision", 2), ("was_switched", 1)],
+            "server/src/methods/lifecycle.rs",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
+            &[("mode_revision", 2)],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("KnownKinds", 2), ("intent_for", 1), ("intent_shown", 1)],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 2)],
         ),
         (
             "server/src/methods/operator.rs",
@@ -546,8 +597,18 @@ mod tests {
         ),
         (
             "server/src/methods/operator.rs",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
+            &[("mode_revision", 2)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("intent_for", 1)],
+        ),
+        (
+            "server/src/methods/operator.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
-            &[("gate_kind", 2)],
+            &[("gate_kind", 2), ("was_switched", 1)],
         ),
         (
             "server/src/methods/status.rs",
@@ -566,11 +627,16 @@ mod tests {
         ),
         (
             "server/src/service.rs",
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("carries_extension", 2), ("hide_in_stored", 2)],
+        ),
+        (
+            "server/src/service.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[
                 ("ends_sessions", 1),
                 ("kernel_only", 2),
-                ("paseo", 4),
+                ("paseo", 5),
                 ("takes_operation_id", 1),
             ],
         ),
@@ -578,22 +644,6 @@ mod tests {
             "server/src/service.rs",
             "stays: the state machine of a delivery has a function of this name",
             &[("transition", 3)],
-        ),
-        (
-            "store/src/authority.rs",
-            "H1-6 part 3",
-            &[
-                ("NativeMode", 2),
-                ("Registration", 2),
-                ("mode_revision", 6),
-                ("native_mode", 4),
-                ("placement_revision", 6),
-                ("registration", 3),
-                ("registration_project", 2),
-                ("registration_revision", 4),
-                ("registration_title", 2),
-                ("registration_workspace", 2),
-            ],
         ),
         (
             "store/src/authority.rs",
@@ -618,7 +668,10 @@ mod tests {
                 ("HandbackMeta", 3),
                 ("HandbackPart", 2),
                 ("ManifestItem", 3),
+                ("NativeMode", 2),
+                ("Registration", 2),
                 ("SettlementRecord", 3),
+                ("SwitchState", 2),
                 ("SwitchWrite", 2),
                 ("TRANSITION_COLUMNS", 2),
                 ("TRANSITION_SWARM", 7),
@@ -640,9 +693,16 @@ mod tests {
                 ("manifest", 3),
                 ("manifest_page", 1),
                 ("manifest_rows", 3),
+                ("mode_revision", 6),
+                ("native_mode", 4),
                 ("open_transition", 2),
                 ("paseo", 4),
                 ("previous_operator", 1),
+                ("registration", 3),
+                ("registration_project", 2),
+                ("registration_revision", 4),
+                ("registration_title", 2),
+                ("registration_workspace", 2),
                 ("settlement_count", 1),
                 ("settlement_rows", 3),
                 ("settlements", 1),
@@ -658,16 +718,9 @@ mod tests {
             ],
         ),
         (
-            "store/src/lib.rs",
-            "H1-6 part 3",
-            &[
-                ("Registration", 2),
-                ("mode_revision", 1),
-                ("native_mode", 1),
-                ("placement_revision", 1),
-                ("registration", 2),
-                ("registration_revision", 1),
-            ],
+            "store/src/authority.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 6)],
         ),
         (
             "store/src/lib.rs",
@@ -675,7 +728,12 @@ mod tests {
             &[
                 ("CaptureRow", 1),
                 ("GapRow", 1),
+                ("Registration", 2),
                 ("WindowId", 2),
+                ("mode_revision", 1),
+                ("native_mode", 1),
+                ("registration", 2),
+                ("registration_revision", 1),
                 ("shadow", 2),
                 ("shadow_window", 2),
                 ("shadow_windows", 1),
@@ -704,6 +762,11 @@ mod tests {
             ],
         ),
         (
+            "store/src/lib.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 1)],
+        ),
+        (
             "store/src/lifecycle.rs",
             "H1-6 part 4",
             &[
@@ -711,7 +774,6 @@ mod tests {
                 ("paseo", 1),
                 ("placement", 7),
                 ("placement_project", 2),
-                ("placement_revision", 2),
                 ("placement_workspace", 2),
                 ("project_ref", 7),
                 ("publication_digest", 3),
@@ -723,6 +785,16 @@ mod tests {
             "store/src/lifecycle.rs",
             "H1-6 part 5",
             &[("swarm_transitions", 1)],
+        ),
+        (
+            "store/src/lifecycle.rs",
+            "stays: the kernel asks the extension which of its rules hold for a method",
+            &[("kernel_only", 1)],
+        ),
+        (
+            "store/src/lifecycle.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 2)],
         ),
         (
             "store/src/schema.rs",
@@ -740,7 +812,6 @@ mod tests {
                 ("paseo", 3),
                 ("placement", 1),
                 ("placement_project", 2),
-                ("placement_revision", 3),
                 ("placement_workspace", 2),
                 ("project_ref", 1),
                 ("registration_project", 1),
@@ -764,6 +835,11 @@ mod tests {
                 ("switch_settlements", 1),
             ],
         ),
+        (
+            "store/src/schema.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 3)],
+        ),
         ("store/src/start.rs", "H1-6 part 4", &[("placement", 3)]),
         (
             "store/src/start.rs",
@@ -781,7 +857,6 @@ mod tests {
                 ("manifest", 2),
                 ("mode_revision", 7),
                 ("native_mode", 1),
-                ("placement_revision", 1),
                 ("shadow", 22),
                 ("shadow_aggregates", 4),
                 ("shadow_aliases", 1),
@@ -805,6 +880,11 @@ mod tests {
             "store/src/start.rs",
             "stays: the methods that a stored operation or approval can name",
             &[("paseo", 23)],
+        ),
+        (
+            "store/src/start.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 1)],
         ),
     ];
 

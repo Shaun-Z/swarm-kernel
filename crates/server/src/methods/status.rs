@@ -127,6 +127,7 @@ impl<S: Store> Service<S> {
             p.actor.epoch.get()
         );
         self.answer_check(
+            caller,
             &record,
             &members,
             Asked {
@@ -161,6 +162,7 @@ impl<S: Store> Service<S> {
             own.session.epoch.get()
         );
         self.answer_check(
+            caller,
             &record,
             &members,
             Asked {
@@ -213,6 +215,7 @@ impl<S: Store> Service<S> {
     /// The evaluation, its audit row and the answer of one question.
     fn answer_check(
         &mut self,
+        caller: &Caller,
         record: &AuthorityRecord,
         members: &Members,
         q: Asked<'_>,
@@ -254,7 +257,7 @@ impl<S: Store> Service<S> {
         };
         let now = self.now();
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
-        let as_of = self.as_of(record, policy_revision, now)?;
+        let as_of = self.as_of(caller, record, policy_revision, now)?;
         let scope = q
             .scope
             .map_or_else(|| "-".to_owned(), |s| hex(&Sha256::digest(s.as_str())));
@@ -408,7 +411,8 @@ impl<S: Store> Service<S> {
             uncertain: uint(0)?,
         };
         let mut by_state: BTreeMap<&'static str, u64> = BTreeMap::new();
-        for i in self.store.open_intents(&swarm)? {
+        let intents_open = self.store.open_intents(&swarm)?;
+        for i in intents_open.iter().filter(|i| caller.sees(i.kind)) {
             match i.state {
                 IntentState::Pending => bump(&mut by_state, "pending"),
                 IntentState::Dispatching => bump(&mut by_state, "dispatching"),
@@ -426,14 +430,18 @@ impl<S: Store> Service<S> {
             .next()
             .is_some();
         let mut result = SwarmStatusResult {
-            record: self.decoded(&swarm, "authority", AuthorityRecordWire::from_core(&record))?,
+            record: caller.shown(self.decoded(
+                &swarm,
+                "authority",
+                AuthorityRecordWire::from_core(&record),
+            )?),
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             providers,
             members: Vec::new(),
             intents,
             attached,
-            as_of: self.as_of(&record, policy_revision, now)?,
+            as_of: self.as_of(caller, &record, policy_revision, now)?,
             members_next_cursor: None,
         };
 

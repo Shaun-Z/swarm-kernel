@@ -24,6 +24,7 @@ use swarm_kernel_proto::text::Str;
 
 use super::Outcome;
 use super::domain::Stranded;
+use super::intents::Freed;
 use super::lifecycle::{next_seq, session_wire};
 use crate::caller::Caller;
 use crate::event::Event;
@@ -46,7 +47,7 @@ impl<S: Store> Service<S> {
         };
         let key = Self::op_key(caller, Method::SessionEnd, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let record = self.kernel_record(&swarm)?;
@@ -102,7 +103,7 @@ impl<S: Store> Service<S> {
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::DriverDetach, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let record = self.kernel_record(&swarm)?;
@@ -216,8 +217,8 @@ impl<S: Store> Service<S> {
         self.contain_damage();
         let (revocation, drivers, stranded, woken) = held?;
         self.committed()?;
-        for swarm in woken {
-            self.mark_lifecycle_available(swarm);
+        for (swarm, freed) in woken {
+            self.mark_lifecycle_available(swarm, freed);
         }
         let mut swarms = BTreeSet::new();
         for (swarm, by_driver) in &mut self.attachments.by_swarm {
@@ -247,7 +248,15 @@ impl<S: Store> Service<S> {
     fn revoke_held(
         &mut self,
         id: &PrincipalRef,
-    ) -> Result<(Revocation, BTreeSet<DriverId>, Vec<Stranded>, Vec<SwarmId>), KernelError> {
+    ) -> Result<
+        (
+            Revocation,
+            BTreeSet<DriverId>,
+            Vec<Stranded>,
+            Vec<(SwarmId, Freed)>,
+        ),
+        KernelError,
+    > {
         // Already revoked drivers are included, so their sessions end too.
         let drivers: BTreeSet<DriverId> =
             self.store.drivers_revoked_with(id)?.into_iter().collect();
@@ -273,7 +282,7 @@ impl<S: Store> Service<S> {
         &self,
         owners: &[SessionOwner],
         now: WallMs,
-    ) -> Result<(Vec<LifecycleWrite>, Vec<Stranded>, Vec<SwarmId>), KernelError> {
+    ) -> Result<(Vec<LifecycleWrite>, Vec<Stranded>, Vec<(SwarmId, Freed)>), KernelError> {
         let mut by_swarm: BTreeMap<SwarmId, Vec<SessionRecord>> = BTreeMap::new();
         for owner in owners {
             for s in self.store.open_sessions_owned_by(owner)? {
@@ -287,9 +296,7 @@ impl<S: Store> Service<S> {
             let write = match self.planned_ending(swarm, &sessions, now) {
                 Ok((write, s, wake)) => {
                     stranded.extend(s);
-                    if wake {
-                        woken.push(swarm);
-                    }
+                    woken.push((swarm, wake));
                     write
                 }
                 // Only for damaged records: any other failure ends the revocation.
@@ -302,13 +309,13 @@ impl<S: Store> Service<S> {
     }
 
     /// The whole ending of `sessions` in `swarm`: their stale resets, the deliveries
-    /// they strand, and whether intents wait for another driver.
+    /// they strand, and for whom an intent became leasable.
     fn planned_ending(
         &self,
         swarm: SwarmId,
         sessions: &[SessionRecord],
         now: WallMs,
-    ) -> Result<(LifecycleWrite, Vec<Stranded>, bool), KernelError> {
+    ) -> Result<(LifecycleWrite, Vec<Stranded>, Freed), KernelError> {
         // Only a Swarm with an authority record has sessions (they are bound under
         // kernel authority); a missing one is a damaged ledger.
         let record = self.authority_of(&swarm)?;

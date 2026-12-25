@@ -692,7 +692,7 @@
         },
         "publication": {
           "x-since": "0.3",
-          "description": "Apply's Project file publication as a publish intent; every create and reset of the plan depends on it (SPEC §14.8). Requires plan.",
+          "description": "Only for a registered Swarm and with the ext.paseo echo, else invalid_params (SPEC §15.12). Apply's Project file publication as a publish intent; every create and reset of the plan depends on it (SPEC §14.8). Requires plan.",
           "type": "object",
           "properties": {
             "publication_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
@@ -703,7 +703,7 @@
         },
         "workspace": {
           "x-since": "0.3",
-          "description": "Restore only: a replay-keyed Workspace create that every other intent of the plan depends on (SPEC §14.8). Requires plan.",
+          "description": "Only for a registered Swarm and with the ext.paseo echo, else invalid_params (SPEC §15.12). Restore only: a replay-keyed Workspace create that every other intent of the plan depends on (SPEC §14.8). Requires plan.",
           "type": "object",
           "properties": {
             "project_ref": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref" },

@@ -1,0 +1,1557 @@
+//! What a connection without the `ext.paseo` echo sees of the migration extension: nothing
+//! beside the exceptions that SPEC §15.12 names (H1-6 part 3). Two Swarms differ only in
+//! the history of the extension, and every core method and event is asked of both. The list
+//! of exceptions is read from the SPEC, that of methods and events from the schemas. Both
+//! store backends, without Paseo.
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+    use swarm_kernel_core::ids::IntentId;
+    use swarm_kernel_core::operator::gate_kind;
+    use swarm_kernel_core::traits::Clock;
+    use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_proto::wire::PolicyWire;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::event::Event;
+    use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::store::MemoryStore;
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+    const MEMBERS: [&str; 4] = ["lead", "alice", "bob", "rob"];
+
+    fn protocol() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol")
+    }
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    fn policy(members: &[&str]) -> Value {
+        let members: Vec<Value> = members
+            .iter()
+            .map(|m| {
+                let role = if *m == "lead" { "boss" } else { "worker" };
+                json!({"member_id": m, "role_id": role, "pool": "p1"})
+            })
+            .collect();
+        json!({"format": 2, "orchestrator_member_id": "lead",
+            "roles": [
+                {"role_id": "boss", "grants": [{"capability": "team.message", "scope": "*"},
+                    {"capability": "swarm.spawn"}, {"capability": "swarm.terminate"}]},
+                {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}],
+            "members": members,
+            "spawn_policy": {"auto_approve": true, "out_of_policy": "propose", "max_generated_members": 6, "max_depth": 2,
+                "allowed_pools": ["p2"]},
+            "concurrency": {"pools": {"p1": 8, "p2": 8}, "expiry_minutes": 30}})
+    }
+
+    /// A name with a place where it may differ: a field that holds it (`as_of`,
+    /// `message_id`), or the method or event.
+    type Used = BTreeSet<(String, String)>;
+
+    fn used(set: &mut Used, name: &str, place: &str) {
+        set.insert((name.to_owned(), place.to_owned()));
+    }
+
+    /// The table of exceptions in SPEC §15.12: a name, its places, the reason.
+    fn exceptions() -> Used {
+        let spec = std::fs::read_to_string(protocol().join("SPEC.md")).unwrap();
+        let after = spec.split_once("**Named exceptions.**").unwrap().1;
+        let table = after
+            .lines()
+            .skip_while(|l| !l.starts_with('|'))
+            .take_while(|l| l.starts_with('|'));
+        let mut all = Used::new();
+        let mut names = BTreeSet::new();
+        for row in table.skip(2) {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            assert_eq!(cells.len(), 5, "{row}");
+            let quoted = |cell: &str| -> Vec<String> {
+                let words = cell.split('`').skip(1).step_by(2);
+                words.map(str::to_owned).collect()
+            };
+            let name = quoted(cells[1]);
+            assert_eq!(format!("`{}`", name.join("")), cells[1], "not one name");
+            assert!(names.insert(name[0].clone()), "two rows for {}", name[0]);
+            let places = quoted(cells[2]);
+            assert!(!places.is_empty(), "{row}");
+            for place in places {
+                assert!(all.insert((name[0].clone(), place)), "{row}");
+            }
+        }
+        assert!(!all.is_empty());
+        all
+    }
+
+    /// IDs by the order in which they appear, so that two worlds can be compared.
+    #[derive(Default)]
+    struct Names(BTreeMap<String, usize>);
+
+    impl Names {
+        fn text(&mut self, t: &str) -> String {
+            let mut out = String::new();
+            let mut word = String::new();
+            for c in t.chars().chain([' ']) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    word.push(c);
+                    continue;
+                }
+                let id = word.split_once('_').filter(|(_, id)| {
+                    id.len() >= 26 && !id.bytes().any(|b| b.is_ascii_lowercase() || b == b'_')
+                });
+                match id {
+                    Some((kind, _)) => {
+                        let next = self.0.len();
+                        let n = *self.0.entry(word.clone()).or_insert(next);
+                        out.push_str(&format!("<{kind} {n}>"));
+                    }
+                    None => out.push_str(&word),
+                }
+                word.clear();
+                out.push(c);
+            }
+            out.pop();
+            out
+        }
+
+        fn value(&mut self, v: &Value) -> Value {
+            match v {
+                Value::String(s) => Value::String(self.text(s)),
+                Value::Array(a) => a.iter().map(|v| self.value(v)).collect(),
+                Value::Object(o) => o
+                    .iter()
+                    .map(|(k, v)| {
+                        let v = match k.as_str() {
+                            // A cursor and a token are random; a digest covers random IDs.
+                            "next_cursor"
+                            | "members_next_cursor"
+                            | "token"
+                            | "params_digest"
+                            | "proposal_digest" => json!("present"),
+                            _ => self.value(v),
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect(),
+                other => other.clone(),
+            }
+        }
+    }
+
+    /// Where two answers differ.
+    #[derive(Debug)]
+    struct Difference {
+        field: String,
+        /// The object that holds the field when it is one that many answers share, else the
+        /// method or the event.
+        place: String,
+        values: (Value, Value),
+    }
+
+    fn differences(at: (&str, &str), a: &Value, b: &Value, out: &mut Vec<Difference>) {
+        let (field, place) = at;
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) if x.keys().eq(y.keys()) => {
+                let place = match field {
+                    "as_of" | "message_id" => field,
+                    _ => x.get("event").and_then(Value::as_str).unwrap_or(place),
+                };
+                for (k, v) in x {
+                    differences((k, place), v, &y[k], out);
+                }
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                for (v, w) in x.iter().zip(y) {
+                    differences(at, v, w, out);
+                }
+            }
+            _ if a == b => {}
+            _ => out.push(Difference {
+                field: field.to_owned(),
+                place: place.to_owned(),
+                values: (a.clone(), b.clone()),
+            }),
+        }
+    }
+
+    /// No answer without the echo names a field, a kind or a key of the extension.
+    fn no_trace(name: &str, answer: &Value) {
+        let text = answer.to_string();
+        for word in [
+            "\"mode_revision\"",
+            "\"native_mode\"",
+            "\"placement\"",
+            "\"transition\"",
+            "\"registration",
+            "\"publication_digest\"",
+            "\"project_ref\"",
+            "\"restore\"",
+            "\"publish\"",
+            "\"workspace\"",
+            "\"rebind\"",
+            "rk-hidden",
+            "proj-",
+        ] {
+            assert!(!text.contains(word), "{word} in {name}: {text}");
+        }
+    }
+
+    struct World<S: FixtureStore> {
+        h: Harness<S>,
+        names: Names,
+        /// Every call without the echo: its name, and the answer with the events.
+        log: Vec<(String, Value)>,
+        answered: BTreeSet<String>,
+        events: BTreeSet<&'static str>,
+        /// The events after calls with the echo.
+        heard: Vec<Event>,
+        next: u32,
+        approve: bool,
+        /// Whether the calls of the script have the echo.
+        echo: bool,
+    }
+
+    impl<S: FixtureStore> World<S> {
+        /// A `native` Swarm of the extension with its policy.
+        fn native() -> Self {
+            Self::of(&json!({"authority": {SWARM: {"authority": "native",
+                "native_mode": "shadow", "mode_revision": 0}}}))
+        }
+
+        fn of(state: &Value) -> Self {
+            let mut fixture = json!({
+                "clock": {"now_utc_ms": 1_700_000_000_000_u64},
+                "policy": policy(&MEMBERS),
+                "principals": {
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                        "capabilities": ["ext.paseo", "availability"]},
+                    "observer": {"kind": "observer", "id": OBS, "scopes": [SWARM],
+                        "operator": OP, "capabilities": ["ext.paseo"]},
+                    "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                        "capabilities": ["ack", "lifecycle", "availability", "ext.paseo"]}},
+                "passphrases": ["operator"],
+                "grants": []
+            });
+            let all = fixture.as_object_mut().unwrap();
+            all.extend(state.as_object().unwrap().clone());
+            let h = authority_harness::<S>(&fixture).unwrap();
+            Self {
+                h,
+                names: Names::default(),
+                log: Vec::new(),
+                answered: BTreeSet::new(),
+                events: BTreeSet::new(),
+                heard: Vec::new(),
+                next: 0,
+                approve: true,
+                echo: false,
+            }
+        }
+
+        /// The Swarm under kernel authority: after one switch, or with all that the
+        /// extension can leave behind.
+        fn new(history: bool) -> Self {
+            let mut w = Self::native();
+            let last = if history { 9 } else { 5 };
+            if history {
+                w.ext("paseo.shadow.window.open", &w.window());
+                w.switch(3, false);
+                w.back();
+            }
+            w.switch(last, true);
+            if history {
+                let p = w.moved("proj-2", &[]);
+                w.ext("paseo.placement.change", &p);
+            }
+            // The same commit, in one Swarm with the plan fields of the extension.
+            let mut p = w.commit(&MEMBERS);
+            if history {
+                p["workspace"] = json!({"project_ref": "p", "replay_key": "rk-hidden-w"});
+                p["publication"] =
+                    json!({"publication_digest": digest("cc"), "replay_key": "rk-hidden-p"});
+            }
+            w.ext("policy.commit", &p);
+            if history {
+                let p = w.moved("proj-3", &["rob"]);
+                w.ext("paseo.placement.change", &p);
+            }
+            w
+        }
+
+        fn op_id(&mut self) -> String {
+            self.next = self.next.wrapping_add(1);
+            format!("op-{}", self.next)
+        }
+
+        fn who(&self, label: &str, extension: bool) -> Caller {
+            let c = self.h.caller(label).unwrap();
+            c.with_extension(extension).on(ConnectionId(1))
+        }
+
+        /// A call with the echo, which has to work.
+        fn ext(&mut self, method: &str, p: &Value) -> Value {
+            let role = if method.starts_with("driver.") {
+                "driver"
+            } else {
+                "operator"
+            };
+            let c = self.who(role, true);
+            if role == "operator" && gate_kind(method).is_some() {
+                self.h.approve(role, method, p).unwrap();
+            }
+            let r = self.h.call(&c, method, p);
+            let raw = r.raw.clone();
+            self.heard.extend(r.events);
+            Value::Object(
+                r.result.unwrap_or_else(|e| {
+                    panic!("{method}: {e:?} {}", String::from_utf8_lossy(&raw))
+                }),
+            )
+        }
+
+        fn record(&mut self) -> Value {
+            self.ext("paseo.swarm.mode.get", &json!({"swarm_id": SWARM}))["record"].clone()
+        }
+
+        fn window(&self) -> Value {
+            json!({"swarm_id": SWARM, "observer": OBS, "operation_id": "op-window",
+                "policy_revision": 1, "control_revision": 0, "mode_revision": 0,
+                "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                    "members_sandboxed": true}})
+        }
+
+        fn moved(&mut self, project: &str, members: &[&str]) -> Value {
+            let rebind: Vec<Value> = members
+                .iter()
+                .map(|m| {
+                    json!({"member_id": m, "expected_session": self.h.session_of(m).unwrap(),
+                        "replay_key": format!("rk-hidden-{m}")})
+                })
+                .collect();
+            json!({"swarm_id": SWARM, "operation_id": format!("op-{project}"),
+                "expected_placement_revision": self.record()["placement_revision"],
+                "placement": {"project_ref": project, "workspace_ref": "w"}, "rebind": rebind})
+        }
+
+        fn commit(&mut self, members: &[&str]) -> Value {
+            json!({"swarm_id": SWARM, "operation_id": self.op_id(), "digest": digest("dd"),
+                "expected_revision": self.policy_revision(), "policy": policy(members), "plan": []})
+        }
+
+        fn policy_revision(&mut self) -> Value {
+            let c = self.who("operator", true);
+            let r = self.h.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
+            r.result.unwrap()["revision"].clone()
+        }
+
+        fn begin(&mut self, extra: Value) -> Value {
+            let r = self.record();
+            let mut p = json!({"swarm_id": SWARM, "operation_id": self.op_id(),
+                "expected_mode_revision": r["mode_revision"],
+                "expected_policy_revision": self.policy_revision(),
+                "expected_lineage_revision": self.lineage(),
+                "expected_placement_revision": r["placement_revision"],
+                "expected_driver_epoch": r["driver_epoch"], "drain_timeout_ms": 60_000,
+                "host": {"control_revision": 1, "worker_ref": "w",
+                    "barrier": {"closed_at_ms": self.h.clock.wall().0, "workers_quiesced": true}}});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            self.ext("paseo.swarm.mode.begin", &p)["transition_id"].clone()
+        }
+
+        fn lineage(&mut self) -> Value {
+            let record = self.h.service.store().authority(&self.h.swarm).unwrap();
+            json!(record.unwrap().lineage_revision)
+        }
+
+        fn begin_kernel(&mut self, last_native_seq: u64) -> Value {
+            self.begin_kernel_with(last_native_seq, &[])
+        }
+
+        /// `import`: the generated members that the switch takes over.
+        fn begin_kernel_with(&mut self, last_native_seq: u64, import: &[&str]) -> Value {
+            let now = self.ext("policy.get", &json!({"swarm_id": SWARM}))["policy"].clone();
+            let mut now = now;
+            let members = now["members"].as_array_mut().unwrap();
+            members.retain(|m| m.get("parent_member_id").is_none());
+            let wire: PolicyWire = serde_json::from_value(now).unwrap();
+            self.begin(json!({"to": "kernel",
+                "manifest_digest": manifest_digest(std::iter::empty()).unwrap().as_str(),
+                "manifest_count": 0, "placement": {"project_ref": "p", "workspace_ref": "w"},
+                "import": import, "parentless_generated": [],
+                "resulting_policy_digest": wire.digest().unwrap().as_str(),
+                "confirmed_differences": [], "drivers": [DRV],
+                "last_native_seq": last_native_seq}))
+        }
+
+        /// `native` to `kernel`, with a session of every member when `bound`.
+        fn switch(&mut self, last_native_seq: u64, bound: bool) {
+            let id = self.begin_kernel(last_native_seq);
+            self.commit_kernel(&id, bound);
+        }
+
+        fn commit_kernel(&mut self, id: &Value, bound: bool) {
+            let members = if bound { &MEMBERS[..] } else { &[] };
+            let bindings: Vec<Value> = members
+                .iter()
+                .map(|m| {
+                    json!({"member_id": m, "driver_id": DRV,
+                        "binding": {"kind": "paseo", "agent_id": m}})
+                })
+                .collect();
+            let p =
+                json!({"operation_id": self.op_id(), "transition_id": id, "bindings": bindings});
+            self.ext("paseo.swarm.mode.commit", &p);
+        }
+
+        fn back(&mut self) {
+            let id = self.begin(json!({"to": "native", "native_mode": "off"}));
+            let p = json!({"operation_id": self.op_id(), "transition_id": id});
+            self.ext("paseo.swarm.mode.commit", &p);
+        }
+
+        // ------------------------------------------------ without the echo
+
+        fn note(&mut self, name: &str, r: Response) -> Value {
+            let answer = match &r.result {
+                Ok(result) => json!({"result": result}),
+                Err(_) => serde_json::from_slice(&r.raw).unwrap_or_default(),
+            };
+            let answer = match answer.get("error") {
+                Some(e) => json!({"error": e}),
+                None => answer,
+            };
+            let mut events = r.events;
+            self.h.clock.advance(1_000);
+            events.extend(self.h.tick().unwrap());
+            for e in &events {
+                self.events.insert(match e {
+                    Event::DeliveryAvailable { .. } => "delivery.available",
+                    Event::LifecycleAvailable { .. } => "lifecycle.available",
+                    Event::MessageState { .. } => "message.state",
+                    Event::InboxAvailable { .. } => "inbox.available",
+                });
+            }
+            let events: Vec<Value> = events
+                .iter()
+                .map(|e| match e {
+                    Event::MessageState {
+                        swarm,
+                        driver,
+                        params,
+                        stranded,
+                        min_version,
+                    } => json!({"event": "message.state", "params": params,
+                        "to": format!("{swarm} {driver:?} {stranded} {min_version}")}),
+                    other => json!(format!("{other:?}")),
+                })
+                .collect();
+            let seen = json!({"answer": answer, "events": events, "closed": r.closed});
+            if !self.echo {
+                no_trace(name, &seen);
+            }
+            let seen = self.names.value(&seen);
+            self.log.push((name.to_owned(), seen));
+            answer
+        }
+
+        /// A call without the echo as `label`.
+        fn call(&mut self, label: &str, method: &str, p: &Value) -> Value {
+            let c = self.who(label, self.echo);
+            self.call_as(&c, label, method, p)
+        }
+
+        fn call_as(&mut self, c: &Caller, label: &str, method: &str, p: &Value) -> Value {
+            if label == "operator" && gate_kind(method).is_some() && self.approve {
+                self.h.approve(label, method, p).unwrap();
+            }
+            let r = self.h.call(c, method, p);
+            if r.result.is_ok() {
+                self.answered.insert(method.to_owned());
+            }
+            self.note(&format!("{label} {method} {p}"), r)
+        }
+
+        /// A call that has to work: its result.
+        fn done(&mut self, label: &str, method: &str, p: &Value) -> Value {
+            let r = self.call(label, method, p);
+            assert!(r.get("result").is_some(), "{r}: {method} {p}");
+            r["result"].clone()
+        }
+
+        fn session(&self, member: &str) -> Value {
+            self.h.session_of(member).unwrap()
+        }
+
+        fn send(&mut self, from: &str, to: &str, key: &str) -> Value {
+            let p = json!({"swarm_id": SWARM, "from": self.session(from), "to": to,
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": key});
+            self.done("driver", "message.send", &p)
+        }
+
+        fn attach(&mut self, generation: u64) -> Value {
+            let p = json!({"swarm_id": SWARM, "worker_generation": generation,
+                "binding_kinds": ["paseo"], "operation_id": self.op_id()});
+            self.done("driver", "driver.attach", &p)
+        }
+
+        /// Params that spawn `member`: in pool `p2` at once, in `p1` after an approval.
+        fn kid(&mut self, member: &str, pool: &str, key: &str) -> Value {
+            json!({"swarm_id": SWARM, "parent": self.session("lead"),
+                "member_id": member, "provider": pool, "grants": [],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": key, "operation_id": self.op_id()})
+        }
+
+        fn spawn(&mut self, member: &str) -> Value {
+            let p = self.kid(member, "p1", &format!("rk-{member}"));
+            self.done("driver", "member.spawn", &p)
+        }
+
+        /// A member that waits for an approval: the params of the approval.
+        fn proposed(&mut self, key: &str) -> Value {
+            let p = self.kid("late", "p1", key);
+            self.done("driver", "member.spawn", &p);
+            let all = self.done("operator", "member.proposals", &json!({"swarm_id": SWARM}));
+            let shown = &all["proposals"][0];
+            json!({"swarm_id": SWARM, "proposal_id": shown["proposal_id"],
+                "proposal_digest": shown["proposal_digest"], "operation_id": self.op_id()})
+        }
+
+        /// The extension gives up its only open intent.
+        fn settle_hidden(&mut self) {
+            let c = self.who("operator", true);
+            let all = self.h.call(&c, "intent.list", &json!({"swarm_id": SWARM}));
+            let all = all.result.unwrap()["intents"].clone();
+            let hidden = all
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["kind"] == "rebind");
+            let p = json!({"intent_id": hidden.unwrap()["intent_id"], "action": "abandon",
+                "operation_id": self.op_id()});
+            self.ext("intent.resolve", &p);
+        }
+    }
+
+    const ON: &str = SWARM;
+
+    /// Every core method with an answer, the same calls in both worlds.
+    fn core_life<S: FixtureStore>(w: &mut World<S>) {
+        let swarm = json!({"swarm_id": ON});
+        for method in [
+            "swarm.list",
+            "swarm.status",
+            "policy.get",
+            "intent.list",
+            "lineage.get",
+        ] {
+            let p = if method == "swarm.list" {
+                json!({})
+            } else {
+                swarm.clone()
+            };
+            w.done("operator", method, &p);
+        }
+        w.attach(1);
+        w.attach(2);
+        w.done("driver", "swarm.status", &swarm);
+        w.done("driver", "driver.intents", &swarm);
+
+        // Messages.
+        w.send("lead", "alice", "m1");
+        w.send("lead", "bob", "m2");
+        let leased = w.done("driver", "driver.lease", &json!({}));
+        for (d, outcome) in leased["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([json!({"kind": "handed_off"}), json!({"kind": "uncertain"})])
+        {
+            let p = json!({"delivery_id": d["delivery_id"], "lease_epoch": d["lease_epoch"],
+                "outcome": outcome});
+            w.done("driver", "driver.report", &p);
+        }
+        let second = &leased["leases"][1];
+        let p = json!({"sessions": [], "deliveries": [{"delivery_id": second["delivery_id"],
+            "lease_epoch": second["lease_epoch"], "evidence": "unknown"}]});
+        w.done("driver", "driver.reconcile", &p);
+        let p = json!({"swarm_id": ON, "delivery_id": second["delivery_id"], "action": "abandon",
+            "operation_id": w.op_id()});
+        w.done("operator", "delivery.resolve", &p);
+        w.done(
+            "operator",
+            "message.list",
+            &json!({"swarm_id": ON, "limit": 1}),
+        );
+        let viewer = w.session("alice");
+        w.done(
+            "driver",
+            "message.list",
+            &json!({"swarm_id": ON, "viewer": viewer}),
+        );
+        let message = leased["leases"][0]["message"]["message_id"].clone();
+        w.done("operator", "message.get", &json!({"message_id": message}));
+        let state = json!({"sessions": [{"session": viewer, "state": "running"}]});
+        w.done("driver", "driver.occupancy", &state);
+        let p = json!({"swarm_id": ON, "session": viewer, "report_id": "r1",
+            "state": "unavailable", "reason": "usage_limit", "retry_after_ms": 60_000});
+        w.done("driver", "driver.availability", &p);
+        let p = json!({"swarm_id": ON, "member_id": "alice", "operation_id": w.op_id()});
+        w.done("operator", "member.release", &p);
+        let p = json!({"swarm_id": ON, "actor": viewer, "capability": "team.message",
+            "scope": "bob", "purpose": "other"});
+        w.done("driver", "capability.check", &p);
+        w.done("operator", "swarm.status", &swarm);
+
+        // The life of a spawned member.
+        for member in ["kid", "kid2"] {
+            w.spawn(member);
+        }
+        let all = w.done("operator", "member.proposals", &swarm);
+        w.done(
+            "operator",
+            "member.proposals",
+            &json!({"swarm_id": ON, "limit": 1}),
+        );
+        for p in all["proposals"].as_array().unwrap() {
+            let mut answer = json!({"swarm_id": ON, "proposal_id": p["proposal_id"],
+                "operation_id": w.op_id()});
+            if p["member_id"] == "kid" {
+                answer["proposal_digest"] = p["proposal_digest"].clone();
+                w.done("operator", "member.approve", &answer);
+            } else {
+                w.done("operator", "member.reject", &answer);
+            }
+        }
+        let create = w.done("driver", "driver.intents", &swarm)["intents"][0].clone();
+        let bind = json!({"swarm_id": ON, "member_id": "kid", "operation_id": w.op_id(),
+            "intent_id": create["intent_id"], "binding": {"kind": "paseo", "agent_id": "kid"}});
+        w.done("driver", "session.bind", &bind);
+        let p = json!({"intent_id": create["intent_id"], "lease_epoch": create["lease_epoch"],
+            "outcome": {"kind": "done"}});
+        w.call("driver", "driver.intent_report", &p);
+        let p = json!({"swarm_id": ON, "member_id": "kid", "expected_session": w.session("kid"),
+            "replay_key": "rk-reset", "operation_id": w.op_id()});
+        w.done("operator", "member.reset", &p);
+        let reset = w.done("driver", "driver.intents", &swarm)["intents"][0].clone();
+        let p = json!({"intent_id": reset["intent_id"], "lease_epoch": reset["lease_epoch"],
+            "outcome": {"kind": "uncertain"}});
+        w.done("driver", "driver.intent_report", &p);
+        let p = json!({"intent_id": reset["intent_id"], "action": "abandon",
+            "operation_id": w.op_id()});
+        w.done("operator", "intent.resolve", &p);
+        w.done(
+            "operator",
+            "operation.lookup",
+            &json!({"method": "intent.resolve", "operation_id": p["operation_id"]}),
+        );
+        w.done("operator", "lineage.get", &swarm);
+        let mut p = json!({"swarm_id": ON, "limit": 1});
+        while let Some(next) = w.done("operator", "intent.list", &p).get("next_cursor") {
+            p["cursor"] = next.clone();
+        }
+        let p = json!({"swarm_id": ON, "scope": "one", "actor": w.session("lead"), "target_member_id": "kid",
+            "operation_id": w.op_id()});
+        w.done("driver", "member.terminate", &p);
+
+        // A session principal, which never has the echo.
+        let p = json!({"swarm_id": ON, "session": w.session("alice"), "operation_id": w.op_id()});
+        let issued = w.done("operator", "session.credential.issue", &p);
+        let id = issued["credential_id"].as_str().unwrap().parse().unwrap();
+        let alice = Caller::session(id, ON.parse().unwrap())
+            .on(ConnectionId(2))
+            .at(Version::V0_3);
+        w.call_as(&alice, "alice", "session.info", &json!({}));
+        w.call_as(&alice, "alice", "message.inbox", &json!({}));
+        w.call_as(&alice, "alice", "message.list", &swarm);
+        w.call_as(
+            &alice,
+            "alice",
+            "message.ack",
+            &json!({"message_ids": [message]}),
+        );
+        w.call_as(
+            &alice,
+            "alice",
+            "message.send",
+            &json!({"to": "lead", "thread_id": "t",
+            "summary": "s", "body": "b", "idempotency_key": "a1"}),
+        );
+        w.call_as(
+            &alice,
+            "alice",
+            "capability.check",
+            &json!({"capability": "team.message", "scope": "bob", "purpose": "other"}),
+        );
+        let p = json!({"swarm_id": ON, "credential_id": issued["credential_id"]});
+        w.done("driver", "session.credential.revoke", &p);
+
+        // The policy with a plan.
+        let mut p = w.commit(&["lead", "alice", "bob", "rob", "carol"]);
+        p["plan"] = json!([{"action": "create", "member_id": "carol", "binding_kind": "paseo",
+            "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+            "replay_key": "rk-carol"}]);
+        w.done("operator", "policy.commit", &p);
+        w.done(
+            "operator",
+            "operation.lookup",
+            &json!({"method": "policy.commit", "operation_id": p["operation_id"]}),
+        );
+        w.done("operator", "policy.commit", &p);
+        w.done(
+            "driver",
+            "driver.intents",
+            &json!({"swarm_id": ON, "max": 1}),
+        );
+        w.done("operator", "policy.get", &swarm);
+
+        // Sessions end, and one is opened for a member that only pulls.
+        let p = json!({"swarm_id": ON, "session": w.session("bob"), "reason": "exited",
+            "operation_id": w.op_id()});
+        w.done("driver", "session.end", &p);
+        let p = json!({"operation_id": w.op_id(), "policy": policy(&["lead"]),
+            "registration": {"locator": "loc", "team_id": "team"}});
+        let created = w.done("operator", "swarm.create", &p);
+        let p = json!({"swarm_id": created["swarm_id"], "member_id": "lead",
+            "expected_session": null, "credential": {}, "operation_id": w.op_id()});
+        w.done("operator", "session.open", &p);
+        w.done("operator", "swarm.list", &json!({"limit": 1}));
+        w.done("operator", "swarm.list", &json!({}));
+        let p = json!({"swarm_id": ON, "end_sessions": true, "operation_id": w.op_id()});
+        w.done("driver", "driver.detach", &p);
+        w.done("operator", "swarm.status", &swarm);
+        w.done("operator", "message.list", &swarm);
+    }
+
+    /// The core methods and the events of the schemas.
+    fn of_the_schemas() -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut methods, mut events) = (BTreeSet::new(), BTreeSet::new());
+        for file in std::fs::read_dir(protocol().join("schema")).unwrap() {
+            let path = file.unwrap().path();
+            let schema: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let names = schema["$defs"].as_object().cloned().unwrap_or_default();
+            let names = names.keys().filter_map(|k| k.split_once(".params"));
+            let names = names.map(|(name, _)| name.to_owned());
+            if path.ends_with("events.json") {
+                events.extend(names);
+            } else if !path.ends_with("handshake.json") {
+                methods.extend(names.filter(|n| !n.starts_with("paseo.")));
+            }
+        }
+        (methods, events)
+    }
+
+    /// The fields in which two logs differ. Each has to be a named exception.
+    fn compare<S: FixtureStore>(a: &World<S>, b: &World<S>, named: &Used) -> Used {
+        assert_eq!(a.log.len(), b.log.len());
+        let mut found = BTreeSet::new();
+        let mut all = Used::new();
+        for ((name, x), (_, y)) in a.log.iter().zip(&b.log) {
+            let mut words = name.splitn(3, ' ').skip(1);
+            let (method, p) = (words.next().unwrap(), words.next().unwrap());
+            // A lookup gives the result of the method that it names.
+            let p: Value = serde_json::from_str(p).unwrap();
+            let method = p["method"].as_str().unwrap_or(method);
+            let mut d = Vec::new();
+            differences(("answer", method), x, y, &mut d);
+            for d in d {
+                // A counter may have another value and nothing else.
+                assert!(d.values.0.is_u64() && d.values.1.is_u64(), "{name} {d:?}");
+                let at = (d.field.clone(), d.place.clone());
+                if !named.contains(&at) {
+                    found.insert(format!("{at:?} {:?}", d.values));
+                }
+                all.insert(at);
+            }
+        }
+        assert!(found.is_empty(), "{} not named: {found:#?}", found.len());
+        all
+    }
+
+    fn session_id(member: &str) -> String {
+        let n = MEMBERS.iter().position(|m| *m == member).unwrap();
+        format!("sess_{n}123456789ABCDEFGHJKMNPQRS")
+    }
+
+    /// An intent of the fixture. The key gives its ID.
+    fn intent(key: &str, kind: &str, member: &str, extra: Value) -> Value {
+        let id = intent_id(key);
+        let mut i = json!({"intent_id": id, "kind": kind, "replay_key": format!("rk-{key}")});
+        let fields = i.as_object_mut().unwrap();
+        let origin = match kind {
+            "rebind" => "placement",
+            "reset" => "reset",
+            _ => "apply",
+        };
+        fields.insert("origin".into(), json!(origin));
+        if !matches!(kind, "publish" | "workspace") {
+            fields.insert("member_id".into(), json!(member));
+        }
+        if matches!(kind, "create" | "reset") {
+            fields.insert("launch_digest".into(), json!(digest("bb")));
+            fields.insert("prompt_digest".into(), json!(digest("cc")));
+        }
+        if matches!(kind, "reset" | "rebind" | "archive") {
+            fields.insert(
+                "expected_session".into(),
+                json!({"session_id": session_id(member), "epoch": 1}),
+            );
+        }
+        fields.extend(extra.as_object().unwrap().clone());
+        i
+    }
+
+    /// `key` as an ID: its bytes in two letters each, filled up in front.
+    fn intent_id(key: &str) -> String {
+        let hex: String = key
+            .bytes()
+            .rev()
+            .take(12)
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        format!("int_{hex:0>26}")
+    }
+
+    fn reason(answer: &Value) -> &str {
+        let e = &answer["error"];
+        e["data"]["reason"]
+            .as_str()
+            .or(e["code"].as_str())
+            .unwrap_or("none")
+    }
+
+    impl<S: FixtureStore> World<S> {
+        fn reset(&mut self, member: &str, key: &str) -> Value {
+            json!({"swarm_id": ON, "member_id": member, "expected_session": self.session(member),
+                "replay_key": key, "operation_id": self.op_id()})
+        }
+
+        fn plan(&mut self, entry: Value) -> Value {
+            let mut p = self.commit(&["lead", "alice", "bob", "rob", "carol"]);
+            let create = json!({"action": "create", "member_id": "carol", "binding_kind": "paseo",
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": "rk-carol"});
+            p["plan"] = json!([create]);
+            if !entry.is_null() {
+                p["plan"].as_array_mut().unwrap().push(entry);
+            }
+            p
+        }
+
+        fn reset_entry(&self, member: &str) -> Value {
+            json!({"action": "reset", "member_id": member, "binding_kind": "paseo",
+                "expected_session": self.session(member), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": "rk-again"})
+        }
+
+        /// A `kernel` Swarm with a session of every member and `intents`.
+        fn seeded(intents: &[Value]) -> Self {
+            let sessions: Vec<Value> = MEMBERS
+                .iter()
+                .map(|m| {
+                    json!({"session_id": session_id(m), "member_id": m, "driver_id": DRV,
+                    "epoch": 1})
+                })
+                .collect();
+            let launches: Vec<Value> = MEMBERS
+                .iter()
+                .map(|m| {
+                    json!({"member_id": m, "binding_kind": "paseo", "launch_digest": digest("bb"),
+                    "prompt_digest": digest("cc")})
+                })
+                .collect();
+            Self::of(&json!({"sessions": sessions, "intents": intents,
+                "launches": launches,
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}}}))
+        }
+
+        /// `rob` has open intents: a hidden `rebind`, or a `reset` of the core.
+        fn occupied(hidden: bool, times: usize) -> Self {
+            let kind = if hidden { "rebind" } else { "reset" };
+            let all: Vec<Value> = (0..times)
+                .map(|n| intent(&format!("same-{n}"), kind, "rob", json!({})))
+                .collect();
+            let mut w = Self::seeded(&all);
+            w.attach(1);
+            w
+        }
+
+        fn intents(&mut self) -> Vec<Value> {
+            let all = self.done("operator", "intent.list", &json!({"swarm_id": ON}));
+            all["intents"].as_array().unwrap().clone()
+        }
+    }
+
+    /// The refusals that a hidden intent causes: the same answer as if a core intent did,
+    /// and none once it is gone.
+    fn refusals<S: FixtureStore>(set: &mut Used) {
+        type Ask<S> = fn(&mut World<S>) -> (&'static str, &'static str, Value);
+        const ALL: usize = 1_024;
+        let cases: [(&str, usize, Ask<S>); 9] = [
+            ("member_busy", 1, |w| {
+                let entry = w.reset_entry("rob");
+                ("operator", "policy.commit", w.plan(entry))
+            }),
+            ("replay_key_in_use", 1, |w| {
+                let mut p = w.plan(Value::Null);
+                p["plan"][0]["replay_key"] = json!("rk-same-0");
+                ("operator", "policy.commit", p)
+            }),
+            ("replay_key_in_use", 1, |w| {
+                ("operator", "member.reset", w.reset("alice", "rk-same-0"))
+            }),
+            ("replay_key_in_use", 1, |w| {
+                ("driver", "member.spawn", w.kid("kid", "p2", "rk-same-0"))
+            }),
+            ("replay_key_in_use", 1, |w| {
+                ("operator", "member.approve", w.proposed("rk-same-0"))
+            }),
+            ("busy", 8, |w| {
+                ("operator", "member.reset", w.reset("rob", "rk-new"))
+            }),
+            ("busy", ALL, |w| {
+                ("operator", "policy.commit", w.plan(Value::Null))
+            }),
+            ("busy", ALL, |w| {
+                ("driver", "member.spawn", w.kid("kid", "p2", "rk-new"))
+            }),
+            ("busy", ALL, |w| {
+                ("operator", "member.approve", w.proposed("rk-new"))
+            }),
+        ];
+        for (why, times, ask) in cases {
+            let answers = [false, true].map(|hidden| {
+                let mut w = World::<S>::occupied(hidden, times);
+                let (who, method, p) = ask(&mut w);
+                let answer = w.call(who, method, &p);
+                assert_eq!(reason(&answer), why, "{method} {hidden}: {answer}");
+                used(set, why, method);
+                if hidden && times == 1 {
+                    w.settle_hidden();
+                    w.done(who, method, &p);
+                }
+                answer
+            });
+            assert_eq!(answers[0], answers[1], "{why}");
+        }
+    }
+
+    /// A `create` that waits for a hidden `publish`, and what becomes of it.
+    fn waiting<S: FixtureStore>(set: &mut Used) {
+        for fails in [true, false] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            let mut p = w.plan(Value::Null);
+            p["publication"] =
+                json!({"publication_digest": digest("ee"), "replay_key": "rk-hidden"});
+            w.ext("policy.commit", &p);
+            let swarm = json!({"swarm_id": ON});
+            assert_eq!(
+                w.done("driver", "driver.intents", &swarm)["intents"],
+                json!([])
+            );
+            let all = w.intents();
+            assert_eq!(all.len(), 1, "{all:?}");
+            assert_eq!(all[0]["state"], "pending");
+            assert!(
+                all[0].get("depends_on").is_none_or(|d| d == &json!([])),
+                "{all:?}"
+            );
+            used(set, "pending", "intent.list");
+
+            w.heard.clear();
+            let publish = w.ext("driver.intents", &swarm)["intents"][0].clone();
+            assert_eq!(publish["kind"], "publish");
+            let outcome = if fails {
+                json!({"kind": "refused", "retryable": false, "reason": "no"})
+            } else {
+                json!({"kind": "done"})
+            };
+            w.ext(
+                "driver.intent_report",
+                &json!({"intent_id": publish["intent_id"],
+                "lease_epoch": publish["lease_epoch"], "outcome": outcome}),
+            );
+            let all = w.intents();
+            if fails {
+                assert_eq!(
+                    (&all[0]["state"], &all[0]["reason"]),
+                    (&json!("cancelled"), &json!("dependency_failed"))
+                );
+                used(set, "dependency_failed", "intent.list");
+            } else {
+                // The driver without the echo hears of it now, and gets it.
+                let hint = |e: &Event| matches!(e, Event::LifecycleAvailable { .. });
+                assert!(w.heard.iter().any(hint), "{:?}", w.heard);
+                let leased = w.done("driver", "driver.intents", &swarm);
+                assert_eq!(leased["intents"][0]["intent_id"], all[0]["intent_id"]);
+            }
+        }
+    }
+
+    /// Core work that a switch refuses or ends.
+    fn switched<S: FixtureStore>(set: &mut Used) {
+        let mut w = World::<S>::new(false);
+        w.attach(1);
+        let p = w.plan(Value::Null);
+        w.done("operator", "policy.commit", &p);
+        let p = w.kid("kid", "p2", "rk-kid");
+        w.done("driver", "member.spawn", &p);
+        let approve = w.proposed("rk-late");
+
+        let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        let kid = w.kid("kid2", "p2", "rk-kid2");
+        let message = json!({"swarm_id": ON, "from": w.session("lead"), "to": "alice",
+            "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "late"});
+        for (who, method, p) in [
+            ("driver", "message.send", message),
+            ("operator", "policy.commit", w.plan(Value::Null)),
+            ("driver", "member.spawn", kid),
+            ("operator", "member.approve", approve),
+            ("operator", "member.reset", w.reset("alice", "rk-alice")),
+        ] {
+            let refused = w.call(who, method, &p);
+            assert_eq!(
+                reason(&refused),
+                "transition_in_progress",
+                "{method}: {refused}"
+            );
+            used(set, "transition_in_progress", method);
+        }
+        w.h.clock.advance(60_000);
+        w.h.tick().unwrap();
+        let p = json!({"operation_id": w.op_id(), "transition_id": id});
+        w.ext("paseo.swarm.mode.commit", &p);
+        let id = w.begin_kernel(9);
+        let p = json!({"swarm_id": ON, "worker_generation": 2, "binding_kinds": ["paseo"],
+            "operation_id": w.op_id()});
+        let refused = w.call("driver", "driver.attach", &p);
+        assert_eq!(reason(&refused), "transition_in_progress");
+        used(set, "transition_in_progress", "driver.attach");
+        w.commit_kernel(&id, true);
+        let all = w.intents();
+        assert!(
+            all.iter().all(|i| i["reason"] == "switch_abandoned"),
+            "{all:?}"
+        );
+        assert_eq!(all.len(), 2);
+        used(set, "switch_abandoned", "intent.list");
+        // It ended the spawned member too, and `lineage.get` lists living ones only.
+        let lineage = w.done("operator", "lineage.get", &json!({"swarm_id": ON}));
+        assert_eq!(lineage["members"], json!([]));
+    }
+
+    /// An offline downgrade ends the open work of the core, and the Swarm comes back.
+    fn downgraded<S: FixtureStore>(set: &mut Used) {
+        let mut w = World::<S>::new(false);
+        let p = w.plan(Value::Null);
+        w.done("operator", "policy.commit", &p);
+        let r = w.record();
+        let request = OfflineRequest {
+            operator: OP.parse().unwrap(),
+            params: serde_json::from_value(json!({"swarm_id": ON, "operation_id": "op-down",
+                "native_mode": "off", "expected_mode_revision": r["mode_revision"],
+                "expected_policy_revision": w.policy_revision(),
+                "expected_lineage_revision": w.lineage(),
+                "expected_placement_revision": r["placement_revision"],
+                "expected_driver_epoch": r["driver_epoch"]}))
+            .unwrap(),
+            request_digest: [7; 32],
+        };
+        let epoch = match w.h.service.offline_check(&request).unwrap() {
+            OfflineCheck::Proceed { operator_epoch } => operator_epoch,
+            other => panic!("{other:?}"),
+        };
+        w.h.service.offline_downgrade(&request, epoch).unwrap();
+        w.switch(9, true);
+        assert_eq!(w.intents()[0]["reason"], "downgraded");
+        used(set, "downgraded", "intent.list");
+    }
+
+    /// The 0.3 form of an attach names the revision that no answer gives.
+    fn old_attach<S: FixtureStore>(set: &mut Used) {
+        let answers = [false, true].map(|history| {
+            let mut w = World::<S>::new(history);
+            let p = json!({"swarm_id": ON, "worker_generation": 1, "expected_mode_revision": 1,
+                "operation_id": w.op_id()});
+            reason(&w.call("driver", "driver.attach", &p)).to_owned()
+        });
+        assert_eq!(answers, ["none", "revision_mismatch"]);
+        used(set, "expected_mode_revision", "driver.attach");
+    }
+
+    fn twins<S: FixtureStore>() {
+        let named = exceptions();
+        let (mut a, mut b) = (World::<S>::new(false), World::<S>::new(true));
+        core_life(&mut a);
+        core_life(&mut b);
+        let mut set = compare(&a, &b, &named);
+        let (methods, events) = of_the_schemas();
+        for w in [&a, &b] {
+            let refused: Vec<&(String, Value)> = w
+                .log
+                .iter()
+                .filter(|(_, a)| a["answer"].get("error").is_some())
+                .collect();
+            assert_eq!(w.answered, methods, "{refused:#?}");
+            assert_eq!(
+                w.events
+                    .iter()
+                    .map(|e| (*e).to_owned())
+                    .collect::<BTreeSet<String>>(),
+                events
+            );
+        }
+        refusals::<S>(&mut set);
+        waiting::<S>(&mut set);
+        switched::<S>(&mut set);
+        downgraded::<S>(&mut set);
+        old_attach::<S>(&mut set);
+        let differ: Vec<_> = set.symmetric_difference(&named).collect();
+        assert!(
+            differ.is_empty(),
+            "cases or table of SPEC §15.12: {differ:?}"
+        );
+    }
+
+    fn invisible(key: &str, kind: &str, extra: Value) -> Value {
+        let mut i = intent(key, kind, "rob", extra);
+        i["replay_key"] = json!(format!("rk-hidden-{key}"));
+        i
+    }
+
+    /// An ID of a hidden intent gets the answer of an ID that never existed, and nothing in
+    /// the ledger changes.
+    fn hidden_ids<S: FixtureStore>() {
+        let leased = json!({"state": "dispatching", "lease_epoch": 1, "driver_id": DRV});
+        let mut w = World::<S>::seeded(&[
+            invisible("move", "rebind", json!({})),
+            invisible(
+                "gone",
+                "rebind",
+                json!({"state": "uncertain", "lease_epoch": 1}),
+            ),
+            invisible("busy", "publish", leased),
+        ]);
+        w.attach(1);
+        let before = w.h.service.store().all_intents(&w.h.swarm).unwrap();
+        let ids = ["move", "gone", "busy", "never"].map(intent_id);
+        type Ask = fn(&str, &Value) -> (&'static str, &'static str, Value);
+        let calls: [Ask; 5] = [
+            |id, _| {
+                (
+                    "driver",
+                    "driver.intent_report",
+                    json!({"intent_id": id, "lease_epoch": 1,
+                    "outcome": {"kind": "done"}}),
+                )
+            },
+            |id, _| {
+                (
+                    "driver",
+                    "session.bind",
+                    json!({"swarm_id": ON, "member_id": "rob",
+                    "operation_id": "op-bind", "intent_id": id,
+                    "binding": {"kind": "paseo", "agent_id": "rob"}}),
+                )
+            },
+            |id, _| {
+                (
+                    "driver",
+                    "driver.reconcile",
+                    json!({"sessions": [], "deliveries": [],
+                    "intents": [{"intent_id": id, "lease_epoch": 1, "evidence": "done"}]}),
+                )
+            },
+            |id, _| {
+                (
+                    "operator",
+                    "intent.resolve",
+                    json!({"intent_id": id, "action": "abandon",
+                    "operation_id": "op-end"}),
+                )
+            },
+            |id, _| {
+                (
+                    "operator",
+                    "intent.resolve",
+                    json!({"intent_id": id, "action": "retry",
+                    "accept_duplicate": true, "operation_id": "op-again"}),
+                )
+            },
+        ];
+        for ask in calls {
+            for approve in [false, true] {
+                w.approve = approve;
+                let answers = ids.clone().map(|id| {
+                    let (who, method, p) = ask(&id, &Value::Null);
+                    let r = w.call(who, method, &p);
+                    // Two tries: the first may not leave something for the second.
+                    assert_eq!(w.call(who, method, &p), r, "{method}");
+                    let events = &w.log.last().unwrap().1["events"];
+                    assert_eq!(events, &json!([]), "{method}");
+                    (method, r.to_string().replace(&id, "ID"))
+                });
+                for a in &answers {
+                    assert_eq!(a, &answers[3]);
+                }
+            }
+        }
+        assert_eq!(w.h.service.store().all_intents(&w.h.swarm).unwrap(), before);
+        // The approval of the refused call is still open, and works with the echo.
+        let p = json!({"intent_id": ids[0], "action": "abandon", "operation_id": "op-end"});
+        let c = w.who("operator", true);
+        let r = w.h.call(&c, "intent.resolve", &p);
+        assert_eq!(r.result.unwrap()["state"], "failed");
+        // Its result is stored, and does not show either.
+        let c = w.call("operator", "intent.resolve", &p);
+        assert_eq!(reason(&c), "approval_required");
+    }
+
+    /// `origin: restore` and the fields of the extension: only with the echo, and the stored
+    /// intent stays as it is.
+    fn origins<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        w.attach(1);
+        let mut p = w.plan(Value::Null);
+        p["workspace"] = json!({"project_ref": "p", "replay_key": "rk-hidden"});
+        w.ext("policy.commit", &p);
+        let swarm = json!({"swarm_id": ON});
+        let of = |all: &Value| {
+            let all = all["intents"].as_array().unwrap();
+            let create = all.iter().find(|i| i["kind"] == "create").cloned();
+            create.unwrap()
+        };
+        let whole = of(&w.ext("intent.list", &swarm));
+        assert_eq!(whole["origin"], "restore");
+        assert_eq!(whole["depends_on"].as_array().unwrap().len(), 1);
+        let shown = of(&w.done("operator", "intent.list", &swarm));
+        assert_eq!(shown["origin"], "apply");
+        assert!(shown.get("depends_on").is_none_or(|d| d == &json!([])));
+        let work = w.ext("driver.intents", &swarm)["intents"][0].clone();
+        w.ext(
+            "driver.intent_report",
+            &json!({"intent_id": work["intent_id"],
+            "lease_epoch": work["lease_epoch"], "outcome": {"kind": "done",
+                "placement": {"project_ref": "p", "workspace_ref": "w"}}}),
+        );
+        assert_eq!(
+            of(&w.done("driver", "driver.intents", &swarm))["origin"],
+            "apply"
+        );
+        assert_eq!(of(&w.ext("intent.list", &swarm))["origin"], "restore");
+    }
+
+    fn page<S: FixtureStore>(w: &mut World<S>, echo: bool, p: &Value) -> (Vec<String>, Value) {
+        let c = w.who("operator", echo);
+        let r = w.h.call(&c, "intent.list", p);
+        let r = r.result.unwrap_or_else(|e| panic!("{p}: {e:?}"));
+        let ids = r["intents"].as_array().unwrap().iter();
+        let ids = ids
+            .map(|i| i["intent_id"].as_str().unwrap().to_owned())
+            .collect();
+        (ids, r.get("next_cursor").cloned().unwrap_or(Value::Null))
+    }
+
+    /// `intent.list` in pages: hidden intents take no place, a position is one visible ID,
+    /// and every ID that the caller cannot see is the same `invalid_params`.
+    fn cursors<S: FixtureStore>() {
+        // Newest last: core intents with hidden ones between and around them.
+        let kinds = [
+            "rebind", "reset", "rebind", "rebind", "reset", "reset", "rebind",
+        ];
+        let all: Vec<Value> = kinds
+            .iter()
+            .enumerate()
+            .map(|(n, k)| match *k {
+                "reset" => intent(&format!("n{n}"), k, "bob", json!({})),
+                _ => invisible(&format!("n{n}"), k, json!({})),
+            })
+            .collect();
+        let mut w = World::<S>::seeded(&all);
+        let seen: Vec<String> = ["n5", "n4", "n1"].map(intent_id).to_vec();
+        let every: Vec<String> = (0..7).rev().map(|n| intent_id(&format!("n{n}"))).collect();
+        for (echo, want) in [(false, &seen), (true, &every)] {
+            for limit in [1, 2, 3, 200] {
+                let mut p = json!({"swarm_id": ON, "limit": limit});
+                let mut got = Vec::new();
+                loop {
+                    let (ids, next) = page(&mut w, echo, &p);
+                    let full = ids.len() == limit;
+                    let last = ids.last().cloned().unwrap();
+                    got.extend(ids);
+                    if next.is_null() {
+                        break;
+                    }
+                    assert!(full, "{limit}: a page with a next one is full");
+                    // The position is the last ID that was shown, and no number.
+                    let id: IntentId = last.parse().unwrap();
+                    let position = id.as_u128().to_be_bytes();
+                    assert_eq!(unbase64(next.as_str().unwrap())[8..], position);
+                    p["cursor"] = next;
+                }
+                assert_eq!(&got, want, "echo {echo}, limit {limit}");
+            }
+        }
+
+        // Positions that the caller cannot have.
+        let ask = json!({"swarm_id": ON, "limit": 1});
+        let (_, own) = page(&mut w, false, &ask);
+        let tag = unbase64(own.as_str().unwrap())[..8].to_vec();
+        let at = |id: &str| {
+            let id: IntentId = id.parse().unwrap();
+            let mut bytes = tag.clone();
+            bytes.extend(id.as_u128().to_be_bytes());
+            json!({"swarm_id": ON, "limit": 1, "cursor": base64(&bytes)})
+        };
+        assert_eq!(page(&mut w, false, &at(&seen[1])).0, [seen[2].clone()]);
+        let (_, hidden) = page(&mut w, true, &ask);
+        let mut wrong = vec![at(&intent_id("never")), at(&every[0]), at(&every[6])];
+        wrong.push(json!({"swarm_id": ON, "limit": 1, "cursor": hidden}));
+        // The form before: a number of eight bytes. And no position at all.
+        for position in [&5_u64.to_be_bytes()[..], &[]] {
+            let mut bytes = tag.clone();
+            bytes.extend(position);
+            wrong.push(json!({"swarm_id": ON, "limit": 1, "cursor": base64(&bytes)}));
+        }
+        let answers: Vec<Value> = wrong
+            .iter()
+            .map(|p| w.call("operator", "intent.list", p))
+            .collect();
+        for a in &answers {
+            assert_eq!(reason(a), "invalid_params");
+            assert_eq!(a, &answers[0]);
+        }
+    }
+
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    fn unbase64(t: &str) -> Vec<u8> {
+        let bits: String = t
+            .bytes()
+            .map(|b| format!("{:06b}", LETTERS.iter().position(|l| *l == b).unwrap()))
+            .collect();
+        let (whole, _) = bits.as_bytes().as_chunks::<8>();
+        whole
+            .iter()
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap())
+            .collect()
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        let mut bits: String = bytes.iter().map(|b| format!("{b:08b}")).collect();
+        while !bits.len().is_multiple_of(6) {
+            bits.push('0');
+        }
+        bits.as_bytes()
+            .chunks(6)
+            .map(|c| {
+                let n = usize::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap();
+                char::from(LETTERS[n])
+            })
+            .collect()
+    }
+
+    macro_rules! on_both_stores {
+        ($($name:ident)*) => {$(
+            mod $name {
+                #[test]
+                fn memory() {
+                    super::$name::<super::MemoryStore>();
+                }
+                #[test]
+                fn sqlite() {
+                    super::$name::<super::SqliteStore>();
+                }
+            }
+        )*};
+    }
+
+    /// Every stored result of a core operation, whichever connection asked for it: whole in
+    /// the ledger, and without a trace of the extension for a caller without the echo.
+    fn stored_results<S: FixtureStore>() {
+        let mut looked = BTreeSet::new();
+        for echo in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.echo = echo;
+            core_life(&mut w);
+            w.echo = false;
+            let calls: Vec<String> = w.log.iter().map(|(name, _)| name.clone()).collect();
+            for call in calls {
+                let mut words = call.splitn(3, ' ');
+                let (who, method) = (words.next().unwrap(), words.next().unwrap());
+                let p: Value = serde_json::from_str(words.next().unwrap()).unwrap();
+                if method == "operation.lookup" || p.get("operation_id").is_none() {
+                    continue;
+                }
+                let ask = json!({"method": method, "operation_id": p["operation_id"]});
+                let shown = w.done(who, "operation.lookup", &ask);
+                let c = w.who(who, true);
+                let whole = w.h.call(&c, "operation.lookup", &ask).result.unwrap();
+                assert_eq!(whole["status"], "committed", "{method}");
+                // The digest is that of the request as it was sent.
+                let sent = request_digest_bytes(method, p.as_object().unwrap()).unwrap();
+                let sent: String = sent.iter().map(|b| format!("{b:02x}")).collect();
+                assert_eq!(shown["params_digest"], json!(format!("sha256:{sent}")));
+                let mut whole = Value::Object(whole);
+                let revision = whole["result"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("mode_revision");
+                assert_eq!(revision.is_some(), method == "driver.attach", "{method}");
+                assert_eq!(whole, shown, "{method}");
+                looked.insert(method.to_owned());
+            }
+        }
+        // Every core method whose params have an `operation_id`.
+        let mut with_id = BTreeSet::new();
+        for file in std::fs::read_dir(protocol().join("schema")).unwrap() {
+            let schema: Value =
+                serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+            for (k, v) in schema["$defs"].as_object().cloned().unwrap_or_default() {
+                let name = k.split_once(".params").map(|(n, _)| n.to_owned());
+                let named = v["properties"].get("operation_id").is_some();
+                with_id.extend(name.filter(|n| named && !n.starts_with("paseo.")));
+            }
+        }
+        with_id.remove("operation.lookup");
+        assert_eq!(looked, with_id);
+    }
+
+    /// Extension data in a core method: `invalid_params` without the echo whatever the state
+    /// is, and with it on a Swarm that the kernel made. A `paseo.*` operation is not found.
+    fn extension_data<S: FixtureStore>() {
+        let mut w = World::<S>::new(true);
+        let created = json!({"operation_id": w.op_id(), "policy": policy(&["lead"]),
+            "registration": {"locator": "loc", "team_id": "team"}});
+        let created = w.done("operator", "swarm.create", &created)["swarm_id"].clone();
+        let unknown = json!("swarm_7123456789ABCDEFGHJKMNPQRS");
+        for field in ["workspace", "publication"] {
+            let mut answers = Vec::new();
+            for (echo, swarm) in [
+                (false, json!(ON)),
+                (false, created.clone()),
+                (false, unknown.clone()),
+                (true, created.clone()),
+            ] {
+                let mut p = w.commit(&MEMBERS);
+                p["swarm_id"] = swarm;
+                p[field] = match field {
+                    "workspace" => json!({"project_ref": "p", "replay_key": "rk-hidden-n"}),
+                    _ => json!({"publication_digest": digest("cc"), "replay_key": "rk-hidden-n"}),
+                };
+                w.echo = echo;
+                let r = w.call("operator", "policy.commit", &p);
+                w.echo = false;
+                assert_eq!(reason(&r), "invalid_params", "{field} {echo}: {r}");
+                if !echo {
+                    answers.push(r);
+                }
+            }
+            assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        }
+        let done = json!({"kind": "done", "placement": {"project_ref": "p", "workspace_ref": "w"}});
+        let p = json!({"intent_id": intent_id("never"), "lease_epoch": 1, "outcome": done});
+        assert_eq!(
+            reason(&w.call("driver", "driver.intent_report", &p)),
+            "invalid_params"
+        );
+
+        for (method, id) in [
+            ("paseo.placement.change", "op-proj-2"),
+            ("paseo.shadow.window.open", "op-window"),
+        ] {
+            let ask = json!({"method": method, "operation_id": id});
+            assert_eq!(
+                w.done("operator", "operation.lookup", &ask),
+                json!({"status": "absent"})
+            );
+            assert_eq!(w.ext("operation.lookup", &ask)["status"], "committed");
+        }
+    }
+
+    /// A policy of format 2 with a generated member (`parent_member_id`) on a `native` Swarm,
+    /// and the switch that takes the member over.
+    fn generated_in_format_2<S: FixtureStore>() {
+        let mut w = World::<S>::native();
+        let mut p = w.commit(&MEMBERS);
+        p.as_object_mut().unwrap().remove("plan");
+        p["policy"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"member_id": "kid",
+            "role_id": "worker", "pool": "p1", "parent_member_id": "lead"}));
+        assert_eq!(
+            reason(&w.call("operator", "policy.commit", &p)),
+            "not_kernel_authority"
+        );
+        w.ext("policy.commit", &p);
+        let ask = json!({"swarm_id": ON});
+        assert_eq!(
+            reason(&w.call("operator", "policy.get", &ask)),
+            "not_kernel_authority"
+        );
+        let whole = w.ext("policy.get", &ask);
+        assert_eq!(whole["policy"]["members"][4]["parent_member_id"], "lead");
+        // A session below 0.3 cannot carry the policy.
+        for version in [Version::V0_1, Version::V0_2] {
+            let c = w.h.caller("operator").unwrap().with_extension(false);
+            let r = w.h.call_at(&c, version, "policy.get", &ask);
+            assert_eq!(r.code(), Some("forbidden"));
+            let body: Value = serde_json::from_slice(&r.raw).unwrap();
+            assert!(body["error"].get("data").is_none(), "{body}");
+        }
+        let id = w.begin_kernel_with(5, &["kid"]);
+        w.commit_kernel(&id, true);
+        w.attach(1);
+        let lineage = w.done("operator", "lineage.get", &ask);
+        assert_eq!(lineage["members"][0]["member_id"], "kid");
+        assert_eq!(lineage["members"][0]["parent_member_id"], "lead");
+    }
+
+    /// Work that a drain held back: the driver without the echo hears of it after an abort.
+    fn after_an_abort<S: FixtureStore>() {
+        for work in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+            if work {
+                // An `archive`, which the end of a member issues also during a drain.
+                let old = w.session("alice");
+                let mut i = intent("late", "archive", "alice", json!({}));
+                i["expected_session"] = old;
+                w.h.seed_intents(&json!({"intents": [i]})).unwrap();
+            }
+            w.h.clock.advance(1_000);
+            let quiet = w.h.tick().unwrap();
+            assert!(quiet.is_empty(), "{quiet:?}");
+            w.heard.clear();
+            let p = json!({"transition_id": id, "reason": "r", "operation_id": "op-abort"});
+            w.ext("paseo.swarm.mode.abort", &p);
+            w.h.clock.advance(1_000);
+            let mut events = std::mem::take(&mut w.heard);
+            events.extend(w.h.tick().unwrap());
+            let hint = |e: &Event| matches!(e, Event::LifecycleAvailable { .. });
+            assert_eq!(events.iter().any(hint), work, "{events:?}");
+        }
+    }
+
+    on_both_stores!(twins hidden_ids origins cursors stored_results extension_data
+        generated_in_format_2 after_an_abort);
+}

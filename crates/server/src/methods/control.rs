@@ -22,6 +22,8 @@ use super::intents::PlanRequest;
 use super::lifecycle::refused;
 
 use super::Outcome;
+use swarm_kernel_proto::handshake::Version;
+
 use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, invalid, not_found, to_object};
@@ -53,7 +55,7 @@ impl<S: Store> Service<S> {
         };
         let key = Self::op_key(caller, Method::SwarmCreate, &p.operation_id.0);
         let digest = Self::params_digest(p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         // 1. The natural key: never an existing Swarm as success, and one outside
@@ -162,7 +164,7 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::PolicyCommit, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let next = p
@@ -171,7 +173,7 @@ impl<S: Store> Service<S> {
             .map_err(|_| invalid("the policy is not valid"))?;
         // `kernel` Swarms: lineage rules and the Apply plan, committed with the
         // policy (SPEC §14.5, §14.8).
-        let lifecycle = self.kernel_policy_commit(&swarm, &next, &p, &Self::who(caller))?;
+        let lifecycle = self.kernel_policy_commit(&swarm, &next, &p, caller)?;
         let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if p.expected_revision.get() != current {
             return Err(KernelError::Conflict("expected_revision is not current"));
@@ -228,8 +230,13 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.store.policy(&swarm)?.ok_or_else(not_found)?;
         let revision = record.revision;
-        let (result, size) =
-            policy_get_result(&self.decoded(&swarm, "policy", policy_view(record))?)?;
+        let view = self.decoded(&swarm, "policy", policy_view(record))?;
+        // A session below 0.3 does not know format 2: `forbidden`, as for all that it cannot
+        // follow (SPEC §14.1, §15.12). It ends with those sessions in H1-7.
+        if caller.version < Version::V0_3 && view.policy.format > 1 {
+            return Err(KernelError::Forbidden);
+        }
+        let (result, size) = policy_get_result(&view)?;
         // Only possible after max_frame was lowered by configuration (SPEC §7.1):
         // `internal` with an operational note, as `message.get`.
         if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
@@ -248,7 +255,7 @@ impl<S: Store> Service<S> {
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::SessionBind, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         // `kernel` Swarms bind only by completing a lifecycle intent (SPEC §14.3).

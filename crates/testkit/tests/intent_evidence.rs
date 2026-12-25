@@ -68,8 +68,8 @@ mod tests {
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
-                "driver_a": driver(DRV_A, &["ack", "lifecycle"]),
-                "driver_b": driver(DRV_B, &["ack", "lifecycle"]),
+                "driver_a": driver(DRV_A, &["ack", "lifecycle", "ext.paseo"]),
+                "driver_b": driver(DRV_B, &["ack", "lifecycle", "ext.paseo"]),
                 "driver_plain": driver(DRV_PLAIN, &["ack"])},
             "passphrases": ["operator"],
             "sessions": [
@@ -811,7 +811,7 @@ mod tests {
         ] {
             let mut f = fixture(json!([intent(I1, "reset")]));
             f["principals"]["driver_a"]["capabilities"] =
-                json!(["ack", "lifecycle", "idempotent_lifecycle"]);
+                json!(["ack", "lifecycle", "idempotent_lifecycle", "ext.paseo"]);
             let mut steps = vec![
                 attach("attach", "w", "driver_a", 1),
                 lease("first", "w", "driver_a"),

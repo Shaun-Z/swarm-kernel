@@ -446,6 +446,7 @@
       "additionalProperties": false
     },
     "intent": {
+      "description": "An intent of the kernel. One that comes from a plan with workspace has the origin apply here (SPEC §15.12).",
       "type": "object",
       "properties": {
         "intent_id": {
@@ -455,7 +456,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
         },
         "kind": {
-          "$ref": "#/$defs/intent_kind"
+          "$ref": "#/$defs/intent_kind_v0_4"
         },
         "member_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
@@ -470,9 +471,7 @@
             "spawn",
             "approve",
             "apply",
-            "restore",
             "reset",
-            "placement",
             "terminate",
             "remove",
             "stop_all",
@@ -491,15 +490,6 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
         "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "placement": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
-        },
-        "project_ref": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
-        },
-        "publication_digest": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
         "depends_on": {
@@ -1079,7 +1069,15 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/intent"
+            "description": "Without the ext.paseo echo only the first shape (SPEC §15.12).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/intent"
+              },
+              {
+                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_intent"
+              }
+            ]
           },
           "maxItems": 64
         }
@@ -1098,6 +1096,7 @@
               "const": "done"
             },
             "placement": {
+              "description": "Only with the ext.paseo echo, else invalid_params (SPEC §15.12).",
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
             }
           },
@@ -1259,7 +1258,15 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/intent"
+            "description": "Without the ext.paseo echo only the first shape (SPEC §15.12).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/intent"
+              },
+              {
+                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_intent"
+              }
+            ]
           },
           "maxItems": 200
         },

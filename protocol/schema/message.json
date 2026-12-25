@@ -182,7 +182,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
         },
         "as_of": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of_core"
         }
       },
       "required": [

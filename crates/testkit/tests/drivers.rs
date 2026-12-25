@@ -73,8 +73,9 @@ fn fixture() -> Value {
         "principals": {
             "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
             "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM],
-                "capabilities": ["ack", "lifecycle"]},
-            "driver_b": {"kind": "driver", "id": DRV_B, "scopes": [SWARM], "capabilities": ["ack"]}
+                "capabilities": ["ack", "lifecycle", "ext.paseo"]},
+            "driver_b": {"kind": "driver", "id": DRV_B, "scopes": [SWARM],
+                "capabilities": ["ack", "ext.paseo"]}
         },
         "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
         "sessions": [

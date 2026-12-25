@@ -38,10 +38,11 @@ use swarm_kernel_core::traits::{
     TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
+use swarm_kernel_proto::ext_paseo::visible::{carries_extension, hide_in_stored};
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
-use crate::caller::Caller;
+use crate::caller::{Caller, ConnectionId};
 use crate::config::Config;
 use crate::content::{SenderAuth, StoredContent, state_params};
 use crate::damage::only_removes_power;
@@ -222,8 +223,10 @@ pub struct Service<S: Store> {
     /// Wake-ups that a failed read lost after a commit: the tick tries them again
     /// (EVENTS-AUDIT, Lead #336, #342).
     missed_wakes: BTreeSet<Wake>,
-    /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
-    pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
+    /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7), apart for the
+    /// connections with the `ext.paseo` echo (`true`) and without: who has no echo cannot
+    /// tell from a hint, or from one that comes late, that the extension has work.
+    pub(crate) lifecycle_available: BTreeMap<(SwarmId, bool), (Option<MonoMs>, bool)>,
     /// `inbox.available` pacing per member (SPEC §15.9): last sent, and whether one is
     /// pending. An entry is dropped when nothing is pending and its interval has passed.
     inbox_available: BTreeMap<(SwarmId, MemberId), (Option<MonoMs>, bool)>,
@@ -321,6 +324,12 @@ pub(crate) fn audit(kind: &'static str, detail: String) -> AuditEvent {
 
 pub(crate) fn not_found() -> KernelError {
     KernelError::NotFound
+}
+
+/// Data of the migration extension in the params of a method of the kernel, from a caller
+/// without the `ext.paseo` echo or for a created Swarm (SPEC §15.12).
+pub(crate) fn extension_data() -> KernelError {
+    invalid("params hold data of an extension that is not in use here")
 }
 
 pub(crate) fn invalid(reason: &str) -> KernelError {
@@ -656,6 +665,10 @@ impl<S: Store> Service<S> {
         method: Method,
         params: Params,
     ) -> crate::methods::Outcome {
+        // Before anything stored is read, so the answer tells nothing (SPEC §15.12).
+        if !caller.extension && carries_extension(&params) {
+            return Err(extension_data());
+        }
         self.authority_gate(caller, method, &params)?;
         // The shape and scope checks of `session.credential.issue` come before its
         // replay and its gate (SPEC §15.3 checks 1–2).
@@ -847,22 +860,36 @@ impl<S: Store> Service<S> {
     /// `operation_id` with other params, `None` for a new operation.
     pub(crate) fn replay(
         &self,
+        caller: &Caller,
         key: &OperationKey,
         digest: &[u8; 32],
     ) -> Result<Option<Map<String, Value>>, KernelError> {
         match self.store.operation(key)? {
             None => Ok(None),
-            Some(op) if op.params_digest == *digest => self.stored_answer(&op.result).map(Some),
+            Some(op) if op.params_digest == *digest => {
+                let method = Method::parse(key.method).ok_or(KernelError::Internal)?;
+                self.stored_answer(caller, method, &op.result).map(Some)
+            }
             // Used with other params (SPEC §7.1).
             Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
         }
     }
 
-    /// The stored answer to an operation. Every operation answers with something, so an
-    /// empty one is damage.
-    pub(crate) fn stored_answer(&self, result: &[u8]) -> Result<Map<String, Value>, KernelError> {
+    /// The stored answer to an operation of `method`, as `caller` gets it. Every operation
+    /// answers with something, so an empty one is damage.
+    pub(crate) fn stored_answer(
+        &self,
+        caller: &Caller,
+        method: Method,
+        result: &[u8],
+    ) -> Result<Map<String, Value>, KernelError> {
         match serde_json::from_slice(result) {
-            Ok(Value::Object(map)) if !map.is_empty() => Ok(map),
+            Ok(Value::Object(mut map)) if !map.is_empty() => {
+                if !caller.extension {
+                    hide_in_stored(method, &mut map);
+                }
+                Ok(map)
+            }
             _ => Err(self.damaged_unnamed("operation")),
         }
     }
@@ -1438,27 +1465,61 @@ impl<S: Store> Service<S> {
         self.inbox_available.retain(|_, (last, pending)| {
             *pending || last.is_some_and(|l| now.0 < l.0.saturating_add(interval))
         });
-        // `lifecycle.available` goes to the Swarm's attached connections only; with
-        // no attachment the hint is dropped (an attach leases from the store).
-        for (swarm, (last, pending)) in &mut self.lifecycle_available {
-            if self.damaged.contains(swarm) {
-                *pending = false;
+        events.extend(self.flush_lifecycle(now));
+        events
+    }
+
+    /// The due `lifecycle.available` events. They go to the Swarm's attached connections
+    /// only; with no attachment the hint is dropped (an attach leases from the store). A
+    /// connection without the `ext.paseo` echo gets one only for work that it can lease
+    /// (SPEC §15.12).
+    fn flush_lifecycle(&mut self, now: MonoMs) -> Vec<Event> {
+        let interval = self.config.available_interval_ms;
+        let mut events = Vec::new();
+        for ((swarm, _), (_, pending)) in &mut self.lifecycle_available {
+            *pending &= !self.damaged.contains(swarm);
+        }
+        let due: Vec<(SwarmId, bool)> = self
+            .lifecycle_available
+            .iter()
+            .filter(|(_, (last, pending))| {
+                *pending && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            let (swarm, extension) = key;
+            let to: Vec<(DriverId, ConnectionId)> = self
+                .attachments
+                .by_swarm
+                .get(&swarm)
+                .into_iter()
+                .flatten()
+                .filter(|(_, a)| a.extension == extension)
+                .map(|(d, a)| (*d, a.connection))
+                .collect();
+            let mut sent = false;
+            let mut unread = false;
+            for (driver, connection) in to {
+                let tell = extension
+                    || self.has_kernel_work(&driver, &swarm).unwrap_or_else(|_| {
+                        unread = true;
+                        false
+                    });
+                if tell {
+                    events.push(Event::LifecycleAvailable { connection });
+                    sent = true;
+                }
             }
-            let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
-            if *pending && due {
-                *pending = false;
-                if let Some(all) = self.attachments.by_swarm.get(swarm)
-                    && !all.is_empty()
-                {
+            if let Some((last, pending)) = self.lifecycle_available.get_mut(&key) {
+                // What could not be read is tried again, but nobody is told twice.
+                *pending = unread && !sent;
+                if sent {
                     *last = Some(now);
-                    for a in all.values() {
-                        events.push(Event::LifecycleAvailable {
-                            connection: a.connection,
-                        });
-                    }
                 }
             }
         }
+        self.contain_damage();
         events
     }
 

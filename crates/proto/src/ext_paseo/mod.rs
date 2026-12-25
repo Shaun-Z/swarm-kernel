@@ -9,5 +9,6 @@ pub mod plan;
 pub mod register;
 pub mod shadow;
 pub mod switch;
+pub mod visible;
 
 pub use method::{CAPABILITY, ExtMethod, ExtParams, serves_extension};

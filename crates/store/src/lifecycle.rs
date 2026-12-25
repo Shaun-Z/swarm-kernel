@@ -1236,6 +1236,13 @@ impl LifecycleStore for SqliteStore {
             args.push(member);
             sql.push_str(&format!(" AND member_id = ?{}", args.len()));
         }
+        if filter.kernel_only {
+            // Their rows are passed over. A change of placement gives at most one for each
+            // member, a plan at most two.
+            let hidden = IntentKind::ALL.iter().filter(|k| k.is_extension());
+            let names: Vec<String> = hidden.map(|k| format!("'{}'", k.as_str())).collect();
+            sql.push_str(&format!(" AND kind NOT IN ({})", names.join(", ")));
+        }
         args.push(&limit);
         sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
         self.intent_query(swarm, &sql, &args)

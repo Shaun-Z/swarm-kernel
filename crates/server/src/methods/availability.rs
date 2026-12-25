@@ -224,7 +224,7 @@ impl<S: Store> Service<S> {
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberRelease, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         self.kernel_record(&swarm)?;

@@ -11,6 +11,7 @@ pub(crate) mod offline;
 pub(crate) mod register;
 pub(crate) mod shadow;
 pub(crate) mod switch;
+pub(crate) mod visible;
 
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};

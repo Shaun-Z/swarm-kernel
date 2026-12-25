@@ -31,8 +31,18 @@ pub(crate) fn opaque(text: &str) -> Result<OpaqueRef, StoredMismatch> {
 #[serde(deny_unknown_fields)]
 pub struct AuthorityRecordWire {
     pub authority: Str<Authority>,
-    pub native_mode: Str<NativeMode>,
-    pub mode_revision: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_mode: Option<Str<NativeMode>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode_revision: Option<Uint53>,
     pub driver_epoch: Uint53,
     pub worker_generation: Uint53,
     pub placement_revision: Uint53,
@@ -54,8 +64,8 @@ impl AuthorityRecordWire {
     pub fn from_core(r: &AuthorityRecord) -> Result<Self, StoredMismatch> {
         Ok(Self {
             authority: Str(r.authority),
-            native_mode: Str(r.ext.native_mode),
-            mode_revision: uint(r.ext.mode_revision)?,
+            native_mode: Some(Str(r.ext.native_mode)),
+            mode_revision: Some(uint(r.ext.mode_revision)?),
             driver_epoch: uint(r.driver_epoch)?,
             worker_generation: uint(r.worker_generation)?,
             placement_revision: uint(r.placement_revision)?,
@@ -122,11 +132,26 @@ pub struct SwarmListEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub registration: Option<RegistrationWire>,
-    pub registration_revision: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registration_revision: Option<Uint53>,
     pub registered_at_ms: Uint53,
     pub authority: Str<Authority>,
-    pub native_mode: Str<NativeMode>,
-    pub mode_revision: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_mode: Option<Str<NativeMode>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode_revision: Option<Uint53>,
     pub policy_revision: Uint53,
     pub lineage_revision: Uint53,
 }
@@ -288,7 +313,14 @@ pub struct SessionEndResult {
 #[serde(deny_unknown_fields)]
 pub struct DriverAttachResult {
     pub driver_epoch: Uint53,
-    pub mode_revision: Uint53,
+    /// Only with the `ext.paseo` echo (SPEC §15.12), as every optional field above that a
+    /// switch, a registration or a placement gives.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode_revision: Option<Uint53>,
 }
 
 // ------------------------------------------------------------ capability.check

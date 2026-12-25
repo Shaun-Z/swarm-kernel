@@ -208,7 +208,7 @@ impl AuthorityRecord {
                     && (self.placement_revision == 0) == c.placement.is_none()
             }
         };
-        ranged && origin && self.ext.is_consistent()
+        ranged && origin && self.ext.is_sound()
     }
 }
 

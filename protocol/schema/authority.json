@@ -80,16 +80,11 @@
       "additionalProperties": false
     },
     "authority_record": {
+      "description": "The authority record of the kernel. native_mode, mode_revision, the placement pair and the open switch are in ext-paseo.json (SPEC §15.12).",
       "type": "object",
       "properties": {
         "authority": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
-        },
-        "native_mode": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
-        },
-        "mode_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
         },
         "driver_epoch": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
@@ -99,18 +94,10 @@
         },
         "placement_revision": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "placement": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
-        },
-        "transition": {
-          "$ref": "#/$defs/transition_view"
         }
       },
       "required": [
         "authority",
-        "native_mode",
-        "mode_revision",
         "driver_epoch",
         "worker_generation",
         "placement_revision"
@@ -182,61 +169,57 @@
       "required": [],
       "additionalProperties": false
     },
+    "swarm_list_entry": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "project_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id"
+        },
+        "team_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
+        },
+        "registered_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "authority": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "project_id",
+        "team_id",
+        "registered_at_ms",
+        "authority",
+        "policy_revision",
+        "lineage_revision"
+      ],
+      "additionalProperties": false
+    },
     "swarm.list.result": {
       "type": "object",
       "properties": {
         "swarms": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "swarm_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+            "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+            "oneOf": [
+              {
+                "$ref": "#/$defs/swarm_list_entry"
               },
-              "project_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id"
-              },
-              "team_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
-              },
-              "registration": {
-                "$ref": "#/$defs/registration"
-              },
-              "registration_revision": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-              },
-              "registered_at_ms": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
-              },
-              "authority": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
-              },
-              "native_mode": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
-              },
-              "mode_revision": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-              },
-              "policy_revision": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-              },
-              "lineage_revision": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              {
+                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_swarm_list_entry"
               }
-            },
-            "required": [
-              "swarm_id",
-              "project_id",
-              "team_id",
-              "registration_revision",
-              "registered_at_ms",
-              "authority",
-              "native_mode",
-              "mode_revision",
-              "policy_revision",
-              "lineage_revision"
-            ],
-            "additionalProperties": false
+            ]
           },
           "maxItems": 200
         },
@@ -327,20 +310,24 @@
       "additionalProperties": false
     },
     "driver.attach.result": {
-      "type": "object",
-      "properties": {
-        "driver_epoch": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+      "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "driver_epoch": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            }
+          },
+          "required": [
+            "driver_epoch"
+          ],
+          "additionalProperties": false
         },
-        "mode_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        {
+          "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_driver_attach_result"
         }
-      },
-      "required": [
-        "driver_epoch",
-        "mode_revision"
-      ],
-      "additionalProperties": false
+      ]
     },
     "registration": {
       "type": "object",
@@ -552,7 +539,15 @@
       "type": "object",
       "properties": {
         "record": {
-          "$ref": "#/$defs/authority_record"
+          "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/authority_record"
+            },
+            {
+              "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_authority_record"
+            }
+          ]
         },
         "policy_revision": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
@@ -672,7 +667,8 @@
             "dispatching",
             "uncertain"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "Open intents. Without the ext.paseo echo only those of the kernel (SPEC §15.12)."
         },
         "attached": {
           "type": "boolean"

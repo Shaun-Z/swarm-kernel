@@ -84,7 +84,7 @@ mod tests {
             "principals": {
                 "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
-                    "capabilities": ["ack", "lifecycle"]},
+                    "capabilities": ["ack", "lifecycle", "ext.paseo"]},
                 "driver_plain": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
                     "capabilities": ["ack"]}
             },

@@ -67,7 +67,7 @@ pub fn encode(tag: [u8; 8], last: &MessageId) -> Result<Cursor, KernelError> {
     Cursor::try_from(b64::encode(&bytes)).map_err(|_| KernelError::Internal)
 }
 
-fn invalid() -> KernelError {
+pub(crate) fn invalid() -> KernelError {
     KernelError::InvalidParams("cursor is not valid for these params".into())
 }
 

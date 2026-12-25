@@ -344,7 +344,7 @@ mod tests {
     /// SPEC §15.10: on a `native` Swarm format 2 needs the `ext.paseo` echo of a 0.4
     /// session, which the 0.3 wire cannot give; format 1 is unchanged.
     #[test]
-    fn format_2_is_refused_on_native_swarms() {
+    fn format_2_on_a_native_swarm_needs_the_echo() {
         let mut f = fixture();
         f["authority"] =
             json!({SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 0}});
@@ -369,15 +369,30 @@ mod tests {
         v1["roles"][2]["grants"] = json!([]);
         v1["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 6,
             "max_depth": 2, "allowed_providers": ["fast"]});
-        run(
-            json!({"fixture": f, "steps": [commit("v2", policy()), commit("v1", v1)]}),
-            json!({
-                "step_expectations": [
-                    {"name": "v2", "error_code": "conflict", "error_reason": "not_kernel_primary"},
-                    {"name": "v1", "result_fields": {"revision": 1}}
-                ]
-            }),
-        );
+        // Without the echo no policy of a `native` Swarm can be reached (SPEC §15.12).
+        let mut plain = f.clone();
+        plain["principals"]["operator"]["capabilities"] = json!([]);
+        for (f, format, expected) in [
+            (&f, policy(), json!({"result_fields": {"revision": 1}})),
+            (&f, v1.clone(), json!({"result_fields": {"revision": 1}})),
+            (
+                &plain,
+                policy(),
+                json!({"error_code": "conflict", "error_reason": "not_kernel_authority"}),
+            ),
+            (
+                &plain,
+                v1,
+                json!({"error_code": "conflict", "error_reason": "not_kernel_authority"}),
+            ),
+        ] {
+            let mut expected = expected;
+            expected["name"] = json!("commit");
+            run(
+                json!({"fixture": f, "steps": [commit("commit", format)]}),
+                json!({"step_expectations": [expected]}),
+            );
+        }
     }
 
     /// A format-1 policy in format 2: `provider` → `pool`, `per_provider` → `pools`,

@@ -559,6 +559,15 @@ fn rebinding() -> Value {
         i.remove("launch_digest");
         i.remove("prompt_digest");
     }
+    // A `rebind` belongs to the extension (SPEC §15.12).
+    for driver in ["driver_a", "driver_b"] {
+        if let Some(c) = f
+            .pointer_mut(&format!("/principals/{driver}/capabilities"))
+            .and_then(Value::as_array_mut)
+        {
+            c.push(json!("ext.paseo"));
+        }
+    }
     f
 }
 

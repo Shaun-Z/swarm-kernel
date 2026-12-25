@@ -41,7 +41,7 @@ use swarm_kernel_proto::wire::{DriverBinding, MemberWire, PolicyWire};
 use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
 use crate::methods::Outcome;
-use crate::methods::intents::{settle, upsert};
+use crate::methods::intents::{Freed, settle, upsert};
 use crate::methods::lifecycle::session_wire;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
@@ -180,7 +180,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let record = self.authority_of(&swarm)?;
@@ -382,7 +382,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         match detail.record.phase {
@@ -467,7 +467,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         if !detail.record.phase.is_open() {
@@ -499,6 +499,13 @@ impl<S: Store> Service<S> {
             audit: vec![event],
             operation: Some(op),
         })?;
+        // What was issued during the drain can be leased now. A driver without the echo got
+        // no hint of it then (SPEC §15.12).
+        let freed = Freed {
+            any: false,
+            kernel: true,
+        };
+        self.mark_lifecycle_available(detail.swarm, freed);
         self.committed()?;
         Ok((result, Vec::new()))
     }
@@ -546,7 +553,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         if !detail.record.phase.is_open() {

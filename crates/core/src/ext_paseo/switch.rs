@@ -129,7 +129,7 @@ impl SwitchState {
 
     /// Whether the stored values are within the protocol's ranges and no closed switch is
     /// stored as the open one.
-    pub fn is_consistent(&self) -> bool {
+    pub fn is_sound(&self) -> bool {
         self.mode_revision <= MAX_SAFE_INTEGER
             && self.registration_revision <= MAX_SAFE_INTEGER
             && self.transition.as_ref().is_none_or(|t| t.phase.is_open())

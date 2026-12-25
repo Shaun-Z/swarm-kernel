@@ -25,7 +25,13 @@ use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AsOf {
-    pub mode_revision: Uint53,
+    /// Only with the `ext.paseo` echo (SPEC §15.12).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode_revision: Option<Uint53>,
     pub policy_revision: Uint53,
     pub lineage_revision: Uint53,
     pub placement_revision: Uint53,

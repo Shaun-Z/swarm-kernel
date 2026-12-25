@@ -1230,7 +1230,7 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::DeliveryResolve, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let d = self

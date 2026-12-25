@@ -71,7 +71,7 @@ fn fixture() -> Value {
         "principals": {
             "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
             "driver_a": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack", "ext.paseo"]},
-            "driver_b": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack"]}
+            "driver_b": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ack", "ext.paseo"]}
         },
         "sessions": [
             {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "member_id": "alice", "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
@@ -276,7 +276,7 @@ fn attach_worker_generations_epochs_and_audit() {
         .as_object_mut()
         .unwrap()
         .remove("driver_epoch");
-    f["principals"]["driver_a"]["capabilities"] = json!(["ack", "lifecycle"]);
+    f["principals"]["driver_a"]["capabilities"] = json!(["ack", "lifecycle", "ext.paseo"]);
     run(
         json!({"fixture": f, "steps": [
             attach("a5", "w1", 5, 1),

@@ -238,6 +238,15 @@ impl IntentState {
 }
 
 impl IntentKind {
+    /// Work that only the migration extension gives (SPEC §15.12). The rules of the kernel
+    /// ask this and never name one of these kinds.
+    pub const fn is_extension(self) -> bool {
+        matches!(
+            self,
+            IntentKind::Rebind | IntentKind::Publish | IntentKind::Workspace
+        )
+    }
+
     /// Kinds that complete only through the `session.bind` naming them (§14.3).
     pub const fn completes_by_bind(self) -> bool {
         matches!(
@@ -875,6 +884,8 @@ pub struct SessionEnd {
 pub struct IntentFilter {
     pub state: Option<IntentState>,
     pub member: Option<MemberId>,
+    /// Leaves out the intents of the migration extension (SPEC §15.12).
+    pub kernel_only: bool,
     /// Only intents with a lower sequence number (the page cursor).
     pub before: Option<u64>,
 }

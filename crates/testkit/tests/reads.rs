@@ -70,10 +70,12 @@ mod tests {
                 "grants": [{"capability": "team.message", "scope": ["lead"]}],
                 "state": "active", "admitted_at_ms": NOW}],
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
-                "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
+                    "capabilities": ["ext.paseo"]},
+                "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM],
+                    "capabilities": ["ack", "ext.paseo"]},
                 "driver_b": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
-                    "capabilities": ["ack"]}
+                    "capabilities": ["ack", "ext.paseo"]}
             },
             "sessions": [
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1},

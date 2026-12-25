@@ -108,7 +108,7 @@ mod tests {
 
         let max = Uint53::try_from(swarm_kernel_core::ids::MAX_SAFE_INTEGER).unwrap();
         let as_of = AsOf {
-            mode_revision: max,
+            mode_revision: Some(max),
             policy_revision: max,
             lineage_revision: max,
             placement_revision: max,

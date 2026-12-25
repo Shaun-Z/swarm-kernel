@@ -37,7 +37,8 @@ use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
 use crate::event::Event;
 use crate::ext_paseo;
-use crate::service::{Service, Store, audit, holder_traits, invalid, to_object};
+use crate::service::{Service, Store, audit, extension_data, holder_traits, invalid, to_object};
+use swarm_kernel_proto::ext_paseo::visible::carries_extension;
 
 /// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub(crate) struct Attachment {
     pub attach_epoch: u64,
     /// The binding kinds this attachment declared.
     pub kinds: Vec<BindingKind>,
+    /// The connection has the `ext.paseo` echo (SPEC §15.12).
+    pub extension: bool,
 }
 
 /// Volatile attachment state. Attachments belong to live connections, so a restart
@@ -466,6 +469,11 @@ impl<S: Store> Service<S> {
         if record.is_created() && method.is_extension() {
             return Err(refused(Reason::NotExtensionSwarm));
         }
+        // Nor does a created Swarm take data of the extension in a method of the kernel,
+        // from whoever has the echo (SPEC §15.12).
+        if record.is_created() && carries_extension(params) {
+            return Err(extension_data());
+        }
         // The policy of a `native` Swarm belongs to the extension (SPEC §15.12): before the
         // replay and the gate, so that nothing stored is answered and no grant is spent.
         // Sessions below 0.3 cannot ask for the echo and keep their rules; H1-7 ends them and
@@ -645,11 +653,12 @@ impl<S: Store> Service<S> {
 
     fn list_entry(
         &self,
+        caller: &Caller,
         s: &SwarmRecord,
         r: &AuthorityRecord,
     ) -> Result<SwarmListEntry, KernelError> {
         let policy_revision = self.store.policy(&s.swarm_id)?.map_or(0, |p| p.revision);
-        Ok(SwarmListEntry {
+        Ok(caller.shown(SwarmListEntry {
             swarm_id: Str(s.swarm_id),
             project_id: Str(s.project_id),
             team_id: Str(s.team_id.clone()),
@@ -662,14 +671,14 @@ impl<S: Store> Service<S> {
                     .map(RegistrationWire::from_core)
                     .transpose(),
             )?,
-            registration_revision: uint(r.ext.registration_revision)?,
+            registration_revision: Some(uint(r.ext.registration_revision)?),
             registered_at_ms: uint(r.registered_at.0)?,
             authority: Str(r.authority),
-            native_mode: Str(r.ext.native_mode),
-            mode_revision: uint(r.ext.mode_revision)?,
+            native_mode: Some(Str(r.ext.native_mode)),
+            mode_revision: Some(uint(r.ext.mode_revision)?),
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(r.lineage_revision)?,
-        })
+        }))
     }
 
     /// `swarm.list`: the caller's Swarms, oldest first (registration time, then
@@ -733,7 +742,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let entry = self.list_entry(&row.0, &row.1)?;
+            let entry = self.list_entry(caller, &row.0, &row.1)?;
             if !budget.take(encoded_len(&entry)?) {
                 more = true;
                 break;
@@ -756,6 +765,10 @@ impl<S: Store> Service<S> {
         let Some(method) = Method::parse(p.method.as_str()) else {
             return Ok((absent()?, Vec::new()));
         };
+        // Nor has a method that the caller may not use, whoever made its operations.
+        if method.is_extension() && !caller.extension {
+            return Ok((absent()?, Vec::new()));
+        }
         let key = OperationKey {
             principal: caller.principal,
             method: method.as_str(),
@@ -769,7 +782,7 @@ impl<S: Store> Service<S> {
         let Some(digest) = op.request_digest else {
             return Err(refused(Reason::OperationConflict));
         };
-        let result = self.stored_answer(&op.result)?;
+        let result = self.stored_answer(caller, method, &op.result)?;
         let out = OperationLookupResult::Committed {
             params_digest: Digest::sha256(&digest),
             result,
@@ -866,11 +879,13 @@ impl<S: Store> Service<S> {
             Err(DriverAttachRefusal::Exhausted) => return Err(KernelError::Internal),
         };
         let attach_epoch = attach.attachment.attach_epoch;
-        let result = to_object(&DriverAttachResult {
+        let whole = DriverAttachResult {
             driver_epoch: uint(attach.swarm.driver_epoch)?,
-            mode_revision: uint(record.ext.mode_revision)?,
-        })?;
-        let op = self.operation(key, digest, &result)?;
+            mode_revision: Some(uint(record.ext.mode_revision)?),
+        };
+        // Stored whole: who looks the operation up may have the echo or not.
+        let op = self.operation(key, digest, &to_object(&whole)?)?;
+        let result = to_object(&caller.shown(whole))?;
         // This Driver cannot report that a member works again, so none of its members
         // may wait for it (SPEC §15.4 "Availability on attach").
         let availability = if caller.availability {
@@ -917,6 +932,7 @@ impl<S: Store> Service<S> {
                 epoch: attach.swarm.driver_epoch,
                 attach_epoch,
                 kinds,
+                extension: caller.extension,
             },
         );
         if let Some(prev) = previous

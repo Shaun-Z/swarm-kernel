@@ -36,7 +36,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let locator = p.locator.as_str();

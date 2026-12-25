@@ -1036,6 +1036,11 @@ impl<S: FixtureStore> Harness<S> {
         self.seed_grants(&json!({"grants": [grant]}))
     }
 
+    /// Stores the `intents` of `fixture` now, as an operation of the kernel would.
+    pub fn seed_intents(&mut self, fixture: &Value) -> Result<(), String> {
+        crate::vectors_lifecycle::seed(self, fixture)
+    }
+
     /// What the grant of a request is bound to in the ledger now (SPEC §12.4), as
     /// `operator approve` stores it.
     pub fn facts_digest(&self, method: &str, params: &Value) -> [u8; 32] {

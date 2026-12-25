@@ -128,7 +128,7 @@ impl<S: Store> Service<S> {
         let page = loop {
             // Only the round that counts says what it passed over.
             self.notes.truncate(noted);
-            let page = self.inbox_page(&own, p, after, tag, now)?;
+            let page = self.inbox_page(caller, &own, p, after, tag, now)?;
             if page.exposed.is_empty() && page.lost.is_empty() {
                 break page;
             }
@@ -146,6 +146,7 @@ impl<S: Store> Service<S> {
 
     fn inbox_page(
         &mut self,
+        caller: &Caller,
         own: &OwnCredential,
         p: &MessageInboxParams,
         mut after: Option<MessageId>,
@@ -160,7 +161,7 @@ impl<S: Store> Service<S> {
             result: MessageInboxResult {
                 items: Vec::new(),
                 next_cursor: None,
-                as_of: self.as_of(&record, policy_revision, now)?,
+                as_of: self.as_of(caller, &record, policy_revision, now)?,
             },
             exposed: Vec::new(),
             lost: Vec::new(),

@@ -58,6 +58,7 @@ use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
 use crate::event::Event;
+use crate::ext_paseo::visible::KnownKinds;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -277,6 +278,19 @@ pub(super) struct Settled {
     /// Members whose native session may still run, because no `archive` could be issued
     /// for a session whose row cannot be read or is not found.
     unarchived: Vec<MemberId>,
+}
+
+/// See [`Service::is_ready`].
+struct Readiness {
+    now: WallMs,
+    /// A `draining_out` transition leases only its frozen manifest (SPEC §14.9):
+    /// termination intents issued during the drain wait for the commit.
+    frozen: Option<BTreeSet<String>>,
+    open: BTreeSet<IntentId>,
+    /// Intents that are not open, each read by its ID once: whether it is `done`.
+    done: BTreeMap<IntentId, bool>,
+    /// The members that an intent runs for.
+    busy: BTreeSet<MemberId>,
 }
 
 /// The open session rows that do not say readably whose they are.
@@ -522,7 +536,7 @@ impl<S: Store> Service<S> {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberSpawn, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let now = self.now();
@@ -747,7 +761,7 @@ impl<S: Store> Service<S> {
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberApprove, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let now = self.now();
@@ -873,7 +887,7 @@ impl<S: Store> Service<S> {
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberReject, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let now = self.now();
@@ -928,7 +942,7 @@ impl<S: Store> Service<S> {
         }
         let key = Self::op_key(caller, Method::MemberTerminate, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((terminate_result_at(caller.version, result), Vec::new()));
         }
         let now = self.now();
@@ -1471,13 +1485,13 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         next: &Policy,
         p: &swarm_kernel_proto::wire::PolicyCommitParams,
-        by: &str,
+        caller: &Caller,
     ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
         let record = self.authority_of(swarm)?;
         if !record.is_kernel() {
-            // Format 2 on a `native` Swarm needs the `ext.paseo` echo of a 0.4 session
-            // (SPEC §15.10, §15.12), which the 0.3 wire cannot give.
-            if next.format() == PolicyFormat::V2 {
+            // Format 2 on a `native` Swarm needs the `ext.paseo` echo, which a session below
+            // 0.3 cannot have (SPEC §15.10, §15.12).
+            if next.format() == PolicyFormat::V2 && !caller.extension {
                 return Err(refused(Reason::NotKernelPrimary));
             }
             // The plan exists only on `kernel` Swarms (§14.8): 0.1/0.2 behaviour is
@@ -1487,6 +1501,7 @@ impl<S: Store> Service<S> {
             }
             return Ok(None);
         }
+        let by = &Self::who(caller);
         if next.has_generated_members() {
             return Err(refused(Reason::GeneratedMemberInPolicy));
         }
@@ -1701,18 +1716,19 @@ impl<S: Store> Service<S> {
 
     pub(super) fn as_of(
         &self,
+        caller: &Caller,
         record: &AuthorityRecord,
         policy_revision: u64,
         now: WallMs,
     ) -> Result<AsOf, KernelError> {
-        Ok(AsOf {
-            mode_revision: uint(record.ext.mode_revision)?,
+        Ok(caller.shown(AsOf {
+            mode_revision: Some(uint(record.ext.mode_revision)?),
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             placement_revision: uint(record.placement_revision)?,
             driver_epoch: uint(record.driver_epoch)?,
             read_at_ms: uint(now.0)?,
-        })
+        }))
     }
 
     /// `as_of` for a read on any Swarm (SPEC §14.11), only for 0.3 sessions; lower
@@ -1728,7 +1744,7 @@ impl<S: Store> Service<S> {
         }
         let record = self.authority_of(swarm)?;
         let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
-        self.as_of(&record, policy_revision, now).map(Some)
+        self.as_of(caller, &record, policy_revision, now).map(Some)
     }
 
     pub(crate) fn lineage_get(&mut self, caller: &Caller, p: LineageGetParams) -> Outcome {
@@ -1749,7 +1765,7 @@ impl<S: Store> Service<S> {
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             members: out,
-            as_of: self.as_of(&record, policy_revision, now)?,
+            as_of: self.as_of(caller, &record, policy_revision, now)?,
         })?;
         Ok((result, Vec::new()))
     }
@@ -1841,20 +1857,11 @@ impl<S: Store> Service<S> {
         if !(1..=MAX_INTENT_BATCH).contains(&max) {
             return Err(invalid("max must be 1-64"));
         }
+        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let mut leased: Vec<IntentWire> = Vec::new();
-        // A draining_out transition leases only its frozen manifest (SPEC §14.9):
-        // termination intents issued during the drain wait for the commit.
-        let frozen = self.drain_manifest(&record)?;
-        // Open intents only (P3-10b3); a dependency that is not open is settled and
-        // read by ID once (`done` caches the answer).
         let intents = self.store.open_intents(&swarm)?;
-        let open: BTreeSet<IntentId> = intents.iter().map(|i| i.intent_id).collect();
-        let mut done: BTreeMap<IntentId, bool> = BTreeMap::new();
-        let mut busy: BTreeSet<MemberId> = intents
-            .iter()
-            .filter(|i| i.state == IntentState::Dispatching)
-            .filter_map(|i| i.member.clone())
-            .collect();
+        let mut ready = self.readiness(&record, &intents, now)?;
+        let mut known = KnownKinds::new();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let mut in_use: Option<Vec<(SessionId, DriverBinding)>> = None;
         let mut used = RESPONSE_OVERHEAD;
@@ -1863,51 +1870,12 @@ impl<S: Store> Service<S> {
             if leased.len() >= max {
                 break;
             }
-            if i.state != IntentState::Pending || now.0 >= i.expires_at.0 {
-                continue;
-            }
-            if frozen
-                .as_ref()
-                .is_some_and(|f| !f.contains(&i.intent_id.to_string()))
-            {
-                continue;
-            }
-            let mut ready = true;
-            for d in &i.depends_on {
-                let is_done = if open.contains(d) {
-                    false
-                } else if let Some(known) = done.get(d) {
-                    *known
-                } else {
-                    let known = self
-                        .store
-                        .intent(d)?
-                        .is_some_and(|x| x.swarm == swarm && x.state == IntentState::Done);
-                    done.insert(*d, known);
-                    known
-                };
-                if !is_done {
-                    ready = false;
-                    break;
-                }
-            }
-            if !ready {
-                continue;
-            }
-            if let Some(member) = &i.member
-                && busy.contains(member)
-            {
-                continue;
-            }
-            // Kind, owner and pin routing (SPEC §15.8).
-            if !self.may_lease_intent(caller, i)? {
+            if !caller.sees(i.kind) || !self.is_ready(&mut ready, &driver, i)? {
                 continue;
             }
             // An `archive` never ends what a current session uses (SPEC §14.7). Here the
             // sessions of every Swarm count: a native object can be bound in several.
-            if i.kind == IntentKind::Archive
-                && let Some(driver) = caller.driver_id()
-            {
+            if i.kind == IntentKind::Archive {
                 let sessions = match &in_use {
                     Some(known) => known,
                     None => in_use.insert(self.in_use_by(&driver)?),
@@ -1948,7 +1916,7 @@ impl<S: Store> Service<S> {
                 principal: caller.driver_id(),
                 attach_epoch: self.attach_epoch_of(caller, &swarm),
             });
-            let wire = self.decoded(&swarm, "intent", intent_wire(&next))?;
+            let wire = self.intent_shown(caller, &next, &mut known)?;
             let size = serde_json::to_vec(&wire)
                 .map_err(internal)?
                 .len()
@@ -1958,7 +1926,7 @@ impl<S: Store> Service<S> {
             }
             used = used.saturating_add(size);
             if let Some(member) = &i.member {
-                busy.insert(member.clone());
+                ready.busy.insert(member.clone());
             }
             ids.push(i.intent_id.to_string());
             leased.push(wire);
@@ -1994,6 +1962,81 @@ impl<S: Store> Service<S> {
             to_object(&DriverIntentsResult { intents: leased })?,
             Vec::new(),
         ))
+    }
+
+    /// What [`Self::is_ready`] needs to know about all open intents of a Swarm.
+    fn readiness(
+        &self,
+        record: &AuthorityRecord,
+        intents: &[Intent],
+        now: WallMs,
+    ) -> Result<Readiness, KernelError> {
+        let running = intents
+            .iter()
+            .filter(|i| i.state == IntentState::Dispatching);
+        Ok(Readiness {
+            now,
+            frozen: self.drain_manifest(record)?,
+            open: intents.iter().map(|i| i.intent_id).collect(),
+            done: BTreeMap::new(),
+            busy: running.filter_map(|i| i.member.clone()).collect(),
+        })
+    }
+
+    /// Whether `driver` may lease the open intent `i` now: `pending`, all it depends on is
+    /// done, no other intent of its member runs, and it goes to this driver.
+    fn is_ready(
+        &self,
+        r: &mut Readiness,
+        driver: &DriverId,
+        i: &Intent,
+    ) -> Result<bool, KernelError> {
+        if i.state != IntentState::Pending || r.now.0 >= i.expires_at.0 {
+            return Ok(false);
+        }
+        let frozen_out = |f: &BTreeSet<String>| !f.contains(&i.intent_id.to_string());
+        if r.frozen.as_ref().is_some_and(frozen_out) {
+            return Ok(false);
+        }
+        for d in &i.depends_on {
+            let is_done = if r.open.contains(d) {
+                false
+            } else if let Some(known) = r.done.get(d) {
+                *known
+            } else {
+                let known = self
+                    .store
+                    .intent(d)?
+                    .is_some_and(|x| x.swarm == i.swarm && x.state == IntentState::Done);
+                r.done.insert(*d, known);
+                known
+            };
+            if !is_done {
+                return Ok(false);
+            }
+        }
+        if i.member.as_ref().is_some_and(|m| r.busy.contains(m)) {
+            return Ok(false);
+        }
+        // Kind, owner and pin routing (SPEC §15.8).
+        self.may_lease_intent(driver, i)
+    }
+
+    /// Whether `driver` could lease an intent of the kernel in `swarm` now.
+    pub(crate) fn has_kernel_work(
+        &self,
+        driver: &DriverId,
+        swarm: &SwarmId,
+    ) -> Result<bool, KernelError> {
+        let record = self.authority_of(swarm)?;
+        let intents = self.store.open_intents(swarm)?;
+        let mut ready = self.readiness(&record, &intents, self.wall_now())?;
+        for i in intents.iter().filter(|i| !i.kind.is_extension()) {
+            if self.is_ready(&mut ready, driver, i)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The current sessions of `driver` in every Swarm, with what each is bound to.
@@ -2112,8 +2155,7 @@ impl<S: Store> Service<S> {
         let live = lineage.as_ref().map(|m| m.generation);
         let its_own = |g: Option<u64>| g == live || (configured && g.is_none());
         let intent = self
-            .store
-            .intent(&intent_id)?
+            .intent_for(caller, &intent_id)?
             .filter(|i| i.swarm == swarm)
             .ok_or_else(|| refused(Reason::IntentStale))?;
         // During a drain only a manifest intent may complete (ruling #1387 Q5).

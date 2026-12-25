@@ -54,7 +54,7 @@ mod tests {
     /// A `kernel` Swarm whose configured members `lead` (Orchestrator) and `alice` may
     /// spawn `codex` members, and one driver.
     fn fixture(idempotent: bool) -> Value {
-        let mut capabilities = vec!["ack", "lifecycle"];
+        let mut capabilities = vec!["ack", "lifecycle", "ext.paseo"];
         if idempotent {
             capabilities.push("idempotent_lifecycle");
         }

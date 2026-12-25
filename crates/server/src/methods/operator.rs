@@ -41,7 +41,7 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         params: &Params,
     ) -> Result<Option<(SwarmId, AuthorityRecord)>, KernelError> {
-        let Some(swarm) = self.swarm_named(params)? else {
+        let Some(swarm) = self.swarm_named(Some(caller), params)? else {
             return Ok(None);
         };
         match self.in_scope(caller, &swarm) {
@@ -71,7 +71,12 @@ impl<S: Store> Service<S> {
     }
 
     /// The Swarm that a gated request names, itself or through a record of the Swarm.
-    fn swarm_named(&self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
+    /// For `caller` an intent that it does not see is an unknown one (SPEC §15.12).
+    fn swarm_named(
+        &self,
+        caller: Option<&Caller>,
+        params: &Params,
+    ) -> Result<Option<SwarmId>, KernelError> {
         Ok(match params.named() {
             Named::Swarm(s) => Some(s),
             Named::Window(w) => self.store.shadow_window(&w)?.map(|w| w.swarm),
@@ -79,7 +84,10 @@ impl<S: Store> Service<S> {
             // `kernel` and managed `native` Swarms).
             Named::None => match params {
                 Params::IntentResolve(p) => {
-                    let intent = self.store.intent(&p.intent_id.0)?;
+                    let intent = match caller {
+                        Some(caller) => self.intent_for(caller, &p.intent_id.0)?,
+                        None => self.store.intent(&p.intent_id.0)?,
+                    };
                     intent.map(|i| i.swarm)
                 }
                 _ => None,
@@ -92,7 +100,7 @@ impl<S: Store> Service<S> {
     /// a starting kernel reads, because each of these reads can mark a Swarm.
     pub fn damaged_swarm_named(&mut self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
         self.mark_damaged()?;
-        let named = self.swarm_named(params);
+        let named = self.swarm_named(None, params);
         self.contain_damage();
         Ok(named?.filter(|s| self.is_damaged(s)))
     }
@@ -106,6 +114,19 @@ impl<S: Store> Service<S> {
         self.check_ledger()?;
         self.store.waiting(None)?;
         self.contain_damage();
+        Ok(())
+    }
+
+    /// `intent.resolve` of an intent that is hidden from `caller` is refused as one that
+    /// nobody approved, which is also the answer for an unknown intent. The grant stays as
+    /// it is, for a connection with the `ext.paseo` echo (SPEC §15.12).
+    fn names_nothing_hidden(&self, caller: &Caller, params: &Params) -> Result<(), KernelError> {
+        if let Params::IntentResolve(p) = params {
+            let named = self.store.intent(&p.intent_id.0)?;
+            if named.is_some_and(|i| !caller.sees(i.kind)) {
+                return Err(approval_required());
+            }
+        }
         Ok(())
     }
 
@@ -194,6 +215,7 @@ impl<S: Store> Service<S> {
                 if let Some(op) = operation_id(params) {
                     let key = Self::op_key(caller, method, op);
                     if let Some(stored) = self.store.operation(&key)? {
+                        self.names_nothing_hidden(caller, params)?;
                         self.auth = stored.auth;
                         return Ok(());
                     }
@@ -218,6 +240,7 @@ impl<S: Store> Service<S> {
                 if usable.is_empty() {
                     return Err(approval_required());
                 }
+                self.names_nothing_hidden(caller, params)?;
                 // Facts that cannot be read cannot be compared: the only refusal that
                 // leaves the grant as it is.
                 let facts = self.approval_facts(params)?;

@@ -129,7 +129,7 @@ impl<S: Store> Service<S> {
             Some(id) => {
                 let key = Self::op_key(caller, Method::SessionCredentialIssue, &id.0);
                 let digest = Self::params_digest(&p)?;
-                if let Some(result) = self.replay(&key, &digest)? {
+                if let Some(result) = self.replay(caller, &key, &digest)? {
                     return Ok((result, Vec::new()));
                 }
                 Some((key, digest))
@@ -198,7 +198,7 @@ impl<S: Store> Service<S> {
             Err(StoreError::Conflict) => {
                 if let Some(id) = &p.operation_id {
                     let key = Self::op_key(caller, Method::SessionCredentialIssue, &id.0);
-                    if let Some(result) = self.replay(&key, &Self::params_digest(&p)?)? {
+                    if let Some(result) = self.replay(caller, &key, &Self::params_digest(&p)?)? {
                         return Ok((result, Vec::new()));
                     }
                 }
@@ -564,7 +564,7 @@ impl<S: Store> Service<S> {
             expires_at_ms: Uint53::try_from(own.expires_at.0).map_err(|_| KernelError::Internal)?,
             ceiling: own.ceiling_wire,
             effective,
-            as_of: self.as_of(&record, policy_revision, now)?,
+            as_of: self.as_of(caller, &record, policy_revision, now)?,
         })?;
         Ok((result, Vec::new()))
     }

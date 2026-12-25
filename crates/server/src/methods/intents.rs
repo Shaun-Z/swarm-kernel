@@ -16,7 +16,7 @@ use swarm_kernel_core::binding::{
 };
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::Placement;
-use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
     LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
@@ -38,11 +38,12 @@ use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
 
 use super::Outcome;
 use super::domain::Stranded;
-use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, replay_in_use, uint};
+use super::lifecycle::{after, digest_bytes, next_seq, refused, replay_in_use, uint};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
+use crate::ext_paseo::visible::KnownKinds;
 use crate::members::Members;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
@@ -223,6 +224,14 @@ pub(super) fn member_intents(write: &LifecycleWrite) -> Vec<MemberIntentWire> {
         .collect()
 }
 
+/// Whose `driver.intents` may give more after a write: `any` of the Swarm's intents, and
+/// `kernel` for a connection that sees only those of the kernel (SPEC §15.12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Freed {
+    pub any: bool,
+    pub kernel: bool,
+}
+
 /// What the Apply plan adds to a `kernel` `policy.commit` (SPEC §14.8).
 pub(crate) struct KernelCommit {
     pub write: LifecycleWrite,
@@ -261,19 +270,17 @@ impl<S: Store> Service<S> {
         let swarm = write.swarm;
         self.store.commit_lifecycle(write)?;
         self.stranded.extend(stranded);
-        if wake {
-            self.mark_lifecycle_available(swarm);
-        }
+        self.mark_lifecycle_available(swarm, wake);
         Ok(())
     }
 
     /// What [`Self::commit_intents`] adds to `write` before the store commits it: the
     /// cascade, the strands and the pins that end. Returns the stranded deliveries and
-    /// whether the commit may make another intent leasable.
+    /// for whom the commit may make another intent leasable.
     pub(crate) fn prepare_lifecycle_write(
         &self,
         write: &mut LifecycleWrite,
-    ) -> Result<(Vec<Stranded>, bool), KernelError> {
+    ) -> Result<(Vec<Stranded>, Freed), KernelError> {
         if !write.intents.is_empty() {
             self.cascade_dependencies(write)?;
         }
@@ -291,11 +298,43 @@ impl<S: Store> Service<S> {
                 i.pin = None;
             }
         }
-        let wake = write
+        let freed = self.freed_by(write)?;
+        Ok((stranded, freed))
+    }
+
+    /// For whom `write` may make an intent leasable.
+    fn freed_by(&self, write: &LifecycleWrite) -> Result<Freed, KernelError> {
+        let idle = |u: &&IntentUpsert| u.intent.state != IntentState::Dispatching;
+        let mut freed = Freed {
+            any: write.intents.iter().any(|u| idle(&u)),
+            kernel: false,
+        };
+        let changed = |u: &&IntentUpsert| u.expected.map(|(s, _)| s) != Some(u.intent.state);
+        let (hidden, own): (Vec<_>, Vec<_>) = write
             .intents
             .iter()
-            .any(|u| u.intent.state != IntentState::Dispatching);
-        Ok((stranded, wake))
+            .filter(idle)
+            .filter(changed)
+            .partition(|u| u.intent.kind.is_extension());
+        freed.kernel = !own.is_empty();
+        // An intent of the extension counts only when one of the kernel waits for it.
+        // Anything else would tell when the extension works.
+        let hidden: Vec<&Intent> = hidden
+            .iter()
+            .filter(|u| u.expected.is_some())
+            .map(|u| &u.intent)
+            .collect();
+        if !freed.kernel && !hidden.is_empty() {
+            freed.kernel = self.store.open_intents(&write.swarm)?.iter().any(|i| {
+                !i.kind.is_extension()
+                    && i.state == IntentState::Pending
+                    && hidden.iter().any(|h| {
+                        i.depends_on.contains(&h.intent_id)
+                            || (i.member.is_some() && i.member == h.member)
+                    })
+            });
+        }
+        Ok(freed)
     }
 
     /// [`Self::commit_intents`] for a request: the after-commit fault point follows.
@@ -307,11 +346,15 @@ impl<S: Store> Service<S> {
         self.committed()
     }
 
-    pub(crate) fn mark_lifecycle_available(&mut self, swarm: SwarmId) {
-        self.lifecycle_available
-            .entry(swarm)
-            .or_insert((None, false))
-            .1 = true;
+    pub(crate) fn mark_lifecycle_available(&mut self, swarm: SwarmId, freed: Freed) {
+        for (extension, pending) in [(true, freed.any), (false, freed.kernel)] {
+            if pending {
+                self.lifecycle_available
+                    .entry((swarm, extension))
+                    .or_insert((None, false))
+                    .1 = true;
+            }
+        }
     }
 
     fn cascade_dependencies(&self, write: &mut LifecycleWrite) -> Result<(), KernelError> {
@@ -513,7 +556,7 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         id: &IntentId,
     ) -> Result<(Intent, AuthorityRecord), KernelError> {
-        let intent = self.store.intent(id)?.ok_or_else(not_found)?;
+        let intent = self.intent_for(caller, id)?.ok_or_else(not_found)?;
         self.in_scope(caller, &intent.swarm)?;
         let record = self.kernel_record(&intent.swarm)?;
         Ok((intent, record))
@@ -651,7 +694,9 @@ impl<S: Store> Service<S> {
         p: DriverIntentReportParams,
     ) -> Outcome {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
-        let i = self.store.intent(&p.intent_id.0)?.ok_or_else(not_found)?;
+        let i = self
+            .intent_for(caller, &p.intent_id.0)?
+            .ok_or_else(not_found)?;
         self.in_scope(caller, &i.swarm)?;
         // A pinned intent, live or settled, belongs to its effect domain (SPEC §15.8
         // "Unknown outcomes never cross domains"). Only a caller that can act in the
@@ -955,7 +1000,7 @@ impl<S: Store> Service<S> {
         let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
         let key = Self::op_key(caller, Method::IntentResolve, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         // `abandon` accepts every non-terminal intent; `retry` only an `uncertain` one
@@ -1040,22 +1085,23 @@ impl<S: Store> Service<S> {
     /// declares the intent's kind, and a pinned intent stays with its principal and
     /// kind. An intent that may have run without a recorded pin takes no one.
     pub(crate) fn may_act_pinned(&self, caller: &Caller, i: &Intent) -> bool {
-        let Some(driver) = caller.driver_id() else {
-            return false;
-        };
-        let Some(a) = self.attachments.get(&i.swarm, &driver) else {
+        caller.driver_id().is_some_and(|d| self.is_in_domain(&d, i))
+    }
+
+    fn is_in_domain(&self, driver: &DriverId, i: &Intent) -> bool {
+        let Some(a) = self.attachments.get(&i.swarm, driver) else {
             return false;
         };
         may_act_on_intent(
             intent_may_have_run(i.state, i.outcome_unknown),
             i.pin.as_ref(),
             &intent_kind(i),
-            &driver,
+            driver,
             &a.kinds,
         )
     }
 
-    /// Whether `caller` may lease the `pending` intent `i` (SPEC §15.8 routing): the
+    /// Whether `driver` may lease the `pending` intent `i` (SPEC §15.8 routing): the
     /// pin rule, then by kind. `archive` goes only to the owner of the session it
     /// names. `reset` goes to nobody once its expected session stopped being current;
     /// until then only to that session's owner when the kinds match, else to any
@@ -1063,15 +1109,12 @@ impl<S: Store> Service<S> {
     /// `create` and the extension's kinds to any attachment that declared the kind.
     pub(crate) fn may_lease_intent(
         &self,
-        caller: &Caller,
+        driver: &DriverId,
         i: &Intent,
     ) -> Result<bool, KernelError> {
-        if !self.may_act_pinned(caller, i) {
+        if !self.is_in_domain(driver, i) {
             return Ok(false);
         }
-        let Some(driver) = caller.driver_id() else {
-            return Ok(false);
-        };
         let named = |pin: Option<SessionPin>| -> Result<Option<SessionRecord>, KernelError> {
             let Some(pin) = pin else {
                 return Ok(None);
@@ -1086,12 +1129,12 @@ impl<S: Store> Service<S> {
         }
         Ok(match i.kind {
             IntentKind::Archive => {
-                named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(driver))
+                named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(*driver))
             }
             IntentKind::Reset => match named(i.expected_session)? {
                 Some(s) => {
                     let kind = self.decoded(&s.swarm, "session", session_kind(&s))?;
-                    kind != intent_kind(i) || s.owner.is_driver(driver)
+                    kind != intent_kind(i) || s.owner.is_driver(*driver)
                 }
                 None => true,
             },
@@ -1155,17 +1198,26 @@ impl<S: Store> Service<S> {
         let mut unbound = p.clone();
         unbound.cursor = None;
         let tag = cursor::params_tag(
-            b"swarm-kernel/intent-list-cursor/2",
+            b"swarm-kernel/intent-list-cursor/3",
             &caller.principal,
             &unbound,
         )?;
+        // The position is the last intent returned, by its ID: its `seq` would show how many
+        // hidden intents are between two rows (SPEC §15.12). One that this caller cannot
+        // name is no position, whatever the reason.
         let before: Option<u64> = match &p.cursor {
             None => None,
             Some(c) => {
                 let position = cursor::decode_position(c, tag)?;
-                let seq = <[u8; 8]>::try_from(position.as_slice())
-                    .map_err(|_| invalid("cursor is not valid for these params"))?;
-                Some(u64::from_be_bytes(seq))
+                let last = <[u8; 16]>::try_from(position.as_slice())
+                    .ok()
+                    .map(|id| IntentId::from_u128(u128::from_be_bytes(id)))
+                    .map(|id| self.intent_for(caller, &id))
+                    .transpose()?
+                    .flatten()
+                    .filter(|i| i.swarm == swarm)
+                    .ok_or_else(cursor::invalid)?;
+                Some(last.seq)
             }
         };
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
@@ -1174,19 +1226,22 @@ impl<S: Store> Service<S> {
         let filter = IntentFilter {
             state: p.state.as_ref().map(|s| s.0),
             member: p.member_id.as_ref().map(|m| m.0.clone()),
+            kernel_only: !caller.extension,
             before,
         };
         let rows: Vec<Intent> =
             self.store
                 .intents_page(&swarm, &filter, limit.saturating_add(1))?;
-        let cursor_at = |row: &Intent| cursor::encode_position(tag, &row.seq.to_be_bytes());
+        let cursor_at =
+            |row: &Intent| cursor::encode_position(tag, &row.intent_id.as_u128().to_be_bytes());
         let mut result = IntentListResult {
             intents: Vec::new(),
             next_cursor: rows.first().map(cursor_at).transpose()?,
-            as_of: self.as_of(&record, policy_revision, now)?,
+            as_of: self.as_of(caller, &record, policy_revision, now)?,
         };
         // Fewer intents than asked when the result would not fit in `max_frame`.
         let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        let mut known = KnownKinds::new();
         let mut last: Option<&Intent> = None;
         let mut more = false;
         for row in &rows {
@@ -1194,7 +1249,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = self.decoded(&swarm, "intent", intent_wire(row))?;
+            let wire = self.intent_shown(caller, row, &mut known)?;
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;
@@ -1214,7 +1269,7 @@ impl<S: Store> Service<S> {
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberReset, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let now = self.now();
@@ -1321,7 +1376,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let now = self.now();

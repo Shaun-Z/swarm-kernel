@@ -6,7 +6,7 @@
   "$defs": {
     "as_of_v0_4": {
       "x-since": "0.4",
-      "description": "0.4 provenance: as 0.3, plus the caller's own attach_epoch for a driver with an attachment to the Swarm (SPEC §15.4). Drivers fence on attach_epoch; driver_epoch is the Swarm-level counter for the extension.",
+      "description": "0.4 provenance: as 0.3, plus the caller's own attach_epoch for a driver with an attachment to the Swarm (SPEC §15.4). mode_revision only with the ext.paseo echo (SPEC §15.12). Drivers fence on attach_epoch; driver_epoch is the Swarm-level counter for the extension.",
       "type": "object",
       "properties": {
         "mode_revision": {
@@ -32,7 +32,6 @@
         }
       },
       "required": [
-        "mode_revision",
         "policy_revision",
         "lineage_revision",
         "placement_revision",
@@ -334,17 +333,24 @@
     },
     "as_of": {
       "x-since": "0.3",
+      "description": "Provenance of a 0.3 read result (SPEC §14.11). With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+      "oneOf": [
+        { "$ref": "#/$defs/as_of_core" },
+        { "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_as_of" }
+      ]
+    },
+    "as_of_core": {
+      "x-since": "0.3",
       "description": "Provenance of a 0.3 read result, read in the same transaction (SPEC §14.11).",
       "type": "object",
       "properties": {
-        "mode_revision": { "$ref": "#/$defs/uint53" },
         "policy_revision": { "$ref": "#/$defs/uint53" },
         "lineage_revision": { "$ref": "#/$defs/uint53" },
         "placement_revision": { "$ref": "#/$defs/uint53" },
         "driver_epoch": { "$ref": "#/$defs/uint53" },
         "read_at_ms": { "$ref": "#/$defs/timestamp_ms" }
       },
-      "required": ["mode_revision", "policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
+      "required": ["policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
       "additionalProperties": false
     },
     "empty": { "type": "object", "properties": {}, "additionalProperties": false }

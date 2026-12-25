@@ -512,7 +512,7 @@ impl<S: Store> Service<S> {
             &p.operation_id.0,
         );
         let params_digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &params_digest)? {
+        if let Some(result) = self.replay(caller, &key, &params_digest)? {
             return Ok((result, Vec::new()));
         }
         // The observer must be live and created under this operator.
@@ -619,7 +619,7 @@ impl<S: Store> Service<S> {
         );
         let params_digest = Self::params_digest(&p)?;
         let window = self.operator_window(caller, &p.window_id.0)?;
-        if let Some(result) = self.replay(&key, &params_digest)? {
+        if let Some(result) = self.replay(caller, &key, &params_digest)? {
             return Ok((result, Vec::new()));
         }
         if window.state != StoredState::Open {
@@ -665,7 +665,7 @@ impl<S: Store> Service<S> {
         );
         let params_digest = Self::params_digest(&p)?;
         let window = self.operator_window(caller, &p.window_id.0)?;
-        if let Some(result) = self.replay(&key, &params_digest)? {
+        if let Some(result) = self.replay(caller, &key, &params_digest)? {
             return Ok((result, Vec::new()));
         }
         if window.state != StoredState::Closed {
