@@ -5686,11 +5686,15 @@ mod tests {
                 Err(e) => return Err(format!("not started: {e} {findings:?}")),
             };
             let served = h.service.is_served(&BAD.parse().unwrap());
-            if broken || word {
+            // No approval is in force at a start, so a damaged one marks nobody.
+            let approval = |f: &String| f.contains("operator_grants");
+            if (broken && !findings.iter().all(approval)) || word {
                 if served {
                     return Err(format!("not marked: {findings:?}"));
                 }
                 marked.fetch_add(1, Ordering::Relaxed);
+            } else if !served && sqls.iter().all(|(table, _)| table == "operator_grants") {
+                return Err(format!("marked by an approval: {findings:?}"));
             }
             if &ask(h)? != control {
                 return Err("the healthy Swarm notices".into());
@@ -5746,9 +5750,6 @@ mod tests {
                     WORDS.contains(&(table.as_str(), c.as_str())) && !sql.contains("= NULL WHERE"),
                 )
             };
-            let unowned = |(table, sql): &(String, String)| {
-                table == "operator_grants" && set(sql) == "swarm_id"
-            };
             // The first and the last row of each table. A row number of all Swarms is open
             // until DAMAGE-CONTAIN step 2b (N1, Lead #547).
             let row = |d: &(String, String)| d.1.split_once(" WHERE ").unwrap().1.to_owned();
@@ -5766,8 +5767,6 @@ mod tests {
             let far = damages.iter().zip(damages.iter().skip(7)).step_by(3);
             cases.extend(
                 far.filter(|(a, b)| !kind(a).0 && !kind(b).0)
-                    // A damaged approval that names no Swarm of the ledger marks none.
-                    .filter(|(a, b)| !unowned(a) && !unowned(b))
                     .map(|(a, b)| vec![a, b]),
             );
             let counts = [const { AtomicUsize::new(0) }; 2];
