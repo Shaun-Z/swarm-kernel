@@ -772,4 +772,42 @@ mod tests {
         );
         assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
     }
+
+    /// GATE-DAMAGE H: the launch that a `reset` starts again is found without the index.
+    #[test]
+    fn a_stale_index_hides_no_launch() {
+        use swarm_kernel_core::lineage::LifecycleStore as _;
+        let h = harness();
+        let row = |generation: i64, byte: &str| {
+            format!(
+                "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+                     prompt_digest, binding_kind)
+                 VALUES ('{SWARM}', 'kid', {generation}, X'{}', X'{}', 'paseo')",
+                byte.repeat(32),
+                byte.repeat(32)
+            )
+        };
+        let sql = format!(
+            "DELETE FROM member_launch; {}; {}",
+            row(1, "11"),
+            row(2, "22")
+        );
+        raw(&h).execute_batch(&sql).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let launch = |generation: u64| {
+            let store = h.service.store();
+            store.approved_launch(&swarm, &"kid".parse().unwrap(), generation)
+        };
+        let before = [launch(1), launch(2)];
+        assert!(
+            before.iter().all(|l| matches!(l, Ok(Some(_)))),
+            "{before:?}"
+        );
+        let id = "SELECT CAST(rowid AS TEXT) FROM member_launch WHERE generation = 2";
+        let id = texts(&raw(&h), id)[0].parse().unwrap();
+        let index = &indexes(&h, "member_launch")[0];
+        lose(&h, index, "member_launch", id);
+        assert!(lost(&h));
+        assert_eq!([launch(1), launch(2)], before);
+    }
 }

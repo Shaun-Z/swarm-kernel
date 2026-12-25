@@ -636,6 +636,19 @@ impl AuthorityStore for SqliteStore {
         })
     }
 
+    fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError> {
+        self.read_for(swarm, "transition or handback", |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM swarm_transitions NOT INDEXED
+                                WHERE swarm_id = ?1 AND phase = 'committed')
+                     OR EXISTS (SELECT 1 FROM handbacks NOT INDEXED WHERE swarm_id = ?1)",
+                [swarm.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
+        })
+    }
+
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
         self.read_for(swarm, "handback", |c| {
             let mut stmt = c

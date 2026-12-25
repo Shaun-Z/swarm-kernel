@@ -443,6 +443,18 @@ impl SqliteStore {
     /// as by a read; for the other rows it passes over, the log lines are kept for
     /// [`Self::take_start_notes`].
     pub(crate) fn check_to_serve(&mut self) -> Result<(), OpenError> {
+        self.check_to_rotate()?;
+        // Last, because the rotation of an operator goes on past this one only.
+        let mut notes = std::mem::take(&mut self.start_notes);
+        self.passphrases_as_owned(&mut notes)?;
+        notes.sort_unstable();
+        notes.dedup();
+        self.start_notes = notes;
+        Ok(())
+    }
+
+    /// All of [`Self::check_to_serve`] but the owners of the passphrases.
+    pub(crate) fn check_to_rotate(&mut self) -> Result<(), OpenError> {
         let mut notes = Vec::new();
         self.check_schema()?;
         let broken = self.broken_values()?;
@@ -496,7 +508,6 @@ impl SqliteStore {
         self.names_as_used(&swarms, Look::Ledger)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
-        self.passphrases_as_owned(&mut notes)?;
         self.operation_keys(&mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
             notes.push(
@@ -504,8 +515,6 @@ impl SqliteStore {
                     .to_owned(),
             );
         }
-        notes.sort_unstable();
-        notes.dedup();
         self.start_notes = notes;
         Ok(())
     }
@@ -2573,6 +2582,31 @@ mod tests {
         assert_eq!(left, 0);
         let refused = store.conn.execute_batch(grant).unwrap_err().to_string();
         assert!(refused.contains("facts_digest"), "{refused}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every start deletes all approvals, also one that does not say whose kernel it is of.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_deletes_an_approval_of_no_instance() {
+        use swarm_kernel_core::operator::OperatorStore as _;
+        let dir = ledger_at("purge", crate::schema::MIGRATIONS.len(), "");
+        let mut store = serve(&dir).unwrap();
+        let sql = "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, 'instance_id TEXT NOT NULL', 'instance_id TEXT')
+                 WHERE name = 'operator_grants';
+             PRAGMA schema_version = 999;";
+        store.conn.execute_batch(sql).unwrap();
+        let grant = "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
+                         kind, method, issued_at, expires_at)
+                     VALUES (zeroblob(32), 'op', 'n', NULL, 'read', 'shadow.report', 1, 2)";
+        store.conn.execute_batch(grant).unwrap();
+        let instance = "inst_2123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        assert_eq!(
+            store.purge_grants(instance, swarm_kernel_core::traits::WallMs(1)),
+            Ok(1)
+        );
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1019,6 +1019,9 @@ pub trait AuthorityStore {
     /// The hand-back records of `swarm`. A store may return the newest first to keep
     /// the search short, but no caller relies on the order.
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
+    /// Whether a committed switch or a hand-back of `swarm` is stored. Then its
+    /// `mode_revision` is not 0, whatever its authority record says.
+    fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError>;
     /// Every readable open switch to `native`, for the check of a start (SPEC §15.11).
     fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError>;
     /// Every readable hand-back record, for the check of a start (SPEC §15.11).
@@ -1194,7 +1197,10 @@ pub trait PrincipalStore {
         token_hash: [u8; 32],
         at: WallMs,
     ) -> Result<(), StoreError>;
-    /// Replaces the token and raises the epoch; `None` if unknown or revoked.
+    /// Replaces the token and raises the epoch; `None` if unknown or revoked. A rotated
+    /// operator loses its passphrase and its grants. With them goes every passphrase that is
+    /// nobody's, unless it could be the one of another operator, which has none; so does a
+    /// revocation (SPEC §12.4).
     fn rotate_principal(
         &mut self,
         id: &PrincipalRef,

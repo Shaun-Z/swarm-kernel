@@ -56,6 +56,25 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// A `native` Swarm that was never switched is the only one on which `method` may need no
+    /// grant. So one that looks like that must not have a switch behind it (SPEC §15.11).
+    fn never_switched(
+        &self,
+        swarm: &SwarmId,
+        authority: &AuthorityRecord,
+        method: Method,
+        has_passphrase: bool,
+    ) -> Result<(), KernelError> {
+        let mut switched = authority.clone();
+        switched.mode_revision = switched.mode_revision.max(1);
+        if needs_grant(method.as_str(), Some(&switched), has_passphrase)
+            && self.store.was_switched(swarm)?
+        {
+            return Err(self.damaged(swarm, "authority"));
+        }
+        Ok(())
+    }
+
     /// The Swarm that a gated request names, itself or through a record of the Swarm.
     fn swarm_named(&self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
         Ok(match params.named() {
@@ -139,6 +158,9 @@ impl<S: Store> Service<S> {
             named.as_ref().map(|(_, a)| a),
             has_passphrase,
         ) {
+            if let Some((swarm, authority)) = &named {
+                self.never_switched(swarm, authority, method, has_passphrase)?;
+            }
             if kind == GateKind::Operation {
                 self.auth = token;
             }

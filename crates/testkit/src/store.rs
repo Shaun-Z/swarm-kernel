@@ -1106,6 +1106,13 @@ impl AuthorityStore for MemoryStore {
         Ok(Vec::new())
     }
 
+    fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError> {
+        let t = self.read()?;
+        let mut switches = t.transitions.iter().filter(|(of, _)| of == swarm);
+        Ok(switches.any(|(_, x)| x.phase == TransitionPhase::Committed)
+            || t.handbacks.values().any(|h| h.meta.swarm == *swarm))
+    }
+
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
         Ok(self
             .read()?

@@ -85,6 +85,7 @@ use swarm_kernel_core::traits::{
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
+pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;
 
 /// An audit row as tests see it: `(at, swarm, delivery_id, kind)`.
@@ -351,7 +352,11 @@ impl std::fmt::Display for OpenError {
             }
             OpenError::NobodysPassphrase => f.write_str(
                 "the ledger is damaged: a row of the table operator_passphrase names no operator \
-                 that is stored and not revoked, and an operator has no passphrase",
+                 that is stored and not revoked, and an operator has no passphrase. To repair it, \
+                 put the ID of its operator back into principal_id, or delete the row if that \
+                 operator is gone. Or give an operator without a passphrase a new token with \
+                 `swarm-kernel principal rotate --id <op_id>`: it deletes the row if every other \
+                 operator has a passphrase",
             ),
             OpenError::OtherSchema => f.write_str(
                 "the tables of the ledger are not the ones this kernel makes: the ledger is \
@@ -582,6 +587,17 @@ impl SqliteStore {
         migrate: bool,
     ) -> Result<Self, OpenError> {
         Self::unchecked(dir, faults, migrate)?.checked(Self::check_to_serve)
+    }
+
+    /// As [`Self::open_beside_damage`], for the rotation of an operator: it also takes a ledger
+    /// that a kernel refuses only with [`OpenError::NobodysPassphrase`], because the rotation
+    /// is the way out of that (SPEC §12.4).
+    pub fn open_to_rotate(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
+        Self::unchecked(dir, faults, migrate)?.checked(Self::check_to_rotate)
     }
 
     /// As [`Self::open_beside_damage`], for a revocation, which must work wherever it can:
@@ -3417,6 +3433,9 @@ impl PrincipalStore for SqliteStore {
                 }
                 // A rotated operator must set its passphrase again (SPEC §12.4).
                 operator::forget_operator(tx, &principal(id))?;
+                if let PrincipalRef::Operator(op) = id {
+                    operator::forget_nobodys(tx, op, at)?;
+                }
                 let epoch: i64 = tx
                     .query_row(
                         "SELECT epoch FROM principals WHERE principal_id = ?1",
@@ -3494,6 +3513,9 @@ impl PrincipalStore for SqliteStore {
                     )
                     .map_err(|e| sql_err(&e))?;
                     operator::forget_operator(tx, &text)?;
+                    if let PrincipalRef::Operator(op) = target {
+                        operator::forget_nobodys(tx, op, at)?;
+                    }
                     principal_audit(tx, "principal.revoked", target, at)?;
                 }
                 // SPEC §15.4 "Revoking a driver principal": its attachment records go (which

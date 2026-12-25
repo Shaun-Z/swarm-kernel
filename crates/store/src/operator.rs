@@ -8,11 +8,11 @@ use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
 };
-use swarm_kernel_core::traits::{AuditEvent, StoreError, WallMs};
+use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
-use crate::{AuditCtx, SqliteStore, points, push_audit};
+use crate::{AuditCtx, SqliteStore, points, push_audit, stored_principal};
 
 fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
     push_audit(
@@ -91,6 +91,124 @@ pub(crate) fn nobodys_passphrase(c: &Connection) -> rusqlite::Result<(bool, bool
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
+}
+
+/// Why a passphrase of nobody may be the one of a stored principal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// An operator without a passphrase.
+    Operator(OperatorId),
+    /// Its ID reads, but its row does not say clearly what it is.
+    Damaged(PrincipalRef),
+    /// Its ID does not read. The number of its row.
+    Unreadable(i64),
+}
+
+/// The passphrases that are nobody's, as their row and the principal that they name, if that
+/// reads.
+type Nobodys = Vec<(i64, Option<PrincipalRef>)>;
+
+/// The passphrases of nobody, and every principal other than `target` that one of them could
+/// be of. Each principal counts as an operator without a passphrase, unless it is readably
+/// revoked, its ID and its kind both say that it is a driver or an observer, or it has a
+/// passphrase under its own readable ID (SPEC §12.4).
+fn nobodys_and_holders(
+    c: &Connection,
+    target: &OperatorId,
+) -> Result<(Nobodys, Vec<Holder>), StoreError> {
+    fn all<T>(
+        c: &Connection,
+        sql: &str,
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, StoreError> {
+        let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+        let rows = stmt.query_map([], read).map_err(|e| sql_err(&e))?;
+        rows.collect::<Result<_, _>>().map_err(|e| sql_err(&e))
+    }
+    let sql = "SELECT rowid, principal_id FROM operator_passphrase NOT INDEXED ORDER BY rowid";
+    let mut nobodys: Nobodys = all(c, sql, |r| Ok((r.get(0)?, stored_principal(r, 1))))?;
+    let sql = "SELECT rowid, principal_id, kind, revoked = 1 AND token_hash IS NULL
+               FROM principals NOT INDEXED ORDER BY rowid";
+    let principals = all(c, sql, |r| {
+        let kind = r.get::<_, String>(2).unwrap_or_default();
+        let revoked = r.get::<_, bool>(3).unwrap_or(false);
+        Ok((r.get(0)?, stored_principal(r, 1), kind, revoked))
+    })?;
+    let mut holders = Vec::new();
+    for (row, id, kind, revoked) in principals {
+        if revoked {
+            continue;
+        }
+        let holder = match id {
+            None => Holder::Unreadable(row),
+            Some(PrincipalRef::Operator(o)) => {
+                let own = nobodys.len();
+                nobodys.retain(|(_, name)| *name != id);
+                if o == *target || nobodys.len() < own {
+                    continue;
+                }
+                if kind == "operator" {
+                    Holder::Operator(o)
+                } else {
+                    Holder::Damaged(PrincipalRef::Operator(o))
+                }
+            }
+            Some(_) if kind == "driver" || kind == "observer" => continue,
+            Some(other) => Holder::Damaged(other),
+        };
+        holders.push(holder);
+    }
+    Ok((nobodys, holders))
+}
+
+/// Deletes every passphrase that is nobody's when `operator` has just lost its own by a
+/// rotation or a revocation, unless it could be the one of another principal.
+pub(crate) fn forget_nobodys(
+    tx: &Connection,
+    operator: &OperatorId,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let (nobodys, holders) = nobodys_and_holders(tx, operator)?;
+    if !holders.is_empty() {
+        return Ok(());
+    }
+    for (row, name) in nobodys {
+        tx.execute(
+            "DELETE FROM operator_passphrase NOT INDEXED WHERE rowid = ?1",
+            [row],
+        )
+        .map_err(|e| sql_err(&e))?;
+        let name = name.map_or("unreadable".to_owned(), |p| p.to_string());
+        audit(
+            tx,
+            at,
+            &AuditEvent {
+                kind: "operator.passphrase.nobodys_deleted",
+                detail: format!("rowid {row} stored principal_id {name} with {operator}"),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// A passphrase of nobody that a rotation or a revocation left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NobodysLeft {
+    /// Whom it could be of.
+    pub holders: Vec<Holder>,
+    /// No kernel starts with it ([`crate::OpenError::NobodysPassphrase`]).
+    pub refused: bool,
+}
+
+impl SqliteStore {
+    /// Whether a passphrase of nobody is left after `operator` was rotated or revoked.
+    pub fn nobodys_left(&self, operator: &OperatorId) -> Result<Option<NobodysLeft>, StoreError> {
+        self.read(Of::Nobody("passphrase"), |c| {
+            let (nobodys, holders) = nobodys_and_holders(c, operator)?;
+            let (_, refused) = nobodys_passphrase(c).map_err(|e| sql_err(&e))?;
+            Ok((!nobodys.is_empty()).then_some(NobodysLeft { holders, refused }))
+        })
+    }
 }
 
 /// Without a passphrase an operator needs no approval on a `native` Swarm and may set one, so
@@ -448,7 +566,7 @@ impl OperatorStore for SqliteStore {
             |tx, _| {
                 let removed = tx
                     .execute(
-                        "DELETE FROM operator_grants NOT INDEXED WHERE instance_id <> ?1",
+                        "DELETE FROM operator_grants NOT INDEXED WHERE instance_id IS NOT ?1",
                         [instance.to_string()],
                     )
                     .map_err(|e| sql_err(&e))?;

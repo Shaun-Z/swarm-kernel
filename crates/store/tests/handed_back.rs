@@ -1428,4 +1428,39 @@ mod tests {
         let open = w.rows("SELECT member || epoch FROM sessions WHERE ended_at IS NULL");
         assert_eq!(open, ["lead2"]);
     }
+
+    /// GATE-DAMAGE G: a damaged `mode_revision` makes a Swarm that was handed back look never
+    /// switched. An operator without a passphrase would then need no approval.
+    #[test]
+    fn a_switched_swarm_never_passes_the_gate_as_never_switched() {
+        let commit = |w: &mut World| {
+            let (policy, revision) = w.policy();
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op()});
+            w.call("operator", "policy.commit", &p)
+        };
+        let refused = |code: &str, reason: &str| Err((code.to_owned(), reason.to_owned()));
+        let no_passphrase = "DELETE FROM operator_passphrase";
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            w.db().execute_batch(no_passphrase).unwrap();
+            let asked = commit(&mut w).map(drop);
+            assert_eq!(asked, refused("forbidden", "approval_required"), "{how:?}");
+            let sql = "UPDATE swarm_authority SET mode_revision = 0";
+            assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+            let before = w.rows("SELECT CAST(max(revision) AS TEXT) FROM policies");
+            // Before anything marks the Swarm. A read that needs no approval goes on.
+            w.policy();
+            let got = commit(&mut w).map(drop);
+            assert_eq!(got, refused("corrupt_store", ""), "{how:?}");
+            let after = w.rows("SELECT CAST(max(revision) AS TEXT) FROM policies");
+            assert_eq!(before, after, "{how:?}");
+            assert!(!w.h.service.is_served(&SWARM.parse().unwrap()), "{how:?}");
+        }
+        // One that was never switched needs no approval, as before.
+        let mut w = World::native();
+        w.db().execute_batch(no_passphrase).unwrap();
+        commit(&mut w).unwrap();
+    }
 }

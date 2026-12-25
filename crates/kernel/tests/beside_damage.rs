@@ -490,4 +490,248 @@ mod tests {
             }
         }
     }
+
+    const B: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+    const C: &str = "op_2123456789ABCDEFGHJKMNPQRS";
+
+    /// Operators beside `OP`, and passphrases under the names in `phrases`. `OP` has a driver.
+    fn operators(others: &[&str], phrases: &[&str]) -> Home {
+        let home = damaged("DELETE FROM deliveries; DELETE FROM operator_passphrase");
+        for o in others {
+            home.sql(&format!(
+                "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+                 VALUES ('{o}', 'operator', 1, randomblob(32), 0)"
+            ));
+        }
+        for of in phrases {
+            home.sql(&format!(
+                "INSERT INTO operator_passphrase VALUES ('{of}', 'p', 'r', 1, 1, 1)"
+            ));
+        }
+        home
+    }
+
+    fn texts(home: &Home, sql: &str) -> Vec<String> {
+        let c = Connection::open(home.0.join("ledger.sqlite3")).unwrap();
+        let mut stmt = c.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn phrases(home: &Home) -> Vec<String> {
+        texts(
+            home,
+            "SELECT principal_id FROM operator_passphrase ORDER BY 1",
+        )
+    }
+
+    /// Whether a kernel starts, and what it says when it does not.
+    fn starts(home: &Home) -> Result<(), String> {
+        let (_, _, err) = home.run(&[
+            "principal",
+            "rotate",
+            "--id",
+            "drv_7123456789ABCDEFGHJKMNPQRS",
+        ]);
+        if err.contains("unknown or revoked principal") {
+            serving(home, || ());
+            return Ok(());
+        }
+        // The same check refuses, so this one ends.
+        let (done, _, err) = home.run(&["serve"]);
+        assert!(!done);
+        Err(err)
+    }
+
+    const NOBODYS: &str = "names no operator";
+
+    /// GATE-DAMAGE K: an operator whose passphrase lost its name rotates, and everything goes
+    /// on. The command says that approvals are not asked for until a new one is set.
+    #[test]
+    fn the_rotation_of_an_operator_is_the_way_out_of_a_passphrase_of_nobody() {
+        for change in ["rotate", "revoke"] {
+            for (others, stored) in [(&[][..], &["x y"][..]), (&[B], &["x y", B])] {
+                let home = operators(others, stored);
+                let err = starts(&home).unwrap_err();
+                assert!(
+                    err.contains(NOBODYS) && err.contains("principal rotate"),
+                    "{err}"
+                );
+                let (done, out, err) = home.run(&["principal", change, "--id", OP]);
+                assert!(done && out.contains(OP), "{change}: {err}");
+                assert!(!err.contains(NOBODYS), "{change}: {err}");
+                if change == "rotate" {
+                    assert!(
+                        err.contains(&format!("{OP} has no passphrase now")),
+                        "{err}"
+                    );
+                    assert!(err.contains("need no approval"), "{err}");
+                    assert!(err.contains(&format!("passphrase set --id {OP}")), "{err}");
+                }
+                assert_eq!(phrases(&home), others, "{change}");
+                let told = "SELECT detail FROM audit
+                            WHERE kind = 'operator.passphrase.nobodys_deleted'";
+                let want = format!("rowid 1 stored principal_id unreadable with {OP}");
+                assert_eq!(texts(&home, told), [want], "{change}");
+                starts(&home).unwrap();
+            }
+        }
+    }
+
+    /// The two ways into the dead end that `verifier-critical` found: the owner of the row is
+    /// revoked, and then the last operator with a passphrase rotates or is replaced.
+    #[test]
+    fn no_command_leads_into_a_passphrase_of_nobody() {
+        for change in ["rotate", "revoke"] {
+            // As an earlier kernel left it: the owner is revoked, the row stayed.
+            let home = operators(&[B], &["op_9", B]);
+            home.sql(&format!(
+                "UPDATE principals SET revoked = 1, token_hash = NULL
+                     WHERE principal_id IN ('{OP}', '{DRV}');
+                 DELETE FROM grants"
+            ));
+            starts(&home).unwrap();
+            let (done, _, err) = home.run(&["principal", change, "--id", B]);
+            assert!(done, "{err}");
+            assert_eq!(phrases(&home), [""; 0], "{change}");
+            let (done, _, err) = home.run(&["principal", "create", "--kind", "operator"]);
+            assert!(done, "{change}: {err}");
+            starts(&home).unwrap();
+        }
+    }
+
+    /// The row may be the one of another operator that has none: it stays, and the command
+    /// says why and who that is. The way on that it names works.
+    #[test]
+    fn a_passphrase_that_may_be_of_another_operator_stays() {
+        let home = operators(&[B, C], &["x y", B]);
+        for change in ["rotate", "revoke"] {
+            let (done, _, err) = home.run(&["principal", change, "--id", OP]);
+            assert!(done, "{err}");
+            assert!(err.contains("still names no operator"), "{err}");
+            assert!(err.contains("refuses to start"), "{err}");
+            assert!(err.contains(&format!("{C} has no passphrase")), "{err}");
+            assert!(!err.contains(B), "{err}");
+            assert_eq!(phrases(&home), [B, "x y"]);
+            assert!(starts(&home).unwrap_err().contains(NOBODYS));
+        }
+        let (done, _, err) = home.run(&["principal", "rotate", "--id", C]);
+        assert!(done && !err.contains(NOBODYS), "{err}");
+        assert_eq!(phrases(&home), [B]);
+        starts(&home).unwrap();
+    }
+
+    /// The row of the operator `C` is damaged, and its passphrase is there: it names `C`, or
+    /// nobody that can be read. No change of another operator takes it away, because after the
+    /// repair `C` would need no approval.
+    #[test]
+    fn a_passphrase_stays_beside_the_damaged_row_of_its_operator() {
+        let sets = [
+            "principal_id = 'x y'",
+            "principal_id = ''",
+            "principal_id = CAST(x'ff' AS TEXT)",
+            "principal_id = 'op_9'",
+            "kind = 'x'",
+            "kind = NULL",
+            "kind = 'driver'",
+            "revoked = NULL",
+            "revoked = 7",
+            "revoked = 1",
+            "token_hash = NULL",
+        ];
+        for set in sets {
+            for change in ["rotate", "revoke"] {
+                let home = operators(&[C], &[OP, C]);
+                loose(
+                    &home,
+                    "principals",
+                    &format!("UPDATE principals SET {set} WHERE principal_id = '{C}'"),
+                );
+                // Refused or not: a damaged ledger may stop a rotation.
+                let (done, _, err) = home.run(&["principal", change, "--id", OP]);
+                assert!(done || change == "rotate", "{set}: {err}");
+                let left = phrases(&home);
+                assert!(
+                    left.iter().any(|p| p == C),
+                    "{set} {change}: {left:?} {err}"
+                );
+            }
+        }
+        // The other way round: the passphrase lost its name, and `C` is damaged as well.
+        for set in [
+            "principal_id = 'x y'",
+            "kind = 'x'",
+            "kind = NULL",
+            "revoked = NULL",
+        ] {
+            let home = operators(&[B, C], &["x y", B]);
+            loose(
+                &home,
+                "principals",
+                &format!("UPDATE principals SET {set} WHERE principal_id = '{C}'"),
+            );
+            let (done, _, err) = home.run(&["principal", "revoke", "--id", OP]);
+            assert!(done, "{set}: {err}");
+            assert_eq!(phrases(&home), [B, "x y"], "{set}");
+            let named = if set.starts_with("principal_id") {
+                "no readable ID"
+            } else {
+                C
+            };
+            assert!(err.contains(named), "{set}: {err}");
+        }
+    }
+
+    /// Runs `sql` where `table` takes a NULL in every column, as after damage of the file.
+    fn loose(home: &Home, table: &str, sql: &str) {
+        let schema = |change: &str| {
+            let c = Connection::open(home.0.join("ledger.sqlite3")).unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA writable_schema = ON; {change}; PRAGMA schema_version = {}",
+                v.wrapping_add(1)
+            ))
+            .unwrap();
+        };
+        let made = texts(
+            home,
+            &format!("SELECT sql FROM sqlite_schema WHERE name = '{table}'"),
+        );
+        let set = |text: &str| {
+            schema(&format!(
+                "UPDATE sqlite_schema SET sql = '{}' WHERE name = '{table}'",
+                text.replace('\'', "''")
+            ));
+        };
+        set(&made[0].replace(" NOT NULL", ""));
+        home.sql(sql);
+        set(&made[0]);
+    }
+
+    /// Nothing but the passphrase of nobody is let through, and only for an operator.
+    #[test]
+    fn a_rotation_goes_past_no_other_damage() {
+        let home = operators(&[], &["x y"]);
+        let (done, out, err) = home.run(&["principal", "rotate", "--id", DRV]);
+        assert!(!done && out.is_empty() && err.contains(NOBODYS), "{err}");
+        for sql in [
+            "INSERT INTO meta VALUES ('m', 'x')",
+            "UPDATE swarm_authority SET swarm_id = 'x'",
+            "INSERT OR REPLACE INTO operator_attempts VALUES (2, 1, 1)",
+        ] {
+            let home = operators(&[], &["x y"]);
+            home.sql(sql);
+            let epoch = "SELECT principal_id || epoch FROM principals ORDER BY 1";
+            let before = texts(&home, epoch);
+            let (done, out, err) = home.run(&["principal", "rotate", "--id", OP]);
+            assert!(
+                !done && out.is_empty() && !err.contains(NOBODYS),
+                "{sql}: {err}"
+            );
+            assert_eq!(texts(&home, epoch), before, "{sql}");
+            assert_eq!(phrases(&home), ["x y"], "{sql}");
+        }
+    }
 }

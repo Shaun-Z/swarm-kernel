@@ -13,7 +13,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
-use swarm_kernel_store::{OpenError, SqliteStore};
+use swarm_kernel_store::{Holder, NobodysLeft, OpenError, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
@@ -164,6 +164,9 @@ fn run(inv: Invocation) -> Result<(), String> {
             if let Some(text) = left_text(&id, &done) {
                 let _ = writeln!(std::io::stderr(), "swarm-kernel: {text}");
             }
+            if let PrincipalRef::Operator(op) = &id {
+                nobodys_left(service.store(), op);
+            }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).
             if done.orphaned_count > 0 {
                 let _ = writeln!(
@@ -310,14 +313,31 @@ fn run(inv: Invocation) -> Result<(), String> {
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (mut store, _lock) = open_beside_damage(&home)?.map_err(opening)?;
+            let open = match &id {
+                PrincipalRef::Operator(_) => SqliteStore::open_to_rotate,
+                _ => SqliteStore::open_beside_damage,
+            };
+            let (mut store, _lock) = open_ledger(&home, open)?.map_err(opening)?;
             store.take_damage();
             // Before a token file is written; the rotation reads the row again.
             store.principal(&id).map_err(|e| needed(&store, e.into()))?;
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
-            deliver(token_file.as_deref(), &id, &token, |t| {
-                auth::commit_rotation(&mut store, &id, t, os::now())
-            })
+            let mut rotated = false;
+            let done = deliver(token_file.as_deref(), &id, &token, |t| {
+                auth::commit_rotation(&mut store, &id, t, os::now())?;
+                rotated = true;
+                Ok(())
+            });
+            if let (true, PrincipalRef::Operator(op)) = (rotated, &id) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {op} has no passphrase now. Until it has one, its requests on \
+                     native Swarms that were never switched need no approval. To set one, run: \
+                     swarm-kernel operator passphrase set --id {op}"
+                );
+                nobodys_left(&store, op);
+            }
+            done
         }
     }
 }
@@ -955,6 +975,44 @@ impl Drop for Created {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Says after the rotation or revocation of the operator `op` that a passphrase of nobody is
+/// left, what holds it back and what to do (SPEC §12.4). The change is committed, so an error
+/// here is only a line.
+fn nobodys_left(store: &SqliteStore, op: &OperatorId) {
+    let text = match store.nobodys_left(op) {
+        Ok(None) => return,
+        Err(_) => "cannot read whether a passphrase is left that names no operator".to_owned(),
+        Ok(Some(NobodysLeft { holders, refused })) => {
+            let mut text = "a row of the table operator_passphrase still names no operator. It \
+                            stays, because it may be the passphrase of another one."
+                .to_owned();
+            if refused {
+                text.push_str(" The kernel refuses to start.");
+            }
+            for h in holders {
+                text.push_str(&match h {
+                    Holder::Operator(o) => format!(" {o} has no passphrase."),
+                    Holder::Damaged(p) => format!(
+                        " The row of {} in the table principals is damaged: repair it first.",
+                        name(&p)
+                    ),
+                    Holder::Unreadable(row) => format!(
+                        " A principal has no readable ID (table principals, rowid {row}): repair \
+                         its ID first."
+                    ),
+                });
+            }
+            text.push_str(
+                " Then put the ID of its operator back into that row. If nobody knows it, revoke \
+                 all but one of the operators without a passphrase and rotate the last one: that \
+                 deletes the row.",
+            );
+            text
+        }
+    };
+    let _ = writeln!(std::io::stderr(), "swarm-kernel: {text}");
 }
 
 /// The drivers and observers that `principal revoke` of the operator `id` could not tell

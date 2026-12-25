@@ -1258,7 +1258,7 @@ impl LifecycleStore for SqliteStore {
         self.read_for(swarm, "launch", |c| {
             c.query_row(
                 &format!(
-                    "SELECT {LAUNCH_COLUMNS} FROM member_launch
+                    "SELECT {LAUNCH_COLUMNS} FROM member_launch NOT INDEXED
                      WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3"
                 ),
                 params![swarm.to_string(), member.as_str(), int(generation)?],
