@@ -2864,6 +2864,14 @@ impl LifecycleStore for MemoryStore {
                                 && (i.swarm, i.member.as_ref(), i.generation)
                                     == (m.swarm, Some(&m.member_id), Some(m.generation))
                         })
+                        // A start ends the child, and must still know the parent.
+                        && (t.lineage.values().any(|n| {
+                            (n.swarm, &n.member_id) == (m.swarm, &m.member_id)
+                                && n.generation > m.generation
+                        }) || !t.lineage.values().any(|c| {
+                            c.state != LineageState::Terminated
+                                && (c.swarm, &c.parent) == (m.swarm, &m.member_id)
+                        }))
                 })
                 .map(|(k, _)| k.clone())
                 .take(max.saturating_sub(removed))

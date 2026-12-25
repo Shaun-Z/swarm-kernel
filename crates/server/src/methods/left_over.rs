@@ -32,21 +32,38 @@ fn is_member(members: &Members, id: &MemberId) -> bool {
     members.policy.member(id).is_some() || members.latest.contains_key(id)
 }
 
-/// The live generated members whose parent is no member any more, with everybody below them,
-/// deepest first. An end passes over a child when its row does not say whose it is.
-fn orphans(members: &Members) -> Vec<(MemberId, TerminationReason)> {
+/// `roots` and every live generated member below one of them, deepest first. One that the
+/// policy names is no generated member, and stays with those below it.
+pub(super) fn with_everybody_below(
+    members: &Members,
+    roots: &BTreeMap<MemberId, TerminationReason>,
+) -> Vec<(MemberId, TerminationReason)> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
     let effective = members.effective();
-    let mut found: BTreeSet<MemberId> = BTreeSet::new();
-    for (id, m) in &members.latest {
-        if !is_member(members, &m.parent) {
-            found.extend(effective.descendants(id));
-            found.insert(id.clone());
-        }
+    let mut found: BTreeSet<MemberId> = roots.keys().cloned().collect();
+    for id in roots.keys() {
+        found.extend(effective.descendants(id));
     }
     let mut all = effective.all_lineage_deepest_first();
     all.retain(|id| found.contains(id));
     all.into_iter()
-        .map(|id| (id, TerminationReason::AncestorTerminated))
+        .map(|id| {
+            let below = TerminationReason::AncestorTerminated;
+            let reason = roots.get(&id).copied().unwrap_or(below);
+            (id, reason)
+        })
+        .collect()
+}
+
+/// The live generated members whose parent is no member any more: an end passes over a child
+/// when its row does not say whose it is, and `principal rotate --leaked` leaves those below a
+/// member that it ends to the kernel (SPEC §12.2).
+pub(super) fn orphans(members: &Members) -> BTreeMap<MemberId, TerminationReason> {
+    let live = members.latest.iter();
+    live.filter(|(_, m)| !is_member(members, &m.parent))
+        .map(|(id, _)| (id.clone(), TerminationReason::AncestorTerminated))
         .collect()
 }
 
@@ -107,11 +124,10 @@ impl<S: Store> Service<S> {
         self.settle_terminations(
             &mut write,
             &members,
-            &orphans(&members),
+            &with_everybody_below(&members, &orphans(&members)),
             IntentOrigin::Terminate,
             "kernel",
             now,
-            false,
         )?;
         let mut sessions = self.sessions_left_over(swarm, &members)?;
         sessions.retain(|(s, _)| {
@@ -189,7 +205,7 @@ impl<S: Store> Service<S> {
     /// Whoever has a child had a session when it asked for it, or was a generated member. A
     /// parent of whom no row knows is no ended one: its name is damaged, and the child must
     /// not end for that.
-    fn parents_known(&self, members: &Members) -> Result<(), KernelError> {
+    pub(super) fn parents_known(&self, members: &Members) -> Result<(), KernelError> {
         for m in members.latest.values() {
             if !is_member(members, &m.parent)
                 && self.store.latest_lineage(&m.swarm, &m.parent)?.is_none()

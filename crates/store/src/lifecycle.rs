@@ -1397,7 +1397,9 @@ impl LifecycleStore for SqliteStore {
                     // A member stays as long as its spawn counts for the rate and its `create`
                     // is stored, whatever the clock said when each ended: both are compared
                     // with it (SPEC §15.11), and the `create` would speak for a later member
-                    // with its name.
+                    // with its name. The latest generation stays also while a live member names it as
+                    // its parent: a start ends that one, and must still know the parent
+                    // (SPEC §15.11).
                     concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
                        WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
                          AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
@@ -1406,6 +1408,12 @@ impl LifecycleStore for SqliteStore {
                          AND NOT EXISTS (SELECT 1 FROM intents AS i
                            WHERE i.swarm_id = m.swarm_id AND i.member_id = m.member_id
                              AND i.generation = m.generation AND i.kind = 'create')
+                         AND (EXISTS (SELECT 1 FROM lineage AS n
+                             WHERE n.swarm_id = m.swarm_id AND n.member_id = m.member_id
+                               AND n.generation > m.generation)
+                           OR NOT EXISTS (SELECT 1 FROM lineage AS c
+                             WHERE c.swarm_id = m.swarm_id AND c.parent_member_id = m.member_id
+                               AND c.state <> 'terminated'))
                        LIMIT ?2)"),
                 ];
                 for sql in statements {

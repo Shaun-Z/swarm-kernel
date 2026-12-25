@@ -1238,6 +1238,17 @@ mod tests {
         assert_ne!(w.session("lead"), sender);
         assert_eq!(leases(&mut w), ["bob"]);
 
+        // `kid` has a session, so nobody ends with it. The text says who would.
+        says(
+            &shown,
+            "An imported member that has no session when its admission deadline passes ends, and \
+             every generated member below it ends with it, also one that has a session.",
+        );
+        says(
+            &shown,
+            "without a session for \"kid\" these end too: \"grandkid\"",
+        );
+        assert!(!shown.contains("without a session for \"grandkid\""));
         // `grandkid` got no session, and nobody binds it.
         says(
             &shown,

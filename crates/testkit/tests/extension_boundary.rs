@@ -425,7 +425,7 @@ mod tests {
                 ("BarrierWire", 2),
                 ("ExtParams", 7),
                 ("HostWire", 2),
-                ("Imported", 3),
+                ("Imported", 4),
                 ("OpenNow", 4),
                 ("PlacementChange", 1),
                 ("PlacementChangeParams", 3),

@@ -40,6 +40,8 @@ Approve this kernel request?
     drv_0123456789ABCDEFGHJKMNPQRS
     drv_1123456789ABCDEFGHJKMNPQRS
     Each of them may be given any member. Until the commit, whoever holds the operator's token chooses which driver gets which member, without another approval. A member may also get none; an imported one then ends when its admission deadline passes.
+    An imported member that has no session when its admission deadline passes ends, and every generated member below it ends with it, also one that has a session.
+      without a session for "kid" these end too: "grandkid"
   open now:       messages 3 intents 0 pending proposals 0 generated members 0 sessions 0
     It can change until the commit. The commit ends every session, intent and generated member that is there before it, also a session that a driver bound on the native path. Only the sessions that the commit itself binds are open afterwards. A message ends when its sender or recipient is no member afterwards, and is uncertain when a driver may have delivered it; the kernel delivers the others.
   closes:         no shadow window

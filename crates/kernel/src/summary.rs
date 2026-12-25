@@ -1732,6 +1732,7 @@ fn begin_lines<S: Store>(
         }
         .to_owned(),
     );
+    lines.extend(without_session(&imported, several));
     let window = store.open_window_of(&swarm).map_err(unreadable)?;
     lines.extend([
         field("open now", open_text(&open)),
@@ -1749,6 +1750,46 @@ fn begin_lines<S: Store>(
         ),
     ]);
     Ok(lines)
+}
+
+/// What becomes of an imported member that gets no session, and whom it takes along: everybody
+/// below it, also one that has a session (SPEC §14.6). `said`: the first half is said already.
+fn without_session(imported: &[Imported], said: bool) -> Lines {
+    let mut each = Vec::new();
+    for top in imported {
+        let mut below = BTreeSet::from([&top.member.member_id]);
+        // Every pass goes one level down or is the last.
+        loop {
+            let known = below.len();
+            for i in imported {
+                if below.contains(&i.member.parent) {
+                    below.insert(&i.member.member_id);
+                }
+            }
+            if below.len() == known {
+                break;
+            }
+        }
+        below.remove(&top.member.member_id);
+        if !below.is_empty() {
+            let below: Vec<String> = below.iter().map(|m| quoted(m.as_str())).collect();
+            let top = quoted(top.member.member_id.as_str());
+            each.push(format!(
+                "      without a session for {top} these end too: {}",
+                below.join(" ")
+            ));
+        }
+    }
+    if imported.is_empty() || said && each.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "    An imported member that has no session when its admission deadline passes ends, and \
+         every generated member below it ends with it, also one that has a session."
+            .to_owned(),
+    ];
+    lines.extend(each);
+    lines
 }
 
 /// What a switch to `native` does with everything that is open. Agents and drivers change the

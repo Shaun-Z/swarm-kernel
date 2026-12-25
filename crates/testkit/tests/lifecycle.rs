@@ -6,8 +6,8 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::lineage::{
-        IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, Proposal,
-        ProposalState, SpawnHistoryRow, SpawnReason, TerminationReason,
+        IntentState, IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState,
+        Proposal, ProposalState, SettlementReason, SpawnHistoryRow, SpawnReason, TerminationReason,
     };
     use swarm_kernel_core::traits::WallMs;
     use swarm_kernel_proto::text::Digest;
@@ -700,6 +700,71 @@ mod tests {
         );
     }
 
+    /// `kid` was imported without a session and never got one; `grandkid` below it has one. An
+    /// end leaves nobody below it: `grandkid` ends in the same tick, before `kid`, with its
+    /// session, its mail and its proposal. `alice` stays, because the policy names it, and so
+    /// does `under`, which stands below `alice`.
+    #[test]
+    fn whoever_stands_below_a_member_that_never_bound_ends_with_it() {
+        let mut f = without_session(with_lineage(fixture()), "kid");
+        let row = |name: &str, parent: &str, depth: u32, bound: bool| {
+            let mut m = json!({"member_id": name, "parent_member_id": parent, "provider": "codex",
+                "depth": depth, "state": if bound { "active" } else { "admitted" },
+                "grants": [{"capability": "team.message", "scope": "*"}]});
+            if bound {
+                m["activated_epoch"] = json!(1);
+            }
+            m
+        };
+        f["lineage"] = json!([
+            row("kid", "lead", 1, false),
+            row("grandkid", "kid", 2, true),
+            row("alice", "kid", 2, true),
+            row("under", "alice", 1, true)
+        ]);
+        f["intents"] = json!([]);
+        f["proposals"][0]["parent_member_id"] = json!("grandkid");
+        for (session, name) in [
+            ("sess_7123456789ABCDEFGHJKMNPQRS", "grandkid"),
+            ("sess_7223456789ABCDEFGHJKMNPQRS", "under"),
+        ] {
+            f["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"session_id": session,
+                "member_id": name, "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1}));
+        }
+        f["messages"].as_array_mut().unwrap().push(json!({
+            "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
+            "thread_id": "t1", "summary": "s", "body": "b",
+            "from_member_id": "grandkid", "to_member_id": "alice", "admitted_at_utc_ms": NOW}));
+        f["deliveries"].as_array_mut().unwrap().push(json!({
+            "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+            "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
+            "state": "queued", "outcome_unknown": false, "lease_epoch": 0, "lease_open": false,
+            "expires_at_utc_ms": NOW + 1_800_000}));
+        run(
+            json!({"fixture": f, "steps": [
+                {"name": "early", "tick": true, "advance_ms": 899_999},
+                {"name": "late", "tick": true, "advance_ms": 1},
+                {"name": "again", "tick": true, "advance_ms": 1}
+            ]}),
+            json!({
+                "lineage": {
+                    "kid": {"state": "terminated", "terminated_reason": "never_bound"},
+                    "grandkid": {"state": "terminated",
+                        "terminated_reason": "ancestor_terminated"},
+                    "under": {"state": "active"}
+                },
+                "intents_of": {"grandkid": [{"kind": "archive", "state": "pending"}]},
+                "proposals_by_member": {"p1": ["superseded"]},
+                "delivery_states": {"dlv_1123456789ABCDEFGHJKMNPQRS": {"state": "expired"}},
+                "authority": {SWARM: {"lineage_revision": 2}},
+                "audit_counts": {"member.terminated": 2}
+            }),
+        );
+    }
+
     #[test]
     fn member_methods_are_refused_on_native_swarms() {
         let mut f = fixture();
@@ -994,6 +1059,46 @@ mod tests {
                     .unwrap();
                 let left = (store.intent(&id).unwrap().is_some(), left.is_some());
                 assert_eq!(left, (create, member), "{before} {history_before}");
+            }
+        }
+        check::<MemoryStore>();
+        check::<SqliteStore>();
+    }
+
+    /// An ended member stays stored while a live one names it as its parent, however old it is:
+    /// a start ends that one, and would not know the parent without the row.
+    #[test]
+    fn retention_keeps_the_parent_of_a_live_member() {
+        fn check<S: FixtureStore>() {
+            let mut h = authority_harness::<S>(&with_lineage(fixture())).unwrap();
+            let swarm = SWARM.parse().unwrap();
+            let store = h.service.store_mut();
+            let (kid, grandkid) = ("kid".parse().unwrap(), "grandkid".parse().unwrap());
+            for (ends, left) in [(&kid, [true, true]), (&grandkid, [false, false])] {
+                let revision = store.authority(&swarm).unwrap().unwrap().lineage_revision;
+                let mut w = LifecycleWrite::new(swarm, WallMs(NOW), revision);
+                w.raise_lineage().unwrap();
+                let mut m = store.latest_lineage(&swarm, ends).unwrap().unwrap();
+                m.state = LineageState::Terminated;
+                m.terminated_at = Some(WallMs(NOW));
+                m.terminated_reason = Some(TerminationReason::NeverBound);
+                w.lineage.push(m);
+                for i in store.open_intents(&swarm).unwrap() {
+                    let expected = Some((i.state, i.lease_epoch));
+                    let mut intent = i;
+                    intent.state = IntentState::Cancelled;
+                    intent.reason = Some(SettlementReason::Superseded);
+                    intent.settled_at = Some(WallMs(NOW));
+                    w.intents.push(IntentUpsert { intent, expected });
+                }
+                store.commit_lifecycle(w).unwrap();
+                for _ in 0..3 {
+                    let before = WallMs(NOW + 1);
+                    store.prune_lifecycle(before, before, 9).unwrap();
+                }
+                let there =
+                    [&kid, &grandkid].map(|m| store.latest_lineage(&swarm, m).unwrap().is_some());
+                assert_eq!(there, left, "{ends} ended");
             }
         }
         check::<MemoryStore>();

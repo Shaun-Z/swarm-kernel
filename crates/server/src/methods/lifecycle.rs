@@ -54,6 +54,7 @@ use serde_json::{Map, Value};
 
 use super::Outcome;
 use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
+use super::left_over::{orphans, with_everybody_below};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -1014,15 +1015,8 @@ impl<S: Store> Service<S> {
         // 4. One transaction.
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let by = Self::who(caller);
-        let settled = self.settle_terminations(
-            &mut write,
-            &members,
-            &targets,
-            scope.origin(),
-            &by,
-            now,
-            false,
-        )?;
+        let settled =
+            self.settle_terminations(&mut write, &members, &targets, scope.origin(), &by, now)?;
         let mut policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if scope == TerminateScope::StopAll {
             match self.stop_all_policy(&swarm, now)? {
@@ -1218,9 +1212,8 @@ impl<S: Store> Service<S> {
     /// Terminates `targets` (deepest first) inside `write` (SPEC §14.6 rule 4,
     /// §14.7 revocation): lineage records, deliveries in both directions, open
     /// intents, archive intents for current sessions and the proposals of
-    /// terminated parents. `expire_creates` settles a pending `create` as `failed` /
-    /// `expired` (the admission deadline) instead of `cancelled` / `superseded`.
-    #[allow(clippy::too_many_arguments)]
+    /// terminated parents. A pending `create` of a member that ends as `never_bound` is
+    /// `failed` / `expired` instead of `cancelled` / `superseded`.
     pub(super) fn settle_terminations(
         &mut self,
         write: &mut LifecycleWrite,
@@ -1229,7 +1222,6 @@ impl<S: Store> Service<S> {
         origin: IntentOrigin,
         by: &str,
         now: WallMs,
-        expire_creates: bool,
     ) -> Result<Settled, KernelError> {
         let mut settled = Settled::default();
         if targets.is_empty() {
@@ -1272,7 +1264,7 @@ impl<S: Store> Service<S> {
                 if !i.kind.completes_by_bind() {
                     continue;
                 }
-                let expired = expire_creates
+                let expired = *reason == TerminationReason::NeverBound
                     && i.state == IntentState::Pending
                     && i.kind == IntentKind::Create;
                 let reason = if expired {
@@ -1544,7 +1536,6 @@ impl<S: Store> Service<S> {
                 IntentOrigin::ParentRemoved,
                 by,
                 now,
-                false,
             )?;
             // A later member with the ID of a removed one gets nothing that was sent to
             // it or by it (SPEC §15.4 "Removal and termination").
@@ -2440,22 +2431,30 @@ impl<S: Store> Service<S> {
         let Some(members) = self.members(swarm)? else {
             return Ok(Vec::new());
         };
-        let never: Vec<(MemberId, TerminationReason)> = members
+        // As at a start: whoever lost its parent ends too. Nobody has, on almost every pass.
+        let mut roots = orphans(&members);
+        if !roots.is_empty() {
+            self.parents_known(&members)?;
+        }
+        let never = members
             .latest
             .values()
             .filter(|m| {
                 m.state == LineageState::Admitted
                     && now.0 >= m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS)
             })
-            .map(|m| (m.member_id.clone(), TerminationReason::NeverBound))
-            .collect();
+            .map(|m| (m.member_id.clone(), TerminationReason::NeverBound));
+        roots.extend(never);
+        let over = with_everybody_below(&members, &roots);
+        let gone: BTreeSet<&MemberId> = over.iter().map(|(id, _)| id).collect();
+        // Those of a parent that ends here are superseded with it.
         let proposals: Vec<Proposal> = self
             .store
             .pending_proposals(swarm)?
             .into_iter()
             .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
+            .filter(|p| !gone.contains(&p.parent))
             .collect();
-        let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
         let open = self.store.open_intents(swarm)?;
         // Left over where a revocation met damaged records (SPEC §15.4).
         let ended = self.replaced_by_nothing(&open)?;
@@ -2467,19 +2466,19 @@ impl<S: Store> Service<S> {
                     && i.member.as_ref().is_none_or(|m| !gone.contains(m))
             })
             .collect();
-        if never.is_empty() && proposals.is_empty() && intents.is_empty() && ended.is_empty() {
+        if over.is_empty() && proposals.is_empty() && intents.is_empty() && ended.is_empty() {
             return Ok(Vec::new());
         }
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
-        self.settle_terminations(
-            &mut write,
-            &members,
-            &never,
-            IntentOrigin::NeverBound,
-            "kernel",
-            now,
-            true,
-        )?;
+        let origin = if over
+            .iter()
+            .any(|(_, r)| *r == TerminationReason::NeverBound)
+        {
+            IntentOrigin::NeverBound
+        } else {
+            IntentOrigin::Terminate
+        };
+        self.settle_terminations(&mut write, &members, &over, origin, "kernel", now)?;
         for p in proposals {
             let mut expired = p;
             expired.state = ProposalState::Expired;
