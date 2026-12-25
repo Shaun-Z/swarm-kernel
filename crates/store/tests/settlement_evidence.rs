@@ -755,7 +755,7 @@ mod tests {
             "to": "alice", "thread_id": "t", "summary": "s", "body": "b",
             "idempotency_key": "k"});
         assert!(call(&mut h, "driver", "message.send", &p).ok().is_some());
-        let sent = h.service.store().messages_after(&swarm(), None).unwrap();
+        let sent = h.service.store().messages_after(&swarm(), None, 9).unwrap();
         let exposed = [ExposeWrite {
             delivery_id: sent[0].delivery.delivery_id,
             expected: sent[0].delivery.status,
@@ -814,7 +814,7 @@ mod tests {
                 "idempotency_key": key});
             assert!(call(&mut h, "driver", "message.send", &p).ok().is_some());
         }
-        let message = h.service.store().messages_after(&swarm(), None).unwrap()[1]
+        let message = h.service.store().messages_after(&swarm(), None, 9).unwrap()[1]
             .delivery
             .message_id;
         let db = raw(&h);
@@ -823,7 +823,10 @@ mod tests {
         let store = h.service.store();
         let missing = StoreError::missing();
         assert_eq!(store.message(&message).unwrap_err(), missing);
-        assert_eq!(store.messages_after(&swarm(), None).unwrap_err(), missing);
+        assert_eq!(
+            store.messages_after(&swarm(), None, 9).unwrap_err(),
+            missing
+        );
         let inbox = store.inbox(&swarm(), &"alice".parse().unwrap(), None, 8);
         assert_eq!(inbox.unwrap_err(), missing);
         assert!(store.take_damage().is_empty());

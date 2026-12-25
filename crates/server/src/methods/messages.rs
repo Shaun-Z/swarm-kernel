@@ -29,6 +29,9 @@ pub(super) const LEASE_WRAPPER: usize = 2_048;
 /// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
 pub(super) const AS_OF_RESERVE: usize = 320;
+
+/// How many messages `message.list` reads at once at most, when its filters leave out many.
+const READ_AT_ONCE: usize = 256;
 use crate::caller::Caller;
 use crate::content::{SenderAuth, StoredContent, record};
 use crate::cursor;
@@ -467,36 +470,50 @@ impl<S: Store> Service<S> {
         } else {
             0
         });
-        for m in self.store.messages_after(&swarm, after.as_ref())? {
-            if !viewer.sees(&m) {
-                continue;
+        // As many as are missing, and one more to see whether there are more. When filters
+        // leave most of them out, the next reads are larger.
+        let mut after = after;
+        let mut read = 0usize;
+        'pages: loop {
+            let missing = limit.saturating_sub(page.len()).saturating_add(1);
+            read = missing.max(usize::min(read.saturating_mul(2), READ_AT_ONCE));
+            let found = self.store.messages_after(&swarm, after.as_ref(), read)?;
+            let last = found.len() < read;
+            after = found.last().map(|m| m.delivery.message_id);
+            for m in found {
+                if !viewer.sees(&m) {
+                    continue;
+                }
+                let (message, content) = self.decoded(&swarm, "message", record(&m))?;
+                if p.thread_id
+                    .as_ref()
+                    .is_some_and(|t| t.0 != content.thread_id.0)
+                {
+                    continue;
+                }
+                // Fewer items than asked when the encoded result would not fit in
+                // `max_frame`, but at least one (SPEC §7.1).
+                let size = serde_json::to_vec(&message)
+                    .map_err(|_| KernelError::Internal)?
+                    .len()
+                    .saturating_add(1);
+                // An item that could never fit (max_frame lowered after its admission)
+                // is skipped, not allowed to block the page (SPEC §7, 865d532).
+                if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+                    self.note_oversized(&m.delivery, size);
+                    continue;
+                }
+                let full = !page.is_empty() && used.saturating_add(size) > self.config.max_frame;
+                if page.len() == limit || full {
+                    more = true;
+                    break 'pages;
+                }
+                used = used.saturating_add(size);
+                page.push((m.delivery.message_id, message));
             }
-            let (message, content) = self.decoded(&swarm, "message", record(&m))?;
-            if p.thread_id
-                .as_ref()
-                .is_some_and(|t| t.0 != content.thread_id.0)
-            {
-                continue;
-            }
-            // Fewer items than asked when the encoded result would not fit in
-            // `max_frame`, but at least one (SPEC §7.1).
-            let size = serde_json::to_vec(&message)
-                .map_err(|_| KernelError::Internal)?
-                .len()
-                .saturating_add(1);
-            // An item that could never fit (max_frame lowered after its admission)
-            // is skipped, not allowed to block the page (SPEC §7, 865d532).
-            if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
-                self.note_oversized(&m.delivery, size);
-                continue;
-            }
-            let full = !page.is_empty() && used.saturating_add(size) > self.config.max_frame;
-            if page.len() == limit || full {
-                more = true;
+            if last {
                 break;
             }
-            used = used.saturating_add(size);
-            page.push((m.delivery.message_id, message));
         }
         let next_cursor = match (more, page.last()) {
             (true, Some((last, _))) => Some(cursor::encode(tag, last)?),

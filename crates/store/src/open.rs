@@ -47,6 +47,11 @@ pub(crate) const OF_SWARM: &str = count!("swarm = ?1");
 pub(crate) const OF_SENDER: &str = count!("swarm = ?1 AND sender = ?2");
 pub(crate) const OF_RECIPIENT: &str = count!("swarm = ?1 AND recipient = ?2");
 
+/// After the columns and the table: the first ?4 messages of the Swarm ?1 behind the message
+/// (?2, ?3), settled ones too. It reads neither what is before nor what is after them.
+pub(crate) const PAGE: &str =
+    "WHERE swarm = ?1 AND (node, seq) > (?2, ?3) ORDER BY node, seq LIMIT ?4";
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -75,6 +80,7 @@ mod tests {
     #[test]
     fn no_read_goes_through_what_is_settled() {
         let db = ledger();
+        let page = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries {PAGE}");
         let of_state = "INDEX deliveries_by_state (swarm=? AND state=?)";
         let all = [
             (of_swarm(""), "INDEX deliveries_open (swarm=?)"),
@@ -83,13 +89,16 @@ mod tests {
             (OF_SWARM.to_owned(), of_state),
             (OF_SENDER.to_owned(), of_state),
             (OF_RECIPIENT.to_owned(), of_state),
+            (page.clone(), "(swarm=? AND (node,seq)>(?,?))"),
         ];
         for (sql, by) in all {
             let plan = plan(&db, &sql);
             assert!(plan.contains(by), "{sql}: {plan}");
         }
         // In the order of the index, without a sort.
-        assert!(!plan(&db, &of_swarm("")).contains("TEMP B-TREE"));
+        for sql in [of_swarm(""), page] {
+            assert!(!plan(&db, &sql).contains("TEMP B-TREE"), "{sql}");
+        }
         // They still work without it.
         db.execute_batch("DROP INDEX deliveries_open").unwrap();
         db.prepare(&of_swarm("")).unwrap();

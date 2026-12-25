@@ -541,12 +541,13 @@ pub trait MessageStore {
 
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError>;
 
-    /// Messages of a swarm ordered by (`origin_node`, `origin_seq`), starting after
-    /// `after` (exclusive) when given.
+    /// The first `max` messages of a swarm ordered by (`origin_node`, `origin_seq`),
+    /// starting after `after` (exclusive) when given. Fewer than `max` are the last ones.
     fn messages_after(
         &self,
         swarm: &SwarmId,
         after: Option<&MessageId>,
+        max: usize,
     ) -> Result<Vec<StoredMessage>, StoreError>;
 
     /// Gives `each` every unsettled message whose admission the ledger still remembers,

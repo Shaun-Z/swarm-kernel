@@ -743,11 +743,13 @@ impl MessageStore for MemoryStore {
         &self,
         swarm: &SwarmId,
         after: Option<&MessageId>,
+        max: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         let t = self.read()?;
         t.messages
             .iter()
             .filter(|(id, _)| id.swarm == *swarm && after.is_none_or(|a| *id > a))
+            .take(max)
             .map(|(_, (dlv, admitted_at, content))| {
                 let delivery = t.deliveries.get(dlv).ok_or(StoreError::corrupt())?;
                 Ok(StoredMessage {
@@ -3954,7 +3956,7 @@ mod tests {
         let stored = s.message(&message_id).unwrap().unwrap();
         assert_eq!(stored.content, b"hi");
         let after = s
-            .messages_after(&SwarmId::from_u128(1), Some(&message_id))
+            .messages_after(&SwarmId::from_u128(1), Some(&message_id), 9)
             .unwrap();
         assert_eq!(after.len(), 1);
     }

@@ -1615,17 +1615,15 @@ impl MessageStore for SqliteStore {
         &self,
         swarm: &SwarmId,
         after: Option<&MessageId>,
+        max: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
         self.read_for(swarm, "message", |c| {
             let (node, seq) = match after {
                 Some(a) => (a.origin_node.to_string(), int(a.origin_seq.get())?),
                 None => (String::new(), 0),
             };
-            let ds = query_deliveries(
-                c,
-                "WHERE swarm = ?1 AND (node > ?2 OR (node = ?2 AND seq > ?3)) ORDER BY node, seq",
-                &[&swarm.to_string(), &node, &seq],
-            )?;
+            let ds = query_deliveries(c, open::PAGE, &[&swarm.to_string(), &node, &seq, &max])?;
             ds.into_iter()
                 .map(|d| stored_message(c, d)?.ok_or_else(missing))
                 .collect()

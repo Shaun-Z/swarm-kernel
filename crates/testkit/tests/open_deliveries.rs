@@ -1,7 +1,7 @@
 //! SEND-SCALE: what a running kernel reads all the time passes over the settled deliveries
 //! (SPEC §15.11 "What a running kernel notices"): it is not slower with a long history, and it
 //! does not notice damage there. The next read of everything does.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 
 #[cfg(test)]
 mod tests {
@@ -64,11 +64,35 @@ mod tests {
         }
 
         fn send(&mut self) -> Result<Map<String, Value>, String> {
-            self.n += 1;
+            self.send_in("t", "b")
+        }
+
+        fn send_in(&mut self, thread: &str, body: &str) -> Result<Map<String, Value>, String> {
+            self.n = self.n.saturating_add(1);
             let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1}, "to": "bob",
-                "thread_id": "t", "summary": "s", "body": "b",
+                "thread_id": thread, "summary": "s", "body": body,
                 "idempotency_key": format!("k{}", self.n)});
             self.ask("message.send", &p)
+        }
+
+        /// The bodies of each page of `message.list`, to the end.
+        fn pages(&mut self, limit: u32, thread: Option<&str>) -> Vec<Vec<String>> {
+            let mut p = json!({"swarm_id": SWARM, "limit": limit,
+                "viewer": {"session_id": BOB, "epoch": 1}});
+            if let Some(t) = thread {
+                p["thread_id"] = json!(t);
+            }
+            let mut out = Vec::new();
+            loop {
+                let got = self.ask("message.list", &p).unwrap();
+                let found = got["messages"].as_array().unwrap().iter();
+                let body = |m: &Value| m["body"].as_str().unwrap().to_owned();
+                out.push(found.map(body).collect());
+                match got.get("next_cursor") {
+                    Some(c) if !c.is_null() => p["cursor"] = c.clone(),
+                    _ => return out,
+                }
+            }
         }
 
         /// `set` on the settled delivery.
@@ -126,6 +150,78 @@ mod tests {
             assert_eq!(got["leases"], json!([]), "{set}");
             let refused = w.send().unwrap_err();
             assert!(refused.contains("corrupt_store"), "{set}: {refused}");
+        }
+    }
+
+    /// 700 messages, of which every 300th is in the thread `rare`.
+    #[test]
+    fn the_pages_of_a_list_are_the_whole_list() {
+        let mut w = World::new();
+        let mut all = vec!["b".to_owned()];
+        for n in 1..700 {
+            let body = format!("m{n}");
+            let thread = if n % 300 == 0 { "rare" } else { "t" };
+            w.send_in(thread, &body).unwrap();
+            all.push(body);
+            if n % 100 == 0 {
+                // The queue holds 256.
+                let dir = w.h.service.store().dir().unwrap();
+                let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                let sql = "UPDATE deliveries SET state = 'expired', terminal_at = 1
+                           WHERE state = 'queued'";
+                assert_eq!(db.execute(sql, []), Ok(100));
+            }
+        }
+        for limit in [1, 7, 50, 200] {
+            let pages = w.pages(limit, None);
+            let (last, full) = pages.split_last().unwrap();
+            let limit = usize::try_from(limit).unwrap();
+            assert!(full.iter().all(|p| p.len() == limit), "{limit}");
+            assert!((1..=limit).contains(&last.len()), "{limit}");
+            assert_eq!(pages.concat(), all, "{limit}");
+        }
+        // No page is there only to say that nothing follows.
+        for (limit, want) in [
+            (1, vec![vec!["m300"], vec!["m600"]]),
+            (2, vec![vec!["m300", "m600"]]),
+            (3, vec![vec!["m300", "m600"]]),
+        ] {
+            assert_eq!(w.pages(limit, Some("rare")), want, "{limit}");
+        }
+        assert_eq!(w.pages(5, Some("none")), [Vec::<String>::new()]);
+    }
+
+    /// A page also ends where the answer would get larger than a frame, in the middle of what
+    /// was read, and the next one goes on right there.
+    #[test]
+    fn a_page_that_is_full_before_its_limit_loses_nothing() {
+        let mut w = World::new();
+        let mut all = vec!["b".to_owned()];
+        for n in 0..60 {
+            let body = format!("{n} {}", "x".repeat(n % 7 * 8_000));
+            w.send_in("t", &body).unwrap();
+            all.push(body);
+        }
+        let pages = w.pages(200, None);
+        assert!(pages.len() > 1);
+        assert_eq!(pages.concat(), all);
+    }
+
+    #[test]
+    fn a_list_notices_the_damage_in_its_page_and_not_behind_it() {
+        let (head, tail) = ("seq = 1", "seq = 3");
+        for (row, limit, noticed) in [(tail, 1, false), (tail, 2, true), (head, 1, true)] {
+            let mut w = World::new();
+            w.send().unwrap();
+            w.send().unwrap();
+            let dir = w.h.service.store().dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            let sql = format!("UPDATE deliveries SET sender = 'no member' WHERE {row}");
+            assert_eq!(db.execute(&sql, []), Ok(1));
+            let p = json!({"swarm_id": SWARM, "limit": limit,
+                "viewer": {"session_id": BOB, "epoch": 1}});
+            let got = w.ask("message.list", &p);
+            assert_eq!(got.is_err(), noticed, "{row} {limit}: {got:?}");
         }
     }
 }
