@@ -707,22 +707,33 @@ pub(crate) fn commit_in(
             ],
         )
         .map_err(|e| sql_err(&e))?;
-        tx.execute(
-            "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
-               prompt_digest, binding_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (swarm_id, member_id, generation) DO UPDATE SET
-               launch_digest = excluded.launch_digest, prompt_digest = excluded.prompt_digest,
-               binding_kind = excluded.binding_kind",
-            params![
-                l.swarm.to_string(),
-                l.member_id.as_str(),
-                int(l.generation)?,
-                l.launch.launch.to_vec(),
-                l.launch.prompt.to_vec(),
-                l.binding_kind.as_str()
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
+        // No `ON CONFLICT`: it finds the old row only through the index, and beside a lost
+        // entry there would be two launches, of which the reader could take the old one. An
+        // update of the other columns does not need the index.
+        let launch = params![
+            l.swarm.to_string(),
+            l.member_id.as_str(),
+            int(l.generation)?,
+            l.launch.launch.to_vec(),
+            l.launch.prompt.to_vec(),
+            l.binding_kind.as_str()
+        ];
+        let known = tx
+            .execute(
+                "UPDATE member_launch NOT INDEXED
+                 SET launch_digest = ?4, prompt_digest = ?5, binding_kind = ?6
+                 WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
+                launch,
+            )
+            .map_err(|e| sql_err(&e))?;
+        if known == 0 {
+            tx.execute(
+                "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+                   prompt_digest, binding_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                launch,
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
     }
     if let Some(pw) = &w.placement {
         let current: i64 = tx

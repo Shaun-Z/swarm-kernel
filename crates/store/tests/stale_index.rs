@@ -810,4 +810,49 @@ mod tests {
         assert!(lost(&h));
         assert_eq!([launch(1), launch(2)], before);
     }
+
+    /// GATE-DAMAGE H: a new launch replaces the old one of the same generation also when the
+    /// index does not have that one any more. Otherwise a `reset` could start the old one.
+    #[test]
+    fn a_stale_index_keeps_no_replaced_launch() {
+        use swarm_kernel_core::lineage::{
+            ApprovedLaunch, LaunchDigests, LifecycleStore as _, LifecycleWrite,
+        };
+        for lost_before in [false, true] {
+            let mut h = harness();
+            let swarm = SWARM.parse().unwrap();
+            let revision = "SELECT CAST(lineage_revision AS TEXT) FROM swarm_authority
+                WHERE swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS'";
+            let revision = texts(&raw(&h), revision)[0].parse().unwrap();
+            let of = |byte: u8| ApprovedLaunch {
+                swarm,
+                member_id: "kid".parse().unwrap(),
+                generation: 1,
+                launch: LaunchDigests {
+                    launch: [byte; 32],
+                    prompt: [byte; 32],
+                },
+                binding_kind: "paseo".parse().unwrap(),
+            };
+            let bind = |h: &mut H, byte: u8| {
+                let mut write = LifecycleWrite::new(swarm, WallMs(NOW), revision);
+                write.launch = Some(of(byte));
+                h.service.store_mut().commit_lifecycle(write).unwrap();
+            };
+            bind(&mut h, 1);
+            if lost_before {
+                let id = "SELECT CAST(rowid AS TEXT) FROM member_launch";
+                let id = texts(&raw(&h), id)[0].parse().unwrap();
+                let index = &indexes(&h, "member_launch")[0];
+                lose(&h, index, "member_launch", id);
+                assert!(lost(&h));
+            }
+            bind(&mut h, 2);
+            let all = "SELECT hex(launch_digest) FROM member_launch NOT INDEXED";
+            assert_eq!(texts(&raw(&h), all), ["02".repeat(32)]);
+            let store = h.service.store();
+            let now = store.approved_launch(&swarm, &"kid".parse().unwrap(), 1);
+            assert_eq!(now, Ok(Some(of(2))), "{lost_before}");
+        }
+    }
 }
