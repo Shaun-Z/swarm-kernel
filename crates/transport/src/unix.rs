@@ -1198,29 +1198,53 @@ mod tests {
     }
 
     /// Every byte the client takes starts the stall limit again (SPEC §8): one frame may
-    /// take much longer than the limit.
+    /// take much longer than the limit. The client is slow for a time, not for a number of
+    /// reads: how much one read returns differs, about 8 KiB on macOS and more on Linux.
+    /// After each pause it takes what is there, up to 128 KiB: Linux wakes the writer only
+    /// when most of the socket's buffer is empty again.
     #[test]
     fn a_frame_may_take_longer_than_the_stall_limit() {
         block_on(async {
             let stall = std::time::Duration::from_millis(500);
-            let bytes = vec![7u8; 4 * 1_024 * 1_024];
-            let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
-            let (_read, mut write) = ours.into_split();
-            let start = std::time::Instant::now();
-            let client = async {
-                let (mut taken, mut buf) = (0, vec![0u8; 128 * 1_024]);
-                while taken < bytes.len() {
-                    tokio::time::sleep(stall / 10).await;
-                    taken += client.read(&mut buf).await.unwrap();
-                }
-            };
-            let (written, ()) = tokio::join!(write_frame(&mut write, &bytes, stall), client);
-            assert!(written.is_ok());
-            let took = start.elapsed();
-            assert!(
-                took.as_millis() > 1_000,
-                "too fast to say anything: {took:?}"
-            );
+            let slow = std::time::Duration::from_millis(1_200);
+            let bytes = &vec![7u8; 4 * 1_024 * 1_024][..];
+            for most in [8 * 1_024, 128 * 1_024] {
+                let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                let (read, mut write) = ours.into_split();
+                drop(read);
+                let start = std::time::Instant::now();
+                let client = async {
+                    let (mut all, mut buf) = (0, vec![0u8; most]);
+                    loop {
+                        if start.elapsed() < slow {
+                            tokio::time::sleep(stall / 10).await;
+                        }
+                        let mut taken = client.read(&mut buf).await.unwrap();
+                        if taken == 0 {
+                            break all;
+                        }
+                        while taken < 128 * 1_024 {
+                            match client.try_read(&mut buf) {
+                                Ok(n) if n > 0 => taken += n,
+                                _ => break,
+                            }
+                        }
+                        all += taken;
+                    }
+                };
+                // Ends with its half of the stream closed, so the client ends too.
+                let writer = async move {
+                    let written = write_frame(&mut write, bytes, stall).await;
+                    (written, start.elapsed())
+                };
+                let ((written, took), all) = tokio::join!(writer, client);
+                assert!(written.is_ok(), "reads of {most} bytes, {took:?}");
+                assert_eq!(all, bytes.len(), "reads of {most} bytes");
+                assert!(
+                    took.as_millis() > 1_000,
+                    "too fast to say anything: {took:?}, reads of {most} bytes"
+                );
+            }
         });
     }
 
