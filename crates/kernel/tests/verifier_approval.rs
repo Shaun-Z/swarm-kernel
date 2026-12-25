@@ -1323,8 +1323,8 @@ mod tests {
         let commit = |policy: &Value| {
             json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
                 "policy": policy, "plan": plan, "operation_id": "o-1",
-                "publication": {"publication_digest": digest("ef"), "replay_key": "r-4"},
-                "workspace": {"project_ref": "project-2", "replay_key": "r-5"}})
+                "publication": {"publication_digest": digest("ef"), "binding_kind": "paseo", "replay_key": "r-4"},
+                "workspace": {"project_ref": "project-2", "binding_kind": "paseo", "replay_key": "r-5"}})
         };
         let refs = json!({"project_ref": "project-1", "workspace_ref": "workspace-1"});
         vec![
@@ -2196,7 +2196,7 @@ mod tests {
         let mut w = World::registered();
         let mut p = w.commit(&["lead", "alice", "bob", "carol"]);
         p["plan"] = json!([w.create_of("bob"), w.create_of("carol")]);
-        p["publication"] = json!({"publication_digest": digest("cc"), "replay_key": "rk-p"});
+        p["publication"] = json!({"publication_digest": digest("cc"), "binding_kind": "paseo", "replay_key": "rk-p"});
         w.gated("policy.commit", &p).unwrap();
         let id = w.intent_of("publish");
         let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
@@ -2554,7 +2554,7 @@ mod tests {
             }
         };
         if kind == "publish" {
-            p["publication"] = json!({"publication_digest": digest("cc"), "replay_key": "rk-p"});
+            p["publication"] = json!({"publication_digest": digest("cc"), "binding_kind": "paseo", "replay_key": "rk-p"});
         }
         if !p.is_null() {
             w.gated("policy.commit", &p).unwrap();
