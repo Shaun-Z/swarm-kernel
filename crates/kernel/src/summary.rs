@@ -1027,7 +1027,7 @@ fn adopted_text<S: Store>(
     lines.push(format!("      {}", launch_of(store, swarm, a)?));
     if !below.is_empty() {
         lines.push(format!(
-            "      these stay below it, with no more than its rights: {}",
+            "      these stay below it as things are now, with no more than its rights: {}",
             list(below.iter().map(|m| quoted(m.as_str())))
         ));
     }
@@ -1188,6 +1188,7 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
         .ok_or("the request names an intent that this kernel does not have")?;
     let record = authority_of(store, &i.swarm)?;
     let abandon = action == lifecycle::ResolveAction::Abandon;
+    let cleanup = i.kind == IntentKind::Cleanup;
     let (action, effect) = match action {
         lifecycle::ResolveAction::Abandon if i.state.is_terminal() => {
             return Err(format!("the intent is over: {}", i.state));
@@ -1200,9 +1201,15 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
         }
         lifecycle::ResolveAction::Abandon => (
             "abandon",
-            // Its state is not bound: a driver may go on with it until the call (SPEC §12.4).
-            "The intent ends as failed, however far it got by then: a driver may still carry it \
-             out until the call. What it started or left running stays.",
+            // Its state is not bound: a driver may go on with it, also after the call
+            // (SPEC §12.4).
+            if cleanup {
+                "The intent ends as failed, however far it got by then: a driver that has it may \
+                 still finish it. Otherwise what it was to clean up stays."
+            } else {
+                "The intent ends as failed, however far it got by then: a driver that has it may \
+                 still finish it. What it started or left running stays."
+            },
         ),
         lifecycle::ResolveAction::Retry => (
             "retry",
@@ -1225,8 +1232,10 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
         field(
             "effect domain",
             match &i.pin {
-                _ if !intent_may_have_run(i.state, i.outcome_unknown) => {
-                    "none, no driver has acted on it".to_owned()
+                // A `cleanup` is there because of what an earlier intent may have left, and
+                // carries the domain of that one from the start (SPEC §15.8).
+                _ if !cleanup && !intent_may_have_run(i.state, i.outcome_unknown) => {
+                    "none, nothing is left of an attempt".to_owned()
                 }
                 Some(d) => format!("{} kind {}", d.principal, quoted(&d.kind.to_string())),
                 None => "not known".to_owned(),
@@ -1267,6 +1276,15 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
             format!("    {} for member {}", w.kind, or_none(member))
         });
         lines.extend(counted("ends with it", waiting.collect()));
+        // Only the `create` of a generated member has a generation, and it is open only until
+        // that member has a session.
+        if i.kind == IntentKind::Create && i.generation.is_some() {
+            lines.push(
+                "  The member is left without a session: it ends at its admission deadline, unless \
+                 a new create or session.open gives it one before then."
+                    .to_owned(),
+            );
+        }
     }
     Ok(lines)
 }
@@ -1669,12 +1687,13 @@ fn open_lines<S: Store>(service: &Service<S>, p: SessionOpenParams) -> Result<Li
         let then = if intent_may_have_run(i.state, i.outcome_unknown) {
             "the call is refused until it is settled"
         } else {
-            "it ends without being carried out"
+            "it ends without being carried out, unless a driver takes it first: then the call is \
+             refused"
         };
         let state = progress(i.state.as_str(), i.outcome_unknown, i.lease_epoch);
         lines.push(field(
             "open work",
-            format!("{} {}, {state}; {then}", i.kind, i.intent_id),
+            format!("{} {}, now {state}; {then}", i.kind, i.intent_id),
         ));
     }
     match credential {

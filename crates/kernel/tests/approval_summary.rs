@@ -533,7 +533,7 @@ mod tests {
         let mut h = world();
         let shown = text(&h, "session.open", &open).unwrap();
         let begun = format!(
-            "open work:      create {INTENT}, uncertain, attempt 3, its outcome \
+            "open work:      create {INTENT}, now uncertain, attempt 3, its outcome \
             is not known; the call is refused until it is settled\n"
         );
         assert!(shown.contains(&begun), "{shown}");

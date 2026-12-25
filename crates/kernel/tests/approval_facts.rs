@@ -5,7 +5,7 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel::operator;
-    use swarm_kernel_core::lineage::LifecycleStore as _;
+    use swarm_kernel_core::lineage::{ADMISSION_DEADLINE_MS, LifecycleStore as _};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, ControlStore as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -72,6 +72,13 @@ mod tests {
             let e = &raw["error"];
             let why = e["data"]["reason"].as_str().or(e["code"].as_str());
             Err(why.unwrap().to_owned())
+        }
+
+        /// The driver starts again and takes the kind that a spawn of 0.3 is for as well.
+        fn takes_spawned(&mut self) {
+            let p = json!({"swarm_id": SWARM, "worker_generation": 2,
+                "binding_kinds": ["acme.chat", "paseo"], "operation_id": self.op()});
+            self.call("driver", "driver.attach", &p).unwrap();
         }
 
         fn spawn(&mut self, name: &str) -> Result<Value, String> {
@@ -218,8 +225,8 @@ mod tests {
             "expected_session": null});
         let shown = w.approve("session.open", &p).unwrap();
         let line = format!(
-            "  open work:      create {create}, pending, attempt 0; it ends without being \
-             carried out\n"
+            "  open work:      create {create}, now pending, attempt 0; it ends without being \
+             carried out, unless a driver takes it first: then the call is refused\n"
         );
         assert!(shown.contains(&line), "{shown}");
         w.call("operator", "session.open", &p).unwrap();
@@ -427,7 +434,10 @@ mod tests {
             let p = json!({"intent_id": id, "action": "abandon", "operation_id": "a"});
             let shown = w.approve("intent.resolve", &p).unwrap();
             assert!(shown.contains("pending, attempt 0\n"), "{shown}");
-            assert!(shown.contains("none, no driver has acted on it"), "{shown}");
+            assert!(
+                shown.contains("none, nothing is left of an attempt"),
+                "{shown}"
+            );
             assert!(shown.contains("however far it got by then"), "{shown}");
             w.work_on(&id, outcome.as_ref());
             // Who reads it only now sees where the work may have left something.
@@ -463,6 +473,78 @@ mod tests {
             w.call("operator", "policy.commit", &p).unwrap();
         }
         open_intent_of(w, kind)
+    }
+
+    /// A `cleanup` is there because a driver may have left something: the text names where from the
+    /// start (SPEC §15.8), and what stays when nobody carries it out.
+    #[test]
+    fn an_abandoned_cleanup_is_shown_with_its_domain() {
+        let mut w = World::new();
+        w.takes_spawned();
+        w.spawn("kid").unwrap();
+        let create = open_intent_of(&w, "create");
+        w.work_on(&create, None);
+        w.end("kid");
+        let p = json!({"intent_id": open_intent_of(&w, "cleanup"), "action": "abandon",
+            "operation_id": w.op()});
+        let shown = w.approve("intent.resolve", &p).unwrap();
+        assert!(shown.contains("pending, attempt 0\n"), "{shown}");
+        assert!(
+            shown.contains(&format!("effect domain:  {DRV} kind ")),
+            "{shown}"
+        );
+        assert!(shown.contains("what it was to clean up stays"), "{shown}");
+        assert!(!shown.contains("without a session"), "{shown}");
+    }
+
+    /// What becomes of a generated member whose `create` is abandoned is in the text, and it is
+    /// what happens (SPEC §14.4). A configured member has no deadline.
+    #[test]
+    fn a_member_whose_create_is_abandoned_ends_at_its_deadline() {
+        let words = "ends at its admission deadline";
+        let mut w = World::new();
+        w.spawn("kid").unwrap();
+        let p = json!({"intent_id": open_intent_of(&w, "create"), "action": "abandon",
+            "operation_id": w.op()});
+        let shown = w.approve("intent.resolve", &p).unwrap();
+        assert!(shown.contains(words), "{shown}");
+        w.call("operator", "intent.resolve", &p).unwrap();
+        for (ms, live) in [(ADMISSION_DEADLINE_MS - 1, 1), (1, 0)] {
+            w.h.clock.advance(ms);
+            w.h.service.tick().unwrap();
+            let members = w.h.service.store().live_lineage(&w.h.swarm).unwrap();
+            assert_eq!(members.len(), live, "{ms}");
+        }
+
+        let mut w = World::new();
+        let id = open_intent(&mut w, "create");
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+        let shown = w.approve("intent.resolve", &p).unwrap();
+        assert!(!shown.contains(words), "{shown}");
+    }
+
+    /// The other call beside the online switch that a driver can take the approval from
+    /// (SPEC §12.4), and the way out.
+    #[test]
+    fn a_driver_that_takes_the_create_ends_the_approval_of_a_new_session() {
+        let mut w = World::new();
+        w.takes_spawned();
+        w.spawn("kid").unwrap();
+        let create = open_intent_of(&w, "create");
+        let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "kid",
+            "expected_session": null});
+        w.approve("session.open", &p).unwrap();
+        w.work_on(&create, None);
+        let busy = w.call("operator", "session.open", &p).unwrap_err();
+        assert!(format!("{busy:?}").contains("member_busy"), "{busy:?}");
+        refused(w.call("operator", "session.open", &p));
+
+        let abandon = json!({"intent_id": create, "action": "abandon", "operation_id": w.op()});
+        w.approve("intent.resolve", &abandon).unwrap();
+        w.call("operator", "intent.resolve", &abandon).unwrap();
+        w.approve("session.open", &p).unwrap();
+        w.call("operator", "session.open", &p).unwrap();
+        assert!(w.has_session("kid"));
     }
 
     fn open_intent_of(w: &World, kind: &str) -> String {

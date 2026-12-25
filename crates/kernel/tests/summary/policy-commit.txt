@@ -26,7 +26,7 @@ Approve this kernel request?
       until now: pool "fast" grants: "web.search" unscoped
       keeps session sess_1123456789ABCDEFGHJKMNPQRS epoch 1 owner drv_0123456789ABCDEFGHJKMNPQRS and 0 live credentials, 0 of them without a ceiling
       launch not recorded
-      these stay below it, with no more than its rights: "grandkid"
+      these stay below it as things are now, with no more than its rights: "grandkid"
   added:          1
     "new" role "mute" pool (none: uncapped) grants: none
   unchanged:      1 members
