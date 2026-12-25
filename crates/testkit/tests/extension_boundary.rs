@@ -615,6 +615,11 @@ mod tests {
             &[("placement_revision", 2)],
         ),
         (
+            "server/src/methods/open.rs",
+            "stays: `session.open` is an admission like those in authority.rs, and is refused after the replay and the gate",
+            &[("open_phase", 1)],
+        ),
+        (
             "server/src/methods/operator.rs",
             "H1-6 part 5",
             &[("shadow_window", 1)],
@@ -925,8 +930,11 @@ mod tests {
     ];
 
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+        let entries = fs::read_dir(dir).unwrap();
+        // Each file system has its own order.
+        let mut entries: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
             if path.is_dir() {
                 sources(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {

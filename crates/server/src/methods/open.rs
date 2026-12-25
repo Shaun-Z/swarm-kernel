@@ -41,6 +41,11 @@ impl<S: Store> Service<S> {
             return Ok((result, Vec::new()));
         }
         let record = self.kernel_record(&swarm)?;
+        // A new admission (SPEC §14.2). It is checked here and not with the others, because it
+        // comes after the replay and the gate (§15.2).
+        if record.open_phase().is_some() {
+            return Err(refused(Reason::TransitionInProgress));
+        }
         let now = self.now();
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = p.member_id.0.clone();

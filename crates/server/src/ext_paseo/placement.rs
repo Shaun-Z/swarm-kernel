@@ -81,6 +81,10 @@ impl<S: Store> Service<S> {
             let session = session
                 .filter(|s| pin(s) == pin_of(&e.expected_session))
                 .ok_or_else(|| refused(Reason::RevisionMismatch))?;
+            // It has no native object to move, and no driver declares its kind (SPEC §15.4).
+            if session.owner.driver().is_none() {
+                return Err(refused(Reason::KindChangeGated));
+            }
             if replay_in_use(&intents, &e.replay_key.0) {
                 return Err(refused(Reason::ReplayKeyInUse));
             }

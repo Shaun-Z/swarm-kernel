@@ -2023,6 +2023,96 @@ mod tests {
         assert_eq!(reason(&r), "not_kernel_primary", "{r}");
     }
 
+    /// `session.open` takes a member from its driver, so no switch that drains lets it in. A
+    /// repeat of one that was before the switch still gets its result, the refusal uses up its
+    /// approval, and after an abort a new approval opens the session.
+    fn opened_during_a_switch<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        w.echo = true;
+        w.attach(1);
+        let open = |w: &World<S>, member: &str, op: &str| {
+            json!({"swarm_id": ON, "member_id": member, "credential": {},
+                "expected_session": w.session(member), "operation_id": op})
+        };
+        let before = open(&w, "alice", "op-before");
+        let first = w.done("operator", "session.open", &before);
+        let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        let again = w.done("operator", "session.open", &before);
+        assert_eq!(again["session"], first["session"]);
+
+        let p = open(&w, "bob", "op-late");
+        let was = (w.session("bob"), listed(&mut w, true));
+        let spent = |w: &World<S>| {
+            let all = w.h.service.store().audit_details();
+            all.iter()
+                .filter(|(kind, _)| kind == "operator.grant.consumed")
+                .count()
+        };
+        let grants = spent(&w);
+        let r = w.call("operator", "session.open", &p);
+        assert_eq!(reason(&r), "transition_in_progress", "{r}");
+        assert_eq!(spent(&w), grants.checked_add(1).unwrap());
+        assert_eq!((w.session("bob"), listed(&mut w, true)), was);
+        // It comes before every other check on the state.
+        let mut stale = p.clone();
+        stale["expected_session"] = Value::Null;
+        stale["operation_id"] = json!("op-stale");
+        let r = w.call("operator", "session.open", &stale);
+        assert_eq!(reason(&r), "transition_in_progress", "{r}");
+        // Without the echo nothing says that a switch is open, and no approval is used up.
+        w.echo = false;
+        let grants = spent(&w);
+        let r = w.call("operator", "session.open", &p);
+        assert_eq!(reason(&r), "forbidden", "{r}");
+        assert_eq!(spent(&w), grants);
+        w.echo = true;
+
+        let back = json!({"transition_id": id, "reason": "r", "operation_id": "op-abort"});
+        w.ext("paseo.swarm.mode.abort", &back);
+        w.approve = false;
+        // The approval that the call without the echo left open is the new one.
+        w.done("operator", "session.open", &p);
+        w.approve = true;
+        assert_ne!(w.session("bob"), was.0);
+
+        // Toward `kernel` the Swarm is still `native`, and that is the answer.
+        let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        // The `archive` intents of the opened sessions are still to be done.
+        w.h.clock.advance(61_000);
+        w.h.tick().unwrap();
+        let back = json!({"transition_id": id, "operation_id": "op-back"});
+        w.ext("paseo.swarm.mode.commit", &back);
+        w.begin_kernel(99);
+        let mut p = p;
+        p["operation_id"] = json!("op-native");
+        let r = w.call("operator", "session.open", &p);
+        assert_eq!(reason(&r), "not_kernel_primary", "{r}");
+    }
+
+    /// A pull-only session has no native object, and no driver could do the work. One entry
+    /// for it refuses the whole change, as `member.reset` refuses this session.
+    fn no_move_of_a_pull_only_session<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        w.echo = true;
+        w.attach(1);
+        let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-open",
+            "expected_session": w.session("rob")});
+        w.done("operator", "session.open", &p);
+        let was = (w.record(), listed(&mut w, true));
+        for members in [&["rob"][..], &["bob", "rob"]] {
+            let mut p = w.moved("proj-9", members);
+            p["operation_id"] = json!(w.op_id());
+            let r = w.call("operator", "paseo.placement.change", &p);
+            assert_eq!(reason(&r), "kind_change_gated", "{r}");
+            assert_eq!((w.record(), listed(&mut w, true)), was);
+        }
+        let p = w.reset("rob", "rk-again");
+        let r = w.call("operator", "member.reset", &p);
+        assert_eq!(reason(&r), "kind_change_gated", "{r}");
+        let p = w.moved("proj-9", &["bob"]);
+        w.done("operator", "paseo.placement.change", &p);
+    }
+
     /// `member.terminate` lists the intents that it issued. The ID of a hidden one is not
     /// among them, in the answer, its repeat and the lookup, also when it is long gone.
     fn terminated<S: FixtureStore>() {
@@ -2836,5 +2926,6 @@ mod tests {
         placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
         no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back committed
         no_answer_names_the_hidden
-        placement_of_the_spawned opened_before_a_downgrade);
+        placement_of_the_spawned opened_before_a_downgrade opened_during_a_switch
+        no_move_of_a_pull_only_session);
 }

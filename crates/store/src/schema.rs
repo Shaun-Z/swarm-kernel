@@ -1074,31 +1074,44 @@ WHERE method IN ('swarm.register', 'swarm.mode.begin', 'swarm.mode.settle', 'swa
 
 /// H1-6: the `placement` that a `create` or `reset` was issued with (SPEC §15.8); an earlier
 /// intent has none. And the `cleanup` of an intent of the extension has the origin
-/// `placement` (§15.12). An older one is told by the `replay_key` that it took over. When the
-/// intent that had it is gone, nobody can say whose it was: in a registered Swarm the
-/// `cleanup` counts as the extension's, and the ledger says how many of them there are.
+/// `placement` (§15.12). An older one took its `replay_key` from the intent that it cleans up.
+/// A key can be used again once its intent has settled, so the owner is the last earlier
+/// intent with the key. When that is gone, nobody can say whose the `cleanup` was: in a
+/// registered Swarm it counts as the extension's, and the ledger says how many of them there
+/// are. A limit: retention goes by `settled_at`, so it can delete the owner and keep an older
+/// intent with the key only when the wall clock went back over a restart. Then the older one
+/// is taken for the owner. The copy has an index of its own, because those of `intents` can
+/// be damaged.
 const V21: &str = r"
 ALTER TABLE intents ADD COLUMN placement TEXT;
 
+CREATE TEMP TABLE key_use AS
+SELECT rowid AS of, swarm_id, replay_key, kind, seq
+FROM intents NOT INDEXED;
+CREATE INDEX temp.key_use_order ON key_use (swarm_id, replay_key, seq);
+
 CREATE TEMP TABLE cleanup_origin AS
-SELECT c.rowid AS of, c.swarm_id AS swarm_id,
-    (c.swarm_id, c.replay_key) IN
-        (SELECT swarm_id, replay_key FROM intents NOT INDEXED
-         WHERE kind IN ('publish', 'workspace', 'rebind')) AS moved,
-    (c.swarm_id, c.replay_key) IN
-        (SELECT swarm_id, replay_key FROM intents NOT INDEXED
-         WHERE kind IN ('create', 'reset')) AS made
-FROM intents AS c NOT INDEXED
+SELECT c.of AS of, c.swarm_id AS swarm_id,
+    (SELECT CASE
+         WHEN o.kind IN ('publish', 'workspace', 'rebind') THEN 1
+         WHEN o.kind IN ('create', 'reset') THEN 0
+     END
+     FROM key_use AS o
+     WHERE o.swarm_id = c.swarm_id AND o.replay_key = c.replay_key
+         AND o.kind <> 'cleanup' AND o.seq < c.seq
+     ORDER BY o.seq DESC LIMIT 1) AS hidden
+FROM key_use AS c
 WHERE c.kind = 'cleanup' AND c.swarm_id NOT IN
     (SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE origin = 'created');
 
 UPDATE intents NOT INDEXED SET origin = 'placement'
-WHERE rowid IN (SELECT of FROM cleanup_origin WHERE moved OR NOT made);
+WHERE rowid IN (SELECT of FROM cleanup_origin WHERE hidden IS NOT 0);
 
 INSERT INTO audit (at, swarm, kind, detail)
 SELECT unixepoch() * 1000, swarm_id, 'intent.cleanup.hidden',
     'cleanups ' || count(*) || ' of unknown origin, shown only with ext.paseo'
-FROM cleanup_origin WHERE NOT moved AND NOT made GROUP BY swarm_id;
+FROM cleanup_origin WHERE hidden IS NULL GROUP BY swarm_id;
 
 DROP TABLE cleanup_origin;
+DROP TABLE key_use;
 ";
