@@ -2387,10 +2387,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const S: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
+    #[cfg(unix)]
     const NODE: &str = "node_2123456789ABCDEFGHJKMNPQRS";
 
     /// Statements for a ledger with one Swarm, whose policy has `lead`.
+    #[cfg(unix)]
     fn one_swarm() -> String {
         let policy = r#"{"format":1,"members":[{"member_id":"lead"}]}"#;
         format!(
@@ -2403,6 +2406,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn delivery(sender: &str, recipient: &str, state: &str) -> String {
         let over = if terminal_states().contains(state) {
             "2"
@@ -2421,6 +2425,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn generated(name: &str, parent: &str, state: &str) -> String {
         let over = if state == "terminated" {
             "2, 'removed', 'x'"
@@ -2433,6 +2438,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn proposal(name: &str, parent: &str, state: &str) -> String {
         let over = if state == "pending" {
             "NULL, NULL"
@@ -2447,6 +2453,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn used_in(dir: &std::path::Path) -> String {
         let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
         let sql = "SELECT group_concat(member_id) FROM (SELECT member_id FROM used_members
@@ -2517,6 +2524,7 @@ mod tests {
     }
 
     /// An `intents` row of an earlier kernel for one that is over.
+    #[cfg(unix)]
     fn launched(seq: u32, member: &str, generation: &str, kind: &str, state: &str) -> String {
         format!(
             "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
@@ -2529,6 +2537,7 @@ mod tests {
     }
 
     /// The launches of `kid` for these generations.
+    #[cfg(unix)]
     fn launches(of: &[u32]) -> String {
         let one = |g: &u32| {
             format!(
@@ -2539,6 +2548,7 @@ mod tests {
         of.iter().map(one).collect()
     }
 
+    #[cfg(unix)]
     fn launches_left(s: &SqliteStore) -> String {
         let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
                    ORDER BY generation)";
@@ -2589,6 +2599,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn change(dir: &std::path::Path, sql: &str) {
         let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
         c.execute_batch("PRAGMA ignore_check_constraints = ON")
