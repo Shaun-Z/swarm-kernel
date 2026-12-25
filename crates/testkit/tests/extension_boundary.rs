@@ -764,7 +764,11 @@ mod tests {
                 ("shadow_windows", 1),
             ],
         ),
-        ("store/src/lib.rs", "H1-7", &[("paseo", 5)]),
+        (
+            "store/src/lib.rs",
+            "H1-7",
+            &[("paseo", 5), ("placement", 1)],
+        ),
         (
             "store/src/lib.rs",
             "stays: names of failpoints of the tests",

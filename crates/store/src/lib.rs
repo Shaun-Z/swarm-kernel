@@ -4125,6 +4125,7 @@ impl SqliteStore {
                  ALTER TABLE deliveries DROP COLUMN domain_kind;
                  ALTER TABLE deliveries DROP COLUMN domain_handle;
                  ALTER TABLE deliveries DROP COLUMN stranded;
+                 ALTER TABLE intents DROP COLUMN placement;
                  ALTER TABLE intents DROP COLUMN binding_kind;
                  ALTER TABLE intents DROP COLUMN lease_driver;
                  ALTER TABLE intents DROP COLUMN lease_attach_epoch;
