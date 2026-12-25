@@ -259,7 +259,7 @@ impl<S: Store> Service<S> {
         member: &MemberId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, KernelError> {
-        let mut found = self.store.deliveries_in(swarm, states)?;
+        let mut found = self.store.deliveries_open(swarm, states)?;
         found.retain(|d| d.recipient == *member);
         Ok(found)
     }

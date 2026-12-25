@@ -1134,7 +1134,7 @@ mod tests {
              ALTER TABLE swarm_authority DROP COLUMN placed_by;
              ALTER TABLE intents DROP COLUMN placed_by;
              ALTER TABLE sessions DROP COLUMN suspended;
-             ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21",
+             DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21",
         )
         .expect("back");
         let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);

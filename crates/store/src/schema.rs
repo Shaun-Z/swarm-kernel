@@ -3,16 +3,29 @@
 //! The `audit` table is append-only: triggers refuse updates and deletes (SPEC §8:
 //! retention never deletes audit events).
 
+/// SQL for whether a row of `deliveries` is **not readably settled**: whatever does not have one
+/// of the words of a settled state and the time of its end is open. It never gives NULL. A
+/// part of V23, so it must not change; a test compares the words with
+/// `DeliveryState::is_terminal`. SQLite uses the index of V23 for a statement that has these
+/// words as they are.
+macro_rules! not_settled {
+    () => {
+        "(typeof(state) <> 'text' OR typeof(terminal_at) <> 'integer' \
+         OR state NOT IN ('handed_off', 'consumed', 'expired', 'failed'))"
+    };
+}
+pub(crate) use not_settled;
+
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// The first version with the table `used_members`.
 pub const USED_MEMBERS: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 22] = [
+pub const MIGRATIONS: [&str; 23] = [
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22,
+    V22, V23,
 ];
 
 const V1: &str = r"
@@ -1216,4 +1229,12 @@ WHERE EXISTS (SELECT 1 FROM brought AS b WHERE b.swarm_id = intents.swarm_id
     AND intents.issued_at >= b.at);
 DROP TABLE brought;
 "
+);
+
+/// SEND-SCALE (SPEC §15.11): the open rows of a Swarm, so that what the kernel reads all the
+/// time does not grow with the history.
+const V23: &str = concat!(
+    "CREATE INDEX deliveries_open ON deliveries (swarm, admission_order) WHERE ",
+    not_settled!(),
+    ";"
 );

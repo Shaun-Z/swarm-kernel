@@ -1197,8 +1197,8 @@ mod tests {
         });
     }
 
-    /// Every byte the client takes starts the stall limit again (SPEC §8): one frame may
-    /// take much longer than the limit. The client is slow for a time, not for a number of
+    /// The stall limit starts again whenever the socket takes more bytes (SPEC §8): one frame
+    /// may take much longer than the limit. The client is slow for a time, not for a number of
     /// reads: how much one read returns differs, about 8 KiB on macOS and more on Linux.
     /// After each pause it takes what is there, up to 128 KiB: Linux wakes the writer only
     /// when most of the socket's buffer is empty again.

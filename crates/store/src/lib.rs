@@ -53,6 +53,7 @@ mod damage;
 mod ext_paseo;
 mod leaked;
 mod lifecycle;
+mod open;
 mod operator;
 mod schema;
 mod sessions;
@@ -1553,39 +1554,16 @@ fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
             .map_err(|e| sql_err(&e))?;
         uint(n)
     };
-    let open = "state IN ('queued', 'dispatching', 'uncertain')";
     let swarm = a.swarm.to_string();
     let checks = [
+        (count(open::OF_KERNEL, &[])?, a.limits.per_kernel),
+        (count(open::OF_SWARM, &[&swarm])?, a.limits.per_swarm),
         (
-            count(
-                &format!("SELECT COUNT(*) FROM deliveries WHERE {open}"),
-                &[],
-            )?,
-            a.limits.per_kernel,
-        ),
-        (
-            count(
-                &format!("SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1"),
-                &[&swarm],
-            )?,
-            a.limits.per_swarm,
-        ),
-        (
-            count(
-                &format!(
-                    "SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1 AND sender = ?2"
-                ),
-                &[&swarm, &a.sender.as_str()],
-            )?,
+            count(open::OF_SENDER, &[&swarm, &a.sender.as_str()])?,
             a.limits.per_sender,
         ),
         (
-            count(
-                &format!(
-                    "SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1 AND recipient = ?2"
-                ),
-                &[&swarm, &a.recipient.as_str()],
-            )?,
+            count(open::OF_RECIPIENT, &[&swarm, &a.recipient.as_str()])?,
             a.limits.per_recipient,
         ),
     ];
@@ -1684,18 +1662,23 @@ impl OutboxStore for SqliteStore {
             .collect())
     }
 
+    fn deliveries_open(
+        &self,
+        swarm: &SwarmId,
+        states: &[DeliveryState],
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        let sql = open::of_swarm(self.by());
+        let row = |r: &rusqlite::Row<'_>| Ok(Row::delivery(r));
+        let all = self.list_of(swarm, "delivery", &sql, &[&swarm.to_string()], row)?;
+        Ok(all
+            .into_iter()
+            .filter(|d| states.contains(&d.status.state))
+            .collect())
+    }
+
     fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
         self.read(Of::All("delivery"), |c| {
-            let mut stmt = c
-                .prepare(&format!(
-                    "SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries
-                     WHERE (state IN ('queued', 'dispatching')
-                            OR (state = 'uncertain' AND stranded = 1))
-                       AND expires_at <= ?1 AND {}
-                     ORDER BY admission_order",
-                    served!("swarm", "?2")
-                ))
-                .map_err(|e| sql_err(&e))?;
+            let mut stmt = c.prepare(&open::due()).map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map(params![int(now.0)?, self.left_out], |r| {
                     Ok((r.get(1).ok(), Row::delivery(r)))
@@ -4150,7 +4133,7 @@ impl SqliteStore {
                  ALTER TABLE proposals DROP COLUMN asked_by;
                  DROP INDEX deliveries_inbox;
                  ALTER TABLE sessions DROP COLUMN suspended;
-                 ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn;
                  ALTER TABLE swarm_authority DROP COLUMN placed_by;
                  ALTER TABLE intents DROP COLUMN placed_by;
                  ALTER TABLE deliveries DROP COLUMN exposed;

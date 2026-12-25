@@ -534,7 +534,7 @@ impl<S: Store> Service<S> {
         let mut writes = Vec::new();
         for d in self
             .store
-            .deliveries_in(swarm, &[DeliveryState::Dispatching])?
+            .deliveries_open(swarm, &[DeliveryState::Dispatching])?
         {
             // Only leases of the `kernel` authority carry a `driver_epoch`.
             let Some(h) = d.lease_holder.filter(|h| h.driver_epoch.is_some()) else {

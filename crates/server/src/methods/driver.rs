@@ -724,7 +724,7 @@ impl<S: Store> Service<S> {
         };
         let live = self.live(&swarm)?;
         let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-        let pending = self.store.deliveries_in(&swarm, &open)?;
+        let pending = self.store.deliveries_open(&swarm, &open)?;
         // The current sessions a lease consults (P3-10b3): the pending recipients'
         // (lease targets, and the `dispatching` holds) and those this Swarm's
         // occupancy reports mark busy (the pool counts). No other current

@@ -969,7 +969,7 @@ mod tests {
             let db = rusqlite::Connection::open(&file).expect("open");
             db.execute_batch(sql).expect("sql");
         };
-        let mut old = String::from("BEGIN;");
+        let mut old = String::from("BEGIN; DROP INDEX deliveries_open;");
         for (table, column) in NEW {
             old.push_str(&format!("ALTER TABLE {table} DROP COLUMN {column};"));
         }

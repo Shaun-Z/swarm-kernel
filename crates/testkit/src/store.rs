@@ -780,6 +780,16 @@ impl OutboxStore for MemoryStore {
             .collect())
     }
 
+    fn deliveries_open(
+        &self,
+        swarm: &SwarmId,
+        states: &[DeliveryState],
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        let mut open = self.deliveries_in(swarm, states)?;
+        open.retain(|d| !d.status.state.is_terminal());
+        Ok(open)
+    }
+
     fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
         let t = self.read()?;
         Ok(t.admitted

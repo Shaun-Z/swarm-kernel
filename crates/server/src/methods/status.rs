@@ -346,7 +346,7 @@ impl<S: Store> Service<S> {
         let members = view.members;
         let uncertain = self
             .store
-            .deliveries_in(&swarm, &[DeliveryState::Uncertain])?;
+            .deliveries_open(&swarm, &[DeliveryState::Uncertain])?;
         let open: Vec<&DeliveryRecord> = view.pending.iter().chain(uncertain.iter()).collect();
 
         // Per member and per pool counts (0.3 wire rows `providers`) over the non-terminal deliveries.

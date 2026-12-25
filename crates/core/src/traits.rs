@@ -441,6 +441,16 @@ pub trait OutboxStore {
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError>;
 
+    /// As [`Self::deliveries_in`], for `states` that are not terminal, and without reading a
+    /// settled delivery. What this costs does not grow with the history. A damaged row of a
+    /// settled delivery stays unnoticed here (SPEC §15.11), so it is for the reads that the
+    /// kernel makes all the time, not for one that decides about a whole Swarm.
+    fn deliveries_open(
+        &self,
+        swarm: &SwarmId,
+        states: &[DeliveryState],
+    ) -> Result<Vec<DeliveryRecord>, StoreError>;
+
     /// `queued` and `dispatching` deliveries of every swarm whose `expires_at` is at
     /// or before `now`, and stranded `uncertain` ones (SPEC §15.9 "The deadline
     /// settles a stranded delivery"), in local admission order (stores index

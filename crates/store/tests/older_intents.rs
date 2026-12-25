@@ -140,7 +140,7 @@ mod tests {
 
         fn back(&self) {
             self.sql(
-                "BEGIN; ALTER TABLE sessions DROP COLUMN suspended; ALTER TABLE deliveries DROP COLUMN withdrawn;
+                "BEGIN; ALTER TABLE sessions DROP COLUMN suspended; DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn;
                  ALTER TABLE used_members DROP COLUMN asked_by; ALTER TABLE used_members DROP COLUMN restored; ALTER TABLE proposals DROP COLUMN asked_by; ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by;
                  ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 20; COMMIT",
             );
