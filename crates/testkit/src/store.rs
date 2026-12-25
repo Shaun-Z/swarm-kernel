@@ -787,6 +787,7 @@ impl OutboxStore for MemoryStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        debug_assert!(!states.iter().any(|s| s.is_terminal()), "not read here");
         let mut open = self.deliveries_in(swarm, states)?;
         open.retain(|d| !d.status.state.is_terminal());
         Ok(open)

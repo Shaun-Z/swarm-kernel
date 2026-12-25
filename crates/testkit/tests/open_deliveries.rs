@@ -191,6 +191,90 @@ mod tests {
         assert_eq!(w.pages(5, Some("none")), [Vec::<String>::new()]);
     }
 
+    /// Messages that three kernels took in, in pages of each size.
+    #[test]
+    fn the_pages_go_on_from_one_origin_node_to_the_next() {
+        let mut w = World::new();
+        for i in 2..=30 {
+            let thread = if i % 7 == 0 { "rare" } else { "t" };
+            w.send_in(thread, &format!("m{i}")).unwrap();
+        }
+        let dir = w.h.service.store().dir().unwrap().to_owned();
+        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for table in ["deliveries", "messages", "idempotency"] {
+            let sql = format!(
+                "UPDATE {table} SET node = substr(node, 1, length(node) - 1) || (seq % 3)
+                 WHERE seq % 3 > 0"
+            );
+            assert_eq!(db.execute(&sql, []), Ok(20));
+        }
+        let mut stmt = db
+            .prepare("SELECT seq FROM deliveries ORDER BY node, seq")
+            .unwrap();
+        let seqs = stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap();
+        let seqs: Vec<i64> = seqs.map(Result::unwrap).collect();
+        let nodes = "SELECT count(DISTINCT node) FROM deliveries";
+        assert_eq!(db.query_row(nodes, [], |r| r.get(0)), Ok(3));
+        let body = |s: &i64| {
+            if *s == 1 {
+                "b".to_owned()
+            } else {
+                format!("m{s}")
+            }
+        };
+        for limit in [1, 2, 3, 9, 10, 11, 29, 30, 31, 200] {
+            let all: Vec<String> = seqs.iter().map(body).collect();
+            assert_eq!(w.pages(limit, None).concat(), all, "{limit}");
+            let rare = seqs.iter().filter(|s| **s % 7 == 0).map(body);
+            let rare: Vec<String> = rare.collect();
+            assert_eq!(w.pages(limit, Some("rare")).concat(), rare, "{limit}");
+        }
+    }
+
+    /// Nothing notices the damage before retention wants to delete the row. Then the Swarm is
+    /// marked, and the row and its message stay as evidence.
+    #[test]
+    fn retention_deletes_no_delivery_that_is_damaged() {
+        const DAY: u64 = 86_400_000;
+        for (set, stays) in [
+            ("lease_epoch = lease_epoch", false),
+            ("sender = 'no member'", true),
+            ("recipient = ''", true),
+            ("delivery_id = 'x'", true),
+            ("lease_epoch = -1", true),
+            ("outcome_unknown = 7", true),
+            ("exposed = 0", true),
+            ("holder = 'x'", true),
+            ("stranded = 9", true),
+            ("withdrawn = 5", true),
+            ("expires_at = -4", true),
+            ("held_remaining = 3", true),
+            ("lease_session_epoch = -1", true),
+        ] {
+            let mut w = World::new();
+            w.h = w.h.restart_with(|c| c.retention_ms = Some(DAY)).unwrap();
+            w.damage(set);
+            w.h.service.tick().unwrap();
+            let status = json!({"swarm_id": SWARM});
+            assert!(w.ask("swarm.status", &status).is_ok(), "{set}");
+            w.h.clock.advance(40 * DAY);
+            for _ in 0..3 {
+                w.h.clock.advance(3_600_000);
+                w.h.service.tick().unwrap();
+            }
+            let dir = w.h.service.store().dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            for table in ["deliveries", "messages", "idempotency"] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE seq = 1");
+                let left = db.query_row(&sql, [], |r| r.get::<_, i64>(0));
+                assert_eq!(left, Ok(i64::from(stays)), "{set} {table}");
+            }
+            let swarm = SWARM.parse().unwrap();
+            assert_eq!(w.h.service.is_served(&swarm), !stays, "{set}");
+        }
+    }
+
     /// A page also ends where the answer would get larger than a frame, in the middle of what
     /// was read, and the next one goes on right there.
     #[test]

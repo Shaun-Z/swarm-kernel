@@ -1435,15 +1435,15 @@ impl LedgerStore for SqliteStore {
                 let mut doomed: Vec<Doomed> = Vec::new();
                 damaged = {
                     let mut stmt = tx
-                        .prepare(concat!(
-                            "SELECT d.delivery_id, d.swarm, d.node, d.seq, d.state, d.terminal_at,
-                                m.admitted_at
-                         FROM deliveries d
-                         JOIN messages m ON m.swarm = d.swarm AND m.node = d.node AND m.seq = d.seq
-                         WHERE d.terminal_at IS NOT NULL AND d.terminal_at < ?1
-                           AND m.admitted_at < ?2 AND ",
-                            served!("d.swarm", "?3"),
-                            " ORDER BY d.terminal_at, d.admission_order"
+                        .prepare(&format!(
+                            "SELECT {DELIVERY_COLUMNS}, terminal_at, message_at
+                             FROM (SELECT d.*, m.admitted_at AS message_at
+                                 FROM deliveries d JOIN messages m
+                                     ON m.swarm = d.swarm AND m.node = d.node AND m.seq = d.seq
+                                 WHERE d.terminal_at IS NOT NULL AND d.terminal_at < ?1
+                                     AND m.admitted_at < ?2 AND {})
+                             ORDER BY terminal_at, admission_order",
+                            served!("d.swarm", "?3")
                         ))
                         .map_err(|e| sql_err(&e))?;
                     let rows = stmt
@@ -1518,22 +1518,21 @@ struct Doomed {
 }
 
 /// A row with a retention time whose delivery is not terminal contradicts itself: a
-/// message that was never settled must not go.
+/// message that was never settled must not go. Nothing else reads a settled delivery all the
+/// time, so this reads the whole of it: damage that goes with its row could never be found.
 fn doomed_row(r: &rusqlite::Row<'_>) -> Result<Doomed, StoreError> {
-    let g = |e: rusqlite::Error| sql_err(&e);
-    let text = |i: usize| r.get::<_, String>(i).map_err(g);
-    let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
-    let state = DeliveryState::parse(&text(4)?).ok_or_else(corrupt)?;
-    if !state.is_terminal() {
+    let d = Row::delivery(r)?;
+    r.get::<_, i64>("message_at")
+        .map_err(|e| sql_err(&e))
+        .and_then(uint)?;
+    if !d.status.state.is_terminal() {
         return Err(corrupt());
     }
-    num(5)?;
-    num(6)?;
     Ok(Doomed {
-        delivery: text(0)?,
-        swarm: parse(&text(1)?)?,
-        node: parse(&text(2)?)?,
-        seq: Seq::new(num(3)?).map_err(|_| corrupt())?,
+        delivery: d.delivery_id.to_string(),
+        swarm: d.message_id.swarm,
+        node: d.message_id.origin_node,
+        seq: d.message_id.origin_seq,
     })
 }
 
@@ -1665,6 +1664,7 @@ impl OutboxStore for SqliteStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        debug_assert!(!states.iter().any(|s| s.is_terminal()), "not read here");
         let sql = open::of_swarm(self.by());
         let row = |r: &rusqlite::Row<'_>| Ok(Row::delivery(r));
         let all = self.list_of(swarm, "delivery", &sql, &[&swarm.to_string()], row)?;
