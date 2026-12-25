@@ -4,12 +4,16 @@
 //! kernel itself spawned, bound, handed back and switched. SQLite only, without Paseo.
 
 #[cfg(test)]
+mod index_loss;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use swarm_kernel_core::ext_paseo::switch::SettlementKind;
+    use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -22,6 +26,8 @@ mod tests {
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
+
+    use super::index_loss::lose;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
@@ -1418,6 +1424,75 @@ mod tests {
         }
         w.finish(Change::Kernel, &p).unwrap();
         assert_eq!(w.rows(left), [format!("{OTHER} bob")]);
+    }
+
+    /// A generation that ended before the last switch of its own Swarm says nothing about an
+    /// open session: only a committed switch counts, and one without a readable time counts as
+    /// the latest.
+    #[test]
+    fn what_is_left_over_goes_by_the_last_switch_of_the_swarm() {
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        let mut w = World::new();
+        let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "x",
+            "operation_id": "end-x"});
+        w.done("operator", "member.terminate", &p);
+        let db = w.db();
+        let reopen = "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE member = 'x'";
+        assert_eq!(db.execute(reopen, []).unwrap(), 1);
+        let ended: i64 = db
+            .query_row(
+                "SELECT terminated_at FROM lineage WHERE member_id = 'x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        for (swarm, phase, after, left) in [
+            (SWARM, "committed", Some(-1), true),
+            (SWARM, "committed", Some(0), true),
+            (SWARM, "committed", Some(1), false),
+            (SWARM, "committed", None, false),
+            (SWARM, "aborted", None, true),
+            (SWARM, "draining_out", None, true),
+            (OTHER, "committed", Some(1), true),
+            (OTHER, "committed", None, true),
+        ] {
+            let at = after.map(|n: i64| ended.checked_add(n).unwrap());
+            let add = "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                from_authority, to_authority, phase, started_at, drain_deadline, committed_at)
+                VALUES ('t', ?1, 'o', 'native', 'kernel', ?2, 1, 1, ?3)";
+            db.execute(add, rusqlite::params![swarm, phase, at])
+                .unwrap();
+            let found = w.h.service.store().sessions_left_over(&w.h.swarm).unwrap();
+            let found: Vec<&str> = found.iter().map(|s| s.member.as_str()).collect();
+            let want: &[&str] = if left { &["x"] } else { &[] };
+            assert_eq!(found, want, "{swarm} {phase} {after:?}");
+            db.execute(
+                "DELETE FROM swarm_transitions WHERE transition_id = 't'",
+                [],
+            )
+            .unwrap();
+        }
+    }
+
+    /// A launch that its index does not show is not left behind in silence: the switch is
+    /// refused, and everything stays as it was.
+    #[test]
+    fn a_launch_that_the_index_does_not_show_stops_the_switch() {
+        let (mut w, p) = World::before(Change::Kernel);
+        let sql = "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+            prompt_digest, binding_kind) VALUES (?1, 'bob', 0, zeroblob(32), zeroblob(32), 'paseo')";
+        let db = w.db();
+        assert_eq!(db.execute(sql, [SWARM]).unwrap(), 1);
+        let (index, row) = ("sqlite_autoindex_member_launch_1", db.last_insert_rowid());
+        drop(db);
+        lose(|| w.db(), index, "member_launch", row);
+        let left = "SELECT authority || member_id FROM member_launch NOT INDEXED
+            JOIN swarm_authority USING (swarm_id)";
+        let before = w.rows(left);
+        assert!(before.contains(&"nativebob".to_owned()), "{before:?}");
+        assert_eq!(w.finish(Change::Kernel, &p).unwrap_err(), "corrupt_store");
+        assert_eq!(w.rows(left), before);
     }
 
     /// A session that is over cannot act again: its row stops no switch, whatever it names.

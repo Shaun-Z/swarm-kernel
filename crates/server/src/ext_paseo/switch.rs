@@ -26,7 +26,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::{
     Effective, IntentState, LifecycleWrite, LineageEntry, LineageMember, LineageState,
     MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES, PlacementWrite,
-    ProposalState, SettlementReason, TerminationReason,
+    SettlementReason, TerminationReason,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs};
@@ -338,14 +338,10 @@ impl<S: Store> Service<S> {
 
     /// What is open in `swarm` now and ends with a switch.
     pub fn open_now(&self, swarm: &SwarmId) -> Result<OpenNow, KernelError> {
-        let pending = self.store.pending_proposals(swarm)?;
         Ok(OpenNow {
             messages: self.store.deliveries_in(swarm, &OPEN_DELIVERY)?.len(),
             intents: self.store.open_intents(swarm)?.len(),
-            proposals: pending
-                .iter()
-                .filter(|p| p.state == ProposalState::Pending)
-                .count(),
+            proposals: self.store.pending_proposals(swarm)?.len(),
             generated: self.store.live_lineage(swarm)?.len(),
             sessions: self.store.count_open_sessions(swarm)?,
         })

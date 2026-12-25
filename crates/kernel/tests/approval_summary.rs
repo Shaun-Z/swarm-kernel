@@ -408,6 +408,12 @@ mod tests {
         ];
         let mut tried = 0;
         for (method, p) in requests(&mut h) {
+            // One that begins like a field of the request has its own name in the refusal.
+            let mut q = p.clone();
+            q["operation_id`, x"] = json!(1);
+            let e = request(method, &q).unwrap_err();
+            let want = "request file: params: unknown field \"operation_id`, x\"";
+            assert_eq!(e, want, "{method}");
             let mut all = vec![String::new()];
             places(&p, "", &mut all);
             for at in all.iter().filter(|at| p.pointer(at).unwrap().is_object()) {

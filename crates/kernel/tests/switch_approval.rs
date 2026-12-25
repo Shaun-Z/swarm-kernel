@@ -64,6 +64,7 @@ mod tests {
     fn kernel_policy() -> Value {
         let mut p = native_policy();
         p["members"].as_array_mut().unwrap().truncate(2);
+        p["spawn_policy"]["out_of_policy"] = json!("propose");
         p
     }
 
@@ -200,9 +201,14 @@ mod tests {
         }
 
         fn spawn(&mut self, name: &str) -> Result<Value, String> {
+            self.spawn_in("fast", name)
+        }
+
+        /// Only `fast` is allowed: another pool needs an operator.
+        fn spawn_in(&mut self, pool: &str, name: &str) -> Result<Value, String> {
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
-                "member_id": name, "provider": "fast", "grants": [],
+                "member_id": name, "provider": pool, "grants": [],
                 "request_digest": digest("aa"), "launch_digest": digest("ee"),
                 "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op});
             self.call("driver", "member.spawn", &p)
@@ -320,10 +326,11 @@ mod tests {
     type Work = (&'static str, fn(&mut World) -> Result<Value, String>);
 
     /// What members and drivers do all day.
-    const WORK: [Work; 7] = [
+    const WORK: [Work; 8] = [
         ("attach again", |w| w.attach("driver", 9)),
         ("another driver", |w| w.attach("driver_2", 1)),
         ("spawn", |w| w.spawn("new")),
+        ("propose", |w| w.spawn_in("slow", "asked")),
         ("bind", |w| {
             w.spawn("ready")?;
             w.bind()
@@ -357,14 +364,15 @@ mod tests {
                 act(&mut w).unwrap_or_else(|e| panic!("{name}: {e}"));
             }
             let (open, before) = (w.h.service.open_now(&w.h.swarm).unwrap(), w.revisions());
+            assert_eq!(open.proposals, usize::from(names.contains(&"propose")));
             let begun = w.call("operator", "paseo.swarm.mode.begin", &p);
             let begun = begun.unwrap_or_else(|e| panic!("{names:?}: {e}"));
             let count = u64::try_from(open.messages.checked_add(open.intents).unwrap()).unwrap();
             assert_eq!(begun["manifest_count"], count, "{names:?}");
             let said = w.audit_of_begin();
             let numbers = format!(
-                "count {count} messages {} intents {} generated {} sessions {} superseded 0",
-                open.messages, open.intents, open.generated, open.sessions
+                "count {count} messages {} intents {} generated {} sessions {} superseded {}",
+                open.messages, open.intents, open.generated, open.sessions, open.proposals
             );
             assert!(said.contains(&numbers), "{names:?}: {said}");
             // The switch keeps what the request does not name.
@@ -383,7 +391,8 @@ mod tests {
             let settled: u64 = settled.iter().map(|s| s["count"].as_u64().unwrap()).sum();
             assert_eq!(settled, count, "{names:?}: {done}");
             let left = w.h.service.open_now(&w.h.swarm).unwrap();
-            assert_eq!((left.intents, left.sessions), (0, 0), "{names:?}");
+            let left = (left.intents, left.sessions, left.proposals);
+            assert_eq!(left, (0, 0, 0), "{names:?}");
         }
     }
 
@@ -551,6 +560,8 @@ mod tests {
                         refused.push(*name);
                     }
                     Ok(after) => {
+                        let window = after.contains("the open shadow window win_");
+                        assert_eq!(window, *name == "window", "{name}: {after}");
                         let now = ["  open now:", "  closes:", "      open mail now:"];
                         let changed = own(&before).into_iter().zip(own(&after));
                         for (old, new) in changed.filter(|(a, b)| a != b) {
@@ -645,21 +656,77 @@ mod tests {
         assert!(e.contains("no pool"), "{e}");
     }
 
-    /// No name in the policy or the lists can look like a line of the summary.
+    /// No text of the request can look like a line of the summary: every string of it is refused
+    /// with such a name, and the refusal does not repeat it. Only the operation ID takes a quote.
     #[test]
     fn a_name_forges_no_line() {
-        let evil = "x\n  open now: messages 0\u{202e}\u{1b}[2K";
-        let mut policy = native_policy();
-        policy["members"][1]["pool"] = json!("fast");
-        let mut w = World::with(json!({"policy": policy, "sessions": [],
+        fn strings(v: &Value, at: &str, out: &mut Vec<String>) {
+            match v {
+                Value::String(_) => out.push(at.to_owned()),
+                Value::Array(a) => {
+                    for (i, v) in a.iter().enumerate() {
+                        strings(v, &format!("{at}/{i}"), out);
+                    }
+                }
+                Value::Object(o) => {
+                    for (k, v) in o {
+                        strings(v, &format!("{at}/{k}"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut away, mut back) = (World::kernel(), World::native());
+        let requests = [away.leaving(), back.coming()];
+        let mut tried = 0;
+        for (w, p) in [&mut away, &mut back].into_iter().zip(&requests) {
+            let mut all = Vec::new();
+            strings(p, "", &mut all);
+            for at in all {
+                for evil in [
+                    "x\n  open now: messages 0",
+                    "x\u{202e}",
+                    "x\u{1b}[2K",
+                    "x\"",
+                    "x y",
+                ] {
+                    let mut q = p.clone();
+                    *q.pointer_mut(&at).unwrap() = json!(evil);
+                    match w.shown("paseo.swarm.mode.begin", &q) {
+                        Err(e) => {
+                            assert!(e.starts_with("request file: params: "), "{at}: {e}");
+                            assert!(!e.contains(evil), "{at}: {e}");
+                        }
+                        // Printable ASCII, in quotes that it cannot end.
+                        Ok(shown) => {
+                            assert_eq!(at, "/operation_id");
+                            let line = format!("  operation_id:   {}", json!(evil));
+                            assert!(shown.lines().any(|l| l == line), "{shown}");
+                        }
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 100, "{tried}");
+    }
+
+    /// The numbers of what is open leave no session out: one that cannot be read refuses the
+    /// text, in both directions.
+    #[test]
+    fn a_session_that_cannot_be_read_is_not_left_out() {
+        let mut away = World::kernel();
+        let mut back = World::with(json!({"policy": native_policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "off"}}}));
-        let mut p = w.coming();
-        p["host"]["worker_ref"] = json!(evil);
-        p["placement"]["project_ref"] = json!(evil);
-        if let Ok(shown) = w.shown("paseo.swarm.mode.begin", &p) {
-            let lines = shown.lines().filter(|l| l.starts_with("  open now:"));
-            assert_eq!(lines.count(), 1, "{shown}");
-            assert!(!shown.contains(['\u{202e}', '\u{1b}']), "{shown}");
+        let requests = [away.leaving(), back.coming()];
+        for (w, p) in [&mut away, &mut back].into_iter().zip(&requests) {
+            w.shown("paseo.swarm.mode.begin", p).unwrap();
+            let db = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(db).unwrap();
+            let sql = "UPDATE sessions SET member = '?' WHERE session_id = ?1";
+            assert_eq!(db.execute(sql, [BOB]).unwrap(), 1);
+            let e = w.shown("paseo.swarm.mode.begin", p).unwrap_err();
+            assert!(e.contains("cannot be read"), "{e}");
         }
     }
 

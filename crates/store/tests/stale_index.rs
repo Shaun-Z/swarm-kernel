@@ -4,6 +4,9 @@
 //! it ends on a sound ledger. SQLite only, and without Paseo.
 
 #[cfg(test)]
+mod index_loss;
+
+#[cfg(test)]
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -18,6 +21,8 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
+
+    use super::index_loss::lose;
 
     type H = Harness<SqliteStore>;
 
@@ -187,59 +192,6 @@ mod tests {
         out
     }
 
-    /// Takes one row out of one index. The row is deleted and written again, while the index
-    /// stands for that of a helper table, which gets the entry instead.
-    fn lose(h: &H, index: &str, table: &str, row: i64) {
-        let db = raw(h);
-        let columns = texts(
-            &db,
-            &format!("SELECT name FROM pragma_table_info('{table}')"),
-        );
-        let columns = columns.join(", ");
-        let n = texts(
-            &db,
-            &format!("SELECT CAST(seqno AS TEXT) FROM pragma_index_info('{index}')"),
-        )
-        .len();
-        let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
-        let keys = keys.join(", ");
-        db.execute_batch(&format!(
-            "CREATE TABLE helper ({keys}, UNIQUE ({keys}));
-             CREATE TABLE kept AS SELECT rowid AS id, {columns} FROM {table} WHERE rowid = {row};
-             DELETE FROM {table} WHERE rowid = {row};"
-        ))
-        .unwrap();
-        let root = |name: &str| -> i64 {
-            let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
-            db.query_row(sql, [name], |r| r.get(0)).unwrap()
-        };
-        let (own, other) = (root(index), root("sqlite_autoindex_helper_1"));
-        drop(db);
-        let point = |to: i64| {
-            let db = raw(h);
-            let version: i64 = db
-                .query_row("PRAGMA schema_version", [], |r| r.get(0))
-                .unwrap();
-            db.execute_batch(&format!(
-                "PRAGMA writable_schema = ON;
-                 UPDATE sqlite_schema SET rootpage = {to} WHERE name = '{index}';
-                 PRAGMA schema_version = {}",
-                version.wrapping_add(1)
-            ))
-            .unwrap();
-        };
-        point(other);
-        raw(h)
-            .execute_batch(&format!(
-                "INSERT INTO {table} (rowid, {columns}) SELECT id, {columns} FROM kept"
-            ))
-            .unwrap();
-        point(own);
-        raw(h)
-            .execute_batch("DROP TABLE helper; DROP TABLE kept")
-            .unwrap();
-    }
-
     /// Whether the index lost the row, by SQLite's own comparison. A partial index that did
     /// not have it lost nothing.
     fn lost(h: &H) -> bool {
@@ -284,7 +236,7 @@ mod tests {
         // Whether the operation refused beside each index that lost a row.
         let one = |(index, table, row): &(String, String, i64)| -> Option<bool> {
             let mut h = harness();
-            lose(&h, index, table, *row);
+            lose(|| raw(&h), index, table, *row);
             if !lost(&h) {
                 return None;
             }
@@ -327,7 +279,7 @@ mod tests {
         end("kid", &mut h);
         let last = "SELECT rowid FROM intents ORDER BY seq DESC LIMIT 1";
         let last: i64 = raw(&h).query_row(last, [], |r| r.get(0)).unwrap();
-        lose(&h, "intents_seq", "intents", last);
+        lose(|| raw(&h), "intents_seq", "intents", last);
         assert!(lost(&h));
         end("pal", &mut h);
         let numbers = texts(
@@ -351,7 +303,7 @@ mod tests {
             if texts(&raw(&h), &whose) != ["kid"] {
                 continue;
             }
-            lose(&h, &index, &table, row);
+            lose(|| raw(&h), &index, &table, row);
             if !lost(&h) {
                 continue;
             }
@@ -426,7 +378,7 @@ mod tests {
         for (index, table, row) in cases(&sound).into_iter().filter(of) {
             let mut h = world();
             assert_eq!(state(&h), ["pending"]);
-            lose(&h, &index, &table, row);
+            lose(|| raw(&h), &index, &table, row);
             stale += u32::from(lost(&h));
             let r = call(
                 &mut h,
@@ -686,7 +638,7 @@ mod tests {
                                 "SELECT CAST(rowid AS TEXT) FROM sessions WHERE session_id = '{PAL}'"
                             );
                             let row = texts(&raw(&h), &row)[0].parse().unwrap();
-                            lose(&h, index, "sessions", row);
+                            lose(|| raw(&h), index, "sessions", row);
                             met += i32::from(lost(&h));
                         }
                         if early {
@@ -742,7 +694,7 @@ mod tests {
                 end_kid(&mut h);
                 let row = "SELECT CAST(rowid AS TEXT) FROM intents WHERE kind = 'archive'";
                 let row = texts(&raw(&h), row)[0].parse().unwrap();
-                lose(&h, &index, "intents", row);
+                lose(|| raw(&h), &index, "intents", row);
                 met += i32::from(lost(&h));
                 let p = json!({"swarm_id": SWARM, "operation_id": "bind", "member_id": "new",
                     "intent_id": create, "binding": {"kind": "paseo", "agent_id": "shared"}});
@@ -806,7 +758,7 @@ mod tests {
         let id = "SELECT CAST(rowid AS TEXT) FROM member_launch WHERE generation = 2";
         let id = texts(&raw(&h), id)[0].parse().unwrap();
         let index = &indexes(&h, "member_launch")[0];
-        lose(&h, index, "member_launch", id);
+        lose(|| raw(&h), index, "member_launch", id);
         assert!(lost(&h));
         assert_eq!([launch(1), launch(2)], before);
     }
@@ -844,7 +796,7 @@ mod tests {
                 let id = "SELECT CAST(rowid AS TEXT) FROM member_launch";
                 let id = texts(&raw(&h), id)[0].parse().unwrap();
                 let index = &indexes(&h, "member_launch")[0];
-                lose(&h, index, "member_launch", id);
+                lose(|| raw(&h), index, "member_launch", id);
                 assert!(lost(&h));
             }
             bind(&mut h, 2);

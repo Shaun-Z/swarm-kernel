@@ -422,7 +422,7 @@ fn commit_in(
     faults.check(points::SWITCH_AFTER_CAS)?;
     if c.change.authority == Authority::Kernel {
         // An approved launch is of the kernel period it was approved in. `NOT INDEXED`: a row
-        // that has lost its index entry goes too.
+        // that has lost its index entry is found, and SQLite then refuses the switch.
         tx.execute(
             "DELETE FROM member_launch NOT INDEXED WHERE swarm_id = ?1",
             [w.swarm.to_string()],

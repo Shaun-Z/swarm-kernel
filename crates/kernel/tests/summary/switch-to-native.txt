@@ -8,7 +8,7 @@ Approve this kernel request?
   expected:       mode_revision 1 policy_revision 1 placement_revision 0
   drain:          60000 ms
   host:           control_revision 7 worker_ref "worker-1" closed_at_ms 5 last_admission_ms 4 workers_quiesced yes
-  open now:       messages 2 intents 1 pending proposals 0 generated members 3 sessions 4
+  open now:       messages 2 intents 1 pending proposals 1 generated members 3 sessions 4
     Everything that is open at the call is settled this way, also what is added after this approval:
     From the call on nothing new is admitted, and every pending proposal is superseded. Drivers may finish what is open until the drain ends.
     Then a message that still waits expires, one that a driver may have delivered is uncertain, every open intent fails and every session ends.
