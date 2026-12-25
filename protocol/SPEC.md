@@ -476,7 +476,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
   **Which generated members count.** `member.spawn` is a method of a driver, so what the holder's member asks for at another driver has that driver's name. A generated member counts as asked for by the driver when one of these holds:
   - an answer to the driver names it, even if an answer to another one does too;
   - any generated member above it counts;
-  - nothing readable says that it is somebody else's: neither an answer to another stored principal nor the last switch to `kernel`, which imported it;
+  - nothing readable says that it is somebody else's: neither an answer to another stored principal nor the last switch to `kernel`, which imported it. A generation that a switch retired is spared when no answer can say that the driver asked for it: an earlier switch may have imported it, and nothing of that is kept;
   - its parent is missing or cannot be read.
 
   **A member without a row.** Retention removes a member some time after its end, and damage can remove one that runs. The stored answers decide then: one to another driver spares the member when it says who the parent is, and that parent is a member of the policy or is itself spared. The policy spares a member that no stored answer calls spawned. When the policy cannot be read, it spares nobody. An answer does not name its Swarm; the member's row and its `create` do. Once retention has removed both, the answer counts for the messages in every Swarm that has the name, also for those of a policy member with the same name. For a current session it then no longer counts.
