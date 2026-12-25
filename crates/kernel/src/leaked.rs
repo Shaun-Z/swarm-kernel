@@ -95,13 +95,14 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
         PrincipalRef::Driver(_) => out.push(
             "Do NOT give the driver its new token yet: it attaches by itself and then delivers and \
              starts what the holder of the old token left. Do this first, as its operator, in \
-             every kernel Swarm of the driver: 1. stop the messages that the holder queued, at \
-             once: policy.commit with grants [] in every Role and no contact_members; 2. end what \
+             every Swarm of the driver: 1. stop the messages that the holder queued, at \
+             once: policy.commit with grants [] in every Role and no contact_members. A native Swarm needs this step \
+             before the token too, and only this one; 2. end what \
              you do not know: generated members (lineage.get, member.terminate with scope remove), \
              proposals (member.proposals, member.reject), open work (intent.list, intent.resolve \
              abandon); 3. member.reset for each session that you do not know (swarm.status). Then \
              give the driver its token, and last give the grants back. SPEC 12.2 \"A leaked \
-             token\" says how each step works, and what to do in a native Swarm."
+             token\" says how each step works."
                 .to_owned(),
         ),
         PrincipalRef::Operator(_) => out.push(
