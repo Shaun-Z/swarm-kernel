@@ -5,8 +5,8 @@
 //! with why it stays. The numbers there only go down: a new use fails, and so does an
 //! exception that is larger than what is left.
 //!
-//! Every table, every column of the two mixed tables and every method of the mixed store trait
-//! is on the list of the kernel or on that of the extension. A new one fails until somebody
+//! Every table, every column of a kernel table and every method of the mixed store trait is
+//! on the list of the kernel or on that of the extension. A new one fails until somebody
 //! says whose it is.
 //!
 //! Comments and `#[cfg(test)]` modules do not count. Neither do files under `tests/`.
@@ -38,33 +38,135 @@ mod tests {
         "WindowId",
     ];
 
-    /// Tables of the kernel. All `shadow_*` and those below belong to the extension.
-    const KERNEL_TABLES: &str = "audit availability counters credentials deliveries \
-        driver_attachments grants idempotency intents lanes lineage member_launch messages meta \
-        operations operator_attempts operator_grants operator_passphrase policies principals \
-        proposals seqs sessions spawn_history swarm_authority swarms used_members";
+    /// The tables of the extension, beside all `shadow_*`.
     const TABLES: &str =
         "handback_items handbacks swarm_transitions switch_manifest switch_settlements";
 
-    /// The tables with columns of both.
-    const MIXED: [(&str, &str, &str); 2] = [
+    /// The tables of the kernel: the columns that are its own, and those of the extension.
+    /// `policies.digest` is a value of the client that the kernel only stores.
+    const KERNEL_TABLES: [(&str, &str, &str); 27] = [
+        ("audit", "id at swarm delivery_id kind detail", ""),
         (
-            "swarm_authority",
-            "swarm_id authority driver_epoch worker_generation registered_at lineage_revision \
-             origin created_title created_placement",
-            "native_mode mode_revision placement_revision placement_project placement_workspace \
-             registration_project registration_workspace registration_title \
-             registration_revision",
+            "availability",
+            "swarm_id member_id epoch state reason report_id report_digest \
+             since reported_at retry_after wait_end probe",
+            "",
+        ),
+        ("counters", "name value", ""),
+        (
+            "credentials",
+            "credential_id swarm_id member session_id epoch ceiling issued_by \
+             issued_at expires_at token_hash state state_at end_cause",
+            "",
+        ),
+        (
+            "deliveries",
+            "delivery_id swarm node seq sender recipient state \
+             outcome_unknown lease_epoch lease_open holder holder_idempotent \
+             expires_at admission_order terminal_at holder_driver_epoch \
+             held_remaining hard_end holder_attach_epoch domain_driver \
+             domain_kind domain_handle stranded lease_session_id \
+             lease_session_epoch exposed",
+            "",
+        ),
+        (
+            "driver_attachments",
+            "swarm_id driver attach_epoch worker_generation kinds",
+            "",
+        ),
+        ("grants", "principal swarm_id", ""),
+        (
+            "idempotency",
+            "swarm sender key fingerprint node seq delivery_id admitted_at",
+            "",
         ),
         (
             "intents",
-            "intent_id swarm_id seq kind member_id generation origin expected_session \
-             expected_epoch binding launch_digest prompt_digest depends_on replay_key state \
-             lease_epoch outcome_unknown lease_driver_epoch lease_idempotent issued_at expires_at \
-             settled_at reason exempt binding_kind lease_driver lease_attach_epoch pin_driver \
-             pin_kind",
-            "placement_project placement_workspace project_ref publication_digest",
+            "intent_id swarm_id seq kind member_id generation origin \
+             expected_session expected_epoch binding launch_digest \
+             prompt_digest depends_on replay_key state lease_epoch \
+             outcome_unknown lease_driver_epoch lease_idempotent issued_at \
+             expires_at settled_at reason exempt binding_kind lease_driver \
+             lease_attach_epoch pin_driver pin_kind",
+            "placement_project placement_workspace project_ref \
+             publication_digest",
         ),
+        ("lanes", "swarm recipient sender position", ""),
+        (
+            "lineage",
+            "swarm_id member_id generation parent_member_id provider grants \
+             depth state origin_node admitted_at activated_at activated_epoch \
+             terminated_at terminated_reason terminated_by",
+            "",
+        ),
+        (
+            "member_launch",
+            "swarm_id member_id generation launch_digest prompt_digest \
+             binding_kind",
+            "",
+        ),
+        (
+            "messages",
+            "swarm node seq delivery_id admitted_at content",
+            "",
+        ),
+        ("meta", "key value", ""),
+        (
+            "operations",
+            "principal method operation_id params_digest result at \
+             request_digest auth_method grant_id",
+            "",
+        ),
+        ("operator_attempts", "id failures next_attempt_at", ""),
+        (
+            "operator_grants",
+            "grant_id principal_id node_id instance_id kind method swarm_id \
+             operation_id request_digest issued_at expires_at consumed_at \
+             facts_digest",
+            "",
+        ),
+        (
+            "operator_passphrase",
+            "principal_id phc recovery_phc format set_at changed_at",
+            "",
+        ),
+        (
+            "policies",
+            "swarm_id revision digest policy_digest policy committed_at \
+             committed_by",
+            "",
+        ),
+        (
+            "principals",
+            "principal_id kind operator epoch token_hash revoked",
+            "",
+        ),
+        (
+            "proposals",
+            "proposal_id swarm_id parent_member_id member_id provider grants \
+             depth request_digest launch_digest prompt_digest replay_key \
+             reasons proposal_digest state created_at expires_at decided_at \
+             decided_by decision_auth decision_grant",
+            "",
+        ),
+        ("seqs", "swarm node last", ""),
+        (
+            "sessions",
+            "session_id swarm_id member epoch driver binding ended_at \
+             end_reason replaced_at",
+            "",
+        ),
+        ("spawn_history", "swarm_id member_id at", ""),
+        (
+            "swarm_authority",
+            "swarm_id authority driver_epoch worker_generation registered_at \
+             lineage_revision origin created_title created_placement",
+            "native_mode mode_revision placement_revision placement_project \
+             placement_workspace registration_project registration_workspace \
+             registration_title registration_revision",
+        ),
+        ("swarms", "swarm_id project_id locator team_id", ""),
+        ("used_members", "swarm_id member_id", ""),
     ];
 
     /// The methods of `AuthorityStore`: of the kernel, and of the extension.
@@ -906,9 +1008,10 @@ mod tests {
             .collect();
         let ours = format!("{TABLES} {}", shadow.join(" "));
         let all = tables.keys().cloned().collect();
-        whose("table", &all, KERNEL_TABLES, &ours);
+        let kernel = KERNEL_TABLES.map(|(t, _, _)| t).join(" ");
+        whose("table", &all, &kernel, &ours);
         let mut out = set(&ours);
-        for (table, kernel, extension) in MIXED {
+        for (table, kernel, extension) in KERNEL_TABLES {
             whose(table, &tables[table], kernel, extension);
             out.extend(set(extension));
         }
