@@ -11,11 +11,10 @@ use swarm_kernel_core::ids::{MemberId, OperatorId, SwarmId};
 use swarm_kernel_core::leaked::Origin;
 use swarm_kernel_core::operator::{Acceptance, OperatorStore, SeenSession};
 use swarm_kernel_core::traits::{ControlStore, PrincipalRef, StoreError, WallMs};
-use swarm_kernel_server::{Forms, Service};
+use swarm_kernel_server::Service;
 use swarm_kernel_store::{ShownSession, SqliteStore};
 
 use crate::operator::{self, Secret, live_operator};
-use crate::os::OsRandom;
 use crate::summary::{fitted, quoted, shown};
 use crate::terminal::Terminal;
 
@@ -100,9 +99,7 @@ pub fn list(store: &SqliteStore, swarm: &SwarmId) -> Result<Value, String> {
         return Err(format!("not_found: this ledger has no Swarm {swarm}"));
     }
     let rows = store.show_sessions(swarm).map_err(|e| unreadable(&e))?;
-    let origins = store
-        .show_origins(swarm, &Forms(&OsRandom))
-        .map_err(|e| unreadable(&e))?;
+    let origins = store.show_origins(swarm).map_err(|e| unreadable(&e))?;
     let entries: Vec<Value> = rows.iter().map(|s| entry(s, &origins)).collect();
     Ok(json!({ "sessions": entries }))
 }
@@ -254,7 +251,7 @@ pub fn accept<T: Terminal>(
     let sessions = chosen(&rows, swarm, which)?;
     let origins = service
         .store()
-        .show_origins(swarm, &Forms(&OsRandom))
+        .show_origins(swarm)
         .map_err(|e| unreadable(&e))?;
     let mut accepted = Vec::new();
     let mut left = rows.iter().filter(|s| s.suspended != Some(None)).count() as u64;

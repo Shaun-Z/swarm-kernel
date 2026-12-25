@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use swarm_kernel_core::asked::{self, Used};
 use swarm_kernel_core::authority::{AttachmentRecord, Authority, AuthorityRecord};
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
@@ -32,8 +33,8 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::leaked::{
-    self, Change, CredentialRow, DeliveryRow, Found, ImportRow, IntentRow, LastLease, MemberRow,
-    ProposalRow, SessionRow, SpawnRow, StoredForms, WorkRow,
+    self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, ProposalRow,
+    SessionRow, StoredForms, WorkRow,
 };
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
@@ -151,8 +152,8 @@ pub struct Tables {
     swarms: BTreeMap<SwarmId, SwarmRecord>,
     grants: BTreeSet<(PrincipalRef, SwarmId)>,
     policies: BTreeMap<SwarmId, PolicyRecord>,
-    /// Every member ID that a Swarm has used.
-    used: BTreeSet<(SwarmId, MemberId)>,
+    /// Every member ID that a Swarm has used, and who asked for the member.
+    used: BTreeMap<(SwarmId, MemberId), Used>,
     sessions: BTreeMap<SessionId, SessionRecord>,
     current: BTreeMap<(SwarmId, MemberId), SessionId>,
     /// Lease service order per (swarm, recipient, sender), from `lease_counter`.
@@ -342,11 +343,21 @@ impl MemoryStore {
     /// Adds the lineage records of ended members with their used IDs.
     pub fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) {
         for m in members {
-            self.t.used.insert((m.swarm, m.member_id.clone()));
+            let id = (m.swarm, m.member_id.clone());
+            self.t.used.entry(id).or_default();
             self.t
                 .lineage
                 .insert((m.swarm, m.member_id.clone(), m.generation), m);
         }
+    }
+
+    pub fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Option<Used> {
+        self.t.used.get(&(*swarm, member.clone())).cloned()
+    }
+
+    pub fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) {
+        let used = self.t.used.entry((*swarm, member.clone()));
+        *used.or_default() = Used::default();
     }
 
     /// Inserts a delivery and its message as a fixture, bypassing admission. Advances
@@ -359,7 +370,8 @@ impl MemoryStore {
     ) {
         let id = delivery.message_id;
         for name in [&delivery.sender, &delivery.recipient] {
-            self.t.used.insert((id.swarm, name.clone()));
+            let id = (id.swarm, name.clone());
+            self.t.used.entry(id).or_default();
         }
         let seq = self
             .t
@@ -389,7 +401,7 @@ impl MemoryStore {
     /// Inserts a session as a fixture; it becomes current if its epoch is the highest.
     pub fn seed_session(&mut self, session: SessionRecord) {
         let key = (session.swarm, session.member.clone());
-        self.t.used.insert(key.clone());
+        self.t.used.entry(key.clone()).or_default();
         let newer = match self
             .t
             .current
@@ -1832,12 +1844,17 @@ fn commit_policy_in(
 /// Records the members of `policy` as used IDs.
 fn record_used(t: &mut Tables, policy: &PolicyRecord) {
     let value: serde_json::Value = serde_json::from_slice(&policy.policy).unwrap_or_default();
+    let id = |m: &serde_json::Value, name: &str| m.get(name)?.as_str()?.parse::<MemberId>().ok();
     let members = value.get("members").and_then(|m| m.as_array());
-    for m in members.into_iter().flatten() {
-        let id = m.get("member_id").and_then(|id| id.as_str());
-        if let Some(id) = id.and_then(|id| id.parse().ok()) {
-            t.used.insert((policy.swarm, id));
-        }
+    let members = members.into_iter().flatten();
+    let members = members.filter_map(|m| Some((id(m, "member_id")?, id(m, "parent_member_id"))));
+    let used = |id: &MemberId| t.used.get(&(policy.swarm, id.clone())).cloned();
+    for (member, asked_by) in asked::of_policy(&members.collect(), used) {
+        let row = Used {
+            asked_by,
+            restored: None,
+        };
+        t.used.insert((policy.swarm, member), row);
     }
 }
 
@@ -2559,7 +2576,7 @@ impl LifecycleStore for MemoryStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
-        let used = self.read()?.used.contains(&(*swarm, member.clone()));
+        let used = self.read()?.used.contains_key(&(*swarm, member.clone()));
         Ok(if used {
             swarm_kernel_core::traits::UsedId::Yes
         } else {
@@ -3016,15 +3033,34 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         if m.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        t.used.insert((m.swarm, m.member_id.clone()));
+        let askers = w.asked.get(&m.member_id).cloned().flatten();
+        let parent = t.used.get(&(m.swarm, m.parent.clone()));
+        let asked_by = asked::below(&askers, parent);
+        let used = t.used.entry((m.swarm, m.member_id.clone()));
+        used.or_insert(Used {
+            asked_by,
+            restored: None,
+        });
         t.lineage
             .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
+    }
+    let order = t.admission_counter;
+    for member in &w.restored {
+        if let Some(used) = t.used.get_mut(&(w.swarm, member.clone()))
+            && used.asked_by != Some(BTreeSet::new())
+        {
+            used.restored.get_or_insert(order);
+        }
     }
     for p in &w.proposals {
         if p.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        t.proposals.insert(p.proposal_id, p.clone());
+        let mut p = p.clone();
+        if p.state == ProposalState::Pending {
+            p.asked_by = asked::below(&p.asked_by, t.used.get(&(p.swarm, p.parent.clone())));
+        }
+        t.proposals.insert(p.proposal_id, p);
     }
     t.spawn_history.extend(w.spawn_history.iter().cloned());
     for u in &w.intents {
@@ -3395,14 +3431,6 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
         .filter(|(_, a)| a.ext.placement.is_some())
         .map(|(s, a)| (*s, a.ext.placed_by))
         .collect();
-    // By the revision, which grows at every switch, whatever the clock did.
-    let mut imports: Vec<(SwarmId, WallMs, &TransitionDetail)> = t
-        .transitions
-        .iter()
-        .filter(|(_, r)| r.to == Authority::Kernel)
-        .filter_map(|(s, r)| Some((*s, r.committed_at?, t.switch_details.get(&r.transition_id)?)))
-        .collect();
-    imports.sort_by_key(|(_, _, d)| d.revisions.mode);
     Found {
         principals: t.principals.keys().copied().collect(),
         authority: t.authority.iter().map(|(s, a)| (*s, a.authority)).collect(),
@@ -3410,19 +3438,6 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
             .policies
             .iter()
             .filter_map(|(s, p)| Some((*s, forms.policy_members(&p.policy)?)))
-            .collect(),
-        imports: imports
-            .into_iter()
-            .filter_map(|(s, committed_at, d)| {
-                let members = forms.imported(&d.begin_params)?;
-                Some((
-                    s,
-                    ImportRow {
-                        committed_at,
-                        members,
-                    },
-                ))
-            })
             .collect(),
         sessions: sessions
             .into_iter()
@@ -3465,13 +3480,10 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                     .messages
                     .get(&d.message_id)
                     .and_then(|m| forms.sender(&m.2)),
+                admission_order: Some(d.admission_order),
             })
             .collect(),
         last_seq,
-        creates: intents
-            .iter()
-            .filter_map(|i| Some((i.intent_id, (i.swarm, i.member.clone()?, i.generation))))
-            .collect(),
         intents: intents
             .iter()
             .filter(|i| i.is_open())
@@ -3517,9 +3529,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 generation: Some(m.generation),
                 parent: Some(m.parent.clone()),
                 state: Some(m.state),
-                admitted_at: Some(m.admitted_at),
                 bound: Some(m.activated_epoch.is_some()),
-                retired: m.terminated_reason == Some(TerminationReason::SwitchRetired),
             })
             .collect(),
         proposals: proposals
@@ -3531,18 +3541,11 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 member: Some(p.member_id.clone()),
                 parent: Some(p.parent.clone()),
                 state: Some(p.state),
-                decided_at: p.decided_at,
+                asked_by: p.asked_by.clone(),
             })
             .collect(),
-        spawns: t
-            .operations
-            .values()
-            .filter(|o| o.key.method == "member.spawn")
-            .map(|o| SpawnRow {
-                by: Some(o.key.principal),
-                answer: forms.asked(&o.result),
-            })
-            .collect(),
+        used: t.used.clone(),
+        used_unreadable: false,
         placed,
     }
 }

@@ -1517,6 +1517,11 @@ impl<S: Store> Service<S> {
         };
         let roots = self.issue_plan_part(write, p.ext, origin, &mut seq)?;
         for e in plan {
+            // A new agent with a launch of the operator: the member has no session now, and no
+            // open work. During a `reset` the old agent still acts, so that is none.
+            if e.action == PlanAction::Create {
+                write.restored.insert(e.member_id.0.clone());
+            }
             write.intents.push(IntentUpsert {
                 intent: self.plan_intent(
                     e,

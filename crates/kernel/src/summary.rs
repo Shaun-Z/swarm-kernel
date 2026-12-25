@@ -1180,6 +1180,7 @@ fn approve_lines<S: Store>(service: &Service<S>, p: MemberApproveParams) -> Resu
         decided_by: _,
         decision_auth: _,
         decision_grant: _,
+        asked_by: _, // not a part of the request
     } = found;
     let grants: Vec<GrantWire> = serde_json::from_slice(&grants_json).map_err(unreadable)?;
     let grants: Result<Vec<Grant>, _> = grants.iter().map(grant_to_core).collect();

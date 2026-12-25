@@ -122,6 +122,10 @@ const FACTS: [&str; 8] = [
     "placement_retired",
 ];
 
+/// Whether a switch brought the generated member `t` of `lineage` into its Swarm.
+pub(crate) const EXT_BROUGHT: &str = "EXISTS (SELECT 1 FROM swarm_transitions AS s NOT INDEXED
+     WHERE s.swarm_id = t.swarm_id AND s.committed_at = t.admitted_at)";
+
 /// The methods of the extension and the offline downgrade.
 pub(crate) const EXT_METHODS: [&str; 19] = [
     "paseo.swarm.register",

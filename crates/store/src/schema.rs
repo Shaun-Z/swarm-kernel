@@ -1123,18 +1123,125 @@ DROP TABLE key_use;
 /// rotation that suspended the session, from the counter `suspension`; NULL: none did, or a
 /// human accepted it. A row can be suspended and also ended or replaced: then the end counts.
 /// `deliveries.withdrawn`: a `handed_off` message that a stolen token vouched for.
-/// The rotation finds the members that a driver asked for only by the `member.spawn` rows of
-/// `operations`. No retention may remove one while its member or its proposal is not over.
+/// `used_members.asked_by`: the drivers that asked for the member or for any member above it, as
+/// `asked::to_text` writes them; NULL: nobody can say. A driver in the list that is not stored
+/// makes the member count for every leaked driver. Nothing deletes a principal today; whoever
+/// adds that has to look here. `used_members.restored`: the admission order that was reached
+/// when an operator first started a new agent for the member. `proposals.asked_by`: the
+/// drivers that asked for the proposal or for any member above it at that time.
+/// An older row gets only what the ledger proves, below.
 /// `placed_by`: who set the placement beside it (`PlacementOrigin`); NULL: nobody can say. An
 /// older row gets it only where the last switch to `kernel` readably brought the placement:
 /// nothing has raised the revision since, and an intent was issued after the commit with the
 /// same pair.
-const V22: &str = r"
+const V22: &str = concat!(
+    r"
 ALTER TABLE sessions ADD COLUMN suspended INTEGER CHECK (suspended >= 1);
 ALTER TABLE deliveries ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0
     CHECK (withdrawn IN (0, 1));
 ALTER TABLE swarm_authority ADD COLUMN placed_by TEXT;
 ALTER TABLE intents ADD COLUMN placed_by TEXT;
+ALTER TABLE used_members ADD COLUMN asked_by TEXT;
+ALTER TABLE used_members ADD COLUMN restored INTEGER CHECK (restored >= 0);
+ALTER TABLE proposals ADD COLUMN asked_by TEXT;
+
+-- Every stored answer of `member.spawn`, with the Swarm as long as the `create` or the
+-- proposal is stored that it names. No answer was ever deleted.
+CREATE TEMP TABLE told AS
+SELECT CASE WHEN a.principal IN (SELECT principal_id FROM principals) THEN a.principal END
+        AS driver, a.name AS name,
+    (SELECT swarm_id FROM swarms WHERE swarm_id = coalesce(i.swarm_id, p.swarm_id)) AS swarm_id,
+    p.proposal_id AS proposal_id
+FROM (SELECT principal, json_extract(answer, '$.intent_id') AS intent,
+        json_extract(answer, '$.proposal.proposal_id') AS proposal,
+        coalesce(json_extract(answer, '$.member.member_id'),
+            json_extract(answer, '$.proposal.member_id')) AS name
+    FROM (SELECT principal, CASE WHEN json_valid(CAST(result AS TEXT))
+            THEN CAST(result AS TEXT) ELSE '{}' END AS answer
+        FROM operations NOT INDEXED WHERE method = 'member.spawn')) AS a
+LEFT JOIN intents AS i ON i.intent_id = a.intent AND i.kind = 'create' AND i.member_id = a.name
+LEFT JOIN proposals AS p ON p.proposal_id = a.proposal AND p.member_id = a.name;
+CREATE INDEX temp.told_name ON told (name);
+CREATE INDEX temp.told_proposal ON told (proposal_id);
+
+-- An answer or a generation that does not say all of this can be about every member that it
+-- does not rule out, and an ID can have been used twice before schema 19. Nothing is proved of
+-- such a member. NULL: any.
+CREATE TEMP TABLE unread AS
+SELECT swarm_id, name FROM told
+WHERE name IS NULL OR swarm_id IS NULL OR driver IS NULL
+UNION
+SELECT (SELECT swarm_id FROM swarms AS s WHERE s.swarm_id = l.swarm_id),
+    CASE WHEN ",
+    is_member_id!("l.member_id"),
+    r" THEN l.member_id END
+FROM lineage AS l NOT INDEXED
+WHERE l.swarm_id NOT IN (SELECT swarm_id FROM swarms) OR NOT ",
+    is_member_id!("l.member_id"),
+    r";
+
+-- The stored generations, and after them the member in the policy. `brought`: by an operator,
+-- with a switch to `kernel` or the policy.
+CREATE TEMP TABLE made AS
+SELECT l.swarm_id AS swarm_id, l.member_id AS member_id, l.parent_member_id AS parent,
+    l.generation AS generation,
+    EXISTS (SELECT 1 FROM swarm_transitions AS t WHERE t.swarm_id = l.swarm_id
+        AND t.to_authority = 'kernel' AND t.phase = 'committed'
+        AND t.committed_at = l.admitted_at) AS brought
+FROM lineage AS l NOT INDEXED
+UNION ALL
+SELECT p.swarm_id, json_extract(m.value, '$.member_id'),
+    json_extract(m.value, '$.parent_member_id'), NULL, 1
+FROM policies AS p NOT INDEXED, json_each(CASE WHEN json_valid(CAST(p.policy AS TEXT))
+    THEN CAST(p.policy AS TEXT) ELSE '{}' END, '$.members') AS m
+WHERE m.type = 'object';
+
+-- One that a driver asked for has one generation; one that nobody asked for was brought each
+-- time. The parent is that of the first generation, else the one in the policy.
+CREATE TEMP TABLE proved AS
+SELECT swarm_id, member_id, parent, min(coalesce(generation, 9e18)) FROM made
+WHERE NOT EXISTS (SELECT 1 FROM unread AS u
+    WHERE coalesce(u.swarm_id = made.swarm_id, 1) AND coalesce(u.name = made.member_id, 1))
+GROUP BY swarm_id, member_id
+HAVING CASE WHEN EXISTS (SELECT 1 FROM told
+        WHERE name = made.member_id AND told.swarm_id = made.swarm_id)
+    THEN count(generation) = 1 ELSE min(brought) = 1 END;
+CREATE INDEX temp.proved_member ON proved (swarm_id, member_id);
+
+-- Each member with itself and all above it, up to one without a parent.
+CREATE TEMP TABLE above AS
+WITH RECURSIVE up (swarm_id, member_id, at) AS (
+    SELECT swarm_id, member_id, member_id FROM proved
+    UNION SELECT up.swarm_id, up.member_id, p.parent FROM up JOIN proved AS p
+        ON p.swarm_id = up.swarm_id AND p.member_id = up.at AND p.parent IS NOT NULL)
+SELECT up.*, EXISTS (SELECT 1 FROM proved AS p
+    WHERE p.swarm_id = up.swarm_id AND p.member_id = up.at) AS known FROM up;
+CREATE INDEX temp.above_member ON above (swarm_id, member_id);
+UPDATE used_members NOT INDEXED SET asked_by =
+    (SELECT json_group_array(driver) FROM (SELECT DISTINCT t.driver AS driver
+        FROM above AS a JOIN told AS t ON t.name = a.at AND t.swarm_id = a.swarm_id
+        WHERE a.swarm_id = used_members.swarm_id AND a.member_id = used_members.member_id
+        ORDER BY t.driver))
+WHERE (SELECT min(known) FROM above AS a
+    WHERE a.swarm_id = used_members.swarm_id AND a.member_id = used_members.member_id) = 1;
+
+UPDATE proposals NOT INDEXED SET asked_by =
+    (SELECT json_group_array(driver) FROM (SELECT driver FROM told
+            WHERE told.proposal_id = proposals.proposal_id
+        UNION SELECT d.value FROM used_members AS u NOT INDEXED, json_each(u.asked_by) AS d
+            WHERE u.swarm_id = proposals.swarm_id AND u.member_id = proposals.parent_member_id
+        ORDER BY 1))
+WHERE proposal_id IN (SELECT proposal_id FROM told)
+    AND NOT EXISTS (SELECT 1 FROM told
+        WHERE name IS NULL OR told.proposal_id = proposals.proposal_id AND driver IS NULL)
+    AND EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
+        WHERE u.swarm_id = proposals.swarm_id AND u.member_id = proposals.parent_member_id
+            AND u.asked_by IS NOT NULL);
+DROP TABLE above;
+DROP TABLE proved;
+DROP TABLE made;
+DROP TABLE unread;
+DROP TABLE told;
 
 CREATE TEMP TABLE brought AS
 SELECT a.swarm_id AS swarm_id, a.placement_project AS project,
@@ -1150,4 +1257,5 @@ WHERE EXISTS (SELECT 1 FROM brought AS b WHERE b.swarm_id = intents.swarm_id
     AND b.project = intents.placement_project AND b.workspace = intents.placement_workspace
     AND intents.issued_at >= b.at);
 DROP TABLE brought;
-";
+"
+);

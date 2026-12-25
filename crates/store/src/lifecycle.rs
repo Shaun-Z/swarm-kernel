@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use swarm_kernel_core::asked;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::ids::{
@@ -259,7 +260,7 @@ pub(crate) fn launch_from(r: &Row<'_>) -> rusqlite::Result<Result<ApprovedLaunch
 pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
     grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, \
     proposal_digest, state, created_at, expires_at, decided_at, decided_by, decision_auth, \
-    decision_grant";
+    decision_grant, asked_by";
 
 pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
     let raw = (
@@ -285,6 +286,7 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
         r.get::<_, Option<String>>(17)?,
         r.get::<_, Option<String>>(18)?,
         r.get::<_, Option<String>>(19)?,
+        r.get::<_, Option<String>>(20)?,
     );
     Ok((|| {
         let reasons: Vec<SpawnReason> = rest
@@ -335,6 +337,11 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
                 .as_deref()
                 .map(|t| GrantId::parse(t).ok_or_else(corrupt))
                 .transpose()?,
+            asked_by: rest
+                .10
+                .as_deref()
+                .map(|t| asked::from_text(t).ok_or_else(corrupt))
+                .transpose()?,
         })
     })())
 }
@@ -344,10 +351,11 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
         &format!(
             "INSERT INTO proposals ({PROPOSAL_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20)
+                     ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT (proposal_id) DO UPDATE SET state = excluded.state,
                decided_at = excluded.decided_at, decided_by = excluded.decided_by,
-               decision_auth = excluded.decision_auth, decision_grant = excluded.decision_grant"
+               decision_auth = excluded.decision_auth, decision_grant = excluded.decision_grant,
+               asked_by = excluded.asked_by"
         ),
         params![
             p.proposal_id.to_string(),
@@ -370,6 +378,7 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
             p.decided_by.map(|o| o.to_string()),
             p.decision_auth.map(AuthMethod::as_str),
             p.decision_grant.map(|g| g.to_string()),
+            p.asked_by.as_ref().map(asked::to_text),
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -675,13 +684,26 @@ pub(crate) fn commit_in(
             return Err(StoreError::Conflict);
         }
         upsert_lineage(tx, m)?;
-        crate::used::record_in(tx, &m.swarm, &m.member_id)?;
+        // One that nobody asked for here has its row since the policy that named it.
+        let askers = w.asked.get(&m.member_id).cloned().flatten();
+        crate::used::record_member_in(tx, m, &askers)?;
+    }
+    for member in &w.restored {
+        crate::used::restore_in(tx, &w.swarm, member)?;
     }
     for p in &w.proposals {
         if p.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        upsert_proposal(tx, p)?;
+        if p.state == ProposalState::Pending {
+            // Whoever stands above the member that asks does so now. A later `create` of the
+            // parent does not change who asked for this one.
+            let mut p = p.clone();
+            p.asked_by = crate::used::below_in(tx, &p.swarm, &p.parent, &p.asked_by)?;
+            upsert_proposal(tx, &p)?;
+        } else {
+            upsert_proposal(tx, p)?;
+        }
     }
     for h in &w.spawn_history {
         tx.execute(
@@ -883,6 +905,27 @@ impl SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// What is stored with a used member ID: test assertions only.
+    pub fn used_row(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<asked::Used>, StoreError> {
+        crate::used::of(&self.conn, swarm, member)
+    }
+
+    /// Nobody can say who asked for the member, as after an upgrade that could not prove it:
+    /// fixtures only.
+    pub fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), StoreError> {
+        let sql = "UPDATE used_members SET asked_by = NULL, restored = NULL
+                   WHERE swarm_id = ?1 AND member_id = ?2";
+        let of = [swarm.to_string(), member.to_string()];
+        self.conn
+            .execute(sql, of)
+            .map_err(|e| sql_err(&e))
+            .map(drop)
     }
 
     /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.

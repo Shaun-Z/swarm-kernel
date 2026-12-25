@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use swarm_kernel_core::asked::Used;
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, SwarmId, TransitionId};
@@ -38,6 +39,10 @@ pub trait FixtureStore: Store + Sized {
     fn remove_member_sessions(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
     /// Adds the lineage records of ended members with their used IDs, in one step.
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String>;
+    /// What is stored with a used member ID.
+    fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String>;
+    /// Nobody can say who asked for the member, as after an upgrade that could not prove it.
+    fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
     /// Inserts a shadow window record exactly as given, closing nothing.
     fn seed_window(
         &mut self,
@@ -305,6 +310,13 @@ impl FixtureStore for MemoryStore {
         MemoryStore::seed_ended_lineage(self, members);
         Ok(())
     }
+    fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String> {
+        Ok(MemoryStore::used_row(self, swarm, member))
+    }
+    fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String> {
+        MemoryStore::forget_askers(self, swarm, member);
+        Ok(())
+    }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         MemoryStore::seed_session(self, s);
         Ok(())
@@ -487,6 +499,12 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String> {
         SqliteStore::seed_ended_lineage(self, &members).map_err(err)
+    }
+    fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String> {
+        SqliteStore::used_row(self, swarm, member).map_err(err)
+    }
+    fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String> {
+        SqliteStore::forget_askers(self, swarm, member).map_err(err)
     }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         SqliteStore::seed_session(self, &s).map_err(err)

@@ -3979,7 +3979,7 @@ impl SqliteStore {
     }
 
     pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
-        used::record_in(&self.conn, &s.swarm, &s.member)?;
+        used::record_in(&self.conn, &s.swarm, &s.member, &None)?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
@@ -4115,8 +4115,8 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         let m = d.message_id;
-        used::record_in(&tx, &m.swarm, &d.sender)?;
-        used::record_in(&tx, &m.swarm, &d.recipient)?;
+        used::record_in(&tx, &m.swarm, &d.sender, &None)?;
+        used::record_in(&tx, &m.swarm, &d.recipient, &None)?;
         tx.execute(
             "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
              ON CONFLICT (swarm, node) DO UPDATE SET last = MAX(last, excluded.last)",
@@ -4147,6 +4147,7 @@ impl SqliteStore {
         self.conn
             .execute_batch(
                 "DROP TABLE used_members;
+                 ALTER TABLE proposals DROP COLUMN asked_by;
                  DROP INDEX deliveries_inbox;
                  ALTER TABLE sessions DROP COLUMN suspended;
                  ALTER TABLE deliveries DROP COLUMN withdrawn;

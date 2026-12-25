@@ -75,13 +75,6 @@ pub struct Imported {
     pub before: Option<LineageMember>,
 }
 
-/// The members that the switch with these stored parameters brought into the Swarm, or `None`
-/// when it brought none or cannot be read.
-pub(crate) fn imported(begin_params: &[u8]) -> Option<BTreeSet<MemberId>> {
-    let begin: SwarmModeBeginParams = serde_json::from_slice(begin_params).ok()?;
-    Some(begin.import?.into_iter().map(|m| m.0).collect())
-}
-
 fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }

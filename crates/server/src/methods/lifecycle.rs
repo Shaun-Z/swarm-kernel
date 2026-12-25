@@ -573,6 +573,8 @@ impl<S: Store> Service<S> {
         let replay_key = p.replay_key.0.clone();
         // The 0.3 spawn parameter `provider` names the child's pool (SPEC §15.6).
         let pool = p.provider.0.clone();
+        let asker = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        let asker = BTreeSet::from([asker]);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let depth = members
             .effective()
@@ -618,6 +620,11 @@ impl<S: Store> Service<S> {
             let result = to_object(&MemberSpawnResult::Pending {
                 proposal: self.decoded(&swarm, "proposal", proposal_wire(existing))?,
             })?;
+            let mut both = Proposal::clone(existing);
+            both.asked_by = both.asked_by.map(|by| &by | &asker);
+            if both != **existing {
+                write.proposals.push(both);
+            }
             write.audit.push(audit(
                 "member.spawn",
                 format!(
@@ -674,6 +681,7 @@ impl<S: Store> Service<S> {
                 member_id,
                 at: now,
             });
+            write.asked.insert(member.member_id.clone(), Some(asker));
             write.lineage.push(member);
             write.intents.push(IntentUpsert {
                 intent,
@@ -705,6 +713,7 @@ impl<S: Store> Service<S> {
                 decided_by: None,
                 decision_auth: None,
                 decision_grant: None,
+                asked_by: Some(asker),
             };
             proposal.proposal_digest = proposal_digest(swarm, &proposal)?;
             let reasons: Vec<&str> = proposal.reasons.iter().map(|r| r.as_str()).collect();
@@ -870,6 +879,7 @@ impl<S: Store> Service<S> {
                 proposal.proposal_id, member.generation, intent.intent_id
             ),
         ));
+        write.asked.insert(member_id, approved.asked_by.clone());
         write.proposals.push(approved);
         write.lineage.push(member);
         write.intents.push(IntentUpsert {

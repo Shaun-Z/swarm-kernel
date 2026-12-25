@@ -59,6 +59,10 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
     if let PrincipalRef::Driver(_) = id {
         out.insert("session_credentials_ended".into(), json!(done.for_sessions));
         out.extend(counts(&done.total));
+        let mail = done.mail_of.iter();
+        let mail: Vec<_> = mail.map(|(s, m)| member(s.as_ref(), m.as_ref())).collect();
+        out.insert("messages_of_count".into(), json!(done.mail_of_count));
+        out.insert("messages_of".into(), json!(mail));
         let without = done.members_without_session.iter();
         let without: Vec<_> = without
             .map(|(s, m)| member(s.as_ref(), m.as_ref()))
@@ -204,9 +208,10 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
         out.push(format!(
             "{} message(s) that it vouched for, or that its generated members sent, were not \
              settled and are expired, and {} that had already been handed over left the inbox. \
-             Their recipients have probably read them. The honest ones too: send again what is \
+             Their recipients have probably read them. {} member(s) sent them \
+             (\"messages_of\"). The honest ones ended too: ask these members to send again what is \
              missing.",
-            t.messages_ended, t.messages_withdrawn
+            t.messages_ended, t.messages_withdrawn, done.mail_of_count
         ));
     }
     if t.work_ended > 0 || t.members_terminated > 0 || t.proposals_rejected > 0 {
@@ -252,8 +257,8 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     }
     if done.spawned_count > 0 {
         let mut text = format!(
-            "3. {} generated member(s) that it asked for, or that such a member asked for, are \
-             still there (\"spawned\"). End each one that you do not know: member.terminate with \
+            "3. {} generated member(s) that it asked for, or that such a member asked for, or of \
+             which nobody can say who asked, are still there (\"spawned\"). End each one that you do not know: member.terminate with \
              scope remove. Do this before you accept or replace a session: a member acts again \
              when its own session and those above it do.",
             done.spawned_count

@@ -321,12 +321,19 @@ mod tests {
         /// The native path commits the policy with `kid` as a generated member, and the
         /// switch to `kernel` begins with `kid` as its import. Returns the transition.
         fn begin_return(&mut self, policy: &Value) -> Value {
+            self.begin_return_of(policy, &["kid"])
+        }
+
+        /// The same with these generated members, all below `lead`.
+        fn begin_return_of(&mut self, policy: &Value, import: &[&str]) -> Value {
             let resulting: PolicyWire = serde_json::from_value(policy.clone()).unwrap();
             let mut generated = policy.clone();
-            generated["members"].as_array_mut().unwrap().push(
-                json!({"member_id": "kid", "role_id": "boss", "provider": "codex",
-                    "parent_member_id": "lead"}),
-            );
+            for id in import {
+                generated["members"].as_array_mut().unwrap().push(
+                    json!({"member_id": id, "role_id": "boss", "provider": "codex",
+                        "parent_member_id": "lead"}),
+                );
+            }
             let n = self.now();
             self.operator_granted(
                 "policy.commit",
@@ -347,7 +354,7 @@ mod tests {
                         "barrier": {"closed_at_ms": closed_at, "workers_quiesced": true}},
                     "manifest_digest": none.as_str(), "manifest_count": 0,
                     "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
-                    "import": ["kid"], "parentless_generated": [],
+                    "import": import, "parentless_generated": [],
                     "resulting_policy_digest": resulting.digest().unwrap().as_str(),
                     "confirmed_differences": [], "drivers": [DRV],
                     "last_native_seq": 0}),
@@ -1007,10 +1014,11 @@ mod tests {
     }
 
     /// A stolen token does not end a member that the host brought back and that has no session
-    /// yet: the switch of an operator names it (SPEC §12.2). An earlier import says nothing.
+    /// yet, when its ID is new: an operator names it (SPEC §12.2). `kid` was there before and
+    /// nobody can say who asked for it, so the switch does not spare it.
     fn a_leaked_token_spares_an_import<S: FixtureStore>() {
         let (mut k, policy) = after_a_downgrade::<S>(false);
-        let transition = k.begin_return(&policy);
+        let transition = k.begin_return_of(&policy, &["guest", "kid"]);
         let bound = |member: &str, agent: &str| {
             json!({"member_id": member, "driver_id": DRV,
                 "binding": {"kind": "paseo", "agent_id": agent}})
@@ -1029,14 +1037,21 @@ mod tests {
             done.unwrap().unwrap()
         };
         let done = rotate(&mut k);
-        assert_eq!((done.total.members_terminated, done.spawned_count), (0, 0));
+        assert_eq!((done.total.members_terminated, done.spawned_count), (1, 0));
         assert_eq!(done.total.sessions_suspended, 2);
-        let kid = |k: &Kit<S>| {
+        let state = |member: &str| {
             let store = k.h.service.store();
-            let m = store.latest_lineage(&k.h.swarm, &"kid".parse().unwrap());
+            let m = store.latest_lineage(&k.h.swarm, &member.parse().unwrap());
             m.unwrap().unwrap().state
         };
-        assert_eq!(kid(&k), swarm_kernel_core::lineage::LineageState::Admitted);
+        assert_eq!(
+            state("guest"),
+            swarm_kernel_core::lineage::LineageState::Admitted
+        );
+        assert_eq!(
+            state("kid"),
+            swarm_kernel_core::lineage::LineageState::Terminated
+        );
     }
 
     /// After the return one Apply plan resets `alice` under the old replay key and

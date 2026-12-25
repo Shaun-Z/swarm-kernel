@@ -157,7 +157,7 @@ mod tests {
             "proposal_id swarm_id parent_member_id member_id provider grants \
              depth request_digest launch_digest prompt_digest replay_key \
              reasons proposal_digest state created_at expires_at decided_at \
-             decided_by decision_auth decision_grant",
+             decided_by decision_auth decision_grant asked_by",
             "",
         ),
         ("seqs", "swarm node last", ""),
@@ -177,7 +177,7 @@ mod tests {
              registration_title registration_revision",
         ),
         ("swarms", "swarm_id project_id locator team_id", ""),
-        ("used_members", "swarm_id member_id", ""),
+        ("used_members", "swarm_id member_id asked_by restored", ""),
     ];
 
     /// The methods of `AuthorityStore`. Those of the extension are in `SwitchStore`.
@@ -813,11 +813,6 @@ mod tests {
             &[("transition", 3)],
         ),
         (
-            "server/src/stored.rs",
-            "stays: the kernel asks the extension whom a switch brought into the Swarm",
-            &[("paseo", 1), ("switch", 1)],
-        ),
-        (
             "store/src/authority.rs",
             "H1-7",
             &[
@@ -849,13 +844,8 @@ mod tests {
         ),
         (
             "store/src/leaked.rs",
-            "stays: the kernel asks the extension whom a switch brought into the Swarm, and who set its placement",
-            &[
-                ("PLACED_COLUMNS", 2),
-                ("last_imports", 1),
-                ("paseo", 3),
-                ("switch", 2),
-            ],
+            "stays: the kernel asks the extension who set the placement of a Swarm",
+            &[("PLACED_COLUMNS", 2), ("paseo", 2), ("switch", 1)],
         ),
         (
             "store/src/lib.rs",
@@ -973,8 +963,8 @@ mod tests {
                 ("shadow_proposals", 4),
                 ("shadow_scope_changes", 2),
                 ("shadow_windows", 14),
-                ("swarm_transitions", 16),
-                ("switch", 1),
+                ("swarm_transitions", 17),
+                ("switch", 2),
                 ("switch_manifest", 1),
                 ("switch_settlements", 1),
             ],
@@ -993,6 +983,7 @@ mod tests {
             "store/src/start.rs",
             "stays: the start asks the extension for its tables, words and checks",
             &[
+                ("EXT_BROUGHT", 2),
                 ("EXT_DECODED", 2),
                 ("EXT_METHODS", 2),
                 ("EXT_PARENTS", 2),

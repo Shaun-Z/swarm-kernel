@@ -2,28 +2,89 @@
 //! They are written with the policy or the lineage row that makes the member, and never
 //! deleted. Every write compares with the rows themselves; the table has no index.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use swarm_kernel_core::asked::{self, AskedBy, Used};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::lineage::LineageMember;
 use swarm_kernel_core::traits::{StoreError, UsedId};
 
-use crate::codec::sql_err;
+use crate::codec::{parse, sql_err, uint};
 use crate::schema::{is_member_id, names_in_rows};
 use crate::{OpenError, SqliteStore, start};
 
-/// Records `member` as used.
+/// What is stored with `member`. `None`: it has no row, or it has two.
+pub(crate) fn of(
+    tx: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<Used>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT asked_by, restored FROM used_members NOT INDEXED
+             WHERE swarm_id = ?1 AND member_id = ?2 LIMIT 2",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt.query_map(params![swarm.to_string(), member.as_str()], |r| {
+        Ok(read(r, 0))
+    });
+    let rows: Result<Vec<Used>, _> = rows.map_err(|e| sql_err(&e))?.collect();
+    let mut rows = rows.map_err(|e| sql_err(&e))?;
+    let one = rows.pop();
+    Ok(one.filter(|_| rows.is_empty()))
+}
+
+/// The columns `asked_by` and `restored`, from the column `at` on. What cannot be read says
+/// nothing.
+pub(crate) fn read(r: &Row<'_>, at: usize) -> Used {
+    let list = r.get::<_, String>(at).ok();
+    let order = r.get::<_, i64>(at.saturating_add(1)).ok();
+    Used {
+        asked_by: list.and_then(|l| asked::from_text(&l)),
+        restored: order.and_then(|o| uint(o).ok()),
+    }
+}
+
+/// Records `member` as used, when it is not yet, with who asked for it.
 pub(crate) fn record_in(
     tx: &Connection,
     swarm: &SwarmId,
     member: &MemberId,
+    asked_by: &AskedBy,
 ) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT INTO used_members (swarm_id, member_id)
-         SELECT ?1, ?2 EXCEPT
-         SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE swarm_id = ?1",
-        params![swarm.to_string(), member.as_str()],
+        "INSERT INTO used_members (swarm_id, member_id, asked_by)
+         SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM used_members NOT INDEXED
+             WHERE swarm_id = ?1 AND member_id = ?2)",
+        params![
+            swarm.to_string(),
+            member.as_str(),
+            asked_by.as_ref().map(asked::to_text)
+        ],
     )
     .map_err(|e| sql_err(&e))
     .map(drop)
+}
+
+/// Who asked, when these ask for something below `parent` now.
+pub(crate) fn below_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    parent: &MemberId,
+    askers: &AskedBy,
+) -> Result<AskedBy, StoreError> {
+    Ok(asked::below(askers, of(tx, swarm, parent)?.as_ref()))
+}
+
+/// Records the member that `lineage` admits, asked for by `askers` below its parent.
+pub(crate) fn record_member_in(
+    tx: &Connection,
+    m: &LineageMember,
+    askers: &AskedBy,
+) -> Result<(), StoreError> {
+    let asked_by = below_in(tx, &m.swarm, &m.parent, askers)?;
+    record_in(tx, &m.swarm, &m.member_id, &asked_by)
 }
 
 /// Records the members of the canonical JSON `policy` as used.
@@ -32,19 +93,64 @@ pub(crate) fn record_policy_in(
     swarm: &SwarmId,
     policy: &[u8],
 ) -> Result<(), StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT json_extract(m.value, '$.member_id'),
+                json_extract(m.value, '$.parent_member_id')
+             FROM json_each(CAST(?1 AS TEXT), '$.members') AS m",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt.query_map([policy], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    });
+    let mut members = BTreeMap::new();
+    for row in rows.map_err(|e| sql_err(&e))? {
+        let (member, parent) = row.map_err(|e| sql_err(&e))?;
+        let parent = parent.map(|p| parse(&p)).transpose()?;
+        members.insert(parse::<MemberId>(&member)?, parent);
+    }
+    let mut used: BTreeMap<MemberId, Used> = BTreeMap::new();
+    let mut stmt = tx
+        .prepare(
+            "SELECT member_id, asked_by, restored FROM used_members NOT INDEXED
+             WHERE swarm_id = ?1",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([swarm.to_string()]).map_err(|e| sql_err(&e))?;
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let id = r.get::<_, String>(0).ok();
+        if let Some(id) = id.and_then(|id| id.parse().ok()) {
+            used.entry(id)
+                .and_modify(|two| *two = Used::default())
+                .or_insert(read(r, 1));
+        }
+    }
+    for (member, asked_by) in asked::of_policy(&members, |id| used.get(id).cloned()) {
+        record_in(tx, swarm, &member, &asked_by)?;
+    }
+    Ok(())
+}
+
+/// Notes that an operator starts a new agent for the member ([`Used::restored`]). The first
+/// time counts: every later agent is of an operator too.
+pub(crate) fn restore_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT INTO used_members (swarm_id, member_id)
-         SELECT ?1, json_extract(m.value, '$.member_id')
-         FROM json_each(CAST(?2 AS TEXT), '$.members') AS m EXCEPT
-         SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE swarm_id = ?1",
-        params![swarm.to_string(), policy],
+        "UPDATE used_members NOT INDEXED SET restored =
+             coalesce((SELECT value FROM counters WHERE name = 'admission_order'), 0)
+         WHERE swarm_id = ?1 AND member_id = ?2 AND restored IS NULL
+             AND asked_by IS NOT '[]'",
+        params![swarm.to_string(), member.as_str()],
     )
     .map_err(|e| sql_err(&e))
     .map(drop)
 }
 
-/// The tables whose rows name somebody besides the member they are about, with their Swarm and
-/// name columns.
+/// The tables whose rows name members that have to be used IDs, with their Swarm and name
+/// columns.
 pub(crate) const NAMING_ROWS: [(&str, &str, [&str; 2]); 3] = [
     ("deliveries", "swarm", ["sender", "recipient"]),
     (
@@ -140,13 +246,13 @@ impl SqliteStore {
     }
 
     /// Records the used IDs that the other rows name and the table lacks, of every Swarm in
-    /// which this start found no damage. A name that could not be read at the upgrade comes
+    /// which this start found no damage. Nobody can say who asked for them. A name that could not be read at the upgrade comes
     /// in here after its repair.
     pub(crate) fn add_used(&self) -> Result<(), StoreError> {
         self.conn
             .execute(
                 concat!(
-                    "INSERT INTO used_members SELECT * FROM (",
+                    "INSERT INTO used_members (swarm_id, member_id) SELECT * FROM (",
                     names_in_rows!(),
                     " EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)
                      WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))"

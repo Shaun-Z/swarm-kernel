@@ -788,6 +788,7 @@ mod tests {
             decided_by: None,
             decision_auth: None,
             decision_grant: None,
+            asked_by: None,
         };
         let digest = proposal_digest(p.swarm, &p).unwrap();
         assert_eq!(

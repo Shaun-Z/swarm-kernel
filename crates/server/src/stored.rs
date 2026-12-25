@@ -5,9 +5,8 @@
 use std::collections::BTreeSet;
 
 use swarm_kernel_core::ids::{IntentId, MemberId};
-use swarm_kernel_core::leaked::{Asked, StoredForms, Vouched};
-use swarm_kernel_core::traits::{RandomSource, StoreError, WallMs};
-use swarm_kernel_proto::lifecycle::MemberSpawnResult;
+use swarm_kernel_core::leaked::{StoredForms, Vouched};
+use swarm_kernel_core::traits::{RandomSource, StoreError};
 use swarm_kernel_proto::wire::PolicyWire;
 
 use crate::content::{SenderAuth, StoredContent};
@@ -28,29 +27,6 @@ impl StoredForms for Forms<'_> {
             SenderAuth::Driver(d) => Vouched::Driver(d),
             SenderAuth::Session(c) => Vouched::Credential(c),
         })
-    }
-
-    fn asked(&self, result: &[u8]) -> Option<Asked> {
-        Some(match serde_json::from_slice(result).ok()? {
-            MemberSpawnResult::Admitted {
-                member, intent_id, ..
-            } => Asked::Member {
-                member: member.member_id.0,
-                parent: member.parent_member_id.0,
-                generation: member.generation.get(),
-                admitted_at: WallMs(member.admitted_at_ms.get()),
-                intent: intent_id.0,
-            },
-            MemberSpawnResult::Pending { proposal } => Asked::Proposal {
-                id: proposal.proposal_id.0,
-                member: proposal.member_id.0,
-                parent: proposal.parent_member_id.0,
-            },
-        })
-    }
-
-    fn imported(&self, begin_params: &[u8]) -> Option<BTreeSet<MemberId>> {
-        crate::ext_paseo::switch::imported(begin_params)
     }
 
     fn policy_members(&self, policy: &[u8]) -> Option<BTreeSet<MemberId>> {

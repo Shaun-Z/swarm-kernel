@@ -229,6 +229,7 @@ mod tests {
             decided_by: None,
             decision_auth: None,
             decision_grant: None,
+            asked_by: None,
         };
         let digest =
             swarm_kernel_proto::lifecycle::proposal_digest(SWARM.parse().unwrap(), &p).unwrap();

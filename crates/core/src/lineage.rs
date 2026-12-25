@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::asked::AskedBy;
 use crate::authority::{AuthMethod, PlacementOrigin, PlacementRecord};
 use crate::authz::{Entry, Membership};
 
@@ -361,6 +362,9 @@ pub struct Proposal {
     pub decided_by: Option<OperatorId>,
     pub decision_auth: Option<AuthMethod>,
     pub decision_grant: Option<GrantId>,
+    /// The drivers that asked for it, or for any member above it at that time. Of a pending one
+    /// that is written, the store adds those above. Not a part of the request, so no digest has it.
+    pub asked_by: AskedBy,
 }
 
 impl Proposal {
@@ -741,6 +745,11 @@ pub struct LifecycleWrite {
     pub lineage_revision: u64,
     /// Upserts keyed by (`member_id`, `generation`).
     pub lineage: Vec<LineageMember>,
+    /// Who asked for each member that `lineage` admits. The store adds those of its parent.
+    pub asked: BTreeMap<MemberId, AskedBy>,
+    /// Members of the policy that get a new agent here with a launch of the operator
+    /// ([`crate::asked::Used::restored`]).
+    pub restored: BTreeSet<MemberId>,
     /// Upserts keyed by `proposal_id`.
     pub proposals: Vec<Proposal>,
     pub spawn_history: Vec<SpawnHistoryRow>,
@@ -834,6 +843,8 @@ impl LifecycleWrite {
             expected_lineage_revision: lineage_revision,
             lineage_revision,
             lineage: Vec::new(),
+            asked: BTreeMap::new(),
+            restored: BTreeSet::new(),
             proposals: Vec::new(),
             spawn_history: Vec::new(),
             intents: Vec::new(),

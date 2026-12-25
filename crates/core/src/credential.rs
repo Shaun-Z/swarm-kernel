@@ -182,6 +182,9 @@ pub struct Leaked {
     pub for_sessions: u64,
     /// For a driver: what else ended, in all Swarms.
     pub total: Ended,
+    /// The first [`LEAKED_LISTED`] members whose messages those are, each once.
+    pub mail_of: Vec<(Option<SwarmId>, Option<MemberId>)>,
+    pub mail_of_count: u64,
     /// The members whose session ended in a `native` Swarm. Never cut: where such a Swarm was
     /// never switched, no other command names them.
     pub members_without_session: Vec<(Option<SwarmId>, Option<MemberId>)>,

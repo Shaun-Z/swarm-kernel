@@ -283,6 +283,7 @@ mod tests {
         let done = Leaked {
             issued: 18,
             for_sessions: 19,
+            mail_of_count: 23,
             spawned_count: 20,
             spawned_adopted: 21,
             open_archives: vec![(Some(swarm), 22), (None, 1)],
@@ -305,11 +306,13 @@ mod tests {
             ("credentials_ended", 18),
             ("session_credentials_ended", 19),
             ("spawned_count", 20),
+            ("messages_of_count", 23),
         ] {
             assert_eq!(fields[name], n, "{name}");
             assert!(text.contains(&n.to_string()), "{name}: {text}");
         }
         for list in [
+            "messages_of",
             "members_without_session",
             "spawned",
             "adopted_ended",
@@ -424,12 +427,12 @@ mod tests {
                 )
             })
             .collect();
-        let from = |parent: &str, by: &str| json!({"parent_member_id": parent, "asked_by": [by], "imported": false});
+        let from = |parent: &str, by: &[&str]| json!({"parent_member_id": parent, "asked_by": by, "imported": false});
         assert_eq!(
             shown,
             [
-                (json!("grandkid"), from("kid", OTHER), json!(true)),
-                (json!("kid"), from("lead", DRV), json!(true)),
+                (json!("grandkid"), from("kid", &[DRV, OTHER]), json!(true)),
+                (json!("kid"), from("lead", &[DRV]), json!(true)),
                 (json!("lead"), Value::Null, json!(true)),
             ]
         );
@@ -448,6 +451,7 @@ mod tests {
         let mut want = vec![
             "  member:  \"grandkid\"",
             "  generated: below \"kid\"",
+            &stolen,
             &other,
         ];
         want.push("  above it:  \"kid\"");

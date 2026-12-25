@@ -247,6 +247,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .and_then(Value::as_str)
                 .and_then(AuthMethod::parse),
             decision_grant: None,
+            asked_by: None,
         };
         proposal.proposal_digest = swarm_kernel_proto::lifecycle::proposal_digest(swarm, &proposal)
             .ok_or("proposal digest")?;

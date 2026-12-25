@@ -404,6 +404,11 @@ mod tests {
                 expected: None,
             });
             w.h.service.store_mut().commit_lifecycle(write).unwrap();
+            // The upgrade from the older kernel could not say who asked for it.
+            let store = w.h.service.store_mut();
+            store
+                .forget_askers(&swarm, &"kid".parse().unwrap())
+                .unwrap();
             w.commit(&with, CODEX, &[]).unwrap();
             w.lease();
             w.bind("create", "kid", "agent-two").unwrap();

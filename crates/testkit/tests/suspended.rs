@@ -869,8 +869,8 @@ mod tests {
         w.done("a", "driver.report", &report);
         let db = rusqlite::Connection::open(w.dir().join("ledger.sqlite3")).expect("open");
         for sql in [
-            "DELETE FROM operations WHERE operation_id = 'spawn-unrecorded'",
-            "UPDATE operations SET result = x'7b' WHERE operation_id = 'spawn-unreadable'",
+            "DELETE FROM used_members WHERE member_id = 'unrecorded'",
+            "UPDATE used_members SET asked_by = '[' WHERE member_id = 'unreadable'",
             "UPDATE messages SET content = x'7b' WHERE (swarm, node, seq) IN
                 (SELECT swarm, node, seq FROM deliveries WHERE state = 'handed_off')",
         ] {
@@ -954,7 +954,10 @@ mod tests {
     /// outlast a restart: no number is given twice.
     #[test]
     fn an_older_ledger_is_upgraded_and_a_restart_keeps_the_marks() {
-        const NEW: [(&str, &str); 4] = [
+        const NEW: [(&str, &str); 7] = [
+            ("used_members", "asked_by"),
+            ("used_members", "restored"),
+            ("proposals", "asked_by"),
             ("sessions", "suspended"),
             ("deliveries", "withdrawn"),
             ("swarm_authority", "placed_by"),

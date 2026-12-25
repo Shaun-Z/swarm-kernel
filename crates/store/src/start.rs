@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension};
+use swarm_kernel_core::asked::{self, AskedBy, Used};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::availability::EXPIRY_MAX_MS;
 use swarm_kernel_core::binding::SessionEndReason;
@@ -23,7 +24,7 @@ use swarm_kernel_core::traits::{
 use crate::codec::{MAX_NUMBER, Row, sql_err};
 use crate::damage::Of;
 use crate::ext_paseo::start::{
-    EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
+    EXT_BROUGHT, EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
 };
 use crate::{OpenError, SqliteStore, parse_principal};
 
@@ -162,6 +163,10 @@ const WORDS: &[Word] = &[
         Authority::parse(w).is_some()
     }),
     word("used_members", "member_id", |w| MemberId::parse(w).is_ok()),
+    word("used_members", "asked_by", |w| {
+        asked::from_text(w).is_some()
+    }),
+    word("proposals", "asked_by", |w| asked::from_text(w).is_some()),
 ];
 
 /// The methods of the core protocol.
@@ -409,6 +414,7 @@ impl SqliteStore {
         self.extension_as_switched(&swarms)?;
         self.members_as_approved(Look::Ledger)?;
         self.members_as_answered(Look::Ledger)?;
+        self.members_as_asked(Look::Ledger)?;
         self.spawns_as_admitted(Look::Ledger)?;
         self.launches_as_approved(Look::Ledger)?;
         self.creates_as_approved(Look::Ledger)?;
@@ -478,6 +484,7 @@ impl SqliteStore {
         self.states_with_times(&swarms, look)?;
         self.members_as_approved(look)?;
         self.members_as_answered(look)?;
+        self.members_as_asked(look)?;
         self.spawns_as_admitted(look)?;
         self.launches_as_approved(look)?;
         self.creates_as_approved(look)?;
@@ -485,13 +492,17 @@ impl SqliteStore {
         self.names_as_used(&swarms, look)?;
         // It may be the record of any ID.
         let sql = format!(
-            "SELECT 1 FROM used_members NOT INDEXED WHERE {} AND NOT {} LIMIT 1",
+            "SELECT {}, asked_by FROM used_members NOT INDEXED WHERE {}",
+            crate::schema::is_member_id!("member_id"),
             look.of("used_members"),
-            crate::schema::is_member_id!("member_id")
         );
         let kind = table("used_members")?.kind;
-        self.each(&sql, |_| {
-            self.damaged(Some(*swarm), kind);
+        self.each(&sql, |row| {
+            let list = row.get::<_, Option<String>>(1);
+            let list = list.is_ok_and(|l| l.is_none_or(|l| asked::from_text(&l).is_some()));
+            if !list || row.get(0) != Ok(true) {
+                self.damaged(Some(*swarm), kind);
+            }
             Ok(())
         })?;
         Ok(None)
@@ -534,7 +545,11 @@ impl SqliteStore {
         );
         self.each(&sql, |row| {
             if let (Ok(swarm), Ok(member)) = (row.get(0), row.get(1)) {
-                used.insert((swarm, member));
+                // Two rows for one ID could say two things of it.
+                let id = swarms.registered_at(row, 0);
+                if !used.insert((swarm, member)) && id.is_some() {
+                    self.damaged(id, self::table("used_members")?.kind);
+                }
             }
             Ok(())
         })?;
@@ -1124,6 +1139,95 @@ impl SqliteStore {
             if !same {
                 let swarm = key.0.parse().map_err(|_| OpenError::Corrupt)?;
                 self.damaged(Some(swarm), "lineage or operation");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a live generated member or a pending proposal that the list of
+    /// who asked for it does not fit (SPEC §12.2 "A leaked token"): it has the drivers that
+    /// asked, and those of its parent. One that the extension brought keeps the list that its ID
+    /// had, whatever parent the policy gives it now.
+    fn members_as_asked(&self, look: Look<'_>) -> Result<(), OpenError> {
+        let mut used: BTreeMap<(String, String), Used> = BTreeMap::new();
+        let sql = format!(
+            "SELECT swarm_id, member_id, asked_by, restored FROM used_members NOT INDEXED
+             WHERE {}",
+            look.of("used_members")
+        );
+        self.each(&sql, |row| {
+            if let (Ok(swarm), Ok(member)) = (row.get(0), row.get(1)) {
+                used.insert((swarm, member), crate::used::read(row, 2));
+            }
+            Ok(())
+        })?;
+        let sql = format!(
+            "SELECT swarm_id, parent_member_id, asked_by FROM proposals NOT INDEXED
+             WHERE {} AND state = 'pending' AND asked_by IS NOT NULL",
+            look.of("proposals")
+        );
+        self.each(&sql, |row| {
+            let (Ok(swarm), Ok(parent), Ok(list)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) else {
+                return Ok(());
+            };
+            // A list that does not read and a parent without a row were marked already.
+            let (Some(list), Some(above)) =
+                (asked::from_text(&list), used.get(&(swarm.clone(), parent)))
+            else {
+                return Ok(());
+            };
+            let holds = above.asked_by.as_ref().is_some_and(|a| a.is_subset(&list));
+            if list.is_empty() || !(holds || above.restored.is_some()) {
+                let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "proposal or used member ID");
+            }
+            Ok(())
+        })?;
+        let mut approved: BTreeMap<(String, String, i64), AskedBy> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, decided_at, asked_by FROM proposals NOT INDEXED
+                   WHERE state = 'approved'";
+        self.each(sql, |row| {
+            if let (Ok(swarm), Ok(member), Ok(at)) = (row.get(0), row.get(1), row.get(2)) {
+                let list = row.get::<_, String>(3).ok();
+                let list = list.and_then(|l| asked::from_text(&l));
+                approved.insert((swarm, member, at), list);
+            }
+            Ok(())
+        })?;
+        let sql = format!(
+            "SELECT swarm_id, member_id, admitted_at, parent_member_id FROM lineage AS t NOT INDEXED
+             WHERE {} AND NOT {EXT_BROUGHT}",
+            look.at("lineage")
+        );
+        self.each(&sql, |row| {
+            let (Ok(swarm), Ok(member), Ok(at), Ok(parent)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, String>(3),
+            ) else {
+                return Ok(());
+            };
+            // One without a row was marked by `names_as_used`.
+            let Some(own) = used.get(&(swarm.clone(), member.clone())) else {
+                return Ok(());
+            };
+            // A list that nobody can say gives nobody anything.
+            let Some(list) = &own.asked_by else {
+                return Ok(());
+            };
+            let holds = |askers: &AskedBy| askers.as_ref().is_some_and(|a| a.is_subset(list));
+            let above = used.get(&(swarm.clone(), parent));
+            // The parent can have come back since.
+            let below = above.is_some_and(|p| p.restored.is_some() || holds(&p.asked_by));
+            let proposal = approved.get(&(swarm.clone(), member, at));
+            if list.is_empty() || !below || !proposal.is_none_or(holds) {
+                let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "lineage or used member ID");
             }
             Ok(())
         })
@@ -2076,7 +2180,7 @@ mod tests {
                 ))
                 .unwrap();
                 if version >= crate::schema::USED_MEMBERS as usize {
-                    let used = "INSERT INTO used_members VALUES (?1, 'a'), (?1, 'b')";
+                    let used = "INSERT INTO used_members (swarm_id, member_id) VALUES (?1, 'a'), (?1, 'b')";
                     c.execute(used, [SWARM]).unwrap();
                 }
                 // Schema 1 has no place for the identity of the kernel.

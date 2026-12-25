@@ -5,11 +5,12 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value, json};
+    use swarm_kernel_core::asked::{AskedBy, from_text};
     use swarm_kernel_core::credential::{Leaked, SpawnedMember};
     use swarm_kernel_core::ids::{MemberId, SwarmId};
     use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
-    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_core::traits::{DamageStore as _, WallMs};
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
@@ -52,7 +53,14 @@ mod tests {
         the_open_archives_are_counted => archives;
         a_member_that_lost_its_create_is_named => spawn_again;
         work_that_copied_the_place_of_the_driver_ends => copied;
-        mail_of_a_member_without_a_row_goes_by_the_answers => pruned;
+        mail_of_a_member_without_a_row_goes_by_its_id => pruned;
+        a_spawn_and_an_approval_write_who_asked => written;
+        a_repeated_request_is_of_both_drivers => repeated;
+        a_policy_adds_nobody_and_clears_nothing => committed;
+        an_id_that_an_operator_brings_back_is_free_from_then_on => brought_back;
+        a_request_of_the_earlier_agent_stays_the_drivers => old_request;
+        a_member_that_the_rotation_ended_is_free_after_its_new_create => after_the_advice;
+        what_nobody_can_say_of_a_member_nobody_can_say_below_it => unknown;
     }
 
     struct World<S: FixtureStore> {
@@ -153,7 +161,18 @@ mod tests {
         }
 
         fn spawn(&mut self, who: &str, parent: &str, name: &str, with: &str) -> Value {
-            let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
+            self.spawn_at(who, parent, 1, name, with)
+        }
+
+        fn spawn_at(
+            &mut self,
+            who: &str,
+            parent: &str,
+            epoch: u64,
+            name: &str,
+            with: &str,
+        ) -> Value {
+            let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": epoch},
                 "member_id": name, "provider": with,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
@@ -166,10 +185,15 @@ mod tests {
         /// `asks` spawns `name` below `parent`, and `runs` binds it. The session.
         fn member(&mut self, asks: &str, parent: &str, name: &str, runs: &str) -> String {
             self.spawn(asks, parent, name, "codex");
+            self.bind(name, runs)
+        }
+
+        /// `runs` binds `name` for its open intent. The session.
+        fn bind(&mut self, name: &str, runs: &str) -> String {
             let work = self.work(runs);
             let i = work.iter().find(|i| i["member_id"] == name).expect("work");
             let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": i["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("h-{name}")},
+                "binding": {"kind": "paseo", "agent_id": format!("h-{name}-{}", self.ops)},
                 "operation_id": self.op()});
             id(&self.done(runs, "session.bind", &p)["session"]["session_id"])
         }
@@ -257,6 +281,48 @@ mod tests {
             found.expect("read").expect("row").state
         }
 
+        /// The drivers that the ID of `member` names, and whether an operator brought it back.
+        fn asked(&self, member: &str) -> (Option<Vec<String>>, bool) {
+            let store = self.h.service.store();
+            let used = store.used_row(&swarm(), &name(member)).expect("read");
+            let used = used.expect("row");
+            (listed(&used.asked_by), used.restored.is_some())
+        }
+
+        /// The drivers that the pending answer `spawned` names now, and its state.
+        fn proposal(&self, spawned: &Value) -> (Option<Vec<String>>, &'static str) {
+            let of = id(&spawned["proposal"]["proposal_id"]);
+            let store = self.h.service.store();
+            let p = store.proposal(&of.parse().expect("id")).expect("read");
+            let p = p.expect("row");
+            (listed(&p.asked_by), p.state.as_str())
+        }
+
+        fn approve(&mut self, spawned: &Value) {
+            let p = json!({"swarm_id": SWARM, "proposal_id": spawned["proposal"]["proposal_id"],
+                "proposal_digest": spawned["proposal"]["proposal_digest"],
+                "operation_id": self.op()});
+            self.gated("member.approve", &p);
+        }
+
+        fn end(&mut self, who: &str, session: &str, epoch: u64) {
+            let p = json!({"swarm_id": SWARM, "session": {"session_id": session, "epoch": epoch},
+                "reason": "lost", "operation_id": self.op()});
+            self.done(who, "session.end", &p);
+        }
+
+        /// The operator removes `member` and what is below it, and B archives them.
+        fn remove(&mut self, member: &str) {
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": member,
+                "operation_id": self.op()});
+            self.done("operator", "member.terminate", &p);
+            for i in self.work("b") {
+                let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                    "outcome": {"kind": "done"}});
+                self.done("b", "driver.intent_report", &p);
+            }
+        }
+
         fn commit(&mut self, more: &[&str], plan: &Value) {
             let now = self.done("operator", "policy.get", &json!({"swarm_id": SWARM}));
             let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
@@ -298,6 +364,21 @@ mod tests {
 
     fn name(member: &str) -> MemberId {
         member.parse().expect("member")
+    }
+
+    fn listed(by: &AskedBy) -> Option<Vec<String>> {
+        let by = by.as_ref()?;
+        Some(by.iter().map(ToString::to_string).collect())
+    }
+
+    fn by(drivers: &[&str]) -> Option<Vec<String>> {
+        Some(drivers.iter().map(|d| (*d).to_owned()).collect())
+    }
+
+    /// An operator starts a new agent for `member`.
+    fn create(member: &str) -> Value {
+        json!([{"action": "create", "member_id": member, "replay_key": format!("new-{member}"),
+            "launch_digest": digest("bb"), "prompt_digest": digest("cc")}])
     }
 
     fn live(member: &str, adopted: bool) -> SpawnedMember {
@@ -357,6 +438,11 @@ mod tests {
             let done = w.rotate();
             assert_eq!(done.total.messages_ended, 1, "{way}");
             assert_eq!(done.total.messages_withdrawn, 1, "{way}");
+            let kids = [(Some(swarm()), Some(name("kid")))];
+            assert_eq!(
+                (done.mail_of.as_slice(), done.mail_of_count),
+                (&kids[..], 1)
+            );
             assert_eq!(w.state(&waiting), ("expired", false), "{way}");
             assert_eq!(w.state(&read), ("handed_off", true), "{way}");
             w.accept("lead");
@@ -574,8 +660,8 @@ mod tests {
         }
     }
 
-    /// Retention removes the rows of ended members before the messages. The answers still say
-    /// who asked, and below whom.
+    /// Retention removes the rows of ended members before the messages. Their IDs still say who
+    /// asked.
     fn pruned<S: FixtureStore>() {
         let mut w = World::<S>::new();
         let kid = w.member("a", LEAD, "kid", "b");
@@ -611,6 +697,382 @@ mod tests {
         assert_eq!(w.rotate().total.messages_withdrawn, 2);
         let withdrawn: Vec<bool> = sent.iter().map(|id| w.state(id).1).collect();
         assert_eq!(withdrawn, [true, true, false, false]);
+    }
+
+    /// Each ID gets the driver that asked, and those of its parent; nothing that ends the
+    /// member changes that. A proposal has the same list from the start.
+    fn written<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        w.member("b", &kid, "below", "b");
+        w.member("b", BOB, "own", "b");
+        let asked = w.spawn("b", &kid, "asked", "other");
+        assert_eq!(w.proposal(&asked), (by(&[DRV_A, DRV_B]), "pending"));
+        w.approve(&asked);
+        assert_eq!(w.proposal(&asked), (by(&[DRV_A, DRV_B]), "approved"));
+        let wants: [(&str, &[&str]); 5] = [
+            ("lead", &[]),
+            ("kid", &[DRV_A]),
+            ("below", &[DRV_A, DRV_B]),
+            ("asked", &[DRV_A, DRV_B]),
+            ("own", &[DRV_B]),
+        ];
+        for ended in [false, true] {
+            if ended {
+                w.remove("kid");
+                w.remove("own");
+            }
+            for (member, want) in wants {
+                assert_eq!(w.asked(member), (by(want), false), "{member} {ended}");
+            }
+        }
+    }
+
+    /// bob moves from B to A while its request is open, and A sends the request again. The
+    /// proposal ends with the leak of either. The other one asks again, and its member is free
+    /// of the leaked one.
+    fn repeated<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let first = w.spawn("b", BOB, "asked", "other");
+        w.end("b", BOB, 1);
+        w.commit(&[], &create("bob"));
+        let bob = w.bind("bob", "a");
+        let again = w.spawn_at("a", &bob, 2, "asked", "other");
+        assert_eq!(
+            again["proposal"]["proposal_id"],
+            first["proposal"]["proposal_id"]
+        );
+        assert_eq!(w.proposal(&first), (by(&[DRV_A, DRV_B]), "pending"));
+        // bob was never a generated member, so nothing came back.
+        assert_eq!(w.asked("bob"), (by(&[]), false));
+        assert_eq!(w.rotate().total.proposals_rejected, 1);
+        assert_eq!(w.proposal(&first), (by(&[DRV_A, DRV_B]), "rejected"));
+        w.end("a", &bob, 2);
+        w.commit(&[], &create("bob"));
+        let bob = w.bind("bob", "b");
+        let second = w.spawn_at("b", &bob, 3, "asked", "other");
+        assert_eq!(w.proposal(&second), (by(&[DRV_B]), "pending"));
+        w.approve(&second);
+        assert_eq!(w.asked("asked"), (by(&[DRV_B]), false));
+    }
+
+    /// Only an operator brings the members of a policy. For an ID that was there before that
+    /// says nothing about the member that had it.
+    fn committed<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        w.member("a", LEAD, "kid", "b");
+        w.member("a", LEAD, "gone", "b");
+        w.commit(&["kid", "eve"], &json!([]));
+        assert_eq!(w.asked("eve"), (by(&[]), false));
+        assert_eq!(w.asked("kid"), (by(&[DRV_A]), false));
+        // Also not after it ended, as long as no new agent is asked for.
+        w.remove("gone");
+        w.commit(&["kid", "eve", "gone"], &json!([]));
+        assert_eq!(w.asked("gone"), (by(&[DRV_A]), false));
+        w.commit(&["kid", "eve", "gone"], &create("gone"));
+        assert_eq!(w.asked("gone"), (by(&[DRV_A]), true));
+    }
+
+    /// The member that has the ID now is the operator's, and so is what it asks for. What the
+    /// earlier one sent is not.
+    fn brought_back<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        let old = w.send("b", &kid, "bob", "old");
+        w.remove("kid");
+        w.commit(&["kid"], &create("kid"));
+        let kid = w.bind("kid", "b");
+        let p = json!({"swarm_id": SWARM, "from": {"session_id": kid, "epoch": 2}, "to": "bob",
+            "thread_id": "t", "summary": "s", "body": "new", "idempotency_key": "new"});
+        let new = id(&w.done("b", "message.send", &p)["delivery_id"]);
+        w.spawn_at("b", &kid, 2, "below", "codex");
+        assert_eq!(w.asked("below"), (by(&[DRV_B]), false));
+        let done = w.rotate();
+        assert_eq!(done.spawned, []);
+        assert!(w.seen("kid").is_none());
+        assert_eq!(w.lineage("below"), LineageState::Admitted);
+        assert_eq!(w.state(&old).0, "expired");
+        assert_eq!(w.state(&new).0, "queued");
+        // The first return counts: what was sent since then stays when it happens again.
+        assert_eq!(w.drain(), ["new"]);
+        w.end("b", &kid, 2);
+        w.commit(&["kid"], &create("kid"));
+        w.rotate();
+        assert_eq!(w.state(&new), ("handed_off", false));
+    }
+
+    /// The policy has adopted kid, whose agent asked for more before an operator replaced it.
+    fn old_request<S: FixtureStore>() {
+        for approved in [false, true] {
+            let mut w = World::<S>::new();
+            let kid = w.member("a", LEAD, "kid", "b");
+            w.commit(&["kid"], &json!([]));
+            let asked = w.spawn("b", &kid, "sub", "other");
+            w.end("b", &kid, 1);
+            w.commit(&["kid"], &create("kid"));
+            assert_eq!(w.asked("kid"), (by(&[DRV_A]), true));
+            let kid = w.bind("kid", "b");
+            let own = w.spawn_at("b", &kid, 2, "own", "other");
+            if approved {
+                w.approve(&asked);
+                assert_eq!(w.asked("sub"), (by(&[DRV_A, DRV_B]), false));
+            }
+            let done = w.rotate();
+            let ended = (done.total.proposals_rejected, done.total.members_terminated);
+            assert_eq!(ended, if approved { (0, 1) } else { (1, 0) });
+            assert_eq!(w.proposal(&own), (by(&[DRV_B]), "pending"));
+            assert!(w.seen("kid").is_none());
+        }
+    }
+
+    /// The human follows the advice: a new `create` for a member of the policy that lost its
+    /// own. The next rotation leaves it alone. A `reset` is not enough.
+    fn after_the_advice<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        w.spawn("a", LEAD, "kid", "codex");
+        w.commit(&["kid"], &json!([]));
+        let done = w.rotate();
+        assert_eq!(done.adopted_ended, [(swarm(), name("kid"))]);
+        w.commit(&["kid"], &create("kid"));
+        w.bind("kid", "b");
+        assert_eq!(w.asked("kid"), (by(&[DRV_A]), true));
+        w.rotate();
+        assert!(w.seen("kid").is_none());
+
+        let mut w = World::<S>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        w.commit(&["kid"], &json!([]));
+        let plan = json!([{"action": "reset", "member_id": "kid", "replay_key": "again",
+            "expected_session": {"session_id": kid, "epoch": 1},
+            "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+        w.commit(&["kid"], &plan);
+        assert_eq!(w.asked("kid"), (by(&[DRV_A]), false));
+    }
+
+    fn unknown<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let own = w.member("b", BOB, "own", "b");
+        let store = w.h.service.store_mut();
+        store.forget_askers(&swarm(), &name("own")).expect("forget");
+        w.member("b", &own, "below", "b");
+        let asked = w.spawn("b", &own, "asked", "other");
+        let open = w.spawn("b", &own, "open", "other");
+        w.approve(&asked);
+        for member in ["own", "below", "asked"] {
+            assert_eq!(w.asked(member), (None, false), "{member}");
+        }
+        let done = w.rotate();
+        // `asked` has no session yet, and `lead` is suspended too.
+        assert_eq!(done.total.sessions_suspended, 3);
+        assert_eq!(done.total.members_terminated, 1);
+        assert_eq!(w.proposal(&open), (None, "rejected"));
+    }
+
+    /// The columns that `who asked` needs are gone, as before schema 22, and the next start
+    /// proves what it can.
+    fn upgraded(w: &World<SqliteStore>) -> rusqlite::Connection {
+        let dir = w.h.service.store().dir().expect("dir").to_owned();
+        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+        db.execute_batch(
+            "ALTER TABLE used_members DROP COLUMN asked_by;
+             ALTER TABLE used_members DROP COLUMN restored;
+             ALTER TABLE proposals DROP COLUMN asked_by;
+             ALTER TABLE swarm_authority DROP COLUMN placed_by;
+             ALTER TABLE intents DROP COLUMN placed_by;
+             ALTER TABLE sessions DROP COLUMN suspended;
+             ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21",
+        )
+        .expect("back");
+        let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        drop(SqliteStore::open(&dir, faults));
+        db
+    }
+
+    /// The upgrade gives each ID the list that this kernel would have written, or none.
+    #[test]
+    fn an_upgrade_says_who_asked_only_where_that_is_proven() {
+        let of = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
+        let answer = |name: &str| {
+            format!(
+                "method = 'member.spawn' AND CAST(result AS TEXT) LIKE '%\"member_id\":\"{name}\"%'"
+            )
+        };
+        let all = [
+            "asked", "below", "bob", "carol", "dave", "kid", "lead", "own",
+        ];
+        // Another generation of a member of this name, in this Swarm or one like it.
+        let second = |member: &str, swarm: &str| {
+            format!(
+                "PRAGMA foreign_keys = 0;
+                 CREATE TEMP TABLE one AS SELECT * FROM lineage WHERE member_id = 'own';
+                 UPDATE one SET generation = 2, state = 'terminated', member_id = {member},
+                     swarm_id = {swarm};
+                 INSERT INTO lineage SELECT * FROM one; DROP TABLE one"
+            )
+        };
+        // The change of the old ledger, its rows, and the IDs that lose their list by it.
+        for (sql, rows, unproven) in [
+            (String::new(), 0, of(&[])),
+            // It was admitted, and nobody asked and no switch brought it.
+            (
+                format!(
+                    "DELETE FROM operations WHERE {} AND principal LIKE '%{DRV_B}%'",
+                    answer("own")
+                ),
+                1,
+                of(&["own"]),
+            ),
+            // Whose answers they were cannot be read, so they can name anybody.
+            (
+                format!(
+                    "UPDATE operations SET result = x'78' WHERE {}",
+                    answer("own")
+                ),
+                1,
+                of(&[
+                    "asked", "below", "bob", "carol", "dave", "kid", "lead", "own",
+                ]),
+            ),
+            // Its answer no longer says which Swarm it is about. Nor can the one below it.
+            (
+                "DELETE FROM intents WHERE kind = 'create' AND member_id = 'kid'".to_owned(),
+                1,
+                of(&["asked", "below", "kid"]),
+            ),
+            // The ID had another member before.
+            (second("'own'", "swarm_id"), 0, of(&["own"])),
+            // It can have been anybody's.
+            (second("''", "swarm_id"), 0, of(&all)),
+            (second("'own'", "'x'"), 0, of(&["own"])),
+            (second("'eve'", "'x'"), 0, of(&[])),
+            // Nobody knows the driver that asked.
+            (
+                format!(
+                    "UPDATE operations SET principal = 'x' WHERE {}",
+                    answer("kid")
+                ),
+                1,
+                of(&["asked", "below", "kid"]),
+            ),
+            // The members of the policy are not told.
+            (
+                "UPDATE policies SET policy = x'78'".to_owned(),
+                1,
+                of(&[
+                    "bob", "carol", "dave", "lead", "asked", "below", "kid", "own",
+                ]),
+            ),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            let kid = w.member("a", LEAD, "kid", "b");
+            w.member("b", &kid, "below", "b");
+            w.member("b", BOB, "own", "b");
+            let asked = w.spawn("b", &kid, "asked", "other");
+            w.approve(&asked);
+            let open = w.spawn("b", &kid, "open", "other");
+            let before: Vec<_> = all.iter().map(|m| w.asked(m).0).collect();
+            assert!(before.iter().all(Option::is_some));
+            if rows > 0 {
+                damage(&w, &sql, rows);
+            }
+            if rows == 0 {
+                let dir = w.h.service.store().dir().expect("dir");
+                let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+                db.execute_batch(&sql).expect("sql");
+            }
+            let db = upgraded(&w);
+            for (member, before) in all.iter().zip(before) {
+                let sql_of = "SELECT asked_by FROM used_members WHERE member_id = ?1";
+                let got: Option<String> =
+                    db.query_row(sql_of, [member], |r| r.get(0)).expect("row");
+                let got = got.map(|l| from_text(&l));
+                let want = before.filter(|_| !unproven.contains(&(*member).to_owned()));
+                assert_eq!(got.map(|l| listed(&l)), want.map(Some), "{member} {sql}");
+            }
+            let got: Option<String> = db
+                .query_row(
+                    "SELECT asked_by FROM proposals WHERE state = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("row");
+            let known = !unproven.contains(&"kid".to_owned());
+            let want = known.then(|| format!("[\"{DRV_A}\",\"{DRV_B}\"]"));
+            assert_eq!(got, want, "{sql} {open}");
+        }
+    }
+
+    /// A list that does not fit its member would spare what the driver asked for.
+    #[test]
+    fn a_start_marks_a_swarm_whose_lists_do_not_fit() {
+        let list = |member: &str, by: &str| {
+            format!("UPDATE used_members SET asked_by = {by} WHERE member_id = '{member}'")
+        };
+        let (a, b) = (format!("'[\"{DRV_A}\"]'"), format!("'[\"{DRV_B}\"]'"));
+        for (sql, sound) in [
+            (
+                "UPDATE used_members SET restored = restored".to_owned(),
+                true,
+            ),
+            (list("own", "NULL"), true),
+            // More than its parent has can be right: A may have asked first.
+            (list("own", &format!("'[\"{DRV_A}\",\"{DRV_B}\"]'")), true),
+            // Nobody asked for a member that no switch brought.
+            (list("own", "'[]'"), false),
+            (list("own", "'x'"), false),
+            (
+                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', NULL, NULL)"),
+                false,
+            ),
+            // A request that waits.
+            (
+                format!("UPDATE proposals SET asked_by = {b} WHERE state = 'pending'"),
+                false,
+            ),
+            (
+                "UPDATE proposals SET asked_by = '[]' WHERE state = 'pending'".to_owned(),
+                false,
+            ),
+            (
+                "UPDATE proposals SET asked_by = 'x' WHERE state = 'pending'".to_owned(),
+                false,
+            ),
+            (
+                "UPDATE proposals SET asked_by = NULL WHERE state = 'pending'".to_owned(),
+                true,
+            ),
+            // Not those of its parent, or of the proposal.
+            (list("below", &b), false),
+            (list("asked", &a), false),
+            (list("kid", "NULL"), false),
+            (list("kid", &b), true),
+            (format!("UPDATE proposals SET asked_by = {a}"), true),
+            ("UPDATE proposals SET asked_by = NULL".to_owned(), false),
+            // The start records it again, and nobody can say who asked.
+            (
+                "DELETE FROM used_members WHERE member_id = 'own'".to_owned(),
+                true,
+            ),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            let kid = w.member("a", LEAD, "kid", "b");
+            w.member("b", &kid, "below", "b");
+            w.member("b", BOB, "own", "b");
+            let asked = w.spawn("b", &kid, "asked", "other");
+            w.approve(&asked);
+            w.spawn("b", &kid, "open", "other");
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            db.execute(&sql, []).expect("sql");
+            // The switch that brought the Swarm, which the harness leaves out.
+            db.execute_batch(&brought()).expect("switch");
+            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let store = SqliteStore::open_to_serve(&dir, faults).expect("open");
+            let mut marked: Vec<_> = store.take_damage().iter().map(|d| d.kind).collect();
+            // That switch says nothing of the policy that it brought.
+            marked.retain(|kind| *kind != "transition");
+            assert_eq!(marked.is_empty(), sound, "{sql} {marked:?}");
+        }
     }
 
     /// An older ledger does not say who set a placement. The upgrade fills in what the last
@@ -665,17 +1127,7 @@ mod tests {
             ] {
                 damage(&w, &sql, rows);
             }
-            let dir = w.h.service.store().dir().expect("dir").to_owned();
-            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
-            db.execute_batch(
-                "ALTER TABLE swarm_authority DROP COLUMN placed_by;
-                 ALTER TABLE intents DROP COLUMN placed_by;
-                 ALTER TABLE sessions DROP COLUMN suspended;
-                 ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21",
-            )
-            .expect("back");
-            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
-            drop(SqliteStore::open(&dir, faults));
+            let db = upgraded(&w);
             let got =
                 |sql: &str| -> Option<String> { db.query_row(sql, [], |r| r.get(0)).expect("row") };
             let want = proven.then(|| "import".to_owned());
@@ -725,21 +1177,24 @@ mod tests {
             };
             damage(&w, &format!("UPDATE {table} SET {set}{rows}"), 1);
             // The switch that brought the Swarm, which the harness leaves out.
-            let brought = format!(
-                "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
-                    from_authority, to_authority, phase, started_at, drain_deadline,
-                    committed_at, mode_revision)
-                 SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',
-                    'committed', 1, 1, 1,
-                    mode_revision - 1 FROM swarm_authority"
-            );
-            damage(&w, &brought, 1);
+            damage(&w, &brought(), 1);
             let dir = w.h.service.store().dir().expect("dir").to_owned();
             let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
             let store = SqliteStore::open_to_serve(&dir, faults).expect("open");
             let marked = store.damaged_tables();
             assert_eq!(marked.contains(&table), !sound, "{table} {set} {marked:?}");
         }
+    }
+
+    fn brought() -> String {
+        format!(
+            "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                from_authority, to_authority, phase, started_at, drain_deadline,
+                committed_at, mode_revision)
+             SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',
+                'committed', 1, 1, 1,
+                mode_revision - 1 FROM swarm_authority"
+        )
     }
 
     /// `sql` on the ledger, which changes `rows` rows.
@@ -754,51 +1209,73 @@ mod tests {
     /// A value that cannot be read spares nothing: a repair could show the holder's member.
     #[test]
     fn a_member_nobody_can_place_counts_as_the_drivers() {
-        // The damage, and which of kid's and own's sessions it leaves alone.
+        // The damage, and whether own's session goes on. Its parent, its generation and the
+        // answers do not decide it.
+        let list =
+            |by: &str| format!("UPDATE used_members SET asked_by = {by} WHERE member_id = 'own'");
         for (sql, rows, spared) in [
+            (list("NULL"), 1, false),
+            (list("'['"), 1, false),
+            (list("''"), 1, false),
+            (list(&format!("'[\"{DRV_B}\",\"{DRV_A}\"]'")), 1, false),
+            // It is not stored.
             (
-                "UPDATE lineage SET parent_member_id = '' WHERE member_id = 'own'",
+                list(&format!("'[\"{}\"]'", DRV_B.replace("_1", "_2"))),
+                1,
+                false,
+            ),
+            (list("'[]'"), 1, true),
+            (
+                "DELETE FROM used_members WHERE member_id = 'own'".into(),
                 1,
                 false,
             ),
             (
-                "UPDATE lineage SET parent_member_id = 'gone' WHERE member_id = 'own'",
+                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', '[]', NULL)"),
                 1,
                 false,
             ),
-            // A circle has no root.
+            // Nobody can say which ID it was, or whose session it is.
             (
-                "UPDATE lineage SET parent_member_id = 'own' WHERE member_id = 'own'",
+                "UPDATE used_members SET member_id = '' WHERE member_id = 'own'".into(),
                 1,
                 false,
             ),
             (
-                "DELETE FROM operations WHERE method = 'member.spawn'",
-                2,
-                false,
-            ),
-            // Nobody can say which session is that of the nameless one, but bob's is not.
-            (
-                "UPDATE sessions SET member = '' WHERE member = 'own'",
+                "UPDATE sessions SET member = '' WHERE member = 'own'".into(),
                 1,
                 false,
             ),
-            // The row of own still says who asked for it.
             (
-                "UPDATE lineage SET member_id = '' WHERE member_id = 'kid'",
+                "UPDATE lineage SET parent_member_id = '' WHERE member_id = 'own'".into(),
                 1,
                 true,
             ),
             (
-                "UPDATE lineage SET provider = 'x' WHERE member_id = 'own'",
+                "UPDATE lineage SET parent_member_id = 'kid' WHERE member_id = 'own'".into(),
                 1,
+                true,
+            ),
+            (
+                "UPDATE lineage SET member_id = '' WHERE member_id = 'kid'".into(),
+                1,
+                true,
+            ),
+            (
+                "DELETE FROM lineage WHERE member_id = 'own'".into(),
+                1,
+                true,
+            ),
+            (
+                "DELETE FROM operations WHERE method = 'member.spawn'".into(),
+                2,
                 true,
             ),
         ] {
             let mut w = World::<SqliteStore>::new();
             w.member("a", LEAD, "kid", "b");
             let own = w.member("b", BOB, "own", "b");
-            damage(&w, sql, rows);
+            damage(&w, &sql, rows);
             w.rotate_only();
             let suspended = |session: &str| -> bool {
                 let dir = w.h.service.store().dir().expect("dir");
@@ -811,8 +1288,7 @@ mod tests {
         }
     }
 
-    /// The policy has adopted kid, and the row that says that it was spawned names nobody. The
-    /// answer to the driver still does.
+    /// The policy has adopted kid, and the row that says that it was spawned names nobody.
     #[test]
     fn an_adopted_member_whose_row_names_nobody_counts() {
         let mut w = World::<SqliteStore>::new();

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use swarm_kernel_core::asked::{self, Used};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, SessionOwner};
 use swarm_kernel_core::credential::{
@@ -16,11 +17,9 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::leaked::{
     self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, Origin,
-    ProposalRow, SessionRow, SpawnRow, StoredForms, Theirs, WorkRow,
+    ProposalRow, SessionRow, StoredForms, Theirs, WorkRow,
 };
-use swarm_kernel_core::lineage::{
-    IntentState, IntentUpsert, LineageState, ProposalState, TerminationReason,
-};
+use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, ProposalState};
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
@@ -350,7 +349,7 @@ fn found(
     )?;
     deliveries(tx, forms, &mut out)?;
     intents(tx, &mut out)?;
-    members(tx, forms, &mut out)?;
+    members(tx, &mut out)?;
     Ok(out)
 }
 
@@ -401,7 +400,7 @@ fn deliveries(
     each(
         tx,
         "SELECT rowid, delivery_id, swarm, recipient, state, outcome_unknown, stranded,
-            terminal_at, node, seq, withdrawn, sender
+            terminal_at, node, seq, withdrawn, sender, admission_order
          FROM deliveries NOT INDEXED ORDER BY swarm, admission_order, rowid",
         |r| {
             let state = r.get::<_, String>(4).ok();
@@ -441,6 +440,7 @@ fn deliveries(
                 outcome_unknown: r.get(5).map(|Flag(f)| f).ok(),
                 stranded: r.get(6).map(|Flag(f)| f).ok(),
                 sender: content.and_then(|c| forms.sender(&c)),
+                admission_order: number(r, 12),
             });
             Ok(())
         },
@@ -468,12 +468,6 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
             if let (Some(swarm), Some(seq)) = (swarm, number(r, 17)) {
                 let last = out.last_seq.entry(swarm).or_insert(0);
                 *last = seq.max(*last);
-            }
-            if let (Some(id), Some(swarm), Some(member), Some(generation)) =
-                (id, swarm, &member, generation)
-            {
-                let of = (swarm, member.clone(), generation);
-                out.creates.insert(id, of);
             }
             let state = text(5).and_then(|s| IntentState::parse(&s));
             let state = state.filter(|s| absent(r, 16) == Some(!s.is_terminal()));
@@ -530,18 +524,13 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
     )
 }
 
-/// All generations and proposals, and who asked for them.
-fn members(
-    tx: &Connection,
-    forms: &dyn StoredForms,
-    out: &mut Found<i64>,
-) -> Result<(), StoreError> {
+/// All generations, used IDs and proposals.
+fn members(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
     let text = |r: &Row<'_>, i: usize| r.get::<_, String>(i).ok();
     each(
         tx,
-        "SELECT rowid, swarm_id, member_id, generation, state, admitted_at, activated_at,
-            activated_epoch, terminated_at, terminated_reason IS NULL, parent_member_id,
-            terminated_reason
+        "SELECT rowid, swarm_id, member_id, generation, state, parent_member_id, activated_at,
+            activated_epoch, terminated_at, terminated_reason IS NULL
          FROM lineage NOT INDEXED ORDER BY swarm_id, member_id, generation, rowid",
         |r| {
             let bound = absent(r, 6) == Some(false) && absent(r, 7) == Some(false);
@@ -561,12 +550,9 @@ fn members(
                 swarm: read(r, 1),
                 member: read(r, 2),
                 generation: number(r, 3).filter(|g| *g > 0),
-                parent: read(r, 10),
+                parent: read(r, 5),
                 state,
-                admitted_at: number(r, 5).map(WallMs),
                 bound: (bound || unbound).then_some(bound),
-                retired: state == Some(LineageState::Terminated)
-                    && text(r, 11).as_deref() == Some(TerminationReason::SwitchRetired.as_str()),
             });
             Ok(())
         },
@@ -574,7 +560,7 @@ fn members(
     each(
         tx,
         "SELECT rowid, proposal_id, swarm_id, member_id, state, decided_at,
-            parent_member_id
+            parent_member_id, asked_by
          FROM proposals NOT INDEXED ORDER BY swarm_id, created_at, proposal_id, rowid",
         |r| {
             let state = text(r, 4).and_then(|s| ProposalState::parse(&s));
@@ -586,24 +572,27 @@ fn members(
                 member: read(r, 3),
                 parent: read(r, 6),
                 state: state.filter(|s| absent(r, 5) == Some(pending(s))),
-                decided_at: number(r, 5).map(WallMs),
+                asked_by: text(r, 7).and_then(|by| asked::from_text(&by)),
             });
             Ok(())
         },
     )?;
     each(
         tx,
-        "SELECT principal, result FROM operations NOT INDEXED WHERE method = 'member.spawn'",
+        "SELECT swarm_id, member_id, asked_by, restored FROM used_members NOT INDEXED",
         |r| {
-            let answer = r.get::<_, Vec<u8>>(1).ok().and_then(|a| forms.asked(&a));
-            out.spawns.push(SpawnRow {
-                by: stored_principal(r, 0),
-                answer,
-            });
+            let (Some(swarm), Some(member)) = (read(r, 0), read(r, 1)) else {
+                out.used_unreadable = true;
+                return Ok(());
+            };
+            let row = crate::used::read(r, 2);
+            out.used
+                .entry((swarm, member))
+                .and_modify(|used| *used = Used::default())
+                .or_insert(row);
             Ok(())
         },
     )?;
-    out.imports = crate::ext_paseo::switch::last_imports(tx, forms)?;
     out.placed = crate::ext_paseo::switch::placed(tx)?;
     Ok(())
 }
@@ -814,15 +803,10 @@ pub struct Shown {
 
 impl SqliteStore {
     /// Where each live generated member of `swarm` comes from (`session list`, SPEC §12.3).
-    pub fn show_origins(
-        &self,
-        swarm: &SwarmId,
-        forms: &dyn StoredForms,
-    ) -> Result<BTreeMap<MemberId, Origin>, StoreError> {
+    pub fn show_origins(&self, swarm: &SwarmId) -> Result<BTreeMap<MemberId, Origin>, StoreError> {
         self.read(Of::Nobody("lineage member"), |c| {
             let mut found = principals(&stored_ids(c)?);
-            intents(c, &mut found)?;
-            members(c, forms, &mut found)?;
+            members(c, &mut found)?;
             Ok(leaked::origins(&found, swarm))
         })
     }
