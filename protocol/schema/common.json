@@ -301,7 +301,7 @@
     },
     "opaque_ref": {
       "x-since": "0.3",
-      "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label. Same pattern as shadow.json opaque_ref.",
+      "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,

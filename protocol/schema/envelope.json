@@ -14,7 +14,7 @@
     "method": {
       "enum": [
         "hello", "auth",
-        "policy.commit", "policy.get", "swarm.register",
+        "policy.commit", "policy.get",
         "session.bind",
         "message.send", "message.get", "message.list",
         "driver.lease", "driver.report", "driver.reconcile", "driver.occupancy",

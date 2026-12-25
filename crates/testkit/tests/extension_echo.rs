@@ -252,6 +252,22 @@ mod tests {
         (r.code(), reason)
     }
 
+    /// The methods that a 0.1 frame may name are those that a 0.1 session has.
+    #[test]
+    fn the_envelope_lists_the_methods_of_0_1() {
+        let envelope: Value =
+            serde_json::from_str(include_str!("../../../protocol/schema/envelope.json")).unwrap();
+        let listed: BTreeSet<&str> = envelope["$defs"]["method"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap())
+            .collect();
+        let first = METHODS.iter().filter(|(_, _, v)| *v == Version::V0_1);
+        let served = first.map(|(m, _, _)| *m).chain(["hello", "auth"]).collect();
+        assert_eq!(listed, served);
+    }
+
     /// Every method of the schemas has a row, and every row a method.
     #[test]
     fn the_table_has_every_method_of_the_schemas() {
