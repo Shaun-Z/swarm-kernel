@@ -239,7 +239,13 @@ pub struct SwarmModeBeginParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_lineage_revision: Option<Uint53>,
-    pub expected_placement_revision: Uint53,
+    /// With `to: kernel` only: the driver raises it when it finishes an approved Restore.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_placement_revision: Option<Uint53>,
     /// With `to: kernel` only, for the same reason.
     #[serde(
         default,
@@ -322,6 +328,7 @@ impl SwarmModeBeginParams {
     pub fn kernel_fields(&self) -> Option<KernelBegin<'_>> {
         Some(KernelBegin {
             lineage_revision: self.expected_lineage_revision?.get(),
+            placement_revision: self.expected_placement_revision?.get(),
             driver_epoch: self.expected_driver_epoch?.get(),
             manifest_digest: self.manifest_digest.as_ref()?,
             manifest_count: self.manifest_count?.get(),
@@ -337,6 +344,7 @@ impl SwarmModeBeginParams {
 
     fn has_kernel_field(&self) -> bool {
         self.expected_lineage_revision.is_some()
+            || self.expected_placement_revision.is_some()
             || self.expected_driver_epoch.is_some()
             || self.manifest_digest.is_some()
             || self.manifest_count.is_some()
@@ -354,6 +362,7 @@ impl SwarmModeBeginParams {
 #[derive(Clone, Copy, Debug)]
 pub struct KernelBegin<'a> {
     pub lineage_revision: u64,
+    pub placement_revision: u64,
     pub driver_epoch: u64,
     pub manifest_digest: &'a Digest,
     pub manifest_count: u64,

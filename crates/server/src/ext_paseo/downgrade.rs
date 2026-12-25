@@ -361,10 +361,11 @@ impl<S: Store> Service<S> {
             .checked_add(p.drain_timeout_ms.get())
             .ok_or(KernelError::Internal)?;
         let auth = self.auth;
-        // The two values that the request may not name are kept with it as they are now: the
+        // The three values that the request may not name are kept with it as they are now: the
         // hand-back record reports them, and a start compares them with the switch.
         let mut begun = p.clone();
         begun.expected_lineage_revision = Some(uint(revisions.lineage)?);
+        begun.expected_placement_revision = Some(uint(revisions.placement)?);
         begun.expected_driver_epoch = Some(uint(record.driver_epoch)?);
         let begin_params = swarm_kernel_proto::canonical::to_vec(
             &serde_json::to_value(&begun).map_err(|_| KernelError::Internal)?,
@@ -503,8 +504,10 @@ impl<S: Store> Service<S> {
             lineage: record.lineage_revision,
             placement: record.placement_revision,
         };
-        // 1. Mode, placement and the plugin definition digest unchanged since begin.
-        // The policy and lineage revisions may have moved: during a drain only the
+        // 1. Mode and the plugin definition digest unchanged since begin. The placement
+        // may have moved: `placement.change` is refused while a switch is open, so only a
+        // Restore that a human approved before can do it, and the drain asks its driver
+        // to finish. The policy and lineage revisions may have moved, too: during a drain only the
         // kernel's own narrowing paths (terminate, stop_all, never_bound) change them,
         // termination must always complete, and stop_all keeps the plugin digest
         // (rulings #1387 Q5, #1434). The hand-back records their before and after.
@@ -512,10 +515,7 @@ impl<S: Store> Service<S> {
             .policy_digest
             .as_deref()
             .ok_or_else(|| self.damaged(&swarm, "transition"))?;
-        if current.mode != detail.revisions.mode
-            || current.placement != detail.revisions.placement
-            || policy_record.digest != begin_digest
-        {
+        if current.mode != detail.revisions.mode || policy_record.digest != begin_digest {
             return Err(refused(Reason::RevisionMismatch));
         }
         let begin: SwarmModeBeginParams = self.decoded(

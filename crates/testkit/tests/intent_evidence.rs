@@ -568,7 +568,6 @@ mod tests {
     fn evidence_settles_during_a_drain_and_the_hand_back_follows() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_placement_revision": 0,
             "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
@@ -946,7 +945,6 @@ mod tests {
     fn a_cleanup_issued_during_a_drain_is_handed_back() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_placement_revision": 0,
             "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});

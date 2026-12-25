@@ -1731,26 +1731,49 @@ mod tests {
         .unwrap();
     }
 
-    /// SPEC §14.9 and §12.5 with the real program and no other host: a registered Swarm goes to
-    /// the kernel, carries a message, goes back online, comes again and goes back offline with a
-    /// receipt. A human reads each approval.
-    #[test]
-    fn a_swarm_goes_to_the_kernel_and_back_in_both_ways() {
-        let home = Home::new(None);
-        let kernel = home.serve();
-        let mut s = setup(&home);
-        passphrase(&home, &s.op_id);
-        let swarm = s.swarm.clone();
-        let (op_id, driver_id) = (s.op_id.clone(), s.driver_id.clone());
-        let of = json!({"swarm_id": swarm});
-        let host = json!({"control_revision": 7, "worker_ref": "worker-1", "barrier": {
-            "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}});
-        let begin = |op: &mut Client, to: &str, n: u8| {
-            let now = op.call("paseo.swarm.mode.get", of.clone()).unwrap();
-            let mut p = json!({"swarm_id": swarm, "operation_id": format!("begin-{n}"), "to": to,
-                "expected_mode_revision": now["record"]["mode_revision"],
+    /// A registered Swarm that a human moves with the real program.
+    struct Moved {
+        home: Home,
+        s: Setup,
+        n: u8,
+    }
+
+    impl Moved {
+        fn new(home: Home) -> Self {
+            let s = setup(&home);
+            passphrase(&home, &s.op_id);
+            Self { home, s, n: 0 }
+        }
+
+        fn op(&mut self, name: &str) -> String {
+            self.n = self.n.checked_add(1).unwrap();
+            format!("{name}-{}", self.n)
+        }
+
+        fn mode(&mut self) -> serde_json::Map<String, Value> {
+            let of = json!({"swarm_id": self.s.swarm});
+            self.s.op.call("paseo.swarm.mode.get", of).unwrap()
+        }
+
+        fn authority(&mut self) -> String {
+            text(&self.mode()["record"]["authority"]).to_owned()
+        }
+
+        fn approved(
+            &mut self,
+            method: &str,
+            p: &Value,
+        ) -> (serde_json::Map<String, Value>, String) {
+            approved(&self.home, &mut self.s.op, &self.s.op_id, method, p)
+        }
+
+        fn begin(&mut self, to: &str) -> (serde_json::Map<String, Value>, String) {
+            let now = self.mode();
+            let host = json!({"control_revision": 7, "worker_ref": "worker-1", "barrier": {
+                "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}});
+            let mut p = json!({"swarm_id": self.s.swarm, "operation_id": self.op("begin"),
+                "to": to, "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
-                "expected_placement_revision": now["record"]["placement_revision"],
                 "drain_timeout_ms": 1_000, "host": host});
             let more = if to == "native" {
                 json!({"native_mode": "off"})
@@ -1760,22 +1783,39 @@ mod tests {
                 let none = std::iter::empty::<(&str, _)>();
                 let none = swarm_kernel_proto::ext_paseo::switch::manifest_digest(none).unwrap();
                 json!({"expected_lineage_revision": now["lineage_revision"],
+                    "expected_placement_revision": now["record"]["placement_revision"],
                     "expected_driver_epoch": now["record"]["driver_epoch"],
                     "manifest_digest": none.as_str(), "manifest_count": 0,
                     "placement": {"project_ref": "p", "workspace_ref": "w"}, "import": [],
                     "parentless_generated": [],
                     "resulting_policy_digest": wire.digest().unwrap().as_str(),
-                    "confirmed_differences": [], "drivers": [driver_id],
+                    "confirmed_differences": [], "drivers": [self.s.driver_id],
                     "last_native_seq": 41})
             };
             p.as_object_mut()
                 .unwrap()
                 .extend(more.as_object().unwrap().clone());
-            approved(&home, op, &op_id, "paseo.swarm.mode.begin", &p)
-        };
-        let to_the_kernel = |op: &mut Client, n: u8| {
-            let (begun, shown) = begin(op, "kernel", n);
+            self.approved("paseo.swarm.mode.begin", &p)
+        }
+
+        fn commit(
+            &mut self,
+            begun: &serde_json::Map<String, Value>,
+            bindings: &Value,
+        ) -> serde_json::Map<String, Value> {
+            let mut p = json!({"operation_id": self.op("commit"),
+                "transition_id": begun["transition_id"]});
+            if !bindings.is_null() {
+                p["bindings"] = bindings.clone();
+            }
+            self.s.op.call("paseo.swarm.mode.commit", p).unwrap()
+        }
+
+        /// The new session of `alice`.
+        fn switch_to_kernel(&mut self) -> Value {
+            let (begun, shown) = self.begin("kernel");
             let shown = shown.replace("\n\u{21b3} ", "");
+            let driver_id = self.s.driver_id.clone();
             for told in ["native -> kernel", "\"alice\"", "\"bob\"", &driver_id] {
                 assert!(shown.contains(told), "{told}: {shown}");
             }
@@ -1784,82 +1824,42 @@ mod tests {
                 json!({"member_id": m, "driver_id": driver_id,
                     "binding": {"kind": "paseo", "agent_id": format!("ag-{m}")}})
             };
-            op.call(
-                "paseo.swarm.mode.commit",
-                json!({"operation_id": format!("commit-{n}"), "bindings": [bound("alice"), bound("bob")],
-                    "transition_id": begun["transition_id"]}),
-            )
-            .unwrap()["sessions"][0]["session"]
-                .clone()
-        };
-        let authority = |op: &mut Client| {
-            let r = op.call("paseo.swarm.mode.get", of.clone()).unwrap();
-            r["record"]["authority"].as_str().unwrap().to_owned()
-        };
-        assert_eq!(authority(&mut s.op), "native");
-        s.alice = to_the_kernel(&mut s.op, 1);
-        assert_eq!(authority(&mut s.op), "kernel");
-        s.drv = Client::connect_at(&home, "driver", &s.driver_token, "0.3").unwrap();
-        let attach = |drv: &mut Client, generation: u64| {
-            drv.call(
-                "driver.attach",
-                json!({"swarm_id": swarm, "worker_generation": generation,
-                    "binding_kinds": ["paseo"], "operation_id": format!("attach-{generation}")}),
-            )
-            .unwrap()
-        };
-        attach(&mut s.drv, 1);
-        let sent = send(&mut s, "m1");
-        assert_eq!(sent["message_id"]["origin_seq"], json!(42), "{sent:?}");
-        let lease = s.drv.call("driver.lease", json!({})).unwrap()["leases"][0].clone();
-        assert_eq!(lease["message"]["body"], json!(SECRET_BODY));
-        s.drv
-            .call(
-                "driver.report",
-                json!({"delivery_id": lease["delivery_id"], "lease_epoch": lease["lease_epoch"],
-                    "outcome": {"kind": "handed_off"}}),
-            )
-            .unwrap();
+            let done = self.commit(&begun, &json!([bound("alice"), bound("bob")]));
+            done["sessions"][0]["session"].clone()
+        }
 
-        // Back online.
-        let (begun, shown) = begin(&mut s.op, "native", 2);
-        assert!(shown.contains("sessions"), "{shown}");
-        std::thread::sleep(Duration::from_millis(1_100));
-        let back =
-            s.op.call(
-                "paseo.swarm.mode.commit",
-                json!({"operation_id": "commit-2", "transition_id": begun["transition_id"]}),
-            )
-            .unwrap();
-        assert!(back["handback_id"].is_string(), "{back:?}");
-        assert_eq!(authority(&mut s.op), "native");
+        fn attach(&mut self, generation: u64) {
+            let echo = ["ack", "lifecycle", "ext.paseo"];
+            let token = &self.s.driver_token;
+            let mut drv = Client::connect_with(&self.home, "driver", token, "0.3", &echo).unwrap();
+            let p = json!({"swarm_id": self.s.swarm, "worker_generation": generation,
+                "binding_kinds": ["paseo"], "operation_id": self.op("attach")});
+            drv.call("driver.attach", p).unwrap();
+            self.s.drv = drv;
+        }
 
-        // Again to the kernel, which is then killed.
-        let again = to_the_kernel(&mut s.op, 3);
-        assert_ne!(again, s.alice, "an epoch is never used twice");
-        kernel.signal("KILL");
-        assert!(!kernel.wait().0);
-        let path = |name: &str| home.root.join(name).to_str().unwrap().to_owned();
-        let (request, receipt) = (path("request.json"), path("receipt.json"));
-        let (ok, prepared) = home.cli(&[
-            "swarm",
-            "downgrade",
-            "prepare",
-            "--swarm",
-            &swarm,
-            "--native-mode",
-            "off",
-            "--operation-id",
-            "op-down",
-            "--out",
-            &request,
-        ]);
-        assert!(ok, "{prepared}");
-        {
+        /// SPEC §12.5: `prepare`, and then the command after its passphrase.
+        fn downgrade(&mut self) -> Value {
+            let path = |name: &str| self.home.root.join(name).to_str().unwrap().to_owned();
+            let (request, receipt) = (path("request.json"), path("receipt.json"));
+            let (ok, prepared) = self.home.cli(&[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                &self.s.swarm,
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "op-down",
+                "--out",
+                &request,
+            ]);
+            assert!(ok, "{prepared}");
             let bytes = std::fs::read(&request).unwrap();
             let request = swarm_kernel::downgrade::parse_request(&bytes).unwrap();
             let mut service = Service::new(
-                SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap(),
+                SqliteStore::open(&self.home.path, Arc::new(NoFaults)).unwrap(),
                 Arc::new(os::SystemClock::new()),
                 Arc::new(OsRandom),
                 Arc::new(NoFaults),
@@ -1875,13 +1875,113 @@ mod tests {
                 &mut |path, body| swarm_kernel::home::write_receipt_file(path, body).map(drop),
             )
             .unwrap();
+            let written: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+            assert!(written["receipt_id"].is_string(), "{written}");
+            assert_eq!(written["swarm_id"], json!(self.s.swarm));
+            written
         }
-        let written: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
-        assert!(written["receipt_id"].is_string(), "{written}");
-        assert_eq!(written["swarm_id"], json!(swarm));
-        let _kernel = home.serve();
-        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.3").unwrap();
-        assert_eq!(authority(&mut op), "native");
+    }
+
+    /// SPEC §14.9 and §12.5 with the real program and no other host: a registered Swarm goes to
+    /// the kernel, carries a message, goes back online, comes again and goes back offline with a
+    /// receipt. A human reads each approval.
+    #[test]
+    fn a_swarm_goes_to_the_kernel_and_back_in_both_ways() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let mut m = Moved::new(home);
+        assert_eq!(m.authority(), "native");
+        m.s.alice = m.switch_to_kernel();
+        assert_eq!(m.authority(), "kernel");
+        m.attach(1);
+        let s = &mut m.s;
+        let sent = send(s, "m1");
+        assert_eq!(sent["message_id"]["origin_seq"], json!(42), "{sent:?}");
+        let lease = s.drv.call("driver.lease", json!({})).unwrap()["leases"][0].clone();
+        assert_eq!(lease["message"]["body"], json!(SECRET_BODY));
+        s.drv
+            .call(
+                "driver.report",
+                json!({"delivery_id": lease["delivery_id"], "lease_epoch": lease["lease_epoch"],
+                    "outcome": {"kind": "handed_off"}}),
+            )
+            .unwrap();
+
+        // Back online.
+        let (begun, shown) = m.begin("native");
+        assert!(shown.contains("sessions"), "{shown}");
+        std::thread::sleep(Duration::from_millis(1_100));
+        let back = m.commit(&begun, &Value::Null);
+        assert!(back["handback_id"].is_string(), "{back:?}");
+        assert_eq!(m.authority(), "native");
+
+        // Again to the kernel, which is then killed.
+        let again = m.switch_to_kernel();
+        assert_ne!(again, m.s.alice, "an epoch is never used twice");
+        kernel.signal("KILL");
+        assert!(!kernel.wait().0);
+        m.downgrade();
+        let _kernel = m.home.serve();
+        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.3").unwrap();
+        assert_eq!(m.authority(), "native");
+    }
+
+    /// SPEC §12.4: a Restore that a human approved ends while a switch to `native` waits for its
+    /// call or drains, and raises the placement revision. The switch commits, and so does
+    /// `swarm downgrade` out of the open drain.
+    #[test]
+    fn a_restore_that_ends_in_the_drain_stops_no_way_back() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let mut m = Moved::new(home);
+        let placed = |m: &mut Moved| m.mode()["record"]["placement_revision"].as_u64().unwrap();
+        // The driver has the work of an approved Restore.
+        let restore = |m: &mut Moved, generation: u64| {
+            m.switch_to_kernel();
+            m.attach(generation);
+            let revision = m.mode()["policy_revision"].clone();
+            let key = m.op("restore");
+            let p = json!({"swarm_id": m.s.swarm, "expected_revision": revision,
+                "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy(), "plan": [],
+                "workspace": {"binding_kind": "paseo", "project_ref": "p", "replay_key": key},
+                "operation_id": key});
+            m.approved("policy.commit", &p);
+            let of = json!({"swarm_id": m.s.swarm});
+            let leased = m.s.drv.call("driver.intents", of).unwrap();
+            assert_eq!(leased["intents"][0]["kind"], "workspace", "{leased:?}");
+            leased["intents"][0].clone()
+        };
+        let report = |m: &mut Moved, i: &Value| {
+            let before = placed(m);
+            let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                "outcome": {"kind": "done",
+                    "placement": {"project_ref": "p", "workspace_ref": "restored"}}});
+            m.s.drv.call("driver.intent_report", p).unwrap();
+            assert_eq!(placed(m), before.checked_add(1).unwrap());
+        };
+
+        let i = restore(&mut m, 1);
+        let (begun, _) = m.begin("native");
+        report(&mut m, &i);
+        // The drain has nothing left, so the switch need not wait for its end.
+        m.commit(&begun, &Value::Null);
+        assert_eq!(m.authority(), "native");
+
+        let i = restore(&mut m, 2);
+        m.begin("native");
+        report(&mut m, &i);
+        let last = placed(&mut m);
+        assert_eq!(m.mode()["record"]["transition"]["phase"], "draining_out");
+        kernel.signal("KILL");
+        assert!(!kernel.wait().0);
+        let receipt = m.downgrade();
+        let _kernel = m.home.serve();
+        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.3").unwrap();
+        assert_eq!(m.authority(), "native");
+        assert_eq!(placed(&mut m), last);
+        let now = m.mode();
+        assert!(now["record"].get("transition").is_none(), "{now:?}");
+        assert_eq!(now["last_handback"]["handback_id"], receipt["receipt_id"]);
     }
 
     /// The echo `ext.paseo` decides for each role what a real connection may call, and the

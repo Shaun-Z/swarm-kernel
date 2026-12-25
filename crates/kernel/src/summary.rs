@@ -1595,10 +1595,10 @@ fn begin_lines<S: Store>(
     let mut expected = vec![
         format!("mode_revision {}", expected_mode_revision.get()),
         format!("policy_revision {}", expected_policy_revision.get()),
-        format!("placement_revision {}", expected_placement_revision.get()),
     ];
     // Only toward `kernel`.
     for (name, value) in [
+        ("placement_revision", expected_placement_revision),
         ("lineage_revision", expected_lineage_revision),
         ("driver_epoch", expected_driver_epoch),
     ] {
@@ -1655,7 +1655,8 @@ fn begin_lines<S: Store>(
         field(
             "last_native_seq",
             format!(
-                "{}; messages are numbered from there",
+                "{}; messages are numbered after it, or after the kernel's own last number when \
+                 that is higher",
                 number(last_native_seq)
             ),
         ),
@@ -1706,7 +1707,9 @@ fn begin_lines<S: Store>(
     lines.push(
         if several {
             "    Each of them may be given any member. Until the commit, whoever holds the \
-             operator's token chooses which driver gets which member, without another approval."
+             operator's token chooses which driver gets which member, without another approval. \
+             A member may also get none; an imported one then ends when its admission \
+             deadline passes."
         } else {
             "    No member gets a session with the commit."
         }
@@ -1715,8 +1718,9 @@ fn begin_lines<S: Store>(
     let window = store.open_window_of(&swarm).map_err(unreadable)?;
     lines.extend([
         field("open now", open_text(&open)),
-        "    Left from earlier, and it can change until the commit. The commit ends every \
-         session, intent and generated member of an earlier kernel period. A message ends when \
+        "    It can change until the commit. The commit ends every session, intent and generated \
+         member that is there before it, also a session that a driver bound on the native path. \
+         Only the sessions that the commit itself binds are open afterwards. A message ends when \
          its sender or recipient is no member afterwards, and is uncertain when a driver may \
          have delivered it; the kernel delivers the others."
             .to_owned(),
@@ -1741,8 +1745,10 @@ fn to_native_lines(open: &OpenNow) -> Lines {
         "    From the call on nothing new is admitted, and every pending proposal is superseded. \
          Drivers may finish what is open until the drain ends."
             .to_owned(),
-        "    Then a message that still waits expires, one that a driver may have delivered is \
-         uncertain, every open intent fails and every session ends."
+        "    Then a message that still waits expires, and one that a driver may have delivered is \
+         uncertain. An intent that waits for a driver fails, also when an earlier try may have \
+         run; one that a driver has is uncertain. What is uncertain already stays so. Every \
+         session ends."
             .to_owned(),
         "    The kernel sends nothing again. The native host takes over the members, the \
          generated ones too."
@@ -1806,12 +1812,12 @@ fn import_text<S: Store>(
 fn difference_text(d: ConfirmedDifference) -> &'static str {
     match d {
         ConfirmedDifference::MemberLevelLeaseAuthorization => {
-            "a waiting message that the native path drops, because its recipient was bound again \
-             or is not live, is delivered"
+            "a waiting message that the native path drops, because its sender or recipient was \
+             bound again or is not live, or the placement is missing, is delivered"
         }
         ConfirmedDifference::LabelRoutingRecovery => {
-            "a message to a member that lost its binding is refused, where the native path finds \
-             the member by its label"
+            "a message from a member that lost its binding is refused, and one to it waits for \
+             its next session, where the native path finds the member by its label"
         }
         ConfirmedDifference::ManualApprovalPending => {
             "a spawn that waits for a human on the native path is decided by the spawn_policy \

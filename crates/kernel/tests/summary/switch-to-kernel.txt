@@ -10,7 +10,7 @@ Approve this kernel request?
   manifest:       count 0 digest sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
     What is open on the native path. The host reports how each item ended; the kernel checks only that every item has a report.
   placement:      project_ref "p" workspace_ref "w"
-  last_native_seq: 41; messages are numbered from there
+  last_native_seq: 41; messages are numbered after it, or after the kernel's own last number when that is higher
   From the commit on the kernel enforces this policy:
   new policy:     sha256:cc5b7781d02742695f55f20cf6b948b546c36e18b41fd10ab672716edb8d9bfd
   policy format:  2
@@ -31,15 +31,15 @@ Approve this kernel request?
       open mail now: 2
   parentless_generated: 0
   confirmed_differences: 5
-    member_level_lease_authorization: a waiting message that the native path drops, because its recipient was bound again or is not live, is delivered
-    label_routing_recovery: a message to a member that lost its binding is refused, where the native path finds the member by its label
+    member_level_lease_authorization: a waiting message that the native path drops, because its sender or recipient was bound again or is not live, or the placement is missing, is delivered
+    label_routing_recovery: a message from a member that lost its binding is refused, and one to it waits for its next session, where the native path finds the member by its label
     manual_approval_pending: a spawn that waits for a human on the native path is decided by the spawn_policy above
     round_robin_order: waiting messages may be delivered in another order
     native_provider_block: the pool caps above decide when a message has to wait, and not the caps of the native path
   drivers:        2
     drv_0123456789ABCDEFGHJKMNPQRS
     drv_1123456789ABCDEFGHJKMNPQRS
-    Each of them may be given any member. Until the commit, whoever holds the operator's token chooses which driver gets which member, without another approval.
+    Each of them may be given any member. Until the commit, whoever holds the operator's token chooses which driver gets which member, without another approval. A member may also get none; an imported one then ends when its admission deadline passes.
   open now:       messages 3 intents 0 pending proposals 0 generated members 0 sessions 0
-    Left from earlier, and it can change until the commit. The commit ends every session, intent and generated member of an earlier kernel period. A message ends when its sender or recipient is no member afterwards, and is uncertain when a driver may have delivered it; the kernel delivers the others.
+    It can change until the commit. The commit ends every session, intent and generated member that is there before it, also a session that a driver bound on the native path. Only the sessions that the commit itself binds are open afterwards. A message ends when its sender or recipient is no member afterwards, and is uncertain when a driver may have delivered it; the kernel delivers the others.
   closes:         no shadow window

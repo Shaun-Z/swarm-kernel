@@ -439,7 +439,7 @@ mod tests {
                 ("open_now", 1),
                 ("open_window_of", 2),
                 ("paseo", 9),
-                ("placement", 14),
+                ("placement", 15),
                 ("placement_revision", 2),
                 ("project_ref", 14),
                 ("publication_digest", 3),

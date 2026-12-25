@@ -238,12 +238,14 @@ impl<S: Store> Service<S> {
         let expected = Revisions {
             mode: p.expected_mode_revision.get(),
             policy: p.expected_policy_revision.get(),
-            // Named only toward `kernel`: members and drivers change both while the Swarm is
-            // `kernel`, and an approval must not end with the next spawn.
+            // Named only toward `kernel`: members and drivers change them while the Swarm is
+            // `kernel`, and an approval must not end with the next spawn, attach or Restore.
             lineage: p
                 .expected_lineage_revision
                 .map_or(revisions.lineage, |r| r.get()),
-            placement: p.expected_placement_revision.get(),
+            placement: p
+                .expected_placement_revision
+                .map_or(revisions.placement, |r| r.get()),
         };
         let epoch = p
             .expected_driver_epoch

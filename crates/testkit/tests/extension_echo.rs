@@ -200,7 +200,6 @@ mod tests {
             "paseo.swarm.mode.begin" => json!({"swarm_id": swarm, "operation_id": "op-x",
                 "to": "native", "native_mode": "off", "expected_mode_revision": 0,
                 "expected_policy_revision": 1,
-                "expected_placement_revision": 0,
                 "drain_timeout_ms": 60_000, "host": {"control_revision": 1, "worker_ref": "w",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}}),
             "paseo.swarm.mode.settle" => json!({"transition_id": trn, "operation_id": "op-x",

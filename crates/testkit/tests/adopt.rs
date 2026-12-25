@@ -56,14 +56,15 @@ mod tests {
     fn begin(authority: &str) -> Value {
         let mut p = json!({"swarm_id": SWARM, "operation_id": "op-begin",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_placement_revision": 0, "drain_timeout_ms": DRAIN,
+            "drain_timeout_ms": DRAIN,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let more = if authority == "kernel" {
             json!({"to": "native", "native_mode": "off"})
         } else {
             let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
-            json!({"to": "kernel", "expected_lineage_revision": 0, "expected_driver_epoch": 0,
+            json!({"to": "kernel", "expected_lineage_revision": 0,
+                "expected_placement_revision": 0, "expected_driver_epoch": 0,
                 "manifest_digest":
                     manifest_digest(std::iter::empty()).unwrap().as_str(),
                 "manifest_count": 0,
@@ -955,6 +956,7 @@ mod tests {
             if fields.get("to") == Some(&json!("native")) {
                 // Members and drivers change both, so the request does not name them.
                 fields.remove("expected_lineage_revision");
+                fields.remove("expected_placement_revision");
                 fields.remove("expected_driver_epoch");
             }
             let issued = self.h.clock.wall();
