@@ -49,6 +49,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },
@@ -60,7 +63,7 @@
       {
         "name": "begin_native",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -85,7 +88,7 @@
       {
         "name": "handback_consume",
         "caller": "operator",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS",
@@ -96,7 +99,7 @@
       {
         "name": "manifest",
         "caller": "operator",
-        "method": "swarm.mode.manifest",
+        "method": "paseo.swarm.mode.manifest",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS"

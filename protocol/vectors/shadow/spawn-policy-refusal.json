@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer": {
@@ -21,6 +24,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },
@@ -81,7 +87,7 @@
       {
         "name": "open",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -101,7 +107,7 @@
       {
         "name": "bind",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -127,7 +133,7 @@
       {
         "name": "provider-denied",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -159,7 +165,7 @@
       {
         "name": "provider-missing",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -190,7 +196,7 @@
       {
         "name": "repeat-live",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [

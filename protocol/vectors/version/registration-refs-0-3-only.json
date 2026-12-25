@@ -53,6 +53,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -125,7 +128,7 @@
       {
         "name": "low",
         "version": "0.2",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-x",
@@ -139,7 +142,7 @@
       },
       {
         "name": "reg",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-x",
@@ -153,7 +156,7 @@
       },
       {
         "name": "hit",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-x",
@@ -167,7 +170,7 @@
       },
       {
         "name": "plain",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-y",
@@ -187,7 +190,7 @@
     "step_expectations": [
       {
         "name": "low",
-        "error_code": "invalid_params"
+        "error_code": "protocol_error"
       },
       {
         "name": "reg",

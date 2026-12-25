@@ -77,6 +77,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -204,11 +207,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
@@ -249,7 +252,7 @@
       {
         "name": "b",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -274,7 +277,7 @@
       {
         "name": "early",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c0",
           "use_results": {
@@ -290,7 +293,7 @@
       {
         "name": "c",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c",
           "use_results": {

@@ -87,11 +87,11 @@ mod tests {
                     "clock": {"now_utc_ms": 1_700_000_000_000_u64},
                     "policy": policy(),
                     "principals": {
-                        "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                        "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                         "driver": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS",
                             "scopes": [SWARM], "operator": OP, "capabilities": ["ack"]},
                         "observer": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
-                            "scopes": [SWARM], "operator": OP}},
+                            "scopes": [SWARM], "operator": OP, "capabilities": ["ext.paseo"]}},
                     "grants": []});
                 if authority == "kernel" {
                     fixture["authority"] = json!({SWARM: {"authority": "kernel",

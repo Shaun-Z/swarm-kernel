@@ -57,6 +57,9 @@
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS",
             "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "operator_b": {
@@ -64,6 +67,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver": {
@@ -111,10 +117,10 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.register",
+          "method": "paseo.swarm.register",
           "operation_id": "reg-1",
           "request": {
-            "method": "swarm.register",
+            "method": "paseo.swarm.register",
             "params": {
               "locator": "/p",
               "team_id": "team-x",
@@ -128,7 +134,7 @@
       {
         "name": "without",
         "caller": "operator",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-x",
@@ -138,7 +144,7 @@
       {
         "name": "with",
         "caller": "operator",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/p",
           "team_id": "team-x",
@@ -148,7 +154,7 @@
       {
         "name": "no_passphrase",
         "caller": "operator_b",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "/q",
           "team_id": "team-y",
@@ -180,14 +186,14 @@
     "operation_auth": [
       {
         "caller": "operator",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "operation_id": "reg-1",
         "auth_method": "token+passphrase",
         "grant_id": "grt_0101010101010101010101010101010101010101010101010101010101010101"
       },
       {
         "caller": "operator_b",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "operation_id": "reg-2",
         "auth_method": "token"
       }

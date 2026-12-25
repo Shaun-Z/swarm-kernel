@@ -174,7 +174,7 @@
         "name": "mode_get_0_2",
         "connection": "c",
         "version": "0.2",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }

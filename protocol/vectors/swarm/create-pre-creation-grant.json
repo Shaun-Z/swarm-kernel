@@ -14,7 +14,10 @@
         "operator_a": {
           "kind": "operator",
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
-          "scopes": []
+          "scopes": [],
+          "capabilities": [
+            "ext.paseo"
+          ]
         }
       },
       "passphrases": [
@@ -72,10 +75,10 @@
         {
           "kind": "operation",
           "operator": "operator_a",
-          "method": "swarm.register",
+          "method": "paseo.swarm.register",
           "operation_id": "op-reg",
           "request": {
-            "method": "swarm.register",
+            "method": "paseo.swarm.register",
             "params": {
               "locator": "loc-reg",
               "team_id": "team-reg",
@@ -289,7 +292,7 @@
       {
         "name": "register_wrong_method",
         "caller": "operator_a",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "loc-reg2",
           "team_id": "team-reg2",

@@ -1,13 +1,13 @@
 //! Independent security verification tests for P3-36 (message numbers across a switch;
 //! SPEC §14.9, §14.10; plan `P3-36-plan.md`):
-//! 1. Idempotent `swarm.mode.commit` replay after messages advanced the counter.
+//! 1. Idempotent `paseo.swarm.mode.commit` replay after messages advanced the counter.
 //! 2. Exact `2^40` hand-off -> message `2^40 + 1` -> hand-back -> refusal above `2^40`.
 //! 3. Non-zero `last_origin_seq` in `offline_downgrade`, replay, and pre-P3-36 conflict.
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_proto::authority::{MAX_LAST_NATIVE_SEQ, manifest_digest};
+    use swarm_kernel_proto::ext_paseo::switch::{MAX_LAST_NATIVE_SEQ, manifest_digest};
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{NODE, SWARM};
@@ -67,9 +67,9 @@ mod tests {
             begins
                 .iter()
                 .map(|p| {
-                    json!({"operator": "operator", "kind": "operation", "method": "swarm.mode.begin",
+                    json!({"operator": "operator", "kind": "operation", "method": "paseo.swarm.mode.begin",
                         "operation_id": p["operation_id"].clone(), "swarm_id": SWARM,
-                        "request": {"method": "swarm.mode.begin", "params": p}})
+                        "request": {"method": "paseo.swarm.mode.begin", "params": p}})
                 })
                 .collect::<Vec<_>>()
         )
@@ -80,7 +80,7 @@ mod tests {
             "policy": policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 0}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
@@ -106,7 +106,7 @@ mod tests {
             let bound = |m: &str| json!({"member_id": m, "driver_id": DRV, "binding": {"kind": "paseo", "agent_id": m}});
             p["bindings"] = json!([bound("lead"), bound("alice")]);
         }
-        step(name, "swarm.mode.commit", p)
+        step(name, "paseo.swarm.mode.commit", p)
     }
 
     fn attach(mode: u64) -> Value {
@@ -145,7 +145,11 @@ mod tests {
         run(
             f,
             json!([
-                step("b", "swarm.mode.begin", to_kernel("op-b", 41, [0, 1, 0, 0])),
+                step(
+                    "b",
+                    "paseo.swarm.mode.begin",
+                    to_kernel("op-b", 41, [0, 1, 0, 0])
+                ),
                 commit("c1", "op-c", "b", true),
                 attach(1),
                 send("m1", "c1"),
@@ -179,25 +183,25 @@ mod tests {
         run(
             f,
             json!([
-                step("b1", "swarm.mode.begin", to_kernel("op-b1", max, [0, 1, 0, 0])),
+                step("b1", "paseo.swarm.mode.begin", to_kernel("op-b1", max, [0, 1, 0, 0])),
                 commit("c1", "op-c1", "b1", true),
                 attach(1),
                 send("m1", "c1"),
-                step("n1", "swarm.mode.begin", to_native("op-n1", [1, 2, 1, 2])),
+                step("n1", "paseo.swarm.mode.begin", to_native("op-n1", [1, 2, 1, 2])),
                 {"name": "tick", "tick": true, "advance_ms": DRAIN},
                 commit("o1", "op-o1", "n1", false),
                 step(
                     "hdr",
-                    "swarm.handback.get",
+                    "paseo.swarm.handback.get",
                     json!({"swarm_id": SWARM, "part": "header",
                         "use_results": {"handback_id": "o1.handback_id"}})
                 ),
                 step(
                     "too_high",
-                    "swarm.mode.begin",
+                    "paseo.swarm.mode.begin",
                     to_kernel("op-b_high", max + 1, [2, 2, 1, 3])
                 ),
-                step("b2", "swarm.mode.begin", to_kernel("op-b2", 0, [2, 2, 1, 3])),
+                step("b2", "paseo.swarm.mode.begin", to_kernel("op-b2", 0, [2, 2, 1, 3])),
                 commit("c2", "op-c2", "b2", true),
                 attach(3),
                 send("m2", "c2")
@@ -223,7 +227,7 @@ mod tests {
         run(
             f,
             json!([
-                step("b", "swarm.mode.begin", to_kernel("op-b", 12, [0, 1, 0, 0])),
+                step("b", "paseo.swarm.mode.begin", to_kernel("op-b", 12, [0, 1, 0, 0])),
                 commit("c", "op-c", "b", true),
                 attach(1),
                 send("m1", "c"),
@@ -231,7 +235,7 @@ mod tests {
                 {"name": "off1", "offline_downgrade": {"operator": "operator", "params": off_params}},
                 {"name": "off2", "offline_downgrade": {"operator": "operator", "params": off_params}},
                 {"name": "old", "forget_message_numbers": true},
-                step("mode", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("mode", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                 {"name": "off_old", "offline_downgrade": {"operator": "operator", "params": off_params}}
             ]),
             json!({

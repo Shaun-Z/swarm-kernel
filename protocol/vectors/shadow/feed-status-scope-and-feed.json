@@ -14,6 +14,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -29,6 +32,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -103,7 +109,7 @@
       {
         "name": "open_open-scoped",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -127,7 +133,7 @@
       {
         "name": "windows_scope",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -135,7 +141,7 @@
       {
         "name": "feed_match",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -167,7 +173,7 @@
       {
         "name": "feed_scope_mismatch",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -199,7 +205,7 @@
       {
         "name": "feed_missing_refs",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -228,7 +234,7 @@
       {
         "name": "feed_unknown_member",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -260,7 +266,7 @@
       {
         "name": "reconnect_workspace",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -295,7 +301,7 @@
       {
         "name": "feed_scope_changed",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -326,7 +332,7 @@
       {
         "name": "open_open-scoped-2",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -350,7 +356,7 @@
       {
         "name": "reconnect_member",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -385,7 +391,7 @@
       {
         "name": "feed_after_member_reconnect",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -416,7 +422,7 @@
       {
         "name": "open_open-unscoped",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -436,7 +442,7 @@
       {
         "name": "feed_missing_baseline",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -502,7 +508,8 @@
               "scope": {
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref"
-              }
+              },
+              "auth_method": "token"
             }
           ]
         }

@@ -111,7 +111,7 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.register",
+          "method": "paseo.swarm.register",
           "operation_id": "res-1",
           "request": {
             "method": "delivery.resolve",

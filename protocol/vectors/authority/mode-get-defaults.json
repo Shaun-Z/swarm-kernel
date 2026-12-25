@@ -53,6 +53,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -62,7 +65,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         },
         "driver_b": {
@@ -124,7 +128,7 @@
     "steps": [
       {
         "name": "get",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -132,14 +136,14 @@
       {
         "name": "get_driver",
         "caller": "driver_a",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
       },
       {
         "name": "unknown",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
         }

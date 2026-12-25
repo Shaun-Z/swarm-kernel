@@ -14,6 +14,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -29,6 +32,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -125,7 +131,7 @@
       {
         "name": "drain_running_at_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -221,7 +227,7 @@
       {
         "name": "drain_initializing_at_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -317,7 +323,7 @@
       {
         "name": "drain_awaiting_at_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -413,7 +419,7 @@
       {
         "name": "drain_sending_retry",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -509,7 +515,7 @@
       {
         "name": "drain_ordinal_over_observed_at",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -621,7 +627,7 @@
       {
         "name": "drain_stale_agent_at_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -717,7 +723,7 @@
       {
         "name": "drain_running_after_blocked",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -813,7 +819,7 @@
       {
         "name": "drain_idle_after_blocked",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [

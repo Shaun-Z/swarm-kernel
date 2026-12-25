@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -28,6 +31,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -36,6 +42,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver": {
@@ -142,7 +151,7 @@
       {
         "name": "gap_recorded",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-1",
@@ -155,7 +164,7 @@
       {
         "name": "gap_duplicate_same_content",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-1",
@@ -168,7 +177,7 @@
       {
         "name": "gap_conflict_different_content",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-1",
@@ -181,7 +190,7 @@
       {
         "name": "gap_count_zero_allowed",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-2",
@@ -194,7 +203,7 @@
       {
         "name": "gap_unknown_window",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_6123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-3",
@@ -207,7 +216,7 @@
       {
         "name": "gap_other_observer",
         "caller": "observer2",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-4",
@@ -220,7 +229,7 @@
       {
         "name": "gap_queue_share_exhausted",
         "caller": "observer",
-        "method": "shadow.gap",
+        "method": "paseo.shadow.gap",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "gap_id": "gap-5",
@@ -236,7 +245,7 @@
       {
         "name": "report_lists_gap_sources",
         "caller": "operator",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS"

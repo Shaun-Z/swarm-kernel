@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -28,6 +31,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -124,7 +130,7 @@
       {
         "name": "allow_gets_first_simulated_seq",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -186,7 +192,7 @@
       {
         "name": "allow_gets_second_simulated_seq",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -232,7 +238,7 @@
       {
         "name": "open_second_window",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -252,7 +258,7 @@
       {
         "name": "new_window_resets_simulated_seq",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -314,7 +320,7 @@
       {
         "name": "alias_reused_mismatch",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -346,7 +352,7 @@
       {
         "name": "alias_reused_second_use",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -378,7 +384,7 @@
       {
         "name": "alias_not_monotone_mismatch",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -410,7 +416,7 @@
       {
         "name": "stages_show_separate_namespace",
         "caller": "operator",
-        "method": "shadow.stages",
+        "method": "paseo.shadow.stages",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",

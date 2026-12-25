@@ -14,6 +14,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -29,6 +32,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -101,9 +107,9 @@
     },
     "cases": [
       {
-        "name": "observer_auth_0_2",
+        "name": "observer_auth_0_3",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "preauth",
         "auth_result": {
           "principal": {
@@ -122,9 +128,9 @@
       {
         "name": "observer_calls_shadow_window_open",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "service",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "expected": {
           "error_code": "forbidden"
         }
@@ -132,9 +138,9 @@
       {
         "name": "observer_calls_shadow_report",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "service",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "expected": {
           "error_code": "forbidden"
         }
@@ -142,7 +148,7 @@
       {
         "name": "observer_calls_message_send",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "service",
         "method": "message.send",
         "expected": {
@@ -152,7 +158,7 @@
       {
         "name": "observer_calls_driver_report",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "service",
         "method": "driver.report",
         "expected": {
@@ -162,7 +168,7 @@
       {
         "name": "fifth_observer_connection_closed_busy",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "transport",
         "authenticated_connections": 4,
         "expected": {
@@ -183,9 +189,9 @@
       {
         "name": "observer_never_sees_classification",
         "role": "observer",
-        "version": "0.2",
+        "version": "0.3",
         "requires": "service",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "expected": {
           "result_fields_only": [
             "observation_id",

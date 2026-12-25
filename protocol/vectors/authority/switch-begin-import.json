@@ -71,6 +71,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -113,11 +116,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-native",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-native",
@@ -146,7 +149,7 @@
       {
         "name": "n",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-native",

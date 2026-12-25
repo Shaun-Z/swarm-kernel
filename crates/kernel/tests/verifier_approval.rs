@@ -132,9 +132,9 @@ mod tests {
                 "clock": {"now_utc_ms": NOW},
                 "policy": policy(&["lead", "alice", "bob"], &["codex"]),
                 "principals": {
-                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, NATIVE]},
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, NATIVE], "capabilities": ["ext.paseo"]},
                     "observer": {"kind": "observer", "id": OBS, "scopes": [NATIVE],
-                        "operator": OP},
+                        "operator": OP, "capabilities": ["ext.paseo"]},
                     "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                         "capabilities": ["ack", "lifecycle"]}},
                 "authority": {SWARM: authority,
@@ -575,7 +575,7 @@ mod tests {
                     "members_sandboxed": true},
                 "scope": {"project_ref": "project-1", "workspace_ref": "workspace-1"},
                 "observed_from": NOW - 5});
-            self.gated("shadow.window.open", &p).unwrap()["window_id"].clone()
+            self.gated("paseo.shadow.window.open", &p).unwrap()["window_id"].clone()
         }
 
         fn send(&mut self, to: &str, key: &str) -> String {
@@ -1083,7 +1083,7 @@ mod tests {
             rows.iter().map(name).collect()
         };
         let mut tried = 0;
-        for method in ["member.approve", "placement.change"] {
+        for method in ["member.approve", "paseo.placement.change"] {
             let mut plain = None;
             for text in ["plain".to_owned()].into_iter().chain(hostile()) {
                 let mut w = World::new();
@@ -1325,7 +1325,7 @@ mod tests {
         vec![
             ("member.approve", asked),
             (
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 json!({"swarm_id": NATIVE, "observer": OBS, "operation_id": "o-1",
                 "policy_revision": 1, "control_revision": 4, "mode_revision": 0,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -1333,15 +1333,15 @@ mod tests {
                 "scope": refs, "observed_from": NOW - 5}),
             ),
             (
-                "shadow.window.close",
+                "paseo.shadow.window.close",
                 json!({"window_id": open, "operation_id": "o-1", "reason": "enough seen"}),
             ),
             (
-                "shadow.window.discard",
+                "paseo.shadow.window.discard",
                 json!({"window_id": closed, "operation_id": "o-1"}),
             ),
             (
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 json!({"swarm_id": NATIVE, "operation_id": "o-1", "to": "kernel",
                 "expected_mode_revision": 0, "expected_policy_revision": 1,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
@@ -1363,13 +1363,13 @@ mod tests {
                 "plan": [entry("create", "new", "r-3", None), entry("create", "bob", "r-6", None)]}),
             ),
             (
-                "swarm.register",
+                "paseo.swarm.register",
                 json!({"locator": "/work/place", "team_id": "team-1",
                 "operation_id": "o-1", "registration": {"project_ref": "project-1",
                     "workspace_ref": "workspace-1", "team_title": "A title"}}),
             ),
             (
-                "placement.change",
+                "paseo.placement.change",
                 json!({"swarm_id": SWARM, "expected_placement_revision": 0,
                 "placement": refs, "operation_id": "o-1",
                 "rebind": [{"member_id": "alice", "expected_session": session,
@@ -1418,7 +1418,7 @@ mod tests {
             let mut all = Vec::new();
             places(p, "", &mut all);
             // Of these it says itself that it does not show the entries (H1-6), and how many.
-            if *method == "swarm.mode.begin" {
+            if *method == "paseo.swarm.mode.begin" {
                 let mut lists = BTreeMap::from([("confirmed_differences", 0)]);
                 lists.extend([("import", 2), ("parentless_generated", 1), ("drivers", 1)]);
                 for (list, n) in lists {
@@ -1554,8 +1554,8 @@ mod tests {
         };
         let host: Both = |p| p["trust"]["host"] = json!("isolated");
         for (method, both, at) in [
-            ("swarm.mode.begin", back, "/to"),
-            ("shadow.window.open", host, "/trust/host"),
+            ("paseo.swarm.mode.begin", back, "/to"),
+            ("paseo.shadow.window.open", host, "/trust/host"),
         ] {
             let p = &requests.iter().find(|(m, _)| *m == method).unwrap().1;
             let mut q = p.clone();
@@ -1916,7 +1916,7 @@ mod tests {
             "operation_id": w.op(), "credential": {}});
         w.approved("session.open", &open);
         let of = w.h.facts_digest(
-            "swarm.register",
+            "paseo.swarm.register",
             &json!({"locator": "l", "team_id": "t", "operation_id": "o"}),
         );
         let of = of.map(|b| format!("{b:02x}")).concat();
@@ -2232,7 +2232,7 @@ mod tests {
             "clock": {"now_utc_ms": NOW},
             "policy": policy(&ALL, &["codex"]),
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "authority": {SWARM: {"authority": "native", "native_mode": "off",
@@ -2341,7 +2341,7 @@ mod tests {
                 let alice = w.session("alice").unwrap();
                 let refs = json!({"project_ref": "p", "workspace_ref": "w"});
                 (
-                    "placement.change",
+                    "paseo.placement.change",
                     json!({"swarm_id": SWARM, "expected_placement_revision": 0,
                         "placement": refs, "operation_id": "o-1",
                         "rebind": [{"member_id": "alice", "expected_session": alice,
@@ -2359,11 +2359,11 @@ mod tests {
                 )
             }),
             ("member.approve", |w| of(w, "member.approve")),
-            ("window.open", |w| of(w, "shadow.window.open")),
-            ("window.close", |w| of(w, "shadow.window.close")),
-            ("window.discard", |w| of(w, "shadow.window.discard")),
+            ("window.open", |w| of(w, "paseo.shadow.window.open")),
+            ("window.close", |w| of(w, "paseo.shadow.window.close")),
+            ("window.discard", |w| of(w, "paseo.shadow.window.discard")),
             ("create", |w| of(w, "swarm.create")),
-            ("register", |w| of(w, "swarm.register")),
+            ("register", |w| of(w, "paseo.swarm.register")),
             ("retry", |w| of(w, "intent.resolve")),
             ("delivery", |w| of(w, "delivery.resolve")),
             ("adopt and remove", |w| {
@@ -2463,7 +2463,11 @@ mod tests {
         for (name, work, want) in cases {
             let mut w = World::on(&json!({"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}));
-            let now = w.done("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let now = w.done(
+                "operator",
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
             let p = json!({"swarm_id": SWARM, "operation_id": "o-1", "to": "native",
                 "native_mode": "off", "drain_timeout_ms": 60_000,
                 "expected_mode_revision": now["record"]["mode_revision"],
@@ -2473,9 +2477,9 @@ mod tests {
                 "expected_driver_epoch": now["record"]["driver_epoch"],
                 "host": {"control_revision": 1, "worker_ref": "worker-1",
                     "barrier": {"closed_at_ms": 5, "workers_quiesced": true}}});
-            w.approved("swarm.mode.begin", &p);
+            w.approved("paseo.swarm.mode.begin", &p);
             work(&mut w);
-            let got = w.call("operator", "swarm.mode.begin", &p).map(drop);
+            let got = w.call("operator", "paseo.swarm.mode.begin", &p).map(drop);
             assert_eq!(got, want.map_err(str::to_owned), "{name}");
             assert_eq!(w.grants(), "0", "{name}");
         }

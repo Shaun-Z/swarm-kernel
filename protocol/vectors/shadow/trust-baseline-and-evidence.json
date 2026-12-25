@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -170,7 +173,7 @@
       {
         "name": "report_trusted_window",
         "caller": "operator",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
@@ -179,7 +182,7 @@
       {
         "name": "report_control_rollback",
         "caller": "operator",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS"
@@ -188,7 +191,7 @@
       {
         "name": "report_untrusted_baseline",
         "caller": "operator",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS"
@@ -197,7 +200,7 @@
       {
         "name": "open_with_free_text_trust",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -218,7 +221,7 @@
       {
         "name": "list_reports_all_states",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }

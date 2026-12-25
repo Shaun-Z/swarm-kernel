@@ -40,15 +40,15 @@ mod tests {
             let mut h = H::from_fixture(&json!({
                 "policy": policy, "policy_revision": 1,
                 "principals": {
-                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                    "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]}},
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                    "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
                 "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}}))
             .unwrap();
             let p = json!({"swarm_id": SWARM, "observer": OBS, "operation_id": "w",
                 "policy_revision": 1, "control_revision": 1, "mode_revision": 1,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                     "members_sandboxed": true}});
-            let window = ok(&call(&mut h, "operator", "shadow.window.open", &p));
+            let window = ok(&call(&mut h, "operator", "paseo.shadow.window.open", &p));
             let stage = |ordinal: u64, stage: &str, outcome: &str, data: Value| {
                 json!({"window_id": window["window_id"], "observations": [{
                     "observation_id": format!("o-{ordinal}"), "observed_at": NOW,
@@ -63,7 +63,7 @@ mod tests {
                 stage(1, "expiry", "uncertain", expiry),
                 stage(2, "outcome", "uncertain", outcome),
             ] {
-                let r = call(&mut h, "observer", "shadow.submit", &p);
+                let r = call(&mut h, "observer", "paseo.shadow.submit", &p);
                 assert_eq!(r.code(), None, "deadline {deadline}: {p}");
                 let r = ok(&r);
                 assert_eq!(r["results"][0]["status"], "recorded", "{deadline}: {r}");

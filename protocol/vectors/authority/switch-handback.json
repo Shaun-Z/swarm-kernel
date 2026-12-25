@@ -287,6 +287,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -294,6 +297,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "stranger": {
@@ -301,6 +307,9 @@
           "id": "op_2123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -444,11 +453,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
@@ -489,7 +498,7 @@
       {
         "name": "b",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -519,7 +528,7 @@
       {
         "name": "c",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c",
           "use_results": {
@@ -530,7 +539,7 @@
       {
         "name": "header",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "header",
@@ -542,7 +551,7 @@
       {
         "name": "policy_before",
         "caller": "other",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "policy",
@@ -554,7 +563,7 @@
       {
         "name": "lineage",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "lineage",
@@ -566,7 +575,7 @@
       {
         "name": "intents",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "intents",
@@ -578,7 +587,7 @@
       {
         "name": "deliveries",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "deliveries",
@@ -590,7 +599,7 @@
       {
         "name": "stranger",
         "caller": "stranger",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "header",
@@ -600,7 +609,7 @@
       {
         "name": "unknown",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "header",
@@ -610,7 +619,7 @@
       {
         "name": "consume",
         "caller": "other",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "consumer_operation_id": "op-consume-1",
@@ -623,7 +632,7 @@
       {
         "name": "consume_replay",
         "caller": "other",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "consumer_operation_id": "op-consume-1",
@@ -636,7 +645,7 @@
       {
         "name": "consume_other",
         "caller": "operator",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "consumer_operation_id": "op-consume-2",
@@ -649,7 +658,7 @@
       {
         "name": "header_after",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "header",
@@ -666,7 +675,7 @@
       {
         "name": "policy",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "policy",
@@ -678,7 +687,7 @@
       {
         "name": "header_restarted",
         "caller": "operator",
-        "method": "swarm.handback.get",
+        "method": "paseo.swarm.handback.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "part": "header",

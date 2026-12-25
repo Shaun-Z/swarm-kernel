@@ -8,11 +8,11 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
-    use swarm_kernel_core::authority::SettlementKind;
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::OfflineRequest;
@@ -134,7 +134,7 @@ mod tests {
                 "authority": {SWARM: authority,
                     OTHER: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
                 "principals": {
-                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER]},
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER], "capabilities": ["ext.paseo"]},
                     "a": driver(A), "b": driver(B)},
                 "passphrases": ["operator"],
                 "sessions": seeded});
@@ -625,7 +625,11 @@ mod tests {
         }
 
         fn switch_params(&mut self, more: &Value) -> Value {
-            let now = self.done("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let now = self.done(
+                "operator",
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
             let mut p = json!({"swarm_id": SWARM, "operation_id": self.op(),
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
@@ -640,7 +644,7 @@ mod tests {
         fn begin_hand_back(&mut self) -> Value {
             let p = self.switch_params(&json!({"to": "native", "native_mode": "off",
                 "drain_timeout_ms": 60_000, "host": host()}));
-            let t = self.gated("swarm.mode.begin", &p).unwrap();
+            let t = self.gated("paseo.swarm.mode.begin", &p).unwrap();
             json!({"operation_id": self.op(), "transition_id": t["transition_id"]})
         }
 
@@ -707,7 +711,7 @@ mod tests {
                 "resulting_policy_digest": resulting.digest().unwrap().as_str(),
                 "confirmed_differences": [], "drivers": [A, B], "last_native_seq": 0,
                 "drain_timeout_ms": 60_000, "host": host()}));
-            let t = self.gated("swarm.mode.begin", &p).unwrap();
+            let t = self.gated("paseo.swarm.mode.begin", &p).unwrap();
             let bindings: Vec<Value> = kept
                 .iter()
                 .chain(&ids)
@@ -789,7 +793,7 @@ mod tests {
                 'b' => {
                     let p = self.begin_hand_back();
                     self.h.clock.advance(60_000);
-                    let r = self.done("operator", "swarm.mode.commit", &p);
+                    let r = self.done("operator", "paseo.swarm.mode.commit", &p);
                     self.changed();
                     self.kernel = false;
                     self.record(&r["handback_id"]);
@@ -810,7 +814,7 @@ mod tests {
                 }
                 'n' | 'i' | 'k' => {
                     let p = self.begin_take_over(step != 'n', step == 'k');
-                    let r = self.done("operator", "swarm.mode.commit", &p);
+                    let r = self.done("operator", "paseo.swarm.mode.commit", &p);
                     self.taken_over(&p, &r);
                     true
                 }
@@ -836,7 +840,7 @@ mod tests {
         fn record(&mut self, id: &Value) {
             for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                 let p = json!({"swarm_id": SWARM, "handback_id": id, "part": part});
-                let r = self.call_at("0.3", "operator", "swarm.handback.get", &p);
+                let r = self.call_at("0.3", "operator", "paseo.swarm.handback.get", &p);
                 let r = r.unwrap_or_else(|e| panic!("{}: {part} {e:?}", self.what));
                 for d in r["deliveries"].as_array().into_iter().flatten() {
                     let reason = d["reason"].as_str().unwrap_or("switch_abandoned");
@@ -1215,7 +1219,7 @@ mod tests {
         fn finish(&mut self, last: &Last) -> Result<Value, String> {
             match last {
                 // As the plugin's 0.3 client asks for it.
-                Last::Commit(p) => (self.call_at("0.3", "operator", "swarm.mode.commit", p))
+                Last::Commit(p) => (self.call_at("0.3", "operator", "paseo.swarm.mode.commit", p))
                     .map_err(|(code, reason)| format!("{code} {reason}")),
                 Last::Offline(r) => match self.h.service.offline_downgrade(r, 1) {
                     Ok(r) => Ok(serde_json::to_value(&r).unwrap()),
@@ -1266,7 +1270,7 @@ mod tests {
             };
             assert_eq!(state(&w), first, "{how}: begin");
             if how == 'b' {
-                let r = w.call("operator", "swarm.mode.commit", &p);
+                let r = w.call("operator", "paseo.swarm.mode.commit", &p);
                 let no = ("conflict".to_owned(), "drain_pending".to_owned());
                 assert_eq!(r.err(), Some(no));
             } else {
@@ -1274,13 +1278,13 @@ mod tests {
                 let ghost = json!({"member_id": "ghost", "driver_id": A,
                     "binding": binding("ghost")});
                 bad["bindings"].as_array_mut().unwrap().push(ghost);
-                let r = w.call("operator", "swarm.mode.commit", &bad);
+                let r = w.call("operator", "paseo.swarm.mode.commit", &bad);
                 assert!(r.is_err(), "{how}: {r:?}");
             }
             assert_eq!(state(&w), first, "{how}: refused commit");
             let abort = json!({"transition_id": p["transition_id"], "operation_id": "abort",
                 "reason": "test"});
-            w.done("operator", "swarm.mode.abort", &abort);
+            w.done("operator", "paseo.swarm.mode.abort", &abort);
             assert_eq!(state(&w), first, "{how}: abort");
             w.check();
             w = w.restart();
@@ -1592,7 +1596,11 @@ mod tests {
         if !leave.is_empty() && (how != 'o' || late == 2) {
             // The end past the row has marked the Swarm: the online hand-back is refused, and
             // so is everything else until the repair and a start.
-            let r = w.call("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let r = w.call(
+                "operator",
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
             assert_eq!(r.unwrap_err().0, "corrupt_store", "{}", w.what);
             return false;
         }

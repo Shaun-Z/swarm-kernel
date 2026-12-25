@@ -10,16 +10,16 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::SettlementKind;
     use swarm_kernel_core::credential::{
         Credential, CredentialState, CredentialStore, NewCredential,
     };
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::ids::{Epoch, SwarmId};
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::lifecycle::proposal_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -91,11 +91,11 @@ mod tests {
                 "members": members,
                 "concurrency": {"per_provider": {"codex": 9}, "expiry_minutes": 30}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [BAD, GOOD]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [BAD, GOOD], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [BAD, GOOD], "operator": OP,
-                    "capabilities": ["ack", "lifecycle", "availability"]},
+                    "capabilities": ["ack", "lifecycle", "availability", "ext.paseo"]},
                 "observer": {"kind": "observer", "id": WATCHER, "scopes": [BAD, GOOD],
-                    "operator": OP}},
+                    "operator": OP, "capabilities": ["ext.paseo"]}},
             "authority": {
                 BAD: {"authority": "kernel", "native_mode": "off", "mode_revision": 1},
                 GOOD: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
@@ -761,7 +761,7 @@ mod tests {
         for (who, method, p) in [
             ("operator", "swarm.status", json!({"swarm_id": BAD})),
             ("operator", "message.list", json!({"swarm_id": BAD})),
-            ("operator", "swarm.mode.get", json!({"swarm_id": BAD})),
+            ("operator", "paseo.swarm.mode.get", json!({"swarm_id": BAD})),
             ("driver", "driver.intents", json!({"swarm_id": BAD})),
         ] {
             let r = call(h, who, method, &p);
@@ -1110,22 +1110,22 @@ mod tests {
         let mut h = marked().restart().unwrap();
         assert_eq!(h.service.take_notes().len(), 1);
         assert_eq!(
-            call(&mut h, "operator", "swarm.mode.get", &status).code(),
+            call(&mut h, "operator", "paseo.swarm.mode.get", &status).code(),
             Some("corrupt_store")
         );
         let repair = format!("UPDATE intents SET kind = 'reset' WHERE swarm_id = '{BAD}'");
         raw(&h).execute(&repair, []).unwrap();
         let mut h = h.restart().unwrap();
         h.tick().unwrap();
-        ok(&call(&mut h, "operator", "swarm.mode.get", &status));
+        ok(&call(&mut h, "operator", "paseo.swarm.mode.get", &status));
 
         let sql = format!("UPDATE messages SET content = x'7b' WHERE swarm = '{BAD}'");
         raw(&h).execute(&sql, []).unwrap();
         let list = json!({"swarm_id": BAD});
         for _ in 0..2 {
             h = h.restart().unwrap();
-            ok(&call(&mut h, "operator", "swarm.mode.get", &status));
-            for (method, p) in [("message.list", &list), ("swarm.mode.get", &status)] {
+            ok(&call(&mut h, "operator", "paseo.swarm.mode.get", &status));
+            for (method, p) in [("message.list", &list), ("paseo.swarm.mode.get", &status)] {
                 let r = call(&mut h, "operator", method, p);
                 assert_eq!(r.code(), Some("corrupt_store"), "{method}");
             }
@@ -1604,7 +1604,11 @@ mod tests {
             ("operator", "lineage.get", json!({"swarm_id": swarm})),
             ("operator", "intent.list", json!({"swarm_id": swarm})),
             ("operator", "member.proposals", json!({"swarm_id": swarm})),
-            ("operator", "swarm.mode.get", json!({"swarm_id": swarm})),
+            (
+                "operator",
+                "paseo.swarm.mode.get",
+                json!({"swarm_id": swarm}),
+            ),
             ("driver", "driver.intents", json!({"swarm_id": swarm})),
             (
                 "driver",
@@ -1772,14 +1776,14 @@ mod tests {
         part(3);
     }
 
-    /// The Swarms after `swarm.mode.begin` of `BAD`, which its operator confirmed.
+    /// The Swarms after `paseo.swarm.mode.begin` of `BAD`, which its operator confirmed.
     fn begun(to: &Value, prepare: &str) -> H {
         let mut h = harness();
         raw(&h).execute_batch(prepare).unwrap();
         let r = call(
             &mut h,
             "operator",
-            "swarm.mode.get",
+            "paseo.swarm.mode.get",
             &json!({"swarm_id": BAD}),
         );
         let now = ok(&r);
@@ -1796,24 +1800,24 @@ mod tests {
         fields.extend(to.as_object().unwrap().clone());
         // What `operator approve` stores.
         let params = p.as_object().unwrap();
-        let digest = request_digest_bytes("swarm.mode.begin", params).unwrap();
+        let digest = request_digest_bytes("paseo.swarm.mode.begin", params).unwrap();
         let grant = Grant {
             grant_id: GrantId::from_bytes([1; 32]),
             principal: OP.parse().unwrap(),
             node: h.node,
             instance: h.service.config().kernel_instance.unwrap(),
             kind: GrantKind::Operation,
-            method: "swarm.mode.begin".into(),
+            method: "paseo.swarm.mode.begin".into(),
             swarm: Some(h.swarm),
             operation_id: Some("op-begin".parse().unwrap()),
             request_digest: Some(digest),
-            facts_digest: Some(h.facts_digest("swarm.mode.begin", &json!(params))),
+            facts_digest: Some(h.facts_digest("paseo.swarm.mode.begin", &json!(params))),
             issued_at: WallMs(NOW),
             expires_at: WallMs(NOW + 300_000),
             consumed_at: None,
         };
         h.service.store_mut().seed_grant(&grant).unwrap();
-        ok(&call(&mut h, "operator", "swarm.mode.begin", &p));
+        ok(&call(&mut h, "operator", "paseo.swarm.mode.begin", &p));
         h
     }
 
@@ -1843,7 +1847,7 @@ mod tests {
         );
         let p = json!({"operation_id": "op-settle", "transition_id": transition(&h),
             "items": [{"item_ref": "m1", "kind": "message", "disposition": "delivered"}]});
-        ok(&call(&mut h, "operator", "swarm.mode.settle", &p));
+        ok(&call(&mut h, "operator", "paseo.swarm.mode.settle", &p));
         h
     }
 
@@ -1859,8 +1863,8 @@ mod tests {
         let of = json!({"swarm_id": BAD});
         let page = json!({"swarm_id": BAD, "transition_id": t});
         vec![
-            call(h, "operator", "swarm.mode.get", &of),
-            call(h, "operator", "swarm.mode.manifest", &page),
+            call(h, "operator", "paseo.swarm.mode.get", &of),
+            call(h, "operator", "paseo.swarm.mode.manifest", &page),
         ]
     }
 
@@ -1884,7 +1888,7 @@ mod tests {
             // The deadline is over: the commit settles what is left.
             h.clock.advance(60_000);
             let p = json!({"operation_id": "op-commit", "transition_id": transition(h)});
-            all.push(call(h, "operator", "swarm.mode.commit", &p));
+            all.push(call(h, "operator", "paseo.swarm.mode.commit", &p));
             all
         });
         assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
@@ -1903,7 +1907,7 @@ mod tests {
             let mut all = mode_reads(h);
             let p = json!({"operation_id": "op-commit", "transition_id": transition(h),
                 "bindings": []});
-            all.push(call(h, "operator", "swarm.mode.commit", &p));
+            all.push(call(h, "operator", "paseo.swarm.mode.commit", &p));
             all
         });
         assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
@@ -1914,7 +1918,7 @@ mod tests {
         let mut h = to_native();
         h.clock.advance(60_000);
         let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
-        ok(&call(&mut h, "operator", "swarm.mode.commit", &p));
+        ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
         h
     }
 
@@ -1927,7 +1931,7 @@ mod tests {
                 .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
                 .unwrap();
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
-            call(h, "operator", "swarm.handback.get", &p)
+            call(h, "operator", "paseo.swarm.handback.get", &p)
         };
         let listed = ok(&ask(&mut handed_back()));
         let last = listed["deliveries"].as_array().unwrap().len() - 1;
@@ -1973,16 +1977,16 @@ mod tests {
             let mut all = vec![call(
                 h,
                 "operator",
-                "swarm.mode.get",
+                "paseo.swarm.mode.get",
                 &json!({"swarm_id": BAD}),
             )];
             for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                 let p = json!({"swarm_id": BAD, "handback_id": id, "part": part});
-                all.push(call(h, "operator", "swarm.handback.get", &p));
+                all.push(call(h, "operator", "paseo.swarm.handback.get", &p));
             }
             let p = json!({"swarm_id": BAD, "handback_id": id, "handback_digest": digest,
                 "consumer_operation_id": "op-consume"});
-            all.push(call(h, "operator", "swarm.handback.consume", &p));
+            all.push(call(h, "operator", "paseo.swarm.handback.consume", &p));
             all
         });
         assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
@@ -2516,7 +2520,7 @@ mod tests {
         // Their Swarm is new, or found by its natural key: see
         // `a_natural_key_of_a_damaged_swarm_reveals_nothing`.
         "swarm.create",
-        "swarm.register",
+        "paseo.swarm.register",
         "policy.commit",
     ];
 
@@ -2701,7 +2705,7 @@ mod tests {
             ),
             (
                 "operator",
-                "placement.change",
+                "paseo.placement.change",
                 with(
                     &operation,
                     json!({"expected_placement_revision": 0,
@@ -2712,7 +2716,7 @@ mod tests {
             ),
             (
                 "operator",
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 with(
                     &operation,
                     json!({"to": "native", "native_mode": "off", "expected_mode_revision": 1,
@@ -2725,29 +2729,29 @@ mod tests {
             ),
             (
                 "operator",
-                "swarm.mode.settle",
+                "paseo.swarm.mode.settle",
                 json!({"transition_id": x.transition, "operation_id": "op",
                     "items": [{"item_ref": "m1", "kind": "message",
                         "disposition": "delivered"}]}),
             ),
             (
                 "operator",
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 json!({"transition_id": x.transition, "operation_id": "op"}),
             ),
             (
                 "operator",
-                "swarm.mode.abort",
+                "paseo.swarm.mode.abort",
                 json!({"transition_id": x.transition, "operation_id": "op", "reason": "r"}),
             ),
             (
                 "operator",
-                "swarm.mode.manifest",
+                "paseo.swarm.mode.manifest",
                 with(&of, json!({"transition_id": x.transition})),
             ),
             (
                 "operator",
-                "swarm.handback.consume",
+                "paseo.swarm.handback.consume",
                 with(
                     &of,
                     json!({"handback_id": x.handback, "handback_digest": digest("aa"),
@@ -2756,7 +2760,7 @@ mod tests {
             ),
             (
                 "operator",
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 with(
                     &operation,
                     json!({"observer": WATCHER, "policy_revision": 1, "control_revision": 0,
@@ -2766,29 +2770,29 @@ mod tests {
             ),
             (
                 "operator",
-                "shadow.window.close",
+                "paseo.shadow.window.close",
                 json!({"window_id": x.window, "operation_id": "op", "reason": "r"}),
             ),
             (
                 "operator",
-                "shadow.window.discard",
+                "paseo.shadow.window.discard",
                 json!({"window_id": x.window, "operation_id": "op"}),
             ),
             (
                 "observer",
-                "shadow.submit",
+                "paseo.shadow.submit",
                 json!({"window_id": x.window, "observations": []}),
             ),
             (
                 "observer",
-                "shadow.gap",
+                "paseo.shadow.gap",
                 json!({"window_id": x.window, "gap_id": "g", "reason": "restart", "count": 1,
                     "from": NOW, "to": NOW}),
             ),
         ];
         for part in ["header", "policy", "lineage", "intents", "deliveries"] {
             let p = json!({"handback_id": x.handback, "part": part});
-            all.push(("operator", "swarm.handback.get", with(&of, p)));
+            all.push(("operator", "paseo.swarm.handback.get", with(&of, p)));
         }
         for caller in ["driver", "operator"] {
             let issue = with(&of, json!({"session": who}));
@@ -2799,7 +2803,7 @@ mod tests {
             let p = with(&operation, json!({"session": who, "reason": "lost"}));
             all.push((caller, "session.end", p));
         }
-        for method in ["shadow.report", "shadow.stages"] {
+        for method in ["paseo.shadow.report", "paseo.shadow.stages"] {
             all.push((
                 "operator",
                 method,
@@ -2809,8 +2813,8 @@ mod tests {
         for method in [
             "policy.get",
             "swarm.status",
-            "swarm.mode.get",
-            "shadow.windows",
+            "paseo.swarm.mode.get",
+            "paseo.shadow.windows",
             "lineage.get",
             "intent.list",
             "member.proposals",
@@ -2950,16 +2954,20 @@ mod tests {
             .unwrap();
         let p = json!({"locator": locator, "team_id": team, "operation_id": "op"});
         let c = caller_of(&h, "operator", false);
-        let sound = answer(&mut h, &c, "swarm.register", &p);
+        let sound = answer(&mut h, &c, "paseo.swarm.register", &p);
         assert!(sound.0.contains("not_found"), "{}", sound.0);
         for sql in ["project_id = 'x'", "project_id = ''"] {
             let sql = format!("UPDATE swarms SET {sql} WHERE swarm_id = '{BAD}'");
             db.execute(&sql, []).unwrap();
-            assert_eq!(answer(&mut h, &c, "swarm.register", &p), sound, "{sql}");
+            assert_eq!(
+                answer(&mut h, &c, "paseo.swarm.register", &p),
+                sound,
+                "{sql}"
+            );
             assert!(h.service.is_served(&BAD.parse().unwrap()), "{sql}");
         }
         let c = caller_of(&h, "operator", true);
-        let (raw, notes, _) = answer(&mut h, &c, "swarm.register", &p);
+        let (raw, notes, _) = answer(&mut h, &c, "paseo.swarm.register", &p);
         assert!(raw.contains("corrupt_store") && notes.len() == 1, "{raw}");
         assert!(!h.service.is_served(&BAD.parse().unwrap()));
     }
@@ -2980,7 +2988,7 @@ mod tests {
         let p = json!({"locator": locator, "team_id": team, "operation_id": "op"});
         for access in [false, true] {
             let c = caller_of(&h, "operator", access);
-            let (raw, notes, _) = answer(&mut h, &c, "swarm.register", &p);
+            let (raw, notes, _) = answer(&mut h, &c, "paseo.swarm.register", &p);
             assert!(raw.contains("corrupt_store"), "{raw}");
             let line = "a stored swarm row is damaged and names no swarm; it is passed over";
             let want: &[&str] = if access { &[] } else { &[line] };
@@ -3265,7 +3273,7 @@ mod tests {
             "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
             "trust": {"host": "sandboxed", "operator_approved_baseline": true,
                 "members_sandboxed": true}});
-        let r = call(&mut h, "operator", "shadow.window.open", &open);
+        let r = call(&mut h, "operator", "paseo.shadow.window.open", &open);
         let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
         let grants = json!([{"capability": "team.message", "scope": "*"}]);
         let items = json!([
@@ -3283,11 +3291,11 @@ mod tests {
             ),
         ]);
         let p = json!({"window_id": window, "observations": items});
-        let r = ok(&call(&mut h, "observer", "shadow.submit", &p)).to_string();
+        let r = ok(&call(&mut h, "observer", "paseo.shadow.submit", &p)).to_string();
         assert_eq!(r.matches("recorded").count(), 4, "{r}");
         let p = json!({"window_id": window, "gap_id": "g", "reason": "restart", "count": 1,
             "from": NOW, "to": NOW});
-        ok(&call(&mut h, "observer", "shadow.gap", &p));
+        ok(&call(&mut h, "observer", "paseo.shadow.gap", &p));
         let db = raw(&h);
         for (table, _) in COMPARED {
             let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
@@ -3347,10 +3355,10 @@ mod tests {
         let items = json!([stage(9, "c", "direct_send", "submit", &send)]);
         let submit = json!({"window_id": of["window_id"], "observations": items});
         vec![
-            ("operator", "shadow.report", of.clone()),
-            ("operator", "shadow.stages", of),
-            ("operator", "shadow.windows", json!({"swarm_id": BAD})),
-            ("observer", "shadow.submit", submit),
+            ("operator", "paseo.shadow.report", of.clone()),
+            ("operator", "paseo.shadow.stages", of),
+            ("operator", "paseo.shadow.windows", json!({"swarm_id": BAD})),
+            ("observer", "paseo.shadow.submit", submit),
         ]
     }
 
@@ -4187,9 +4195,19 @@ mod tests {
                 driver.principal = PrincipalRef::Driver(drv.parse().unwrap());
                 driver.scopes = [scope].into();
                 let all = [
-                    ("operator", Caller::operator(op.parse().unwrap(), [scope])),
+                    (
+                        "operator",
+                        Caller::operator(op.parse().unwrap(), [scope])
+                            .at(swarm_kernel_proto::handshake::Version::V0_3)
+                            .with_extension(true),
+                    ),
                     ("driver", driver),
-                    ("observer", Caller::observer(obs.parse().unwrap(), [scope])),
+                    (
+                        "observer",
+                        Caller::observer(obs.parse().unwrap(), [scope])
+                            .at(swarm_kernel_proto::handshake::Version::V0_3)
+                            .with_extension(true),
+                    ),
                     (
                         "session",
                         Caller::session(id("cred", swarm, 3).parse().unwrap(), scope),
@@ -4376,7 +4394,7 @@ mod tests {
                 (
                     "operator",
                     "operation.lookup",
-                    json!({"method": "swarm.mode.begin", "operation_id": "op-begin"}),
+                    json!({"method": "paseo.swarm.mode.begin", "operation_id": "op-begin"}),
                 ),
                 (
                     "operator",
@@ -4404,7 +4422,7 @@ mod tests {
                 ),
                 (
                     "operator",
-                    "placement.change",
+                    "paseo.placement.change",
                     with(json!({"expected_placement_revision": 0,
                 "placement": {"project_ref": "p", "workspace_ref": "w"}, "rebind": [{
                     "member_id": "bob", "expected_session": who("bob"), "replay_key": "f-move"}],
@@ -4412,7 +4430,7 @@ mod tests {
                 ),
                 (
                     "operator",
-                    "shadow.window.open",
+                    "paseo.shadow.window.open",
                     json!({"swarm_id": BAD, "observer": OBS,
                 "operation_id": "f-window", "policy_revision": 1, "control_revision": 1,
                 "mode_revision": 1, "trust": {"host": "sandboxed",
@@ -4420,33 +4438,33 @@ mod tests {
                 ),
                 (
                     "operator",
-                    "shadow.window.close",
+                    "paseo.shadow.window.close",
                     json!({"window_id": window, "operation_id": "f-close", "reason": "r"}),
                 ),
                 (
                     "operator",
-                    "shadow.window.discard",
+                    "paseo.shadow.window.discard",
                     json!({"window_id": window, "operation_id": "f-discard"}),
                 ),
                 (
                     "operator",
-                    "shadow.report",
+                    "paseo.shadow.report",
                     with(json!({"window_id": window})),
                 ),
                 (
                     "operator",
-                    "shadow.stages",
+                    "paseo.shadow.stages",
                     with(json!({"window_id": window})),
                 ),
                 (
                     "observer",
-                    "shadow.gap",
+                    "paseo.shadow.gap",
                     json!({"window_id": window, "gap_id": "f",
                 "reason": "restart", "count": 1, "from": NOW, "to": NOW}),
                 ),
                 (
                     "observer",
-                    "shadow.submit",
+                    "paseo.shadow.submit",
                     json!({"window_id": window, "observations": [{
                 "observation_id": "f", "observed_at": NOW, "capture": {"run_id": "r",
                     "ordinal": 1}, "kind": "stage", "attempt_id": "a",
@@ -4469,7 +4487,7 @@ mod tests {
                 ("operator", "message.get", json!({"message_id": message(1)})),
                 (
                     "operator",
-                    "swarm.mode.begin",
+                    "paseo.swarm.mode.begin",
                     json!({"swarm_id": BAD, "operation_id": "f-begin",
                 "to": "native", "native_mode": "off", "expected_mode_revision": 1,
                 "expected_policy_revision": 1, "expected_lineage_revision": 0,
@@ -4565,7 +4583,7 @@ mod tests {
                     "member.proposals",
                     "intent.list",
                     "swarm.status",
-                    "swarm.mode.get",
+                    "paseo.swarm.mode.get",
                 ] {
                     out.push((role, method, json!({"swarm_id": BAD})));
                 }
@@ -4573,9 +4591,9 @@ mod tests {
             for method in [
                 "policy.get",
                 "message.list",
-                "shadow.windows",
-                "shadow.report",
-                "shadow.stages",
+                "paseo.shadow.windows",
+                "paseo.shadow.report",
+                "paseo.shadow.stages",
             ] {
                 out.push(("operator", method, json!({"swarm_id": BAD})));
             }
@@ -4606,24 +4624,24 @@ mod tests {
                 out.extend([
                     (
                         "operator",
-                        "swarm.mode.settle",
+                        "paseo.swarm.mode.settle",
                         json!({"transition_id": t,
                     "operation_id": "f-settle", "items": [{"item_ref": "m1", "kind": "message",
                         "disposition": "delivered"}]}),
                     ),
                     (
                         "operator",
-                        "swarm.mode.commit",
+                        "paseo.swarm.mode.commit",
                         json!({"transition_id": t, "operation_id": "f-commit"}),
                     ),
                     (
                         "operator",
-                        "swarm.mode.abort",
+                        "paseo.swarm.mode.abort",
                         json!({"transition_id": t, "operation_id": "f-abort", "reason": "r"}),
                     ),
                     (
                         "operator",
-                        "swarm.mode.manifest",
+                        "paseo.swarm.mode.manifest",
                         with(json!({"transition_id": t})),
                     ),
                 ]);
@@ -4632,13 +4650,13 @@ mod tests {
                 for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                     out.push((
                         "operator",
-                        "swarm.handback.get",
+                        "paseo.swarm.handback.get",
                         with(json!({"handback_id": handback, "part": part})),
                     ));
                 }
                 out.push((
                     "operator",
-                    "swarm.handback.consume",
+                    "paseo.swarm.handback.consume",
                     with(json!({
                 "handback_id": handback, "handback_digest": digest,
                 "consumer_operation_id": "f-consume"})),
@@ -4760,7 +4778,7 @@ mod tests {
                     let sql = format!("UPDATE swarms SET team_id = '' WHERE swarm_id = '{BAD}'");
                     raw(&h).execute(&sql, []).unwrap();
                     let of = json!({"swarm_id": BAD});
-                    ask(&mut h, &theirs["operator"], "swarm.mode.get", &of);
+                    ask(&mut h, &theirs["operator"], "paseo.swarm.mode.get", &of);
                     let sql = format!("UPDATE swarms SET team_id = {was} WHERE swarm_id = '{BAD}'");
                     raw(&h).execute(&sql, []).unwrap();
                     assert!(!h.service.is_served(&BAD.parse().unwrap()));
@@ -4851,7 +4869,7 @@ mod tests {
                 "auth",
                 "driver.lease",
                 "session.info",
-                "swarm.register",
+                "paseo.swarm.register",
                 "swarm.create",
             ];
             let mut missing = Vec::new();
@@ -5010,12 +5028,12 @@ mod tests {
         }
 
         const SWITCHED: [(&str, &str); 4] = [
-            ("swarm_transitions", "operator swarm.mode.settle"),
-            ("swarm_transitions", "operator swarm.mode.commit"),
-            ("swarm_transitions", "operator swarm.mode.abort"),
+            ("swarm_transitions", "operator paseo.swarm.mode.settle"),
+            ("swarm_transitions", "operator paseo.swarm.mode.commit"),
+            ("swarm_transitions", "operator paseo.swarm.mode.abort"),
             (
                 "swarm_transitions",
-                "operator swarm.mode.manifest in its own",
+                "operator paseo.swarm.mode.manifest in its own",
             ),
         ];
         const HANDED_BACK: [(&str, &str); 6] = [
@@ -5023,8 +5041,11 @@ mod tests {
             SWITCHED[1],
             SWITCHED[2],
             SWITCHED[3],
-            ("handbacks", "operator swarm.handback.get in its own"),
-            ("handbacks", "operator swarm.handback.consume in its own"),
+            ("handbacks", "operator paseo.swarm.handback.get in its own"),
+            (
+                "handbacks",
+                "operator paseo.swarm.handback.consume in its own",
+            ),
         ];
         const NOBODYS: [(&str, &str); 24] = [
             ("credentials", "driver session.credential.revoke in its own"),
@@ -5048,12 +5069,12 @@ mod tests {
             ("sessions", "driver session.credential.issue in its own"),
             ("sessions", "operator session.credential.issue in its own"),
             ("sessions", "operator session.credential.revoke in its own"),
-            ("shadow_windows", "observer shadow.gap"),
-            ("shadow_windows", "observer shadow.submit"),
-            ("shadow_windows", "operator shadow.report in its own"),
-            ("shadow_windows", "operator shadow.stages in its own"),
-            ("shadow_windows", "operator shadow.window.close"),
-            ("shadow_windows", "operator shadow.window.discard"),
+            ("shadow_windows", "observer paseo.shadow.gap"),
+            ("shadow_windows", "observer paseo.shadow.submit"),
+            ("shadow_windows", "operator paseo.shadow.report in its own"),
+            ("shadow_windows", "operator paseo.shadow.stages in its own"),
+            ("shadow_windows", "operator paseo.shadow.window.close"),
+            ("shadow_windows", "operator paseo.shadow.window.discard"),
         ];
 
         /// The rows that every Swarm has.
@@ -5307,9 +5328,19 @@ mod tests {
             driver.principal = PrincipalRef::Driver(DRV3.parse().unwrap());
             driver.scopes = std::collections::BTreeSet::default();
             let mut all = vec![
-                ("operator", Caller::operator(OP3.parse().unwrap(), [])),
+                (
+                    "operator",
+                    Caller::operator(OP3.parse().unwrap(), [])
+                        .at(swarm_kernel_proto::handshake::Version::V0_3)
+                        .with_extension(true),
+                ),
                 ("driver", driver),
-                ("observer", Caller::observer(OBS3.parse().unwrap(), [])),
+                (
+                    "observer",
+                    Caller::observer(OBS3.parse().unwrap(), [])
+                        .at(swarm_kernel_proto::handshake::Version::V0_3)
+                        .with_extension(true),
+                ),
             ];
             for (n, (_, c)) in all.iter_mut().enumerate() {
                 let n = u64::try_from(n).unwrap().wrapping_add(40);
@@ -5550,7 +5581,7 @@ mod tests {
                     title["title"] = json!("T");
                     let create = json!({"operation_id": "op-c", "registration": title,
                         "policy": fixture()["policy"], "plan": []});
-                    let asks = [("swarm.register", register), ("swarm.create", create)];
+                    let asks = [("paseo.swarm.register", register), ("swarm.create", create)];
                     let sql =
                         format!("UPDATE swarms SET swarm_id = {bad} WHERE swarm_id = '{BAD}'");
                     let db = raw(&h);
@@ -5803,7 +5834,7 @@ mod tests {
                  FROM operations WHERE operation_id = 'op-commit'";
             let id: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
-            let r = call(&mut h, "operator", "swarm.handback.get", &p);
+            let r = call(&mut h, "operator", "paseo.swarm.handback.get", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert!(!h.service.is_served(&BAD.parse().unwrap()));
         }
@@ -5896,7 +5927,7 @@ mod tests {
                 let r = call(
                     &mut h,
                     "operator",
-                    "shadow.window.open",
+                    "paseo.shadow.window.open",
                     &open(swarm, swarm),
                 );
                 let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
@@ -5926,7 +5957,7 @@ mod tests {
                     assert_eq!(statuses(&r), ["recorded"], "{r}");
                     let p = json!({"window_id": window, "gap_id": "g", "reason": "restart",
                         "count": 1, "from": NOW, "to": NOW});
-                    ok(&call(&mut h, "observer", "shadow.gap", &p));
+                    ok(&call(&mut h, "observer", "paseo.shadow.gap", &p));
                 }
                 // The IDs that the sweeps know.
                 let db = raw(&h);
@@ -5950,10 +5981,10 @@ mod tests {
             let p = json!({"window_id": window, "observations": items});
             let mut c = caller_of(h, "observer", true);
             c.credential_epoch = Some(1);
-            answer(h, &c, "shadow.submit", &p).0
+            answer(h, &c, "paseo.shadow.submit", &p).0
         }
 
-        /// The status of each item of `shadow.submit`, with its reason.
+        /// The status of each item of `paseo.shadow.submit`, with its reason.
         fn statuses(answer: &str) -> Vec<String> {
             let v: Value = serde_json::from_str(answer).unwrap();
             let Some(all) = v["result"]["results"].as_array() else {
@@ -5988,15 +6019,15 @@ mod tests {
             let mut n = 10;
             for pass in ["1", "2"] {
                 let items = json!({"window_id": window, "observations": observations(n)});
-                ask(h, "observer", "shadow.submit", &items);
+                ask(h, "observer", "paseo.shadow.submit", &items);
                 n = 20;
                 let p = json!({"window_id": window, "gap_id": pass, "reason": "restart",
                     "count": 1, "from": NOW, "to": NOW});
-                ask(h, "observer", "shadow.gap", &p);
-                for method in ["shadow.report", "shadow.stages"] {
+                ask(h, "observer", "paseo.shadow.gap", &p);
+                for method in ["paseo.shadow.report", "paseo.shadow.stages"] {
                     ask(h, "operator", method, &of);
                 }
-                for method in ["shadow.windows", "swarm.mode.get"] {
+                for method in ["paseo.shadow.windows", "paseo.swarm.mode.get"] {
                     ask(h, "operator", method, &json!({"swarm_id": GOOD}));
                 }
                 if pass == "1" {
@@ -6005,17 +6036,22 @@ mod tests {
                 }
             }
             let p = json!({"window_id": window, "operation_id": "c", "reason": "r"});
-            ask(h, "operator", "shadow.window.close", &p);
-            let raw = ask(h, "operator", "shadow.window.open", &open(GOOD, "again"));
+            ask(h, "operator", "paseo.shadow.window.close", &p);
+            let raw = ask(
+                h,
+                "operator",
+                "paseo.shadow.window.open",
+                &open(GOOD, "again"),
+            );
             let v: Value = serde_json::from_str(&raw).unwrap();
             let new = v["result"]["window_id"]
                 .as_str()
                 .unwrap_or("none")
                 .to_owned();
             let items = json!({"window_id": new, "observations": observations(30)});
-            ask(h, "observer", "shadow.submit", &items);
+            ask(h, "observer", "paseo.shadow.submit", &items);
             let p = json!({"window_id": window, "operation_id": "d"});
-            ask(h, "operator", "shadow.window.discard", &p);
+            ask(h, "operator", "paseo.shadow.window.discard", &p);
             for a in &mut answers {
                 *a = a.replace(&new, "NEW");
             }
@@ -6054,7 +6090,7 @@ mod tests {
             assert_eq!(people(&mut native(None)).0, want, "two sound runs differ");
             for a in &want {
                 assert!(a.contains("\"result\""), "{a}");
-                let failed = a.starts_with("shadow.submit") && a.contains("reason");
+                let failed = a.starts_with("paseo.shadow.submit") && a.contains("reason");
                 assert!(!failed, "{a}");
             }
             let mut tables = SHADOW.to_vec();
@@ -6143,7 +6179,7 @@ mod tests {
                     call(
                         &mut h,
                         "operator",
-                        "swarm.mode.get",
+                        "paseo.swarm.mode.get",
                         &json!({"swarm_id": BAD}),
                     );
                     assert!(!h.service.is_served(&BAD.parse().unwrap()), "{case}");
@@ -7366,7 +7402,7 @@ mod tests {
         fn upgraded() -> H {
             let mut h = to_kernel();
             let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
-            ok(&call(&mut h, "operator", "swarm.mode.commit", &p));
+            ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
             h
         }
 
@@ -7631,7 +7667,7 @@ mod tests {
                     } else {
                         "transition"
                     };
-                    found_and_met(handed_back, &sql, kind, "operator", "swarm.mode.get");
+                    found_and_met(handed_back, &sql, kind, "operator", "paseo.swarm.mode.get");
                 }
             }
         }
@@ -7823,9 +7859,9 @@ mod tests {
                        WHERE operation_id = 'op-begin'";
             let p: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let p: Value = serde_json::from_str(&p).unwrap();
-            let again = |h: &mut H| call(h, "operator", "swarm.mode.begin", &p);
+            let again = |h: &mut H| call(h, "operator", "paseo.swarm.mode.begin", &p);
             assert_eq!(again(&mut h).code(), Some("corrupt_store"));
-            let ask = json!({"method": "swarm.mode.begin", "operation_id": "op-begin"});
+            let ask = json!({"method": "paseo.swarm.mode.begin", "operation_id": "op-begin"});
             let r = call(&mut h, "operator", "operation.lookup", &ask);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert!(served(&h, BAD) && served(&h, GOOD));
@@ -7839,7 +7875,7 @@ mod tests {
             let window: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let report = |h: &mut H| {
                 let p = json!({"swarm_id": BAD, "window_id": window});
-                call(h, "operator", "shadow.report", &p)
+                call(h, "operator", "paseo.shadow.report", &p)
             };
             ok(&report(&mut h));
             change(&h, "UPDATE shadow_gaps SET source = 'observex'");
@@ -7900,7 +7936,7 @@ mod tests {
                 FROM switch_manifest WHERE kind = 'intent')";
             let commit = |h: &mut H| {
                 let p = json!({"operation_id": "op-commit", "transition_id": transition(h)});
-                call(h, "operator", "swarm.mode.commit", &p)
+                call(h, "operator", "paseo.swarm.mode.commit", &p)
             };
             for sql in [
                 format!(
@@ -8116,7 +8152,7 @@ mod tests {
             );
             let mut h = marked(h, "handback");
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
-            let r = call(&mut h, "operator", "swarm.handback.get", &p);
+            let r = call(&mut h, "operator", "paseo.swarm.handback.get", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             for sql in [
                 "UPDATE handbacks SET digest = 'sha256:' || lower(hex(zeroblob(32)))",
@@ -8242,10 +8278,10 @@ mod tests {
                 let (hb, digest) = (text(h, "handback_id"), text(h, "digest"));
                 let c = caller_of(h, "operator", access);
                 let mut p = json!({"swarm_id": swarm, "handback_id": hb, "part": "deliveries"});
-                let get = answer(h, &c, "swarm.handback.get", &p).0;
+                let get = answer(h, &c, "paseo.swarm.handback.get", &p).0;
                 p = json!({"swarm_id": swarm, "handback_id": hb, "handback_digest": digest,
                     "consumer_operation_id": "c"});
-                [get, answer(h, &c, "swarm.handback.consume", &p).0]
+                [get, answer(h, &c, "paseo.swarm.handback.consume", &p).0]
             };
             let all = |answers: [String; 2], code: &str| {
                 for a in answers {
@@ -8906,7 +8942,7 @@ mod tests {
 
         pub(super) fn downgrade_as(h: &mut H, operation: &str) {
             let o = caller(h, "operator");
-            let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            let now = done(h, &o, "paseo.swarm.mode.get", &json!({"swarm_id": BAD}));
             let p = json!({"swarm_id": BAD, "operation_id": operation, "native_mode": "off",
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
@@ -8936,7 +8972,7 @@ mod tests {
             members.extend(add);
             let mut p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
                 "digest": digest("dd"), "policy": policy, "operation_id": operation});
-            let mode = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            let mode = done(h, &o, "paseo.swarm.mode.get", &json!({"swarm_id": BAD}));
             if mode["record"]["authority"] == "kernel" {
                 p["plan"] = plan.clone();
             }
@@ -8979,7 +9015,7 @@ mod tests {
             import: &Value,
             bindings: &Value,
         ) {
-            use swarm_kernel_proto::authority::manifest_digest;
+            use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
             let o = caller(h, "operator");
             let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
             let t = begin_switch(
@@ -8993,7 +9029,7 @@ mod tests {
             );
             let p =
                 json!({"operation_id": operations[1], "transition_id": t, "bindings": bindings});
-            done(h, &o, "swarm.mode.commit", &p);
+            done(h, &o, "paseo.swarm.mode.commit", &p);
         }
 
         /// `dora` as a member that may spawn; `x` and `bob` are her children.
@@ -9877,7 +9913,7 @@ mod tests {
             let t = begin_switch(&mut h, "drain", &to);
             h.clock.advance(60_000);
             let p = json!({"operation_id": "back", "transition_id": t});
-            ok(&tell(&mut h, "operator", "swarm.mode.commit", &p));
+            ok(&tell(&mut h, "operator", "paseo.swarm.mode.commit", &p));
             h
         }
 
@@ -12931,7 +12967,7 @@ mod tests {
                 &json!({"to": "native", "native_mode": "off"}),
             );
             let p = json!({"transition_id": t, "operation_id": "give-up", "reason": "r"});
-            done(h, &o, "swarm.mode.abort", &p);
+            done(h, &o, "paseo.swarm.mode.abort", &p);
             // Every message of the fixture that can be delivered is.
             deliver(h, &d, &|_| json!({"kind": "handed_off"}));
             // One message for each end that a delivery can have.
@@ -13035,7 +13071,7 @@ mod tests {
 
         pub(super) fn begin_switch(h: &mut H, operation: &str, to: &Value) -> Value {
             let o = caller(h, "operator");
-            let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            let now = done(h, &o, "paseo.swarm.mode.get", &json!({"swarm_id": BAD}));
             let mut p = json!({"swarm_id": BAD, "operation_id": operation,
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
@@ -13049,11 +13085,11 @@ mod tests {
             p.as_object_mut().unwrap().extend(more);
             approve(
                 h,
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 &p,
                 number(operation).saturating_add(9000),
             );
-            done(h, &o, "swarm.mode.begin", &p)["transition_id"].clone()
+            done(h, &o, "paseo.swarm.mode.begin", &p)["transition_id"].clone()
         }
 
         /// `BAD` on its way to `native`.
@@ -13075,7 +13111,7 @@ mod tests {
             h.clock.advance(60_000);
             let o = caller(&h, "operator");
             let p = json!({"operation_id": "returned", "transition_id": t});
-            done(&mut h, &o, "swarm.mode.commit", &p);
+            done(&mut h, &o, "paseo.swarm.mode.commit", &p);
             h
         }
 
@@ -13129,7 +13165,7 @@ mod tests {
         /// The switches of `BAD` in the order in which they began, as the Operator was told.
         fn switches(h: &H) -> Vec<String> {
             let sql = "SELECT json_extract(CAST(result AS TEXT), '$.transition_id')
-                 FROM operations WHERE method = 'swarm.mode.begin' ORDER BY rowid";
+                 FROM operations WHERE method = 'paseo.swarm.mode.begin' ORDER BY rowid";
             let db = raw(h);
             let mut stmt = db.prepare(sql).unwrap();
             let all = stmt.query_map([], |r| r.get(0)).unwrap();
@@ -13425,7 +13461,7 @@ mod tests {
                     (&o, "intent.list", "intents"),
                     (&o, "member.proposals", "proposals"),
                     (&o, "lineage.get", "members"),
-                    (&o, "shadow.windows", "windows"),
+                    (&o, "paseo.shadow.windows", "windows"),
                     (&d, "driver.intents", "intents"),
                 ] {
                     let r = self.ask(h, c, m, &json!({"swarm_id": GOOD}));
@@ -13515,7 +13551,7 @@ mod tests {
                 }
                 for r in rows(h, "SELECT rowid, window_id FROM shadow_windows", &[]) {
                     let p = json!({"swarm_id": GOOD, "window_id": r[1]});
-                    if self.ask(h, &o, "shadow.report", &p).is_some() {
+                    if self.ask(h, &o, "paseo.shadow.report", &p).is_some() {
                         near(self, format!("reads window row {}", r[0]));
                     }
                 }
@@ -13524,25 +13560,28 @@ mod tests {
                      WHERE operation_id <> 'op-seeded-switch'";
                 for r in rows(h, sql, &[]) {
                     let p = json!({"swarm_id": GOOD, "transition_id": r[1]});
-                    if self.ask(h, &o, "swarm.mode.manifest", &p).is_some() {
+                    if self.ask(h, &o, "paseo.swarm.mode.manifest", &p).is_some() {
                         near(self, format!("reads the manifest of switch row {}", r[0]));
                     }
                     let p = json!({"transition_id": r[1], "operation_id": op(self),
                         "reason": "r"});
-                    if self.ask(h, &o, "swarm.mode.abort", &p).is_some() {
+                    if self.ask(h, &o, "paseo.swarm.mode.abort", &p).is_some() {
                         near(self, format!("aborts switch row {}", r[0]));
                     }
                 }
                 for r in rows(h, "SELECT rowid, handback_id, digest FROM handbacks", &[]) {
                     for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                         let p = json!({"swarm_id": GOOD, "handback_id": r[1], "part": part});
-                        if self.ask(h, &o, "swarm.handback.get", &p).is_some() {
+                        if self.ask(h, &o, "paseo.swarm.handback.get", &p).is_some() {
                             near(self, format!("reads {part} of hand-back row {}", r[0]));
                         }
                     }
                     let p = json!({"swarm_id": GOOD, "handback_id": r[1],
                         "handback_digest": r[2], "consumer_operation_id": op(self)});
-                    if self.ask(h, &o, "swarm.handback.consume", &p).is_some() {
+                    if self
+                        .ask(h, &o, "paseo.swarm.handback.consume", &p)
+                        .is_some()
+                    {
                         near(self, format!("consumes hand-back row {}", r[0]));
                     }
                 }
@@ -13551,7 +13590,8 @@ mod tests {
             /// What the Operator can still do with the switches of the Swarm.
             fn switches(&mut self, h: &mut H) {
                 let o = caller(h, "operator");
-                if let Some(r) = self.ask(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD})) {
+                if let Some(r) = self.ask(h, &o, "paseo.swarm.mode.get", &json!({"swarm_id": BAD}))
+                {
                     let r = &r["record"];
                     self.add(format!(
                         "the Swarm is {} {}",
@@ -13563,19 +13603,19 @@ mod tests {
                 for part in ["policy", "lineage", "intents", "deliveries"] {
                     let Some(id) = &id else { break };
                     let p = json!({"swarm_id": BAD, "handback_id": id, "part": part});
-                    if let Some(r) = self.ask(h, &o, "swarm.handback.get", &p) {
+                    if let Some(r) = self.ask(h, &o, "paseo.swarm.handback.get", &p) {
                         self.add(format!("the hand-back has {r}"));
                     }
                 }
                 for (n, t) in switches(h).into_iter().enumerate() {
                     // First the commit: after the abort nothing is left to commit.
                     let p = json!({"transition_id": t, "operation_id": format!("commit-{n}")});
-                    if self.ask(h, &o, "swarm.mode.commit", &p).is_some() {
+                    if self.ask(h, &o, "paseo.swarm.mode.commit", &p).is_some() {
                         self.add(format!("switch {n} is committed"));
                     }
                     let p = json!({"transition_id": t, "operation_id": format!("abort-{n}"),
                         "reason": "r"});
-                    if self.ask(h, &o, "swarm.mode.abort", &p).is_some() {
+                    if self.ask(h, &o, "paseo.swarm.mode.abort", &p).is_some() {
                         self.add(format!("switch {n} is aborted"));
                     }
                 }
@@ -14417,7 +14457,7 @@ mod tests {
                 "",
                 &[
                     "*: the neighbour reads window row *",
-                    "*: the neighbour has in shadow.windows: *",
+                    "*: the neighbour has in paseo.shadow.windows: *",
                 ],
                 "a comparison window in the list of the other Swarm (evidence table)",
             ),
@@ -14829,7 +14869,7 @@ mod tests {
                     items.map(Result::unwrap).collect()
                 };
                 let (lineage, intents) = (part("lineage"), part("intents"));
-                let digest = swarm_kernel_proto::handback::handback_digest(
+                let digest = swarm_kernel_proto::ext_paseo::handback::handback_digest(
                     &part("header")[0],
                     &part("policy")[0],
                     lineage.iter().map(Vec::as_slice),
@@ -15331,7 +15371,7 @@ mod tests {
             h.clock.advance(HOUR);
             let o = caller(&h, "operator");
             let p = json!({"operation_id": "ended", "transition_id": t});
-            let r = h.call_at(&o, "0.4".parse().unwrap(), "swarm.mode.commit", &p);
+            let r = h.call_at(&o, "0.4".parse().unwrap(), "paseo.swarm.mode.commit", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert!(!h.service.is_served(&BAD.parse().unwrap()));
             assert!(h.service.is_served(&GOOD.parse().unwrap()));
@@ -15356,7 +15396,7 @@ mod tests {
         /// The offline downgrade (SPEC §12.5): a hand-back without a transition.
         fn downgrade(h: &mut H) {
             let o = caller(h, "operator");
-            let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            let now = done(h, &o, "paseo.swarm.mode.get", &json!({"swarm_id": BAD}));
             // An operation of its own each time: a repeated one gives the first answer.
             let operation = format!("offline-{}", now["record"]["mode_revision"]);
             let p = json!({"swarm_id": BAD, "operation_id": operation, "native_mode": "off",
@@ -15391,7 +15431,7 @@ mod tests {
             );
             let p = json!({"operation_id": format!("{operation}-commit"), "transition_id": t,
                 "bindings": []});
-            done(h, &o, "swarm.mode.commit", &p);
+            done(h, &o, "paseo.swarm.mode.commit", &p);
         }
 
         /// A spawned member that ended long ago comes back by an import, while the `create`
@@ -15454,7 +15494,7 @@ mod tests {
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
             );
             let p = json!({"operation_id": "import-x-commit", "transition_id": t, "bindings": []});
-            done(&mut h, &o, "swarm.mode.commit", &p);
+            done(&mut h, &o, "paseo.swarm.mode.commit", &p);
             starts(h, "imported again");
         }
 
@@ -15766,7 +15806,7 @@ mod tests {
                 let p = json!({"operation_id": "import-commit", "transition_id": t,
                     "bindings": bindings});
                 as_before(&mut h, |h| {
-                    done(h, &o, "swarm.mode.commit", &p);
+                    done(h, &o, "paseo.swarm.mode.commit", &p);
                 });
                 attach(&mut h, "attach-second");
                 if past != Past::Imported {
@@ -15795,7 +15835,7 @@ mod tests {
                 ("remove the parent", "ancestor_terminated"),
                 ("stop_all", "stop_all"),
                 ("policy.commit", "parent_removed"),
-                ("swarm.mode.commit", ""),
+                ("paseo.swarm.mode.commit", ""),
                 ("offline downgrade", ""),
             ];
 
@@ -15847,7 +15887,7 @@ mod tests {
                         approve(h, "policy.commit", &p, 99);
                         done(h, &o, "policy.commit", &p);
                     }
-                    "swarm.mode.commit" => {
+                    "paseo.swarm.mode.commit" => {
                         let t = begin_switch(
                             h,
                             "leave",
@@ -15855,7 +15895,7 @@ mod tests {
                         );
                         h.clock.advance(60_000);
                         let p = json!({"operation_id": "left", "transition_id": t});
-                        done(h, &o, "swarm.mode.commit", &p);
+                        done(h, &o, "paseo.swarm.mode.commit", &p);
                     }
                     "offline downgrade" => downgrade(h),
                     _ => unreachable!("{cause}"),
@@ -16256,7 +16296,7 @@ mod tests {
                 c.scopes.clear();
                 for swarm in [NOWHERE, BAD, GOOD] {
                     let p = json!({"swarm_id": swarm});
-                    let raw = answer(&mut h, &c, "shadow.windows", &p).0;
+                    let raw = answer(&mut h, &c, "paseo.shadow.windows", &p).0;
                     assert!(!raw.contains("\"result\""), "{owner} {raw}");
                 }
             }
@@ -16854,12 +16894,12 @@ mod tests {
             "driver.intents",
             "policy.get",
             "swarm.status",
-            "swarm.mode.get",
-            "swarm.mode.manifest",
-            "swarm.handback.get",
-            "shadow.report",
-            "shadow.stages",
-            "shadow.windows",
+            "paseo.swarm.mode.get",
+            "paseo.swarm.mode.manifest",
+            "paseo.swarm.handback.get",
+            "paseo.shadow.report",
+            "paseo.shadow.stages",
+            "paseo.shadow.windows",
             "lineage.get",
             "intent.list",
             "member.proposals",
@@ -16916,7 +16956,7 @@ mod tests {
             all.push((
                 "operator",
                 "operation.lookup",
-                json!({"method": "swarm.mode.begin", "operation_id": "op-begin"}),
+                json!({"method": "paseo.swarm.mode.begin", "operation_id": "op-begin"}),
             ));
             all.retain(|(_, m, _)| READS.contains(m) || *m == "capability.check");
             for seq in 1..=6 {
@@ -17299,7 +17339,7 @@ mod tests {
                 let mut h = broken();
                 let c = caller_of(&h, "operator", true);
                 let p = json!({"swarm_id": BAD});
-                let (got, notes, _) = answer(&mut h, &c, "shadow.report", &p);
+                let (got, notes, _) = answer(&mut h, &c, "paseo.shadow.report", &p);
                 assert!(got.contains("\"corrupt_store\""), "{sql}: {got}");
                 assert!(
                     notes.len() == 1 && notes[0].contains(BAD),
@@ -17401,9 +17441,9 @@ mod tests {
             "stop_all",
             "session.credential.revoke",
             "member.spawn",
-            "swarm.mode.begin",
-            "swarm.mode.commit",
-            "swarm.mode.abort",
+            "paseo.swarm.mode.begin",
+            "paseo.swarm.mode.commit",
+            "paseo.swarm.mode.abort",
         ];
         /// These give nobody anything, so they go on beside damage.
         const ENDING: [&str; 4] = [
@@ -17420,7 +17460,7 @@ mod tests {
             let of = |n| id("cred", BAD, n);
             let changed = raw(&h).execute(sql, [DRV, &of(3), &of(4), &of(7)]);
             assert_eq!(changed.unwrap(), 3);
-            if ["swarm.mode.commit", "swarm.mode.abort"].contains(&write) {
+            if ["paseo.swarm.mode.commit", "paseo.swarm.mode.abort"].contains(&write) {
                 let to = json!({"to": "native", "native_mode": "off"});
                 begin_switch(&mut h, "drain", &to);
             }
@@ -17494,7 +17534,7 @@ mod tests {
                         "provider": "codex"}),
                     ),
                 ),
-                "swarm.mode.begin" => (
+                "paseo.swarm.mode.begin" => (
                     "operator",
                     write,
                     remove(
@@ -17662,7 +17702,7 @@ mod tests {
                 ("remove", vec!["bob", "bob", "dora", "lead"], 1),
                 // It turns `auto_approve` off by a policy of its own.
                 ("stop_all", vec!["bob", "bob", "dora", "lead"], 2),
-                ("swarm.mode.commit", vec![], 1),
+                ("paseo.swarm.mode.commit", vec![], 1),
             ] {
                 let mut h = world_of(write);
                 ok(&send(&mut h, write));
@@ -17689,7 +17729,7 @@ mod tests {
             ] {
                 for write in WRITES {
                     // Its own end, and the end of everything.
-                    if ["remove", "stop_all", "swarm.mode.commit"].contains(&write) {
+                    if ["remove", "stop_all", "paseo.swarm.mode.commit"].contains(&write) {
                         continue;
                     }
                     let mut h = world_of(write);
@@ -18007,7 +18047,7 @@ mod tests {
                         !format!("{l:?}").contains("corrupt"),
                         "{write} {done}: {l:?}"
                     );
-                    let kernel = !(write.starts_with("swarm.mode"));
+                    let kernel = !(write.starts_with("paseo.swarm.mode"));
                     if kernel {
                         let fine = |a: &&String| a.ends_with("done");
                         assert!(

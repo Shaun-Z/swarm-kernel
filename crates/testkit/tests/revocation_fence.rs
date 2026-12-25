@@ -79,7 +79,7 @@ mod tests {
                     {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
                 "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
                 "driver_b": {"kind": "driver", "id": DRV_B, "scopes": [SWARM], "operator": OP,
@@ -416,7 +416,7 @@ mod tests {
     }
 
     /// Lead #302: a rotation cuts off the old credential for every write, also
-    /// `swarm.register` (SPEC §12.2). An operator that authenticated at its epoch
+    /// `paseo.swarm.register` (SPEC §12.2). An operator that authenticated at its epoch
     /// is rotated while its register waits for the write lock: the register's own
     /// transaction refuses it with `unauthenticated` and no Swarm is registered.
     /// Without the rotation the same register succeeds (control).
@@ -440,14 +440,14 @@ mod tests {
 
         let mut control = harness();
         let c = authenticated(&control);
-        let r = control.call_at(&c, Version::V0_3, "swarm.register", &register);
+        let r = control.call_at(&c, Version::V0_3, "paseo.swarm.register", &register);
         assert!(r.ok().is_some(), "{r:?}");
         assert_eq!(swarms(&control), 2);
 
         let mut h = harness();
         let c = authenticated(&h);
         let done = change_while_blocked(&h, &[points::REGISTER_SWARM], Change::RotateOperator);
-        let r = h.call_at(&c, Version::V0_3, "swarm.register", &register);
+        let r = h.call_at(&c, Version::V0_3, "paseo.swarm.register", &register);
         assert_eq!(joined(&done), Ok(()));
         assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
         assert_eq!(swarms(&h), 1);

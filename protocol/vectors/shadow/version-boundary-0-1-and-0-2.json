@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -126,7 +129,7 @@
         "requires": "connection",
         "version": "0.1",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "expected": {
           "error_code": "protocol_error",
           "close_connection": true
@@ -137,7 +140,7 @@
         "requires": "connection",
         "version": "0.1",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "expected": {
           "error_code": "protocol_error",
           "close_connection": true
@@ -148,18 +151,18 @@
         "requires": "connection",
         "version": "0.1",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "expected": {
           "error_code": "protocol_error",
           "close_connection": true
         }
       },
       {
-        "name": "operator_window_open_allowed_in_0_2",
+        "name": "operator_window_open_allowed_in_0_3",
         "requires": "connection",
-        "version": "0.2",
+        "version": "0.3",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "expected": {
           "accepted": true
         }

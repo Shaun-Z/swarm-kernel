@@ -70,6 +70,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -77,6 +80,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -112,11 +118,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
@@ -159,11 +165,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b2",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b2",
@@ -209,7 +215,7 @@
       {
         "name": "b",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -251,7 +257,7 @@
       {
         "name": "b2",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b2",
@@ -293,7 +299,7 @@
       {
         "name": "foreign",
         "caller": "other",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-f",
           "items": [
@@ -316,7 +322,7 @@
       {
         "name": "early",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c0",
           "use_results": {
@@ -327,7 +333,7 @@
       {
         "name": "s1",
         "caller": "operator",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-s1",
           "items": [
@@ -345,7 +351,7 @@
       {
         "name": "s2",
         "caller": "operator",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-s2",
           "items": [
@@ -368,7 +374,7 @@
       {
         "name": "s2_retry",
         "caller": "operator",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-s2",
           "items": [
@@ -391,7 +397,7 @@
       {
         "name": "s3",
         "caller": "operator",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-s3",
           "items": [
@@ -409,7 +415,7 @@
       {
         "name": "abort",
         "caller": "operator",
-        "method": "swarm.mode.abort",
+        "method": "paseo.swarm.mode.abort",
         "params": {
           "operation_id": "op-a",
           "reason": "human cancelled",
@@ -421,7 +427,7 @@
       {
         "name": "abort_again",
         "caller": "operator",
-        "method": "swarm.mode.abort",
+        "method": "paseo.swarm.mode.abort",
         "params": {
           "operation_id": "op-a2",
           "reason": "again",
@@ -433,7 +439,7 @@
       {
         "name": "late",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c1",
           "use_results": {
@@ -444,7 +450,7 @@
       {
         "name": "get",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }

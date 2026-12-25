@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -155,7 +158,7 @@
       {
         "name": "close_open_window",
         "caller": "operator",
-        "method": "shadow.window.close",
+        "method": "paseo.shadow.window.close",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "close-window-1",
@@ -166,7 +169,7 @@
       {
         "name": "close_idempotent_repeat",
         "caller": "operator",
-        "method": "shadow.window.close",
+        "method": "paseo.shadow.window.close",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "close-window-1",
@@ -177,7 +180,7 @@
       {
         "name": "open_third_window",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -197,7 +200,7 @@
       {
         "name": "discard_open_window_conflict",
         "caller": "operator",
-        "method": "shadow.window.discard",
+        "method": "paseo.shadow.window.discard",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "operation_id": "discard-window-open"
@@ -206,7 +209,7 @@
       {
         "name": "discard_closed_window",
         "caller": "operator",
-        "method": "shadow.window.discard",
+        "method": "paseo.shadow.window.discard",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "operation_id": "discard-window-1"
@@ -215,7 +218,7 @@
       {
         "name": "discard_idempotent_repeat",
         "caller": "operator",
-        "method": "shadow.window.discard",
+        "method": "paseo.shadow.window.discard",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "operation_id": "discard-window-1"
@@ -224,7 +227,7 @@
       {
         "name": "list_windows_newest_first",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "limit": 200
@@ -233,7 +236,7 @@
       {
         "name": "list_windows_limit_above_max",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "limit": 201
@@ -304,7 +307,8 @@
               "open_operation_id": "open-window-3",
               "captures": [],
               "captures_truncated": false,
-              "observed_from": 940000
+              "observed_from": 940000,
+              "auth_method": "token"
             },
             {
               "window_id": "win_1123456789ABCDEFGHJKMNPQRS",

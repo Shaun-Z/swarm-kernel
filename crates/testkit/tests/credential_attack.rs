@@ -252,13 +252,13 @@ mod tests {
                 |n: &str| steps.iter().find(|s| s["name"] == json!(n)).unwrap()["params"].clone();
             let mut p = step(begin);
             p["expected_driver_epoch"] = json!(epoch);
-            let r = call(h, "operator", "swarm.mode.begin", &p);
+            let r = call(h, "operator", "paseo.swarm.mode.begin", &p);
             let t =
                 r.ok().unwrap_or_else(|| panic!("{begin}: {}", error(&r)))["transition_id"].clone();
             let mut p = step(commit);
             p.as_object_mut().unwrap().remove("use_results");
             p["transition_id"] = t;
-            let r = call(h, "operator", "swarm.mode.commit", &p);
+            let r = call(h, "operator", "paseo.swarm.mode.commit", &p);
             assert!(r.ok().is_some(), "{commit}: {}", error(&r));
         };
         run(&mut h, "out", "out_commit", 1);

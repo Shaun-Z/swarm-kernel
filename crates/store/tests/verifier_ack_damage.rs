@@ -58,7 +58,7 @@ mod tests {
                 "members": [member("alice"), member("bob")],
                 "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "authority": {SWARM: kernel, OTHER: kernel},
@@ -95,7 +95,7 @@ mod tests {
                 {"message_id": id(SWARM, 1), "result": "consumed"}]});
             assert_eq!(ok(&r), want, "{what}");
             let other = json!({"swarm_id": OTHER});
-            let mode = |h: &mut H| call(h, "operator", "swarm.mode.get", &other);
+            let mode = |h: &mut H| call(h, "operator", "paseo.swarm.mode.get", &other);
             ok(&mode(&mut h));
             // The same damage counts when its own operator reads the row.
             let list = call(&mut h, "operator", "message.list", &other);
