@@ -1537,6 +1537,55 @@ mod tests {
         }
     }
 
+    /// A hidden `cleanup` gives no hint to an attachment without the echo: not when it is
+    /// issued while core work waits, and not when a core intent ends while it waits.
+    fn hints_of_a_cleanup<S: FixtureStore>() {
+        fn hints<S: FixtureStore>(w: &mut World<S>) -> usize {
+            for _ in 0..2 {
+                w.h.clock.advance(60_000);
+                let told = w.h.tick().unwrap();
+                w.heard.extend(told);
+            }
+            let hint = |e: &Event| matches!(e, Event::LifecycleAvailable { .. });
+            std::mem::take(&mut w.heard)
+                .iter()
+                .filter(|e| hint(e))
+                .count()
+        }
+        let ran = json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV});
+        for (kind, more) in [("rebind", 0), ("reset", 1)] {
+            let mut w = World::<S>::seeded(&[
+                intent("core", "reset", "bob", json!({})),
+                intent("move", kind, "rob", ran.clone()),
+            ]);
+            w.attach(1);
+            hints(&mut w);
+            let p = json!({"sessions": [], "deliveries": [], "intents":
+                [{"intent_id": intent_id("move"), "lease_epoch": 2, "evidence": "refused"}]});
+            w.ext("driver.reconcile", &p);
+            let all = w.ext("intent.list", &json!({"swarm_id": ON}));
+            assert!(all.to_string().contains("cleanup"), "{all}");
+            assert_eq!(hints(&mut w), more, "{kind} issued");
+
+            let leased = w.done(
+                "driver",
+                "driver.intents",
+                &json!({"swarm_id": ON, "max": 1}),
+            );
+            let core = &leased["intents"][0];
+            assert_eq!(core["intent_id"], intent_id("core"), "{leased}");
+            w.heard.clear();
+            let p = json!({"intent_id": core["intent_id"], "lease_epoch": core["lease_epoch"],
+                "outcome": {"kind": "refused", "retryable": false, "reason": "no"}});
+            // `done` keeps the events for the comparison of two Swarms.
+            let c = w.who("driver", false);
+            let r = w.h.call(&c, "driver.intent_report", &p);
+            assert!(r.result.is_ok(), "{:?}", r.result);
+            w.heard.extend(r.events);
+            assert_eq!(hints(&mut w), more, "{kind} waits");
+        }
+    }
+
     /// `member.terminate` lists the intents that it issued. The ID of a hidden one is not
     /// among them, in the answer, its repeat and the lookup, also when it is long gone.
     fn terminated<S: FixtureStore>() {
@@ -1877,5 +1926,5 @@ mod tests {
     }
 
     on_both_stores!(twins leases cleanups lookups hidden_ids origins cursors stored_results extension_data
-        generated_in_format_2 after_an_abort terminated);
+        generated_in_format_2 after_an_abort hints_of_a_cleanup terminated);
 }
