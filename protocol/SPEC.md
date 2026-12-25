@@ -476,7 +476,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
 
   **(b) A driver's token, Swarm with authority `native`.**
   - **Never switched** (`mode_revision` 0). The holder can have bound sessions and sent messages, and no more: there are no credentials, spawned members, proposals or intents. The operator methods of (a) get `not_kernel_primary`, also `swarm.status`, so nobody can see which binding is the holder's.
-    1. Rotate with `--leaked`. Abort an open switch (`swarm.mode.abort`), or finish it and go on with (a): during `fencing_in`, `policy.commit` gets `transition_in_progress`, while the driver can still lease the messages.
+    1. Rotate with `--leaked`. Abort an open switch (`paseo.swarm.mode.abort`), or finish it and go on with (a): during `fencing_in`, `policy.commit` gets `transition_in_progress`, while the driver can still lease the messages.
     2. Commit the policy with `grants: []` in every Role. Keep every member in it, also the generated ones (those with `parent_member_id`): here their grants come from their Role, so this stops their messages too, and a member that is not in the policy cannot be bound in step 3.
     3. Give the driver its new token. It has to bind every member again, also the generated ones: `session.bind` replaces the binding of the holder.
     4. When all are bound again and `message.list` shows no `queued` message that you do not know, commit the former policy.
@@ -486,7 +486,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
   1. Rotate with `--leaked`. If the operator had a passphrase, set one again (§12.4): until then no approved call works.
   2. **The drivers and observers under it.** The rotation ends only what the operator itself issued. The output names the others that are not revoked, also those whose stored operator cannot be read or is no stored one, and those whose stored revocation contradicts itself (a token is still stored). For each whose token may have leaked too, follow (a), (b) or (d). Rotate all of these drivers before the first of them gets its new token.
   3. **Pull-only sessions** (`swarm.status`). Opening one takes an approval (§12.4). End each one that you do not know: `session.end`. The others need new credentials (`session.credential.issue`, approved).
-  4. An operator sends no messages, so none has to be stopped. It can also have committed a switch that the human had begun (`swarm.mode.get`: `last_transition`) or aborted it (then no switch is open, and nothing else shows it), and ended things (below the table).
+  4. An operator sends no messages, so none has to be stopped. It can also have committed a switch that the human had begun (`paseo.swarm.mode.get`: `last_transition`) or aborted it (then no switch is open, and nothing else shows it), and ended things (below the table).
 
   **(d) An observer's token.** It only submits observations (§13.2). It issues no credentials, opens no sessions and spawns nobody, so the rotation is all.
 
@@ -558,6 +558,8 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 - The `operator passphrase`, `operator approve`, `swarm downgrade`, `swarm downgrade prepare` and `swarm adopt` commands are Unix-only and fail closed elsewhere (§12.4). `swarm show`, `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform (Lead ruling #1387). No `operator` command removes a passphrase, or replaces one without the current passphrase or the recovery code. When both are lost, use `principal rotate`, which deletes the passphrase, the recovery code and the grants, and then `operator passphrase set`. Both are audited and need only access to the kernel home. The operator keeps its `principal_id` and its Swarms; §12.4 "Evidence after a rotation" says which phase-3 evidence still counts. `principal revoke` and `principal create` is not a replacement: the new operator gets the old one's Swarms only by adopting them one by one with the kernel stopped (§12.6).
 
 ### 12.4 Operator passphrase and grants (version 0.3, draft)
+
+**Names.** In §12.4 to §12.6, `swarm.register`, `swarm.mode.*`, `swarm.handback.*`, `shadow.*` and `placement.change` are methods of the migration extension. On the wire, and as `method` in a request file and in a grant, each has the prefix `paseo.` (§15.12). `swarm.downgrade` is no wire method and has no prefix, and audit events keep their kinds. `swarm.reconcile` was removed.
 
 Sources: `docs/phase3-operator-passphrase.md` (16c3ef1, revision 16fa6b7) with the Lead rulings in its §7 and §9, ruling #761, and ADR 261209-140000 §2. ADR 261208-201500 calls the grant an "operator session"; there is no session, only single-request grants.
 

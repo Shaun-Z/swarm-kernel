@@ -87,7 +87,7 @@ pub fn swarm_show(home: Option<&str>, swarm: &str, out: &mut dyn Write) -> Resul
         refusal(
             "kernel_running",
             "another process holds the instance lock. Beside `swarm-kernel serve` use \
-             swarm.mode.get and policy.get, or stop it first",
+             paseo.swarm.mode.get and policy.get, or stop it first",
         )
     })?;
     let record = open(&home)?

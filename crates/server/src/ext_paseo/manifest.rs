@@ -218,7 +218,7 @@ impl<S: Store> Service<S> {
         // Unreachable at the smallest configurable frame: refuse rather than exceed.
         if used > max_frame {
             self.notes.push(format!(
-                "swarm.mode.manifest {swarm}: {used} bytes exceed max_frame {max_frame}"
+                "paseo.swarm.mode.manifest {swarm}: {used} bytes exceed max_frame {max_frame}"
             ));
             return Err(KernelError::Internal);
         }

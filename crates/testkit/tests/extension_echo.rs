@@ -132,11 +132,11 @@ mod tests {
             "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
     }
 
-    /// A kernel with a registered `native` Swarm, a registered `kernel` Swarm, a created one
-    /// (its ID is returned) and one outside the scopes of everybody asked here.
     /// This needs an approval on every Swarm, whoever calls.
     const ASKS_FIRST: &str = "paseo.swarm.mode.begin";
 
+    /// A kernel with a registered `native` Swarm, a registered `kernel` Swarm, a created one
+    /// (its ID is returned) and one outside the scopes of everybody asked here.
     fn world<S: FixtureStore>(passphrase: bool) -> (Harness<S>, String) {
         let all = [SWARM, KERNEL];
         let ext = json!(["ext.paseo"]);

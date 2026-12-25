@@ -388,7 +388,9 @@ impl<S: Store> Service<S> {
         match detail.record.phase {
             TransitionPhase::FencingIn => {}
             TransitionPhase::DrainingOut => {
-                return Err(invalid("swarm.mode.settle applies to fencing_in only"));
+                return Err(invalid(
+                    "paseo.swarm.mode.settle applies to fencing_in only",
+                ));
             }
             TransitionPhase::Committed | TransitionPhase::Aborted => {
                 return Err(refused(Reason::TransitionClosed));

@@ -655,7 +655,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         LockState::Busy => {
             return Err(
                 "kernel_running: stop `swarm-kernel serve` first; a running kernel \
-                        is downgraded online with swarm.mode.begin"
+                        is downgraded online with paseo.swarm.mode.begin"
                     .into(),
             );
         }
