@@ -61,7 +61,7 @@ mod tests {
         members_that_the_driver_asked_for_end => spawned;
         a_native_session_ends_as_at_a_revocation => native;
         accepted_or_replaced_a_member_gets_its_mail_in_order => ways_out;
-        mail_from_below_a_suspended_member_waits_for_the_human => below;
+        mail_from_a_member_that_the_driver_asked_for_ends => below;
         a_rebind_that_waited_keeps_the_mark_and_its_number => rebind_waited;
         only_what_was_seen_is_accepted => accepted;
         a_driver_can_refuse_an_agent_that_it_did_not_start => key_in_use;
@@ -859,9 +859,9 @@ mod tests {
         }
     }
 
-    /// `kid` runs at `driver_b` below `lead` of `driver_a`. What it sent is honest: it is
-    /// neither handed out nor ended while only the suspension of `lead` stands in the way.
-    /// When `lead` has no session at all, the usual rule ends it.
+    /// `driver_a` asked for `kid` below its `lead`, and `kid` runs at `driver_b`. The holder can
+    /// have asked for it, so what it sent ends at the rotation, and its own session waits for the
+    /// human. What becomes of `lead` changes neither.
     fn below<S: FixtureStore>() {
         for lost in [false, true] {
             let mut h = harness::<S>();
@@ -881,18 +881,18 @@ mod tests {
             rotate(&mut h, "driver_a");
             let a = Driver::attached(&mut h, "driver_a", 3);
             assert_eq!(drain(&mut h, &[&a, &b]), Vec::<String>::new());
-            assert_eq!(state(&h, &id), (DeliveryState::Queued, false));
+            assert_eq!(state(&h, &id), (DeliveryState::Expired, false));
             if lost {
                 let p = json!({"swarm_id": SWARM, "session": {"session_id": LEAD, "epoch": 1},
                     "reason": "lost", "operation_id": "end"});
                 a.ask(&mut h, "session.end", &p).expect("end");
-                assert_eq!(drain(&mut h, &[&a, &b]), Vec::<String>::new());
-                assert_eq!(state(&h, &id), (DeliveryState::Expired, false));
             } else {
                 let lead = seen(&h, "lead").expect("suspended");
                 accept(&mut h, &[lead]);
-                assert_eq!(drain(&mut h, &[&a, &b]), ["of the kid"]);
             }
+            assert!(seen(&h, "kid").is_some());
+            assert_eq!(drain(&mut h, &[&a, &b]), Vec::<String>::new());
+            assert_eq!(state(&h, &id), (DeliveryState::Expired, false));
         }
     }
 
