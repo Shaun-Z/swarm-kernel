@@ -358,7 +358,107 @@ mod tests {
     /// not one.
     #[test]
     fn a_generated_member_is_shown_as_one() {
-        const OTHER: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+        let mut h = with_generated();
+        let shown = sessions::list(h.service.store(), &SWARM.parse().unwrap()).unwrap();
+        let shown: Vec<_> = shown["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["member_id"].clone(),
+                    s["generated"].clone(),
+                    s["suspended"].clone(),
+                )
+            })
+            .collect();
+        let from = |parent: &str, by: &[&str]| json!({"parent_member_id": parent, "asked_by": by, "imported": false, "new_agent": false});
+        assert_eq!(
+            shown,
+            [
+                (json!("grandkid"), from("kid", &[DRV, OTHER]), json!(true)),
+                (json!("kid"), from("lead", &[DRV]), json!(true)),
+                (json!("lead"), Value::Null, json!(true)),
+            ]
+        );
+        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {});
+        assert_eq!(done.unwrap()["still_suspended"], 0);
+        let words = ["  member:", "  generated:", "  asked by:", "  above it:"];
+        let lines: Vec<&str> = saw
+            .lines()
+            .filter(|l| words.iter().any(|w| l.starts_with(w)))
+            .collect();
+        let (stolen, other) = (asked(DRV), asked(OTHER));
+        let kid = ["  generated: below \"lead\"", stolen.as_str()];
+        let mut want = vec![
+            "  member:  \"grandkid\"",
+            "  generated: below \"kid\"",
+            &stolen,
+            &other,
+        ];
+        want.push("  above it:  \"kid\"");
+        want.extend(kid);
+        want.push("  member:  \"kid\"");
+        want.extend(kid);
+        want.push("  member:  \"lead\"");
+        assert_eq!(lines, want);
+    }
+
+    /// A human decides by this text, so it says what the ledger says: who asked, that nobody
+    /// did or can say, and that an operator has started a new agent since.
+    #[test]
+    fn the_human_reads_what_the_ledger_says_of_who_asked() {
+        let since = "  new agent: an operator has started one for it since".to_owned();
+        for (list, by) in [
+            (json!([DRV]), vec![asked(DRV)]),
+            (json!([DRV, OTHER]), vec![asked(DRV), asked(OTHER)]),
+            (
+                json!([]),
+                vec!["  asked by:  no driver, imported by a switch".to_owned()],
+            ),
+            (Value::Null, vec!["  asked by:  nobody can say".to_owned()]),
+        ] {
+            for restored in [None, Some(7)] {
+                let mut h = with_generated();
+                let dir = h.service.store().dir().unwrap().to_owned();
+                let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                let stored = (!list.is_null()).then(|| list.to_string());
+                let sql = "UPDATE used_members SET asked_by = ?1, restored = ?2
+                           WHERE member_id = 'grandkid'";
+                assert_eq!(db.execute(sql, (&stored, restored)), Ok(1));
+                let shown = sessions::list(h.service.store(), &SWARM.parse().unwrap()).unwrap();
+                let imported = list.as_array().is_some_and(Vec::is_empty);
+                assert_eq!(
+                    shown["sessions"][0]["generated"],
+                    json!({"parent_member_id": "kid", "asked_by": list, "imported": imported,
+                        "new_agent": restored.is_some()})
+                );
+                let which = members(&["grandkid"]);
+                let (done, saw) = accept(&mut h, OP, &which, PASSPHRASE, || {});
+                done.unwrap();
+                let lines = saw
+                    .lines()
+                    .skip_while(|l| !l.starts_with("  generated:"))
+                    .skip(1);
+                let lines: Vec<&str> = lines
+                    .take_while(|l| !l.starts_with("  above it:"))
+                    .collect();
+                let mut want = by.clone();
+                want.extend(restored.map(|_| since.clone()));
+                assert_eq!(lines, want, "{list} {restored:?}");
+            }
+        }
+    }
+
+    const OTHER: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+
+    fn asked(by: &str) -> String {
+        format!("  asked by:  {by} (for it or for a member above it)")
+    }
+
+    /// kid below lead, asked for by the leaked driver, and grandkid below it by the other one.
+    /// All three are suspended.
+    fn with_generated() -> Harness<SqliteStore> {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                 "capabilities": ["lifecycle"]})
@@ -414,52 +514,7 @@ mod tests {
         operator::set(store, &mut typed, &OsRandom, &op, WallMs(NOW)).unwrap();
         rotate(store);
 
-        let shown = sessions::list(h.service.store(), &SWARM.parse().unwrap()).unwrap();
-        let shown: Vec<_> = shown["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| {
-                (
-                    s["member_id"].clone(),
-                    s["generated"].clone(),
-                    s["suspended"].clone(),
-                )
-            })
-            .collect();
-        let from = |parent: &str, by: &[&str]| json!({"parent_member_id": parent, "asked_by": by, "imported": false});
-        assert_eq!(
-            shown,
-            [
-                (json!("grandkid"), from("kid", &[DRV, OTHER]), json!(true)),
-                (json!("kid"), from("lead", &[DRV]), json!(true)),
-                (json!("lead"), Value::Null, json!(true)),
-            ]
-        );
-        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {});
-        assert_eq!(done.unwrap()["still_suspended"], 0);
-        let words = ["  member:", "  generated:", "  asked by:", "  above it:"];
-        let lines: Vec<&str> = saw
-            .lines()
-            .filter(|l| words.iter().any(|w| l.starts_with(w)))
-            .collect();
-        let (stolen, other) = (
-            format!("  asked by:  {DRV}"),
-            format!("  asked by:  {OTHER}"),
-        );
-        let kid = ["  generated: below \"lead\"", stolen.as_str()];
-        let mut want = vec![
-            "  member:  \"grandkid\"",
-            "  generated: below \"kid\"",
-            &stolen,
-            &other,
-        ];
-        want.push("  above it:  \"kid\"");
-        want.extend(kid);
-        want.push("  member:  \"kid\"");
-        want.extend(kid);
-        want.push("  member:  \"lead\"");
-        assert_eq!(lines, want);
+        h
     }
 
     struct Home(PathBuf);

@@ -71,9 +71,11 @@ fn entry(s: &ShownSession, origins: &Origins) -> Value {
         }
     }
     if let Some(o) = s.member.as_ref().and_then(|m| origins.get(m)) {
-        let asked: Vec<String> = o.asked_by.iter().map(ToString::to_string).collect();
+        let texts = |by: &BTreeSet<_>| by.iter().map(ToString::to_string).collect::<Vec<_>>();
         let generated = json!({"parent_member_id": o.parent.as_ref().map(MemberId::as_str),
-            "asked_by": asked, "imported": o.imported});
+            "asked_by": o.asked_by.as_ref().map(texts),
+            "imported": o.asked_by.as_ref().is_some_and(BTreeSet::is_empty),
+            "new_agent": o.new_agent});
         out.insert("generated".to_owned(), generated);
     }
     if !s.sound {
@@ -156,16 +158,20 @@ fn chosen(rows: &[ShownSession], swarm: &SwarmId, which: &Which) -> Result<Vec<O
 
 /// The lines that say who asked for a generated member.
 fn asked_by(o: &Origin) -> Vec<String> {
-    if o.asked_by.is_empty() {
-        let how = if o.imported {
-            "imported by a switch"
-        } else {
-            "nobody can say"
-        };
-        return vec![format!("  asked by:  {how}")];
+    let mut lines = match &o.asked_by {
+        None => vec!["  asked by:  nobody can say".to_owned()],
+        Some(by) if by.is_empty() => {
+            vec!["  asked by:  no driver, imported by a switch".to_owned()]
+        }
+        Some(by) => {
+            let line = |by| format!("  asked by:  {by} (for it or for a member above it)");
+            by.iter().map(line).collect()
+        }
+    };
+    if o.new_agent {
+        lines.push("  new agent: an operator has started one for it since".to_owned());
     }
-    let line = |by| format!("  asked by:  {by}");
-    o.asked_by.iter().map(line).collect()
+    lines
 }
 
 /// The lines that say that `member` is a generated one, and who stands above it.

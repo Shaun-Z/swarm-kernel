@@ -384,24 +384,24 @@ fn unbound<K>(m: &MemberRow<K>) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
     pub parent: Option<MemberId>,
-    /// Every driver that asked for the member or for one above it. Empty: nobody can say who
-    /// asked for it, except for an imported one.
-    pub asked_by: BTreeSet<DriverId>,
-    /// An operator brought it, by a switch to `kernel`.
-    pub imported: bool,
+    /// Who asked for it, as it is stored. Nobody: an operator brought it, by a switch to
+    /// `kernel`.
+    pub asked_by: AskedBy,
+    /// An operator has started a new agent for it since.
+    pub new_agent: bool,
 }
 
-/// Where each live generated member of `swarm` comes from, by the measure of [`plan`].
+/// Where each live generated member of `swarm` comes from. A human reads this before a member
+/// may act again, so it tells also what [`plan`] no longer counts.
 pub fn origins<K>(found: &Found<K>, swarm: &SwarmId) -> BTreeMap<MemberId, Origin> {
     let live = |m: &&MemberRow<K>| m.live() && m.swarm == Some(*swarm);
     let origin = |m: &MemberRow<K>| {
         let member = m.member.clone()?;
         let used = found.used.get(&(*swarm, member.clone()));
-        let asked_by = used.and_then(Used::now);
         let origin = Origin {
             parent: m.parent.clone(),
-            imported: asked_by.as_ref().is_some_and(BTreeSet::is_empty),
-            asked_by: asked_by.unwrap_or_default(),
+            asked_by: used.and_then(|u| u.asked_by.clone()),
+            new_agent: used.is_some_and(|u| u.restored.is_some()),
         };
         Some((member, origin))
     };
