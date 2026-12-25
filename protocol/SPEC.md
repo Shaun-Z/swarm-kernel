@@ -468,7 +468,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
     - The driver leased it. Work that was leased more than once counts as leased by it, because the ledger names only the last driver.
     - It goes to a **placement that the driver reported** (§14.7), or of which nobody can say who set it. The placement in the work decides, not the current one of the Swarm. One that an operator set, or that another driver reported, spares it (§15.12).
     - It waits (`depends_on`) for work that the driver ever leased or that ends here, directly or through other work, also when that is `done`: the holder can have reported that, and with it where the next one runs. A dependency that is missing or cannot be read counts as the driver's.
-    - It is the `reset` of a generated member that counts: it starts the member again with the launch and the prompt that the holder chose. The `reset` of a policy member goes on, because its launch comes from the policy.
+    - It is the `reset` of a generated member that counts: it starts the member again with the launch and the prompt that the holder chose. The `reset` of a policy member that was never generated goes on, because its launch comes from the policy.
 
     Work that readably nobody has leased is `cancelled`. Any other is `failed`, with a `cleanup` (§14.7) for the driver that leased it. That `cleanup` closes no agent that a current session has (§14.7), so the agent of a `rebind` goes on.
   - It terminates the generated members without a session that count, also those that a human approved. It rejects the driver's pending proposals, and those whose parent counts.
@@ -499,6 +499,8 @@ This section is node-local and not part of the wire protocol. It defines how pri
   - The holder can have started an agent under the `replay_key` of open work. A driver that keeps the contract of §14.7 does not take it over and refuses the work: `replay_key_in_use`. Until you have looked at the driver's harness, such an agent can be there. It has no session. Remove it, and issue the work again.
   - The holder can have taken honest messages to the driver's members and reported them as `handed_off`, so that the agent never got them. Look at the `handed_off` messages to these members since the token may have leaked (`message.list`), ask the agents, and send again what is missing.
   - A member that the holder ended is over for good, and its ID with it (§14.3). Its agent may be closed already: another driver can have carried out the `archive` before the rotation.
+  - A generated member that two drivers asked for is spared when the text of the answer to this driver cannot be read. If that counted, one damaged answer would end every generated member of the others.
+  - When two Swarms admitted a member with the same ID in the same millisecond, and the row and the `create` of one of them are gone, its answer is taken for the other one.
   - A withdrawn message has probably been read: it was in the inbox, and a driver had handed it over.
   - What the holder wrote stays in the history: whoever could read it still finds it with `message.list` and `message.get`.
   - An `uncertain` message whose credential the kernel no longer has (30 days after its end) ends as well, also when a member of another driver sent it.

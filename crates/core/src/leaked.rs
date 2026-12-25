@@ -432,12 +432,11 @@ struct Answers {
 fn asked<K>(found: &Found<K>, whose: &Whose<'_>) -> Answers {
     let mut out = Answers::default();
     for row in &found.spawns {
-        let answers = if row.by == Some(PrincipalRef::Driver(whose.driver)) {
-            &mut out.own
-        } else if whose.other(row.by) {
+        // One to nobody that can be read may be the driver's.
+        let answers = if whose.other(row.by) {
             &mut out.others
         } else {
-            continue;
+            &mut out.own
         };
         answers.add(row);
     }
@@ -632,6 +631,14 @@ impl<'a> Named<'a> {
         out
     }
 
+    /// Whether an answer that is not readably to another principal can name this member.
+    fn can_be_own(&self, swarm: Option<SwarmId>, name: Option<&MemberId>) -> bool {
+        let (Some(swarm), Some(name)) = (swarm, name) else {
+            return true;
+        };
+        self.any || self.of(swarm, name).any(|a| !a.others)
+    }
+
     /// The answers that can be about the member `name` of `swarm`.
     fn of<'b>(&'b self, swarm: SwarmId, name: &MemberId) -> impl Iterator<Item = &'b Answered<'a>> {
         let all = self.by.get(name).into_iter().flatten();
@@ -644,7 +651,9 @@ impl<'a> Named<'a> {
 ///
 /// - no answer to the driver names it, or only one whose `create` is gone while that of
 ///   another principal is there and says that it is this member;
-/// - an answer to another principal does, or a switch to `kernel` imported it;
+/// - an answer to another principal does, or the last switch to `kernel` imported it, or a
+///   switch retired it and no answer can say that the driver asked: an earlier switch may have
+///   imported it;
 /// - its parent is clean, or a member of the policy that nobody spawned. What the driver's
 ///   member asked for at another driver is the driver's too.
 ///
@@ -666,6 +675,12 @@ impl<'a> Named<'a> {
 ///
 /// `archive` and `cleanup` never end: they remove something, wait for nothing and carry no
 /// place.
+///
+/// Two limits, beside the one in the table. A member that two drivers asked for is spared when
+/// the text of the answer to this driver cannot be read: if that counted, one damaged answer
+/// would end every member of the others. And when the same name was admitted in two Swarms in
+/// the same millisecond, and the row and the `create` of one are gone, its answer is taken for
+/// the other one.
 struct Clean<'a, K> {
     found: &'a Found<K>,
     /// Whether ended generations are judged too.
@@ -712,7 +727,7 @@ impl<'a, K> Clean<'a, K> {
                         || !unbound(m) && asked.others.name(found, m, false)
                         || imported(found, m)
                         // An earlier switch may have imported it, of which nothing is kept.
-                        || m.retired)
+                        || m.retired && !out.answers.can_be_own(m.swarm, m.member.as_ref()))
             })
             .collect();
         // From the roots down. What never gets a clean parent, as in a circle, is not clean.

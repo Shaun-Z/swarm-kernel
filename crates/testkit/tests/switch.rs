@@ -544,6 +544,42 @@ mod tests {
         );
     }
 
+    /// The placement that a switch brings is stored as the import's, not as an operator's
+    /// (SPEC §14.8), and reads back from the ledger as that.
+    #[test]
+    fn a_switch_stores_that_it_brought_the_placement() {
+        use swarm_kernel_core::authority::PlacementOrigin;
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_testkit::backend::FixtureStore;
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        fn placed<S: FixtureStore>() -> Option<PlacementOrigin> {
+            let items = manifest();
+            let b = begin_params("op-b", json!(["kid"]), &manifest_of(&items), 2);
+            let mut f = fixture();
+            grant(&mut f, "operator", &b);
+            let mut h = authority_harness::<S>(&f).unwrap();
+            let op = h.caller("operator").unwrap().on(ConnectionId(1));
+            let mut ask = |method: &str, p: &Value| {
+                let r = h.call_at(&op, Version::V0_3, method, p);
+                r.ok().unwrap_or_else(|| panic!("{method}: {r:?}")).clone()
+            };
+            let transition = ask("paseo.swarm.mode.begin", &b)["transition_id"].clone();
+            let settle = json!({"operation_id": "op-s", "items": items,
+                "transition_id": transition});
+            ask("paseo.swarm.mode.settle", &settle);
+            let commit = json!({"operation_id": "op-c", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"),
+                    binding("alice", DRV, "agent-alice")]});
+            ask("paseo.swarm.mode.commit", &commit);
+            let record = h.service.store().authority(&SWARM.parse().unwrap());
+            record.unwrap().unwrap().ext.placed_by
+        }
+        assert_eq!(placed::<SqliteStore>(), Some(PlacementOrigin::Import));
+        assert_eq!(placed::<MemoryStore>(), Some(PlacementOrigin::Import));
+    }
+
     /// Lead #224 B3: a revocation that another connection (the `principal revoke`
     /// CLI) commits after the commit's checks and before its write refuses the
     /// import: the binding principal is checked again inside the switch's own
