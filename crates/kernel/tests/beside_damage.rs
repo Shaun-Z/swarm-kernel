@@ -852,10 +852,12 @@ mod tests {
                     "1 more are ended because nobody can say who issued them",
                     "session.credential.issue",
                     "swarm.status",
-                    "new token LAST",
-                    "member.terminate, scope remove",
+                    "Do NOT give the driver its new token yet",
+                    "policy.commit with grants []",
+                    "member.terminate with scope remove",
                     "member.reject",
-                    "session.open",
+                    "member.reset",
+                    "last give the grants back",
                     "credential list",
                 ] {
                     assert!(err.contains(words), "{words}: {err}");
@@ -903,7 +905,7 @@ mod tests {
         let (done, _, err) = home.run(&["principal", "rotate", "--leaked", "--id", &id]);
         assert!(done, "{err}");
         assert!(err.contains("nothing else to end"), "{err}");
-        for words in ["still there", "session.end", "member.", "LAST"] {
+        for words in ["still there", "session.end", "member.", "Do NOT"] {
             assert!(!err.contains(words), "{words}: {err}");
         }
     }
