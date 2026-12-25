@@ -1410,24 +1410,26 @@ mod tests {
         Back,
     }
 
-    /// A asked for `up`, and the host spawned `down` below it and `last` below that. The switch
-    /// names a session for the lower two only.
-    fn below_what_the_rotation_ends<S: FixtureStore>(then: Then) {
+    /// A asked for the first of `names`, and the host spawned the second below it and the third
+    /// below that. The switch names a session for the lower two only.
+    fn below_what_the_rotation_ends<S: FixtureStore>(then: Then, names: [&str; 3]) {
+        let [up, down, last] = names;
         let mut w = World::<S>::new(1, true);
-        w.spawn_below("lead", "up", "codex");
+        w.spawn_below("lead", up, "codex");
         w.hand_back();
-        w.host = [("up", "lead"), ("down", "up"), ("last", "down")]
+        w.host = [(up, "lead"), (down, up), (last, down)]
             .map(|(m, p)| (m.to_owned(), p.to_owned()))
             .into();
         for (m, p) in w.host.clone() {
-            let past = w.past("up");
+            let past = w.past(up);
             w.past.insert(m.clone(), past);
             w.parents.insert(m, p);
         }
         let next = w.configured.clone();
         assert!(w.commit(&next, &[]));
-        w.switch_without(Some("up"));
-        let lower = ["down", "last"].map(str::to_owned);
+        w.switch_without(Some(up));
+        let mut lower = [down, last].map(str::to_owned);
+        lower.sort();
         assert!(lower.iter().all(|m| w.session(m).is_some()));
         let who = w.h().principal_ref("a").expect("principal");
         let now = w.h().clock.wall();
@@ -1437,7 +1439,7 @@ mod tests {
         let done = done.expect("rotate").expect("stored");
         let listed = done.ends_with_parent.iter().map(|(_, m)| m.to_string());
         assert_eq!(listed.collect::<Vec<_>>(), lower);
-        assert_eq!(w.lineage("up").as_deref(), Some("terminated"));
+        assert_eq!(w.lineage(up).as_deref(), Some("terminated"));
         // Until the kernel ends them they are there and can do nothing.
         w.attach();
         for m in &lower {
@@ -1456,8 +1458,8 @@ mod tests {
         }
         if then == Then::Back {
             let mut next = w.configured.clone();
-            next.insert("up".to_owned());
-            assert!(w.commit(&next, &["up".to_owned()]));
+            next.insert(up.to_owned());
+            assert!(w.commit(&next, &[up.to_owned()]));
         }
         if then == Then::Start {
             w.restart();
@@ -1494,8 +1496,182 @@ mod tests {
     #[test]
     fn whoever_stands_below_what_the_rotation_ends_goes_with_it() {
         for then in [Then::Tick, Then::Start, Then::Back] {
-            below_what_the_rotation_ends::<SqliteStore>(then);
-            below_what_the_rotation_ends::<MemoryStore>(then);
+            // Also when no name comes after that of its parent.
+            for names in [
+                ["up", "down", "last"],
+                ["n3", "n2", "n1"],
+                ["n1", "n2", "n3"],
+            ] {
+                below_what_the_rotation_ends::<SqliteStore>(then, names);
+                below_what_the_rotation_ends::<MemoryStore>(then, names);
+            }
+        }
+    }
+
+    impl<S: FixtureStore> World<S> {
+        /// The host has these generated members, each below the one named beside it.
+        fn hosts(&mut self, all: &[(&str, &str)]) {
+            for (m, p) in all {
+                self.host.insert((*m).to_owned(), (*p).to_owned());
+                self.parents.insert((*m).to_owned(), (*p).to_owned());
+                self.past.entry((*m).to_owned()).or_default();
+            }
+            let next = self.configured.clone();
+            assert!(self.commit(&next, &[]), "{:?}", self.trace);
+        }
+    }
+
+    impl World<SqliteStore> {
+        fn db(&self) -> rusqlite::Connection {
+            let dir = self.store().dir().expect("a directory");
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            db.execute_batch("PRAGMA foreign_keys = 0").expect("sql");
+            db
+        }
+
+        /// Whom the ledger names for `m` in `swarm`.
+        fn stored(&self, swarm: &str, m: &str) -> Option<String> {
+            let sql = "SELECT asked_by FROM used_members WHERE swarm_id = ?1 AND member_id = ?2";
+            let got = self.db().query_row(sql, [swarm, m], |r| r.get(0));
+            got.expect("one row")
+        }
+    }
+
+    /// In a `native` Swarm the host decides who lives. The rotation tells nobody there that the
+    /// kernel is about to end them.
+    fn nobody_ends_with_a_parent_in_a_native_swarm<S: FixtureStore>() {
+        let mut w = World::<S>::new(1, true);
+        w.spawn_below("lead", "up", "codex");
+        w.hand_back();
+        w.host.clear();
+        w.hosts(&[("up", "lead"), ("down", "up")]);
+        w.switch_without(Some("up"));
+        w.hand_back();
+        // The policy of the host names them no more; the rows are as they were.
+        w.host.clear();
+        w.hosts(&[]);
+        let who = w.h().principal_ref("a").expect("principal");
+        let now = w.h().clock.wall();
+        let forms = swarm_kernel_testkit::fakes::forms();
+        let store = w.h().service.store_mut();
+        let done = store.rotate_leaked(&who, [1; 32], now, &forms);
+        let done = done.expect("rotate").expect("stored");
+        assert_eq!(w.lineage("up").as_deref(), Some("terminated"));
+        assert_eq!(w.lineage("down").as_deref(), Some("active"));
+        assert_eq!(done.ends_with_parent, []);
+        w.h().tick().expect("tick");
+        assert_eq!(w.lineage("down").as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn a_native_swarm_has_nobody_that_ends_with_its_parent() {
+        nobody_ends_with_a_parent_in_a_native_swarm::<SqliteStore>();
+        nobody_ends_with_a_parent_in_a_native_swarm::<MemoryStore>();
+    }
+
+    /// `x` had two generations, the policy has taken it over, and `y` below it lives. Retention
+    /// keeps the last generation of `x` only.
+    #[test]
+    fn retention_keeps_one_generation_of_a_parent() {
+        let mut w = World::<SqliteStore>::new(1, true);
+        w.spawn_below("lead", "x", "codex");
+        w.hand_back();
+        w.host.clear();
+        w.hosts(&[("x", "lead")]);
+        w.switch_without(Some(""));
+        let mut next = w.configured.clone();
+        next.insert("x".to_owned());
+        assert!(w.commit(&next, &[]));
+        w.hand_back();
+        w.host.clear();
+        w.hosts(&[("y", "x")]);
+        w.switch_without(Some(""));
+        let rows = |w: &World<SqliteStore>| -> String {
+            let sql = "SELECT group_concat(member_id || generation || state, ' ')
+                FROM (SELECT * FROM lineage ORDER BY member_id, generation)";
+            w.db().query_row(sql, [], |r| r.get(0)).expect("rows")
+        };
+        assert_eq!(rows(&w), "x1terminated x2terminated y1active");
+        w.pass(40 * DAY);
+        w.pass(40 * DAY);
+        assert_eq!(rows(&w), "x2terminated y1active");
+        w.restart();
+        assert_eq!(w.lineage("y").as_deref(), Some("active"));
+    }
+
+    /// A member of one Swarm says nothing of the one with its name in another Swarm.
+    #[test]
+    fn an_upgrade_keeps_the_swarms_apart() {
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        let mut w = World::<SqliteStore>::new(1, true);
+        w.spawn_below("lead", "kid", "codex");
+        let db = w.db();
+        let list = |sql: &str| -> Vec<String> {
+            let mut s = db.prepare(sql).expect("sql");
+            let rows = s.query_map([], |r| r.get(0)).expect("rows");
+            rows.map(|r| r.expect("text")).collect()
+        };
+        for table in ["swarms", "policies"] {
+            let sql = format!("SELECT name FROM pragma_table_info('{table}')");
+            let columns = list(&sql).join(", ");
+            let other = columns
+                .replace("swarm_id", &format!("'{OTHER}'"))
+                .replace("team_id", "team_id || 'x'");
+            let sql = format!("INSERT INTO {table} ({columns}) SELECT {other} FROM {table}");
+            assert_eq!(db.execute(&sql, []), Ok(1), "{table}");
+        }
+        let there = ["lead", "kid"].map(str::to_owned).into();
+        let there = policy(&there, &BTreeMap::new()).to_string().into_bytes();
+        let sql = "UPDATE policies SET policy = ?1 WHERE swarm_id = ?2";
+        assert_eq!(db.execute(sql, rusqlite::params![there, OTHER]), Ok(1));
+        db.execute_batch(&format!(
+            "INSERT INTO used_members (swarm_id, member_id)
+                 VALUES ('{OTHER}', 'lead'), ('{OTHER}', 'kid');
+             ALTER TABLE used_members DROP COLUMN asked_by;
+             ALTER TABLE used_members DROP COLUMN restored;
+             ALTER TABLE proposals DROP COLUMN asked_by;
+             ALTER TABLE swarm_authority DROP COLUMN placed_by;
+             ALTER TABLE intents DROP COLUMN placed_by;
+             ALTER TABLE sessions DROP COLUMN suspended;
+             ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21"
+        ))
+        .expect("as before schema 22");
+        let dir = w.store().dir().expect("a directory").to_owned();
+        let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        drop(SqliteStore::open(&dir, faults));
+        assert_eq!(w.stored(SWARM, "kid"), None);
+        for (swarm, m) in [(SWARM, "lead"), (OTHER, "lead"), (OTHER, "kid")] {
+            assert_eq!(w.stored(swarm, m).as_deref(), Some("[]"), "{swarm} {m}");
+        }
+    }
+
+    /// Two rows of one ID contradict each other, and a running kernel has read none of them:
+    /// nobody can say who asked for a member that is spawned below it, and the host cannot
+    /// bring one there with a policy.
+    #[test]
+    fn two_rows_of_a_parent_say_nothing() {
+        for native in [false, true] {
+            let mut w = World::<SqliteStore>::new(1, true);
+            w.spawn_below("lead", "kid", "codex");
+            w.all_work("b");
+            if native {
+                w.hand_back();
+            }
+            let sql = "INSERT INTO used_members VALUES (?1, 'kid', '[]', NULL)";
+            assert_eq!(w.db().execute(sql, [SWARM]), Ok(1));
+            if !native {
+                w.spawn_below("kid", "below", "codex");
+                assert_eq!(w.stored(SWARM, "below"), None);
+                continue;
+            }
+            w.host = [("kid", "lead"), ("below", "kid")]
+                .map(|(m, p)| (m.to_owned(), p.to_owned()))
+                .into();
+            let next = w.configured.clone();
+            assert!(!w.commit(&next, &[]));
+            assert!(w.trace.last().expect("why").contains("corrupt_store"));
+            let sql = "SELECT count(*) FROM used_members WHERE member_id = 'below'";
+            assert_eq!(w.db().query_row(sql, [], |r| r.get(0)), Ok(0));
         }
     }
 
