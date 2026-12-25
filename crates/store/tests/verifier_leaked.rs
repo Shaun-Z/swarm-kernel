@@ -153,10 +153,12 @@ mod tests {
         .unwrap();
     }
 
-    /// 1 of driver A, 2 of driver B, 3 of the operator.
+    /// 1 of driver A, 2 of driver B, 3 of the operator, all for a session of B: only the
+    /// issuer tells them apart.
     fn issued() -> H {
         let h = world();
         let db = raw(&h);
+        db.execute("UPDATE sessions SET driver = ?1", [B]).unwrap();
         for (n, by) in [(1, A), (2, B), (3, OP)] {
             row(&db, n, SWARM, by);
         }
@@ -174,7 +176,12 @@ mod tests {
         let token = [N.fetch_add(1, Ordering::Relaxed); 32];
         let store = h.service.store_mut();
         store
-            .rotate_leaked(&who(whose), token, WallMs(NOW + 1))
+            .rotate_leaked(
+                &who(whose),
+                token,
+                WallMs(NOW + 1),
+                &swarm_kernel_testkit::fakes::forms(),
+            )
             .unwrap()
             .unwrap()
     }
@@ -260,7 +267,12 @@ mod tests {
                 let epoch = "SELECT quote(epoch) || quote(token_hash) FROM principals";
                 let was = texts(&raw(&h), epoch);
                 let store = h.service.store_mut();
-                let done = store.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1));
+                let done = store.rotate_leaked(
+                    &who(A),
+                    [9; 32],
+                    WallMs(NOW + 1),
+                    &swarm_kernel_testkit::fakes::forms(),
+                );
                 assert!(done.is_err(), "{index}: {done:?}");
                 assert_eq!(
                     [bytes(&h, 1), bytes(&h, 2), bytes(&h, 3)],
@@ -410,7 +422,13 @@ mod tests {
                 let command = move || {
                     let mut s = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
                     if flag {
-                        s.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1)).unwrap();
+                        s.rotate_leaked(
+                            &who(A),
+                            [9; 32],
+                            WallMs(NOW + 1),
+                            &swarm_kernel_testkit::fakes::forms(),
+                        )
+                        .unwrap();
                     } else {
                         s.rotate_principal(&who(A), [9; 32], WallMs(NOW + 1))
                             .unwrap();
@@ -456,7 +474,13 @@ mod tests {
             let dir = h.service.store().dir().unwrap().to_owned();
             let command = move || {
                 let mut s = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-                s.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1)).unwrap();
+                s.rotate_leaked(
+                    &who(A),
+                    [9; 32],
+                    WallMs(NOW + 1),
+                    &swarm_kernel_testkit::fakes::forms(),
+                )
+                .unwrap();
             };
             let p = json!({"swarm_id": SWARM, "worker_generation": LARGEST,
                 "binding_kinds": ["paseo"], "operation_id": "thief"});
@@ -493,7 +517,12 @@ mod tests {
             attach(&mut h, "a", LARGEST);
             h.faults.arm(point, 1);
             let store = h.service.store_mut();
-            let r = store.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1));
+            let r = store.rotate_leaked(
+                &who(A),
+                [9; 32],
+                WallMs(NOW + 1),
+                &swarm_kernel_testkit::fakes::forms(),
+            );
             assert!(r.is_err(), "{point}");
             assert_eq!(numbers(&h), [format!("1:{LARGEST}")], "{point}");
             assert!(works(&h, 1), "{point}");

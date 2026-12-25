@@ -15980,8 +15980,9 @@ mod tests {
                             before.clone()
                         } else {
                             let now: i64 = i64::try_from(h.clock.wall().0).unwrap();
-                            let ended = format!("Integer({now})|Text(\"authority_changed\")|Null");
-                            let end = |r: &String| match r.strip_suffix("Null|Null|Null") {
+                            let ended =
+                                format!("Integer({now})|Text(\"authority_changed\")|Null|Null");
+                            let end = |r: &String| match r.strip_suffix("Null|Null|Null|Null") {
                                 Some(open) => format!("{open}{ended}"),
                                 None => r.clone(),
                             };
