@@ -1,5 +1,7 @@
 # Phase 3 Operator passphrase: design proposal (P3-0a)
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 Status: proposal from `kernel-dev` for the Lead. It is input for SPEC §12 and ADR text and does not change the SPEC itself. No production code exists yet.
 
 Decision being implemented: ADR 261208-201500, section "第三阶段的口令方案". Summary of that decision:

@@ -56,5 +56,5 @@ Drafted by kernel-dev and integration-dev (capture answers in #324), reviewed by
 - `terminate` `outcome`: bounded per-target results (at most 64 of `{member_id, result}`), `total` and `truncated`.
 - `reconnect` / `restore`: `scope` (member or workspace), 0 to 64 placement changes, `total` and `truncated`.
 - `spawn_approval` is a fresh attempt keyed by `proposal_ref`.
-- A send failure before routing, when the capped branch is unknowable, is an attribution gap (`shadow.gap`, reason `other`), never a guessed stage.
+- A send failure before routing, when the capped branch is unknowable, is an attribution gap (`paseo.shadow.gap`, reason `other`), never a guessed stage.
 - Fields the plugin could not determine are omitted and named in `unavailable`; early failures validate with partial fields.

@@ -1,5 +1,7 @@
 # D2: from the merged switch code to the first switched Swarm
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 **Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). The recommended options of Q7, Q9 and Q10 (decided 2026-12-13, by the human). The recommended options of Q3 and Q4 (decided 2026-12-14, by the human). The consents of Q6 are given check by check; 8a to 8c still need theirs. No Swarm is approved for a switch.
 
 Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000, 261212-104500 and 261212-193000 are fixed inputs.
@@ -687,7 +689,7 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 
 ## 8. D2-9: the activation itself
 
-**Who.** Only the human at the host. Agents cannot switch: no tool offers it, and the kernel accepts `swarm.mode.begin` only with a single-use grant that the human issues with the passphrase in a terminal. The Operator must be set to `token+passphrase`.
+**Who.** Only the human at the host. Agents cannot switch: no tool offers it, and the kernel accepts `paseo.swarm.mode.begin` only with a single-use grant that the human issues with the passphrase in a terminal. The Operator must be set to `token+passphrase`.
 
 **What the activation means.** D2-9c removes the constant `primaryActivationEnabled`, so this version of the plugin can switch. It switches nothing by itself. Without kernel settings and an enrolled Swarm the panel only explains the requirements. Every Swarm stays on Paseo until its own approval.
 

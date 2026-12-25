@@ -1,5 +1,7 @@
 # Phase 2 shadow mode
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 P2-1 design. The native plugin and Paseo decide and deliver in both `off` and `shadow`. A shadow kernel evaluates copies of selected operations against an Operator-applied Policy snapshot and writes independent comparison evidence. Shadow covers one Paseo daemon, one local kernel, and the Swarms explicitly enrolled on that daemon. Sources are the accepted [migration roadmap](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-034153-kernel-migration-roadmap.md), [Operator authentication decision](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-201500-kernel-operator-authentication.md), [operations ADR](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-034152-kernel-session-driver-project-and-operations.md), [protocol SPEC](../protocol/SPEC.md), [P0-8 seam map](migration-seams.md), and the Lead's rulings #269, #295 and #301. Source locations below refer to the plugin after the merge at `8efe0f2`. The two human decisions are recorded in §9.
 
 ## 1. Mode and enrolment

@@ -1,5 +1,7 @@
 # P3-16 D1d — Enrolment checks during a transition
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 Design approved by the Lead on 2026-12-11; not implemented. Keep admission closed from the protected enrolment through the verified hand-back. An unrelated Swarm's control changes may advance the witnessed host revision while this Swarm's transition proceeds.
 
 ## Compare revisions in their own domains

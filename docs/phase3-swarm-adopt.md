@@ -1,5 +1,7 @@
 # P3-20 option E: `swarm adopt`
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 Status: approved by the Lead with changes (#2624), which are included below. The code and SPEC change follow as their own patch after P3-21.
 Basis: ADR `.forge/adr/261212-104500-*.md` §2, the design in #2069 §3, SPEC §12.2 to §12.5 and §14.9 at d92b4dc.
 
