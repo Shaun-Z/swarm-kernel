@@ -1849,6 +1849,44 @@ mod tests {
         }
     }
 
+    /// The stored result of a method that is read strictly answers nothing when it has a field
+    /// that the method does not have: that can be the record under a damaged name.
+    #[test]
+    fn a_result_with_a_foreign_field_answers_nothing() {
+        use swarm_kernel_proto::envelope::Method;
+        use swarm_kernel_proto::ext_paseo::visible::shown_of_stored;
+
+        let one = json!([{"member_id": "kid", "intent_id": intent_id("one")}]);
+        for (method, whole) in [
+            (
+                "swarm.create",
+                json!({"project_id": "proj_0123456789ABCDEFGHJKMNPQRS", "swarm_id": SWARM,
+                    "policy_revision": 1, "lineage_revision": 0, "intents": one}),
+            ),
+            (
+                "policy.commit",
+                json!({"revision": 2, "policy_digest": digest("aa"), "lineage_revision": 0,
+                    "intents": one}),
+            ),
+            (
+                "member.terminate",
+                json!({"terminated": [], "intents": [intent_id("one")], "lineage_revision": 1,
+                    "policy_revision": 1, "unarchived_members": []}),
+            ),
+            ("intent.resolve", json!({"state": "done"})),
+        ] {
+            let whole = whole.as_object().unwrap().clone();
+            let of = Method::parse(method).unwrap();
+            for echo in [false, true] {
+                let shown = shown_of_stored(of, whole.clone(), echo);
+                assert_eq!(shown, Ok(Some(whole.clone())), "{method}");
+                let mut foreign = whole.clone();
+                foreign.insert("ext_pase".into(), json!([intent_id("one")]));
+                assert!(shown_of_stored(of, foreign, echo).is_err(), "{method}");
+            }
+        }
+    }
+
     /// A commit that removes a member, or the parent of one, whose hidden move may have run
     /// issues a hidden `cleanup`. Its ID is in no answer without the echo.
     fn committed<S: FixtureStore>() {
