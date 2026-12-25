@@ -73,6 +73,8 @@ mod tests {
         before: BTreeSet<String>,
         /// The sessions with a credential.
         trusted: BTreeSet<String>,
+        /// Everybody who was a member once.
+        ever: BTreeSet<String>,
         what: String,
     }
 
@@ -146,6 +148,7 @@ mod tests {
                 given: BTreeSet::new(),
                 before: BTreeSet::new(),
                 trusted: BTreeSet::new(),
+                ever: BTreeSet::new(),
                 what: "start".to_owned(),
             };
             for (n, (m, _)) in names.iter().enumerate() {
@@ -300,7 +303,7 @@ mod tests {
                 instance: self.h.service.config().kernel_instance.unwrap(),
                 kind: GrantKind::Operation,
                 method: method.to_owned(),
-                swarm: Some(SWARM.parse().unwrap()),
+                swarm: p.get("swarm_id").map(|_| SWARM.parse().unwrap()),
                 operation_id: Some(p["operation_id"].as_str().unwrap().parse().unwrap()),
                 request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
                 issued_at: at,
@@ -412,6 +415,16 @@ mod tests {
             r
         }
 
+        /// Imitates the ledger of a kernel before schema 19, which kept no record of used
+        /// IDs, so that the next spawn can give `name` to a second holder as that kernel did.
+        /// The spawn records the ID again, as the upgrade of such a ledger does.
+        fn unknown_as_to_an_older_kernel(&mut self, name: &str) {
+            let sql = format!(
+                "DELETE FROM used_members WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
+            );
+            assert_eq!(self.sql(&sql), 1, "{}: {name} was not used", self.what);
+        }
+
         /// `x`, or else `y`, under the member that is there and has a session.
         fn spawn(&mut self) -> bool {
             let Some(name) = ["x", "y"].into_iter().find(|n| !self.is_member(n)) else {
@@ -430,7 +443,31 @@ mod tests {
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": op, "provider": "p"});
+            // A name that somebody had before names the same member for good (MEMBER-ID). Only
+            // the ledger of an older kernel has it a second time.
+            let used = format!(
+                "SELECT member_id FROM used_members
+                 WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
+            );
+            if self.sessions.values().any(|(m, ..)| m == name) {
+                let before = self.dump();
+                let r = self.call("a", "member.spawn", &p).unwrap_err();
+                assert_eq!(
+                    r,
+                    ("conflict".into(), "member_exists".into()),
+                    "{}",
+                    self.what
+                );
+                assert!(self.dump() == before, "{}: a refused spawn", self.what);
+                self.unknown_as_to_an_older_kernel(name);
+            }
             assert_eq!(self.done("a", "member.spawn", &p)["outcome"], "admitted");
+            assert_eq!(
+                self.rows(&used),
+                [name],
+                "{}: not recorded again",
+                self.what
+            );
             let member = Member {
                 parent: Some(parent.to_owned()),
                 ..Member::default()
@@ -636,18 +673,21 @@ mod tests {
             all.map(|id| (id.clone(), here(of(&id)))).collect()
         }
 
+        /// The `import`ed members in the policy.
+        fn added(import: &[(String, String)]) -> Vec<Value> {
+            let of = |(id, parent): &(String, String)| {
+                json!({"member_id": id, "role_id": "boss", "provider": "p",
+                    "parent_member_id": parent})
+            };
+            import.iter().map(of).collect()
+        }
+
         /// The begin of the switch, and the params of its commit.
         fn begin_take_over(&mut self, import: bool, bound: bool) -> Value {
             let import = if import { self.imports() } else { Vec::new() };
             if !import.is_empty() {
-                let add: Vec<Value> = import
-                    .iter()
-                    .map(|(id, parent)| {
-                        json!({"member_id": id, "role_id": "boss", "provider": "p",
-                            "parent_member_id": parent})
-                    })
-                    .collect();
-                self.commit(&add, "", &Value::Null).unwrap();
+                self.commit(&Self::added(&import), "", &Value::Null)
+                    .unwrap();
             }
             let ids: Vec<String> = import.iter().map(|(id, _)| id.clone()).collect();
             let (mut policy, _) = self.policy();
@@ -856,6 +896,7 @@ mod tests {
             }
             self.archives();
             self.talk();
+            self.ever.extend(self.members.keys().cloned());
         }
 
         /// The drivers end the native sessions that they are told to end.
@@ -1147,6 +1188,27 @@ mod tests {
                 'o' => Last::Offline(Box::new(self.offline_request())),
                 _ => Last::Commit(self.begin_take_over(how != 'n', how == 'k')),
             }
+        }
+
+        /// The same beside the damage of the statement `lose`, which `repair` takes back. An
+        /// import gives used names again, so its policy waits for the repair unless the row is
+        /// `over` (MEMBER-ID). Then the damage is back for the switch.
+        fn prepare_beside(&mut self, how: char, lose: &str, repair: &str, over: bool) -> Last {
+            let import = self.imports();
+            if over || how != 'k' || import.is_empty() {
+                return self.prepare(how);
+            }
+            let before = self.dump();
+            let r = self.commit(&Self::added(&import), "", &Value::Null);
+            let no = ("corrupt_store".into(), String::new());
+            assert_eq!(r, Err(no), "{}", self.what);
+            assert!(self.dump() == before, "{}: changed", self.what);
+            let served = self.h.service.is_served(&SWARM.parse().unwrap());
+            assert!(served, "{}: marked", self.what);
+            assert_eq!(self.sql(repair), 1, "{}", self.what);
+            let last = self.prepare(how);
+            assert_eq!(self.sql(lose), 1, "{}", self.what);
+            last
         }
 
         fn finish(&mut self, last: &Last) -> Result<Value, String> {
@@ -1533,7 +1595,12 @@ mod tests {
             assert_eq!(r.unwrap_err().0, "corrupt_store", "{}", w.what);
             return false;
         }
-        let last = last.take().unwrap_or_else(|| w.prepare(how));
+        let set =
+            |to: &str| format!("UPDATE sessions SET swarm_id = '{to}' WHERE session_id = '{id}'");
+        let (lose, repair) = (set(to), set(SWARM));
+        let last = last
+            .take()
+            .unwrap_or_else(|| w.prepare_beside(how, &lose, &repair, false));
         if w.kernel {
             if w.is_member(name) {
                 if late > 0 {
@@ -1582,7 +1649,11 @@ mod tests {
                 if (next == 'n') != (to == "x") {
                     continue;
                 }
-                let last = w.prepare(next);
+                let last = if late == 2 {
+                    w.prepare_beside(next, &lose, &repair, false)
+                } else {
+                    w.prepare(next)
+                };
                 if late == 2 {
                     w.refused(&last);
                     w = w.repaired(id);
@@ -1681,14 +1752,16 @@ mod tests {
     fn nameless(mut w: World, row: (&str, &str, &str), to: &str, lost: (&str, bool), how: char) {
         let ((id, name, of), (lost, over)) = (row, lost);
         w.what.push_str(&format!(" {name} {of} {to} {lost} {how}:"));
-        let set = |w: &World, to: &str| {
-            let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
-            assert_eq!(w.sql(&sql), 1, "{}", w.what);
-        };
+        let set = |to: &str| format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
+        let lose = set(&format!("swarm_id = '{to}', {lost}"));
+        let repair = set(&format!(
+            "swarm_id = '{of}', member = '{name}', ended_at = NULL, end_reason = NULL,
+             replaced_at = NULL"
+        ));
         let early = to == "x";
         let next = if w.kernel {
             let last = early.then(|| w.prepare(how));
-            set(&w, &format!("swarm_id = '{to}', {lost}"));
+            assert_eq!(w.sql(&lose), 1, "{}", w.what);
             let last = last.unwrap_or_else(|| w.prepare(how));
             if w.lacks_one() {
                 w.refused(&last);
@@ -1703,11 +1776,12 @@ mod tests {
             }
             w.what.push_str(" passed");
             let next = if early { 'n' } else { 'k' };
-            (next, w.prepare(next))
+            (next, w.prepare_beside(next, &lose, &repair, over))
         } else {
             let last = early.then(|| w.prepare(how));
-            set(&w, &format!("swarm_id = '{to}', {lost}"));
-            (how, last.unwrap_or_else(|| w.prepare(how)))
+            assert_eq!(w.sql(&lose), 1, "{}", w.what);
+            let last = last.unwrap_or_else(|| w.prepare_beside(how, &lose, &repair, over));
+            (how, last)
         };
         let (how, last) = next;
         if over {
@@ -1716,13 +1790,7 @@ mod tests {
             return;
         }
         w.refused(&last);
-        set(
-            &w,
-            &format!(
-                "swarm_id = '{of}', member = '{name}', ended_at = NULL, end_reason = NULL,
-                 replaced_at = NULL"
-            ),
-        );
+        assert_eq!(w.sql(&repair), 1, "{}", w.what);
         w = w.restart();
         w.what.push_str(" repaired");
         let r = w.finish(&last).unwrap();
@@ -1790,6 +1858,779 @@ mod tests {
             Ok(true)
         });
         println!("NAMELESS {}", count.into_inner().unwrap());
+    }
+
+    // ------------------------------------------------------------ one name, one member
+
+    fn refused_as(code: &str, reason: &str) -> Refused {
+        (code.to_owned(), reason.to_owned())
+    }
+
+    impl World {
+        /// The policy with these members besides, by a commit without a plan.
+        fn with_names(&mut self, names: &[&str]) -> Result<Value, Refused> {
+            let add: Vec<Value> = names
+                .iter()
+                .map(|n| json!({"member_id": n, "role_id": "boss", "provider": "p"}))
+                .collect();
+            self.commit(&add, "", &json!([]))
+        }
+
+        /// What `lead` asks for `name`; the provider `q` is not in the spawn policy.
+        fn ask(&mut self, name: &str, provider: &str) -> Value {
+            let op = self.op();
+            let lead = self.members["lead"].session.clone().unwrap();
+            json!({"swarm_id": SWARM, "operation_id": op, "parent": lead,
+                "member_id": name, "grants": [{"capability": "team.message", "scope": "*"}],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": op, "provider": provider})
+        }
+
+        /// The name is known: no request of an agent gets it, and none changes anything.
+        fn is_taken(&mut self, name: &str) {
+            for provider in ["p", "q"] {
+                let p = self.ask(name, provider);
+                let before = self.dump();
+                // The second time as a repeat of the refused operation.
+                for _ in 0..2 {
+                    let r = self.call("a", "member.spawn", &p);
+                    let no = Err(refused_as("conflict", "member_exists"));
+                    assert_eq!(r, no, "{}: {name} {provider}", self.what);
+                }
+                assert!(self.dump() == before, "{}: {name} changed", self.what);
+            }
+        }
+
+        /// Nobody had the name: a spawn gets it. It is ended again and is taken from then on.
+        fn is_free(&mut self, name: &str) {
+            let p = self.ask(name, "p");
+            let r = self.done("a", "member.spawn", &p);
+            assert_eq!(r["outcome"], "admitted", "{}: {name}", self.what);
+            self.end_of(name);
+            self.is_taken(name);
+        }
+
+        fn end_of(&mut self, name: &str) {
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": name,
+                "operation_id": self.op()});
+            self.done("operator", "member.terminate", &p);
+        }
+
+        fn later(&mut self, minutes: u64) {
+            self.h.clock.advance(minutes.wrapping_mul(60_000));
+            self.h.tick().unwrap();
+        }
+
+        /// The retention has removed everything that is old enough.
+        fn pruned(&mut self) {
+            for _ in 0..3 {
+                self.later(31 * 24 * 60);
+            }
+            let old = "SELECT member_id FROM lineage WHERE state = 'terminated'
+                UNION ALL SELECT member_id FROM spawn_history";
+            assert_eq!(self.rows(old), [""; 0], "{}: not pruned", self.what);
+        }
+
+        /// The spawn policy asks the operator about the provider `q`.
+        fn proposing(&mut self) {
+            let (mut policy, revision) = self.policy();
+            policy["spawn_policy"]["out_of_policy"] = json!("propose");
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": policy, "operation_id": self.op(),
+                "plan": []});
+            self.gated("policy.commit", &p).unwrap();
+        }
+
+        fn propose(&mut self, name: &str) -> Value {
+            let p = self.ask(name, "q");
+            let r = self.done("a", "member.spawn", &p);
+            assert_eq!(r["outcome"], "pending", "{r}");
+            r["proposal"].clone()
+        }
+
+        fn approval(&mut self, proposal: &Value) -> Result<Value, Refused> {
+            let p = json!({"swarm_id": SWARM, "proposal_id": proposal["proposal_id"],
+                "proposal_digest": proposal["proposal_digest"], "operation_id": self.op()});
+            self.gated("member.approve", &p)
+        }
+
+        fn leased(&mut self, who: &str) -> Vec<Value> {
+            let r = self.done(who, "driver.intents", &json!({"swarm_id": SWARM}));
+            r["intents"].as_array().unwrap().clone()
+        }
+
+        fn report(&mut self, who: &str, i: &Value, outcome: &Value) {
+            let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                "outcome": outcome});
+            self.done(who, "driver.intent_report", &p);
+        }
+    }
+
+    /// Who was a member once, in whatever way and however long ago, is known for good: no
+    /// spawn gets the name. The operator brings everybody back, without a session.
+    #[test]
+    fn a_used_name_is_given_again_only_by_the_operator() {
+        let mut cases = Vec::new();
+        for native in [false, true] {
+            for most in 0..=steps(2) {
+                for s in sequences_of("scadrxgbonik", native, most) {
+                    cases.push((native, s));
+                }
+            }
+        }
+        let cases = part(cases);
+        sweep(&cases, |(native, steps)| {
+            let w = if *native {
+                World::native()
+            } else {
+                World::new()
+            };
+            let Some(mut w) = steps.chars().try_fold(w, World::step) else {
+                return Ok(false);
+            };
+            if !w.kernel {
+                w = w.step('k').unwrap();
+            }
+            w.ever.extend(w.members.keys().cloned());
+            let all = w.ever.clone();
+            let gone: Vec<&str> = (all.iter())
+                .filter(|n| !w.is_member(n))
+                .map(String::as_str)
+                .collect();
+            for name in &all {
+                w.is_taken(name);
+            }
+            w.is_free("fresh");
+            // Upper and lower case are two names.
+            w.is_free("X");
+            w.pruned();
+            w.what.push_str(" pruned");
+            for name in all.iter().map(String::as_str).chain(["fresh"]) {
+                w.is_taken(name);
+            }
+            w = w.restart();
+            w.what.push_str(" restarted");
+            for name in all.iter().map(String::as_str).chain(["fresh"]) {
+                w.is_taken(name);
+            }
+            // The operator, and nothing of the old sessions with it.
+            let r = w.with_names(&gone);
+            assert!(r.is_ok(), "{}: {gone:?} {r:?}", w.what);
+            for name in &gone {
+                let open = format!(
+                    "SELECT session_id FROM sessions WHERE swarm_id = '{SWARM}'
+                     AND member = '{name}' AND ended_at IS NULL AND replaced_at IS NULL"
+                );
+                assert_eq!(w.rows(&open), [""; 0], "{}: {name}", w.what);
+                w.is_taken(name);
+            }
+            Ok(true)
+        });
+    }
+
+    /// A member that never bound had the name too, however it ended; and so had one that the
+    /// operator approved.
+    #[test]
+    fn a_member_that_never_bound_had_its_name() {
+        for how in ["never_bound", "remove", "stop_all", "parent", "refused"] {
+            for approved in [false, true] {
+                let mut w = World::new();
+                w.proposing();
+                w.what = format!("{how} approved {approved}");
+                if approved {
+                    let proposal = w.propose("z");
+                    w.approval(&proposal).unwrap();
+                } else {
+                    let p = w.ask("z", "p");
+                    w.done("a", "member.spawn", &p);
+                }
+                match how {
+                    "never_bound" => w.later(16),
+                    "remove" => w.end_of("z"),
+                    "stop_all" => {
+                        let p = json!({"swarm_id": SWARM, "scope": "stop_all",
+                            "operation_id": w.op()});
+                        w.done("operator", "member.terminate", &p);
+                    }
+                    "refused" => {
+                        for i in w.leased("a") {
+                            if i["member_id"] == "z" {
+                                w.report(
+                                    "a",
+                                    &i,
+                                    &json!({"kind": "refused", "retryable": false,
+                                    "reason": "r"}),
+                                );
+                            }
+                        }
+                        w.later(16);
+                    }
+                    // Its parent goes, and another orchestrator asks.
+                    _ => {
+                        let (mut policy, revision) = w.policy();
+                        policy["orchestrator_member_id"] = json!("dora");
+                        policy["members"]
+                            .as_array_mut()
+                            .unwrap()
+                            .retain(|m| m["member_id"] != "lead");
+                        let plan = w.archive("lead");
+                        let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                            "digest": digest("dd"), "policy": policy, "operation_id": w.op(),
+                            "plan": plan});
+                        w.gated("policy.commit", &p).unwrap();
+                        let dora = w.members["dora"].clone();
+                        w.members.insert("lead".into(), dora);
+                    }
+                }
+                let live = "SELECT member_id FROM lineage WHERE member_id = 'z'
+                    AND state <> 'terminated'";
+                assert_eq!(w.rows(live), [""; 0], "{}", w.what);
+                w.is_taken("z");
+                w.pruned();
+                w = w.restart();
+                w.is_taken("z");
+                w.with_names(&["z"]).unwrap();
+            }
+        }
+    }
+
+    /// Who was only proposed was never a member: the name stays free.
+    #[test]
+    fn a_name_that_was_only_proposed_is_free() {
+        for how in ["reject", "expire", "refuse", "parent"] {
+            let mut w = World::new();
+            w.proposing();
+            w.what = how.to_owned();
+            let proposal = w.propose("z");
+            match how {
+                "reject" => {
+                    let p = json!({"swarm_id": SWARM, "proposal_id": proposal["proposal_id"],
+                        "operation_id": w.op()});
+                    w.done("operator", "member.reject", &p);
+                }
+                "expire" => w.later(24 * 60 + 1),
+                "refuse" => {
+                    let (mut policy, revision) = w.policy();
+                    policy["spawn_policy"]["out_of_policy"] = json!("refuse");
+                    let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                        "digest": digest("dd"), "policy": policy, "operation_id": w.op(),
+                        "plan": []});
+                    w.gated("policy.commit", &p).unwrap();
+                }
+                _ => {
+                    // `x` asks for it and ends.
+                    let mut p = w.ask("w", "q");
+                    p["parent"] = w.members["x"].session.clone().unwrap();
+                    assert_eq!(w.done("a", "member.spawn", &p)["outcome"], "pending");
+                    w.end_of("x");
+                    w.is_free("w");
+                    let p = json!({"swarm_id": SWARM, "proposal_id": proposal["proposal_id"],
+                        "operation_id": w.op()});
+                    w.done("operator", "member.reject", &p);
+                }
+            }
+            w = w.restart();
+            w.is_free("z");
+        }
+        // A spawn that was refused leaves nothing, and a name is one of its Swarm.
+        let mut w = World::new();
+        let mut p = w.ask("z", "p");
+        p["grants"] = json!([{"capability": "paseo.read", "scope": "*"}]);
+        assert!(w.call("a", "member.spawn", &p).is_err());
+        w.is_free("z");
+        let mut p = w.ask("z", "p");
+        p["swarm_id"] = json!(OTHER);
+        p["parent"] = json!({"session_id": "sess_4123456789ABCDEFGHJKMNPQRS", "epoch": 1});
+        assert_eq!(w.done("a", "member.spawn", &p)["outcome"], "admitted");
+    }
+
+    /// An approval that comes after its name was used: by the policy, or by a spawn.
+    #[test]
+    fn an_old_approval_does_not_give_a_used_name() {
+        for by in ["policy", "spawn"] {
+            let mut w = World::new();
+            w.proposing();
+            w.what = by.to_owned();
+            let proposal = w.propose("z");
+            if by == "policy" {
+                w.with_names(&["z"]).unwrap();
+                let r = w.commit(&[], "z", &json!([]));
+                assert!(r.is_ok(), "{r:?}");
+            } else {
+                // A spawn within the policy closes the proposal or gets `proposal_exists`.
+                let p = w.ask("z", "p");
+                if w.call("a", "member.spawn", &p).is_err() {
+                    continue;
+                }
+                w.end_of("z");
+            }
+            let members = "SELECT member_id || state || generation FROM lineage ORDER BY 1";
+            let before = w.rows(members);
+            let r = w.approval(&proposal).unwrap_err();
+            let known = [
+                refused_as("conflict", "member_exists"),
+                refused_as("conflict", "proposal_closed"),
+            ];
+            assert!(known.contains(&r), "{by}: {r:?}");
+            assert_eq!(w.rows(members), before, "{by}");
+            let of = "SELECT state FROM proposals WHERE member_id = 'z'";
+            assert_eq!(w.rows(of), ["superseded"], "{by}");
+            w.is_taken("z");
+        }
+    }
+
+    /// A repeated operation gets its first answer and makes nobody.
+    #[test]
+    fn a_repeated_spawn_makes_no_second_member() {
+        let mut w = World::new();
+        w.proposing();
+        let p = w.ask("z", "p");
+        let first = w.done("a", "member.spawn", &p);
+        let proposal = w.propose("v");
+        let a = json!({"swarm_id": SWARM, "proposal_id": proposal["proposal_id"],
+            "proposal_digest": proposal["proposal_digest"], "operation_id": w.op()});
+        let approved = w.gated("member.approve", &a).unwrap();
+        w.end_of("z");
+        w.end_of("v");
+        for restarted in [false, true] {
+            if restarted {
+                w = w.restart();
+            }
+            let before = w.dump();
+            assert_eq!(w.done("a", "member.spawn", &p), first);
+            assert_eq!(w.gated("member.approve", &a).unwrap(), approved);
+            let mut other = p.clone();
+            other["provider"] = json!("q");
+            assert_eq!(
+                w.call("a", "member.spawn", &other),
+                Err(refused_as("conflict", "operation_conflict"))
+            );
+            assert!(w.dump() == before, "restarted {restarted}");
+            w.is_taken("z");
+            w.is_taken("v");
+        }
+    }
+
+    /// The member that comes back is the same one: it reads its history, finds its open mail,
+    /// can acknowledge it, and its old idempotency key names its old message.
+    #[test]
+    fn who_comes_back_has_its_own_mail() {
+        let mut w = World::new();
+        let (lead, x) = (
+            w.members["lead"].session.clone().unwrap(),
+            w.members["x"].session.clone().unwrap(),
+        );
+        let say = |from: &Value, to: &str, key: &str| {
+            json!({"swarm_id": SWARM, "from": from, "to": to, "thread_id": "mail",
+                "summary": "s", "body": key, "idempotency_key": key})
+        };
+        w.done("a", "message.send", &say(&lead, "x", "to-x"));
+        let sent = w.done("a", "message.send", &say(&x, "lead", "by-x"));
+        let r = w.done("a", "driver.lease", &json!({"max": 8}));
+        let mut all = r["leases"].as_array().unwrap().clone();
+        all.retain(|l| l["message"]["body"] == "to-x");
+        assert_eq!(all.len(), 1, "{r}");
+        let p = json!({"delivery_id": all[0]["delivery_id"], "lease_epoch": all[0]["lease_epoch"],
+            "outcome": {"kind": "uncertain", "reason": "turn_canceled"}});
+        w.done("a", "driver.report", &p);
+        w.end_of("x");
+        w.members.remove("x");
+        w.members.remove("y");
+        for i in w.leased("a") {
+            if i["kind"] == "archive" {
+                w.report("a", &i, &json!({"kind": "done"}));
+            }
+        }
+        w.is_taken("x");
+        let plan = json!([{"action": "create", "member_id": "x", "replay_key": "back",
+            "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+        let member = json!({"member_id": "x", "role_id": "boss", "provider": "p"});
+        w.commit(&[member], "", &plan).unwrap();
+        w.members.insert(
+            "x".into(),
+            Member {
+                configured: true,
+                ..Member::default()
+            },
+        );
+        w.bind("x");
+        let new = w.members["x"].session.clone().unwrap();
+        assert_ne!(new, x);
+        let state = "SELECT state FROM deliveries WHERE recipient = 'x' AND swarm = 'S'";
+        assert_eq!(
+            w.rows(&state.replace("'S'", &format!("'{SWARM}'"))),
+            ["uncertain"]
+        );
+        // The old session is over, the key is the old one's.
+        assert!(
+            w.call("a", "message.send", &say(&x, "lead", "late"))
+                .is_err()
+        );
+        let again = w.done("a", "message.send", &say(&new, "lead", "by-x"));
+        assert_eq!(again["duplicate"], true, "{again}");
+        assert_eq!(again["message_id"], sent["message_id"]);
+    }
+
+    // --------------------------------------------------------- the object of an `archive`
+
+    /// `dora` is removed, and `z` gets a session on a native object before or after the
+    /// `archive` of hers goes out.
+    fn archive_and(
+        state: &str,
+        owner: &str,
+        handle: &str,
+        elsewhere: bool,
+    ) -> (World, Vec<String>) {
+        let mut w = World::new();
+        w.what = format!("{state} {owner} {handle} elsewhere {elsewhere}");
+        if !elsewhere {
+            // The other Swarm has the same native sessions.
+            let sql = format!(
+                "UPDATE sessions SET ended_at = 1, end_reason = 'exited'
+                WHERE swarm_id = '{OTHER}' AND member = 'dora'"
+            );
+            assert_eq!(w.sql(&sql), 1);
+        }
+        let p = w.ask("z", "p");
+        w.done("a", "member.spawn", &p);
+        let create = w.leased(owner);
+        let create = create
+            .iter()
+            .find(|i| i["member_id"] == "z")
+            .unwrap()
+            .clone();
+        assert!(w.remove("dora"));
+        if state != "pending" {
+            let all = w.leased("a");
+            let i = all
+                .iter()
+                .find(|i| i["kind"] == "archive" && i["member_id"] == "dora");
+            let Some(i) = i.cloned() else {
+                assert!(elsewhere, "{}", w.what);
+                return (w, Vec::new());
+            };
+            w.report("a", &i, &json!({"kind": "uncertain"}));
+        }
+        let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
+            "intent_id": create["intent_id"],
+            "binding": {"kind": "paseo", "agent_id": handle}});
+        w.done(owner, "session.bind", &p);
+        if state != "pending" {
+            let id = w
+                .rows(
+                    "SELECT intent_id FROM intents WHERE kind = 'archive'
+                AND member_id = 'dora'",
+                )
+                .remove(0);
+            let p = json!({"intent_id": id, "action": "retry", "accept_duplicate": true,
+                "operation_id": w.op()});
+            w.gated("intent.resolve", &p).unwrap();
+        }
+        let mut out = Vec::new();
+        for who in ["a", "b"] {
+            for i in w.leased(who) {
+                if i["kind"] == "archive" && i["member_id"] == "dora" {
+                    out.push(who.to_owned());
+                }
+            }
+        }
+        (w, out)
+    }
+
+    /// No `archive` goes out for a native object that another current session of its owner
+    /// uses, in whichever Swarm. The member of the cancelled one is not busy any more.
+    #[test]
+    fn an_archive_never_names_the_object_of_another_session() {
+        for state in ["pending", "uncertain"] {
+            for (owner, handle, elsewhere) in [
+                ("a", "agent-dora", false),
+                ("a", "agent-dora", true),
+                ("a", "agent-z", true),
+            ] {
+                let (mut w, out) = archive_and(state, owner, handle, elsewhere);
+                assert_eq!(out, [""; 0], "{}", w.what);
+                let of = "SELECT state || ' ' || coalesce(reason, '-') FROM intents
+                    WHERE kind = 'archive' AND member_id = 'dora'";
+                assert_eq!(w.rows(of), ["cancelled superseded"], "{}", w.what);
+                let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+                let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "dora-2",
+                    "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+                let r = w.commit(&[dora], "", &plan);
+                assert!(r.is_ok(), "{}: {r:?}", w.what);
+            }
+            for (owner, handle) in [("a", "agent-z"), ("b", "agent-dora"), ("b", "agent-z")] {
+                let (w, out) = archive_and(state, owner, handle, false);
+                assert_eq!(out, ["a"], "{}", w.what);
+            }
+        }
+    }
+
+    /// The object is the same when the stored text of the binding differs (SPEC §14.7).
+    #[test]
+    fn an_archive_is_compared_by_value() {
+        for (text, out) in [
+            (r#"{ "agent_id" : "agent-dora", "kind":"paseo" }"#, false),
+            (r#"{"kind":"paseo","agent_id":"agent-dorb"}"#, true),
+        ] {
+            let mut w = World::new();
+            w.what = text.to_owned();
+            // `z` waits for its bind while `dora` goes.
+            let p = w.ask("z", "p");
+            w.done("a", "member.spawn", &p);
+            let all = w.leased("a");
+            let create = all.iter().find(|i| i["member_id"] == "z").unwrap();
+            let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
+                "intent_id": create["intent_id"], "binding": binding("dora")});
+            assert!(w.remove("dora"));
+            let sql = format!(
+                "UPDATE intents SET binding = CAST('{text}' AS BLOB)
+                 WHERE kind = 'archive' AND member_id = 'dora'"
+            );
+            assert_eq!(w.sql(&sql), 1);
+            w.done("a", "session.bind", &p);
+            let all = w.leased("a");
+            let went = |i: &Value| i["kind"] == "archive" && i["member_id"] == "dora";
+            assert_eq!(all.iter().any(went), out, "{text}");
+        }
+    }
+
+    /// On a native Swarm too, a member of a policy and its record are written together.
+    #[test]
+    fn a_native_policy_and_its_records_are_written_together() {
+        for table in ["used_members", "policies", "operations", "audit"] {
+            let mut w = World::native();
+            w.what = table.to_owned();
+            let sql = format!(
+                "CREATE TRIGGER fails BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'x'); END"
+            );
+            w.db().execute_batch(&sql).unwrap();
+            let before = w.dump();
+            assert!(w.with_names(&["new"]).is_err(), "{table}");
+            assert!(w.dump() == before, "{table}: half of it was written");
+            w.db().execute_batch("DROP TRIGGER fails").unwrap();
+            w.with_names(&["new"]).unwrap();
+            let used = "SELECT member_id FROM used_members WHERE member_id = 'new'";
+            assert_eq!(w.rows(used), ["new"], "{table}");
+        }
+    }
+
+    /// A handle names an object only together with its kind.
+    #[test]
+    fn the_same_handle_of_another_kind_is_another_object() {
+        let mut w = World::new();
+        let sql = format!("DELETE FROM sessions WHERE swarm_id = '{OTHER}' AND member = 'dora'");
+        assert_eq!(w.sql(&sql), 1);
+        let p = json!({"swarm_id": SWARM, "worker_generation": 2,
+            "binding_kinds": ["paseo", "acme.chat"], "operation_id": w.op()});
+        w.done("a", "driver.attach", &p);
+        // `z` waits for its bind while `dora` goes.
+        let z = json!({"member_id": "z", "role_id": "boss", "provider": "p"});
+        let plan = json!([{"action": "create", "member_id": "z", "binding_kind": "acme.chat",
+            "replay_key": "z-1", "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+        w.commit(&[z], "", &plan).unwrap();
+        let all = w.leased("a");
+        let create = all.iter().find(|i| i["member_id"] == "z").unwrap();
+        let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
+            "intent_id": create["intent_id"],
+            "binding": {"kind": "acme.chat", "handle": "agent-dora"}});
+        assert!(w.remove("dora"));
+        w.done("a", "session.bind", &p);
+        let all = w.leased("a");
+        assert!(
+            all.iter()
+                .any(|i| i["kind"] == "archive" && i["member_id"] == "dora"),
+            "{all:?}"
+        );
+    }
+
+    /// An `archive` that the operator plans for a member that stays names its current session.
+    #[test]
+    fn a_planned_archive_of_a_current_session_goes_out() {
+        let mut w = World::new();
+        let sql = format!("DELETE FROM sessions WHERE swarm_id = '{OTHER}' AND member = 'dora'");
+        w.sql(&sql);
+        let plan = w.archive("dora");
+        w.commit(&[], "", &plan).unwrap();
+        let all = w.leased("a");
+        assert!(
+            all.iter()
+                .any(|i| i["kind"] == "archive" && i["member_id"] == "dora"),
+            "{all:?}"
+        );
+    }
+
+    /// The operator can always end an `archive` that keeps a member busy, whatever its state,
+    /// and it does not go out afterwards.
+    #[test]
+    fn no_archive_keeps_a_member_away_for_long() {
+        for state in [
+            "pending",
+            "dispatching",
+            "uncertain",
+            "refused",
+            "lapsed",
+            "revoked",
+        ] {
+            let mut w = World::new();
+            w.what = state.to_owned();
+            let sql = format!(
+                "UPDATE sessions SET ended_at = 1, end_reason = 'exited'
+                WHERE swarm_id = '{OTHER}' AND member = 'dora'"
+            );
+            assert_eq!(w.sql(&sql), 1);
+            assert!(w.remove("dora"));
+            if state != "pending" && state != "revoked" {
+                let all = w.leased("a");
+                let i = all
+                    .iter()
+                    .find(|i| i["kind"] == "archive" && i["member_id"] == "dora")
+                    .unwrap()
+                    .clone();
+                match state {
+                    "uncertain" => w.report("a", &i, &json!({"kind": "uncertain"})),
+                    "refused" => w.report(
+                        "a",
+                        &i,
+                        &json!({"kind": "refused", "retryable": true,
+                        "reason": "r"}),
+                    ),
+                    "lapsed" => w = w.restart(),
+                    _ => {}
+                }
+            }
+            if state == "revoked" {
+                let id = swarm_kernel_core::traits::PrincipalRef::Driver(A.parse().unwrap());
+                w.h.service.revoke_principal(&id).unwrap();
+            }
+            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+            let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "again",
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+            let r = w.commit(std::slice::from_ref(&dora), "", &plan);
+            assert_eq!(r, Err(refused_as("conflict", "member_busy")), "{state}");
+            let id = w
+                .rows(
+                    "SELECT intent_id FROM intents WHERE kind = 'archive'
+                AND member_id = 'dora'",
+                )
+                .remove(0);
+            let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+            w.gated("intent.resolve", &p).unwrap();
+            let r = w.commit(&[dora], "", &plan);
+            assert!(r.is_ok(), "{state}: {r:?}");
+            if state != "revoked" {
+                let all = w.leased("a");
+                assert!(
+                    all.iter().all(|i| i["intent_id"] != json!(id)),
+                    "{state}: {all:?}"
+                );
+            }
+        }
+    }
+
+    // --------------------------------------------------------- adopted before it has bound
+
+    /// The policy adopts a member whose `create` is still open: the member and the `create`
+    /// stay, and the bind gives the session to the member of the policy.
+    #[test]
+    fn a_member_adopted_before_its_bind_completes_it() {
+        for state in ["pending", "leased", "uncertain"] {
+            for between in ["", "restart", "parent", "remove", "sixteen minutes"] {
+                let mut w = World::new();
+                w.what = format!("{state} {between}");
+                // `dora` is the parent, so that it can go.
+                let mut p = w.ask("z", "p");
+                p["parent"] = w.members["dora"].session.clone().unwrap();
+                w.done("a", "member.spawn", &p);
+                let of = |all: Vec<Value>| all.into_iter().find(|i| i["member_id"] == "z");
+                let mut create = None;
+                if state != "pending" {
+                    create = of(w.leased("a"));
+                }
+                if state == "uncertain" {
+                    let i = create.clone().unwrap();
+                    w.report("a", &i, &json!({"kind": "uncertain"}));
+                }
+                w.with_names(&["z"]).unwrap();
+                w.ever.insert("z".into());
+                match between {
+                    "restart" => w = w.restart(),
+                    "parent" => assert!(w.remove("dora")),
+                    "remove" => {
+                        let r = w.commit(&[], "z", &json!([]));
+                        assert!(r.is_ok(), "{}: {r:?}", w.what);
+                    }
+                    "sixteen minutes" => w.later(16),
+                    _ => {}
+                }
+                let (policy, _) = w.policy();
+                let named = policy["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["member_id"] == "z");
+                assert_eq!(named, between != "remove", "{}", w.what);
+                w.is_taken("z");
+                if between == "remove" || between == "sixteen minutes" {
+                    let open = "SELECT intent_id FROM intents WHERE member_id = 'z'
+                        AND kind = 'create' AND state IN ('pending', 'dispatching', 'uncertain')";
+                    // A `create` that a driver has does not expire (SPEC §14.7).
+                    let ends = between == "remove" || state == "pending";
+                    assert_eq!(w.rows(open).is_empty(), ends, "{}", w.what);
+                    if between == "remove" {
+                        continue;
+                    }
+                    // The operator plans another one, once nothing of the first is open.
+                    let ids = w.rows(
+                        "SELECT intent_id FROM intents WHERE member_id = 'z'
+                        AND state IN ('pending', 'dispatching', 'uncertain')",
+                    );
+                    for id in ids {
+                        let p = json!({"intent_id": id, "action": "abandon",
+                            "operation_id": w.op()});
+                        w.gated("intent.resolve", &p).unwrap();
+                    }
+                    let plan = json!([{"action": "create", "member_id": "z",
+                        "replay_key": "again", "launch_digest": digest("bb"),
+                        "prompt_digest": digest("cc")}]);
+                    let r = w.commit(&[], "", &plan);
+                    assert!(r.is_ok(), "{}: {r:?}", w.what);
+                    create = of(w.leased("a"));
+                } else if state == "uncertain" || state != "pending" && between == "restart" {
+                    let id = w
+                        .rows("SELECT intent_id FROM intents WHERE member_id = 'z'")
+                        .remove(0);
+                    let p = json!({"intent_id": id, "action": "retry", "accept_duplicate": true,
+                        "operation_id": w.op()});
+                    w.gated("intent.resolve", &p).unwrap();
+                    create = of(w.leased("a"));
+                } else if state == "pending" {
+                    create = of(w.leased("a"));
+                }
+                let create = create.unwrap_or_else(|| panic!("{}: no create", w.what));
+                let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
+                    "intent_id": create["intent_id"], "binding": binding("z")});
+                let r = w.call("a", "session.bind", &p);
+                let r = r.unwrap_or_else(|e| panic!("{}: bind {e:?}", w.what));
+                // The generation from before the adoption lives on.
+                let state = "SELECT state FROM lineage WHERE member_id = 'z'";
+                assert_eq!(w.rows(state), ["active"], "{}", w.what);
+                let z = Member {
+                    configured: true,
+                    parent: Some("dora".into()),
+                    ..Member::default()
+                };
+                w.members.insert("z".into(), z);
+                w.began("z", &r["session"]);
+                w.check();
+                // A reset finds the launch that the bind completed.
+                let p = json!({"swarm_id": SWARM, "member_id": "z", "operation_id": w.op(),
+                    "expected_session": w.members["z"].session, "replay_key": "reset-z"});
+                let r = w.call("operator", "member.reset", &p);
+                assert!(r.is_ok(), "{}: reset {r:?}", w.what);
+                w = w.restart();
+                assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{}", w.what);
+            }
+        }
     }
 
     const NOWHERE: &str = "swarm_7123456789ABCDEFGHJKMNPQRS";

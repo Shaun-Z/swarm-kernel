@@ -404,10 +404,14 @@ mod tests {
 
         /// The driver binds `kid` on native session `agent` for the intent under `key`.
         fn bind_kid(&mut self, key: &str, agent: &str) {
+            self.bind("kid", key, agent);
+        }
+
+        fn bind(&mut self, member: &str, key: &str, agent: &str) {
             let intent = self.intent(key, "").intent_id.to_string();
             self.driver(
                 "session.bind",
-                &json!({"swarm_id": SWARM, "member_id": "kid",
+                &json!({"swarm_id": SWARM, "member_id": member,
                     "binding": {"kind": "paseo", "agent_id": agent},
                     "operation_id": format!("bind-{key}"), "intent_id": intent}),
             );
@@ -727,9 +731,8 @@ mod tests {
         k.cleaned_up("rk-second", SUPERSEDED, "superseded");
     }
 
-    /// The archive of a terminated generation is `uncertain` while the next generation
-    /// of the same member ID is created; the operator retries it, and then the new
-    /// generation binds on `agent`.
+    /// The archive of a terminated member is `uncertain` while another member is created;
+    /// the operator retries it, and then the other member binds on `agent`.
     fn archive_then_bind<S: FixtureStore>(agent: &str) -> Kit<S> {
         let mut f = with_kid(fixture(true));
         f["lineage"][0]["state"] = json!("terminated");
@@ -738,11 +741,11 @@ mod tests {
         let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
         k.attach();
-        k.spawn_kid(LEAD);
+        k.spawn("kid-2", LEAD, "rk-create");
         assert_eq!(k.lease(), ["rk-create"]);
         k.operator("intent.resolve", &retry(I1));
         assert_eq!(k.state("rk-archive", "archive"), PENDING);
-        k.bind_kid("rk-create", agent);
+        k.bind("kid-2", "rk-create", agent);
         k
     }
 

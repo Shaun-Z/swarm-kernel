@@ -10,14 +10,17 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use swarm_kernel_core::lineage::{LifecycleStore as _, LifecycleWrite, LineageState};
     use swarm_kernel_core::traits::{
-        FaultInjector, InjectedFault, LedgerStore, NoFaults, StoreError, WallMs,
+        AuthorityStore as _, FaultInjector, InjectedFault, LedgerStore, NoFaults, StoreError,
+        WallMs,
     };
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, temp_store_dir};
     use swarm_kernel_testkit::fakes::Failpoints;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
 
@@ -3373,5 +3376,65 @@ mod tests {
         assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), held);
         store.write_availability(write(held, free)).unwrap();
         assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), free);
+    }
+
+    /// The fixture adds the records of ended members and their used IDs in one step, for
+    /// tests with a long history. The ledger is the one that the kernel's own write leaves.
+    #[test]
+    fn ended_members_seeded_in_one_step_leave_the_same_ledger() {
+        const SQL: &str = "SELECT * FROM lineage ORDER BY swarm_id, member_id, generation";
+        let world = |lineage: &[Value]| -> H {
+            let mut f = fixture();
+            f["authority"] = json!({SWARM: {"authority": "kernel", "mode_revision": 1}});
+            f["lineage"] = Value::from(lineage.to_vec());
+            authority_harness(&f).unwrap()
+        };
+        let member = |name: &str, generation: u32, state: &str| {
+            json!({"member_id": name, "generation": generation, "parent_member_id": "lead",
+                "provider": "codex", "state": state})
+        };
+        let live = member("kid", 1, "active");
+        let mut all = vec![live.clone()];
+        all.extend((0..200).map(|i| member(&format!("x{i}"), 1, "terminated")));
+        all.extend((1..=50).map(|g| member("ghost", g, "terminated")));
+        let rows = |h: &H, sql: &str| -> Vec<String> {
+            let db = Connection::open(h.service.store().dir().unwrap().join(DB_FILE)).unwrap();
+            let mut q = db.prepare(sql).unwrap();
+            let n = q.column_count();
+            let row = |r: &rusqlite::Row<'_>| {
+                (0..n)
+                    .map(|c| {
+                        r.get::<_, rusqlite::types::Value>(c)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            q.query_map([], row)
+                .unwrap()
+                .map(|r| r.unwrap().join("|"))
+                .collect()
+        };
+        let used = |h: &H| rows(h, "SELECT * FROM used_members ORDER BY swarm_id, member_id");
+
+        let one_step = world(&all);
+        let mut one_by_one = world(&[live]);
+        let swarm = SWARM.parse().unwrap();
+        let before = used(&one_by_one).len();
+        let revision = one_by_one
+            .service
+            .store()
+            .authority(&swarm)
+            .unwrap()
+            .unwrap();
+        let mut w = LifecycleWrite::new(swarm, WallMs(NOW), revision.lineage_revision);
+        w.lineage = one_step.service.store().all_lineage(&swarm).unwrap();
+        w.lineage.retain(|m| m.state == LineageState::Terminated);
+        assert_eq!(w.lineage.len(), 250);
+        one_by_one.service.store_mut().commit_lifecycle(w).unwrap();
+
+        assert_eq!(rows(&one_step, SQL), rows(&one_by_one, SQL));
+        assert_eq!(used(&one_step), used(&one_by_one));
+        // Each name once, however many generations it had.
+        assert_eq!(used(&one_step).len(), before + 201);
     }
 }

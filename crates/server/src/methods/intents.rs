@@ -17,8 +17,8 @@ use swarm_kernel_core::binding::{
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
-    Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
-    LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
+    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
@@ -1238,8 +1238,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::KindChangeGated));
         }
         let launch = self
-            .store
-            .approved_launch(&swarm, &member, generation.unwrap_or(0))?
+            .launch_of(&swarm, &member, generation)?
             .ok_or_else(|| refused(Reason::LaunchUnknown))?;
         // A token-only reset never changes a member's kind (SPEC §15.8): the approved
         // launch's kind must be the expected session's, which a pull-only session
@@ -1284,6 +1283,31 @@ impl<S: Store> Service<S> {
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
+    }
+
+    /// The launch that `member` was last bound with (SPEC §14.8 `member.reset`).
+    /// `generation` is `None` for a policy member. One that the policy adopted has it under its
+    /// live generation or under 0, whichever was bound last: a bind removes the other. A ledger
+    /// from an older kernel can hold both when nothing says which is right, and then there is
+    /// none.
+    fn launch_of(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        generation: Option<u64>,
+    ) -> Result<Option<ApprovedLaunch>, KernelError> {
+        let of = |g: u64| self.store.approved_launch(swarm, member, g);
+        if let Some(g) = generation {
+            return Ok(of(g)?);
+        }
+        let configured = of(0)?;
+        let Some(live) = self.adopted(swarm, member)? else {
+            return Ok(configured);
+        };
+        Ok(match (configured, of(live.generation)?) {
+            (Some(_), Some(_)) => None,
+            (one, other) => one.or(other),
+        })
     }
 
     // ------------------------------------------------------------ placement.change

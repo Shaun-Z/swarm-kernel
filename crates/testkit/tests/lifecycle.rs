@@ -603,7 +603,7 @@ mod tests {
                 {"name": "revoked_send", "connection": "w", "caller": "driver_a", "method": "message.send",
                     "params": {"swarm_id": SWARM, "from": {"session_id": KID, "epoch": 1}, "to": "alice",
                         "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k9"}},
-                // A later spawn reuses the ID as generation 2.
+                // No spawn gets the ID again (SPEC §14.3).
                 spawn("reuse", LEAD, "kid")
             ]}),
             json!({
@@ -618,18 +618,15 @@ mod tests {
                             {"member_id": "kid", "generation": 1, "reason": "terminated"}]}},
                     {"name": "again", "error_code": "not_found"},
                     {"name": "revoked_send", "error_code": "conflict"},
-                    {"name": "reuse", "result_fields": {"outcome": "admitted"}}
+                    {"name": "reuse", "error_code": "conflict", "error_reason": "member_exists"}
                 ],
                 "lineage": {
-                    "kid": {"state": "admitted", "generation": 2},
+                    "kid": {"state": "terminated", "generation": 1},
                     "grandkid": {"state": "terminated", "terminated_reason": "ancestor_terminated"}
                 },
                 "intents_of": {
                     "grandkid": [{"kind": "create", "state": "cancelled", "reason": "superseded"}],
-                    "kid": [
-                        {"kind": "archive", "state": "pending", "origin": "terminate"},
-                        {"kind": "create", "state": "pending", "origin": "spawn"}
-                    ]
+                    "kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]
                 },
                 "proposals_by_member": {"p1": ["superseded"]},
                 "delivery_states": {"dlv_1123456789ABCDEFGHJKMNPQRS": {"state": "expired"},

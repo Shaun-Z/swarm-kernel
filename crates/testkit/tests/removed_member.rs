@@ -329,9 +329,8 @@ mod tests {
                 .filter(|(k, _)| k == "delivery.member_terminated");
             assert_eq!(settled_by.count(), 4);
 
-            // The driver ends the old session of alice, and lead spawns a new alice. It gets
-            // nothing of the old one, and nothing goes out in its name; the same when the
-            // policy adopts it.
+            // The driver ends the old session of alice. No spawn gets the name again. When the
+            // policy brings alice back, nothing of before goes to it or out in its name.
             let r = ok(&call(
                 &mut h,
                 "driver",
@@ -341,7 +340,16 @@ mod tests {
             let p = json!({"intent_id": r["intents"][0]["intent_id"], "lease_epoch": 1,
                 "outcome": {"kind": "done"}});
             ok(&call(&mut h, "driver", "driver.intent_report", &p));
-            spawn(&mut h, LEAD, "alice");
+            let r = call(
+                &mut h,
+                "driver",
+                "member.spawn",
+                &spawn_params(LEAD, "alice"),
+            );
+            assert!(
+                String::from_utf8_lossy(&r.raw).contains("member_exists"),
+                "{r:?}"
+            );
             for again in [false, true] {
                 if again {
                     ok(&commit(&mut h, 2, &["lead", "alice", "bob"]));

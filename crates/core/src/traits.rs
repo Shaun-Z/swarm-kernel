@@ -739,6 +739,28 @@ pub struct SessionEnded {
     pub reason: crate::binding::SessionEndReason,
 }
 
+/// Whether a Swarm has used a member ID (SPEC §14.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsedId {
+    No,
+    Yes,
+    /// Not found, but a record of the Swarm cannot be read, and it may be the one.
+    Unreadable,
+    /// Not found, but a record with this ID names no Swarm of the ledger.
+    WithoutSwarm,
+}
+
+/// What a start would find in the unsettled sessions, deliveries, proposals, intents and
+/// generated members of one Swarm ([`crate::lineage::LifecycleStore::open_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenRows {
+    Sound,
+    /// It would mark the Swarm for a row of this kind.
+    Damaged(&'static str),
+    /// It would refuse the ledger for a row of this kind, which names no Swarm.
+    WithoutSwarm(&'static str),
+}
+
 /// How a store finds sessions, credentials, lineage, intents, proposals and open deliveries
 /// (SPEC §15.11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -871,6 +893,11 @@ pub trait ControlStore {
     fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
         self.open_sessions_owned_by(&crate::binding::SessionOwner::Driver(*driver))
     }
+    /// The ID and the binding of every current session that `driver` owns, in every Swarm, by
+    /// index. Only an `archive` that is about to be leased asks (SPEC §14.7): it must not end
+    /// what one of them uses. A row whose ID or binding cannot be read says nothing and is
+    /// left out, unrecorded: it may be another Swarm's, and the start marks that one.
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// The current sessions of `swarm`, by member (SPEC §15.4). A change of authority ends

@@ -224,6 +224,34 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
     .map(drop)
 }
 
+// ---------------------------------------------------------------- launches
+
+pub(crate) const LAUNCH_COLUMNS: &str =
+    "swarm_id, member_id, generation, launch_digest, prompt_digest, binding_kind";
+
+pub(crate) fn launch_from(r: &Row<'_>) -> rusqlite::Result<Result<ApprovedLaunch, StoreError>> {
+    let raw = (
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, i64>(2)?,
+        r.get::<_, Vec<u8>>(3)?,
+        r.get::<_, Vec<u8>>(4)?,
+        r.get::<_, String>(5)?,
+    );
+    Ok((|| {
+        Ok(ApprovedLaunch {
+            swarm: parse(&raw.0)?,
+            member_id: parse(&raw.1)?,
+            generation: uint(raw.2)?,
+            launch: LaunchDigests {
+                launch: bytes32(raw.3)?,
+                prompt: bytes32(raw.4)?,
+            },
+            binding_kind: BindingKind::parse(&raw.5).map_err(|_| corrupt())?,
+        })
+    })())
+}
+
 // ---------------------------------------------------------------- proposals
 
 pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
@@ -645,6 +673,7 @@ pub(crate) fn commit_in(
             return Err(StoreError::Conflict);
         }
         upsert_lineage(tx, m)?;
+        crate::used::record_in(tx, &m.swarm, &m.member_id)?;
     }
     for p in &w.proposals {
         if p.swarm != w.swarm {
@@ -666,6 +695,18 @@ pub(crate) fn commit_in(
         upsert_intent(tx, u)?;
     }
     if let Some(l) = &w.launch {
+        // The member has the launch of its latest bind and no other, so that no intent has to
+        // say which one counts (SPEC §14.8 `member.reset`).
+        tx.execute(
+            "DELETE FROM member_launch NOT INDEXED
+             WHERE swarm_id = ?1 AND member_id = ?2 AND generation <> ?3",
+            params![
+                l.swarm.to_string(),
+                l.member_id.as_str(),
+                int(l.generation)?
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
         tx.execute(
             "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
                prompt_digest, binding_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -783,6 +824,53 @@ impl SqliteStore {
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Adds the lineage records of ended members, and their IDs as used ones in one step.
+    /// `commit_lifecycle` reads both tables for each member that ends, which takes minutes
+    /// for a history of 50,000. Test fixtures only.
+    pub fn seed_ended_lineage(&mut self, members: &[LineageMember]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        {
+            let mut insert = tx
+                .prepare(&format!(
+                    "INSERT INTO lineage ({LINEAGE_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            for m in members {
+                if m.state != LineageState::Terminated {
+                    return Err(StoreError::Conflict);
+                }
+                insert
+                    .execute(params![
+                        m.swarm.to_string(),
+                        m.member_id.as_str(),
+                        int(m.generation)?,
+                        m.parent.as_str(),
+                        m.pool.as_str(),
+                        list_text(m.grants_json.as_deref()),
+                        i64::from(m.depth),
+                        m.state.as_str(),
+                        m.origin_node.to_string(),
+                        int(m.admitted_at.0)?,
+                        opt_int(m.activated_at.map(|t| t.0))?,
+                        opt_int(m.activated_epoch)?,
+                        opt_int(m.terminated_at.map(|t| t.0))?,
+                        m.terminated_reason.map(TerminationReason::as_str),
+                        m.terminated_by,
+                    ])
+                    .map_err(|e| sql_err(&e))?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO used_members (swarm_id, member_id)
+             SELECT swarm_id, member_id FROM lineage NOT INDEXED WHERE state = 'terminated' EXCEPT
+             SELECT swarm_id, member_id FROM used_members NOT INDEXED",
+            [],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.
     pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
         self.read(Of::Swarm(swarm, "lineage member"), |c| {
@@ -847,6 +935,21 @@ impl LifecycleStore for SqliteStore {
             ),
             &[&swarm.to_string()],
         )
+    }
+
+    fn used_id(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
+        self.used(swarm, member)
+    }
+
+    fn open_rows(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<swarm_kernel_core::traits::OpenRows, StoreError> {
+        self.open_rows_of(swarm)
     }
 
     fn latest_lineage(
@@ -1153,27 +1256,16 @@ impl LifecycleStore for SqliteStore {
         generation: u64,
     ) -> Result<Option<ApprovedLaunch>, StoreError> {
         self.read_for(swarm, "launch", |c| {
-            let row: Option<(Vec<u8>, Vec<u8>, String)> = c
-                .query_row(
-                    "SELECT launch_digest, prompt_digest, binding_kind FROM member_launch
-                     WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
-                    params![swarm.to_string(), member.as_str(), int(generation)?],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            row.map(|(l, p, k)| {
-                Ok(ApprovedLaunch {
-                    swarm: *swarm,
-                    member_id: member.clone(),
-                    generation,
-                    launch: LaunchDigests {
-                        launch: bytes32(l)?,
-                        prompt: bytes32(p)?,
-                    },
-                    binding_kind: BindingKind::parse(&k).map_err(|_| corrupt())?,
-                })
-            })
+            c.query_row(
+                &format!(
+                    "SELECT {LAUNCH_COLUMNS} FROM member_launch
+                     WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3"
+                ),
+                params![swarm.to_string(), member.as_str(), int(generation)?],
+                launch_from,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
             .transpose()
         })
     }

@@ -35,6 +35,8 @@ pub trait FixtureStore: Store + Sized {
         content: Vec<u8>,
     ) -> Result<(), String>;
     fn remove_member_sessions(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
+    /// Adds the lineage records of ended members with their used IDs, in one step.
+    fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String>;
     /// Inserts a shadow window record exactly as given, closing nothing.
     fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String>;
     /// Records who committed the swarm's current policy (shadow fixtures).
@@ -292,6 +294,10 @@ impl FixtureStore for MemoryStore {
         MemoryStore::seed_window(self, w);
         Ok(())
     }
+    fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String> {
+        MemoryStore::seed_ended_lineage(self, members);
+        Ok(())
+    }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         MemoryStore::seed_session(self, s);
         Ok(())
@@ -442,6 +448,9 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String> {
         SqliteStore::seed_window(self, &w).map_err(err)
+    }
+    fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String> {
+        SqliteStore::seed_ended_lineage(self, &members).map_err(err)
     }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         SqliteStore::seed_session(self, &s).map_err(err)

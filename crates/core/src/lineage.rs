@@ -891,6 +891,21 @@ pub trait LifecycleStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
+    /// Whether `swarm` has ever had `member`, as a policy member or a generated one. Every
+    /// write of a policy or a lineage row records it, and nothing deletes the record.
+    fn used_id(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<crate::traits::UsedId, crate::traits::StoreError>;
+    /// Whether a start would accept what waits in `swarm`: its unsettled rows, by the checks
+    /// of the start itself. It marks nothing. A store without unreadable rows has none.
+    fn open_rows(
+        &self,
+        _swarm: &SwarmId,
+    ) -> Result<crate::traits::OpenRows, crate::traits::StoreError> {
+        Ok(crate::traits::OpenRows::Sound)
+    }
     /// The latest generation of `member`, terminated or not.
     fn latest_lineage(
         &self,

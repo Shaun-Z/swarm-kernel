@@ -22,7 +22,7 @@ A lineage member is a generated member that is not in the human-reviewed policy:
 | Field | Meaning |
 |---|---|
 | `member_id` | Same pattern as policy members. Unique per Swarm among non-terminated members of the policy and the lineage |
-| `generation` | 1 for the first lineage record of this `member_id` in the Swarm, then +1 for each reuse after termination |
+| `generation` | 1 for the first lineage record of this `member_id` in the Swarm, then +1 for each later one of the same member (a switch import, SPEC §14.4) |
 | `parent_member_id` | A policy member or a non-terminated lineage member when admitted |
 | `grants` | The requested grants, at most 32, in policy grant wire format. Authorization narrows them along the chain each time (§4.1) |
 | `provider` | Provider ID; counts toward `spawn_policy` and `concurrency` |
@@ -35,7 +35,7 @@ State rules:
 
 - **`admitted`.** The kernel allowed the member (automatic spawn or approval). It counts toward caps and may bind a session. It cannot send or receive messages until it is `active` (§4.2).
 - **`active`.** The first `session.bind` has succeeded.
-- **`terminated`.** Final. It frees its cap slot. `session.bind`, sends and leases for it fail. A later spawn may reuse `member_id` as a new `generation`.
+- **`terminated`.** Final. It frees its cap slot. `session.bind`, sends and leases for it fail. Since ADR 261222-212328 no spawn gets a used `member_id`; only a `policy.commit` brings the same member back (SPEC §14.3).
 - **Admission deadline.** An `admitted` member not bound within the deadline (default 15 minutes, configurable) becomes `terminated` with reason `never_bound`. This happens on the kernel tick, with an audit event. It covers a native creation that failed after the kernel admitted the member.
 
 ### 1.2 Lineage revision

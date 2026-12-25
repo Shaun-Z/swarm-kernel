@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::authority::{Authority, HandbackPart, NativeMode, TransitionPhase};
 use swarm_kernel_core::availability::EXPIRY_MAX_MS;
+use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ids::{NodeId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
 use swarm_kernel_core::traits::{
-    AdmittedOnce, DrainAtStart, PrincipalRef, StoreError, policy_digest,
+    AdmittedOnce, Damage, DrainAtStart, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
 };
 
 use crate::codec::{MAX_NUMBER, Row, sql_err};
@@ -134,6 +135,7 @@ const TABLES: &[Table] = &[
     of_swarm("swarms", "swarm", SWARM_ID),
     of_swarm("switch_manifest", "manifest item", TRANSITION),
     of_swarm("switch_settlements", "settlement", TRANSITION),
+    of_swarm("used_members", "used member ID", SWARM_ID),
 ];
 
 /// Whether the policy in the column `policy` is the one that the digest in `digest` was
@@ -191,6 +193,7 @@ const WORDS: &[Word] = &[
     word("swarm_transitions", "phase", |w| {
         TransitionPhase::parse(w).is_some()
     }),
+    word("used_members", "member_id", |w| MemberId::parse(w).is_ok()),
 ];
 
 // The words of SPEC §13.4 and §13.5, which this crate only stores. A test compares them
@@ -322,8 +325,107 @@ fn list(words: impl Iterator<Item = &'static str>) -> String {
     quoted.join(", ")
 }
 
+/// The rows that a check looks at.
+#[derive(Clone, Copy)]
+enum Look<'a> {
+    /// All of them, at a start.
+    Ledger,
+    /// The unsettled ones of one Swarm, by the tables of [`MEMBER_ROWS`]. A row whose state
+    /// cannot be read is one of them.
+    Open(&'a SwarmId),
+}
+
+/// The tables whose rows name members and wait for something.
+const MEMBER_ROWS: [&str; 5] = ["deliveries", "intents", "lineage", "proposals", "sessions"];
+
+impl Look<'_> {
+    /// SQL for whether this looks at a row of `table`.
+    fn at(self, table: &str) -> String {
+        match self {
+            Self::Ledger => "TRUE".to_owned(),
+            Self::Open(_) => format!("{} AND {}", self.of(table), unsettled(table)),
+        }
+    }
+
+    /// Whether this looks at `table` at all.
+    fn takes(self, table: &str) -> bool {
+        matches!(self, Self::Ledger) || MEMBER_ROWS.contains(&table)
+    }
+
+    /// SQL for whether a row of `table` is of the Swarm that this looks at, unsettled or not.
+    fn of(self, table: &str) -> String {
+        match self {
+            Self::Ledger => "TRUE".to_owned(),
+            Self::Open(swarm) => {
+                let column = match table {
+                    "deliveries" | "messages" => "swarm",
+                    _ => "swarm_id",
+                };
+                // An ID has no character that means something in SQL.
+                format!("{column} = '{swarm}'")
+            }
+        }
+    }
+}
+
+/// How a row of `table` says that nothing happens to it any more: the words in `state`, for a
+/// SQL `IN`, and the column of the time that every kernel wrote with them. The start and the
+/// check of a commit both go by it.
+fn settled(table: &str) -> Option<(String, &'static str)> {
+    Some(match table {
+        "deliveries" => (terminal_states(), "terminal_at"),
+        "intents" => (
+            list(
+                IntentState::ALL
+                    .iter()
+                    .filter(|s| s.is_terminal())
+                    .map(|s| s.as_str()),
+            ),
+            "settled_at",
+        ),
+        "lineage" => (
+            list([LineageState::Terminated.as_str()].into_iter()),
+            "terminated_at",
+        ),
+        "proposals" => (decided_states(), "decided_at"),
+        _ => return None,
+    })
+}
+
+/// SQL for whether a row of `table` has the word of [`settled`] without the time, or the time
+/// without the word.
+fn half_settled(table: &str) -> String {
+    settled(table).map_or("FALSE".to_owned(), |(words, time)| {
+        format!("({time} IS NOT NULL) <> (state IN ({words}))")
+    })
+}
+
+/// SQL for whether a row of `table` waits for something, or does not say readably that it is
+/// over. A settled word alone does not say it: damage can make one of any state.
+pub(crate) fn unsettled(table: &str) -> String {
+    let over = match (table, settled(table)) {
+        (_, Some((words, time))) => format!("state IN ({words}) AND {time} IS NOT NULL"),
+        ("sessions", _) => format!(
+            "replaced_at >= 0 OR (ended_at >= 0 AND end_reason IN ({}))",
+            list(SessionEndReason::ALL.iter().map(|r| r.as_str()))
+        ),
+        _ => "FALSE".to_owned(),
+    };
+    format!("NOT coalesce({over}, FALSE)")
+}
+
+/// The states of a proposal that was decided, for a SQL `IN`.
+pub(crate) fn decided_states() -> String {
+    list(
+        ProposalState::ALL
+            .iter()
+            .filter(|s| **s != ProposalState::Pending)
+            .map(|s| s.as_str()),
+    )
+}
+
 /// The states after which nothing happens to a delivery any more, for a SQL `IN`.
-fn terminal_states() -> String {
+pub(crate) fn terminal_states() -> String {
     list(
         DeliveryState::ALL
             .iter()
@@ -381,21 +483,23 @@ impl SqliteStore {
             self.owners_and_words(table, &swarms, &mut notes)?;
         }
         self.policies_as_hashed(&swarms)?;
-        self.rows_without_end(&swarms)?;
-        self.deliveries_without_end(&swarms)?;
-        self.rows_as_read(&swarms)?;
-        self.states_with_times(&swarms)?;
+        self.rows_without_end(&swarms, Look::Ledger)?;
+        self.deliveries_without_end(&swarms, Look::Ledger)?;
+        self.rows_as_read(&swarms, Look::Ledger)?;
+        self.states_with_times(&swarms, Look::Ledger)?;
         self.switches_as_begun(&swarms)?;
         self.authority_as_switched(&swarms)?;
-        self.members_as_approved()?;
-        self.members_as_answered()?;
-        self.spawns_as_admitted()?;
-        self.launches_as_approved()?;
-        self.creates_as_approved()?;
+        self.members_as_approved(Look::Ledger)?;
+        self.members_as_answered(Look::Ledger)?;
+        self.spawns_as_admitted(Look::Ledger)?;
+        self.launches_as_approved(Look::Ledger)?;
+        self.creates_as_approved(Look::Ledger)?;
         self.launches_as_bound()?;
-        self.credentials_of_sessions(&swarms)?;
+        self.credentials_of_sessions(&swarms, Look::Ledger)?;
+        self.names_as_used(&swarms, Look::Ledger)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
+        self.passphrases_as_owned(&mut notes)?;
         self.operation_keys(&mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
             notes.push(
@@ -406,6 +510,140 @@ impl SqliteStore {
         notes.sort_unstable();
         notes.dedup();
         self.start_notes = notes;
+        Ok(())
+    }
+
+    /// What the checks of a start say of the unsettled rows of `swarm` that name its members,
+    /// and of the unsettled rows of the same tables that name no Swarm. For a request that gives a used
+    /// member ID again: what a damaged row hides could take effect for the member that comes
+    /// back (SPEC §15.11).
+    pub(crate) fn open_rows_of(&self, swarm: &SwarmId) -> Result<OpenRows, StoreError> {
+        // The checks record what they find, which is not this request's to mark.
+        let before = self.damage.take();
+        let found = self.checked_open_rows(swarm);
+        let met = self.damage.replace(before);
+        match found {
+            Err(OpenError::Corrupt) => return Err(StoreError::corrupt()),
+            Err(_) => return Err(StoreError::Unavailable),
+            Ok(Some(kind)) => return Ok(OpenRows::WithoutSwarm(kind)),
+            Ok(None) => {}
+        }
+        let of = |d: &&Damage| d.whose == Whose::Swarm(*swarm);
+        Ok(met
+            .iter()
+            .find(of)
+            .map_or(OpenRows::Sound, |d| OpenRows::Damaged(d.kind)))
+    }
+
+    /// The checks of [`Self::open_rows_of`]. The kind of an unsettled row that names no
+    /// Swarm, if there is one: a start would refuse the ledger for it.
+    fn checked_open_rows(&self, swarm: &SwarmId) -> Result<Option<&'static str>, OpenError> {
+        let swarms = self.swarms_at_start()?;
+        for name in MEMBER_ROWS.into_iter().chain(["used_members"]) {
+            let table = table(name)?;
+            let mut lost = false;
+            let sql = format!(
+                "SELECT DISTINCT {} FROM {name} AS t NOT INDEXED WHERE {}",
+                table.columns().0,
+                unsettled(name)
+            );
+            self.each(&sql, |row| {
+                lost |= swarms.of(table, row, 0).is_none();
+                Ok(())
+            })?;
+            if lost {
+                return Ok(Some(table.kind));
+            }
+        }
+        let look = Look::Open(swarm);
+        self.values_as_declared(&swarms, look)?;
+        self.rows_without_end(&swarms, look)?;
+        self.deliveries_without_end(&swarms, look)?;
+        self.rows_as_read(&swarms, look)?;
+        self.states_with_times(&swarms, look)?;
+        self.members_as_approved(look)?;
+        self.members_as_answered(look)?;
+        self.spawns_as_admitted(look)?;
+        self.launches_as_approved(look)?;
+        self.creates_as_approved(look)?;
+        self.credentials_of_sessions(&swarms, look)?;
+        self.names_as_used(&swarms, look)?;
+        // It may be the record of any ID.
+        let sql = format!(
+            "SELECT 1 FROM used_members NOT INDEXED WHERE {} AND NOT {} LIMIT 1",
+            look.of("used_members"),
+            crate::schema::is_member_id!("member_id")
+        );
+        let kind = table("used_members")?.kind;
+        self.each(&sql, |_| {
+            self.damaged(Some(*swarm), kind);
+            Ok(())
+        })?;
+        Ok(None)
+    }
+
+    /// Records the Swarms with a value that breaks a `CHECK` or a `NOT NULL` in the tables of
+    /// [`MEMBER_ROWS`]. A start learns that from SQLite, which can only check the whole ledger.
+    fn values_as_declared(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
+        for name in MEMBER_ROWS {
+            let table = table(name)?;
+            let mut broken: Vec<String> = checks(&self.conn, table)?
+                .iter()
+                .map(|c| format!("({c}) IS FALSE"))
+                .collect();
+            let columns = required(&self.conn, table)?;
+            broken.extend(columns.iter().map(|c| format!("typeof({c}) = 'null'")));
+            let sql = format!(
+                "SELECT DISTINCT {} FROM {name} AS t NOT INDEXED WHERE {} AND ({})",
+                table.columns().0,
+                look.at(name),
+                broken.join(" OR ")
+            );
+            self.each(&sql, |row| {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), table.kind);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with an unsettled delivery, proposal or generated member whose
+    /// sender, recipient or parent the Swarm has never had: the name was changed into another
+    /// one (SPEC §15.11). Whoever ended keeps its place among the used IDs.
+    fn names_as_used(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
+        let mut used: BTreeSet<(String, String)> = BTreeSet::new();
+        let sql = format!(
+            "SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE {}",
+            look.of("used_members")
+        );
+        self.each(&sql, |row| {
+            if let (Ok(swarm), Ok(member)) = (row.get(0), row.get(1)) {
+                used.insert((swarm, member));
+            }
+            Ok(())
+        })?;
+        for (table, swarm, [one, other]) in crate::used::NAMING_ROWS {
+            let sql = format!(
+                "SELECT DISTINCT {swarm}, {one}, {other} FROM {table} NOT INDEXED
+                 WHERE {} AND {}",
+                look.of(table),
+                unsettled(table)
+            );
+            let kind = self::table(table)?.kind;
+            self.each(&sql, |row| {
+                let id = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                for at in [1, 2] {
+                    // A name that does not read was marked by `rows_as_read`.
+                    if let Some(name) = readable::<MemberId>(row, at)
+                        && !used.contains(&(id.to_string(), name.to_string()))
+                    {
+                        self.damaged(Some(id), kind);
+                    }
+                }
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -637,14 +875,18 @@ impl SqliteStore {
 
     /// Records the Swarms with a credential or a proposal that lasts longer than the
     /// protocol allows. No query for ended rows would find it.
-    fn rows_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    fn rows_without_end(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
         for (table, kind, from, longest) in [
             ("credentials", "credential", "issued_at", TTL_MAX_MS),
             ("proposals", "proposal", "created_at", PROPOSAL_LIFETIME_MS),
         ] {
+            if !look.takes(table) {
+                continue;
+            }
             let sql = format!(
                 "SELECT DISTINCT swarm_id FROM {table} NOT INDEXED
-                 WHERE expires_at - {from} NOT BETWEEN 1 AND {longest}"
+                 WHERE expires_at - {from} NOT BETWEEN 1 AND {longest} AND {}",
+                look.at(table)
             );
             self.each(&sql, |row| {
                 let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
@@ -658,7 +900,7 @@ impl SqliteStore {
     /// Records the Swarms with a row that a later read would refuse. The decoders of the
     /// store say what contradicts itself, so the start and the reads cannot differ. Of the
     /// deliveries only the unsettled ones are decoded: there may be very many others.
-    fn rows_as_read(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    fn rows_as_read(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
         type Reads = fn(&rusqlite::Row<'_>) -> bool;
         fn read<T>(row: rusqlite::Result<Result<T, StoreError>>) -> bool {
             matches!(row, Ok(Ok(_)))
@@ -666,7 +908,7 @@ impl SqliteStore {
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
-        let tables: [(&str, &str, &str, usize, Reads); 10] = [
+        let tables: [(&str, &str, &str, usize, Reads); 11] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -697,6 +939,13 @@ impl SqliteStore {
                 "intent",
                 1,
                 |r| read(crate::lifecycle::intent_from(r)),
+            ),
+            (
+                "member_launch AS t",
+                crate::lifecycle::LAUNCH_COLUMNS,
+                "launch",
+                0,
+                |r| read(crate::lifecycle::launch_from(r)),
             ),
             (
                 "shadow_windows AS t",
@@ -731,12 +980,19 @@ impl SqliteStore {
             }),
         ];
         for (table, columns, kind, owner, reads) in tables {
+            let name = table.split(' ').next().unwrap_or_default();
+            if !look.takes(name) {
+                continue;
+            }
             let open = if kind == "delivery" {
-                format!("WHERE state NOT IN ({})", terminal_states())
+                unsettled(name)
             } else {
-                String::new()
+                "TRUE".to_owned()
             };
-            let sql = format!("SELECT {columns} FROM {table} NOT INDEXED {open}");
+            let sql = format!(
+                "SELECT {columns} FROM {table} NOT INDEXED WHERE {open} AND {}",
+                look.at(name)
+            );
             self.each(&sql, |row| {
                 if !reads(row) {
                     let swarm = swarms.registered_at(row, owner).ok_or(OpenError::Corrupt)?;
@@ -748,9 +1004,9 @@ impl SqliteStore {
         let sql = concat!(
             "SELECT swarm_id, ",
             crate::binding_parts!("binding"),
-            " FROM intents NOT INDEXED WHERE binding IS NOT NULL"
+            " FROM intents NOT INDEXED WHERE binding IS NOT NULL AND "
         );
-        self.each(sql, |row| {
+        self.each(&format!("{sql}{}", look.at("intents")), |row| {
             if !matches!(crate::binding_reads(row, 1), Ok(true)) {
                 let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
                 self.damaged(Some(swarm), "intent");
@@ -759,16 +1015,22 @@ impl SqliteStore {
         })?;
         // The latest session of a member is not one that another replaced.
         let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
-        let sql = "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED GROUP BY 1, 2";
-        self.each(sql, |row| {
+        let of = look.of("sessions");
+        let sql = format!(
+            "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED WHERE {of}
+             GROUP BY 1, 2"
+        );
+        self.each(&sql, |row| {
             if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2)) {
                 latest.insert((swarm, member), epoch);
             }
             Ok(())
         })?;
-        let sql = "SELECT swarm_id, member, epoch FROM sessions NOT INDEXED
-                   WHERE ended_at IS NULL AND replaced_at IS NOT NULL";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm_id, member, epoch FROM sessions NOT INDEXED
+             WHERE ended_at IS NULL AND replaced_at IS NOT NULL AND {of}"
+        );
+        self.each(&sql, |row| {
             if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2))
                 && latest.get(&(swarm, member)) == Some(&epoch)
             {
@@ -779,20 +1041,32 @@ impl SqliteStore {
         })
     }
 
-    /// Records the Swarms with a settled delivery or a switch whose state and time
-    /// contradict each other: an end without its time, or a time without its end. Every
-    /// kernel wrote the two together. And those with an intent that waits to be leased for
+    /// Records the Swarms with a delivery, an intent, a member, a proposal or a switch whose
+    /// state and time contradict each other: an end without its time, or a time without its
+    /// end. Every kernel wrote the two together. And those with an intent that waits to be leased for
     /// the first time and is pinned to a driver already: a lease pins it, and what proves
     /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
     /// And those with a row of a comparison that has no number from 1 on.
-    fn states_with_times(&self, swarms: &Swarms) -> Result<(), OpenError> {
-        let terminal = terminal_states();
+    fn states_with_times(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
         for (table, kind, owner, contradiction) in [
             (
                 "deliveries",
                 "delivery",
                 "swarm",
-                format!("(terminal_at IS NOT NULL) <> (state IN ({terminal}))"),
+                half_settled("deliveries"),
+            ),
+            ("intents", "intent", "swarm_id", half_settled("intents")),
+            (
+                "lineage",
+                "lineage member",
+                "swarm_id",
+                half_settled("lineage"),
+            ),
+            (
+                "proposals",
+                "proposal",
+                "swarm_id",
+                half_settled("proposals"),
             ),
             (
                 "intents",
@@ -825,8 +1099,13 @@ impl SqliteStore {
                 "seq < 1".to_owned(),
             ),
         ] {
-            let sql =
-                format!("SELECT DISTINCT {owner} FROM {table} NOT INDEXED WHERE {contradiction}");
+            if !look.takes(table) {
+                continue;
+            }
+            let sql = format!(
+                "SELECT DISTINCT {owner} FROM {table} NOT INDEXED WHERE ({contradiction}) AND {}",
+                look.at(table)
+            );
             self.each(&sql, |row| {
                 let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
                 self.damaged(Some(swarm), kind);
@@ -1044,7 +1323,7 @@ impl SqliteStore {
 
     /// Records the Swarms with a member that an approved proposal admitted, but with
     /// another parent, provider or list of grants. The approval gave both rows one time.
-    fn members_as_approved(&self) -> Result<(), OpenError> {
+    fn members_as_approved(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Admitted = (String, String, i64);
         type Given = (String, String, Option<Vec<u8>>);
         let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Admitted, Given)> {
@@ -1063,9 +1342,12 @@ impl SqliteStore {
         })?;
         // More than one generation may have been admitted within a millisecond.
         let mut found: BTreeMap<Admitted, bool> = BTreeMap::new();
-        let sql = "SELECT swarm_id, member_id, admitted_at, parent_member_id, provider, grants
-                   FROM lineage NOT INDEXED";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm_id, member_id, admitted_at, parent_member_id, provider, grants
+             FROM lineage NOT INDEXED WHERE {}",
+            look.at("lineage")
+        );
+        self.each(&sql, |row| {
             if let Ok((member, given)) = of(row)
                 && let Some(right) = approved.get(&member)
             {
@@ -1086,7 +1368,7 @@ impl SqliteStore {
     /// answer of its spawn or approval names. No answer is ever deleted, and nothing
     /// changes these values of a member. The intent in the answer says which Swarm it is
     /// about, for as long as it is stored; after that the time of the admission does.
-    fn members_as_answered(&self) -> Result<(), OpenError> {
+    fn members_as_answered(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Member = (String, i64);
         /// Parent, pool, grants as JSON text, depth and the time of the admission.
         type Facts = (String, String, Option<String>, i64, i64);
@@ -1149,11 +1431,13 @@ impl SqliteStore {
             Ok(())
         })?;
         // Grants that do not read are refused by whoever reads them.
-        let sql = "SELECT swarm_id, member_id, generation, parent_member_id, provider,
-                          CASE WHEN json_valid(CAST(grants AS TEXT))
-                              THEN json(CAST(grants AS TEXT)) END,
-                          depth, admitted_at FROM lineage NOT INDEXED";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm_id, member_id, generation, parent_member_id, provider,
+                CASE WHEN json_valid(CAST(grants AS TEXT)) THEN json(CAST(grants AS TEXT)) END,
+                depth, admitted_at FROM lineage NOT INDEXED WHERE {}",
+            look.at("lineage")
+        );
+        self.each(&sql, |row| {
             let (Ok(swarm), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) else {
                 return Ok(());
             };
@@ -1174,14 +1458,17 @@ impl SqliteStore {
 
     /// Records the Swarms with a spawn that counts for the rate and has no member that was
     /// admitted at its time: the spawn wrote both, and retention removes the member last.
-    fn spawns_as_admitted(&self) -> Result<(), OpenError> {
+    fn spawns_as_admitted(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Spawn = (String, String, i64);
         let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Spawn> {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         };
         let mut spawns: BTreeSet<Spawn> = BTreeSet::new();
-        let sql = "SELECT swarm_id, member_id, at FROM spawn_history NOT INDEXED";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm_id, member_id, at FROM spawn_history NOT INDEXED WHERE {}",
+            look.of("spawn_history")
+        );
+        self.each(&sql, |row| {
             spawns.extend(of(row).ok());
             Ok(())
         })?;
@@ -1202,7 +1489,7 @@ impl SqliteStore {
     /// Records the Swarms with a `create` intent that an approval issued with another
     /// launch than the one of its proposal. Only an approval gives an intent the origin
     /// `approve`, and it gives both rows one time.
-    fn launches_as_approved(&self) -> Result<(), OpenError> {
+    fn launches_as_approved(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Issued = (String, String, i64);
         type Launch = (Vec<u8>, Vec<u8>);
         let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Issued, Launch)> {
@@ -1222,8 +1509,8 @@ impl SqliteStore {
             Ok(())
         })?;
         let sql = "SELECT swarm_id, member_id, issued_at, launch_digest, prompt_digest
-                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
-        self.each(sql, |row| {
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve' AND ";
+        self.each(&format!("{sql}{}", look.at("intents")), |row| {
             if let Ok((issued, launch)) = of(row)
                 && approved.get(&issued).is_some_and(|a| !a.contains(&launch))
             {
@@ -1237,7 +1524,7 @@ impl SqliteStore {
     /// Records the Swarms with a `create` intent for another member than the one that was
     /// approved. The approval copies the `replay_key` that the caller gave the proposal
     /// into the intent, at the time of the decision.
-    fn creates_as_approved(&self) -> Result<(), OpenError> {
+    fn creates_as_approved(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Approval = (String, String, i64);
         let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Approval, String)> {
             Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?))
@@ -1253,8 +1540,8 @@ impl SqliteStore {
             Ok(())
         })?;
         let sql = "SELECT swarm_id, replay_key, issued_at, member_id
-                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
-        self.each(sql, |row| {
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve' AND ";
+        self.each(&format!("{sql}{}", look.at("intents")), |row| {
             if let Ok((approval, member)) = of(row)
                 && approved
                     .get(&approval)
@@ -1309,7 +1596,7 @@ impl SqliteStore {
 
     /// Records the Swarms with a credential for another member than its session's, or
     /// issued by another driver than the one of the session: no other can (SPEC §15.3).
-    fn credentials_of_sessions(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    fn credentials_of_sessions(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
         let mut named: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
         let sql = "SELECT DISTINCT session_id, member, issued_by FROM credentials NOT INDEXED";
         self.each(sql, |row| {
@@ -1318,8 +1605,11 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        let sql = "SELECT swarm_id, session_id, member, driver FROM sessions NOT INDEXED";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm_id, session_id, member, driver FROM sessions NOT INDEXED WHERE {}",
+            look.at("sessions")
+        );
+        self.each(&sql, |row| {
             let (Ok(session), Ok(member), Ok(driver)) = (
                 row.get::<_, String>(1),
                 row.get::<_, String>(2),
@@ -1439,11 +1729,12 @@ impl SqliteStore {
 
     /// Records the Swarms with an open delivery whose deadline, or the hard end it gets
     /// when it is held, is later than any policy allows. Closed ones wait for nothing.
-    fn deliveries_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    fn deliveries_without_end(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
         let closed = terminal_states();
         let sql = format!(
             "SELECT swarm, node, seq, max(expires_at, coalesce(hard_end, expires_at))
-             FROM deliveries NOT INDEXED WHERE state NOT IN ({closed})"
+             FROM deliveries NOT INDEXED WHERE state NOT IN ({closed}) AND {}",
+            look.at("deliveries")
         );
         let mut ends: BTreeMap<(String, String, i64), i64> = BTreeMap::new();
         self.each(&sql, |row| {
@@ -1459,8 +1750,11 @@ impl SqliteStore {
             return Ok(());
         }
         let longest = i64::try_from(EXPIRY_MAX_MS).unwrap_or(i64::MAX);
-        let sql = "SELECT swarm, node, seq, admitted_at FROM messages NOT INDEXED";
-        self.each(sql, |row| {
+        let sql = format!(
+            "SELECT swarm, node, seq, admitted_at FROM messages NOT INDEXED WHERE {}",
+            look.of("messages")
+        );
+        self.each(&sql, |row| {
             let (Ok(swarm), Ok(node), Ok(seq), Ok(at)) =
                 (row.get(0), row.get(1), row.get(2), row.get::<_, i64>(3))
             else {
@@ -1623,6 +1917,20 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    /// A passphrase that names nobody. If it could be the one of an operator that seems to
+    /// have none, nobody knows who has to be asked for an approval, and nothing is served.
+    fn passphrases_as_owned(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
+        match crate::operator::nobodys_passphrase(&self.conn) {
+            Ok((_, true)) => Err(OpenError::NobodysPassphrase),
+            Ok((true, false)) => {
+                notes.push(row_note("passphrase"));
+                Ok(())
+            }
+            Ok((false, false)) => Ok(()),
+            Err(e) => Err(OpenError::from(crate::codec::sql_err(&e))),
+        }
     }
 
     /// The keys of `meta` and `counters`. A row under another key is a lost one: the
@@ -1802,6 +2110,17 @@ fn table(name: &str) -> Result<&'static Table, OpenError> {
 fn columns(c: &Connection, table: &Table) -> Result<Vec<String>, OpenError> {
     let mut stmt = c
         .prepare("SELECT name FROM pragma_table_info(?1)")
+        .map_err(|e| open_err(&e))?;
+    stmt.query_map([table.name], |r| r.get(0))
+        .map_err(|e| open_err(&e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| open_err(&e))
+}
+
+/// The columns of `table` that must have a value.
+fn required(c: &Connection, table: &Table) -> Result<Vec<String>, OpenError> {
+    let mut stmt = c
+        .prepare("SELECT name FROM pragma_table_info(?1) WHERE \"notnull\"")
         .map_err(|e| open_err(&e))?;
     stmt.query_map([table.name], |r| r.get(0))
         .map_err(|e| open_err(&e))?
@@ -2085,6 +2404,10 @@ mod tests {
                     policy_digest(policy.as_bytes())
                 ))
                 .unwrap();
+                if version >= crate::schema::USED_MEMBERS as usize {
+                    let used = "INSERT INTO used_members VALUES (?1, 'a'), (?1, 'b')";
+                    c.execute(used, [SWARM]).unwrap();
+                }
                 // Schema 1 has no place for the identity of the kernel.
                 if version > 1 {
                     c.execute("INSERT INTO meta VALUES ('node_id', ?1)", [NODE])
@@ -2160,6 +2483,81 @@ mod tests {
             assert_eq!(now, version, "{name}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A passphrase whose owner cannot be told is not "no passphrase": the operator would act
+    /// without an approval and could set another one (SPEC §15.11, defect F of #970).
+    #[cfg(unix)]
+    #[test]
+    fn a_passphrase_of_nobody_is_not_no_passphrase() {
+        use swarm_kernel_core::operator::OperatorStore as _;
+        const A: &str = "op_2123456789ABCDEFGHJKMNPQRS";
+        const B: &str = "op_3123456789ABCDEFGHJKMNPQRS";
+        const DRIVER: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
+        let passphrase =
+            |of: &str| format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1);");
+        let principals = format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+             VALUES ('{A}', 'operator', 1, zeroblob(32), 0), ('{B}', 'operator', 1, NULL, 1);
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
+             VALUES ('{DRIVER}', 'driver', '{A}', 1, randomblob(32), 0);"
+        );
+        let other = |of: &str| {
+            format!("PRAGMA foreign_keys = OFF; UPDATE operator_passphrase SET principal_id = {of}")
+        };
+        let has = |s: &SqliteStore| s.has_passphrase(&A.parse().unwrap());
+        let version = crate::schema::MIGRATIONS.len();
+        let mine = format!("'{A}'");
+        let nobody = [
+            "''",
+            "'x y'",
+            "CAST(x'ff' AS TEXT)",
+            "'op_9'",
+            &format!("'{B}'"),
+            &format!("'{DRIVER}'"),
+        ];
+        for (n, of) in nobody.into_iter().enumerate() {
+            let fill = principals.clone() + &passphrase(&mine);
+            let dir = ledger_at(&format!("phrase-{n}"), version, &fill);
+            let store = serve(&dir).unwrap();
+            assert_eq!(has(&store), Ok(true));
+            // While the kernel runs, and at the next start.
+            store.conn.execute_batch(&other(of)).unwrap();
+            assert_eq!(has(&store), Err(StoreError::corrupt()), "{of}");
+            assert!(store.passphrase(&A.parse().unwrap()).is_err(), "{of}");
+            drop(store);
+            assert_eq!(
+                serve(&dir).unwrap_err(),
+                OpenError::NobodysPassphrase,
+                "{of}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            // It is of nobody who acts when the operator has its own.
+            let fill = principals.clone() + &passphrase(&mine) + &passphrase(of);
+            let dir = ledger_at(&format!("phrases-{n}"), version, &fill);
+            let mut store = serve(&dir).unwrap();
+            assert_eq!(has(&store), Ok(true));
+            assert_eq!(store.take_start_notes(), [row_note("passphrase")], "{of}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // An operator whose own row is damaged does not log in, and its passphrase stays its
+        // own: the damage stops no other operator, who has none.
+        let damaged = principals.clone()
+            + &passphrase(&mine)
+            + "PRAGMA ignore_check_constraints = ON;"
+            + &format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{A}';")
+            + "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+               VALUES ('op_4123456789ABCDEFGHJKMNPQRS', 'operator', 1, randomblob(32), 0)";
+        let dir = ledger_at("phrase-kind", version, &damaged);
+        let store = serve(&dir).unwrap();
+        let other = "op_4123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        assert_eq!(store.has_passphrase(&other), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
+        let dir = ledger_at("phrase-none", version, &principals);
+        assert_eq!(has(&serve(&dir).unwrap()), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What an older kernel left out is written out by the upgrade and reads as before.
@@ -2279,6 +2677,434 @@ mod tests {
             );
             assert!(s.damage.borrow().is_empty());
             drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    const S: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_2123456789ABCDEFGHJKMNPQRS";
+
+    /// Statements for a ledger with one Swarm, whose policy has `lead`.
+    fn one_swarm() -> String {
+        let policy = r#"{"format":1,"members":[{"member_id":"lead"}]}"#;
+        format!(
+            "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
+             INSERT INTO meta VALUES ('node_id', '{NODE}');
+             INSERT INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
+             INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
+               VALUES ('{S}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1);",
+            policy_digest(policy.as_bytes())
+        )
+    }
+
+    fn delivery(sender: &str, recipient: &str, state: &str) -> String {
+        let over = if terminal_states().contains(state) {
+            "2"
+        } else {
+            "NULL"
+        };
+        format!(
+            "INSERT INTO messages VALUES ('{S}', '{NODE}', 1, 'dlv_2123456789ABCDEFGHJKMNPQRS', 1,
+                 x'00');
+             INSERT INTO seqs VALUES ('{S}', '{NODE}', 1);
+             INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient, state,
+                 outcome_unknown, lease_epoch, lease_open, holder_idempotent, expires_at,
+                 admission_order, terminal_at)
+               VALUES ('dlv_2123456789ABCDEFGHJKMNPQRS', '{S}', '{NODE}', 1, '{sender}',
+                 '{recipient}', '{state}', 0, 0, 0, 0, 9, 3, {over});"
+        )
+    }
+
+    fn generated(name: &str, parent: &str, state: &str) -> String {
+        let over = if state == "terminated" {
+            "2, 'removed', 'x'"
+        } else {
+            "NULL, NULL, NULL"
+        };
+        format!(
+            "INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p', NULL, 1, '{state}',
+                 '{NODE}', 1, 1, 1, {over});"
+        )
+    }
+
+    fn proposal(name: &str, parent: &str, state: &str) -> String {
+        let over = if state == "pending" {
+            "NULL, NULL"
+        } else {
+            "2, 'op_2123456789ABCDEFGHJKMNPQRS'"
+        };
+        format!(
+            "INSERT INTO proposals VALUES ('prop_2123456789ABCDEFGHJKMNPQRS', '{S}', '{parent}',
+                 '{name}', 'p', CAST('null' AS BLOB), 1, zeroblob(32), zeroblob(32), zeroblob(32),
+                 'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL);",
+            PROPOSAL_LIFETIME_MS
+        )
+    }
+
+    fn used_in(dir: &std::path::Path) -> String {
+        let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+        let sql = "SELECT group_concat(member_id) FROM (SELECT member_id FROM used_members
+                   ORDER BY member_id)";
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The upgrade collects every name that some record still has, whatever became of its
+    /// member, and among them the spawns whose member is gone, before it deletes their
+    /// records. Each record here is the only one with its name;
+    /// a policy replaces the one before, so whoever only that one had is not known. Only proposed is not used.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_collects_every_used_id() {
+        let intent = format!(
+            "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
+                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                 expires_at, settled_at, exempt)
+               VALUES ('intent_2123456789ABCDEFGHJKMNPQRS', '{S}', 1, 'create', 'kid', 1, 'commit',
+                 '[]', 'r', 'cancelled', 0, 0, 1, 9, 2, 0);"
+        );
+        let session = format!(
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, ended_at,
+                 end_reason)
+               VALUES ('sess_2123456789ABCDEFGHJKMNPQRS', '{S}', 'kid', 1,
+                 'drv_2123456789ABCDEFGHJKMNPQRS', x'00', 2, 'archived');"
+        );
+        for (name, fill, used) in [
+            ("policy", String::new(), "lead"),
+            (
+                "lineage",
+                generated("kid", "lead", "terminated"),
+                "kid,lead",
+            ),
+            (
+                "parent",
+                generated("kid", "old", "terminated"),
+                "kid,lead,old",
+            ),
+            ("proposer", proposal("wish", "old", "rejected"), "lead,old"),
+            (
+                "history",
+                format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);"),
+                "kid,lead",
+            ),
+            ("intent", intent, "kid,lead"),
+            ("session", session, "kid,lead"),
+            ("sender", delivery("kid", "lead", "failed"), "kid,lead"),
+            ("recipient", delivery("lead", "kid", "failed"), "kid,lead"),
+            (
+                "lane",
+                format!("INSERT INTO lanes VALUES ('{S}', 'to', 'from', 1);"),
+                "from,lead,to",
+            ),
+        ] {
+            let dir = ledger_at(&format!("used-{name}"), 18, &(one_swarm() + &fill));
+            // Not the start that serves, which would add a name too.
+            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            drop(SqliteStore::open(&dir, faults).unwrap());
+            assert_eq!(used_in(&dir), used, "{name}");
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+            let orphans: i64 = c
+                .query_row("SELECT count(*) FROM spawn_history", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(orphans, 0, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// An `intents` row of an earlier kernel for one that is over.
+    fn launched(seq: u32, member: &str, generation: &str, kind: &str, state: &str) -> String {
+        format!(
+            "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
+                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                 expires_at, settled_at, exempt, launch_digest, prompt_digest, binding_kind)
+               VALUES ('int_{seq}123456789ABCDEFGHJKMNPQRS', '{S}', {seq}, '{kind}', '{member}',
+                 {generation}, 'apply', '', 'r{seq}', '{state}', 0, 0, 1, 9, 2, 0,
+                 zeroblob(32), zeroblob(32), 'paseo');"
+        )
+    }
+
+    /// The launches of `kid` for these generations.
+    fn launches(of: &[u32]) -> String {
+        let one = |g: &u32| {
+            format!(
+                "INSERT INTO member_launch VALUES ('{S}', 'kid', {g}, zeroblob(32),
+                     zeroblob(32), 'paseo');"
+            )
+        };
+        of.iter().map(one).collect()
+    }
+
+    fn launches_left(s: &SqliteStore) -> String {
+        let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
+                   ORDER BY generation)";
+        s.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Of the launches that an older kernel kept for each generation of a member, the first
+    /// start that serves the Swarm keeps the one that the newest `done` `create` or `reset`
+    /// names. The ledger passes the check of the start.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_keeps_the_launch_of_the_last_bind() {
+        let intent = launched;
+        for (n, (stored, intents, kept)) in [
+            (
+                &[0, 1][..],
+                intent(1, "kid", "1", "create", "done")
+                    + &intent(2, "kid", "NULL", "reset", "done"),
+                "0",
+            ),
+            (
+                &[0, 1],
+                intent(1, "kid", "NULL", "create", "done")
+                    + &intent(2, "kid", "1", "create", "done"),
+                "1",
+            ),
+            // Nothing says which was the last.
+            (&[0, 1], String::new(), "0,1"),
+            (
+                &[0, 1],
+                intent(1, "kid", "1", "create", "failed")
+                    + &intent(2, "other", "1", "create", "done"),
+                "0,1",
+            ),
+            (&[0, 1], intent(1, "kid", "2", "create", "done"), "0,1"),
+            (&[1], intent(1, "kid", "1", "create", "done"), "1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fill = one_swarm() + &launches(stored) + &intents;
+            let dir = ledger_at(&format!("launch-{n}"), 18, &fill);
+            let s = serve(&dir).unwrap();
+            assert!(s.damage.borrow().is_empty(), "{n}: {:?}", s.damage.borrow());
+            assert_eq!(launches_left(&s), kept, "{n}");
+            drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn change(dir: &std::path::Path, sql: &str) {
+        let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+        c.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        assert_eq!(c.execute(sql, []).unwrap(), 1, "{sql}");
+    }
+
+    /// While the newest intent of a member cannot be read, the older one does not speak for
+    /// it: both launches stay, and the start after the repair keeps the right one.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_intent_keeps_the_launches_until_its_repair() {
+        for (n, (column, broken)) in [
+            ("state", "'x'"),
+            ("kind", "'x'"),
+            ("member_id", "''"),
+            ("generation", "-1"),
+            ("seq", "-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sound = [
+                ("state", "'done'"),
+                ("kind", "'reset'"),
+                ("member_id", "'kid'"),
+                ("generation", "NULL"),
+                ("seq", "2"),
+            ][n];
+            let fill = one_swarm()
+                + &launches(&[0, 1])
+                + &launched(1, "kid", "1", "create", "done")
+                + &launched(2, "kid", "NULL", "reset", "done");
+            let dir = ledger_at(&format!("launch-damaged-{n}"), 18, &fill);
+            let set = |value: &str| {
+                let row = "intent_id = 'int_2123456789ABCDEFGHJKMNPQRS'";
+                change(
+                    &dir,
+                    &format!("UPDATE intents SET {column} = {value} WHERE {row}"),
+                );
+            };
+            assert_eq!(sound.0, column);
+            set(broken);
+            for _ in 0..2 {
+                let s = serve(&dir).unwrap();
+                assert!(!s.damage.borrow().is_empty(), "{column}: not marked");
+                assert_eq!(launches_left(&s), "0,1", "{column}");
+            }
+            set(sound.1);
+            let s = serve(&dir).unwrap();
+            assert!(
+                s.damage.borrow().is_empty(),
+                "{column}: {:?}",
+                s.damage.borrow()
+            );
+            assert_eq!(launches_left(&s), "0", "{column}");
+            drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The upgrade removes the record of a spawn only when its member is gone, not when the
+    /// name in either of the two rows cannot be read. After the repair the spawn counts for
+    /// the rate again.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_name_keeps_the_record_of_the_spawn() {
+        for (n, table) in ["lineage", "spawn_history"].into_iter().enumerate() {
+            for broken in ["", "no name"] {
+                let fill = one_swarm()
+                    + &generated("kid", "lead", "terminated")
+                    + &format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);");
+                let dir = ledger_at(&format!("spawn-{n}-{}", broken.len()), 18, &fill);
+                change(&dir, &format!("UPDATE {table} SET member_id = '{broken}'"));
+                let s = serve(&dir).unwrap();
+                assert!(
+                    !s.damage.borrow().is_empty(),
+                    "{table} {broken:?}: not marked"
+                );
+                drop(s);
+                change(&dir, &format!("UPDATE {table} SET member_id = 'kid'"));
+                let s = serve(&dir).unwrap();
+                assert!(
+                    s.damage.borrow().is_empty(),
+                    "{table}: {:?}",
+                    s.damage.borrow()
+                );
+                let sql = "SELECT count(*) FROM spawn_history WHERE member_id = 'kid'";
+                let kept: i64 = s.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(kept, 1, "{table} {broken:?}");
+                drop(s);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    /// The upgrade waits for the repair of a name in a row that is not over, and says where it
+    /// is. A row that is over does not stop it, and a start after its repair adds the name.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_needs_the_names_in_open_rows() {
+        for (n, (table, column, open, over)) in [
+            (
+                "deliveries",
+                "sender",
+                delivery("no name", "lead", "queued"),
+                delivery("no name", "lead", "failed"),
+            ),
+            (
+                "deliveries",
+                "recipient",
+                delivery("lead", "no name", "uncertain"),
+                delivery("lead", "no name", "expired"),
+            ),
+            (
+                "proposals",
+                "parent_member_id",
+                proposal("wish", "no name", "pending"),
+                proposal("wish", "no name", "rejected"),
+            ),
+            (
+                "lineage",
+                "parent_member_id",
+                generated("kid", "no name", "active"),
+                generated("kid", "no name", "terminated"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let repair = |dir: &std::path::Path| {
+                let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+                let sql = format!("UPDATE {table} SET {column} = 'late'");
+                assert_eq!(c.execute(&sql, []).unwrap(), 1);
+            };
+            let dir = ledger_at(&format!("names-open-{n}"), 18, &(one_swarm() + &open));
+            let e = serve(&dir).unwrap_err();
+            let text = e.to_string();
+            assert!(
+                matches!(
+                    e,
+                    OpenError::DamagedName {
+                        version: 18,
+                        row: 1,
+                        ..
+                    }
+                ),
+                "{e:?}"
+            );
+            for part in [table, "rowid 1,", S, "schema version 18"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert!(!text.contains("no name"), "{text}");
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+            let now: u32 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(now, 18);
+            drop(c);
+            repair(&dir);
+            let s = serve(&dir).unwrap();
+            assert!(s.damage.borrow().is_empty(), "{table}");
+            drop(s);
+            assert!(used_in(&dir).contains("late"), "{table}");
+            std::fs::remove_dir_all(dir).unwrap();
+
+            let dir = ledger_at(&format!("names-over-{n}"), 18, &(one_swarm() + &over));
+            drop(serve(&dir).unwrap());
+            assert!(!used_in(&dir).contains("late"), "{table}");
+            repair(&dir);
+            let s = serve(&dir).unwrap();
+            assert!(s.damage.borrow().is_empty(), "{table}");
+            drop(s);
+            assert!(used_in(&dir).contains("late"), "{table}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A name in an open row that the Swarm never used marks it. The start does not record the
+    /// name first, neither this one nor the next.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_nobody_had_is_damage() {
+        for (n, (table, column, open)) in [
+            ("deliveries", "sender", delivery("lead", "lead", "queued")),
+            (
+                "deliveries",
+                "recipient",
+                delivery("lead", "lead", "dispatching"),
+            ),
+            (
+                "proposals",
+                "parent_member_id",
+                proposal("wish", "lead", "pending"),
+            ),
+            (
+                "lineage",
+                "parent_member_id",
+                generated("kid", "lead", "active"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = ledger_at(&format!("nobody-{n}"), 18, &(one_swarm() + &open));
+            let marked = || {
+                let marked = serve(&dir).unwrap().damage.into_inner();
+                !marked.is_empty()
+            };
+            assert!(!marked(), "{table}");
+            let before = used_in(&dir);
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+            let set = |name: &str| {
+                let sql = format!("UPDATE {table} SET {column} = '{name}'");
+                assert_eq!(c.execute(&sql, []).unwrap(), 1);
+            };
+            set("zed");
+            assert!(marked() && marked(), "{table} {column}");
+            assert_eq!(used_in(&dir), before);
+            set("lead");
+            assert!(!marked(), "{table} {column}");
+            drop(c);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

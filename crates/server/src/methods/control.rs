@@ -273,6 +273,7 @@ impl<S: Store> Service<S> {
                 "the policy.get result of this policy would exceed max_frame",
             ));
         }
+        self.given_again(&swarm, &next)?;
         let op = self.operation(key, digest, &result)?;
         if let Some(kernel) = lifecycle {
             let mut write = kernel.write;

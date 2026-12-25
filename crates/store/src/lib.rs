@@ -53,6 +53,7 @@ mod operator;
 mod schema;
 mod shadow;
 mod start;
+mod used;
 
 use damage::Of;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,8 +69,8 @@ use swarm_kernel_core::binding::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
-    BindingKind, DeliveryId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId,
-    SwarmId, TeamId,
+    BindingKind, DeliveryId, DriverId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq,
+    SessionId, SwarmId, TeamId,
 };
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
@@ -289,6 +290,19 @@ pub enum OpenError {
     Corrupt,
     /// The schema is this old, and an upgrade needs a ledger without damage.
     DamagedUpgrade(u32),
+    /// The schema is this old, and a name in an unsettled row cannot be read. After an upgrade
+    /// its repair could look like damage, so the repair comes first (SPEC §15.11).
+    DamagedName {
+        version: u32,
+        table: &'static str,
+        /// The `rowid`.
+        row: i64,
+        /// If the row says it readably.
+        swarm: Option<SwarmId>,
+    },
+    /// A stored passphrase names no operator that is stored and not revoked, and an operator
+    /// has none: nobody can say who has to be asked for an approval (SPEC §15.11).
+    NobodysPassphrase,
     /// The tables, indexes or triggers are not the ones that the migrations make.
     OtherSchema,
     /// SQLite or the file system refused; no details are exposed.
@@ -314,6 +328,30 @@ impl std::fmt::Display for OpenError {
                 f,
                 "the ledger is damaged: a stored value is broken, and a ledger with schema \
                  version {v} is upgraded only without damage"
+            ),
+            OpenError::DamagedName {
+                version,
+                table,
+                row,
+                swarm,
+            } => {
+                write!(
+                    f,
+                    "the ledger is damaged: a member ID in table {table}, rowid {row}, "
+                )?;
+                match swarm {
+                    Some(s) => write!(f, "swarm {s}, ")?,
+                    None => f.write_str("swarm unreadable, ")?,
+                }
+                write!(
+                    f,
+                    "cannot be read; a ledger with schema version {version} is upgraded only \
+                     after its repair"
+                )
+            }
+            OpenError::NobodysPassphrase => f.write_str(
+                "the ledger is damaged: a row of the table operator_passphrase names no operator \
+                 that is stored and not revoked, and an operator has no passphrase",
             ),
             OpenError::OtherSchema => f.write_str(
                 "the tables of the ledger are not the ones this kernel makes: the ledger is \
@@ -529,6 +567,8 @@ impl SqliteStore {
     pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
         let mut store = Self::unchecked(dir, faults, true)?;
         store.check_to_serve()?;
+        store.add_used().map_err(OpenError::from)?;
+        store.keep_last_launches().map_err(OpenError::from)?;
         Ok(store)
     }
 
@@ -734,6 +774,9 @@ impl SqliteStore {
                 OpenError::Corrupt => OpenError::DamagedUpgrade(version),
                 e => e,
             })?;
+            if version < schema::USED_MEMBERS {
+                used::check_names(&self.conn, version)?;
+            }
         }
         let pending = schema::MIGRATIONS
             .iter()
@@ -2564,6 +2607,34 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError> {
+        let rows = self.read(Of::All("session"), |c| {
+            let mut stmt = c
+                .prepare(
+                    // An index that lost a session would let the `archive` of its agent go.
+                    "SELECT session_id, binding FROM sessions NOT INDEXED
+                     WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([driver.to_string()], |r| {
+                    Ok((r.get::<_, String>(0).ok(), r.get::<_, Vec<u8>>(1).ok()))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut read = Vec::new();
+            for row in rows {
+                if let (Some(id), Some(binding)) = row.map_err(|e| sql_err(&e))?
+                    && let Ok(id) = id.parse()
+                {
+                    read.push((id, binding));
+                }
+            }
+            Ok(read)
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
+
     fn bind_session(
         &mut self,
         session: SessionRecord,
@@ -2735,6 +2806,7 @@ pub(crate) fn commit_policy_in(
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    used::record_policy_in(tx, &policy.swarm, &policy.policy)?;
     push_audit(
         tx,
         AuditCtx {
@@ -3799,11 +3871,14 @@ impl SqliteStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![p.swarm.to_string(), int(p.revision)?, p.digest, p.policy_digest, p.policy, int(p.committed_at.0)?],
             )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
+            .map_err(|e| sql_err(&e))?;
+        // A fixture may plant a policy that cannot be read; it names nobody.
+        let _ = used::record_policy_in(&self.conn, &p.swarm, &p.policy);
+        Ok(())
     }
 
     pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
+        used::record_in(&self.conn, &s.swarm, &s.member)?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
@@ -3938,6 +4013,8 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         let m = d.message_id;
+        used::record_in(&tx, &m.swarm, &d.sender)?;
+        used::record_in(&tx, &m.swarm, &d.recipient)?;
         tx.execute(
             "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
              ON CONFLICT (swarm, node) DO UPDATE SET last = MAX(last, excluded.last)",
@@ -3967,7 +4044,8 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP INDEX deliveries_inbox;
+                "DROP TABLE used_members;
+                 DROP INDEX deliveries_inbox;
                  ALTER TABLE deliveries DROP COLUMN exposed;
                  DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;

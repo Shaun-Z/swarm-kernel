@@ -848,8 +848,8 @@ mod tests {
             assert_eq!(r2["session"]["epoch"], json!(2));
         }
         /// SPEC §14.3: a termination ends the session of its generation in the same write,
-        /// so the next generation opens against absence and nothing of the old one counts.
-        pub fn the_next_generation_opens_against_absence<S: FixtureStore>() {
+        /// so the member that comes back opens against absence and nothing of the old one counts.
+        pub fn a_generated_member_that_comes_back_opens_against_absence<S: FixtureStore>() {
             let mut f = fixture();
             let old = json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1});
             f["sessions"].as_array_mut().expect("sessions").push(old);
@@ -867,7 +867,15 @@ mod tests {
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "request_digest": digest("aa"), "replay_key": "rk2",
                 "operation_id": "again"});
-            ok(&call(&mut h, "driver", "member.spawn", &p));
+            // The ID names the same member for good (MEMBER-ID): only the operator brings it
+            // back.
+            let e = error(&call(&mut h, "driver", "member.spawn", &p));
+            assert_eq!(e, refused("conflict", "member_exists"));
+            let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+                "policy": policy(&["lead", "alice", "bob", "carol", "kid"]), "plan": [],
+                "operation_id": "back"});
+            approve(&mut h, "operator", "policy.commit", &p, 6);
+            ok(&call(&mut h, "operator", "policy.commit", &p));
             let was = json!({"session_id": KID, "epoch": 1});
             let e = error(&open(&mut h, &params("kid", &was, 1), 1));
             assert_eq!(e, refused("conflict", "revision_mismatch"));
@@ -885,6 +893,6 @@ mod tests {
         shapes_cost_no_approval,
         who_may_call,
         a_removed_member_comes_back_clean,
-        the_next_generation_opens_against_absence
+        a_generated_member_that_comes_back_opens_against_absence
     );
 }

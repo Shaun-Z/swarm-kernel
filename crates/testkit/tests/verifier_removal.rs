@@ -459,7 +459,7 @@ mod tests {
     /// Bob is removed, and lead spawns another member with his ID, which the second driver
     /// binds. No old message is pushed to the new bob, and none that the old bob sent goes
     /// out as his; not at once, not after a late report, not after the timer.
-    fn successor<St: FixtureStore>() {
+    fn comes_back<St: FixtureStore>() {
         let rows: Vec<Row> = [("lead", "bob"), ("bob", "lead"), ("bob", "alice")]
             .into_iter()
             .flat_map(|(from, to)| STATES.map(|(state, unknown)| (from, to, state, unknown)))
@@ -475,7 +475,28 @@ mod tests {
             "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
             "request_digest": digest("aa"), "launch_digest": digest("bb"),
             "prompt_digest": digest("cc"), "replay_key": "rk", "operation_id": "spawn"});
-        ok(&call(&mut h, "driver", "member.spawn", &p));
+        // The ID names the same member for good (MEMBER-ID): only the operator brings it back.
+        let r = call(&mut h, "driver", "member.spawn", &p);
+        let e: Value = serde_json::from_slice(&r.raw).unwrap();
+        assert_eq!(e["error"]["data"]["reason"], "member_exists", "{e}");
+        // Until the old session is archived the member is busy.
+        let i = ok(&call(
+            &mut h,
+            "driver",
+            "driver.intents",
+            &json!({"swarm_id": SWARM}),
+        ));
+        for i in i["intents"].as_array().unwrap() {
+            let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                "outcome": {"kind": "done"}});
+            ok(&call(&mut h, "driver", "driver.intent_report", &p));
+        }
+        let p = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": digest("ab"),
+            "policy": policy(true, &["lead", "alice", "bob", "carol"]),
+            "plan": [{"action": "create", "member_id": "bob", "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": "rk"}],
+            "operation_id": "back"});
+        ok(&approved(&mut h, 2, "policy.commit", &p));
         let i = ok(&call(
             &mut h,
             "second",
@@ -685,12 +706,12 @@ mod tests {
     }
 
     #[test]
-    fn a_successor_is_pushed_no_old_message_sqlite() {
-        successor::<SqliteStore>();
+    fn a_member_that_comes_back_is_pushed_no_old_message_sqlite() {
+        comes_back::<SqliteStore>();
     }
 
     #[test]
-    fn a_successor_is_pushed_no_old_message_memory() {
-        successor::<MemoryStore>();
+    fn a_member_that_comes_back_is_pushed_no_old_message_memory() {
+        comes_back::<MemoryStore>();
     }
 }
