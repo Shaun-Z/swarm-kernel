@@ -48,7 +48,9 @@ jobs:
   test:
     name: test (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # An upper bound: the suite takes well over 30 minutes on these small runners.
+    # Lower it, or split the job, once every target has finished a run.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
