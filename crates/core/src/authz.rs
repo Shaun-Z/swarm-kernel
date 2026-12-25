@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::MemberId;
-use crate::policy::{Grant, PolicyFormat};
+use crate::policy::{Grant, MessageScope, PolicyFormat};
 
 /// One member as authorization sees it: a committed policy member (its Role's
 /// grants) or, on a `kernel` Swarm, a lineage member (its own stored grants, SPEC
@@ -143,7 +143,10 @@ pub fn authorize_with_ceiling(
 
 /// Whether every entry of `ceiling` is delegable from `member`'s effective grants
 /// now, along its chain (SPEC §15.3 check 6, §15.6 delegation): the issue-time check
-/// of a credential ceiling. `DelegationExceeds` maps to `ceiling_exceeds`.
+/// of a credential ceiling. A `team.message` entry may also name recipients that the
+/// topology exception lets this member reach now ([`by_topology`]): a ceiling narrows what
+/// the member may do, and that is a part of it. `DelegationExceeds` maps to
+/// `ceiling_exceeds`.
 pub fn ceiling_delegable(
     policy: &dyn Membership,
     liveness: &dyn Liveness,
@@ -151,11 +154,23 @@ pub fn ceiling_delegable(
     ceiling: &[Grant],
 ) -> Decision {
     let check = || {
+        let format = policy.format();
+        let sender = policy.entry(member).ok_or(DenyReason::UnknownPrincipal)?;
         let chain = actor_chain(policy, liveness, member)?;
-        require(
-            within_chain(policy.format(), &chain, ceiling),
-            DenyReason::DelegationExceeds,
-        )
+        let delegable = |entry: &Grant| within_chain(format, &chain, std::slice::from_ref(entry));
+        let reached = |to: &MemberId| {
+            let alone = Grant::TeamMessage {
+                scope: MessageScope::Members(BTreeSet::from([to.clone()])),
+            };
+            by_topology(policy, &sender, to) == Some(true) || delegable(&alone)
+        };
+        let fits = |entry: &Grant| match entry {
+            Grant::TeamMessage {
+                scope: MessageScope::Members(to),
+            } => to.iter().all(reached),
+            entry => delegable(entry),
+        };
+        require(ceiling.iter().all(fits), DenyReason::DelegationExceeds)
     };
     match check() {
         Ok(()) => Decision::Allow,
@@ -257,20 +272,8 @@ fn decide(
                     DenyReason::NotGranted,
                 );
             }
-            // The topology exception (rule 4): the direct parent, and in format 2
-            // `contact_members` or in format 1 the Orchestrator. It needs a live
-            // chain (checked above) and at least one explicit team.message grant of
-            // the member's own grants.
-            let parent = sender.parent;
-            let exception = parent == Some(to)
-                || match format {
-                    PolicyFormat::V2 => policy.is_contact(to),
-                    PolicyFormat::V1 => parent.is_some() && policy.orchestrator() == Some(to),
-                };
-            if exception {
-                let explicit = sender
-                    .grants
-                    .is_some_and(|grants| grants.iter().any(|g| g.kind() == "team.message"));
+            // It needs a live chain, checked above.
+            if let Some(explicit) = by_topology(policy, &sender, to) {
                 return require(explicit && ceiling_allows, DenyReason::NotGranted);
             }
             push_ceiling(&mut chain, principal, ceiling);
@@ -341,6 +344,28 @@ fn decide(
             )
         }
     }
+}
+
+/// The topology exception (rule 4, SPEC §15.6), the one place that knows it: `None` when
+/// `to` is not a target of it, else whether `sender` may use it. The targets of a generated
+/// member are its direct parent, and in format 2 `contact_members` or in format 1 the
+/// Orchestrator. Using it takes a `team.message` grant among the member's own explicit
+/// grants, and a live chain, which the caller checks.
+fn by_topology(policy: &dyn Membership, sender: &Entry<'_>, to: &MemberId) -> Option<bool> {
+    let parent = sender.parent;
+    let target = sender.generated
+        && to != sender.id
+        && policy.entry(to).is_some()
+        && (parent == Some(to)
+            || match policy.format() {
+                PolicyFormat::V2 => policy.is_contact(to),
+                PolicyFormat::V1 => parent.is_some() && policy.orchestrator() == Some(to),
+            });
+    target.then(|| {
+        sender
+            .grants
+            .is_some_and(|grants| grants.iter().any(|g| g.kind() == "team.message"))
+    })
 }
 
 pub(crate) struct ChainLink<'p> {
@@ -1357,6 +1382,83 @@ pub(crate) mod tests {
             ceiling_delegable(&p, &dead, &id("child"), &[]),
             Decision::Deny(DenyReason::NotLive(id("spawner")))
         );
+    }
+
+    /// SPEC §15.3 check 8, for every pair of both formats and both states of the chain: a
+    /// ceiling may name exactly what is delegable, and beyond that exactly the recipients
+    /// that the topology exception lets the member reach. What it names works as long as
+    /// nothing changes.
+    #[test]
+    fn a_ceiling_names_what_is_delegable_or_reached_by_the_topology_exception() {
+        let mut beyond = BTreeSet::new();
+        for p in [sample(), sample_v2()] {
+            let format = p.format();
+            let names: Vec<MemberId> = p.members().map(|m| m.id.clone()).collect();
+            let mut missing = vec![None];
+            missing.extend(names.iter().map(Some));
+            for gone in missing {
+                let mut live = all_live(&p);
+                if let Some(gone) = gone {
+                    live.0.remove(gone);
+                }
+                for from in &names {
+                    let chain = actor_chain(&p, &live, from);
+                    let allowed = |c: &[Grant]| ceiling_delegable(&p, &live, from, c).is_allowed();
+                    let before = |c: &[Grant]| {
+                        chain
+                            .as_ref()
+                            .is_ok_and(|chain| within_chain(format, chain, c))
+                    };
+                    let sends = |to: &MemberId, ceiling: Option<&[Grant]>| {
+                        let send = Action::MessageSend { to };
+                        authorize_with_ceiling(&p, &live, from, send, ceiling).is_allowed()
+                    };
+                    // Never everybody, and nothing but messages.
+                    for other in [
+                        msg(MessageScope::Any),
+                        Grant::Shell,
+                        Grant::SwarmSpawn,
+                        Grant::SwarmTerminate,
+                        ext("acme:read", Some(&["lead"])),
+                    ] {
+                        let c = [other];
+                        assert_eq!(allowed(&c), before(&c), "{format:?} {from} {c:?}");
+                    }
+                    let mut may = BTreeSet::new();
+                    let nobody = id("nobody");
+                    for to in names.iter().chain([&nobody]) {
+                        let case = format!("{format:?} {from} -> {to}, gone {gone:?}");
+                        let c = [msg(MessageScope::Members(BTreeSet::from([to.clone()])))];
+                        let entry = p.entry(from).unwrap();
+                        // The exception, asked of the send itself: it goes through, and a
+                        // chain of links would not have let it.
+                        let excepted = sends(to, None) && !before(&c);
+                        assert_eq!(allowed(&c), before(&c) || excepted, "{case}");
+                        if excepted {
+                            assert!(entry.generated, "{case}");
+                            assert!(sends(to, Some(&c)), "{case}");
+                            beyond.insert(format!("{format:?} {from} {to}"));
+                        }
+                        if allowed(&c) {
+                            may.insert(to.clone());
+                        }
+                    }
+                    // Several at once: each one for itself.
+                    if chain.is_ok() {
+                        let mut all = may.clone();
+                        assert!(allowed(&[msg(MessageScope::Members(all.clone()))]));
+                        if let Some(no) = names.iter().find(|n| !may.contains(n)) {
+                            all.insert(no.clone());
+                            assert!(!allowed(&[msg(MessageScope::Members(all))]));
+                        }
+                    }
+                }
+            }
+        }
+        // The test has seen the exception in both formats.
+        for format in ["V1", "V2"] {
+            assert!(beyond.iter().any(|b| b.starts_with(format)), "{beyond:?}");
+        }
     }
 
     /// `session.info` shows exactly what the rules decide: for every member, ceiling

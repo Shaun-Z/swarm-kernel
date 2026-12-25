@@ -585,6 +585,63 @@ mod tests {
             }
         }
 
+        /// SPEC §15.3 check 8: the grants of kid name bob only. Its parent is reached by the
+        /// topology exception, so a ceiling may name it, at the open and at an issue.
+        pub fn a_ceiling_may_name_the_parent<S: FixtureStore>() {
+            let ceiling =
+                |scope: Value| json!({"ceiling": [{"capability": "team.message", "scope": scope}]});
+            for (scope, fits) in [
+                (json!(["lead"]), true),
+                (json!(["lead", "bob"]), true),
+                (json!(["alice"]), false),
+                (json!(["lead", "alice"]), false),
+                (json!(["kid"]), false),
+                (json!("*"), false),
+            ] {
+                let mut f = fixture();
+                f["lineage"][0]["grants"] =
+                    json!([{"capability": "team.message", "scope": ["bob"]}]);
+                let mut h = authority_harness::<S>(&f).expect("harness");
+                let p = params("kid", &Value::Null, 1);
+                let r = open(
+                    &mut h,
+                    &with(p.clone(), "credential", ceiling(scope.clone())),
+                    1,
+                );
+                let opened = if fits {
+                    ok(&r)
+                } else {
+                    assert_eq!(
+                        error(&r),
+                        refused("forbidden", "ceiling_exceeds"),
+                        "{scope}"
+                    );
+                    let p = params("kid", &Value::Null, 2);
+                    ok(&open(&mut h, &with(p, "credential", json!({})), 2))
+                };
+                let mut issue = ceiling(scope.clone());
+                issue["swarm_id"] = json!(SWARM);
+                issue["session"] = opened["session"].clone();
+                issue["operation_id"] = json!("issue");
+                approve(&mut h, "operator", "session.credential.issue", &issue, 3);
+                let r = call(&mut h, "operator", "session.credential.issue", &issue);
+                if !fits {
+                    assert_eq!(
+                        error(&r),
+                        refused("forbidden", "ceiling_exceeds"),
+                        "{scope}"
+                    );
+                    continue;
+                }
+                ok(&r);
+                let kid = session(&opened);
+                ok(&act(&mut h, &kid, "message.send", &send("lead", "a")));
+                let r = act(&mut h, &kid, "message.send", &send("bob", "b"));
+                let bob = scope.as_array().is_some_and(|s| s.contains(&json!("bob")));
+                assert_eq!(r.ok().is_some(), bob, "{scope}: {r:?}");
+            }
+        }
+
         pub fn no_session_for_a_member_that_is_not_live<S: FixtureStore>() {
             let mut h = harness::<S>(json!([]));
             let not_live = refused("forbidden", "not_live");
@@ -880,6 +937,7 @@ mod tests {
         a_pull_only_session_is_replaced_without_archive,
         open_intents_are_superseded_or_keep_the_member_busy,
         an_admitted_member_becomes_active,
+        a_ceiling_may_name_the_parent,
         no_session_for_a_member_that_is_not_live,
         a_refused_credential_opens_nothing,
         the_credential_limit_opens_nothing,
