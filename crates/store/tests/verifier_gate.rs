@@ -939,4 +939,74 @@ mod tests {
             }
         }
     }
+
+    // ------------------------------------------------------------ PLAN-ROWS (Lead #1111)
+
+    /// H3: a spawned member that no driver has bound yet, beside every index that lost a row
+    /// of its `create` or its launch. What the driver gets, and what a reset starts later, is
+    /// the launch of the spawn, or nothing.
+    #[test]
+    fn a_spawned_member_starts_with_the_launch_of_its_spawn() {
+        let probe = World::new();
+        let mut all: Vec<Option<(&str, String)>> = vec![None];
+        for t in ["intents", "member_launch", "lineage"] {
+            all.extend(indexes(&probe.h, t).into_iter().map(|i| Some((t, i))));
+        }
+        let mut started = 0;
+        for restart in [false, true] {
+            for index in &all {
+                let case = format!("{index:?} restart {restart}");
+                let mut w = World::new();
+                w.spawn("a", "y");
+                if let Some((t, i)) = index {
+                    let ids = w.rows(&format!(
+                        "SELECT CAST(rowid AS TEXT) FROM {t} WHERE member_id = 'y'"
+                    ));
+                    let Some(id) = ids.first() else {
+                        continue;
+                    };
+                    lose(&w.h, i, t, id.parse().unwrap());
+                }
+                if restart {
+                    match w.h.restart() {
+                        Ok(h) => w.h = h,
+                        Err(_) => continue,
+                    }
+                    if !w.served() {
+                        continue;
+                    }
+                    w.attach("a");
+                }
+                let r = w.call("a", "driver.intents", &json!({"swarm_id": SWARM}));
+                let Ok(r) = r else {
+                    continue;
+                };
+                let of: Vec<&Value> = r["intents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| i["member_id"] == "y")
+                    .collect();
+                assert!(of.len() <= 1, "{case}: {of:?}");
+                let Some(i) = of.first() else {
+                    continue;
+                };
+                assert_eq!(i["launch_digest"], json!(digest("bb")), "{case}");
+                let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "y",
+                    "intent_id": i["intent_id"], "binding": agent("agent-y")});
+                let b = w.call("a", "session.bind", &p).map(drop);
+                if b.is_err() {
+                    continue;
+                }
+                let got = w.reset("y");
+                started += u32::from(got.is_ok());
+                assert!(
+                    got.is_err() || got == Ok("bb".repeat(32)),
+                    "{case}: {got:?}"
+                );
+            }
+        }
+        // Without damage it starts, and some lost rows change nothing.
+        assert!(started >= 2, "{started}");
+    }
 }

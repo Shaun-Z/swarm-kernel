@@ -2778,4 +2778,187 @@ mod tests {
             assert_eq!(got, want, "{read} {wait}");
         }
     }
+
+    // ------------------------------------------------------------ PLAN-ROWS (Lead #1111)
+
+    /// L5: mail that the summary counted ends meanwhile, and records past their time are
+    /// tidied up. Neither is what the human approved.
+    #[test]
+    fn mail_and_records_that_end_meanwhile_end_no_approval() {
+        const DAY: u64 = 86_400_000;
+        for (case, wait) in [("mail", 29 * 60_000), ("records", 28 * DAY - 60_000)] {
+            for during in [true, false] {
+                let mut w = World::new();
+                w.worker("lead", "kid");
+                for n in 0..3 {
+                    w.send("kid", &format!("m-{n}"));
+                }
+                let r = w.done("driver", "driver.lease", &json!({"max": 2}));
+                let l = &r["leases"][0];
+                let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+                    "outcome": {"kind": "uncertain"}});
+                w.done("driver", "driver.report", &p);
+                w.end("kid");
+                // The pass before takes the spawn history away, on which the record waits.
+                w.h.clock.advance(wait - 60_000);
+                w.h.tick().unwrap();
+                w.h.clock.advance(if case == "mail" {
+                    60_000
+                } else {
+                    2 * DAY + 60_000
+                });
+                let rows = |w: &World| {
+                    let n = |t: &str| w.one(&format!("SELECT count(*) FROM {t}"));
+                    format!(
+                        "{} lineage {} deliveries {} sessions {} used {}",
+                        w.one("SELECT coalesce(group_concat(state), '-') FROM deliveries"),
+                        n("lineage"),
+                        n("deliveries"),
+                        n("sessions"),
+                        n("used_members")
+                    )
+                };
+                let before = rows(&w);
+                let p = w.commit(&KID);
+                let pass = |w: &mut World| {
+                    w.h.clock.advance(120_000);
+                    w.h.tick().unwrap();
+                };
+                let (seen, done) = w.approve("policy.commit", &p, &mut |w| {
+                    if during {
+                        pass(w)
+                    }
+                });
+                done.unwrap_or_else(|e| panic!("{e} {seen}"));
+                assert!(seen.contains("coming back:    1"), "{seen}");
+                if !during {
+                    pass(&mut w);
+                }
+                let after = rows(&w);
+                assert_ne!(before, after, "{case}");
+                assert_eq!(
+                    w.one("SELECT count(*) FROM lineage") == "0",
+                    case == "records"
+                );
+                w.done("operator", "policy.commit", &p);
+            }
+        }
+    }
+
+    /// L14: the proposal's own time ends between the approval and the call.
+    #[test]
+    fn a_proposal_that_expires_gives_no_member() {
+        for during in [true, false] {
+            for tick in [true, false] {
+                let mut w = World::new();
+                let p = w.commit_with(&ALL, &[]);
+                w.gated("policy.commit", &p).unwrap();
+                let p = w.ask("lead", "kid");
+                w.h.clock.advance(86_400_000 - 100_000);
+                let pass = |w: &mut World| {
+                    w.h.clock.advance(100_000);
+                    if tick {
+                        w.h.tick().unwrap();
+                    }
+                };
+                let (_, done) = w.approve("member.approve", &p, &mut |w| {
+                    if during {
+                        pass(w)
+                    }
+                });
+                done.unwrap();
+                if !during {
+                    pass(&mut w);
+                }
+                let e = w.call("operator", "member.approve", &p).unwrap_err();
+                assert!(e.contains("proposal_closed"), "{during} {tick}: {e}");
+                assert!(!w.live("kid"));
+                w.call("operator", "member.approve", &p).unwrap_err();
+                assert_eq!(w.grants(), "0");
+            }
+        }
+        // The control: a moment earlier it works.
+        let mut w = World::new();
+        let p = w.commit_with(&ALL, &[]);
+        w.gated("policy.commit", &p).unwrap();
+        let p = w.ask("lead", "kid");
+        w.h.clock.advance(86_400_000 - 100_000);
+        w.approved("member.approve", &p);
+        w.h.clock.advance(99_999);
+        w.done("operator", "member.approve", &p);
+        assert!(w.live("kid"));
+    }
+
+    /// F4: a field that the method does not know, at every level.
+    #[test]
+    fn a_field_that_nobody_knows_is_not_approved() {
+        let mut w = World::new();
+        let requests = requests(&mut w);
+        let mut n = 0;
+        let mut wrong = Vec::new();
+        for (method, p) in &requests {
+            let mut all = vec![String::new()];
+            places(p, "", &mut all);
+            for at in all {
+                let mut q = p.clone();
+                let Some(o) = q.pointer_mut(&at).unwrap().as_object_mut() else {
+                    continue;
+                };
+                // Names of members, Roles' maps and the like are data, not fields.
+                if at.ends_with("/per_provider") || at.ends_with("/pools") {
+                    continue;
+                }
+                o.insert("zz_unknown".to_owned(), json!("shell"));
+                n += 1;
+                match w.approve(method, &q, &mut |_| {}) {
+                    (seen, Err(_)) if seen.is_empty() => {}
+                    (seen, r) => wrong.push(format!(
+                        "{method} {at}: {r:?} {}",
+                        seen.contains("zz_unknown")
+                    )),
+                }
+            }
+        }
+        assert!(n > 40 && wrong.is_empty(), "{n} {wrong:#?}");
+    }
+
+    /// P4: grants that were left out before and are written out now, and the other way round.
+    #[test]
+    fn grants_left_out_and_written_out_are_told_apart() {
+        let core = json!([{"capability": "team.message", "scope": "*"}]);
+        for format in [1, 2] {
+            for back in [false, true] {
+                let mut w = World::new();
+                let mut p = w.commit(&ALL);
+                let mut q = p.clone();
+                p["policy"]["roles"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("grants");
+                q["policy"]["roles"][0]["grants"] = core.clone();
+                if format == 2 {
+                    p["policy"] = second_format(&p["policy"]);
+                    q["policy"] = second_format(&q["policy"]);
+                }
+                if back {
+                    std::mem::swap(&mut p, &mut q);
+                }
+                w.gated("policy.commit", &p).unwrap();
+                q["expected_revision"] = json!(p["expected_revision"].as_u64().unwrap() + 1);
+                q["operation_id"] = json!(w.op());
+                w.columns = Some(500);
+                let seen = w.approved("policy.commit", &q);
+                assert!(seen.contains("default rules"), "{format} {back}: {seen}");
+                assert!(
+                    !parts(&seen)
+                        .lists
+                        .get("changed")
+                        .cloned()
+                        .unwrap_or_default()
+                        .is_empty()
+                );
+                w.done("operator", "policy.commit", &q);
+            }
+        }
+    }
 }
