@@ -58,8 +58,6 @@ jobs:
           - { runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { runner: macos-15,         target: aarch64-apple-darwin }
-          - { runner: windows-2025,     target: x86_64-pc-windows-msvc }
-          - { runner: windows-11-arm,   target: aarch64-pc-windows-msvc }
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -77,6 +75,70 @@ jobs:
           [ "$host" = "$TARGET" ] || { echo "::error::host $host is not $TARGET"; exit 1; }
       # --no-fail-fast: one failing test file must not hide the results of the others.
       - run: cargo test --workspace --locked --no-fail-fast
+
+  # The same tests as in the job above, in 6 parts on 6 runners: on Windows they take hours.
+  # scripts/test-part.sh says how the tests are divided.
+  test-windows:
+    name: test (${{ matrix.target }}, part ${{ matrix.part }} of 6)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+        part: [1, 2, 3, 4, 5, 6]
+        include:
+          - { runner: windows-2025,   target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    # Each part writes only the one with its own name.
+    outputs:
+      x86_64-pc-windows-msvc-1: ${{ steps.part.outputs.x86_64-pc-windows-msvc-1 }}
+      x86_64-pc-windows-msvc-2: ${{ steps.part.outputs.x86_64-pc-windows-msvc-2 }}
+      x86_64-pc-windows-msvc-3: ${{ steps.part.outputs.x86_64-pc-windows-msvc-3 }}
+      x86_64-pc-windows-msvc-4: ${{ steps.part.outputs.x86_64-pc-windows-msvc-4 }}
+      x86_64-pc-windows-msvc-5: ${{ steps.part.outputs.x86_64-pc-windows-msvc-5 }}
+      x86_64-pc-windows-msvc-6: ${{ steps.part.outputs.x86_64-pc-windows-msvc-6 }}
+      aarch64-pc-windows-msvc-1: ${{ steps.part.outputs.aarch64-pc-windows-msvc-1 }}
+      aarch64-pc-windows-msvc-2: ${{ steps.part.outputs.aarch64-pc-windows-msvc-2 }}
+      aarch64-pc-windows-msvc-3: ${{ steps.part.outputs.aarch64-pc-windows-msvc-3 }}
+      aarch64-pc-windows-msvc-4: ${{ steps.part.outputs.aarch64-pc-windows-msvc-4 }}
+      aarch64-pc-windows-msvc-5: ${{ steps.part.outputs.aarch64-pc-windows-msvc-5 }}
+      aarch64-pc-windows-msvc-6: ${{ steps.part.outputs.aarch64-pc-windows-msvc-6 }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
+          cargo -V
+      - name: Confirm that the runner is the target the job claims
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          [ "$host" = "$TARGET" ] || { echo "::error::host $host is not $TARGET"; exit 1; }
+      - id: part
+        run: scripts/test-part.sh run ${{ matrix.part }} 6
+
+  # Red unless the 6 parts of each target had the same list of tests and ran all of it.
+  test-windows-whole:
+    name: test (Windows, all parts)
+    needs: test-windows
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PARTS: ${{ toJSON(needs.test-windows.outputs) }}
+      RESULT: ${{ needs.test-windows.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          scripts/test-part.sh check 6 x86_64-pc-windows-msvc aarch64-pc-windows-msvc <<<"$PARTS"
+          [ "$RESULT" = success ] || { echo "::error::a part failed"; exit 1; }
 
   cross-check:
     name: check (x86_64-apple-darwin)
