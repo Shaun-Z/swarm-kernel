@@ -7371,7 +7371,8 @@ mod tests {
         use super::start::execute_loose;
         use super::start_rules::{DRV2, OP2, change, marked, reviewed, served, two_operators};
         use super::*;
-        use swarm_kernel_core::traits::{AuthorityStore as _, FaultInjector, InjectedFault};
+        use swarm_kernel_core::ext_paseo::switch::SwitchStore;
+        use swarm_kernel_core::traits::{FaultInjector, InjectedFault};
         use swarm_kernel_server::service::Service;
         use swarm_kernel_store::points;
         use swarm_kernel_testkit::fakes::SeededRandom;

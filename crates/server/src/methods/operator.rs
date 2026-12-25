@@ -79,7 +79,7 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<SwarmId>, KernelError> {
         Ok(match params.named() {
             Named::Swarm(s) => Some(s),
-            Named::Window(w) => self.store.shadow_window(&w)?.map(|w| w.swarm),
+            Named::Window(w) => self.swarm_of_window(&w)?,
             // `intent.resolve` names its Swarm through the intent (§12.4: gated on
             // `kernel` and managed `native` Swarms).
             Named::None => match params {

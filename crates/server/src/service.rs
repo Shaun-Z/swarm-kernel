@@ -24,7 +24,6 @@ use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
@@ -47,6 +46,7 @@ use crate::config::Config;
 use crate::content::{SenderAuth, StoredContent, state_params};
 use crate::damage::only_removes_power;
 use crate::event::{Event, Reply};
+use crate::ext_paseo::{ExtState, ExtStore};
 use crate::methods::page::{ENVELOPE, encoded_len};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
@@ -73,8 +73,8 @@ pub trait Store:
     + OutboxStore
     + ControlStore
     + PrincipalStore
-    + ShadowStore
     + AuthorityStore
+    + ExtStore
     + OperatorStore
     + LifecycleStore
     + AvailabilityStore
@@ -90,8 +90,8 @@ impl<
         + OutboxStore
         + ControlStore
         + PrincipalStore
-        + ShadowStore
         + AuthorityStore
+        + ExtStore
         + OperatorStore
         + CredentialStore
         + DamageStore,
@@ -242,8 +242,7 @@ pub struct Service<S: Store> {
     pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
-    /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
-    pub(crate) shadow: crate::ext_paseo::shadow::ShadowState,
+    pub(crate) ext: ExtState,
     /// Attached Driver connections per `kernel` Swarm (SPEC §14.2).
     pub(crate) attachments: crate::methods::authority::Attachments,
     /// The SPEC §12.4 request digest of the request being handled, recorded with its
@@ -475,7 +474,7 @@ impl<S: Store> Service<S> {
             last_credential_prune: None,
             last_lifecycle_prune: None,
             notes: Vec::new(),
-            shadow: Default::default(),
+            ext: ExtState::default(),
             attachments: Default::default(),
             request_digest: None,
             auth: None,
@@ -1653,7 +1652,7 @@ impl<S: Store> Service<S> {
             .evict_full(self.config.capability_check, mono);
         self.report_budget
             .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);
-        self.shadow_tick(now, mono);
+        self.ext_tick(now, mono);
         let stranded = std::mem::take(&mut self.stranded);
         events.extend(self.stranded_events(&stranded));
         self.retry_wakes();

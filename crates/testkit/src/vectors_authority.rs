@@ -151,6 +151,7 @@ use swarm_kernel_core::authority::{
 };
 use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ext_paseo::switch::SwitchStore;
 use swarm_kernel_core::ext_paseo::switch::{
     HandbackPart as StorePart, NativeMode, Placement, Registration, TransitionPhase,
     TransitionRecord,
@@ -1426,7 +1427,7 @@ fn forget_message_numbers<S: FixtureStore>(h: &mut Harness<S>) -> R {
         .map_err(|e| e.to_string())?
         .and_then(|r| r.ext.transition);
     if let Some(t) = open {
-        let d = AuthorityStore::transition_detail(&*store, &t.transition_id)
+        let d = SwitchStore::transition_detail(&*store, &t.transition_id)
             .map_err(|e| e.to_string())?
             .ok_or("no transition detail")?;
         store.set_begin_params(
@@ -1434,9 +1435,9 @@ fn forget_message_numbers<S: FixtureStore>(h: &mut Harness<S>) -> R {
             without(&d.begin_params, "last_native_seq")?,
         )?;
     }
-    for id in AuthorityStore::handbacks_of(&*store, &swarm).map_err(|e| e.to_string())? {
+    for id in SwitchStore::handbacks_of(&*store, &swarm).map_err(|e| e.to_string())? {
         let items = |part| {
-            AuthorityStore::handback_items(&*store, &id, part, 0, 10_000).map_err(|e| e.to_string())
+            SwitchStore::handback_items(&*store, &id, part, 0, 10_000).map_err(|e| e.to_string())
         };
         let header = items(StorePart::Header)?.pop().ok_or("no header")?;
         let header = without(&header, "last_origin_seq")?;
@@ -1477,7 +1478,7 @@ fn check_handback_counts<S: FixtureStore>(
                 "handback_counts: step {step} returned no handback_id"
             ))?;
         let id: HandbackId = parse(id)?;
-        let meta = AuthorityStore::handback(h.service.store(), &h.swarm, &id)
+        let meta = SwitchStore::handback(h.service.store(), &h.swarm, &id)
             .map_err(|e| e.to_string())?
             .ok_or(format!("handback_counts: {id} is not stored"))?;
         for (part, got) in [

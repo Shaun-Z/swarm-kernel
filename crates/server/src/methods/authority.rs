@@ -429,8 +429,8 @@ impl<S: Store> Service<S> {
         }
         let swarm = match params.named() {
             Named::Swarm(s) => s,
-            Named::Window(w) => match self.store.shadow_window(&w)? {
-                Some(window) => window.swarm,
+            Named::Window(w) => match self.swarm_of_window(&w)? {
+                Some(swarm) => swarm,
                 None => return Ok(()),
             },
             Named::None => {

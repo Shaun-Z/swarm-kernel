@@ -10,6 +10,7 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel::operator;
     use swarm_kernel_core::ext_paseo::switch::SettlementKind;
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuthorityStore as _, Clock as _, ControlStore as _, WallMs};

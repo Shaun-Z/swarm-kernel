@@ -831,6 +831,7 @@ impl<S: Store> Service<S> {
                     };
                 }
                 if !self
+                    .ext
                     .shadow
                     .take_rate(observer, limits.rate_per_second, mono)
                 {
@@ -1125,7 +1126,7 @@ impl<S: Store> Service<S> {
         if simulated != window.simulated_seq {
             batch.simulated_seq = Some(simulated);
         }
-        if let Some((n, at)) = self.shadow.pending_drops.remove(&window.window_id) {
+        if let Some((n, at)) = self.ext.shadow.pending_drops.remove(&window.window_id) {
             batch.kernel_gaps.push(GapRow {
                 source: "kernel".into(),
                 reason: "queue_share".into(),
@@ -1171,7 +1172,7 @@ impl<S: Store> Service<S> {
         }
         // A gap counts against the same rate as observations (SPEC §13.4).
         let (rate, mono) = (self.config.shadow.rate_per_second, self.mono());
-        if !self.shadow.take_rate(window.observer, rate, mono) {
+        if !self.ext.shadow.take_rate(window.observer, rate, mono) {
             return Err(KernelError::Busy {
                 retry_after_ms: self.config.busy_retry_after_ms,
             });
@@ -1215,7 +1216,12 @@ impl<S: Store> Service<S> {
             return;
         }
         let at = self.wall_now();
-        let entry = self.shadow.pending_drops.entry(window).or_insert((0, at));
+        let entry = self
+            .ext
+            .shadow
+            .pending_drops
+            .entry(window)
+            .or_insert((0, at));
         entry.0 = entry.0.saturating_add(count);
     }
 
@@ -1609,7 +1615,7 @@ impl<S: Store> Service<S> {
             }
         }
         // Queue-share drops not yet joined by a later submission.
-        for (window, (count, at)) in std::mem::take(&mut self.shadow.pending_drops) {
+        for (window, (count, at)) in std::mem::take(&mut self.ext.shadow.pending_drops) {
             let read = self.store.shadow_window(&window);
             self.contain_damage();
             // Nothing is written for a damaged Swarm (SPEC §15.11).
@@ -1630,19 +1636,24 @@ impl<S: Store> Service<S> {
             };
             if self.store.record_shadow(&window, batch, true).is_err() {
                 // Kept for the next tick; bounded by the open windows.
-                let entry = self.shadow.pending_drops.entry(window).or_insert((0, at));
+                let entry = self
+                    .ext
+                    .shadow
+                    .pending_drops
+                    .entry(window)
+                    .or_insert((0, at));
                 entry.0 = entry.0.saturating_add(count);
             }
         }
-        let due = self
-            .shadow
-            .last_prune
-            .is_none_or(|last| mono.0 >= last.0.saturating_add(self.config.retention_interval_ms));
+        let due =
+            self.ext.shadow.last_prune.is_none_or(|last| {
+                mono.0 >= last.0.saturating_add(self.config.retention_interval_ms)
+            });
         if due {
             let before = WallMs(now.0.saturating_sub(self.config.shadow.retention_ms));
             match self.store.prune_shadow(before, PRUNE_BATCH) {
-                Ok(n) if n >= PRUNE_BATCH => self.shadow.last_prune = None,
-                Ok(_) => self.shadow.last_prune = Some(mono),
+                Ok(n) if n >= PRUNE_BATCH => self.ext.shadow.last_prune = None,
+                Ok(_) => self.ext.shadow.last_prune = Some(mono),
                 Err(_) => {}
             }
         }

@@ -1405,7 +1405,13 @@ mod tests {
         let left = "SELECT swarm_id || ' ' || member_id FROM member_launch ORDER BY 1";
         let all = w.rows(left);
         assert!(all.len() >= 4, "{all:?}");
-        for point in points::SWITCH_WRITE_POINTS {
+        let writes = [
+            points::SWITCH,
+            points::SWITCH_AFTER_CAS,
+            points::SWITCH_AFTER_ROWS,
+            points::SWITCH_COMMIT,
+        ];
+        for point in writes {
             w.h.faults.arm(point, 1);
             w.finish(Change::Kernel, &p).unwrap_err();
             assert_eq!(w.rows(left), all, "{point}");

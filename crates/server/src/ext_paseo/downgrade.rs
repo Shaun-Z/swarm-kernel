@@ -17,9 +17,9 @@ use swarm_kernel_core::availability::{AvailableCause, OutageState};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::{
-    HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart as StorePart, HandbackRecord,
-    ManifestItem, ModeChange, OwnCounter, Revisions, SettlementKind, SwitchCommit, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    DrainAtStart, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart as StorePart,
+    HandbackRecord, ManifestItem, ModeChange, OwnCounter, Revisions, SettlementKind, SwitchCommit,
+    SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{
     DeliveryId, HandbackId, IntentId, MemberId, OperatorId, SwarmId, TransitionId,
@@ -28,7 +28,7 @@ use swarm_kernel_core::lineage::{
     Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
     ProposalState, SettlementReason,
 };
-use swarm_kernel_core::traits::{DeliveryRecord, DrainAtStart, OperationKey, PrincipalRef, WallMs};
+use swarm_kernel_core::traits::{DeliveryRecord, OperationKey, PrincipalRef, WallMs};
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,

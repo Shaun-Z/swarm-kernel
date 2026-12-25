@@ -3,4 +3,5 @@
 
 pub(crate) mod intents;
 pub(crate) mod shadow;
+pub(crate) mod start;
 pub(crate) mod switch;

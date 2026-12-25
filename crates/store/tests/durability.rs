@@ -1601,6 +1601,7 @@ mod tests {
     fn a_v5_database_migrates_to_v6_with_native_authority_records() {
         use swarm_kernel_core::authority::Authority;
         use swarm_kernel_core::ext_paseo::switch::NativeMode;
+        use swarm_kernel_core::ext_paseo::switch::SwitchStore;
         use swarm_kernel_core::traits::{
             AuthorityStore, ControlStore, OperationKey, OutboxStore, PrincipalRef,
         };

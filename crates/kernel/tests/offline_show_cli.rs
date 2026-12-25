@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_core::authority::{Authority, AuthorityRecord, CreatedRegistration};
     use swarm_kernel_core::error::KernelError;
     use swarm_kernel_core::ext_paseo::switch::HandbackPart;
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
     use swarm_kernel_core::operator::{OperatorStore, PassphraseRecord};
     use swarm_kernel_core::traits::{

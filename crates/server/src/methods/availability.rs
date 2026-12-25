@@ -515,8 +515,7 @@ impl<S: Store> Service<S> {
         self.contain_damage();
         self.check_proposals();
         self.check_messages()?;
-        self.check_manifests();
-        self.check_handbacks()
+        self.check_ext_ledger()
     }
 
     /// What a kernel does once before it serves its first request, for no caller; a second

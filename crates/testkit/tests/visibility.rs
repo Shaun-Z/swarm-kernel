@@ -12,10 +12,11 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use swarm_kernel_core::ext_paseo::switch::HandbackPart;
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ids::IntentId;
     use swarm_kernel_core::lineage::IntentState;
     use swarm_kernel_core::operator::gate_kind;
-    use swarm_kernel_core::traits::{AuthorityStore, Clock};
+    use swarm_kernel_core::traits::Clock;
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
@@ -2534,7 +2535,7 @@ mod tests {
             let page = w.ext("paseo.swarm.handback.get", &p);
             let id = done["handback_id"].as_str().unwrap().parse().unwrap();
             let store = w.h.service.store();
-            let stored = AuthorityStore::handback_items(store, &id, part, 0, 100).unwrap();
+            let stored = SwitchStore::handback_items(store, &id, part, 0, 100).unwrap();
             if name == "intents" {
                 assert_eq!(stored.len(), 1, "{page}");
                 assert_eq!(page["intents"][0]["intent_id"], end["intents"][0]);

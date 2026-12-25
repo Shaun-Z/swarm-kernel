@@ -14,19 +14,21 @@ use swarm_kernel_core::availability::EXPIRY_MAX_MS;
 use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ext_paseo::switch::{HandbackPart, NativeMode, TransitionPhase};
-use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
 use swarm_kernel_core::traits::{
-    AdmittedOnce, Damage, DrainAtStart, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
+    AdmittedOnce, Damage, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
 };
 
 use crate::codec::{MAX_NUMBER, Row, sql_err};
 use crate::damage::Of;
+use crate::ext_paseo::start::{
+    EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
+};
 use crate::{OpenError, SqliteStore, parse_principal};
 
 /// Whose the rows of a table are, and what rests on them.
-struct Table {
+pub(crate) struct Table {
     name: &'static str,
     /// A row, as the log names it.
     kind: &'static str,
@@ -37,7 +39,7 @@ struct Table {
 
 /// How a row names its Swarm.
 #[derive(Clone, Copy)]
-enum Owner {
+pub(crate) enum Owner {
     /// It names none.
     None,
     /// In this column.
@@ -47,7 +49,7 @@ enum Owner {
 }
 
 #[derive(Clone, Copy)]
-enum Other {
+pub(crate) enum Other {
     /// Nobody knows what rests on it.
     Refuse,
     /// One principal, in this column.
@@ -56,7 +58,7 @@ enum Other {
     Row,
 }
 
-const fn of_swarm(name: &'static str, kind: &'static str, owner: Owner) -> Table {
+pub(crate) const fn of_swarm(name: &'static str, kind: &'static str, owner: Owner) -> Table {
     Table {
         name,
         kind,
@@ -74,16 +76,10 @@ const fn of(name: &'static str, kind: &'static str, other: Other) -> Table {
     }
 }
 
-const SWARM_ID: Owner = Owner::Swarm("swarm_id");
+pub(crate) const SWARM_ID: Owner = Owner::Swarm("swarm_id");
 const SWARM: Owner = Owner::Swarm("swarm");
-const WINDOW: Owner = Owner::Through("window_id", "shadow_windows");
-const TRANSITION: Owner = Owner::Through("transition_id", "swarm_transitions");
-const HANDBACK: Owner = Owner::Through("handback_id", "handbacks");
 
-/// The tables that others find their Swarm through.
-const PARENTS: [Owner; 3] = [WINDOW, TRANSITION, HANDBACK];
-
-/// Every table of the schema.
+/// Every table of the kernel.
 const TABLES: &[Table] = &[
     of("audit", "audit", Other::Row),
     of_swarm("availability", "availability", SWARM_ID),
@@ -97,8 +93,6 @@ const TABLES: &[Table] = &[
         owner: SWARM_ID,
         other: Other::Principal("principal"),
     },
-    of_swarm("handback_items", "handback item", HANDBACK),
-    of_swarm("handbacks", "handback", SWARM_ID),
     of_swarm("idempotency", "idempotency", SWARM),
     of_swarm("intents", "intent", SWARM_ID),
     of_swarm("lanes", "lane", SWARM),
@@ -117,24 +111,18 @@ const TABLES: &[Table] = &[
     of_swarm("proposals", "proposal", SWARM_ID),
     of_swarm("seqs", "message counter", SWARM),
     of_swarm("sessions", "session", SWARM_ID),
-    of_swarm("shadow_aggregates", "shadow aggregate", WINDOW),
-    of_swarm("shadow_aliases", "shadow alias", WINDOW),
-    of_swarm("shadow_attempts", "shadow attempt", WINDOW),
-    of_swarm("shadow_captures", "shadow capture", WINDOW),
-    of_swarm("shadow_gaps", "shadow gap", WINDOW),
-    of_swarm("shadow_lineage", "shadow lineage", WINDOW),
-    of_swarm("shadow_observations", "shadow observation", WINDOW),
-    of_swarm("shadow_proposals", "shadow proposal", WINDOW),
-    of_swarm("shadow_scope_changes", "shadow scope change", WINDOW),
-    of_swarm("shadow_windows", "shadow window", SWARM_ID),
     of_swarm("spawn_history", "spawn history", SWARM_ID),
     of_swarm("swarm_authority", "authority", SWARM_ID),
-    of_swarm("swarm_transitions", "transition", SWARM_ID),
     of_swarm("swarms", "swarm", SWARM_ID),
-    of_swarm("switch_manifest", "manifest item", TRANSITION),
-    of_swarm("switch_settlements", "settlement", TRANSITION),
     of_swarm("used_members", "used member ID", SWARM_ID),
 ];
+
+/// Every table of the schema, by name.
+fn tables() -> Vec<&'static Table> {
+    let mut all: Vec<&Table> = TABLES.iter().chain(EXT_TABLES).collect();
+    all.sort_unstable_by_key(|t| t.name);
+    all
+}
 
 /// Whether the policy in the column `policy` is the one that the digest in `digest` was
 /// made of.
@@ -147,13 +135,17 @@ pub(crate) fn policy_as_hashed(row: &rusqlite::Row<'_>, digest: usize, policy: u
 
 /// A column whose words select rows without a `CHECK`: a query never sees a row whose
 /// word it does not know, so nobody would notice that row.
-struct Word {
+pub(crate) struct Word {
     table: &'static str,
     column: &'static str,
     known: fn(&str) -> bool,
 }
 
-const fn word(table: &'static str, column: &'static str, known: fn(&str) -> bool) -> Word {
+pub(crate) const fn word(
+    table: &'static str,
+    column: &'static str,
+    known: fn(&str) -> bool,
+) -> Word {
     Word {
         table,
         column,
@@ -163,87 +155,21 @@ const fn word(table: &'static str, column: &'static str, known: fn(&str) -> bool
 
 const WORDS: &[Word] = &[
     word("deliveries", "state", |w| DeliveryState::parse(w).is_some()),
-    word("handback_items", "part", |w| {
-        HandbackPart::ALL.iter().any(|p| p.as_str() == w)
-    }),
     word("intents", "state", |w| IntentState::parse(w).is_some()),
     word("lineage", "state", |w| LineageState::parse(w).is_some()),
     word("proposals", "state", |w| ProposalState::parse(w).is_some()),
-    word("shadow_aggregates", "counter", |w| COUNTS.contains(&w)),
-    word("shadow_aggregates", "operation", |w| {
-        OPERATIONS.contains(&w)
-    }),
-    word("shadow_aggregates", "stage", |w| STAGES.contains(&w)),
-    word("shadow_observations", "classification", |w| {
-        CLASSIFICATIONS.contains(&w)
-    }),
-    word("shadow_observations", "fact", |w| FACTS.contains(&w)),
-    word("shadow_observations", "operation", |w| {
-        OPERATIONS.contains(&w)
-    }),
-    word("shadow_observations", "stage", |w| STAGES.contains(&w)),
     word("swarm_authority", "authority", |w| {
         Authority::parse(w).is_some()
-    }),
-    word("swarm_authority", "native_mode", |w| {
-        NativeMode::parse(w).is_some()
-    }),
-    word("swarm_transitions", "phase", |w| {
-        TransitionPhase::parse(w).is_some()
     }),
     word("used_members", "member_id", |w| MemberId::parse(w).is_ok()),
 ];
 
-// The words of SPEC §13.4 and §13.5, which this crate only stores. A test compares them
-// with the protocol.
-const CLASSIFICATIONS: [&str; 5] = [
-    "match",
-    "expected_difference",
-    "mismatch",
-    "incomplete",
-    "recorded_only",
-];
-
-/// The counts of a report row (SPEC §13.6).
-const COUNTS: [&str; 9] = [
-    "match",
-    "expected_difference",
-    "mismatch",
-    "incomplete",
-    "recorded_only",
-    "missing",
-    "late",
-    "expired",
-    "dropped",
-];
-
-const OPERATIONS: [&str; 17] = [
-    "direct_send",
-    "capped_send",
-    "drain",
-    "expiry",
-    "agent_open",
-    "agent_turn",
-    "agent_archive",
-    "spawn",
-    "spawn_approval",
-    "terminate",
-    "model_guide",
-    "apply",
-    "reset",
-    "reconnect",
-    "restore",
-    "feed",
-    "status",
-];
-
-/// The methods of the protocol and the offline downgrade.
-const METHODS: [&str; 59] = [
+/// The methods of the core protocol.
+const METHODS: [&str; 40] = [
     "hello",
     "auth",
     "policy.commit",
     "policy.get",
-    "paseo.swarm.register",
     "swarm.create",
     "session.bind",
     "message.send",
@@ -255,15 +181,6 @@ const METHODS: [&str; 59] = [
     "driver.occupancy",
     "driver.availability",
     "delivery.resolve",
-    "paseo.shadow.window.open",
-    "paseo.shadow.window.close",
-    "paseo.shadow.window.discard",
-    "paseo.shadow.submit",
-    "paseo.shadow.gap",
-    "paseo.shadow.report",
-    "paseo.shadow.windows",
-    "paseo.shadow.stages",
-    "paseo.swarm.mode.get",
     "swarm.list",
     "operation.lookup",
     "driver.attach",
@@ -287,30 +204,8 @@ const METHODS: [&str; 59] = [
     "session.info",
     "message.ack",
     "message.inbox",
-    "paseo.placement.change",
-    "paseo.swarm.mode.begin",
-    "paseo.swarm.mode.settle",
-    "paseo.swarm.mode.commit",
-    "paseo.swarm.mode.abort",
-    "paseo.swarm.handback.get",
-    "paseo.swarm.handback.consume",
     "capability.check",
-    "paseo.swarm.mode.manifest",
     "swarm.status",
-    "swarm.downgrade",
-];
-
-const STAGES: [&str; 6] = ["submit", "enqueue", "drain", "handoff", "expiry", "outcome"];
-
-const FACTS: [&str; 8] = [
-    "session_bound",
-    "session_epoch",
-    "turn",
-    "archive",
-    "occupancy",
-    "snapshot",
-    "definition_drift",
-    "placement_retired",
 ];
 
 /// From here on a kernel does not start: far from the last number SQLite has, and far more
@@ -321,6 +216,20 @@ const AUDIT_NUMBERS_END: u64 = 1 << 62;
 fn list(words: impl Iterator<Item = &'static str>) -> String {
     let quoted: Vec<String> = words.map(|w| format!("'{w}'")).collect();
     quoted.join(", ")
+}
+
+/// Rows that a read decodes: their table with its alias, the columns, the kind that the log
+/// names, the column of their Swarm, and whether a row can be read.
+pub(crate) type Decoded<'a> = (
+    &'a str,
+    &'a str,
+    &'static str,
+    usize,
+    fn(&rusqlite::Row<'_>) -> bool,
+);
+
+pub(crate) fn read<T>(row: rusqlite::Result<Result<T, StoreError>>) -> bool {
+    matches!(row, Ok(Ok(_)))
 }
 
 /// The rows that a check looks at.
@@ -489,7 +398,7 @@ impl SqliteStore {
                 self.owners(table, &missing, count, &swarms, &mut notes)?;
             }
         }
-        for table in TABLES {
+        for table in tables() {
             self.owners_and_words(table, &swarms, &mut notes)?;
         }
         self.policies_as_hashed(&swarms)?;
@@ -497,8 +406,7 @@ impl SqliteStore {
         self.deliveries_without_end(&swarms, Look::Ledger)?;
         self.rows_as_read(&swarms, Look::Ledger)?;
         self.states_with_times(&swarms, Look::Ledger)?;
-        self.switches_as_begun(&swarms)?;
-        self.authority_as_switched(&swarms)?;
+        self.extension_as_switched(&swarms)?;
         self.members_as_approved(Look::Ledger)?;
         self.members_as_answered(Look::Ledger)?;
         self.spawns_as_admitted(Look::Ledger)?;
@@ -666,7 +574,7 @@ impl SqliteStore {
     pub fn damaged_tables(&self) -> Vec<&'static str> {
         let met = self.damage.borrow();
         let named = |t: &&Table| met.iter().any(|d| d.kind == t.kind);
-        TABLES.iter().filter(named).map(|t| t.name).collect()
+        tables().into_iter().filter(named).map(|t| t.name).collect()
     }
 
     /// What the check of the start passed over without marking a Swarm: one line for
@@ -705,7 +613,7 @@ impl SqliteStore {
         self.each(sql, |row| {
             let known = row
                 .get::<_, String>(1)
-                .is_ok_and(|m| METHODS.contains(&m.as_str()));
+                .is_ok_and(|m| METHODS.iter().chain(&EXT_METHODS).any(|k| *k == m));
             if !known || principal_at(row, 0).is_none() {
                 notes.push(row_note("operation"));
             }
@@ -806,7 +714,7 @@ impl SqliteStore {
             swarms.registered.insert(id);
             Ok(())
         })?;
-        for owner in PARENTS {
+        for owner in EXT_PARENTS {
             let Owner::Through(key, parent) = owner else {
                 continue;
             };
@@ -835,7 +743,11 @@ impl SqliteStore {
         swarms: &Swarms,
         notes: &mut Vec<String>,
     ) -> Result<(), OpenError> {
-        let words: Vec<&Word> = WORDS.iter().filter(|w| w.table == table.name).collect();
+        let words: Vec<&Word> = WORDS
+            .iter()
+            .chain(EXT_WORDS)
+            .filter(|w| w.table == table.name)
+            .collect();
         if matches!(table.owner, Owner::None) {
             return Ok(());
         }
@@ -906,14 +818,10 @@ impl SqliteStore {
     /// store say what contradicts itself, so the start and the reads cannot differ. Of the
     /// deliveries only the unsettled ones are decoded: there may be very many others.
     fn rows_as_read(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
-        type Reads = fn(&rusqlite::Row<'_>) -> bool;
-        fn read<T>(row: rusqlite::Result<Result<T, StoreError>>) -> bool {
-            matches!(row, Ok(Ok(_)))
-        }
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
-        let tables: [(&str, &str, &str, usize, Reads); 11] = [
+        let tables: [Decoded<'_>; 9] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -953,25 +861,11 @@ impl SqliteStore {
                 |r| read(crate::lifecycle::launch_from(r)),
             ),
             (
-                "shadow_windows AS t",
-                crate::ext_paseo::shadow::WINDOW_COLUMNS,
-                "shadow window",
-                1,
-                |r| read(crate::ext_paseo::shadow::window_from(r)),
-            ),
-            (
                 "availability AS t",
                 crate::availability::COLUMNS,
                 "availability",
                 0,
                 |r| crate::availability::record(r).is_ok(),
-            ),
-            (
-                "handbacks AS t",
-                crate::authority::HANDBACK_COLUMNS,
-                "handback",
-                1,
-                |r| crate::ext_paseo::switch::handback_from(r).is_ok(),
             ),
             (
                 "swarm_authority AS t",
@@ -984,7 +878,8 @@ impl SqliteStore {
                 Row::delivery(r).is_ok()
             }),
         ];
-        for (table, columns, kind, owner, reads) in tables {
+        let of_the_extension: [Decoded<'_>; 2] = EXT_DECODED;
+        for (table, columns, kind, owner, reads) in tables.into_iter().chain(of_the_extension) {
             let name = table.split(' ').next().unwrap_or_default();
             if !look.takes(name) {
                 continue;
@@ -1053,7 +948,7 @@ impl SqliteStore {
     /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
     /// And those with a row of a comparison that has no number from 1 on.
     fn states_with_times(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
-        for (table, kind, owner, contradiction) in [
+        let states = [
             (
                 "deliveries",
                 "delivery",
@@ -1081,29 +976,8 @@ impl SqliteStore {
                  AND (pin_driver IS NOT NULL OR pin_kind IS NOT NULL)"
                     .to_owned(),
             ),
-            // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
-            // `begin_params`; since then every switch has all it needs of them. The digest
-            // came with the switch to `native`.
-            (
-                "swarm_transitions",
-                "transition",
-                "swarm_id",
-                "(committed_at IS NOT NULL) <> (phase = 'committed')
-                 OR CASE WHEN phase IN ('fencing_in', 'draining_out') THEN closed_at IS NOT NULL
-                    ELSE closed_at IS NULL AND mode_revision IS NOT NULL END
-                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)
-                 OR (phase = 'draining_out' AND begin_policy_digest IS NULL)"
-                    .to_owned(),
-            ),
-            // The pages of a comparison count its rows from 1 and pass over any other.
-            (
-                "shadow_observations",
-                "shadow observation",
-                "(SELECT swarm_id FROM shadow_windows NOT INDEXED
-                    WHERE shadow_windows.window_id = shadow_observations.window_id)",
-                "seq < 1".to_owned(),
-            ),
-        ] {
+        ];
+        for (table, kind, owner, contradiction) in states.into_iter().chain(ext_contradictions()) {
             if !look.takes(table) {
                 continue;
             }
@@ -1118,212 +992,6 @@ impl SqliteStore {
             })?;
         }
         Ok(())
-    }
-
-    /// Records the Swarms with an open switch that is not the one its operator began: its
-    /// direction and its deadline follow from the stored request.
-    fn switches_as_begun(&self, swarms: &Swarms) -> Result<(), OpenError> {
-        // `json_valid` before `json_extract`, which fails on what is no JSON.
-        let begun = |field: &str| {
-            format!(
-                "CASE WHEN json_valid(CAST(begin_params AS TEXT))
-                    THEN json_extract(CAST(begin_params AS TEXT), '$.{field}') END"
-            )
-        };
-        let sql = format!(
-            "SELECT swarm_id FROM swarm_transitions NOT INDEXED
-             WHERE phase IN ('fencing_in', 'draining_out') AND mode_revision IS NOT NULL
-               AND ({to} IS NOT to_authority OR from_authority = to_authority
-                 OR to_authority IS NOT iif(phase = 'fencing_in', 'kernel', 'native')
-                 OR {timeout} IS NOT drain_deadline - started_at)",
-            to = begun("to"),
-            timeout = begun("drain_timeout_ms"),
-        );
-        self.each(&sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            self.damaged(Some(swarm), "transition");
-            Ok(())
-        })?;
-        // In every phase: the revision of a committed switch says which one was the last. A
-        // row that moved is missing in the Swarm that it was begun for.
-        let sql = format!(
-            "SELECT swarm_id, {asked} FROM swarm_transitions NOT INDEXED
-             WHERE begin_params IS NOT NULL
-               AND ({asked} IS NOT swarm_id OR {operation} IS NOT operation_id
-                 OR {mode} IS NOT mode_revision OR {policy} IS NOT policy_revision
-                 OR {lineage} IS NOT lineage_revision OR {placement} IS NOT placement_revision)",
-            asked = begun("swarm_id"),
-            operation = begun("operation_id"),
-            mode = begun("expected_mode_revision"),
-            policy = begun("expected_policy_revision"),
-            lineage = begun("expected_lineage_revision"),
-            placement = begun("expected_placement_revision"),
-        );
-        self.each(&sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            self.damaged(Some(swarm), "transition");
-            if let Some(asked) = swarms.registered_at(row, 1) {
-                self.damaged(Some(asked), "transition");
-            }
-            Ok(())
-        })
-    }
-
-    /// Records the Swarms whose authority or `mode_revision` is not what the last change
-    /// left. Every commit raises the revision by one, and so does the offline downgrade,
-    /// which writes no transition but a hand-back with both revisions. No clock decides
-    /// what came last. A Swarm without either has the authority of its origin and revision
-    /// 0.
-    fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
-        // What each change left: the revision, and whether the Swarm was `kernel`.
-        let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
-        // A switch of a schema before 9 says no revision, so it leaves open what came later.
-        let mut unnumbered = BTreeSet::new();
-        let sql = "SELECT swarm_id, mode_revision, to_authority = 'kernel', transition_id,
-                       phase = 'committed'
-                   FROM swarm_transitions NOT INDEXED";
-        self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            let id = row.get::<_, String>(3).ok();
-            let (Some(_), Ok(revision), Ok(to_kernel), Ok(committed)) = (
-                id.and_then(|id| id.parse::<TransitionId>().ok()),
-                row.get::<_, Option<i64>>(1),
-                row.get::<_, bool>(2),
-                row.get::<_, bool>(4),
-            ) else {
-                self.damaged(Some(swarm), "transition");
-                return Ok(());
-            };
-            if !committed {
-                return Ok(());
-            }
-            let Some(before) = revision else {
-                unnumbered.insert(swarm);
-                return Ok(());
-            };
-            let left = (before.saturating_add(1), to_kernel);
-            let known = last.entry(swarm).or_insert(left);
-            *known = (*known).max(left);
-            Ok(())
-        })?;
-        let mut offline: BTreeMap<String, SwarmId> = BTreeMap::new();
-        let sql = "SELECT swarm_id, handback_id FROM handbacks NOT INDEXED
-                   WHERE transition_id IS NULL";
-        self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            if let Ok(id) = row.get(1) {
-                offline.insert(id, swarm);
-            }
-            Ok(())
-        })?;
-        let sql = "SELECT handback_id, CASE WHEN json_valid(CAST(canonical AS TEXT)) THEN
-                       json_extract(CAST(canonical AS TEXT), '$.revisions.mode_revision.after')
-                       END
-                   FROM handback_items NOT INDEXED WHERE part = 'header'";
-        self.each(sql, |row| {
-            let Some(swarm) = row
-                .get::<_, String>(0)
-                .ok()
-                .and_then(|id| offline.remove(&id))
-            else {
-                return Ok(());
-            };
-            let Ok(after) = row.get::<_, i64>(1) else {
-                self.damaged(Some(swarm), "handback");
-                return Ok(());
-            };
-            let left = (after, false);
-            let known = last.entry(swarm).or_insert(left);
-            *known = (*known).max(left);
-            Ok(())
-        })?;
-        for swarm in offline.values() {
-            self.damaged(Some(*swarm), "handback");
-        }
-        let sql = "SELECT swarm_id, authority = 'kernel', mode_revision, origin = 'created'
-                   FROM swarm_authority NOT INDEXED";
-        self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            let (Ok(kernel), Ok(revision), Ok(created)) = (
-                row.get::<_, bool>(1),
-                row.get::<_, i64>(2),
-                row.get::<_, bool>(3),
-            ) else {
-                self.damaged(Some(swarm), "authority");
-                return Ok(());
-            };
-            // A created Swarm never switches (SPEC §15.5).
-            let left = match last.get(&swarm) {
-                Some(left) => *left,
-                None if unnumbered.contains(&swarm) => return Ok(()),
-                None => (0, created),
-            };
-            if (revision, kernel) != left {
-                self.damaged(Some(swarm), "authority");
-            }
-            Ok(())
-        })
-    }
-
-    /// Every open drain, its manifest and the answers that are its own or name it, for the
-    /// comparison of the digest. A value that does not read is given as an empty
-    /// one, which matches nothing.
-    pub(crate) fn open_drains(&self) -> Result<Vec<DrainAtStart>, StoreError> {
-        self.read(Of::All("transition"), |c| {
-            let mut drains: BTreeMap<TransitionId, DrainAtStart> = BTreeMap::new();
-            // The request that a switch names as its own.
-            let mut begun: BTreeMap<(String, String), Vec<TransitionId>> = BTreeMap::new();
-            let sql = "SELECT swarm_id, transition_id, principal, operation_id
-                       FROM swarm_transitions NOT INDEXED
-                       WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
-            table_rows(c, sql, &mut |r| {
-                // The check of the owners found a Swarm that is none.
-                let Some(swarm) = readable(r, 0) else { return };
-                let (Some(transition), Ok(principal), Ok(operation)) =
-                    (readable(r, 1), r.get(2), r.get(3))
-                else {
-                    return self.damaged(Some(swarm), "transition");
-                };
-                let drain = DrainAtStart {
-                    swarm,
-                    transition,
-                    items: Vec::new(),
-                    answers: Vec::new(),
-                };
-                begun
-                    .entry((principal, operation))
-                    .or_default()
-                    .push(transition);
-                drains.insert(transition, drain);
-            })?;
-            if drains.is_empty() {
-                return Ok(Vec::new());
-            }
-            let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
-            table_rows(c, sql, &mut |r| {
-                if let Some(d) = readable(r, 0).and_then(|of| drains.get_mut(&of)) {
-                    let text = |at| r.get(at).unwrap_or_default();
-                    d.items.push((text(1), text(2)));
-                }
-            })?;
-            let sql = "SELECT principal, operation_id, result,
-                           CASE WHEN json_valid(CAST(result AS TEXT))
-                               THEN json_extract(CAST(result AS TEXT), '$.transition_id') END
-                       FROM operations NOT INDEXED WHERE method = 'paseo.swarm.mode.begin'";
-            table_rows(c, sql, &mut |r| {
-                let request = (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
-                let result: Vec<u8> = r.get(2).unwrap_or_default();
-                let own = begun.get(&request).map_or(&[][..], Vec::as_slice);
-                let named = readable(r, 3).filter(|t| !own.contains(t));
-                let own = own.iter().map(|t| (*t, true));
-                for (transition, its_own) in own.chain(named.map(|t| (t, false))) {
-                    if let Some(d) = drains.get_mut(&transition) {
-                        d.answers.push((its_own, result.clone()));
-                    }
-                }
-            })?;
-            Ok(drains.into_values().collect())
-        })
     }
 
     /// Records the Swarms with a member that an approved proposal admitted, but with
@@ -1982,7 +1650,7 @@ impl SqliteStore {
         }
     }
 
-    fn each(
+    pub(crate) fn each(
         &self,
         sql: &str,
         mut f: impl FnMut(&rusqlite::Row<'_>) -> Result<(), OpenError>,
@@ -2013,9 +1681,9 @@ const COUNTERS: [(&str, &str, &str); 2] = [
 
 /// The Swarms that the ledger has.
 #[derive(Default)]
-struct Swarms {
+pub(crate) struct Swarms {
     registered: BTreeSet<SwarmId>,
-    /// By table and key, the Swarm of each row of [`PARENTS`].
+    /// By table and key, the Swarm of each row of [`EXT_PARENTS`].
     parents: BTreeMap<&'static str, BTreeMap<String, SwarmId>>,
 }
 
@@ -2033,7 +1701,7 @@ impl Swarms {
         }
     }
 
-    fn registered_at(&self, row: &rusqlite::Row<'_>, at: usize) -> Option<SwarmId> {
+    pub(crate) fn registered_at(&self, row: &rusqlite::Row<'_>, at: usize) -> Option<SwarmId> {
         readable::<SwarmId>(row, at).filter(|s| self.registered.contains(s))
     }
 }
@@ -2086,7 +1754,11 @@ type Each<'a> = &'a mut dyn FnMut(&rusqlite::Row<'_>);
 
 /// Gives every row of `sql` to `f`. Only a failed read is an error: what a row says, `f`
 /// has to answer for, so that one damaged row never ends the check of the others.
-fn table_rows(c: &rusqlite::Connection, sql: &str, f: Each<'_>) -> Result<(), StoreError> {
+pub(crate) fn table_rows(
+    c: &rusqlite::Connection,
+    sql: &str,
+    f: Each<'_>,
+) -> Result<(), StoreError> {
     let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
     while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
@@ -2101,13 +1773,13 @@ fn open_err(e: &rusqlite::Error) -> OpenError {
 
 /// Column `at` if it can be read; a value of another type or form counts as none. An ID has
 /// only one spelling, so one that is read here is also found by its text.
-fn readable<T: std::str::FromStr>(row: &rusqlite::Row<'_>, at: usize) -> Option<T> {
+pub(crate) fn readable<T: std::str::FromStr>(row: &rusqlite::Row<'_>, at: usize) -> Option<T> {
     row.get::<_, String>(at).ok()?.parse().ok()
 }
 
 fn table(name: &str) -> Result<&'static Table, OpenError> {
-    TABLES
-        .iter()
+    tables()
+        .into_iter()
         .find(|t| t.name == name)
         .ok_or(OpenError::Corrupt)
 }
@@ -2212,32 +1884,15 @@ mod tests {
         c
     }
 
-    /// A word that is new in the protocol must not count as damage.
+    /// A method that is new in the protocol must not count as damage.
     #[test]
-    fn the_words_are_those_of_the_protocol() {
-        use serde_json::Value;
-        let schema = include_str!("../../../protocol/schema/ext-paseo.json");
-        let schema: Value = serde_json::from_str(schema).unwrap();
-        let filter = &schema["$defs"]["paseo.shadow.stages.params"]["properties"];
-        for (name, known) in [
-            ("operation", &OPERATIONS[..]),
-            ("stage", &STAGES),
-            ("classification", &CLASSIFICATIONS),
-        ] {
-            assert_eq!(filter[name]["enum"], serde_json::json!(known));
-        }
-        let result = schema["$defs"]["paseo.shadow.report.result"].to_string();
-        for counter in COUNTS {
-            assert!(result.contains(&format!("\"{counter}\":")), "{counter}");
-        }
-        let facts = schema["$defs"]["fact_observation"]["oneOf"].as_array();
-        let facts = facts.unwrap().iter();
-        let facts: Vec<&Value> = facts.map(|f| &f["properties"]["fact"]["const"]).collect();
-        assert_eq!(facts, FACTS);
+    fn the_methods_are_those_of_the_protocol() {
         let methods = swarm_kernel_proto::envelope::Method::ALL.map(|m| m.as_str());
         let offline = swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
         let known: BTreeSet<&str> = methods.into_iter().chain([offline]).collect();
-        assert_eq!(BTreeSet::from(METHODS), known);
+        let here = METHODS.into_iter().chain(EXT_METHODS);
+        assert_eq!(here.collect::<BTreeSet<_>>(), known);
+        assert_eq!(METHODS.len() + EXT_METHODS.len(), known.len());
     }
 
     /// A new table has to say whose its rows are, and every query built here is valid.
@@ -2249,14 +1904,14 @@ mod tests {
         let mut stmt = c.prepare(sql).unwrap();
         let names = stmt.query_map([], |r| r.get(0)).unwrap();
         let names: Vec<String> = names.map(Result::unwrap).collect();
-        let known: Vec<&str> = TABLES.iter().map(|t| t.name).collect();
+        let known: Vec<&str> = tables().iter().map(|t| t.name).collect();
         assert_eq!(names, known);
-        for t in TABLES {
+        for t in tables() {
             let (owner, principal) = t.columns();
             c.prepare(&format!("SELECT {owner}, {principal} FROM {} AS t", t.name))
                 .unwrap();
         }
-        for w in WORDS {
+        for w in WORDS.iter().chain(EXT_WORDS) {
             c.prepare(&format!("SELECT t.{} FROM {} AS t", w.column, w.table))
                 .unwrap();
         }
@@ -2299,7 +1954,7 @@ mod tests {
     fn every_check_is_found() {
         let c = schema();
         let mut found = 0_i64;
-        for t in TABLES {
+        for t in tables() {
             for check in checks(&c, t).unwrap() {
                 found = found.checked_add(1).unwrap();
                 let sql = format!("SELECT 1 FROM {} AS t WHERE ({check}) IS FALSE", t.name);

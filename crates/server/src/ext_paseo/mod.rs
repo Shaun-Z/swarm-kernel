@@ -15,11 +15,26 @@ pub(crate) mod switch;
 pub(crate) mod visible;
 
 use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ext_paseo::shadow::ShadowStore;
+use swarm_kernel_core::ext_paseo::switch::SwitchStore;
+use swarm_kernel_core::ids::{SwarmId, WindowId};
+use swarm_kernel_core::traits::{MonoMs, WallMs};
 use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
 
 use crate::caller::Caller;
 use crate::methods::Outcome;
 use crate::service::{Service, Store};
+
+/// What the extension keeps in the store.
+pub trait ExtStore: ShadowStore + SwitchStore {}
+impl<T: ShadowStore + SwitchStore> ExtStore for T {}
+
+/// What the extension keeps in memory.
+#[derive(Default)]
+pub(crate) struct ExtState {
+    /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
+    shadow: shadow::ShadowState,
+}
 
 /// The method admits new work: refused while a switch is open (SPEC §14.2).
 pub(crate) fn admits(method: ExtMethod) -> bool {
@@ -54,6 +69,22 @@ pub(crate) fn takes_operation_id(params: &ExtParams) -> bool {
 }
 
 impl<S: Store> Service<S> {
+    /// What the extension does at a tick.
+    pub(crate) fn ext_tick(&mut self, now: WallMs, mono: MonoMs) {
+        self.shadow_tick(now, mono);
+    }
+
+    /// The check of the extension's rows when the ledger opens.
+    pub(crate) fn check_ext_ledger(&mut self) -> Result<(), KernelError> {
+        self.check_manifests();
+        self.check_handbacks()
+    }
+
+    /// The Swarm of a comparison window; `None` when there is no such window.
+    pub(crate) fn swarm_of_window(&self, id: &WindowId) -> Result<Option<SwarmId>, KernelError> {
+        Ok(self.store.shadow_window(id)?.map(|w| w.swarm))
+    }
+
     /// The gate of a request that names no Swarm by its ID. A registration names it by the
     /// natural key; the steps of a switch name it through the transition, and check it.
     pub(crate) fn unnamed_gate(

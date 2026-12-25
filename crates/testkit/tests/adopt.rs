@@ -10,6 +10,7 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::authority::AuthorityRecord;
     use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ext_paseo::switch::{
         Adoption, SwitchStep, SwitchWrite, TransitionPhase,
     };
@@ -302,15 +303,12 @@ mod tests {
             expected.ext.transition = None;
             assert_eq!(after, expected);
             let store = k.h.service.store();
-            let detail = AuthorityStore::transition_detail(store, &open.transition_id)
+            let detail = SwitchStore::transition_detail(store, &open.transition_id)
                 .unwrap()
                 .unwrap();
             assert_eq!(detail.record.phase, TransitionPhase::Aborted);
             assert_eq!(detail.abort_reason.as_deref(), Some("operator_adopted"));
-            assert_eq!(
-                AuthorityStore::last_transition(store, &swarm()).unwrap(),
-                None
-            );
+            assert_eq!(SwitchStore::last_transition(store, &swarm()).unwrap(), None);
             let aborted = k.audits("swarm.mode.abort");
             assert_eq!(aborted.len(), 1);
             assert!(aborted[0].contains("reason operator_adopted offline true"));
@@ -557,7 +555,7 @@ mod tests {
                 operation: None,
             });
             let attempts = k.h.service.store().attempts().unwrap();
-            let after = AuthorityStore::transition_detail(k.h.service.store(), &open.0)
+            let after = SwitchStore::transition_detail(k.h.service.store(), &open.0)
                 .unwrap()
                 .unwrap();
             if adopts {

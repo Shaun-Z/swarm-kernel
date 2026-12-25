@@ -123,9 +123,9 @@ mod tests {
         assert_eq!(shadow.len(), 2, "{shadow:?}");
         found.sort();
         let allowed: Vec<(String, String)> = [
+            // Only the Swarm that a window names (`swarm_of_window`).
+            ("src/ext_paseo/mod.rs", "shadow_window"),
             ("src/ext_paseo/switch.rs", "open_window_of"),
-            ("src/methods/authority.rs", "shadow_window"),
-            ("src/methods/operator.rs", "shadow_window"),
         ]
         .iter()
         .map(|(f, m)| ((*f).to_owned(), (*m).to_owned()))

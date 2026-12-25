@@ -10,9 +10,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::{Value, json};
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ext_paseo::switch::{HandbackPart, SettlementKind};
     use swarm_kernel_core::ids::DeliveryId;
-    use swarm_kernel_core::traits::AuthorityStore;
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::canonical;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
@@ -1638,7 +1638,7 @@ mod tests {
         PAGED
             .iter()
             .map(|(_, part)| {
-                AuthorityStore::handback_items(h.service.store(), &id, *part, 0, 10_000).unwrap()
+                SwitchStore::handback_items(h.service.store(), &id, *part, 0, 10_000).unwrap()
             })
             .collect()
     }

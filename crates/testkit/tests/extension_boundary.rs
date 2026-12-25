@@ -5,14 +5,13 @@
 //! with why it stays. The numbers there only go down: a new use fails, and so does an
 //! exception that is larger than what is left.
 //!
-//! Every table of a fresh ledger, every column of a kernel table and every method of the
-//! mixed store trait is on the list of the kernel or on that of the extension. A new one
-//! fails until somebody says whose it is.
+//! Every table of a fresh ledger, every column of a kernel table, every method of
+//! `AuthorityStore` and every method of the protocol is on the list of the kernel or on that
+//! of the extension. A new one fails until somebody says whose it is.
 //!
 //! What this does not see: a method for the extension in another store trait than
 //! `AuthorityStore` (`LifecycleStore`, `ControlStore`), unless its name is one of the names
-//! above; an exported function whose name is one word; and `crates/kernel`, which is not
-//! read yet (H1-6 part 5).
+//! above; and an exported function whose name is one word.
 //!
 //! Comments and `#[cfg(test)]` modules do not count. Neither do files under `tests/`.
 
@@ -25,11 +24,12 @@ mod tests {
 
     use rusqlite::Connection;
     use swarm_kernel_core::traits::NoFaults;
+    use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::temp_store_dir;
 
     /// The crates whose sources are split.
-    const CRATES: [&str; 4] = ["core", "proto", "server", "store"];
+    const CRATES: [&str; 5] = ["core", "kernel", "proto", "server", "store"];
 
     /// Fields that hold extension state: who owns a Swarm beside the kernel, its switch, and
     /// the refs of the other orchestrator. And the types of the extension in `core::ids`.
@@ -180,12 +180,19 @@ mod tests {
         ("used_members", "swarm_id member_id", ""),
     ];
 
-    /// The methods of `AuthorityStore`: of the kernel, and of the extension.
-    const KERNEL_METHODS: &str = "authority attach attachment attachments authority_audit";
-    const METHODS: &str = "last_transition transition_detail settlements switch \
-        previous_operator manifest manifest_page settlements_page settlement_count handback \
-        handbacks_of was_switched drains_at_start handbacks_at_start handback_items \
-        consume_handback";
+    /// The methods of `AuthorityStore`. Those of the extension are in `SwitchStore`.
+    const STORE_METHODS: &str = "authority attach attachment attachments authority_audit";
+
+    /// The methods of the protocol that are no `ExtMethod`.
+    const WIRE_METHODS: &str = "hello auth policy.commit policy.get swarm.create session.bind message.send \
+        message.get message.list driver.lease driver.report driver.reconcile \
+        driver.occupancy driver.availability delivery.resolve swarm.list \
+        operation.lookup driver.attach member.spawn member.approve member.reject \
+        member.terminate lineage.get member.proposals driver.intents \
+        driver.intent_report intent.resolve intent.list member.reset member.release \
+        driver.detach session.end session.open session.credential.issue \
+        session.credential.revoke session.info message.ack message.inbox \
+        capability.check swarm.status";
 
     /// Modules of the extension that are also reached by a path without its name.
     const MODULES: [&str; 2] = ["handback", "shadow"];
@@ -292,38 +299,155 @@ mod tests {
         ),
         (
             "core/src/traits.rs",
-            "H1-6 part 5",
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
             &[
-                ("HandbackConsume", 1),
-                ("HandbackId", 3),
-                ("HandbackMeta", 2),
-                ("HandbackPart", 1),
-                ("ManifestItem", 2),
                 ("Registration", 2),
-                ("SettlementRecord", 2),
-                ("SwitchWrite", 1),
-                ("TransitionDetail", 1),
-                ("TransitionId", 8),
-                ("TransitionRecord", 2),
-                ("consume_handback", 1),
-                ("drains_at_start", 1),
-                ("handback", 1),
-                ("handback_items", 1),
-                ("handbacks_at_start", 1),
-                ("handbacks_of", 1),
-                ("last_transition", 1),
-                ("manifest", 1),
-                ("manifest_page", 1),
-                ("paseo", 11),
-                ("previous_operator", 1),
+                ("paseo", 1),
                 ("registration", 1),
-                ("settlement_count", 1),
-                ("settlements", 1),
-                ("settlements_page", 1),
-                ("switch", 12),
-                ("transition", 1),
-                ("transition_detail", 1),
-                ("was_switched", 1),
+                ("switch", 1),
+            ],
+        ),
+        (
+            "kernel/src/adopt.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[
+                ("AdoptCheck", 3),
+                ("AdoptView", 2),
+                ("adopt_check", 1),
+                ("mode_revision", 1),
+                ("placement", 1),
+                ("placement_revision", 1),
+                ("previous_operator", 1),
+                ("transition", 4),
+            ],
+        ),
+        (
+            "kernel/src/cli.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[("native_mode", 2)],
+        ),
+        (
+            "kernel/src/downgrade.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[
+                ("DOWNGRADE_METHOD", 5),
+                ("DowngradeReceipt", 2),
+                ("DowngradeRequest", 2),
+                ("HandbackRecordOutput", 3),
+                ("OfflineCheck", 3),
+                ("OfflineRequest", 3),
+                ("handback", 3),
+                ("handback_digest", 2),
+                ("native_mode", 2),
+                ("offline_check", 1),
+                ("offline_downgrade", 1),
+                ("paseo", 1),
+            ],
+        ),
+        (
+            "kernel/src/main.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[
+                ("NativeMode", 1),
+                ("handback_consume_local", 1),
+                ("native_mode", 5),
+                ("paseo", 2),
+                ("shadow", 1),
+                ("swarm_show", 1),
+                ("switch", 1),
+            ],
+        ),
+        (
+            "kernel/src/operator.rs",
+            "stays: a human approves the requests of the extension too, and reads every field of them (SPEC §12.4)",
+            &[
+                ("DOWNGRADE_METHOD", 1),
+                ("gate_kind", 2),
+                ("handback", 1),
+                ("paseo", 1),
+            ],
+        ),
+        (
+            "kernel/src/prepare.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[
+                ("DOWNGRADE_METHOD", 2),
+                ("DowngradeRequest", 3),
+                ("NativeMode", 2),
+                ("OfflineCheck", 3),
+                ("OfflineState", 3),
+                ("OfflineView", 4),
+                ("handback", 1),
+                ("mode_revision", 2),
+                ("native_mode", 8),
+                ("offline_check", 1),
+                ("offline_view", 1),
+                ("open_transition", 1),
+                ("paseo", 2),
+                ("placement", 3),
+                ("placement_revision", 2),
+                ("switch", 1),
+                ("transition", 5),
+            ],
+        ),
+        (
+            "kernel/src/reading.rs",
+            "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
+            &[
+                ("HandbackId", 2),
+                ("MAX_RECEIPT_SHOW_BYTES", 2),
+                ("MAX_SWARM_SHOW_BYTES", 2),
+                ("handback", 1),
+                ("handback_record", 1),
+                ("paseo", 2),
+                ("swarm_show", 2),
+            ],
+        ),
+        (
+            "kernel/src/summary.rs",
+            "stays: a human approves the requests of the extension too, and reads every field of them (SPEC §12.4)",
+            &[
+                ("BarrierWire", 2),
+                ("ExtParams", 7),
+                ("HostWire", 2),
+                ("Imported", 3),
+                ("OpenNow", 4),
+                ("PlacementChange", 1),
+                ("PlacementChangeParams", 3),
+                ("PlacementWire", 3),
+                ("PublicationWire", 2),
+                ("READ_METHODS", 2),
+                ("RebindEntryWire", 2),
+                ("RegistrationWire", 2),
+                ("ShadowWindowCloseParams", 3),
+                ("ShadowWindowDiscardParams", 3),
+                ("ShadowWindowOpenParams", 3),
+                ("SwarmModeBeginParams", 3),
+                ("SwarmRegisterParams", 3),
+                ("Trust", 2),
+                ("WindowId", 2),
+                ("WindowRecord", 2),
+                ("WindowScope", 2),
+                ("WindowState", 4),
+                ("WorkspaceWire", 2),
+                ("after_switch", 1),
+                ("check_begin", 1),
+                ("manifest", 1),
+                ("manifest_digest", 2),
+                ("mode_revision", 3),
+                ("native_mode", 3),
+                ("open_now", 1),
+                ("open_window_of", 2),
+                ("paseo", 9),
+                ("placement", 14),
+                ("placement_revision", 2),
+                ("project_ref", 14),
+                ("publication_digest", 3),
+                ("registration", 7),
+                ("shadow", 4),
+                ("shadow_window", 1),
+                ("switch", 3),
+                ("workspace_ref", 9),
             ],
         ),
         (
@@ -460,17 +584,12 @@ mod tests {
         (
             "server/src/lib.rs",
             "stays: adoption and the offline downgrade are commands of the CLI",
-            &[("re-export", 3)],
+            &[("re-export", 4)],
         ),
         (
             "server/src/lib.rs",
             "stays: the module of the extension is declared here",
             &[("paseo", 1)],
-        ),
-        (
-            "server/src/methods/authority.rs",
-            "H1-6 part 5",
-            &[("shadow_window", 1), ("was_switched", 1)],
         ),
         (
             "server/src/methods/authority.rs",
@@ -501,13 +620,18 @@ mod tests {
         ),
         (
             "server/src/methods/authority.rs",
+            "stays: the kernel asks the extension, which answers with a value of the kernel",
+            &[("swarm_of_window", 1)],
+        ),
+        (
+            "server/src/methods/authority.rs",
             "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
-            &[("open_phase", 1)],
+            &[("open_phase", 1), ("was_switched", 1)],
         ),
         (
             "server/src/methods/availability.rs",
-            "H1-6 part 5",
-            &[("check_handbacks", 1), ("check_manifests", 1)],
+            "stays: the kernel asks the extension, which answers with a value of the kernel",
+            &[("check_ext_ledger", 1)],
         ),
         (
             "server/src/methods/control.rs",
@@ -531,7 +655,7 @@ mod tests {
         ),
         (
             "server/src/methods/driver.rs",
-            "H1-6 part 5",
+            "stays: a drain limits which work is leased",
             &[("drain_manifest", 1)],
         ),
         (
@@ -578,7 +702,7 @@ mod tests {
         ),
         (
             "server/src/methods/lifecycle.rs",
-            "H1-6 part 5",
+            "stays: a drain limits which work is leased",
             &[("drain_manifest", 2)],
         ),
         (
@@ -621,11 +745,6 @@ mod tests {
         ),
         (
             "server/src/methods/operator.rs",
-            "H1-6 part 5",
-            &[("shadow_window", 1)],
-        ),
-        (
-            "server/src/methods/operator.rs",
             "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[("mode_revision", 2)],
         ),
@@ -637,22 +756,22 @@ mod tests {
         (
             "server/src/methods/operator.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
-            &[("gate_kind", 2), ("was_switched", 1)],
+            &[("gate_kind", 2)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "stays: the kernel asks the extension, which answers with a value of the kernel",
+            &[("swarm_of_window", 1)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
+            &[("was_switched", 1)],
         ),
         (
             "server/src/methods/status.rs",
             "H1-7",
             &[("GuideAction", 3), ("authorize_guide", 3), ("paseo", 2)],
-        ),
-        (
-            "server/src/service.rs",
-            "H1-6 part 5",
-            &[
-                ("ShadowState", 1),
-                ("ShadowStore", 3),
-                ("shadow", 4),
-                ("shadow_tick", 1),
-            ],
         ),
         (
             "server/src/service.rs",
@@ -665,9 +784,14 @@ mod tests {
             &[
                 ("ends_sessions", 1),
                 ("kernel_only", 2),
-                ("paseo", 5),
+                ("paseo", 4),
                 ("takes_operation_id", 1),
             ],
+        ),
+        (
+            "server/src/service.rs",
+            "stays: the kernel asks the extension, which answers with a value of the kernel",
+            &[("ExtState", 3), ("ExtStore", 3), ("ext_tick", 1)],
         ),
         (
             "server/src/service.rs",
@@ -676,96 +800,32 @@ mod tests {
         ),
         (
             "store/src/authority.rs",
-            "H1-6 part 5",
+            "H1-7",
             &[
-                ("ADOPTED_EVENT", 2),
-                ("HANDBACK_SWARM", 3),
-                ("HandbackConsume", 2),
-                ("HandbackId", 4),
-                ("HandbackMeta", 3),
-                ("HandbackPart", 2),
-                ("ManifestItem", 3),
                 ("NativeMode", 2),
+                ("Placement", 2),
                 ("Registration", 2),
-                ("SettlementRecord", 3),
                 ("SwitchState", 2),
-                ("SwitchWrite", 2),
-                ("TRANSITION_COLUMNS", 2),
-                ("TRANSITION_SWARM", 7),
-                ("TransitionDetail", 2),
-                ("TransitionId", 7),
-                ("TransitionRecord", 3),
-                ("adopter_in", 2),
-                ("consume_handback", 1),
-                ("drains_at_start", 1),
-                ("handback", 7),
-                ("handback_from", 2),
-                ("handback_in", 2),
-                ("handback_items", 2),
-                ("handbacks", 4),
-                ("handbacks_at_start", 1),
-                ("handbacks_of", 1),
+                ("TransitionRecord", 2),
                 ("insert_transition", 2),
-                ("last_transition", 1),
-                ("manifest", 3),
-                ("manifest_page", 1),
-                ("manifest_rows", 3),
-                ("mode_revision", 6),
+                ("mode_revision", 5),
                 ("native_mode", 4),
                 ("open_transition", 2),
-                ("paseo", 4),
-                ("previous_operator", 1),
+                ("paseo", 3),
+                ("placement", 5),
+                ("placement_project", 2),
+                ("placement_revision", 6),
+                ("placement_workspace", 2),
+                ("project_ref", 6),
                 ("registration", 3),
                 ("registration_project", 2),
                 ("registration_revision", 4),
                 ("registration_title", 2),
                 ("registration_workspace", 2),
-                ("settlement_count", 1),
-                ("settlement_rows", 3),
-                ("settlements", 1),
-                ("settlements_page", 1),
-                ("swarm_transitions", 3),
-                ("switch", 4),
-                ("switch_in", 2),
-                ("switch_settlements", 1),
-                ("transition", 9),
-                ("transition_detail", 1),
-                ("transition_row", 2),
-                ("was_switched", 1),
-            ],
-        ),
-        (
-            "store/src/authority.rs",
-            "H1-7",
-            &[
-                ("Placement", 2),
-                ("placement", 5),
-                ("placement_project", 2),
-                ("placement_workspace", 2),
-                ("project_ref", 6),
+                ("swarm_transitions", 1),
+                ("switch", 3),
+                ("transition", 3),
                 ("workspace_ref", 6),
-            ],
-        ),
-        (
-            "store/src/authority.rs",
-            "stays: the revision of the core `placement`",
-            &[("placement_revision", 6)],
-        ),
-        (
-            "store/src/lib.rs",
-            "H1-6 part 5",
-            &[
-                ("CaptureRow", 1),
-                ("GapRow", 1),
-                ("Registration", 2),
-                ("WindowId", 2),
-                ("mode_revision", 1),
-                ("native_mode", 1),
-                ("registration", 2),
-                ("registration_revision", 1),
-                ("shadow", 2),
-                ("shadow_window", 2),
-                ("shadow_windows", 1),
             ],
         ),
         (
@@ -782,6 +842,13 @@ mod tests {
             "store/src/lib.rs",
             "stays: test fixtures that write or print these tables",
             &[
+                ("CaptureRow", 1),
+                ("GapRow", 1),
+                ("WindowId", 2),
+                ("mode_revision", 1),
+                ("native_mode", 1),
+                ("registration_revision", 1),
+                ("shadow", 2),
                 ("shadow_aggregates", 1),
                 ("shadow_aliases", 1),
                 ("shadow_attempts", 1),
@@ -791,8 +858,15 @@ mod tests {
                 ("shadow_observations", 1),
                 ("shadow_proposals", 1),
                 ("shadow_scope_changes", 1),
+                ("shadow_window", 2),
+                ("shadow_windows", 1),
                 ("swarm_transitions", 1),
             ],
+        ),
+        (
+            "store/src/lib.rs",
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
+            &[("Registration", 2), ("registration", 2)],
         ),
         (
             "store/src/lib.rs",
@@ -883,49 +957,21 @@ mod tests {
         ),
         (
             "store/src/start.rs",
-            "H1-6 part 5",
-            &[
-                ("HandbackPart", 2),
-                ("NativeMode", 2),
-                ("TransitionId", 4),
-                ("TransitionPhase", 2),
-                ("WINDOW_COLUMNS", 1),
-                ("handback", 7),
-                ("handback_from", 1),
-                ("handback_items", 3),
-                ("handbacks", 4),
-                ("manifest", 2),
-                ("mode_revision", 7),
-                ("native_mode", 1),
-                ("placement", 3),
-                ("shadow", 22),
-                ("shadow_aggregates", 4),
-                ("shadow_aliases", 1),
-                ("shadow_attempts", 1),
-                ("shadow_captures", 1),
-                ("shadow_gaps", 1),
-                ("shadow_lineage", 1),
-                ("shadow_observations", 7),
-                ("shadow_proposals", 1),
-                ("shadow_scope_changes", 1),
-                ("shadow_windows", 5),
-                ("swarm_transitions", 8),
-                ("switch", 2),
-                ("switch_manifest", 2),
-                ("switch_settlements", 1),
-                ("transition", 14),
-                ("window_from", 1),
-            ],
-        ),
-        (
-            "store/src/start.rs",
             "stays: the methods that a stored operation or approval can name",
-            &[("paseo", 23)],
+            &[("paseo", 1)],
         ),
         (
             "store/src/start.rs",
-            "stays: the revision of the core `placement`",
-            &[("placement_revision", 1)],
+            "stays: the start asks the extension for its tables, words and checks",
+            &[
+                ("EXT_DECODED", 2),
+                ("EXT_METHODS", 2),
+                ("EXT_PARENTS", 2),
+                ("EXT_TABLES", 2),
+                ("EXT_WORDS", 2),
+                ("ext_contradictions", 2),
+                ("extension_as_switched", 1),
+            ],
         ),
     ];
 
@@ -1110,16 +1156,21 @@ mod tests {
             whose(table, &tables[table], kernel, extension);
             out.extend(set(extension));
         }
-        let traits = read("core/src/traits.rs");
-        let body = traits.split("pub trait AuthorityStore {").nth(1).unwrap();
-        let body = body.split("\n}\n").next().unwrap();
-        let methods = body
-            .lines()
-            .filter_map(|l| words(l.strip_prefix("    fn ")?).next())
-            .map(str::to_owned)
-            .collect();
-        whose("AuthorityStore", &methods, KERNEL_METHODS, METHODS);
-        out.extend(set(METHODS));
+        let methods = |file: &str, name: &str| -> BTreeSet<String> {
+            let body = read(file)
+                .split(&format!("pub trait {name} {{"))
+                .nth(1)
+                .unwrap();
+            let body = body.split("\n}\n").next().unwrap();
+            let names = body
+                .lines()
+                .filter_map(|l| words(l.strip_prefix("    fn ")?).next());
+            names.map(str::to_owned).collect()
+        };
+        let own = methods("core/src/traits.rs", "AuthorityStore");
+        whose("AuthorityStore", &own, STORE_METHODS, "");
+        // Also those of one word, which `exported` leaves out.
+        out.extend(methods("core/src/ext_paseo/switch.rs", "SwitchStore"));
         out
     }
 
@@ -1213,6 +1264,23 @@ mod tests {
             wrong.push(format!("{file}: `{word}` {times} times, no exception"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The kernel knows a method of the extension only as [`Method::Extension`]: a method of
+    /// the protocol that is a variant of its own is on the list of the kernel, and every other
+    /// one has the name of the extension.
+    #[test]
+    fn a_method_of_the_extension_is_no_method_of_the_kernel() {
+        let mut own = BTreeSet::new();
+        for m in Method::ALL {
+            let name = m.as_str().to_owned();
+            let extension = matches!(m, Method::Extension(_));
+            assert_eq!(extension, name.starts_with("paseo."), "{name}");
+            if !extension {
+                own.insert(name);
+            }
+        }
+        whose("method", &own, WIRE_METHODS, "");
     }
 
     /// Whether an intent belongs to the extension is decided in one place, from its kind and

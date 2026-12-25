@@ -18,10 +18,10 @@ use swarm_kernel_core::credential::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, HandbackConsume, HandbackMeta, HandbackPart,
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, DrainAtStart, HandbackConsume, HandbackMeta, HandbackPart,
     HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
-    SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
-    adopter_in,
+    SettlementRecord, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail, TransitionPhase,
+    TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -913,17 +913,6 @@ impl AuthorityStore for MemoryStore {
         authority_of(self.read()?, swarm)
     }
 
-    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
-        let t = self.read()?;
-        // The revision at begin, as the SQLite store; a seeded switch has none.
-        let revision = |id| t.switch_details.get(id).map(|d| d.revisions.mode);
-        Ok(t.transitions
-            .iter()
-            .filter(|(s, t)| s == swarm && t.phase == TransitionPhase::Committed)
-            .max_by_key(|(_, t)| (revision(&t.transition_id), t.committed_at, t.transition_id))
-            .map(|(_, t)| t.clone()))
-    }
-
     fn attach(&mut self, w: AttachWrite) -> Result<(), StoreError> {
         self.write(points::ATTACH, |t| {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
@@ -995,6 +984,19 @@ impl AuthorityStore for MemoryStore {
             });
             Ok(())
         })
+    }
+}
+
+impl SwitchStore for MemoryStore {
+    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
+        let t = self.read()?;
+        // The revision at begin, as the SQLite store; a seeded switch has none.
+        let revision = |id| t.switch_details.get(id).map(|d| d.revisions.mode);
+        Ok(t.transitions
+            .iter()
+            .filter(|(s, t)| s == swarm && t.phase == TransitionPhase::Committed)
+            .max_by_key(|(_, t)| (revision(&t.transition_id), t.committed_at, t.transition_id))
+            .map(|(_, t)| t.clone()))
     }
 
     fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
@@ -1097,7 +1099,7 @@ impl AuthorityStore for MemoryStore {
     }
 
     /// Nothing in memory is damaged from outside.
-    fn drains_at_start(&self) -> Result<Vec<swarm_kernel_core::traits::DrainAtStart>, StoreError> {
+    fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError> {
         Ok(Vec::new())
     }
 
