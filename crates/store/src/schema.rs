@@ -1125,8 +1125,29 @@ DROP TABLE key_use;
 /// `deliveries.withdrawn`: a `handed_off` message that a stolen token vouched for.
 /// The rotation finds the members that a driver asked for only by the `member.spawn` rows of
 /// `operations`. No retention may remove one while its member or its proposal is not over.
+/// `placed_by`: who set the placement beside it (`PlacementOrigin`); NULL: nobody can say. An
+/// older row gets it only where the last switch to `kernel` readably brought the placement:
+/// nothing has raised the revision since, and an intent was issued after the commit with the
+/// same pair.
 const V22: &str = r"
 ALTER TABLE sessions ADD COLUMN suspended INTEGER CHECK (suspended >= 1);
 ALTER TABLE deliveries ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0
     CHECK (withdrawn IN (0, 1));
+ALTER TABLE swarm_authority ADD COLUMN placed_by TEXT;
+ALTER TABLE intents ADD COLUMN placed_by TEXT;
+
+CREATE TEMP TABLE brought AS
+SELECT a.swarm_id AS swarm_id, a.placement_project AS project,
+    a.placement_workspace AS workspace, t.committed_at AS at
+FROM swarm_authority AS a NOT INDEXED JOIN swarm_transitions AS t NOT INDEXED
+    ON t.swarm_id = a.swarm_id AND t.placement_revision = a.placement_revision - 1
+WHERE a.placement_project IS NOT NULL AND a.placement_workspace IS NOT NULL
+    AND t.phase = 'committed' AND t.to_authority = 'kernel' AND t.committed_at IS NOT NULL;
+UPDATE swarm_authority NOT INDEXED SET placed_by = 'import'
+WHERE swarm_id IN (SELECT swarm_id FROM brought);
+UPDATE intents NOT INDEXED SET placed_by = 'import'
+WHERE EXISTS (SELECT 1 FROM brought AS b WHERE b.swarm_id = intents.swarm_id
+    AND b.project = intents.placement_project AND b.workspace = intents.placement_workspace
+    AND intents.issued_at >= b.at);
+DROP TABLE brought;
 ";

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord};
+use swarm_kernel_core::authority::{AuthorityRecord, PlacementOrigin, PlacementRecord};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{IntentId, ReplayKey};
 use swarm_kernel_core::lineage::{
@@ -102,7 +102,8 @@ impl<S: Store> Service<S> {
             spec.member = Some(member);
             spec.generation = generation;
             spec.expected_session = Some(pin(&session));
-            spec.placement = Some(PlacementRecord::Paseo(placement.clone()));
+            let by = Some(PlacementOrigin::Operator);
+            spec.placement = Some(PlacementRecord::Paseo(placement.clone(), by));
             // A rebind moves the session's own native object.
             spec.binding_kind = Some(self.decoded(&swarm, "session", session_kind(&session))?);
             let intent = self.issue(spec, swarm, seq, now)?;
@@ -119,6 +120,7 @@ impl<S: Store> Service<S> {
         write.placement = Some(PlacementWrite {
             expected: record.placement_revision,
             placement,
+            by: PlacementOrigin::Operator,
         });
         let issued = member_intents(&write);
         let result = to_object(&PlacementChangeResult {
@@ -193,16 +195,19 @@ impl<S: Store> Service<S> {
             }
             (_, None) => return Ok(()),
         };
+        let leased = i.lease.and_then(|l| l.principal);
+        let by = PlacementOrigin::Driver(leased.ok_or(KernelError::Internal)?, i.intent_id);
         for d in self.store.open_intents(&i.swarm)? {
             if d.state == IntentState::Pending && d.depends_on.contains(&i.intent_id) {
                 let mut carried = d.clone();
-                carried.placement = Some(PlacementRecord::Paseo(placement.clone()));
+                carried.placement = Some(PlacementRecord::Paseo(placement.clone(), Some(by)));
                 write.intents.push(upsert(carried, &d));
             }
         }
         write.placement = Some(PlacementWrite {
             expected: record.placement_revision,
             placement,
+            by,
         });
         Ok(())
     }

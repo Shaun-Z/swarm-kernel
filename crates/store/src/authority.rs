@@ -6,8 +6,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
-    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
-    validate_binding_kinds,
+    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, PlacementOrigin,
+    SwarmOrigin, validate_binding_kinds,
 };
 use swarm_kernel_core::ext_paseo::switch::{
     NativeMode, Placement, Registration, SwitchState, TransitionRecord,
@@ -31,6 +31,12 @@ pub(crate) fn ranged(value: i64) -> Result<u64, StoreError> {
     } else {
         Err(corrupt())
     }
+}
+
+/// Who set a placement, as its column says.
+pub(crate) fn origin_from(by: Option<String>) -> Result<Option<PlacementOrigin>, StoreError> {
+    by.map(|t| PlacementOrigin::parse(&t).ok_or_else(corrupt))
+        .transpose()
 }
 
 fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>, StoreError> {
@@ -65,9 +71,9 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
             driver_epoch, worker_generation, placement_revision, placement_project,
             placement_workspace, registration_project, registration_workspace,
             registration_title, registration_revision, registered_at, lineage_revision,
-            origin, created_title, created_placement)
+            origin, created_title, created_placement, placed_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18)",
+            ?17, ?18, ?19)",
         params![
             r.swarm.to_string(),
             r.authority.as_str(),
@@ -87,6 +93,7 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
             r.origin.as_str(),
             ct,
             cp,
+            r.ext.placed_by.map(|by| by.to_string()),
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -104,14 +111,15 @@ type AuthorityRow = (
     i64,
     i64,
     i64,
-    (String, Option<String>, Option<String>),
+    (String, [Option<String>; 3]),
 );
 
 /// What [`authority_row`] reads; the Swarm is the last one.
 pub(crate) const AUTHORITY_COLUMNS: &str = "authority, native_mode, mode_revision, driver_epoch, \
     worker_generation, placement_revision, placement_project, placement_workspace, \
     registration_project, registration_workspace, registration_title, registration_revision, \
-    registered_at, lineage_revision, origin, created_title, created_placement, swarm_id";
+    registered_at, lineage_revision, origin, created_title, created_placement, placed_by, \
+    swarm_id";
 
 fn authority_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityRow> {
     Ok((
@@ -125,13 +133,13 @@ fn authority_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityRow> {
         r.get(11)?,
         r.get(12)?,
         r.get(13)?,
-        (r.get(14)?, r.get(15)?, r.get(16)?),
+        (r.get(14)?, [r.get(15)?, r.get(16)?, r.get(17)?]),
     ))
 }
 
 /// Whether a stored row reads, without the open switch of its Swarm.
 pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
-    let swarm = r.get::<_, String>(17).ok().and_then(|s| s.parse().ok());
+    let swarm = r.get::<_, String>(18).ok().and_then(|s| s.parse().ok());
     match (swarm, authority_row(r)) {
         (Some(swarm), Ok(row)) => authority_from(&swarm, row, None).is_ok(),
         _ => false,
@@ -180,7 +188,7 @@ fn authority_from(
         reg_rev,
         at,
         lin,
-        (origin, title, created_placement),
+        (origin, [title, created_placement, placed_by]),
     ) = row;
     let origin = match origin.as_str() {
         "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
@@ -217,6 +225,7 @@ fn authority_from(
             native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
             mode_revision: ranged(revision)?,
             placement,
+            placed_by: origin_from(placed_by)?,
             transition,
             registration,
             registration_revision: ranged(reg_rev)?,

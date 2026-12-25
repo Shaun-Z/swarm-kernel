@@ -51,6 +51,8 @@ mod tests {
         the_human_reads_whose_the_placement_is => placement;
         the_open_archives_are_counted => archives;
         a_member_that_lost_its_create_is_named => spawn_again;
+        work_that_copied_the_place_of_the_driver_ends => copied;
+        mail_of_a_member_without_a_row_goes_by_the_answers => pruned;
     }
 
     struct World<S: FixtureStore> {
@@ -527,6 +529,216 @@ mod tests {
             assert_eq!(done.spawn_again, want);
             assert_eq!(w.lineage("own"), LineageState::Admitted);
             assert_eq!(done.spawned, []);
+        }
+    }
+
+    /// The `create` of B's own member waits for nothing. It has the place that was current
+    /// when it was issued, so that decides, whoever holds it now.
+    fn copied<S: FixtureStore>() {
+        for (who, began) in [("a", ""), ("a", "leased"), ("a", "uncertain"), ("b", "")] {
+            let mut w = World::<S>::new();
+            let (ws, _) = w.restore();
+            w.place(who, &ws);
+            let own = w.spawn("b", BOB, "own", "codex");
+            let create = id(&own["intent_id"]);
+            if !began.is_empty() {
+                let work = w.work("b");
+                let i = work.iter().find(|i| i["intent_id"] == create);
+                let epoch = i.expect("work")["lease_epoch"].clone();
+                if began == "uncertain" {
+                    let p = json!({"intent_id": create, "lease_epoch": epoch,
+                        "outcome": {"kind": "uncertain"}});
+                    w.done("b", "driver.intent_report", &p);
+                }
+            }
+            let done = w.rotate();
+            let want = match (who, began) {
+                ("b", _) => IntentState::Pending,
+                (_, "") => IntentState::Cancelled,
+                _ => IntentState::Failed,
+            };
+            assert_eq!(w.intent(&create), want, "{who} {began}");
+            let lost: &[_] = if who == "a" {
+                &[(swarm(), name("own"))]
+            } else {
+                &[]
+            };
+            assert_eq!(done.spawn_again, lost, "{who} {began}");
+            // B may have started an agent there, and B removes it.
+            let work = w.work("b");
+            let removes = work
+                .iter()
+                .filter(|i| i["kind"] == "cleanup" && i["member_id"] == "own")
+                .count();
+            assert_eq!(removes, usize::from(!began.is_empty()), "{who} {began}");
+        }
+    }
+
+    /// Retention removes the rows of ended members before the messages. The answers still say
+    /// who asked, and below whom.
+    fn pruned<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        let below = w.member("b", &kid, "below", "b");
+        let own = w.member("b", BOB, "own", "b");
+        let last = w.member("b", &own, "last", "b");
+        let sent: Vec<String> = [&kid, &below, &own, &last]
+            .iter()
+            .map(|from| w.send("b", from, "carol", from))
+            .collect();
+        assert_eq!(w.drain().len(), 4);
+        for top in ["kid", "own"] {
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": top,
+                "operation_id": top});
+            w.done("operator", "member.terminate", &p);
+        }
+        for i in w.work("b") {
+            let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                "outcome": {"kind": "done"}});
+            w.done("b", "driver.intent_report", &p);
+        }
+        let store = w.h.service.store_mut();
+        let late = WallMs(NOW + 1);
+        for _ in 0..2 {
+            store.prune_lifecycle(late, late, 100).expect("prune");
+        }
+        assert!(
+            store
+                .latest_lineage(&swarm(), &name("below"))
+                .expect("read")
+                .is_none()
+        );
+        assert_eq!(w.rotate().total.messages_withdrawn, 2);
+        let withdrawn: Vec<bool> = sent.iter().map(|id| w.state(id).1).collect();
+        assert_eq!(withdrawn, [true, true, false, false]);
+    }
+
+    /// An older ledger does not say who set a placement. The upgrade fills in what the last
+    /// switch to `kernel` brought, for the work since then too, and nothing else.
+    #[test]
+    fn an_upgrade_says_who_set_a_placement_only_where_that_is_proven() {
+        for (revision, phase, to, proven) in [
+            (1, "committed", "kernel", true),
+            // Something set another one since.
+            (2, "committed", "kernel", false),
+            (1, "aborted", "kernel", false),
+            (1, "committed", "native", false),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            let (ws, _) = w.restore();
+            w.place("b", &ws);
+            for name in ["old", "new", "other"] {
+                w.spawn("b", BOB, name, "codex");
+            }
+            let of = |name: &str| {
+                format!("intent_id IN (SELECT intent_id FROM intents WHERE member_id = '{name}')")
+            };
+            let at = NOW.saturating_sub(5);
+            for (sql, rows) in [
+                (
+                    format!("UPDATE swarm_authority SET placement_revision = {revision}"),
+                    1,
+                ),
+                (
+                    format!(
+                        "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                    from_authority, to_authority, phase, started_at, drain_deadline, committed_at,
+                    placement_revision) VALUES ('t', '{SWARM}', 'o', 'native', '{to}', '{phase}',
+                    1, 1, {at}, 0)"
+                    ),
+                    1,
+                ),
+                (
+                    format!(
+                        "UPDATE intents SET issued_at = {at} - 1 WHERE {}",
+                        of("old")
+                    ),
+                    1,
+                ),
+                (
+                    format!(
+                        "UPDATE intents SET placement_workspace = 'x' WHERE {}",
+                        of("other")
+                    ),
+                    1,
+                ),
+            ] {
+                damage(&w, &sql, rows);
+            }
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            db.execute_batch(
+                "ALTER TABLE swarm_authority DROP COLUMN placed_by;
+                 ALTER TABLE intents DROP COLUMN placed_by;
+                 ALTER TABLE sessions DROP COLUMN suspended;
+                 ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21",
+            )
+            .expect("back");
+            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            drop(SqliteStore::open(&dir, faults));
+            let got =
+                |sql: &str| -> Option<String> { db.query_row(sql, [], |r| r.get(0)).expect("row") };
+            let want = proven.then(|| "import".to_owned());
+            let case = format!("{revision} {phase} {to}");
+            assert_eq!(got("SELECT placed_by FROM swarm_authority"), want, "{case}");
+            for (name, want) in [("old", None), ("new", want), ("other", None)] {
+                let sql = format!("SELECT placed_by FROM intents WHERE member_id = '{name}'");
+                assert_eq!(got(&sql), want, "{case} {name}");
+            }
+        }
+    }
+
+    /// Who set a placement goes with the placement, and a driver only with the work that it
+    /// did.
+    #[test]
+    fn a_start_marks_a_swarm_whose_placement_has_another_origin() {
+        let ws = "int_7123456789ABCDEFGHJKMNPQRS";
+        for (table, set, sound) in [
+            (
+                "swarm_authority",
+                format!("placed_by = '{DRV_B} {ws}'"),
+                true,
+            ),
+            ("swarm_authority", "placed_by = NULL".to_owned(), true),
+            (
+                "swarm_authority",
+                format!("placed_by = '{DRV_A} {ws}'"),
+                false,
+            ),
+            ("swarm_authority", "placed_by = 'x'".to_owned(), false),
+            (
+                "swarm_authority",
+                "placement_project = NULL, placement_workspace = NULL".to_owned(),
+                false,
+            ),
+            ("intents", format!("placed_by = '{DRV_A} {ws}'"), false),
+            ("intents", "placed_by = 'x'".to_owned(), false),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            let (id, _) = w.restore();
+            assert_eq!(id, ws);
+            w.place("b", ws);
+            let rows = if table == "intents" {
+                " WHERE member_id = 'dave'"
+            } else {
+                ""
+            };
+            damage(&w, &format!("UPDATE {table} SET {set}{rows}"), 1);
+            // The switch that brought the Swarm, which the harness leaves out.
+            let brought = format!(
+                "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                    from_authority, to_authority, phase, started_at, drain_deadline,
+                    committed_at, mode_revision)
+                 SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',
+                    'committed', 1, 1, 1,
+                    mode_revision - 1 FROM swarm_authority"
+            );
+            damage(&w, &brought, 1);
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let store = SqliteStore::open_to_serve(&dir, faults).expect("open");
+            let marked = store.damaged_tables();
+            assert_eq!(marked.contains(&table), !sound, "{table} {set} {marked:?}");
         }
     }
 

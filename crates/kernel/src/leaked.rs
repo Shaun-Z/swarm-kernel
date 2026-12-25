@@ -211,8 +211,10 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     }
     if t.work_ended > 0 || t.members_terminated > 0 || t.proposals_rejected > 0 {
         out.push(format!(
-            "Ended as well: {} open create, reset or rebind and what waited for its work, {} \
-             generated member(s) without a session, {} pending proposal(s).",
+            "Ended as well: {} open create, reset or rebind (it leased them, they go to a \
+             placement that it reported, they waited for its work, or they start one of its \
+             generated members again), {} generated member(s) without a session, {} pending \
+             proposal(s).",
             t.work_ended, t.members_terminated, t.proposals_rejected
         ));
     }
@@ -223,14 +225,16 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
             "1. BEFORE the driver gets its new token: it will be offered {archives} open \
              archive(s) (\"open_archives\") and close these agents. The holder can have caused \
              them. Look at them: intent.list. End each one that you did not cause (intent.resolve, \
-             abandon) and save the work of its agent."
+             abandon) and save the work of its agent. Another driver can have an open archive \
+             too: intent.list shows all."
         ));
     }
     if !done.placements.is_empty() {
         out.push(format!(
             "1. In {} Swarm(s) this driver reported the current placement, or nobody can say who \
-             did (\"placement_to_check\"). Check it, and change it (paseo.placement.change) before \
-             you issue a create. Look at the agents that were started since, too.",
+             set it (\"placement_to_check\"). The open work that goes there is ended. For later \
+             work check it, and set it (paseo.placement.change) before you issue a create, also \
+             when it stays the same. Look at the agents that were started since, too.",
             done.placements.len()
         ));
     }
@@ -270,8 +274,9 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
              messages keep their deadline: swarm-kernel session list --swarm <swarm_id>. Compare \
              member, kind and handle TOGETHER with what runs in the harness of the owner. Accept \
              those that you know: swarm-kernel session accept --operator <op_id> --swarm \
-             <swarm_id> --member <member_id>. Replace the others: member.reset. When the driver \
-             does not declare the kind of a session, nobody is offered the reset: let the driver \
+             <swarm_id> --member <member_id>. Replace the others: member.reset, but not a \
+             generated member that you do not know: the new agent gets the launch and the prompt \
+             that the holder chose. End that one (3.). When the driver does not declare the kind of a session, nobody is offered the reset: let the driver \
              end it (session.end) and issue a new create.",
             t.sessions_suspended
         ));

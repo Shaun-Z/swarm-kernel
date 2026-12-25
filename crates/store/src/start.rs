@@ -871,7 +871,7 @@ impl SqliteStore {
                 "swarm_authority AS t",
                 crate::authority::AUTHORITY_COLUMNS,
                 "authority",
-                17,
+                18,
                 crate::authority::authority_reads,
             ),
             ("deliveries AS t", &deliveries, "delivery", 1, |r| {

@@ -164,8 +164,21 @@ pub(crate) const EXT_DECODED: [Decoded<'static>; 2] = [
 
 /// The rows whose state and time contradict each other: the table, the kind that the log
 /// names, SQL for their Swarm, and SQL for the contradiction.
-pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str, String); 2] {
+pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str, String); 4] {
+    // A placement that a driver reported names the work that it did, as long as that is
+    // stored.
+    let placed = || {
+        "placed_by LIKE 'drv!_%' ESCAPE '!'
+             AND substr(placed_by, instr(placed_by, ' ') + 1)
+                 IN (SELECT intent_id FROM intents NOT INDEXED)
+             AND (swarm_id, placed_by) NOT IN
+                 (SELECT swarm_id, lease_driver || ' ' || intent_id FROM intents NOT INDEXED
+                  WHERE kind = 'workspace' AND state = 'done' AND lease_driver IS NOT NULL)"
+            .to_owned()
+    };
     [
+        ("swarm_authority", "authority", "swarm_id", placed()),
+        ("intents", "intent", "swarm_id", placed()),
         // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
         // `begin_params`; since then every switch has all it needs of them. The digest
         // came with the switch to `native`.

@@ -12,7 +12,7 @@ use swarm_kernel_core::binding::SessionOwner;
 
 use crate::approval::Everybody;
 use crate::members::lineage_grants;
-use swarm_kernel_core::authority::{Authority, AuthorityRecord};
+use swarm_kernel_core::authority::{Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::authz::effective_grants;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
@@ -876,6 +876,7 @@ impl<S: Store> Service<S> {
         write.placement = Some(PlacementWrite {
             expected: record.placement_revision,
             placement: k.placement.to_core(),
+            by: PlacementOrigin::Import,
         });
         let mode_revision = record
             .ext

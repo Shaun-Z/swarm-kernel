@@ -98,7 +98,7 @@ mod tests {
              prompt_digest depends_on replay_key state lease_epoch \
              outcome_unknown lease_driver_epoch lease_idempotent issued_at \
              expires_at settled_at reason exempt binding_kind lease_driver \
-             lease_attach_epoch pin_driver pin_kind placement",
+             lease_attach_epoch pin_driver pin_kind placement placed_by",
             "placement_project placement_workspace project_ref \
              publication_digest",
         ),
@@ -171,7 +171,7 @@ mod tests {
         (
             "swarm_authority",
             "swarm_id authority driver_epoch worker_generation registered_at \
-             lineage_revision origin created_title created_placement",
+             lineage_revision origin created_title created_placement placed_by",
             "native_mode mode_revision placement_revision placement_project \
              placement_workspace registration_project registration_workspace \
              registration_title registration_revision",
@@ -248,7 +248,7 @@ mod tests {
                 ("TransitionPhase", 4),
                 ("is_sound", 1),
                 ("open_phase", 5),
-                ("paseo", 3),
+                ("paseo", 4),
                 ("registration", 2),
                 ("switch", 1),
                 ("was_switched", 2),
@@ -352,7 +352,7 @@ mod tests {
         (
             "kernel/src/leaked.rs",
             "stays: the output of the rotation names the Swarms whose placement a human has to check, and the method that changes it (SPEC §12.2)",
-            &[("Check", 1), ("paseo", 1), ("placement", 2)],
+            &[("paseo", 1), ("placement", 3)],
         ),
         (
             "kernel/src/main.rs",
@@ -850,7 +850,12 @@ mod tests {
         (
             "store/src/leaked.rs",
             "stays: the kernel asks the extension whom a switch brought into the Swarm, and who set its placement",
-            &[("last_imports", 1), ("paseo", 2), ("switch", 2)],
+            &[
+                ("PLACED_COLUMNS", 2),
+                ("last_imports", 1),
+                ("paseo", 3),
+                ("switch", 2),
+            ],
         ),
         (
             "store/src/lib.rs",
@@ -949,8 +954,8 @@ mod tests {
                 ("native_mode", 2),
                 ("paseo", 4),
                 ("placement", 3),
-                ("placement_project", 2),
-                ("placement_workspace", 2),
+                ("placement_project", 5),
+                ("placement_workspace", 5),
                 ("project_ref", 1),
                 ("publication_digest", 1),
                 ("registration_project", 1),
@@ -968,7 +973,7 @@ mod tests {
                 ("shadow_proposals", 4),
                 ("shadow_scope_changes", 2),
                 ("shadow_windows", 14),
-                ("swarm_transitions", 15),
+                ("swarm_transitions", 16),
                 ("switch", 1),
                 ("switch_manifest", 1),
                 ("switch_settlements", 1),
@@ -977,7 +982,7 @@ mod tests {
         (
             "store/src/schema.rs",
             "stays: the revision of the core `placement`",
-            &[("placement_revision", 3)],
+            &[("placement_revision", 5)],
         ),
         (
             "store/src/start.rs",

@@ -954,7 +954,12 @@ mod tests {
     /// outlast a restart: no number is given twice.
     #[test]
     fn an_older_ledger_is_upgraded_and_a_restart_keeps_the_marks() {
-        const NEW: [(&str, &str); 2] = [("sessions", "suspended"), ("deliveries", "withdrawn")];
+        const NEW: [(&str, &str); 4] = [
+            ("sessions", "suspended"),
+            ("deliveries", "withdrawn"),
+            ("swarm_authority", "placed_by"),
+            ("intents", "placed_by"),
+        ];
         let mut w = World::<SqliteStore>::full();
         let file = w.dir().join("ledger.sqlite3");
         let sql = |sql: &str| {

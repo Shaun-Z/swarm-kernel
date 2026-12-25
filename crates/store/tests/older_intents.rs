@@ -141,6 +141,7 @@ mod tests {
         fn back(&self) {
             self.sql(
                 "BEGIN; ALTER TABLE sessions DROP COLUMN suspended; ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by;
                  ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 20; COMMIT",
             );
         }
@@ -156,7 +157,7 @@ mod tests {
         fn intents(&self) -> Vec<String> {
             let columns = self.rows(
                 "SELECT 'quote(' || name || ')' FROM pragma_table_info('intents')
-                 WHERE name <> 'placement'",
+                 WHERE name NOT IN ('placement', 'placed_by')",
             );
             self.rows(&format!(
                 "SELECT concat_ws(' ', {}) FROM intents ORDER BY intent_id",

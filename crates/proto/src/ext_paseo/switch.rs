@@ -82,7 +82,7 @@ pub fn placement_shown(
     Ok(match p {
         None => (None, None),
         Some(PlacementRecord::Opaque(text)) => (Some(opaque(text)?), None),
-        Some(PlacementRecord::Paseo(pair)) => {
+        Some(PlacementRecord::Paseo(pair, _)) => {
             let pair = PlacementWire::from_core(pair)?;
             (Some(pair.digest()?), Some(pair))
         }

@@ -221,11 +221,13 @@ mod tests {
 
         /// Every row of every table, and the schema, without the event that each start
         /// writes (SPEC §12.4).
+        /// Without `placed_by`: an upgrade can prove no more of it than the older ledger kept.
         fn dump(&self) -> Vec<String> {
             let mut all = self.rows("SELECT coalesce(sql, name) FROM sqlite_schema ORDER BY name");
             for t in self.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'sqlite_sequence' ORDER BY 1") {
                 let columns = self.rows(&format!(
-                    "SELECT 'quote(' || name || ')' FROM pragma_table_info('{t}')"
+                    "SELECT 'quote(' || name || ')' FROM pragma_table_info('{t}')
+                     WHERE name <> 'placed_by'"
                 ));
                 let sql = format!(
                     "SELECT '{t} ' || concat_ws(' ', {}) FROM {t}",
@@ -256,6 +258,7 @@ mod tests {
             self.sql(
                 "BEGIN; UPDATE operations SET method = substr(method, 7) WHERE method GLOB 'paseo.*';
                  ALTER TABLE sessions DROP COLUMN suspended; ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by;
                  ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 19; COMMIT",
             );
         }
@@ -286,8 +289,9 @@ mod tests {
         assert_eq!(w.methods(), OLD);
         let old = w.dump();
         let changed = old.iter().filter(|r| !new.contains(r)).count();
-        // And the tables that got a column: `intents`, `sessions` and `deliveries`.
-        assert_eq!(changed, w.done.len().saturating_add(3));
+        // And the tables that got a column: `intents`, `sessions`, `deliveries` and
+        // `swarm_authority`.
+        assert_eq!(changed, w.done.len().saturating_add(4));
         let mut w = w.restart();
         assert_eq!(w.notes(), Vec::<String>::new());
         assert!(w.h.service.is_served(&SWARM.parse().unwrap()));

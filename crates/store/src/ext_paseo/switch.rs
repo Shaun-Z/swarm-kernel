@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord};
-use swarm_kernel_core::ext_paseo::placed_by;
+use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, Disposition, DrainAtStart, HandbackConsume,
     HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
@@ -17,7 +16,7 @@ use swarm_kernel_core::ext_paseo::switch::{
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::leaked::{ImportRow, StoredForms};
 use swarm_kernel_core::operator::GrantId;
-use swarm_kernel_core::traits::{FaultInjector, PrincipalRef, StoreError, WallMs};
+use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 
 use crate::authority::{ranged, read};
 use crate::codec::{corrupt, int, parse, sql_err, uint};
@@ -77,36 +76,23 @@ pub(crate) fn last_imports(
     Ok(out)
 }
 
-/// Who set the current placement of each Swarm that has one, by the audit, which nothing
-/// deletes. `None`: it does not say.
+/// Who set the current placement of each Swarm that has one. `None`: nobody can say.
 pub(crate) fn placed(
     tx: &Connection,
-) -> Result<BTreeMap<SwarmId, Option<PrincipalRef>>, StoreError> {
-    let swarm = |r: &rusqlite::Row<'_>| r.get::<_, String>(0).ok()?.parse::<SwarmId>().ok();
+) -> Result<BTreeMap<SwarmId, Option<PlacementOrigin>>, StoreError> {
+    let text = |r: &rusqlite::Row<'_>, i: usize| r.get::<_, String>(i).ok();
     let mut out = BTreeMap::new();
     let mut stmt = tx
         .prepare(
-            "SELECT swarm_id FROM swarm_authority NOT INDEXED
-             WHERE placement_project IS NOT NULL OR placement_workspace IS NOT NULL",
+            "SELECT swarm_id, placed_by FROM swarm_authority NOT INDEXED
+             WHERE placement_project IS NOT NULL OR placement_workspace IS NOT NULL
+                 OR placed_by IS NOT NULL",
         )
         .map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
     while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        out.extend(swarm(r).map(|s| (s, None)));
-    }
-    let mut stmt = tx
-        .prepare(
-            "SELECT swarm, kind, detail FROM audit NOT INDEXED
-             WHERE kind IN ('placement.change', 'swarm.mode.commit', 'intent.done')
-             ORDER BY id",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
-    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        let text = |i: usize| r.get::<_, String>(i).ok();
-        let by = text(1).zip(text(2)).and_then(|(k, d)| placed_by(&k, &d));
-        if let (Some(by), Some(last)) = (by, swarm(r).and_then(|s| out.get_mut(&s))) {
-            *last = by;
+        if let Some(swarm) = text(r, 0).and_then(|s| s.parse().ok()) {
+            out.insert(swarm, text(r, 1).and_then(|by| PlacementOrigin::parse(&by)));
         }
     }
     Ok(out)

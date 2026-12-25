@@ -1315,7 +1315,7 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
     if let Some(p) = &i.placement {
         let text = match p {
             PlacementRecord::Opaque(text) => quoted(text),
-            PlacementRecord::Paseo(p) => refs_text(&p.project_ref, &p.workspace_ref),
+            PlacementRecord::Paseo(p, _) => refs_text(&p.project_ref, &p.workspace_ref),
         };
         lines.push(field("placement", text));
     }

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::authority::{AuthMethod, PlacementRecord};
+use crate::authority::{AuthMethod, PlacementOrigin, PlacementRecord};
 use crate::authz::{Entry, Membership};
 
 use crate::ext_paseo::switch::Placement;
@@ -724,6 +724,7 @@ pub struct ApprovedLaunch {
 pub struct PlacementWrite {
     pub expected: u64,
     pub placement: Placement,
+    pub by: PlacementOrigin,
 }
 
 /// One lifecycle transaction (§14.4–§14.7). Everything commits together or not at

@@ -1594,7 +1594,8 @@ mod tests {
         let index = w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'");
         db.execute_batch(&format!(
             "BEGIN; ALTER TABLE sessions DROP COLUMN suspended;
-             ALTER TABLE deliveries DROP COLUMN withdrawn; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
+             ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
              {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
              DROP TABLE used_members; ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 18; COMMIT",
             index[0]

@@ -19,7 +19,6 @@ use swarm_kernel_core::credential::{
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
-use swarm_kernel_core::ext_paseo::placed_by;
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, DrainAtStart, HandbackConsume, HandbackMeta, HandbackPart,
     HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
@@ -3062,6 +3061,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         }
         a.placement_revision = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
         a.ext.placement = Some(pw.placement.clone());
+        a.ext.placed_by = Some(pw.by);
     }
     apply_transitions(t, &w.deliveries)?;
     for end in &w.ended_sessions {
@@ -3391,15 +3391,10 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
     let mut proposals: Vec<&Proposal> = t.proposals.values().collect();
     proposals.sort_by_key(|p| (p.swarm, p.created_at, p.proposal_id));
     let placed = t.authority.iter();
-    let placed = placed.filter(|(_, a)| a.ext.placement.is_some());
-    let mut placed: BTreeMap<SwarmId, Option<PrincipalRef>> =
-        placed.map(|(s, _)| (*s, None)).collect();
-    for row in &t.audit {
-        let by = placed_by(row.event.kind, &row.event.detail);
-        if let (Some(by), Some(last)) = (by, row.swarm.and_then(|s| placed.get_mut(&s))) {
-            *last = by;
-        }
-    }
+    let placed = placed
+        .filter(|(_, a)| a.ext.placement.is_some())
+        .map(|(s, a)| (*s, a.ext.placed_by))
+        .collect();
     // By the revision, which grows at every switch, whatever the clock did.
     let mut imports: Vec<(SwarmId, WallMs, &TransitionDetail)> = t
         .transitions
@@ -3497,6 +3492,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 binding_kind: Some(i.binding_kind.clone()),
                 session: i.expected_session.map(|p| p.session_id),
                 depends_on: Some(i.depends_on.clone()),
+                placed: i.placement.as_ref().into(),
             })
             .collect(),
         work: intents
@@ -3514,7 +3510,6 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
         members: t
             .lineage
             .values()
-            .filter(|m| !m.is_terminated())
             .map(|m| MemberRow {
                 key: Key::Member(m.swarm, m.member_id.clone(), m.generation),
                 swarm: Some(m.swarm),
@@ -3523,7 +3518,8 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 parent: Some(m.parent.clone()),
                 state: Some(m.state),
                 admitted_at: Some(m.admitted_at),
-                bound: m.activated_epoch.is_some(),
+                bound: Some(m.activated_epoch.is_some()),
+                retired: m.terminated_reason == Some(TerminationReason::SwitchRetired),
             })
             .collect(),
         proposals: proposals

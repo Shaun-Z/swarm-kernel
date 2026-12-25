@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::authority::Authority;
+use crate::authority::{Authority, PlacementOrigin, PlacementRecord};
 use crate::binding::{EffectDomain, SessionOwner};
 use crate::credential::{Ended, LEAKED_LISTED, Leaked, SpawnedMember};
 use crate::delivery::{DeliveryState, DeliveryStatus};
@@ -34,12 +34,17 @@ pub enum Vouched {
 pub enum Asked {
     Member {
         member: MemberId,
+        parent: MemberId,
         generation: u64,
         admitted_at: WallMs,
         /// Its `create`.
         intent: IntentId,
     },
-    Proposal(ProposalId),
+    Proposal {
+        id: ProposalId,
+        member: MemberId,
+        parent: MemberId,
+    },
 }
 
 /// What the store keeps without knowing its form, and the IDs of new work. `None`: it does
@@ -96,6 +101,21 @@ pub enum LastLease {
     Unreadable,
 }
 
+/// Where work is to run, as far as the rotation asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// The work names no place.
+    Nowhere,
+    /// Who set the place. `None`: nobody can say.
+    By(Option<PlacementOrigin>),
+}
+
+impl From<Option<&PlacementRecord>> for Placed {
+    fn from(p: Option<&PlacementRecord>) -> Self {
+        p.map_or(Self::Nowhere, |p| Self::By(p.set_by()))
+    }
+}
+
 /// An intent that has not readably ended.
 #[derive(Clone, Debug)]
 pub struct IntentRow<K> {
@@ -118,6 +138,7 @@ pub struct IntentRow<K> {
     pub session: Option<SessionId>,
     /// `None`: a part of the list cannot be read.
     pub depends_on: Option<Vec<IntentId>>,
+    pub placed: Placed,
 }
 
 /// What every stored intent, also an ended one, says about who carried it out.
@@ -130,7 +151,7 @@ pub struct WorkRow {
     pub depends_on: Option<Vec<IntentId>>,
 }
 
-/// A generation that has not readably ended.
+/// A generation of a member, also an ended one.
 #[derive(Clone, Debug)]
 pub struct MemberRow<K> {
     pub key: K,
@@ -140,8 +161,18 @@ pub struct MemberRow<K> {
     pub parent: Option<MemberId>,
     pub state: Option<LineageState>,
     pub admitted_at: Option<WallMs>,
-    /// The row says when and with which epoch it was bound.
-    pub bound: bool,
+    /// Whether the row says when and with which epoch it was bound. `None`: that cannot be
+    /// read, or only one of both is there.
+    pub bound: Option<bool>,
+    /// A switch to `kernel` ended it, and may have imported the member anew.
+    pub retired: bool,
+}
+
+impl<K> MemberRow<K> {
+    /// Whether it has not readably ended.
+    fn live(&self) -> bool {
+        self.state != Some(LineageState::Terminated)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,7 +221,7 @@ pub struct Found<K> {
     pub proposals: Vec<ProposalRow<K>>,
     pub spawns: Vec<SpawnRow>,
     /// Who set the current placement of each Swarm that has one. `None`: nobody can say.
-    pub placed: BTreeMap<SwarmId, Option<PrincipalRef>>,
+    pub placed: BTreeMap<SwarmId, Option<PlacementOrigin>>,
 }
 
 impl<K> Default for Found<K> {
@@ -290,6 +321,15 @@ impl Whose<'_> {
             .is_some_and(|owner| self.others_session(*owner))
     }
 
+    /// Whether an operator or another driver readably set the place.
+    fn others_place(&self, by: Option<PlacementOrigin>) -> bool {
+        match by {
+            Some(PlacementOrigin::Operator | PlacementOrigin::Import) => true,
+            Some(PlacementOrigin::Driver(d, _)) => self.other(Some(PrincipalRef::Driver(d))),
+            None => false,
+        }
+    }
+
     /// Whether only another driver readably leased the work, once, or nobody did. The ledger
     /// keeps the number of leases and the last one, so with more of them nobody can say who
     /// the earlier ones were.
@@ -343,14 +383,16 @@ pub fn plan<K: Clone>(
         counts: BTreeMap::new(),
         last_seq: found.last_seq.clone(),
         suspended: BTreeSet::new(),
+        gone: BTreeSet::new(),
     };
     let asked = asked(found, &p.whose);
-    let clean = Clean::new(found, &asked);
-    let without_session = p.sessions(&clean, out);
-    p.messages(&clean, &without_session);
+    let clean = Clean::new(found, &p.whose, &asked, false);
+    let ever = Clean::new(found, &p.whose, &asked, true);
+    let without_session = p.sessions(&clean, &ever, out);
+    p.messages(&clean, &ever, &without_session);
     let ended = p.members(&clean, out);
     p.proposals(&clean, &asked);
-    p.work(&ended, out)?;
+    p.work(&ended, &ever, out)?;
     p.spawned(&clean, &ended, out);
     p.archives(out);
     p.placements(out);
@@ -412,12 +454,13 @@ impl Asks {
                 generation,
                 admitted_at,
                 intent,
+                ..
             }) => {
                 let who = (member.clone(), *generation);
                 let how = (*admitted_at, *intent);
                 self.members.entry(who).or_default().push(how);
             }
-            Some(Asked::Proposal(id)) => {
+            Some(Asked::Proposal { id, .. }) => {
                 self.proposals.insert(*id);
             }
             None => {}
@@ -482,7 +525,7 @@ fn unbound<K>(m: &MemberRow<K>) -> bool {
     match m.state {
         Some(LineageState::Admitted) => true,
         Some(_) => false,
-        None => !m.bound,
+        None => m.bound != Some(true),
     }
 }
 
@@ -509,7 +552,8 @@ pub fn origins<K>(found: &Found<K>, swarm: &SwarmId) -> BTreeMap<MemberId, Origi
         asks.approve(&found.proposals);
     }
     let mut out = BTreeMap::new();
-    for m in found.members.iter().filter(|m| m.swarm == Some(*swarm)) {
+    let of = |m: &&MemberRow<K>| m.live() && m.swarm == Some(*swarm);
+    for m in found.members.iter().filter(of) {
         let Some(member) = &m.member else { continue };
         let named = answers.iter().filter(|(_, a)| a.name(found, m, unbound(m)));
         let origin = Origin {
@@ -522,16 +566,112 @@ pub fn origins<K>(found: &Found<K>, swarm: &SwarmId) -> BTreeMap<MemberId, Origi
     out
 }
 
-/// The generated members that do **not** count as asked for by the driver. This decides it
-/// for every part of the plan. A member is clean when all of this holds:
+/// One stored answer of `member.spawn` that gives a name.
+struct Answered<'a> {
+    /// Another principal readably asked.
+    others: bool,
+    parent: &'a MemberId,
+    /// Its Swarm, while its `create` or its member is stored. An answer does not say it.
+    swarm: Option<SwarmId>,
+}
+
+/// What the stored answers of `member.spawn` say of each name.
+struct Named<'a> {
+    by: BTreeMap<&'a MemberId, Vec<Answered<'a>>>,
+    /// An answer that cannot be read can give any name.
+    any: bool,
+}
+
+impl<'a> Named<'a> {
+    fn new<K>(found: &'a Found<K>, whose: &Whose<'_>) -> Self {
+        let mut out = Self {
+            by: BTreeMap::new(),
+            any: false,
+        };
+        let mut rows: BTreeMap<(&MemberId, u64, WallMs), Vec<Option<SwarmId>>> = BTreeMap::new();
+        for m in &found.members {
+            if let (Some(name), Some(generation), Some(at)) =
+                (&m.member, m.generation, m.admitted_at)
+            {
+                rows.entry((name, generation, at))
+                    .or_default()
+                    .push(m.swarm);
+            }
+        }
+        for s in &found.spawns {
+            let others = whose.other(s.by);
+            let (member, parent, swarm) = match &s.answer {
+                Some(Asked::Member {
+                    member,
+                    parent,
+                    generation,
+                    admitted_at,
+                    intent,
+                }) => {
+                    let created = found.creates.get(intent).map(|(s, _, _)| *s);
+                    let row = rows.get(&(member, *generation, *admitted_at));
+                    let one = row.and_then(|r| if let [one] = r.as_slice() { *one } else { None });
+                    (member, parent, created.or(one))
+                }
+                Some(Asked::Proposal { id, member, parent }) => {
+                    let mut proposals = found.proposals.iter();
+                    let row = proposals.find(|p| p.id == Some(*id));
+                    (member, parent, row.and_then(|p| p.swarm))
+                }
+                None => {
+                    out.any = true;
+                    continue;
+                }
+            };
+            out.by.entry(member).or_default().push(Answered {
+                others,
+                parent,
+                swarm,
+            });
+        }
+        out
+    }
+
+    /// The answers that can be about the member `name` of `swarm`.
+    fn of<'b>(&'b self, swarm: SwarmId, name: &MemberId) -> impl Iterator<Item = &'b Answered<'a>> {
+        let all = self.by.get(name).into_iter().flatten();
+        all.filter(move |a| a.swarm.is_none_or(|s| s == swarm))
+    }
+}
+
+/// Which generated members do **not** count as asked for by the driver. This decides it for
+/// every part of the plan. A **generation** is clean when all of this holds:
 ///
 /// - no answer to the driver names it, or only one whose `create` is gone while that of
 ///   another principal is there and says that it is this member;
-/// - an answer to another principal does, or the last switch to `kernel` imported it;
+/// - an answer to another principal does, or a switch to `kernel` imported it;
 /// - its parent is clean, or a member of the policy that nobody spawned. What the driver's
 ///   member asked for at another driver is the driver's too.
+///
+/// What each kind of row is judged by, and what alone spares it. What the driver itself owns,
+/// vouched for, asked for or leased is never spared; that part is [`Whose`].
+///
+/// | Row | Judged by | Spared when |
+/// |---|---|---|
+/// | generation without a session | itself | it is clean |
+/// | current session | the live generations of its member, but not one that readably never started | all of them are clean, or a readable policy has the member and no stored answer of this Swarm says that it was spawned |
+/// | the same, no row of the member in any state | the stored answers ([`Clean::gone`]) | they name only other principals, up to a member that is spared; or the policy, as above |
+/// | message | all generations of its sender, ended ones too, because it names only the member | all of them are clean; or the policy, as above; or a readable policy lacks the sender, no answer names it and no session of it is suspended for that: the policy had it once |
+/// | the same, no row of the sender in any state | the stored answers | as for a session |
+/// | pending proposal | its parent, as a live generation | another principal asked for it too, and the parent is clean or of the policy |
+/// | open `create`, `reset`, `rebind` | who leased it, and who set its place | only another driver leased it, or nobody, and an operator or another driver set the place |
+/// | open `reset`, also | its member, as a message | as there: its launch comes from the last bind, for a generated member from the holder; that of a policy member comes from a plan |
+/// | any open work, also | what it waits for, directly or not | all of that is stored, and none was ever leased by the driver or ends here |
+///
+/// `archive` and `cleanup` never end: they remove something, wait for nothing and carry no
+/// place.
 struct Clean<'a, K> {
     found: &'a Found<K>,
+    /// Whether ended generations are judged too.
+    ever: bool,
+    answers: Named<'a>,
+    /// The names that any row gives, also an ended one.
+    rows: BTreeSet<(SwarmId, &'a MemberId)>,
     clean: BTreeSet<usize>,
     /// The rows by the name they give.
     named: BTreeMap<(SwarmId, &'a MemberId), Vec<usize>>,
@@ -540,30 +680,38 @@ struct Clean<'a, K> {
 }
 
 impl<'a, K> Clean<'a, K> {
-    fn new(found: &'a Found<K>, asked: &Answers) -> Self {
+    fn new(found: &'a Found<K>, whose: &Whose<'_>, asked: &Answers, ever: bool) -> Self {
         let mut out = Self {
             found,
+            ever,
+            answers: Named::new(found, whose),
+            rows: found
+                .members
+                .iter()
+                .filter_map(|m| Some((m.swarm?, m.member.as_ref()?)))
+                .collect(),
             clean: BTreeSet::new(),
             named: BTreeMap::new(),
             nameless: Vec::new(),
         };
-        for (at, m) in found.members.iter().enumerate() {
+        let rows = || found.members.iter().enumerate();
+        let rows = || rows().filter(|(_, m)| ever || m.live());
+        for (at, m) in rows() {
             match (m.swarm, &m.member) {
                 (Some(s), Some(name)) => out.named.entry((s, name)).or_default().push(at),
                 _ => out.nameless.push(at),
             }
         }
-        let mut open: Vec<(usize, &MemberRow<K>)> = found
-            .members
-            .iter()
-            .enumerate()
+        let mut open: Vec<(usize, &MemberRow<K>)> = rows()
             .filter(|(_, m)| {
                 let others = asked.others.name(found, m, true);
                 !asked.own.name(found, m, others)
                     // The `create` of one without a session is still there.
                     && (others
                         || !unbound(m) && asked.others.name(found, m, false)
-                        || imported(found, m))
+                        || imported(found, m)
+                        // An earlier switch may have imported it, of which nothing is kept.
+                        || m.retired)
             })
             .collect();
         // From the roots down. What never gets a clean parent, as in a circle, is not clean.
@@ -591,31 +739,66 @@ impl<'a, K> Clean<'a, K> {
     /// Whether the live member with this name is readably not the driver's: a clean one, or
     /// one of the policy that nobody spawned.
     fn settled(&self, swarm: Option<SwarmId>, name: Option<&MemberId>) -> bool {
+        self.settled_after(swarm, name, &mut BTreeSet::new())
+    }
+
+    /// As [`Clean::settled`], below the names that `seen` has.
+    fn settled_after(
+        &self,
+        swarm: Option<SwarmId>,
+        name: Option<&MemberId>,
+        seen: &mut BTreeSet<MemberId>,
+    ) -> bool {
         let (Some(swarm), Some(name)) = (swarm, name) else {
             return false;
         };
         match self.named.get(&(swarm, name)) {
             Some(rows) => rows.iter().all(|at| self.clean.contains(at)),
             None => {
-                let mut nameless = self.nameless.iter();
-                (self.found.policies.get(&swarm)).is_some_and(|p| p.contains(name))
+                match self.found.policies.get(&swarm) {
                     // The policy adopts generated members too.
-                    && !(self.may_be_generated(name)
-                        && nameless.any(|at| self.may_be(*at, Some(swarm), Some(name))))
+                    Some(p) if p.contains(name) => {
+                        let mut nameless = self.nameless.iter();
+                        !(self.may_be_generated(swarm, name)
+                            && nameless.any(|at| self.may_be(*at, Some(swarm), Some(name))))
+                            && !self.gone(swarm, name, seen)
+                    }
+                    // The policy had it once, or retention removed the row of an ended one.
+                    Some(_) if self.ever && !self.may_be_generated(swarm, name) => true,
+                    _ => self.ever && self.answered(swarm, name, seen),
+                }
             }
         }
     }
 
+    /// Whether the stored answers say that the member is not the driver's: another principal
+    /// asked each time, and so on up to a member that has a row or was never generated.
+    fn answered(&self, swarm: SwarmId, name: &MemberId, seen: &mut BTreeSet<MemberId>) -> bool {
+        !self.answers.any
+            && seen.insert(name.clone())
+            && self.answers.of(swarm, name).next().is_some()
+            && self
+                .answers
+                .of(swarm, name)
+                .all(|a| a.others && self.settled_after(Some(swarm), Some(a.parent), seen))
+    }
+
+    /// Whether a row of the member should be stored, is not, and nothing says that the member
+    /// is not the driver's. One of the policy needs a row only when an answer of this Swarm
+    /// says that it was spawned.
+    fn gone(&self, swarm: SwarmId, name: &MemberId, seen: &mut BTreeSet<MemberId>) -> bool {
+        if self.rows.contains(&(swarm, name)) {
+            return false;
+        }
+        let policy = self.found.policies.get(&swarm);
+        let spawned = || self.answers.of(swarm, name).any(|a| a.swarm.is_some());
+        (!policy.is_some_and(|p| p.contains(name)) || spawned())
+            && !self.answered(swarm, name, seen)
+    }
+
     /// Whether anything but its own row says that the member was generated, or can say it.
-    fn may_be_generated(&self, name: &MemberId) -> bool {
-        self.found.spawns.iter().any(|s| match &s.answer {
-            Some(Asked::Member { member, .. }) => member == name,
-            Some(Asked::Proposal(id)) => {
-                let mut proposals = self.found.proposals.iter();
-                proposals.any(|p| p.id == Some(*id) && p.member.as_ref().is_none_or(|m| m == name))
-            }
-            None => true,
-        })
+    fn may_be_generated(&self, swarm: SwarmId, name: &MemberId) -> bool {
+        self.answers.any || self.answers.of(swarm, name).next().is_some()
     }
 
     /// Whether the row can be the one of this member, as far as both can be read.
@@ -632,10 +815,20 @@ impl<'a, K> Clean<'a, K> {
     /// Whether what this member did or has counts as the driver's: the member can be one
     /// that does, and nothing says that it is not. With `bound` only one that had a session.
     fn theirs(&self, swarm: Option<SwarmId>, name: Option<&MemberId>, bound: bool) -> bool {
-        !self.settled(swarm, name)
-            && self.found.members.iter().enumerate().any(|(at, m)| {
-                !self.is_clean(at) && !(bound && unbound(m)) && self.may_be(at, swarm, name)
-            })
+        if self.settled(swarm, name) {
+            return false;
+        }
+        if let (true, Some(swarm), Some(name)) = (self.ever, swarm, name)
+            && !self.named.contains_key(&(swarm, name))
+        {
+            return true;
+        }
+        self.found.members.iter().enumerate().any(|(at, m)| {
+            (self.ever || m.live())
+                && !self.is_clean(at)
+                && !(bound && m.bound == Some(false))
+                && self.may_be(at, swarm, name)
+        })
     }
 }
 
@@ -650,6 +843,8 @@ struct Planner<'a, K> {
     last_seq: BTreeMap<SwarmId, u64>,
     /// The sessions that this rotation suspends.
     suspended: BTreeSet<SessionId>,
+    /// The members with a current session of which no row is stored that has to be.
+    gone: BTreeSet<(SwarmId, MemberId)>,
 }
 
 impl<K: Clone> Planner<'_, K> {
@@ -678,12 +873,18 @@ impl<K: Clone> Planner<'_, K> {
     fn sessions(
         &mut self,
         clean: &Clean<'_, K>,
+        ever: &Clean<'_, K>,
         out: &mut Leaked,
     ) -> BTreeSet<(SwarmId, MemberId)> {
         let mut without = BTreeSet::new();
         let found = self.found;
         for s in found.sessions.iter().filter(|s| s.current) {
-            if self.whose.others_session(s.owner) && !clean.theirs(s.swarm, s.member.as_ref(), true)
+            let gone = s.swarm.zip(s.member.as_ref());
+            let gone = gone.filter(|(w, m)| ever.gone(*w, m, &mut BTreeSet::new()));
+            self.gone.extend(gone.map(|(w, m)| (w, m.clone())));
+            if self.whose.others_session(s.owner)
+                && gone.is_none()
+                && !clean.theirs(s.swarm, s.member.as_ref(), true)
             {
                 continue;
             }
@@ -737,12 +938,19 @@ impl<K: Clone> Planner<'_, K> {
     /// Ends every message that the driver vouched for, or that one of its generated members
     /// sent, and that is not settled. One that is `handed_off` leaves the inbox. What was
     /// bound to a session that ends is stranded.
-    fn messages(&mut self, clean: &Clean<'_, K>, without_session: &BTreeSet<(SwarmId, MemberId)>) {
+    fn messages(
+        &mut self,
+        clean: &Clean<'_, K>,
+        ever: &Clean<'_, K>,
+        without_session: &BTreeSet<(SwarmId, MemberId)>,
+    ) {
         let found = self.found;
         for d in &found.deliveries {
             let name = shown(d.id.as_ref());
             let (change, text) = if self.others_message(d.sender)
                 && !clean.theirs(d.swarm, d.from.as_ref(), false)
+                && !ever.theirs(d.swarm, d.from.as_ref(), false)
+                && !(d.swarm.zip(d.from.clone())).is_some_and(|who| self.gone.contains(&who))
             {
                 let gone = d.swarm.zip(d.recipient.clone());
                 let bound = match d.state {
@@ -809,7 +1017,7 @@ impl<K: Clone> Planner<'_, K> {
         let mut ended = BTreeSet::new();
         let found = self.found;
         for (at, m) in found.members.iter().enumerate() {
-            if !unbound(m) || clean.is_clean(at) {
+            if !m.live() || !unbound(m) || clean.is_clean(at) {
                 continue;
             }
             ended.insert(at);
@@ -859,9 +1067,15 @@ impl<K: Clone> Planner<'_, K> {
         }
     }
 
-    /// Ends the open work that the driver ever leased, that of the members which `ended`, and
+    /// Ends the open work that the driver ever leased, that which is to run in a place that it
+    /// reported, each `reset` of a member that counts as the driver's, that of the members which `ended`, and
     /// what waits for either.
-    fn work(&mut self, ended: &BTreeSet<usize>, out: &mut Leaked) -> Result<(), StoreError> {
+    fn work(
+        &mut self,
+        ended: &BTreeSet<usize>,
+        ever: &Clean<'_, K>,
+        out: &mut Leaked,
+    ) -> Result<(), StoreError> {
         let found = self.found;
         let gone: BTreeSet<(SwarmId, &MemberId, u64)> = ended
             .iter()
@@ -879,7 +1093,15 @@ impl<K: Clone> Planner<'_, K> {
             let leaked = !self.whose.others_work(i.lease_epoch, i.lease)
                 // Leased at this moment, but the number says never.
                 || (i.lease_epoch == Some(0) && i.state != Some(IntentState::Pending));
-            if !leaked && !removed {
+            // It would start where the holder said, whoever carries it out.
+            let there = match i.placed {
+                Placed::Nowhere => false,
+                Placed::By(by) => !self.whose.others_place(by),
+            };
+            // The new agent would get the launch that the holder chose, and act.
+            let anew = i.kind.is_none_or(|k| k == IntentKind::Reset)
+                && ever.theirs(i.swarm, i.member.as_ref(), false);
+            if !leaked && !removed && !there && !anew {
                 continue;
             }
             settled.insert(at);
@@ -888,7 +1110,7 @@ impl<K: Clone> Planner<'_, K> {
             let ran =
                 leaked || i.state != Some(IntentState::Pending) || i.outcome_unknown != Some(false);
             let (state, cleanup) = if ran {
-                let origin = if leaked {
+                let origin = if leaked || there || anew {
                     IntentOrigin::Superseded
                 } else {
                     IntentOrigin::Remove
@@ -930,7 +1152,8 @@ impl<K: Clone> Planner<'_, K> {
                 continue;
             };
             let policy = found.policies.get(&who.0);
-            if !ended.contains(&at)
+            if m.live()
+                && !ended.contains(&at)
                 && unbound(m)
                 && lost.contains(&who)
                 && !policy.is_some_and(|p| p.contains(who.1))
@@ -990,7 +1213,7 @@ impl<K: Clone> Planner<'_, K> {
         }
     }
 
-    /// Ends the `pending` work that waits for work that is `over`, or for work that the
+    /// Ends the open work that waits for work that is `over`, or for work that the
     /// driver ever leased, also when that is `done`: the word of a stolen token does not
     /// count.
     fn dependents(
@@ -999,26 +1222,25 @@ impl<K: Clone> Planner<'_, K> {
         settled: &mut BTreeSet<usize>,
     ) -> Result<(), StoreError> {
         let found = self.found;
-        let pending: Vec<(usize, &IntentRow<K>)> = found
+        let open: Vec<(usize, &IntentRow<K>)> = found
             .intents
             .iter()
             .enumerate()
-            .filter(|(at, i)| i.state == Some(IntentState::Pending) && !settled.contains(at))
+            .filter(|(at, _)| !settled.contains(at))
             .collect();
-        let rows: Vec<&IntentRow<K>> = pending.iter().map(|(_, i)| *i).collect();
+        let rows: Vec<&IntentRow<K>> = open.iter().map(|(_, i)| *i).collect();
         let clean = self.clean_work(&rows);
         loop {
-            let next: Vec<(usize, &IntentRow<K>)> = pending
-                .iter()
-                .filter(|(at, i)| {
-                    let waits = i
-                        .depends_on
-                        .as_ref()
-                        .is_none_or(|on| on.iter().any(|d| over.contains(d) || !clean.contains(d)));
-                    waits && !settled.contains(at)
-                })
-                .copied()
-                .collect();
+            let next: Vec<(usize, &IntentRow<K>)> =
+                open.iter()
+                    .filter(|(at, i)| {
+                        let waits = i.depends_on.as_ref().is_none_or(|on| {
+                            on.iter().any(|d| over.contains(d) || !clean.contains(d))
+                        });
+                        waits && !settled.contains(at)
+                    })
+                    .copied()
+                    .collect();
             // Every pass settles a row or is the last.
             if next.is_empty() {
                 return Ok(());
@@ -1026,8 +1248,9 @@ impl<K: Clone> Planner<'_, K> {
             for (at, i) in next {
                 settled.insert(at);
                 over.extend(i.id);
-                // Another driver can have begun it after the other work was done.
-                let ran = i.outcome_unknown != Some(false);
+                // Another driver can have begun it after the other work was done. When its
+                // lease ends, the work would be offered again.
+                let ran = i.state != Some(IntentState::Pending) || i.outcome_unknown != Some(false);
                 let cleans = i.kind.is_none_or(IntentKind::completes_by_bind);
                 let cleanup = if ran && cleans {
                     self.cleanup(i, IntentOrigin::Superseded)?
@@ -1130,7 +1353,7 @@ impl<K: Clone> Planner<'_, K> {
     /// The live members that count as the driver's, for the human to look at.
     fn spawned(&self, clean: &Clean<'_, K>, ended: &BTreeSet<usize>, out: &mut Leaked) {
         for (at, m) in self.found.members.iter().enumerate() {
-            if ended.contains(&at) || clean.is_clean(at) {
+            if !m.live() || ended.contains(&at) || clean.is_clean(at) {
                 continue;
             }
             add(&mut out.spawned_count);
@@ -1166,7 +1389,7 @@ impl<K: Clone> Planner<'_, K> {
     fn placements(&self, out: &mut Leaked) {
         for (swarm, by) in &self.found.placed {
             let native = self.found.authority.get(swarm) == Some(&Authority::Native);
-            if !native && !self.whose.other(*by) {
+            if !native && !self.whose.others_place(*by) {
                 out.placements.push(*swarm);
             }
         }

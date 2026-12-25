@@ -4150,6 +4150,8 @@ impl SqliteStore {
                  DROP INDEX deliveries_inbox;
                  ALTER TABLE sessions DROP COLUMN suspended;
                  ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 ALTER TABLE swarm_authority DROP COLUMN placed_by;
+                 ALTER TABLE intents DROP COLUMN placed_by;
                  ALTER TABLE deliveries DROP COLUMN exposed;
                  DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;

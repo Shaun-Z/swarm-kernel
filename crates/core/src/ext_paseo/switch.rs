@@ -2,7 +2,7 @@
 //! kernel (SPEC §14.9), its settlements, the hand-back record and the registration and
 //! placement refs that the migration extension stores. Pure.
 
-use crate::authority::{AuthMethod, Authority, UnknownName, text_enum};
+use crate::authority::{AuthMethod, Authority, PlacementOrigin, UnknownName, text_enum};
 use crate::ids::{
     HandbackId, MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId,
 };
@@ -92,6 +92,8 @@ pub struct SwitchState {
     /// 0 for a Swarm that was never switched; above 0 marks a managed Swarm.
     pub mode_revision: u64,
     pub placement: Option<Placement>,
+    /// Who set the placement. `None` with a placement: nobody can say.
+    pub placed_by: Option<PlacementOrigin>,
     /// The open switch, if any; a closed one is never stored here.
     pub transition: Option<TransitionRecord>,
     pub registration: Option<Registration>,
@@ -111,6 +113,7 @@ impl SwitchState {
             native_mode: NativeMode::Off,
             mode_revision: 0,
             placement: None,
+            placed_by: None,
             transition: None,
             registration_revision: u64::from(registration.is_some()),
             registration,
@@ -135,6 +138,7 @@ impl SwitchState {
         self.mode_revision <= MAX_SAFE_INTEGER
             && self.registration_revision <= MAX_SAFE_INTEGER
             && self.transition.as_ref().is_none_or(|t| t.phase.is_open())
+            && (self.placed_by.is_none() || self.placement.is_some())
     }
 }
 

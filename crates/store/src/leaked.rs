@@ -18,11 +18,14 @@ use swarm_kernel_core::leaked::{
     self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, Origin,
     ProposalRow, SessionRow, SpawnRow, StoredForms, Theirs, WorkRow,
 };
-use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, ProposalState};
+use swarm_kernel_core::lineage::{
+    IntentState, IntentUpsert, LineageState, ProposalState, TerminationReason,
+};
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
 use crate::damage::Of;
+use crate::ext_paseo::intents::{PLACED_COLUMNS, placed};
 use crate::{
     ALL_SESSIONS, AuditCtx, SqliteStore, lifecycle, parse_principal, points, push_audit,
     readably_ended, stored_principal,
@@ -447,10 +450,12 @@ fn deliveries(
 fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
     each(
         tx,
-        "SELECT rowid, intent_id, swarm_id, kind, origin, state, outcome_unknown, lease_epoch,
+        &format!(
+            "SELECT rowid, intent_id, swarm_id, kind, origin, state, outcome_unknown, lease_epoch,
             lease_driver, pin_driver, pin_kind, member_id, generation, replay_key, binding_kind,
-            depends_on, settled_at, seq, expected_session
-         FROM intents NOT INDEXED ORDER BY swarm_id, seq, rowid",
+            depends_on, settled_at, seq, expected_session, {PLACED_COLUMNS}
+         FROM intents NOT INDEXED ORDER BY swarm_id, seq, rowid"
+        ),
         |r| {
             let text = |i: usize| r.get::<_, String>(i).ok();
             let (id, swarm): (Option<IntentId>, Option<SwarmId>) = (read(r, 1), read(r, 2));
@@ -518,13 +523,14 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
                 binding_kind: kind_at(14),
                 session: read(r, 18),
                 depends_on,
+                placed: placed(r, 19),
             });
             Ok(())
         },
     )
 }
 
-/// The generations and proposals that are not over, and who asked for them.
+/// All generations and proposals, and who asked for them.
 fn members(
     tx: &Connection,
     forms: &dyn StoredForms,
@@ -534,7 +540,8 @@ fn members(
     each(
         tx,
         "SELECT rowid, swarm_id, member_id, generation, state, admitted_at, activated_at,
-            activated_epoch, terminated_at, terminated_reason IS NULL, parent_member_id
+            activated_epoch, terminated_at, terminated_reason IS NULL, parent_member_id,
+            terminated_reason
          FROM lineage NOT INDEXED ORDER BY swarm_id, member_id, generation, rowid",
         |r| {
             let bound = absent(r, 6) == Some(false) && absent(r, 7) == Some(false);
@@ -549,9 +556,6 @@ fn members(
                     LineageState::Active => bound && live,
                     LineageState::Terminated => over,
                 });
-            if state == Some(LineageState::Terminated) {
-                return Ok(());
-            }
             out.members.push(MemberRow {
                 key: key(r)?,
                 swarm: read(r, 1),
@@ -560,7 +564,9 @@ fn members(
                 parent: read(r, 10),
                 state,
                 admitted_at: number(r, 5).map(WallMs),
-                bound,
+                bound: (bound || unbound).then_some(bound),
+                retired: state == Some(LineageState::Terminated)
+                    && text(r, 11).as_deref() == Some(TerminationReason::SwitchRetired.as_str()),
             });
             Ok(())
         },

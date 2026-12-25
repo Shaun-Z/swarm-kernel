@@ -36,11 +36,16 @@ impl StoredForms for Forms<'_> {
                 member, intent_id, ..
             } => Asked::Member {
                 member: member.member_id.0,
+                parent: member.parent_member_id.0,
                 generation: member.generation.get(),
                 admitted_at: WallMs(member.admitted_at_ms.get()),
                 intent: intent_id.0,
             },
-            MemberSpawnResult::Pending { proposal } => Asked::Proposal(proposal.proposal_id.0),
+            MemberSpawnResult::Pending { proposal } => Asked::Proposal {
+                id: proposal.proposal_id.0,
+                member: proposal.member_id.0,
+                parent: proposal.parent_member_id.0,
+            },
         })
     }
 

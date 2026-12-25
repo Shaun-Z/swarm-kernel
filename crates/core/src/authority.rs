@@ -5,7 +5,7 @@
 
 use crate::error::Reason;
 use crate::ext_paseo::switch::{Placement, Registration, SwitchState, TransitionPhase};
-use crate::ids::{BindingKind, MAX_SAFE_INTEGER, SwarmId};
+use crate::ids::{BindingKind, DriverId, IntentId, MAX_SAFE_INTEGER, SwarmId};
 use crate::traits::WallMs;
 
 /// Who decides for a Swarm (SPEC §14.2 `authority`).
@@ -134,8 +134,53 @@ pub struct CreatedRegistration {
 /// (SPEC §15.12) and never stored beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementRecord {
+    /// Only `swarm.create` gives it, so an operator did.
     Opaque(String),
-    Paseo(Placement),
+    /// With who set it. `None`: nobody can say.
+    Paseo(Placement, Option<PlacementOrigin>),
+}
+
+impl PlacementRecord {
+    pub fn set_by(&self) -> Option<PlacementOrigin> {
+        match self {
+            Self::Opaque(_) => Some(PlacementOrigin::Operator),
+            Self::Paseo(_, by) => *by,
+        }
+    }
+}
+
+/// Who set a placement (SPEC §12.2 "A leaked token"). Each intent keeps it with its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementOrigin {
+    /// An operator changed it.
+    Operator,
+    /// The switch to `kernel` that an operator committed brought it.
+    Import,
+    /// This driver reported it as the result of this intent.
+    Driver(DriverId, IntentId),
+}
+
+impl std::fmt::Display for PlacementOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operator => f.write_str("operator"),
+            Self::Import => f.write_str("import"),
+            Self::Driver(d, i) => write!(f, "{d} {i}"),
+        }
+    }
+}
+
+impl PlacementOrigin {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "operator" => Some(Self::Operator),
+            "import" => Some(Self::Import),
+            _ => {
+                let (d, i) = text.split_once(' ')?;
+                Some(Self::Driver(d.parse().ok()?, i.parse().ok()?))
+            }
+        }
+    }
 }
 
 impl AuthorityRecord {
@@ -182,7 +227,10 @@ impl AuthorityRecord {
     pub fn placement(&self) -> Option<PlacementRecord> {
         match &self.origin {
             SwarmOrigin::Created(c) => c.placement.clone().map(PlacementRecord::Opaque),
-            SwarmOrigin::Registered => self.ext.placement.clone().map(PlacementRecord::Paseo),
+            SwarmOrigin::Registered => {
+                let place = self.ext.placement.clone()?;
+                Some(PlacementRecord::Paseo(place, self.ext.placed_by))
+            }
         }
     }
 
@@ -449,6 +497,31 @@ mod tests {
             drain_deadline: WallMs(2),
             committed_at: None,
             auth_method: None,
+        }
+    }
+
+    #[test]
+    fn who_set_a_placement_reads_back_from_its_own_text_only() {
+        let (d, i) = (
+            "drv_0123456789ABCDEFGHJKMNPQRS",
+            "int_7123456789ABCDEFGHJKMNPQRS",
+        );
+        let by = PlacementOrigin::Driver(d.parse().unwrap(), i.parse().unwrap());
+        for origin in [PlacementOrigin::Operator, PlacementOrigin::Import, by] {
+            assert_eq!(PlacementOrigin::parse(&origin.to_string()), Some(origin));
+        }
+        let wrong = [
+            d.to_owned(),
+            format!("{i} {d}"),
+            format!("{d}  {i}"),
+            format!("{d} {i} "),
+        ];
+        for text in wrong
+            .iter()
+            .map(String::as_str)
+            .chain(["", "Operator", "import "])
+        {
+            assert_eq!(PlacementOrigin::parse(text), None, "{text}");
         }
     }
 
