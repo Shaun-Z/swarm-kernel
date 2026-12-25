@@ -726,6 +726,45 @@ mod tests {
         assert_eq!(e.unwrap_err(), "not_extension_swarm");
     }
 
+    /// Two refusals that only the call makes (SPEC §12.4): the first consumes the grant, the
+    /// second does not.
+    #[test]
+    fn what_only_the_call_refuses() {
+        let used = |w: &World| -> Vec<bool> {
+            let all = w.h.service.store().all_grants().unwrap();
+            all.iter().map(|g| g.consumed_at.is_some()).collect()
+        };
+        let mut w = World::kernel();
+        let p = w.leaving();
+        w.approve("paseo.swarm.mode.begin", &p).unwrap();
+        let mut other = w.h.caller("operator").unwrap().on(ConnectionId(1));
+        other.scopes.clear();
+        let db = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = rusqlite::Connection::open(db).unwrap();
+        let gone = db
+            .execute("DELETE FROM grants WHERE principal = ?1", [OP])
+            .unwrap();
+        assert_eq!(gone, 1);
+        let r =
+            w.h.call_at(&other, "0.3".parse().unwrap(), "paseo.swarm.mode.begin", &p);
+        assert_eq!(r.code(), Some("not_found"));
+        assert_eq!(used(&w), [true]);
+
+        let mut w = World::kernel();
+        let p = w.leaving();
+        w.approve("paseo.swarm.mode.begin", &p).unwrap();
+        w.call("operator", "paseo.swarm.mode.begin", &p).unwrap();
+        let mut again = p.clone();
+        again["drain_timeout_ms"] = json!(61_000);
+        // The summary would refuse this one now, because a switch is open.
+        w.h.approve("operator", "paseo.swarm.mode.begin", &again)
+            .unwrap();
+        let e = w.call("operator", "paseo.swarm.mode.begin", &again);
+        assert_eq!(e.unwrap_err(), "operation_conflict");
+        assert_eq!(used(&w).iter().filter(|used| **used).count(), 1);
+        assert_eq!(used(&w).len(), 2);
+    }
+
     /// The numbers of what is open leave no session out: one that cannot be read refuses the
     /// text, in both directions.
     #[test]
