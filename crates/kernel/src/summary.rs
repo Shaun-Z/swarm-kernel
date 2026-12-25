@@ -16,15 +16,17 @@ use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord, SwarmOrigin
 use swarm_kernel_core::binding::intent_may_have_run;
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::delivery::DeliveryState;
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ext_paseo::READ_METHODS;
 use swarm_kernel_core::ext_paseo::shadow::{WindowRecord, WindowState};
-use swarm_kernel_core::ids::{MemberId, SwarmId, WindowId};
+use swarm_kernel_core::ext_paseo::switch::ConfirmedDifference;
+use swarm_kernel_core::ids::{MemberId, OperatorId, SwarmId, WindowId};
 use swarm_kernel_core::lineage::{
     Intent, IntentKind, IntentState, LaunchDigests, Proposal, ProposalState, SpawnPolicy,
 };
 use swarm_kernel_core::operator::GrantKind;
 use swarm_kernel_core::policy::{Grant, IMPLIED_BY_OMITTED, Member, Policy, PolicyFormat};
-use swarm_kernel_core::traits::{AuthorityStore, ControlStore, SessionRecord};
+use swarm_kernel_core::traits::{AuthorityStore, ControlStore, SessionRecord, SessionsOf};
 use swarm_kernel_proto::credential::{
     OpenCredential, SessionCredentialIssueParams, SessionOpenParams,
 };
@@ -48,8 +50,8 @@ use swarm_kernel_proto::wire::{
     self, CreateRegistrationWire, DeliveryResolveParams, GrantWire, PolicyCommitParams, SessionRef,
     SwarmCreateParams, grant_to_core,
 };
-use swarm_kernel_server::approval::{Adopted, Facts, RightsBefore};
-use swarm_kernel_server::{Openable, Service, Store};
+use swarm_kernel_server::approval::{Adopted, Facts, RightsBefore, planned_kind};
+use swarm_kernel_server::{Imported, OpenNow, Openable, Service, Store};
 
 use crate::operator::Request;
 
@@ -306,7 +308,9 @@ fn body<S: Store>(
         Params::Extension(ExtParams::ShadowWindowDiscard(p)) => {
             window_discard_lines(store, p)?.into()
         }
-        Params::Extension(ExtParams::SwarmModeBegin(p)) => begin_lines(store, *p)?.into(),
+        Params::Extension(ExtParams::SwarmModeBegin(p)) => {
+            begin_lines(service, &r.operator, *p)?.into()
+        }
         Params::PolicyCommit(p) => return commit_lines(service, *p, facts),
         Params::MemberApprove(p) => approve_lines(service, p)?.into(),
         Params::IntentResolve(p) => intent_lines(service, p)?.into(),
@@ -444,8 +448,9 @@ fn credential_lines(
 
 const ACTS: &str = "  Whoever holds the credential acts as this member.";
 
-/// One plan entry, whatever the rules of its action say: the call checks them.
-fn plan_line(e: &PlanEntryWire) -> String {
+/// One plan entry, whatever the rules of its action say: the call checks them. `session` is the
+/// current one of its member.
+fn plan_line(e: &PlanEntryWire, session: Option<&SessionRecord>) -> Result<String, String> {
     let PlanEntryWire {
         action,
         member_id,
@@ -460,14 +465,28 @@ fn plan_line(e: &PlanEntryWire) -> String {
         PlanAction::Reset => "reset",
         PlanAction::Archive => "archive",
     };
+    let same = action == "reset"
+        && session
+            .zip(expected_session.as_ref())
+            .is_some_and(|(s, e)| s.session_id == e.session_id.0 && s.epoch.get() == e.epoch.get());
     let mut text = format!("    {action} {}", quoted(member_id.0.as_str()));
     if let Some(s) = expected_session {
         text += &format!(" session {}", session_ref(s));
     }
     if let Some(k) = binding_kind {
         text += &format!(" binding_kind {}", quoted(k.0.as_str()));
-    } else if action != "archive" {
-        text += " binding_kind (absent: default)";
+    } else if action == "create" || same {
+        // The commit takes the same one, and only while this session is the current one.
+        if let Some(k) = planned_kind(e, session).map_err(unreadable)? {
+            text += &format!(" binding_kind {} (absent: ", quoted(k.as_str()));
+            text += if same {
+                "that of the session)"
+            } else {
+                "default)"
+            };
+        }
+    } else if action == "reset" {
+        text += " binding_kind (absent, and the session is not the current one)";
     }
     for (name, digest) in [
         ("launch_digest", launch_digest),
@@ -477,7 +496,8 @@ fn plan_line(e: &PlanEntryWire) -> String {
             text += &format!(" {name} {}", d.as_str());
         }
     }
-    text + &format!(" replay_key {}", quoted(replay_key.0.as_str()))
+    text += &format!(" replay_key {}", quoted(replay_key.0.as_str()));
+    Ok(text)
 }
 
 // ------------------------------------------------------------------ policies
@@ -723,7 +743,7 @@ fn create_lines(p: SwarmCreateParams) -> Result<Lines, String> {
                 "request file: every plan entry must be a create with a binding_kind".into(),
             );
         }
-        lines.push(plan_line(e));
+        lines.push(plan_line(e, None)?);
     }
     Ok(lines)
 }
@@ -840,7 +860,7 @@ fn commit_lines<S: Store>(
             "{}\n      had this name before and keeps its history; open mail: {mail}",
             seat.line()
         );
-        // A removal on a `native` Swarm ends no session.
+        // An earlier kernel ended no session when a `native` Swarm lost a member.
         if let Some(kept) = kept_session(store, &swarm, id)? {
             text = format!("{text}\n{kept}");
         }
@@ -866,7 +886,15 @@ fn commit_lines<S: Store>(
     };
     let added = next.members().filter(|m| !known(&m.id));
     let added: Lines = added.map(|m| Seat::of(&next, m).line()).collect();
-    let plan = plan.map(|p| p.iter().map(plan_line).collect::<Lines>());
+    let plan = plan
+        .map(|p| {
+            let line = |e: &PlanEntryWire| {
+                let session = store.current_session(&swarm, &e.member_id.0);
+                plan_line(e, session.map_err(unreadable)?.as_ref())
+            };
+            p.iter().map(line).collect::<Result<Lines, String>>()
+        })
+        .transpose()?;
 
     let numbers = [
         ("removed", removed.len()),
@@ -1519,9 +1547,17 @@ fn window_discard_lines<S: Store>(
 
 // ------------------------------------------------------------------ swarm.mode.begin
 
-/// The one summary that does not show everything yet (Lead #944, H1-6): each list that it
-/// leaves out is named with the number of its entries.
-fn begin_lines<S: AuthorityStore>(store: &S, p: SwarmModeBeginParams) -> Result<Lines, String> {
+fn begin_lines<S: Store>(
+    service: &Service<S>,
+    operator: &OperatorId,
+    p: SwarmModeBeginParams,
+) -> Result<Lines, String> {
+    let store = service.store();
+    let record = authority_of(store, &p.swarm_id.0)?;
+    // The call would refuse the same, with the approval already spent.
+    service
+        .check_begin(operator, &p)
+        .map_err(|e| format!("the kernel would refuse this call now: {}", refusal(&e)))?;
     let SwarmModeBeginParams {
         swarm_id,
         operation_id: _, // in the head
@@ -1544,6 +1580,7 @@ fn begin_lines<S: AuthorityStore>(store: &S, p: SwarmModeBeginParams) -> Result<
         drivers,
         last_native_seq,
     } = p;
+    let swarm = swarm_id.0;
     let HostWire {
         control_revision,
         worker_ref,
@@ -1554,26 +1591,28 @@ fn begin_lines<S: AuthorityStore>(store: &S, p: SwarmModeBeginParams) -> Result<
         last_admission_ms,
         workers_quiesced,
     } = barrier;
-    let record = authority_of(store, &swarm_id.0)?;
     let number = |n: Option<Uint53>| or_none(n.map(|n| n.get().to_string()));
-    let digest = |d: Option<Digest>| or_none(d.map(|d| d.as_str().to_owned()));
-    let mode = native_mode.map(|m| m.0.to_string());
+    let mut expected = vec![
+        format!("mode_revision {}", expected_mode_revision.get()),
+        format!("policy_revision {}", expected_policy_revision.get()),
+        format!("placement_revision {}", expected_placement_revision.get()),
+    ];
+    // Only toward `kernel`.
+    for (name, value) in [
+        ("lineage_revision", expected_lineage_revision),
+        ("driver_epoch", expected_driver_epoch),
+    ] {
+        expected.extend(value.map(|v| format!("{name} {}", v.get())));
+    }
     let mut lines = vec![
         swarm_line(&record),
         field("switch", format!("{} -> {}", record.authority, to.0)),
-        field("native_mode", or_none(mode)),
-        field(
-            "expected",
-            format!(
-                "mode_revision {} policy_revision {} lineage_revision {} placement_revision {} \
-                 driver_epoch {}",
-                expected_mode_revision.get(),
-                expected_policy_revision.get(),
-                expected_lineage_revision.get(),
-                expected_placement_revision.get(),
-                expected_driver_epoch.get()
-            ),
-        ),
+    ];
+    if let Some(mode) = native_mode {
+        lines.push(field("native_mode", mode.0));
+    }
+    lines.extend([
+        field("expected", expected.join(" ")),
         field("drain", format!("{} ms", drain_timeout_ms.get())),
         field(
             "host",
@@ -1587,38 +1626,213 @@ fn begin_lines<S: AuthorityStore>(store: &S, p: SwarmModeBeginParams) -> Result<
                 yes(workers_quiesced)
             ),
         ),
+    ]);
+    // A session whose row cannot be read is in no count.
+    let damaged = store.damaged_sessions(&swarm, SessionsOf::All);
+    if !damaged.map_err(unreadable)?.is_empty() {
+        return Err(unreadable(()));
+    }
+    let open = service.open_now(&swarm).map_err(unreadable)?;
+    let Some(import) = import else {
+        lines.extend(to_native_lines(&open));
+        return Ok(lines);
+    };
+
+    let (policy, imported) = service.after_switch(&swarm).map_err(unreadable)?;
+    lines.extend([
         field(
             "manifest",
             format!(
-                "digest {} count {}",
-                digest(manifest_digest),
-                number(manifest_count)
+                "count {} digest {}",
+                number(manifest_count),
+                or_none(manifest_digest.map(|d| d.as_str().to_owned()))
             ),
         ),
+        "    What is open on the native path. The host reports how each item ended; the kernel \
+         checks only that every item has a report."
+            .to_owned(),
         field("placement", or_none(placement.as_ref().map(placement_text))),
-        field("new policy", digest(resulting_policy_digest)),
-        field("last_native_seq", number(last_native_seq)),
-    ];
-    for (name, entries) in [
-        ("import", import.map(|l| l.len())),
-        (
-            "parentless_generated",
-            parentless_generated.map(|l| l.len()),
+        field(
+            "last_native_seq",
+            format!(
+                "{}; messages are numbered from there",
+                number(last_native_seq)
+            ),
         ),
-        (
-            "confirmed_differences",
-            confirmed_differences.map(|l| l.len()),
+        "  From the commit on the kernel enforces this policy:".to_owned(),
+        field(
+            "new policy",
+            or_none(resulting_policy_digest.map(|d| d.as_str().to_owned())),
         ),
-        ("drivers", drivers.map(|l| l.len())),
-    ] {
-        let text = match entries {
-            None => "(absent)".to_owned(),
-            Some(0) => "empty".to_owned(),
-            Some(n) => format!("NOT SHOWN ({n} entries)"),
-        };
-        lines.push(field(name, text));
+        field("policy format", format_text(policy.format())),
+    ]);
+    lines.extend(counted(
+        "members",
+        policy
+            .members()
+            .map(|m| Seat::of(&policy, m).line())
+            .collect(),
+    ));
+    lines.extend(role_lines(&unused_roles(&policy)));
+    lines.extend(settings(&policy).into_iter().map(|(l, v)| field(l, v)));
+
+    // `check_begin` has compared the list with the policy.
+    if import.len() != imported.len() {
+        return Err(unreadable(()));
     }
+    let mut taken = Vec::new();
+    for i in &imported {
+        taken.push(import_text(store, &swarm, i, policy.format())?);
+    }
+    lines.extend(split(counted("import", taken)));
+    lines.push(field(
+        "parentless_generated",
+        parentless_generated.map_or(0, |l| l.len()),
+    ));
+    let differences = confirmed_differences.unwrap_or_default();
+    lines.extend(counted(
+        "confirmed_differences",
+        differences
+            .iter()
+            .map(|d| format!("    {}: {}", d.0, difference_text(d.0)))
+            .collect(),
+    ));
+    let drivers = drivers.unwrap_or_default();
+    let several = !drivers.is_empty();
+    lines.extend(counted(
+        "drivers",
+        drivers.iter().map(|d| format!("    {}", d.0)).collect(),
+    ));
+    lines.push(
+        if several {
+            "    Each of them may be given any member. Until the commit, whoever holds the \
+             operator's token chooses which driver gets which member, without another approval."
+        } else {
+            "    No member gets a session with the commit."
+        }
+        .to_owned(),
+    );
+    let window = store.open_window_of(&swarm).map_err(unreadable)?;
+    lines.extend([
+        field("open now", open_text(&open)),
+        "    Left from earlier, and it can change until the commit. The commit ends every \
+         session, intent and generated member of an earlier kernel period. A message ends when \
+         its sender or recipient is no member afterwards, and is uncertain when a driver may \
+         have delivered it; the kernel delivers the others."
+            .to_owned(),
+        field(
+            "closes",
+            window.map_or("no shadow window".to_owned(), |w| {
+                format!("the open shadow window {}", w.window_id)
+            }),
+        ),
+    ]);
     Ok(lines)
+}
+
+/// What a switch to `native` does with everything that is open. Agents and drivers change the
+/// numbers, so they are not bound: the text says what happens to whatever is there.
+fn to_native_lines(open: &OpenNow) -> Lines {
+    vec![
+        field("open now", open_text(open)),
+        "    Everything that is open at the call is settled this way, also what is added after \
+         this approval:"
+            .to_owned(),
+        "    From the call on nothing new is admitted, and every pending proposal is superseded. \
+         Drivers may finish what is open until the drain ends."
+            .to_owned(),
+        "    Then a message that still waits expires, one that a driver may have delivered is \
+         uncertain, every open intent fails and every session ends."
+            .to_owned(),
+        "    The kernel sends nothing again. The native host takes over the members, the \
+         generated ones too."
+            .to_owned(),
+    ]
+}
+
+fn open_text(open: &OpenNow) -> String {
+    let OpenNow {
+        messages,
+        intents,
+        proposals,
+        generated,
+        sessions,
+    } = open;
+    format!(
+        "messages {messages} intents {intents} pending proposals {proposals} generated members \
+         {generated} sessions {sessions}"
+    )
+}
+
+/// A generated member of the native path, as it goes on under the kernel.
+fn import_text<S: Store>(
+    store: &S,
+    swarm: &SwarmId,
+    i: &Imported,
+    format: PolicyFormat,
+) -> Result<String, String> {
+    let Imported {
+        member,
+        grants,
+        before,
+    } = i;
+    let mut lines = vec![format!(
+        "    {} generated by {} depth {} pool {} grants: {}",
+        quoted(member.member_id.as_str()),
+        quoted(member.parent.as_str()),
+        member.depth,
+        quoted(member.pool.as_str()),
+        grants_text(grants.as_deref(), format)
+    )];
+    if let Some(b) = before {
+        let end = match b.terminated_reason {
+            Some(reason) if b.is_terminated() => format!("ended: {reason}"),
+            None if b.is_terminated() => "ended".to_owned(),
+            _ => "not ended; the commit ends it".to_owned(),
+        };
+        lines.push(format!(
+            "      had this name before under the kernel, last as generation {} ({end})",
+            b.generation
+        ));
+    }
+    let mail = open_mail(store, swarm, &member.member_id)?;
+    if before.is_some() || mail > 0 {
+        lines.push(format!("      open mail now: {mail}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// What the operator accepts with a confirmed difference (SPEC §13.5).
+fn difference_text(d: ConfirmedDifference) -> &'static str {
+    match d {
+        ConfirmedDifference::MemberLevelLeaseAuthorization => {
+            "a waiting message that the native path drops, because its recipient was bound again \
+             or is not live, is delivered"
+        }
+        ConfirmedDifference::LabelRoutingRecovery => {
+            "a message to a member that lost its binding is refused, where the native path finds \
+             the member by its label"
+        }
+        ConfirmedDifference::ManualApprovalPending => {
+            "a spawn that waits for a human on the native path is decided by the spawn_policy \
+             above"
+        }
+        ConfirmedDifference::RoundRobinOrder => {
+            "waiting messages may be delivered in another order"
+        }
+        ConfirmedDifference::NativeProviderBlock => {
+            "the pool caps above decide when a message has to wait, and not the caps of the \
+             native path"
+        }
+    }
+}
+
+/// The reason of a refusal, and its text.
+fn refusal(e: &KernelError) -> String {
+    match e {
+        KernelError::Refused(reason) => reason.to_string(),
+        e => e.to_string(),
+    }
 }
 
 // ------------------------------------------------------------------ session.*

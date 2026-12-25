@@ -425,6 +425,15 @@ fn commit_in(
         return Err(StoreError::Conflict);
     }
     faults.check(points::SWITCH_AFTER_CAS)?;
+    if c.change.authority == Authority::Kernel {
+        // An approved launch is of the kernel period it was approved in. `NOT INDEXED`: a row
+        // that has lost its index entry goes too.
+        tx.execute(
+            "DELETE FROM member_launch NOT INDEXED WHERE swarm_id = ?1",
+            [w.swarm.to_string()],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
     // Policy, lineage, deliveries, placement, audit and the operation record.
     crate::lifecycle::commit_in(tx, faults, &c.lifecycle)?;
     for session in &c.sessions {

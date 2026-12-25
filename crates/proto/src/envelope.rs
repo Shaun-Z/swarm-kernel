@@ -655,13 +655,59 @@ fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError>
 /// Parses `params` (or a `result`) into a typed value. Failures are `invalid_params`
 /// with a fixed message, so client content is never echoed back.
 pub fn typed<T: DeserializeOwned>(object: Object) -> Result<T, KernelError> {
-    serde_json::from_value(Value::Object(object))
-        .map_err(|_| KernelError::InvalidParams("params do not match the method schema".into()))
+    typed_or(object, &mut None)
+}
+
+/// [`typed`], which leaves in `unknown` the field that the type does not have, when that is
+/// why it refuses. The error does not name it: a message on the wire holds nothing of the
+/// request.
+pub(crate) fn typed_or<T: DeserializeOwned>(
+    object: Object,
+    unknown: &mut Option<String>,
+) -> Result<T, KernelError> {
+    let value = Value::Object(object);
+    T::deserialize(&value).map_err(|e| {
+        *unknown = unknown_field(&value, &e.to_string());
+        KernelError::InvalidParams("params do not match the method schema".into())
+    })
+}
+
+/// The name in serde's message about a field that a type does not have. The name can hold any
+/// character, so it is looked for among those of `value`.
+fn unknown_field(value: &Value, message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    fn longest<'a>(value: &'a Value, rest: &str, found: &mut Option<&'a String>) {
+        match value {
+            Value::Object(o) => {
+                for (k, v) in o {
+                    let after = rest.strip_prefix(k.as_str());
+                    if after.is_some_and(|r| r.starts_with("`, "))
+                        && found.is_none_or(|f| f.len() < k.len())
+                    {
+                        *found = Some(k);
+                    }
+                    longest(v, rest, found);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| longest(v, rest, found)),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    longest(value, rest, &mut found);
+    found.cloned()
 }
 
 /// [`typed`] plus the list-size rules the schema states with min/max/unique items.
 pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, KernelError> {
-    let value: T = typed(object)?;
+    checked_or(object, &mut None)
+}
+
+pub(crate) fn checked_or<T: DeserializeOwned + Limits>(
+    object: Object,
+    unknown: &mut Option<String>,
+) -> Result<T, KernelError> {
+    let value: T = typed_or(object, unknown)?;
     if value.within_limits() {
         Ok(value)
     } else {
@@ -818,51 +864,64 @@ pub fn parse_params_as(
 /// do not match the method schema. `hello` and `auth` belong to [`crate::preauth`] and
 /// are a protocol error here.
 pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelError> {
+    parse_params_or(method, params, &mut None)
+}
+
+/// [`parse_params`] for whoever wrote the params: `unknown` gets the name of a field that the
+/// method does not have, when that is why they are refused. It is as long as it was written,
+/// with every character.
+pub fn parse_params_or(
+    method: Method,
+    params: Object,
+    unknown: &mut Option<String>,
+) -> Result<Params, KernelError> {
     Ok(match method {
         Method::Hello | Method::Auth => {
             return Err(protocol("handshake method after authentication"));
         }
-        Method::Extension(m) => Params::Extension(ExtParams::parse(m, params)?),
-        Method::SwarmCreate => Params::SwarmCreate(Box::new(typed_checked(params)?)),
-        Method::PolicyCommit => Params::PolicyCommit(Box::new(typed_checked(params)?)),
-        Method::PolicyGet => Params::PolicyGet(typed(params)?),
-        Method::SessionBind => Params::SessionBind(typed(params)?),
-        Method::MessageSend => Params::MessageSend(Box::new(typed(params)?)),
-        Method::MessageGet => Params::MessageGet(typed(params)?),
-        Method::MessageList => Params::MessageList(typed_checked(params)?),
-        Method::DriverLease => Params::DriverLease(typed_checked(params)?),
-        Method::DriverReport => Params::DriverReport(typed(params)?),
-        Method::DriverReconcile => Params::DriverReconcile(typed_checked(params)?),
-        Method::DriverOccupancy => Params::DriverOccupancy(typed_checked(params)?),
-        Method::DriverAvailability => Params::DriverAvailability(typed_checked(params)?),
-        Method::DeliveryResolve => Params::DeliveryResolve(typed_checked(params)?),
-        Method::SwarmList => Params::SwarmList(typed_checked(params)?),
-        Method::OperationLookup => Params::OperationLookup(typed(params)?),
-        Method::DriverAttach => Params::DriverAttach(typed(params)?),
-        Method::MemberSpawn => Params::MemberSpawn(Box::new(typed_checked(params)?)),
-        Method::MemberApprove => Params::MemberApprove(typed(params)?),
-        Method::MemberReject => Params::MemberReject(typed(params)?),
-        Method::MemberTerminate => Params::MemberTerminate(typed_checked(params)?),
-        Method::LineageGet => Params::LineageGet(typed(params)?),
-        Method::MemberProposals => Params::MemberProposals(typed_checked(params)?),
-        Method::DriverIntents => Params::DriverIntents(typed_checked(params)?),
-        Method::DriverIntentReport => Params::DriverIntentReport(typed(params)?),
-        Method::IntentResolve => Params::IntentResolve(typed(params)?),
-        Method::IntentList => Params::IntentList(typed_checked(params)?),
-        Method::MemberReset => Params::MemberReset(typed(params)?),
-        Method::MemberRelease => Params::MemberRelease(typed(params)?),
-        Method::DriverDetach => Params::DriverDetach(typed(params)?),
-        Method::SessionEnd => Params::SessionEnd(typed(params)?),
-        Method::SessionOpen => Params::SessionOpen(Box::new(typed_checked(params)?)),
+        Method::Extension(m) => Params::Extension(ExtParams::parse(m, params, unknown)?),
+        Method::SwarmCreate => Params::SwarmCreate(Box::new(checked_or(params, unknown)?)),
+        Method::PolicyCommit => Params::PolicyCommit(Box::new(checked_or(params, unknown)?)),
+        Method::PolicyGet => Params::PolicyGet(typed_or(params, unknown)?),
+        Method::SessionBind => Params::SessionBind(typed_or(params, unknown)?),
+        Method::MessageSend => Params::MessageSend(Box::new(typed_or(params, unknown)?)),
+        Method::MessageGet => Params::MessageGet(typed_or(params, unknown)?),
+        Method::MessageList => Params::MessageList(checked_or(params, unknown)?),
+        Method::DriverLease => Params::DriverLease(checked_or(params, unknown)?),
+        Method::DriverReport => Params::DriverReport(typed_or(params, unknown)?),
+        Method::DriverReconcile => Params::DriverReconcile(checked_or(params, unknown)?),
+        Method::DriverOccupancy => Params::DriverOccupancy(checked_or(params, unknown)?),
+        Method::DriverAvailability => Params::DriverAvailability(checked_or(params, unknown)?),
+        Method::DeliveryResolve => Params::DeliveryResolve(checked_or(params, unknown)?),
+        Method::SwarmList => Params::SwarmList(checked_or(params, unknown)?),
+        Method::OperationLookup => Params::OperationLookup(typed_or(params, unknown)?),
+        Method::DriverAttach => Params::DriverAttach(typed_or(params, unknown)?),
+        Method::MemberSpawn => Params::MemberSpawn(Box::new(checked_or(params, unknown)?)),
+        Method::MemberApprove => Params::MemberApprove(typed_or(params, unknown)?),
+        Method::MemberReject => Params::MemberReject(typed_or(params, unknown)?),
+        Method::MemberTerminate => Params::MemberTerminate(checked_or(params, unknown)?),
+        Method::LineageGet => Params::LineageGet(typed_or(params, unknown)?),
+        Method::MemberProposals => Params::MemberProposals(checked_or(params, unknown)?),
+        Method::DriverIntents => Params::DriverIntents(checked_or(params, unknown)?),
+        Method::DriverIntentReport => Params::DriverIntentReport(typed_or(params, unknown)?),
+        Method::IntentResolve => Params::IntentResolve(typed_or(params, unknown)?),
+        Method::IntentList => Params::IntentList(checked_or(params, unknown)?),
+        Method::MemberReset => Params::MemberReset(typed_or(params, unknown)?),
+        Method::MemberRelease => Params::MemberRelease(typed_or(params, unknown)?),
+        Method::DriverDetach => Params::DriverDetach(typed_or(params, unknown)?),
+        Method::SessionEnd => Params::SessionEnd(typed_or(params, unknown)?),
+        Method::SessionOpen => Params::SessionOpen(Box::new(checked_or(params, unknown)?)),
         Method::SessionCredentialIssue => {
-            Params::SessionCredentialIssue(Box::new(typed_checked(params)?))
+            Params::SessionCredentialIssue(Box::new(checked_or(params, unknown)?))
         }
-        Method::SessionCredentialRevoke => Params::SessionCredentialRevoke(typed_checked(params)?),
-        Method::SessionInfo => Params::SessionInfo(typed(params)?),
-        Method::MessageAck => Params::MessageAck(typed_checked(params)?),
-        Method::MessageInbox => Params::MessageInbox(typed_checked(params)?),
-        Method::CapabilityCheck => Params::CapabilityCheck(typed(params)?),
-        Method::SwarmStatus => Params::SwarmStatus(typed(params)?),
+        Method::SessionCredentialRevoke => {
+            Params::SessionCredentialRevoke(checked_or(params, unknown)?)
+        }
+        Method::SessionInfo => Params::SessionInfo(typed_or(params, unknown)?),
+        Method::MessageAck => Params::MessageAck(checked_or(params, unknown)?),
+        Method::MessageInbox => Params::MessageInbox(checked_or(params, unknown)?),
+        Method::CapabilityCheck => Params::CapabilityCheck(typed_or(params, unknown)?),
+        Method::SwarmStatus => Params::SwarmStatus(typed_or(params, unknown)?),
     })
 }
 

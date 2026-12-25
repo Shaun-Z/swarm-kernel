@@ -29,6 +29,7 @@ pub use ext_paseo::comparison;
 pub use ext_paseo::offline::{
     LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
 };
+pub use ext_paseo::switch::{Imported, OpenNow};
 pub use methods::open::Openable;
 pub use methods::status::{DriverStatus, OwnerStatus, Ownership};
 pub use service::{Service, Store};

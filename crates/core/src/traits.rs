@@ -905,6 +905,9 @@ pub trait ControlStore {
     /// them (§14.9). It reads the whole table, so that no index can hide one; a row that
     /// cannot be read is an error.
     fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError>;
+    /// How many [`Self::open_sessions`] returns, without reading them one by one. A row that
+    /// cannot be read may be counted.
+    fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError>;
     /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
     /// none), ended or not; the earlier session stays readable but is no longer
     /// current.

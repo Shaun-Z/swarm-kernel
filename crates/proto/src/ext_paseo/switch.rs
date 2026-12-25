@@ -231,9 +231,22 @@ pub struct SwarmModeBeginParams {
     pub native_mode: Option<Str<NativeMode>>,
     pub expected_mode_revision: Uint53,
     pub expected_policy_revision: Uint53,
-    pub expected_lineage_revision: Uint53,
+    /// With `to: kernel` only. Members and drivers change it on a `kernel` Swarm, so an
+    /// approved switch to `native` that named it would end with the next spawn.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_lineage_revision: Option<Uint53>,
     pub expected_placement_revision: Uint53,
-    pub expected_driver_epoch: Uint53,
+    /// With `to: kernel` only, for the same reason.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_driver_epoch: Option<Uint53>,
     pub drain_timeout_ms: Uint53,
     pub host: HostWire,
     #[serde(
@@ -308,6 +321,8 @@ impl SwarmModeBeginParams {
     /// The `to: kernel` fields, all present (the schema's conditional).
     pub fn kernel_fields(&self) -> Option<KernelBegin<'_>> {
         Some(KernelBegin {
+            lineage_revision: self.expected_lineage_revision?.get(),
+            driver_epoch: self.expected_driver_epoch?.get(),
             manifest_digest: self.manifest_digest.as_ref()?,
             manifest_count: self.manifest_count?.get(),
             placement: self.placement.as_ref()?,
@@ -321,7 +336,9 @@ impl SwarmModeBeginParams {
     }
 
     fn has_kernel_field(&self) -> bool {
-        self.manifest_digest.is_some()
+        self.expected_lineage_revision.is_some()
+            || self.expected_driver_epoch.is_some()
+            || self.manifest_digest.is_some()
             || self.manifest_count.is_some()
             || self.placement.is_some()
             || self.import.is_some()
@@ -336,6 +353,8 @@ impl SwarmModeBeginParams {
 /// The `to: kernel` fields of `paseo.swarm.mode.begin`.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelBegin<'a> {
+    pub lineage_revision: u64,
+    pub driver_epoch: u64,
     pub manifest_digest: &'a Digest,
     pub manifest_count: u64,
     pub placement: &'a PlacementWire,

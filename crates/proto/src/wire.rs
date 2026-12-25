@@ -376,11 +376,26 @@ pub struct ExtensionGrantWire {
 /// One grant (`policy.json` `grant`, `grant_v0_4`): a core capability, or an
 /// extension capability. A name without `:` that is not a core capability matches
 /// neither and is refused.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum GrantWire {
     Core(CoreGrantWire),
     Extension(ExtensionGrantWire),
+}
+
+/// The name says which of the two it is, so that the refusal of an entry can say why.
+impl<'de> Deserialize<'de> for GrantWire {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let grant = serde_json::Value::deserialize(d)?;
+        let name = grant.get("capability").and_then(serde_json::Value::as_str);
+        if name.is_some_and(|n| n.contains(':')) {
+            serde_json::from_value(grant).map(GrantWire::Extension)
+        } else {
+            serde_json::from_value(grant).map(GrantWire::Core)
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 impl GrantWire {

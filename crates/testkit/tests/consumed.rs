@@ -323,8 +323,8 @@ mod tests {
     fn switch<S: FixtureStore>() {
         let p = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 600_000,
+            "expected_placement_revision": 0,
+            "drain_timeout_ms": 600_000,
             "host": {"control_revision": 7, "worker_ref": "w",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(&["queued", "queued"]);

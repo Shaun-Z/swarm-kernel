@@ -439,6 +439,12 @@ mod tests {
             p.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             self.ext("paseo.swarm.mode.begin", &p)["transition_id"].clone()
         }
 

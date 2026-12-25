@@ -18,7 +18,7 @@ mod tests {
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{OfflineRequest, Service};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -374,6 +374,12 @@ mod tests {
                 "expected_driver_epoch": now["record"]["driver_epoch"]});
             let more = more.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(more);
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             p
         }
 
@@ -1253,8 +1259,8 @@ mod tests {
         );
     }
 
-    /// `bob` was removed while the Swarm was `native`, which ends no session, so neither the
-    /// policy nor the lineage names him. His row names no Swarm either: only the switch can
+    /// `bob` was removed while the Swarm was `native`, and an older kernel left his session
+    /// open, so neither the policy nor the lineage names him. His row names no Swarm either: only the switch can
     /// still end his session, and it stops (D7, #882). After the repair the same request ends
     /// it, and it stays over when the name comes back. `damaged: false` is the sound control.
     #[test]
@@ -1274,6 +1280,9 @@ mod tests {
                     let old = w.latest("bob");
                     assert_eq!(old["session_id"], BOB);
                     w.commit(&[], "bob", None).unwrap();
+                    let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                        WHERE session_id = ?1 AND end_reason = 'terminated'";
+                    assert_eq!(w.db().execute(open, [BOB]).unwrap(), 1);
                     let mut p = w.before_take_over(&[], &[LEAD_BACK]);
                     let set = |w: &World, to: &str| {
                         let sql = "UPDATE sessions SET swarm_id = ?1 WHERE session_id = ?2";
@@ -1374,6 +1383,35 @@ mod tests {
                 assert_eq!(w.rows(&over), ["authority_changed"], "{case}");
             }
         }
+    }
+
+    /// The switch to `kernel` takes every launch of its Swarm with it, also one that names
+    /// nobody or cannot be read, and none of another Swarm. A write that fails keeps them all.
+    #[test]
+    fn a_switch_takes_the_launches_of_its_swarm_and_no_other() {
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        let (mut w, p) = World::before(Change::Kernel);
+        let add = "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+            prompt_digest, binding_kind) VALUES (?1, ?2, 0, ?3, ?3, 'paseo')";
+        for (swarm, member, digest) in [
+            (SWARM, "bob", vec![7_u8; 32]),
+            (SWARM, "?", vec![7; 32]),
+            (SWARM, "lead", vec![1]),
+            (OTHER, "bob", vec![7; 32]),
+        ] {
+            let row = rusqlite::params![swarm, member, digest];
+            assert_eq!(w.db().execute(add, row).unwrap(), 1);
+        }
+        let left = "SELECT swarm_id || ' ' || member_id FROM member_launch ORDER BY 1";
+        let all = w.rows(left);
+        assert!(all.len() >= 4, "{all:?}");
+        for point in points::SWITCH_WRITE_POINTS {
+            w.h.faults.arm(point, 1);
+            w.finish(Change::Kernel, &p).unwrap_err();
+            assert_eq!(w.rows(left), all, "{point}");
+        }
+        w.finish(Change::Kernel, &p).unwrap();
+        assert_eq!(w.rows(left), [format!("{OTHER} bob")]);
     }
 
     /// A session that is over cannot act again: its row stops no switch, whatever it names.

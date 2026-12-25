@@ -277,9 +277,9 @@ mod tests {
                 "paseo.swarm.mode.begin",
                 &json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
                     "native_mode": "off", "expected_mode_revision": n.mode,
-                    "expected_policy_revision": n.policy, "expected_lineage_revision": n.lineage,
+                    "expected_policy_revision": n.policy,
                     "expected_placement_revision": n.placement,
-                    "expected_driver_epoch": n.driver_epoch, "drain_timeout_ms": DRAIN,
+                    "drain_timeout_ms": DRAIN,
                     "host": {"control_revision": 7, "worker_ref": "worker-1",
                         "barrier": {"closed_at_ms": closed_at, "workers_quiesced": true}}}),
             );

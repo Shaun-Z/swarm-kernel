@@ -55,15 +55,15 @@ mod tests {
     fn begin(authority: &str) -> Value {
         let mut p = json!({"swarm_id": SWARM, "operation_id": "op-begin",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 0, "drain_timeout_ms": DRAIN,
+            "expected_placement_revision": 0, "drain_timeout_ms": DRAIN,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let more = if authority == "kernel" {
             json!({"to": "native", "native_mode": "off"})
         } else {
             let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
-            json!({"to": "kernel", "manifest_digest":
+            json!({"to": "kernel", "expected_lineage_revision": 0, "expected_driver_epoch": 0,
+                "manifest_digest":
                     manifest_digest(std::iter::empty()).unwrap().as_str(),
                 "manifest_count": 0,
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
@@ -954,6 +954,11 @@ mod tests {
                 "expected_driver_epoch": r.driver_epoch});
             let fields = params.as_object_mut().unwrap();
             fields.extend(now.as_object().unwrap().clone());
+            if fields.get("to") == Some(&json!("native")) {
+                // Members and drivers change both, so the request does not name them.
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             let issued = self.h.clock.wall();
             let operation: OperationId = fields["operation_id"].as_str().unwrap().parse().unwrap();
             let grant = Grant {

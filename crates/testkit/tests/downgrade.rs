@@ -159,12 +159,12 @@ mod tests {
             .to_owned()
     }
 
-    /// `paseo.swarm.mode.begin` toward `native` at driver epoch 1 (after `attach`).
-    fn begin_params(op: &str, lineage_revision: u64) -> Value {
+    /// `paseo.swarm.mode.begin` toward `native`.
+    fn begin_params(op: &str) -> Value {
         json!({"swarm_id": SWARM, "operation_id": op, "to": "native", "native_mode": "off",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": lineage_revision, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": DRAIN_MS,
+            "expected_placement_revision": 0,
+            "drain_timeout_ms": DRAIN_MS,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }
@@ -226,7 +226,7 @@ mod tests {
     /// #1424 Q6).
     #[test]
     fn begin_freezes_and_commit_after_deadline_settles() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let digest = manifest_of(&[
@@ -287,7 +287,7 @@ mod tests {
     /// frozen state as `before`.
     #[test]
     fn drained_manifest_commits_before_the_deadline() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         run(
@@ -321,7 +321,7 @@ mod tests {
     /// for a non-manifest intent is `transition_in_progress`.
     #[test]
     fn terminate_during_the_drain_is_settled_at_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
@@ -361,7 +361,7 @@ mod tests {
     /// (ruling #1434).
     #[test]
     fn stop_all_during_the_drain_then_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"});
@@ -398,7 +398,7 @@ mod tests {
     /// open (ruling #1434).
     #[test]
     fn a_changed_policy_digest_refuses_the_commit() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         run(
@@ -429,7 +429,7 @@ mod tests {
     /// `already_consumed`, and a wrong digest is `digest_differs`.
     #[test]
     fn handback_reads_and_single_use_consume() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["messages"]
             .as_array_mut()
@@ -497,7 +497,7 @@ mod tests {
     /// frozen items are untouched.
     #[test]
     fn abort_reopens_admission() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         let send = |name: &str, key: &str| {
@@ -544,7 +544,7 @@ mod tests {
             "store.switch.after_rows",
             "store.switch.commit",
         ] {
-            let b = begin_params("op-b", 0);
+            let b = begin_params("op-b");
             let mut f = fixture();
             grant(&mut f, &b);
             let mut faulty = commit("c_fault", "op-c");
@@ -676,7 +676,7 @@ mod tests {
     /// toward `native` with `invalid_params`; nothing is frozen (Lead ruling #1438).
     #[test]
     fn begin_to_native_refuses_an_over_cap_lineage_row() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["lineage"][1]["grants"] = grants(80);
         grant(&mut f, &b);
@@ -715,7 +715,7 @@ mod tests {
             Some("cancelled"),
         ] {
             let refused = reference == Some("pending");
-            let b = begin_params("op-b", 1);
+            let b = begin_params("op-b");
             let mut f = with_lineage(fixture());
             f["lineage"]
                 .as_array_mut()
@@ -756,7 +756,7 @@ mod tests {
     /// from another part is `invalid_params`.
     #[test]
     fn handback_lineage_pages_within_the_minimum_frame() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["config"] = json!({"max_frame": 16_384});
         let member = |id: &str| {
@@ -817,7 +817,7 @@ mod tests {
     /// the other parts stay readable.
     #[test]
     fn a_policy_above_a_lowered_frame_answers_internal() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["policy"]["roles"]
             .as_array_mut()
@@ -853,7 +853,7 @@ mod tests {
     /// BUG_REPORT #1463). A queued one beside it is still abandoned.
     #[test]
     fn an_uncertain_delivery_stays_uncertain_at_commit() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["deliveries"][0]["state"] = json!("uncertain");
         f["deliveries"][0]["outcome_unknown"] = json!(true);
@@ -900,7 +900,7 @@ mod tests {
     /// (SPEC §14.9; verifier REPORT #1465 coverage gap).
     #[test]
     fn session_bind_of_a_non_manifest_intent_is_refused_during_the_drain() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
@@ -937,7 +937,7 @@ mod tests {
     /// that fails (Lead audit request #1474).
     #[test]
     fn an_uncertain_intent_stays_uncertain_at_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["intents"][0]["state"] = json!("uncertain");
         f["intents"][0]["outcome_unknown"] = json!(true);
@@ -1016,7 +1016,7 @@ mod tests {
     /// dispatching exempt `rebind` of a live member, which the termination converts
     /// too: 2,816.
     fn seeded_at_the_intents_cap(beyond: bool) -> (Value, Value) {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = fixture();
         let mut lineage = Vec::new();
         let mut intents = Vec::new();
@@ -1196,7 +1196,7 @@ mod tests {
             ));
         }
         // 256 spawns and 256 binds each raise the lineage revision.
-        let b = begin_params("op-b", 512);
+        let b = begin_params("op-b");
         grant(&mut f, &b);
         let stop = stop_all_grant(&mut f);
         steps.extend([
@@ -1229,7 +1229,7 @@ mod tests {
     #[test]
     fn handback_lineage_reaches_its_bound_and_begin_refuses_beyond() {
         let fixture_with = |open: usize| {
-            let b = begin_params("op-b", 1);
+            let b = begin_params("op-b");
             let mut f = fixture();
             let mut lineage = Vec::new();
             let mut intents = Vec::new();
@@ -1296,7 +1296,7 @@ mod tests {
     #[test]
     fn the_native_manifest_reaches_its_bound_and_begin_refuses_beyond() {
         let fixture_with = |deliveries: u64| {
-            let b = begin_params("op-b", 0);
+            let b = begin_params("op-b");
             let mut f = fixture();
             let mut messages = Vec::new();
             let mut list = Vec::new();
@@ -1425,7 +1425,7 @@ mod tests {
     }
 
     fn reads_stay_bounded(open: bool) {
-        let b = begin_params("op-b", 2);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let lineage = f["lineage"].as_array_mut().unwrap();
@@ -1615,7 +1615,7 @@ mod tests {
     /// Commits a downgrade of `f` (lineage revision 1) and returns the harness, the
     /// `paseo.swarm.handback.get` params without `part`, and `handback_digest`.
     fn committed<S: FixtureStore>(mut f: Value) -> (Harness<S>, Value, String) {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         grant(&mut f, &b);
         let mut h = authority_harness::<S>(&f).unwrap();
         let attach = attach();
@@ -2102,7 +2102,7 @@ mod tests {
     /// item 5).
     #[test]
     fn offline_downgrade_aborts_an_open_drain() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
@@ -2216,7 +2216,7 @@ mod tests {
     /// returns that consumption.
     #[test]
     fn online_record_through_the_receipt_commands() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let cli = |name: &str, op: &str, consumer: &str| {

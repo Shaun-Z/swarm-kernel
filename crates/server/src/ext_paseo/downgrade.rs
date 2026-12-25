@@ -239,6 +239,50 @@ pub(super) struct Settled {
 }
 
 impl<S: Store> Service<S> {
+    /// The open deliveries and intents of `swarm`, when a hand-back can hold them and the
+    /// lineage.
+    /// Also the number of live generated members.
+    pub(super) fn open_rows_of(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<(Vec<DeliveryRecord>, Vec<Intent>, usize), KernelError> {
+        // Lineage rows above the grants cap exist only in unreleased stores; the
+        // hand-back could not page them (Lead ruling #1438).
+        // Checked on the live rows and on the terminated generations the open intents
+        // name: exactly the rows a hand-back can carry (P3-10b3: no history scan).
+        let open_intent_rows = self.store.open_intents(swarm)?;
+        let live = self.store.live_lineage(swarm)?;
+        let live_lineage = live.len();
+        let lineage = self.handback_lineage(swarm, live, &open_intent_rows)?;
+        for m in &lineage {
+            if m.grants_json
+                .as_ref()
+                .is_some_and(|g| g.len() > MAX_LINEAGE_GRANTS_BYTES)
+            {
+                return Err(KernelError::InvalidParams(format!(
+                    "lineage member {} generation {} has grants above {MAX_LINEAGE_GRANTS_BYTES} \
+                     bytes; it cannot be handed back",
+                    m.member_id, m.generation
+                )));
+            }
+        }
+        let open_deliveries = self.store.deliveries_in(swarm, &OPEN_DELIVERY)?;
+        let open_intents = open_intent_rows.len();
+        // Unreachable by construction (the derivation next to `MAX_HANDBACK_INTENTS`);
+        // refused explicitly, with the counts, before anything is frozen.
+        if open_deliveries.len() > MAX_HANDBACK_DELIVERIES
+            || open_intents.saturating_add(live_lineage) > MAX_OPEN_INTENTS
+        {
+            return Err(KernelError::InvalidParams(format!(
+                "the Swarm has {} open deliveries (at most {MAX_HANDBACK_DELIVERIES}) and \
+                 {open_intents} open intents with {live_lineage} live lineage members (together \
+                 at most {MAX_OPEN_INTENTS}); a hand-back cannot hold them",
+                open_deliveries.len()
+            )));
+        }
+        Ok((open_deliveries, open_intent_rows, live_lineage))
+    }
+
     /// `paseo.swarm.mode.begin` with `to: native` (SPEC §14.9), after the shared checks:
     /// freezes the manifest and opens the `draining_out` transition.
     #[allow(clippy::too_many_arguments)]
@@ -262,42 +306,11 @@ impl<S: Store> Service<S> {
             .store
             .policy(&swarm)?
             .ok_or_else(|| self.missing("policy"))?;
-        // Lineage rows above the grants cap exist only in unreleased stores; the
-        // hand-back could not page them (Lead ruling #1438).
-        // Checked on the live rows and on the terminated generations the open intents
-        // name: exactly the rows a hand-back can carry (P3-10b3: no history scan).
-        let open_intent_rows = self.store.open_intents(&swarm)?;
-        let live = self.store.live_lineage(&swarm)?;
-        let live_lineage = live.len();
-        let lineage = self.handback_lineage(&swarm, live, &open_intent_rows)?;
-        for m in &lineage {
-            if m.grants_json
-                .as_ref()
-                .is_some_and(|g| g.len() > MAX_LINEAGE_GRANTS_BYTES)
-            {
-                return Err(KernelError::InvalidParams(format!(
-                    "lineage member {} generation {} has grants above {MAX_LINEAGE_GRANTS_BYTES} \
-                     bytes; it cannot be handed back",
-                    m.member_id, m.generation
-                )));
-            }
-        }
+        let (open_deliveries, open_intent_rows, generated) = self.open_rows_of(&swarm)?;
+        let (messages, intents) = (open_deliveries.len(), open_intent_rows.len());
+        let sessions = self.store.count_open_sessions(&swarm)?;
         // The frozen manifest: every non-terminal delivery and intent, with its state.
         let mut manifest: Vec<ManifestItem> = Vec::new();
-        let open_deliveries = self.store.deliveries_in(&swarm, &OPEN_DELIVERY)?;
-        let open_intents = open_intent_rows.len();
-        // Unreachable by construction (the derivation next to `MAX_HANDBACK_INTENTS`);
-        // refused explicitly, with the counts, before anything is frozen.
-        if open_deliveries.len() > MAX_HANDBACK_DELIVERIES
-            || open_intents.saturating_add(live_lineage) > MAX_OPEN_INTENTS
-        {
-            return Err(KernelError::InvalidParams(format!(
-                "the Swarm has {} open deliveries (at most {MAX_HANDBACK_DELIVERIES}) and \
-                 {open_intents} open intents with {live_lineage} live lineage members (together \
-                 at most {MAX_OPEN_INTENTS}); a hand-back cannot hold them",
-                open_deliveries.len()
-            )));
-        }
         for d in open_deliveries {
             manifest.push(ManifestItem {
                 item_ref: d.delivery_id.to_string(),
@@ -348,8 +361,13 @@ impl<S: Store> Service<S> {
             .checked_add(p.drain_timeout_ms.get())
             .ok_or(KernelError::Internal)?;
         let auth = self.auth;
+        // The two values that the request may not name are kept with it as they are now: the
+        // hand-back record reports them, and a start compares them with the switch.
+        let mut begun = p.clone();
+        begun.expected_lineage_revision = Some(uint(revisions.lineage)?);
+        begun.expected_driver_epoch = Some(uint(record.driver_epoch)?);
         let begin_params = swarm_kernel_proto::canonical::to_vec(
-            &serde_json::to_value(p).map_err(|_| KernelError::Internal)?,
+            &serde_json::to_value(&begun).map_err(|_| KernelError::Internal)?,
         )
         .map_err(|_| KernelError::Internal)?;
         let detail = TransitionDetail {
@@ -387,7 +405,9 @@ impl<S: Store> Service<S> {
                 "transition {transition_id} to native native_mode {native_mode} by {operator} \
                  auth_method {} grant {} mode_revision {} policy_revision {} \
                  lineage_revision {} placement_revision {} driver_epoch {} manifest {} \
-                 count {count} superseded {superseded} control_revision {} worker {} \
+                 count {count} messages {messages} intents {intents} generated {generated} \
+                 sessions {sessions} \
+                 superseded {superseded} control_revision {} worker {} \
                  closed_at {} quiesced {}",
                 auth.map_or("-", |a| a.method.as_str()),
                 auth.and_then(|a| a.grant)
@@ -614,7 +634,10 @@ impl<S: Store> Service<S> {
             "policy",
             serde_json::from_slice(&policy_record.policy),
         )?;
-        let begin_epoch = begin.expected_driver_epoch.get();
+        let begin_epoch = begin
+            .expected_driver_epoch
+            .ok_or_else(|| self.damaged(&swarm, "transition"))?
+            .get();
         let counter = OwnCounter::keep(self.config.node_id, self.own_seq(&swarm)?);
         let header = HandbackHeaderWire {
             handback_id: Str(handback_id),

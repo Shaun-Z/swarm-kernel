@@ -1573,7 +1573,6 @@ impl<S: Store> Service<S> {
             });
         }
         let session = sessions.get(&e.member_id.0);
-        let named = e.binding_kind.as_ref().map(|k| k.0.clone());
         match e.action {
             // Every create and reset waits for the publication (and the Workspace).
             PlanAction::Create | PlanAction::Reset => {
@@ -1582,19 +1581,10 @@ impl<S: Store> Service<S> {
             }
             PlanAction::Archive => spec.binding = session.map(|s| s.binding.clone()),
         }
-        // The kind of the new session (SPEC §15.8, Lead #201): the entry's; absent,
-        // a `reset` keeps the expected session's kind and a `create` is 0.3 input. A
-        // reset naming another kind is the gated kind change.
-        spec.binding_kind = match e.action {
-            PlanAction::Create => Some(named.unwrap_or_else(kind_from_0_3_input)),
-            PlanAction::Reset => match named {
-                Some(k) => Some(k),
-                None => session
-                    .map(|s| self.decoded(&swarm, "session", session_kind(s)))
-                    .transpose()?,
-            },
-            PlanAction::Archive => None,
-        };
+        spec.binding_kind = planned_kind(e, session)
+            .transpose()
+            .map(|k| self.decoded(&swarm, "session", k))
+            .transpose()?;
         if e.action != PlanAction::Create {
             spec.expected_session = session.map(pin);
         }
@@ -1707,6 +1697,22 @@ pub(crate) fn effect_domain(i: &Intent) -> Option<EffectDomain> {
                 kind: intent_kind(i),
             })
     })
+}
+
+/// The kind of the session that a plan entry asks for (SPEC §15.8, Lead #201), where `session`
+/// is the current one of its member: the kind of the entry. Without it a `reset` keeps that of
+/// the session, and a `create` is 0.3 input. A `reset` that names another kind is the gated
+/// kind change. An `archive` starts nothing.
+pub(crate) fn planned_kind(
+    e: &PlanEntryWire,
+    session: Option<&SessionRecord>,
+) -> Result<Option<BindingKind>, Unreadable> {
+    match (e.action, &e.binding_kind) {
+        (PlanAction::Archive, _) => Ok(None),
+        (_, Some(k)) => Ok(Some(k.0.clone())),
+        (PlanAction::Create, None) => Ok(Some(kind_from_0_3_input())),
+        (PlanAction::Reset, None) => session.map(session_kind).transpose(),
+    }
 }
 
 /// The kind of a stored session's binding.

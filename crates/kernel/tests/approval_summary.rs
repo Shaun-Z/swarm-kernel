@@ -6,6 +6,8 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel::{operator, summary};
     use swarm_kernel_core::traits::{ControlStore as _, PolicyRecord};
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
+    use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -195,6 +197,8 @@ mod tests {
             id
         });
         let refs = json!({"project_ref": "p", "workspace_ref": "w"});
+        let no_items = manifest_digest(std::iter::empty()).unwrap();
+        let wire: PolicyWire = serde_json::from_value(committed()).unwrap();
         let ceiling = json!([{"capability": "web.fetch", "scope": ["a.example", "b.example"]}]);
         let mut create = commit()["policy"].clone();
         create["members"][0]["pool"] = json!("fast");
@@ -244,13 +248,13 @@ mod tests {
             (
                 "paseo.swarm.mode.begin",
                 json!({"swarm_id": NATIVE, "operation_id": "o", "to": "kernel",
-                "expected_mode_revision": 0, "expected_policy_revision": 0,
+                "expected_mode_revision": 0, "expected_policy_revision": 1,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
                 "expected_driver_epoch": 0, "drain_timeout_ms": 5_000, "manifest_count": 0,
                 "host": {"control_revision": 1, "worker_ref": "wk", "barrier": {
                     "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}},
-                "manifest_digest": digest("21"), "placement": refs, "import": [],
-                "parentless_generated": [], "resulting_policy_digest": digest("22"),
+                "manifest_digest": no_items.as_str(), "placement": refs, "import": [],
+                "parentless_generated": [], "resulting_policy_digest": wire.digest().unwrap().as_str(),
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 3}),
             ),
             (
@@ -365,19 +369,10 @@ mod tests {
         for (method, p) in &requests {
             let base = text(&h, method, p).unwrap_or_else(|e| panic!("{method}: {e}"));
             assert!(!base.contains("bytes of JSON"), "{base}");
-            assert_eq!(
-                base.contains("NOT SHOWN"),
-                *method == "paseo.swarm.mode.begin"
-            );
+            assert!(!base.contains("NOT SHOWN"), "{base}");
             let mut all = Vec::new();
             places(p, "", &mut all);
-            // The text says itself that it does not show the entries of these (#944).
-            let hidden =
-                |at: &str| *method == "paseo.swarm.mode.begin" && at.starts_with("/drivers/");
-            for at in all
-                .iter()
-                .filter(|at| *at != "/operation_id" && !hidden(at))
-            {
+            for at in all.iter().filter(|at| *at != "/operation_id") {
                 for (what, q) in others(p, at) {
                     match text(&h, method, &q) {
                         Ok(t) if told(&t) == told(&base) => {
@@ -390,6 +385,204 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "{silent:#?}");
+    }
+
+    /// A field that no operation has is refused before anybody is asked for a passphrase, in
+    /// every object of every request, and the refusal names it, so that nothing in the name
+    /// acts on the terminal.
+    #[test]
+    fn a_field_that_nobody_knows_is_refused_by_name() {
+        let mut h = world();
+        let long = "n".repeat(10_000);
+        let names = [
+            ("odd", "\"odd\"".to_owned()),
+            ("", "\"\"".to_owned()),
+            (
+                "a`, expected `b\u{1b}[2J\r\nswarm: other \u{202e}\u{2066}",
+                "\"a`, expected `b\\u001b[2J\\r\\nswarm: other \\u{202e}\\u{2066}\"".to_owned(),
+            ),
+            (
+                &long,
+                format!("\"{}\" and 9936 more characters", "n".repeat(64)),
+            ),
+        ];
+        let mut tried = 0;
+        for (method, p) in requests(&mut h) {
+            let mut all = vec![String::new()];
+            places(&p, "", &mut all);
+            for at in all.iter().filter(|at| p.pointer(at).unwrap().is_object()) {
+                // The names in `pools` are those of the pools.
+                if at.ends_with("/pools") {
+                    continue;
+                }
+                for (name, told) in &names {
+                    let mut q = p.clone();
+                    q.pointer_mut(at).unwrap()[*name] = json!(1);
+                    let e = request(method, &q).err();
+                    let want = format!("request file: params: unknown field {told}");
+                    assert_eq!(e.as_ref(), Some(&want), "{method} {at}");
+                }
+                tried += 1;
+            }
+        }
+        assert!(tried > 30, "{tried}");
+    }
+
+    /// The kind that the text gives for a plan entry which names none is the one of the intent
+    /// that the commit writes, whatever the drivers serve, or the commit refuses.
+    #[test]
+    fn the_kind_of_a_plan_entry_is_the_one_that_the_commit_takes() {
+        const OTHER: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["lifecycle"]})
+        };
+        let policy = json!({"format": 2, "roles": [{"role_id": "r"}],
+            "members": [member("lead", "r"), member("bob", "r"), member("carol", "r")],
+            "concurrency": {"pools": {}, "expiry_minutes": 30}});
+        // `bob` was launched as `paseo`, and works in a session of another kind.
+        let world = |attached: &[(&str, &[&str])]| -> Harness<SqliteStore> {
+            let mut h: Harness<SqliteStore> = authority_harness(&json!({
+                "clock": {"now_utc_ms": NOW}, "policy": policy,
+                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                        "capabilities": ["ext.paseo"]},
+                    "one": driver(DRV), "two": driver(OTHER)},
+                "authority": {SWARM: {"origin": "created", "created_title": "T",
+                    "authority": "kernel", "native_mode": "off", "created_placement": "w"}},
+                "sessions": [
+                    {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
+                    {"session_id": KID, "member_id": "bob", "driver_id": DRV, "epoch": 4,
+                        "binding": {"kind": "acme.chat", "handle": "h"}}],
+                "launches": [{"member_id": "bob", "launch_digest": digest("bb"),
+                    "prompt_digest": digest("cc"), "binding_kind": "paseo"}]}))
+            .unwrap();
+            for (n, (who, kinds)) in attached.iter().enumerate() {
+                attach(&mut h, who, 10 + n as u64, kinds);
+            }
+            h
+        };
+        fn attach(h: &mut Harness<SqliteStore>, who: &str, at: u64, kinds: &[&str]) {
+            let c = h.caller(who).unwrap().on(ConnectionId(at));
+            let p = json!({"swarm_id": SWARM, "worker_generation": at, "binding_kinds": kinds,
+                "operation_id": format!("attach-{at}")});
+            let r = h.call_at(&c, "0.4".parse().unwrap(), "driver.attach", &p);
+            assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
+        }
+        let entry = |action: &str, member: &str, session: Value| {
+            let mut e = json!({"action": action, "member_id": member, "replay_key": "rk"});
+            if action != "archive" {
+                e["launch_digest"] = digest("11").into();
+                e["prompt_digest"] = digest("12").into();
+            }
+            if !session.is_null() {
+                e["expected_session"] = session;
+            }
+            e
+        };
+        let pin = |id: &str, epoch: u64| json!({"session_id": id, "epoch": epoch});
+        let none: &[(&str, &[&str])] = &[];
+        let drivers: [&[(&str, &[&str])]; 5] = [
+            none,
+            &[("one", &["paseo"])],
+            &[("one", &["acme.chat"])],
+            &[("one", &["acme.chat", "paseo", "acme.other"])],
+            &[("one", &["paseo"]), ("two", &["acme.chat"])],
+        ];
+        let mut done = 0;
+        for attached in drivers {
+            for (action, who, session, shown) in [
+                (
+                    "create",
+                    "carol",
+                    Value::Null,
+                    Some("paseo\" (absent: default)"),
+                ),
+                (
+                    "reset",
+                    "lead",
+                    pin(LEAD, 1),
+                    Some("paseo\" (absent: that of the session)"),
+                ),
+                (
+                    "reset",
+                    "bob",
+                    pin(KID, 4),
+                    Some("acme.chat\" (absent: that of the session)"),
+                ),
+                ("reset", "bob", pin(KID, 3), None),
+                ("reset", "bob", pin(LEAD, 4), None),
+                ("reset", "carol", pin(KID, 4), None),
+                ("archive", "bob", pin(KID, 4), None),
+            ] {
+                // The drivers that serve the Swarm may change after the approval.
+                for later in [false, true] {
+                    let mut h = world(attached);
+                    let p = json!({"swarm_id": SWARM, "expected_revision": 1,
+                        "digest": digest("dd"), "operation_id": "o", "policy": policy,
+                        "plan": [entry(action, who, session.clone())]});
+                    let told = text(&h, "policy.commit", &p).unwrap();
+                    let line = told
+                        .lines()
+                        .find(|l| l.contains("replay_key \"rk\""))
+                        .unwrap();
+                    match shown {
+                        Some(k) => assert!(line.contains(&format!("binding_kind \"{k}")), "{line}"),
+                        None if action == "reset" => assert!(
+                            line.contains(
+                                "binding_kind (absent, and the session is not the current one)"
+                            ),
+                            "{line}"
+                        ),
+                        None => assert!(!line.contains("binding_kind"), "{line}"),
+                    }
+                    h.approve("operator", "policy.commit", &p).unwrap();
+                    if later {
+                        attach(&mut h, "two", 20, &["acme.late", "paseo"]);
+                    }
+                    let c = h.caller("operator").unwrap().on(ConnectionId(1));
+                    let r = h.call_at(&c, "0.4".parse().unwrap(), "policy.commit", &p);
+                    let raw = String::from_utf8_lossy(&r.raw);
+                    let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
+                    let db = rusqlite::Connection::open(db).unwrap();
+                    let mut q = db.prepare("SELECT binding_kind FROM intents").unwrap();
+                    let kinds: Vec<Option<String>> = q
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect();
+                    if let Some(k) = shown {
+                        assert!(r.ok().is_some(), "{action} {who}: {raw}");
+                        let kind = kinds[0].as_deref().unwrap();
+                        assert!(k.starts_with(&format!("{kind}\"")), "{k}: {kinds:?}");
+                        done += 1;
+                    } else if action == "reset" {
+                        assert!(r.ok().is_none(), "{action} {who}: {raw}");
+                        assert!(kinds.is_empty(), "{kinds:?}");
+                    } else {
+                        assert!(r.ok().is_some(), "{action} {who}: {raw}");
+                    }
+                }
+            }
+        }
+        assert_eq!(done, 30);
+        // Another session after the approval: the commit refuses.
+        let mut h = world(&[("one", &["paseo", "acme.chat"])]);
+        let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+            "operation_id": "o", "policy": policy, "plan": [entry("reset", "bob", pin(KID, 4))]});
+        h.approve("operator", "policy.commit", &p).unwrap();
+        let open = json!({"swarm_id": SWARM, "member_id": "bob",
+            "expected_session": pin(KID, 4), "operation_id": "o-2"});
+        h.approve("operator", "session.open", &open).unwrap();
+        let c = h.caller("operator").unwrap().on(ConnectionId(1));
+        let r = h.call_at(&c, "0.4".parse().unwrap(), "session.open", &open);
+        assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
+        let r = h.call_at(&c, "0.4".parse().unwrap(), "policy.commit", &p);
+        assert!(r.ok().is_none(), "{}", String::from_utf8_lossy(&r.raw));
+        let told = text(&h, "policy.commit", &p).unwrap();
+        assert!(
+            told.contains("the session is not the current one"),
+            "{told}"
+        );
     }
 
     /// The whole text of a commit in which every part changes.
@@ -563,7 +756,8 @@ mod tests {
         assert!(raw.contains("member_busy"), "{raw}");
     }
 
-    /// On a `native` Swarm a removal ends no session: a member that comes back may be running.
+    /// An older kernel ended no session when a member of a `native` Swarm was removed: a member
+    /// that comes back may be running.
     #[test]
     fn a_member_that_comes_back_is_shown_with_its_session() {
         // A `native` Swarm takes only the old format from a 0.3 connection.
@@ -590,6 +784,13 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "expected_revision": n + 1, "digest": digest("dd"),
                 "operation_id": format!("o-{n}"), "policy": without(gone)});
             shown.push_str(&then_ended(&mut h, "policy.commit", &p, "-").0);
+            if gone == "bob" {
+                let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
+                let db = rusqlite::Connection::open(db).unwrap();
+                let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                    WHERE member = 'bob' AND end_reason = 'terminated'";
+                assert_eq!(db.execute(open, []).unwrap(), 1);
+            }
         }
         let had = "had this name before and keeps its history; open mail: 0\n";
         let kept = format!(

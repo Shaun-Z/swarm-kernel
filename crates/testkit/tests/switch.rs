@@ -197,8 +197,8 @@ mod tests {
         digest["resulting_policy_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
         let mut native = json!({"swarm_id": SWARM, "operation_id": "op-native", "to": "native",
             "native_mode": "off", "expected_mode_revision": 0, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 0, "drain_timeout_ms": 60_000,
+            "expected_placement_revision": 0,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": 1, "workers_quiesced": true}}});
         let mut f = fixture();

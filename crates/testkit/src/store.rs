@@ -1296,6 +1296,9 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             {
                 return Err(StoreError::Conflict);
             }
+            if c.change.authority == Authority::Kernel {
+                t.launches.retain(|(swarm, _, _), _| *swarm != w.swarm);
+            }
             commit_lifecycle_in(t, &c.lifecycle)?;
             for session in &c.sessions {
                 if session.swarm != w.swarm {
@@ -1593,6 +1596,16 @@ impl ControlStore for MemoryStore {
         let rows = open_sessions_in(self.read()?, &SessionOwner::Driver(*driver));
         let rows = self.counted(rows).into_iter();
         Ok(rows.map(|s| (s.session_id, s.binding)).collect())
+    }
+
+    fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError> {
+        let t = self.read()?;
+        let current = t.current.values().filter_map(|id| t.sessions.get(id));
+        let open = current.filter(|s| s.swarm == *swarm && s.ended.is_none());
+        let open = open.count();
+        // One row, as the SQLite store.
+        self.counted(vec![()]);
+        Ok(open)
     }
 
     fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {

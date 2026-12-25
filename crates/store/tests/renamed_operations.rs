@@ -106,6 +106,12 @@ mod tests {
                 "drain_timeout_ms": 60_000, "host": host()});
             let more = more.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(more);
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             self.run("paseo.swarm.mode.begin", p)["transition_id"].clone()
         }
 

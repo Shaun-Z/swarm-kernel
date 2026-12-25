@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::OperationId;
 
-use crate::envelope::{Named, Object, typed, typed_checked};
+use crate::envelope::{Named, Object, checked_or, typed_or};
 use crate::ext_paseo::{handback, plan, register, shadow, switch};
 use crate::handshake::{CapabilityName, ClientRole};
 use crate::text::Str;
@@ -132,30 +132,41 @@ pub enum ExtParams {
 
 impl ExtParams {
     /// Parses the params of `method`: `invalid_params` when they do not match its schema.
-    pub fn parse(method: ExtMethod, params: Object) -> Result<Self, KernelError> {
+    /// `unknown` as for [`crate::envelope::parse_params_or`].
+    pub fn parse(
+        method: ExtMethod,
+        params: Object,
+        unknown: &mut Option<String>,
+    ) -> Result<Self, KernelError> {
         Ok(match method {
-            ExtMethod::SwarmRegister => ExtParams::SwarmRegister(typed(params)?),
-            ExtMethod::ShadowWindowOpen => ExtParams::ShadowWindowOpen(bounded(params)?),
-            ExtMethod::ShadowWindowClose => ExtParams::ShadowWindowClose(bounded(params)?),
-            ExtMethod::ShadowWindowDiscard => ExtParams::ShadowWindowDiscard(bounded(params)?),
-            ExtMethod::ShadowSubmit => ExtParams::ShadowSubmit(typed(params)?),
-            ExtMethod::ShadowGap => ExtParams::ShadowGap(bounded(params)?),
-            ExtMethod::ShadowReport => ExtParams::ShadowReport(bounded(params)?),
-            ExtMethod::ShadowWindows => ExtParams::ShadowWindows(bounded(params)?),
-            ExtMethod::ShadowStages => ExtParams::ShadowStages(bounded(params)?),
-            ExtMethod::SwarmModeGet => ExtParams::SwarmModeGet(typed(params)?),
+            ExtMethod::SwarmRegister => ExtParams::SwarmRegister(typed_or(params, unknown)?),
+            ExtMethod::ShadowWindowOpen => ExtParams::ShadowWindowOpen(bounded(params, unknown)?),
+            ExtMethod::ShadowWindowClose => ExtParams::ShadowWindowClose(bounded(params, unknown)?),
+            ExtMethod::ShadowWindowDiscard => {
+                ExtParams::ShadowWindowDiscard(bounded(params, unknown)?)
+            }
+            ExtMethod::ShadowSubmit => ExtParams::ShadowSubmit(typed_or(params, unknown)?),
+            ExtMethod::ShadowGap => ExtParams::ShadowGap(bounded(params, unknown)?),
+            ExtMethod::ShadowReport => ExtParams::ShadowReport(bounded(params, unknown)?),
+            ExtMethod::ShadowWindows => ExtParams::ShadowWindows(bounded(params, unknown)?),
+            ExtMethod::ShadowStages => ExtParams::ShadowStages(bounded(params, unknown)?),
+            ExtMethod::SwarmModeGet => ExtParams::SwarmModeGet(typed_or(params, unknown)?),
             ExtMethod::PlacementChange => {
-                ExtParams::PlacementChange(Box::new(typed_checked(params)?))
+                ExtParams::PlacementChange(Box::new(checked_or(params, unknown)?))
             }
             ExtMethod::SwarmModeBegin => {
-                ExtParams::SwarmModeBegin(Box::new(typed_checked(params)?))
+                ExtParams::SwarmModeBegin(Box::new(checked_or(params, unknown)?))
             }
-            ExtMethod::SwarmModeSettle => ExtParams::SwarmModeSettle(typed_checked(params)?),
-            ExtMethod::SwarmModeCommit => ExtParams::SwarmModeCommit(typed_checked(params)?),
-            ExtMethod::SwarmModeAbort => ExtParams::SwarmModeAbort(typed(params)?),
-            ExtMethod::SwarmHandbackGet => ExtParams::SwarmHandbackGet(typed(params)?),
-            ExtMethod::SwarmHandbackConsume => ExtParams::SwarmHandbackConsume(typed(params)?),
-            ExtMethod::SwarmModeManifest => ExtParams::SwarmModeManifest(typed(params)?),
+            ExtMethod::SwarmModeSettle => ExtParams::SwarmModeSettle(checked_or(params, unknown)?),
+            ExtMethod::SwarmModeCommit => ExtParams::SwarmModeCommit(checked_or(params, unknown)?),
+            ExtMethod::SwarmModeAbort => ExtParams::SwarmModeAbort(typed_or(params, unknown)?),
+            ExtMethod::SwarmHandbackGet => ExtParams::SwarmHandbackGet(typed_or(params, unknown)?),
+            ExtMethod::SwarmHandbackConsume => {
+                ExtParams::SwarmHandbackConsume(typed_or(params, unknown)?)
+            }
+            ExtMethod::SwarmModeManifest => {
+                ExtParams::SwarmModeManifest(typed_or(params, unknown)?)
+            }
         })
     }
 
@@ -202,9 +213,12 @@ impl ExtParams {
     }
 }
 
-/// [`typed`] plus the shadow schema's list and range rules.
-fn bounded<T: DeserializeOwned + shadow::Bounded>(object: Object) -> Result<T, KernelError> {
-    let value: T = typed(object)?;
+/// [`typed_or`] plus the shadow schema's list and range rules.
+fn bounded<T: DeserializeOwned + shadow::Bounded>(
+    object: Object,
+    unknown: &mut Option<String>,
+) -> Result<T, KernelError> {
+    let value: T = typed_or(object, unknown)?;
     if value.within_limits() {
         Ok(value)
     } else {

@@ -638,9 +638,7 @@
         "to",
         "expected_mode_revision",
         "expected_policy_revision",
-        "expected_lineage_revision",
         "expected_placement_revision",
-        "expected_driver_epoch",
         "drain_timeout_ms",
         "host"
       ],
@@ -656,6 +654,8 @@
           },
           "then": {
             "required": [
+              "expected_lineage_revision",
+              "expected_driver_epoch",
               "manifest_digest",
               "manifest_count",
               "placement",
@@ -678,6 +678,16 @@
             ],
             "not": {
               "anyOf": [
+                {
+                  "required": [
+                    "expected_lineage_revision"
+                  ]
+                },
+                {
+                  "required": [
+                    "expected_driver_epoch"
+                  ]
+                },
                 {
                   "required": [
                     "manifest_digest"

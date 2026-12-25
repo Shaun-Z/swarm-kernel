@@ -139,8 +139,8 @@ mod tests {
     fn native_begin(op: &str) -> Value {
         json!({"swarm_id": SWARM, "operation_id": op, "to": "native", "native_mode": "off",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": DRAIN_MS,
+            "expected_placement_revision": 0,
+            "drain_timeout_ms": DRAIN_MS,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }
@@ -693,8 +693,7 @@ mod tests {
     fn a_terminal_intent_shows_its_reason() {
         const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
         let create = iid(100);
-        let mut b = native_begin("op-b");
-        b["expected_lineage_revision"] = json!(1);
+        let b = native_begin("op-b");
         let mut f = native_fixture(1, false, 0);
         f["sessions"]
             .as_array_mut()

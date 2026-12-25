@@ -2615,6 +2615,24 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
+    fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError> {
+        let open: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "WITH {ALL_SESSIONS}
+                     SELECT COUNT(*) FROM sessions AS s NOT INDEXED
+                     WHERE s.swarm_id = ?1 AND {}",
+                    session_current!("all_sessions")
+                ),
+                [swarm.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))?;
+        self.count_rows(1);
+        usize::try_from(open).map_err(|_| corrupt())
+    }
+
     fn latest_session(
         &self,
         swarm: &SwarmId,

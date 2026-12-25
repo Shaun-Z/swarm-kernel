@@ -1672,6 +1672,24 @@ impl<S: Store> Service<S> {
         Ok(())
     }
 
+    /// The write that ends the current sessions of the members that `next` removes from a
+    /// `native` Swarm, or `None` when none has one. Without it a member that comes back under
+    /// the ID would find the session of the earlier one as its own (SPEC §15.4).
+    pub(crate) fn sessions_of_removed(
+        &mut self,
+        swarm: &SwarmId,
+        next: &Policy,
+    ) -> Result<Option<LifecycleWrite>, KernelError> {
+        let Some(members) = self.members(swarm)? else {
+            return Ok(None);
+        };
+        self.removed_are_known(swarm, &members, next)?;
+        let record = self.authority_of(swarm)?;
+        let mut write = LifecycleWrite::new(*swarm, self.now(), record.lineage_revision);
+        self.end_removed_sessions(&mut write, &members, next)?;
+        Ok((!write.ended_sessions.is_empty()).then_some(write))
+    }
+
     /// Ends, in the commit's write, the current session of every configured member
     /// the new policy removes (Lead #224 B2), with end reason `terminated`: a later
     /// policy that reuses the member ID starts without a session instead of

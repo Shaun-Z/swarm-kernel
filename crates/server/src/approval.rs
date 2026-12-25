@@ -14,12 +14,12 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::authz::{Liveness, effective_grants};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
-use swarm_kernel_core::traits::UsedId;
+use swarm_kernel_core::traits::{SessionRecord, UsedId};
 use swarm_kernel_proto::envelope::{Method, Params};
-use swarm_kernel_proto::lifecycle::ResolveAction;
+use swarm_kernel_proto::lifecycle::{PlanEntryWire, ResolveAction};
 
 use crate::methods::lifecycle::{below_removed, refuses_proposals};
 use crate::service::{Service, Store};
@@ -46,7 +46,7 @@ pub struct RightsBefore {
 }
 
 /// A member keeps its rights while it or a member above it has no session.
-struct Everybody;
+pub(crate) struct Everybody;
 
 impl Liveness for Everybody {
     fn is_live(&self, _: &MemberId) -> bool {
@@ -276,4 +276,13 @@ impl<S: Store> Service<S> {
         }
         Ok(Facts::Policy { adopted, returning })
     }
+}
+
+/// The kind of the session that a plan entry asks for, as the commit decides it. `session` is
+/// the current one of its member.
+pub fn planned_kind(
+    e: &PlanEntryWire,
+    session: Option<&SessionRecord>,
+) -> Result<Option<BindingKind>, KernelError> {
+    crate::methods::intents::planned_kind(e, session).map_err(|_| KernelError::Internal)
 }

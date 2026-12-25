@@ -298,6 +298,20 @@ impl Request {
     }
 }
 
+/// The name of a field that nobody knows, for a message: nothing in it acts on a terminal,
+/// and only the beginning of a long one is shown.
+fn name(k: &str) -> String {
+    const MOST: usize = 64;
+    let all = k.chars().count();
+    let start: String = k.chars().take(MOST).collect();
+    let text = shown(&[quoted(&start)]);
+    if all > MOST {
+        format!("{text} and {} more characters", all.saturating_sub(MOST))
+    } else {
+        text
+    }
+}
+
 /// Parses and validates a request file's bytes: strict I-JSON, no unknown members,
 /// a gated method of the kind, and params the method accepts.
 pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
@@ -309,10 +323,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
     };
     const MEMBERS: [&str; 6] = ["format", "operator", "kind", "method", "params", "receipt"];
     if let Some(k) = top.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
-        return Err(format!(
-            "request file: unknown member {}",
-            shown(&[quoted(k)])
-        ));
+        return Err(format!("request file: unknown member {}", name(k)));
     }
     if top.get("format") != Some(&json!(1)) {
         return Err("request file: format must be 1".into());
@@ -352,8 +363,13 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
                 return Err("request file: an operation needs params.operation_id".into());
             }
             // The method must accept exactly these params, as the kernel will.
-            envelope::parse_params(method, params.clone())
-                .map_err(|e| format!("request file: params: {e}"))?;
+            let mut unknown = None;
+            envelope::parse_params_or(method, params.clone(), &mut unknown).map_err(|e| {
+                match &unknown {
+                    Some(k) => format!("request file: params: unknown field {}", name(k)),
+                    None => format!("request file: params: {e}"),
+                }
+            })?;
             // A definition whose authority cannot be shown cannot be approved
             // (SPEC §15.5 "Gate").
             if method == Method::SwarmCreate {

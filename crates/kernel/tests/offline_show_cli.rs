@@ -61,8 +61,8 @@ mod tests {
     fn to_native() -> Value {
         json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
             "native_mode": "off", "expected_mode_revision": 3, "expected_policy_revision": 4,
-            "expected_lineage_revision": 0, "expected_placement_revision": 7,
-            "expected_driver_epoch": 11, "drain_timeout_ms": 60_000,
+            "expected_placement_revision": 7,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }

@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use swarm_kernel_core::binding::SessionEndReason;
     use swarm_kernel_core::lineage::LineageState;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
@@ -385,11 +386,51 @@ mod tests {
             assert_eq!(states(&mut h), [row("between", "expired", false)]);
         }
 
-        pub fn a_native_swarm_settles_nothing_at_the_commit<S: FixtureStore>() {
+        /// A commit on `native` ends the session of a removed member and leaves her open
+        /// deliveries to the switch. As at the end of every session, one that may have reached
+        /// it is not offered again (§15.9).
+        pub fn a_native_commit_ends_the_session_and_settles_nothing<S: FixtureStore>() {
             let mut h = waiting::<S>("native");
-            let before = states(&mut h);
+            let mut want = states(&mut h);
+            let bound = want.iter_mut().find(|r| r.0 == "to-unknown").expect("row");
+            assert_eq!((bound.1.as_str(), bound.2), ("queued", true));
+            bound.1 = "uncertain".to_owned();
             ok(&commit(&mut h, 1, &["lead", "bob"]));
-            assert_eq!(states(&mut h), before);
+            assert_eq!(states(&mut h), want);
+        }
+
+        /// A member that is removed on a `native` Swarm and comes back is another one: the
+        /// epoch goes on, and nothing of her first session works.
+        pub fn a_member_that_comes_back_on_native_has_another_session<S: FixtureStore>() {
+            let mut h = harness::<S>("native");
+            let old = session_of(&h, "alice").expect("session");
+            let id = |s: &Value| s["session_id"].as_str().expect("id").parse().expect("id");
+            let end = |h: &Harness<S>, s: &Value| {
+                let row = h
+                    .service
+                    .store()
+                    .session(&id(s))
+                    .expect("read")
+                    .expect("row");
+                row.ended.map(|e| e.reason)
+            };
+            assert_eq!(end(&h, &old), None);
+            ok(&commit(&mut h, 1, &["lead", "bob"]));
+            assert_eq!(end(&h, &old), Some(SessionEndReason::Terminated));
+            assert_eq!(session_of(&h, "alice"), None);
+            ok(&commit(&mut h, 2, &["lead", "alice", "bob"]));
+            assert_eq!(session_of(&h, "alice"), None);
+            assert_eq!(end(&h, &old), Some(SessionEndReason::Terminated));
+            let p = json!({"swarm_id": SWARM, "member_id": "alice", "operation_id": "again",
+                "binding": {"kind": "paseo", "agent_id": "alice-2"}});
+            let new = ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone();
+            let next = old["epoch"].as_u64().and_then(|e| e.checked_add(1));
+            assert_eq!(new["epoch"].as_u64(), next);
+            assert_eq!(session_of(&h, "alice"), Some(new));
+            // Her first session sends nothing and says nothing about her.
+            let p = json!({"swarm_id": SWARM, "from": old, "to": "lead", "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": "late"});
+            assert!(call(&mut h, "driver", "message.send", &p).ok().is_none());
         }
 
         /// One commit removes alice and names her child in the policy: the child and what
@@ -467,7 +508,7 @@ mod tests {
             assert!(open.is_empty(), "{open:?}");
         }
 
-        /// A removal on `native` settles nothing; the switch to `kernel` does, so that no
+        /// A removal on `native` settles no delivery of hers; the switch to `kernel` does, so that no
         /// message waits for, or goes out from, somebody who is not a member (§14.9).
         pub fn a_switch_settles_what_a_removed_member_left<S: FixtureStore>() {
             let mut h = waiting::<S>("native");
@@ -501,7 +542,7 @@ mod tests {
             assert_eq!(states(&mut h), settled);
             let counted = json!([
                 {"kind": "delivery", "state": "expired", "reason": "member_terminated", "count": 2},
-                {"kind": "delivery", "state": "uncertain", "reason": "member_terminated", "count": 2}
+                {"kind": "delivery", "state": "uncertain", "reason": "member_terminated", "count": 1}
             ]);
             assert_eq!(done["settled"], counted);
         }
@@ -515,7 +556,8 @@ mod tests {
         a_removed_member_leaves_nothing_open,
         an_adopted_member_keeps_its_deliveries,
         a_removed_parent_and_its_child,
-        a_native_swarm_settles_nothing_at_the_commit,
+        a_native_commit_ends_the_session_and_settles_nothing,
+        a_member_that_comes_back_on_native_has_another_session,
     );
 
     /// A commit that fails, at whichever step, changes no delivery.
