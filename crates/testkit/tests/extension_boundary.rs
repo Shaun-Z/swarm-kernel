@@ -272,7 +272,7 @@ mod tests {
             "core/src/lineage.rs",
             "H1-6 part 4",
             &[
-                ("Placement", 4),
+                ("Placement", 5),
                 ("paseo", 1),
                 ("placement", 7),
                 ("project_ref", 1),
@@ -528,14 +528,14 @@ mod tests {
             "server/src/methods/intents.rs",
             "H1-6 part 4",
             &[
-                ("Placement", 5),
+                ("Placement", 6),
                 ("PlacementChange", 1),
                 ("PlacementChangeParams", 2),
                 ("PlacementChangeResult", 2),
                 ("PlacementWire", 2),
                 ("PublicationWire", 1),
                 ("WorkspaceWire", 1),
-                ("paseo", 7),
+                ("paseo", 8),
                 ("placement", 22),
                 ("project_ref", 8),
                 ("publication_digest", 6),
@@ -546,7 +546,13 @@ mod tests {
         (
             "server/src/methods/intents.rs",
             "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
-            &[("KnownKinds", 2), ("intent_for", 3), ("intent_shown", 1)],
+            &[
+                ("KnownSeen", 2),
+                ("carries_extension", 1),
+                ("intent_for", 3),
+                ("intent_shown", 1),
+                ("mark_extension", 2),
+            ],
         ),
         (
             "server/src/methods/intents.rs",
@@ -583,7 +589,7 @@ mod tests {
         (
             "server/src/methods/lifecycle.rs",
             "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
-            &[("KnownKinds", 2), ("intent_for", 1), ("intent_shown", 1)],
+            &[("KnownSeen", 2), ("intent_for", 1), ("intent_shown", 1)],
         ),
         (
             "server/src/methods/lifecycle.rs",
@@ -628,7 +634,7 @@ mod tests {
         (
             "server/src/service.rs",
             "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
-            &[("carries_extension", 2), ("hide_in_stored", 2)],
+            &[("carries_extension", 2), ("shown_of_stored", 2)],
         ),
         (
             "server/src/service.rs",
@@ -770,7 +776,7 @@ mod tests {
             "store/src/lifecycle.rs",
             "H1-6 part 4",
             &[
-                ("Placement", 2),
+                ("Placement", 3),
                 ("paseo", 1),
                 ("placement", 7),
                 ("placement_project", 2),
@@ -1169,6 +1175,47 @@ mod tests {
             wrong.push(format!("{file}: `{word}` {times} times, no exception"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whether an intent belongs to the extension is decided in one place, from its kind and
+    /// its origin. A place that looks at the kind alone would show the `cleanup` of a hidden
+    /// `rebind`, and a second place that writes the origin could hide core work.
+    #[test]
+    fn one_place_decides_whose_an_intent_is() {
+        let places = |what: &str| -> Vec<(String, String)> {
+            let mut found = Vec::new();
+            for (file, code) in files() {
+                let lines = code.lines().filter(|l| l.contains(what));
+                found.extend(lines.map(|l| (file.clone(), l.trim().to_owned())));
+            }
+            found
+        };
+        let at = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(f, l)| ((*f).to_owned(), (*l).to_owned()))
+                .collect()
+        };
+        let decides = (
+            "core/src/lineage.rs",
+            "self.kind.is_extension() || self.origin == IntentOrigin::Placement",
+        );
+        assert_eq!(places("kind.is_extension()"), at(&[decides]));
+        assert_eq!(
+            places("IntentOrigin::Placement"),
+            at(&[
+                decides,
+                // The `cleanup` of an intent of the extension, and the `rebind` itself.
+                ("server/src/methods/intents.rs", "IntentOrigin::Placement"),
+                (
+                    "server/src/methods/intents.rs",
+                    "let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);"
+                ),
+                // The same rule as a filter of the list.
+                ("store/src/lifecycle.rs", "IntentOrigin::Placement,"),
+            ])
+        );
+        let filter = "IntentKind::ALL.iter().filter(|k| k.is_extension())";
+        assert_eq!(places(filter).len(), 1, "{:?}", places(filter));
     }
 
     /// One of each kind has to be found, so that no list can be empty or wrong unseen.

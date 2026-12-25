@@ -123,7 +123,7 @@ impl<S: Store> Service<S> {
     fn names_nothing_hidden(&self, caller: &Caller, params: &Params) -> Result<(), KernelError> {
         if let Params::IntentResolve(p) = params {
             let named = self.store.intent(&p.intent_id.0)?;
-            if named.is_some_and(|i| !caller.sees(i.kind)) {
+            if named.is_some_and(|i| !caller.sees(&i)) {
                 return Err(approval_required());
             }
         }

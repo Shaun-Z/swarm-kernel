@@ -58,7 +58,7 @@ use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
 use crate::event::Event;
-use crate::ext_paseo::visible::KnownKinds;
+use crate::ext_paseo::visible::KnownSeen;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -1861,7 +1861,7 @@ impl<S: Store> Service<S> {
         let mut leased: Vec<IntentWire> = Vec::new();
         let intents = self.store.open_intents(&swarm)?;
         let mut ready = self.readiness(&record, &intents, now)?;
-        let mut known = KnownKinds::new();
+        let mut known = KnownSeen::new();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let mut in_use: Option<Vec<(SessionId, DriverBinding)>> = None;
         let mut used = RESPONSE_OVERHEAD;
@@ -1870,7 +1870,7 @@ impl<S: Store> Service<S> {
             if leased.len() >= max {
                 break;
             }
-            if !caller.sees(i.kind) || !self.is_ready(&mut ready, &driver, i)? {
+            if !caller.sees(i) || !self.is_ready(&mut ready, &driver, i)? {
                 continue;
             }
             // An `archive` never ends what a current session uses (SPEC §14.7). Here the
@@ -2031,7 +2031,7 @@ impl<S: Store> Service<S> {
         let record = self.authority_of(swarm)?;
         let intents = self.store.open_intents(swarm)?;
         let mut ready = self.readiness(&record, &intents, self.wall_now())?;
-        for i in intents.iter().filter(|i| !i.kind.is_extension()) {
+        for i in intents.iter().filter(|i| !i.is_extension()) {
             if self.is_ready(&mut ready, driver, i)? {
                 return Ok(true);
             }

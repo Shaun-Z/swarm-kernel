@@ -60,21 +60,38 @@ impl Hides for IntentWire {
     }
 }
 
-/// Takes the extension's data out of the stored result of `method`. The result is stored
-/// whole, and who asks for it again need not be who made it.
-pub fn hide_in_stored(method: Method, result: &mut Map<String, Value>) {
-    if method == Method::DriverAttach {
+/// In a stored result, and in no answer: the operation was about work of the extension.
+const MARK: &str = "ext_paseo";
+
+/// Marks a result that is stored for an operation on work of the extension.
+pub fn mark_extension(stored: &mut Map<String, Value>) {
+    stored.insert(MARK.to_owned(), Value::Bool(true));
+}
+
+/// Makes of the stored result of `method` what a connection with or without the echo gets,
+/// or says that it gets nothing. The result is stored whole, and who asks for it again need
+/// not be who made it.
+#[must_use]
+pub fn shown_of_stored(method: Method, result: &mut Map<String, Value>, echo: bool) -> bool {
+    let of_extension = result.remove(MARK).is_some();
+    if !echo && method == Method::DriverAttach {
         result.remove("mode_revision");
     }
+    echo || !of_extension
 }
 
 /// Whether the params of a method of the kernel carry data of the extension.
 pub fn carries_extension(params: &Params) -> bool {
     match params {
         Params::PolicyCommit(p) => p.publication.is_some() || p.workspace.is_some(),
-        Params::DriverIntentReport(p) => {
-            matches!(p.outcome, IntentOutcomeWire::Done { placement: Some(_) })
-        }
+        Params::DriverIntentReport(p) => p.outcome.carries_extension(),
         _ => false,
+    }
+}
+
+impl IntentOutcomeWire {
+    /// Only a `workspace` intent has a `placement` to report.
+    pub fn carries_extension(&self) -> bool {
+        matches!(self, Self::Done { placement: Some(_) })
     }
 }

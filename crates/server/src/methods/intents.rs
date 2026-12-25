@@ -28,6 +28,7 @@ use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::plan::{PlacementChangeParams, PlacementChangeResult};
 use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
+use swarm_kernel_proto::ext_paseo::visible::mark_extension;
 use swarm_kernel_proto::lifecycle::{
     DriverIntentReportParams, IntentEvidence, IntentEvidenceWire, IntentListParams,
     IntentListResult, IntentOutcomeWire, IntentResolveParams, IntentStateResult, MemberIntentWire,
@@ -43,9 +44,9 @@ use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
-use crate::ext_paseo::visible::KnownKinds;
+use crate::ext_paseo::visible::KnownSeen;
 use crate::members::Members;
-use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+use crate::service::{Service, Store, audit, extension_data, invalid, not_found, to_object};
 
 // ------------------------------------------------------------------ helpers
 
@@ -315,7 +316,7 @@ impl<S: Store> Service<S> {
             .iter()
             .filter(idle)
             .filter(changed)
-            .partition(|u| u.intent.kind.is_extension());
+            .partition(|u| u.intent.is_extension());
         freed.kernel = !own.is_empty();
         // An intent of the extension counts only when one of the kernel waits for it.
         // Anything else would tell when the extension works.
@@ -326,7 +327,7 @@ impl<S: Store> Service<S> {
             .collect();
         if !freed.kernel && !hidden.is_empty() {
             freed.kernel = self.store.open_intents(&write.swarm)?.iter().any(|i| {
-                !i.kind.is_extension()
+                !i.is_extension()
                     && i.state == IntentState::Pending
                     && hidden.iter().any(|h| {
                         i.depends_on.contains(&h.intent_id)
@@ -483,6 +484,13 @@ impl<S: Store> Service<S> {
         origin: IntentOrigin,
         seq: &mut u64,
     ) -> Result<IntentId, KernelError> {
+        // Cleaning up after the extension is its work too (SPEC §15.12). The row keeps that:
+        // the intent it cleans up may be gone long before it.
+        let origin = if i.is_extension() {
+            IntentOrigin::Placement
+        } else {
+            origin
+        };
         let mut spec = Spec::new(IntentKind::Cleanup, origin, i.replay_key.clone());
         spec.member = i.member.clone();
         spec.generation = i.generation;
@@ -719,6 +727,11 @@ impl<S: Store> Service<S> {
             if !in_domain {
                 return Err(not_found());
             }
+        }
+        // The params name no Swarm, so the gate could not tell a created one, which takes no
+        // data of the extension (SPEC §15.12). Not before the domain, for the same reason.
+        if p.outcome.carries_extension() && self.authority_of(&i.swarm)?.is_created() {
+            return Err(extension_data());
         }
         let record = self.kernel_record(&i.swarm)?;
         self.check_attached(caller, &record)?;
@@ -1072,7 +1085,12 @@ impl<S: Store> Service<S> {
             ));
         }
         write.intents.push(upsert(next, &i));
-        write.operation = Some(self.operation(key, digest, &result)?);
+        // Who looks this operation up names no intent, so the result says it (SPEC §15.12).
+        let mut stored = result.clone();
+        if i.is_extension() {
+            mark_extension(&mut stored);
+        }
+        write.operation = Some(self.operation(key, digest, &stored)?);
         self.commit_lifecycle_write(write)?;
         // Its open lease, if any, closes with it.
         self.intent_leases.remove(&i.intent_id);
@@ -1241,7 +1259,7 @@ impl<S: Store> Service<S> {
         };
         // Fewer intents than asked when the result would not fit in `max_frame`.
         let mut budget = PageBudget::new(&result, self.config.max_frame)?;
-        let mut known = KnownKinds::new();
+        let mut known = KnownSeen::new();
         let mut last: Option<&Intent> = None;
         let mut more = false;
         for row in &rows {

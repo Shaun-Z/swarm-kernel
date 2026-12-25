@@ -782,7 +782,10 @@ impl<S: Store> Service<S> {
         let Some(digest) = op.request_digest else {
             return Err(refused(Reason::OperationConflict));
         };
-        let result = self.stored_answer(caller, method, &op.result)?;
+        // One on work of the extension is not there for a caller without the echo.
+        let Some(result) = self.stored_answer(caller, method, &op.result)? else {
+            return Ok((absent()?, Vec::new()));
+        };
         let out = OperationLookupResult::Committed {
             params_digest: Digest::sha256(&digest),
             result,

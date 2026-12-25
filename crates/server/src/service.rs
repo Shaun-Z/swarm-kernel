@@ -38,7 +38,7 @@ use swarm_kernel_core::traits::{
     TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
-use swarm_kernel_proto::ext_paseo::visible::{carries_extension, hide_in_stored};
+use swarm_kernel_proto::ext_paseo::visible::{carries_extension, shown_of_stored};
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
@@ -868,27 +868,31 @@ impl<S: Store> Service<S> {
             None => Ok(None),
             Some(op) if op.params_digest == *digest => {
                 let method = Method::parse(key.method).ok_or(KernelError::Internal)?;
-                self.stored_answer(caller, method, &op.result).map(Some)
+                match self.stored_answer(caller, method, &op.result)? {
+                    // As for an ID that names nothing. The gate and the method answer so
+                    // before they look for a repeat.
+                    None => Err(not_found()),
+                    answer => Ok(answer),
+                }
             }
             // Used with other params (SPEC §7.1).
             Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
         }
     }
 
-    /// The stored answer to an operation of `method`, as `caller` gets it. Every operation
+    /// The stored answer to an operation of `method`, as `caller` gets it, `None` if it is
+    /// about something that `caller` does not see. Every operation
     /// answers with something, so an empty one is damage.
     pub(crate) fn stored_answer(
         &self,
         caller: &Caller,
         method: Method,
         result: &[u8],
-    ) -> Result<Map<String, Value>, KernelError> {
+    ) -> Result<Option<Map<String, Value>>, KernelError> {
         match serde_json::from_slice(result) {
             Ok(Value::Object(mut map)) if !map.is_empty() => {
-                if !caller.extension {
-                    hide_in_stored(method, &mut map);
-                }
-                Ok(map)
+                let shown = shown_of_stored(method, &mut map, caller.extension);
+                Ok(shown.then_some(map))
             }
             _ => Err(self.damaged_unnamed("operation")),
         }

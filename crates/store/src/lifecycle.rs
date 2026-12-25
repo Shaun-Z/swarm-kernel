@@ -1241,7 +1241,11 @@ impl LifecycleStore for SqliteStore {
             // member, a plan at most two.
             let hidden = IntentKind::ALL.iter().filter(|k| k.is_extension());
             let names: Vec<String> = hidden.map(|k| format!("'{}'", k.as_str())).collect();
-            sql.push_str(&format!(" AND kind NOT IN ({})", names.join(", ")));
+            sql.push_str(&format!(
+                " AND origin <> '{}' AND kind NOT IN ({})",
+                IntentOrigin::Placement,
+                names.join(", ")
+            ));
         }
         args.push(&limit);
         sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));

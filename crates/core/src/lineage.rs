@@ -434,6 +434,14 @@ pub struct Intent {
 }
 
 impl Intent {
+    /// Whether this is work of the extension, which only a connection with the
+    /// `ext.paseo` echo sees and leases (SPEC §15.12). The one place that decides it. The
+    /// kind alone does not tell: the `cleanup` of a `rebind` has a kind of the kernel. Its
+    /// origin `placement` marks it, which only the extension's work has.
+    pub fn is_extension(&self) -> bool {
+        self.kind.is_extension() || self.origin == IntentOrigin::Placement
+    }
+
     pub fn is_open(&self) -> bool {
         !self.state.is_terminal()
     }

@@ -412,7 +412,7 @@ impl<S: Store> Service<S> {
         };
         let mut by_state: BTreeMap<&'static str, u64> = BTreeMap::new();
         let intents_open = self.store.open_intents(&swarm)?;
-        for i in intents_open.iter().filter(|i| caller.sees(i.kind)) {
+        for i in intents_open.iter().filter(|i| caller.sees(i)) {
             match i.state {
                 IntentState::Pending => bump(&mut by_state, "pending"),
                 IntentState::Dispatching => bump(&mut by_state, "dispatching"),
