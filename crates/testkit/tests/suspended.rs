@@ -802,6 +802,96 @@ mod tests {
         assert!(checks >= 4, "{checks}");
     }
 
+    /// Only a row that readably says that another principal asked, or sent, spares something: a
+    /// repair could bring back one of the holder's.
+    #[test]
+    fn what_cannot_be_read_counts_as_the_drivers() {
+        let mut w = World::<SqliteStore>::new();
+        let kid = w.kid["session_id"].as_str().expect("id").to_owned();
+        for name in ["unrecorded", "unreadable", "sound"] {
+            w.done("b", "member.spawn", &w.spawn(&kid, name, "in"));
+        }
+        // bob sent the one that A leased; "to alice" is sound.
+        let report = json!({"delivery_id": w.lease["delivery_id"],
+            "lease_epoch": w.lease["lease_epoch"], "outcome": {"kind": "handed_off"}});
+        w.done("a", "driver.report", &report);
+        let db = rusqlite::Connection::open(w.dir().join("ledger.sqlite3")).expect("open");
+        for sql in [
+            "DELETE FROM operations WHERE operation_id = 'spawn-unrecorded'",
+            "UPDATE operations SET result = x'7b' WHERE operation_id = 'spawn-unreadable'",
+            "UPDATE messages SET content = x'7b' WHERE (swarm, node, seq) IN
+                (SELECT swarm, node, seq FROM deliveries WHERE state = 'handed_off')",
+        ] {
+            assert_eq!(db.execute(sql, []), Ok(1), "{sql}");
+        }
+        w.rotate();
+        let texts = |sql: &str| -> Vec<String> {
+            let mut q = db.prepare(sql).expect(sql);
+            let rows = q.query_map([], |r| r.get(0)).expect(sql);
+            rows.map(|r| r.expect(sql)).collect()
+        };
+        let members = "SELECT member_id || ' ' || state FROM lineage ORDER BY 1";
+        assert_eq!(
+            texts(members),
+            [
+                "kid active",
+                "sound admitted",
+                "unreadable terminated",
+                "unrecorded terminated"
+            ]
+        );
+        let mail = "SELECT recipient || ' ' || state || ' ' || withdrawn FROM deliveries
+            WHERE sender = 'bob' ORDER BY 1";
+        assert_eq!(texts(mail), ["alice queued 0", "lead handed_off 1"]);
+    }
+
+    /// The numbers that the human reads are what changed in the ledger.
+    #[test]
+    fn every_number_of_the_output_is_what_the_ledger_shows() {
+        let mut w = World::<SqliteStore>::full();
+        let counts = |w: &World<SqliteStore>| {
+            let db = rusqlite::Connection::open(w.dir().join("ledger.sqlite3")).expect("open");
+            [
+                "deliveries WHERE state = 'expired'",
+                "deliveries WHERE state = 'handed_off' AND withdrawn = 1",
+                "sessions WHERE suspended IS NOT NULL",
+                "sessions WHERE ended_at IS NOT NULL",
+                "intents WHERE state IN ('failed', 'cancelled')",
+                "lineage WHERE state = 'terminated'",
+                "proposals WHERE state = 'rejected'",
+                "credentials WHERE state <> 'live'",
+            ]
+            .map(|of| {
+                let sql = format!("SELECT count(*) FROM {of}");
+                let n: i64 = db.query_row(&sql, [], |r| r.get(0)).expect(of);
+                u64::try_from(n).expect("count")
+            })
+        };
+        let before = counts(&w);
+        let id = PrincipalRef::Driver(DRV_A.parse().expect("driver"));
+        let forms = swarm_kernel_testkit::fakes::forms();
+        let store = w.h.service.store_mut();
+        let done = store.rotate_leaked(&id, [9; 32], WallMs(NOW + 1), &forms);
+        let done = done.expect("rotate").expect("stored");
+        let t = &done.total;
+        let told = [
+            t.messages_ended,
+            t.messages_withdrawn,
+            t.sessions_suspended,
+            t.sessions_ended,
+            t.work_ended,
+            t.members_terminated,
+            t.proposals_rejected,
+            done.issued + done.for_sessions + done.unknown_issuer,
+        ];
+        let after = counts(&w);
+        let changed: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(changed, told);
+        // One Swarm, so its entry says the same.
+        assert_eq!(done.swarms.len(), 1);
+        assert_eq!(&done.swarms[0].also, t);
+    }
+
     /// A ledger of schema 21 keeps every value and marks nothing. The marks and their counter
     /// outlast a restart: no number is given twice.
     #[test]

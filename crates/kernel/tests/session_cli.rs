@@ -12,11 +12,13 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use serde_json::{Value, json};
+    use swarm_kernel::leaked;
     use swarm_kernel::operator;
     use swarm_kernel::os::OsRandom;
     use swarm_kernel::sessions::{self, Which};
     use swarm_kernel::summary;
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::credential::{Ended, Leaked};
     use swarm_kernel_core::operator::OperatorStore as _;
     use swarm_kernel_core::traits::{ControlStore as _, PrincipalRef, PrincipalStore as _, WallMs};
     use swarm_kernel_store::{DB_FILE, SqliteStore};
@@ -225,6 +227,88 @@ mod tests {
         assert!(e.contains("no session is accepted: "), "{e}");
         assert!(e.contains("alice") && e.contains("lead"), "{e}");
         assert_eq!(suspended(&h), both);
+    }
+
+    /// A session that is damaged while the human compares is not the one that they saw. In a
+    /// Swarm with damage anywhere, nothing is shown at all.
+    #[test]
+    fn a_damaged_swarm_accepts_nobody() {
+        let mut h = harness();
+        let file = h.service.store().dir().unwrap().join(DB_FILE);
+        let sql = |sql: &str| {
+            let db = rusqlite::Connection::open(&file).unwrap();
+            assert_eq!(db.execute(sql, []), Ok(1), "{sql}");
+        };
+        let marks = || {
+            let db = rusqlite::Connection::open(&file).unwrap();
+            let marks = "SELECT count(suspended) FROM sessions";
+            db.query_row(marks, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {
+            sql("UPDATE sessions SET binding = x'7b' WHERE member = 'alice'");
+        });
+        let e = done.unwrap_err();
+        assert!(
+            e.starts_with("no session is accepted: alice changed"),
+            "{e}"
+        );
+        assert!(saw.contains("chat-1"));
+        assert_eq!(marks(), 2);
+
+        // As a command finds it that opens the ledger.
+        let mut h = h.restart().unwrap();
+        h.service.mark_damaged().unwrap();
+        let (done, saw) = accept(&mut h, OP, &members(&["lead"]), "", || panic!("asked"));
+        let e = done.unwrap_err();
+        assert!(e.starts_with("corrupt_store: "), "{e}");
+        assert_eq!((saw.as_str(), marks()), ("", 2));
+    }
+
+    /// The words on stderr have the numbers of the output, and name each list that a human
+    /// has to look at.
+    #[test]
+    fn the_advice_after_a_rotation_has_the_numbers_of_the_output() {
+        let total = Ended {
+            messages_ended: 11,
+            messages_withdrawn: 12,
+            sessions_suspended: 13,
+            sessions_ended: 14,
+            work_ended: 15,
+            members_terminated: 16,
+            proposals_rejected: 17,
+        };
+        let done = Leaked {
+            issued: 18,
+            for_sessions: 19,
+            spawned_count: 20,
+            total,
+            ..Leaked::default()
+        };
+        let id = PrincipalRef::Driver(DRV.parse().unwrap());
+        let fields = leaked::fields(&id, &done);
+        let text = leaked::advice(&id, &done).join("\n");
+        for (name, n) in [
+            ("messages_ended", 11),
+            ("messages_withdrawn", 12),
+            ("sessions_suspended", 13),
+            ("sessions_ended", 14),
+            ("work_ended", 15),
+            ("members_terminated", 16),
+            ("proposals_rejected", 17),
+            ("credentials_ended", 18),
+            ("session_credentials_ended", 19),
+            ("spawned_count", 20),
+        ] {
+            assert_eq!(fields[name], n, "{name}");
+            assert!(text.contains(&n.to_string()), "{name}: {text}");
+        }
+        for list in ["members_without_session", "spawned", "adopted_ended"] {
+            assert!(fields[list].is_array(), "{list}");
+            assert!(text.contains(&format!("\"{list}\"")), "{list}: {text}");
+        }
+        // Nothing of it for another principal, whose rotation ends none of that.
+        let other = PrincipalRef::Operator(OP.parse().unwrap());
+        assert!(!leaked::fields(&other, &done).contains_key("messages_ended"));
     }
 
     struct Home(PathBuf);
