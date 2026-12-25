@@ -71,16 +71,22 @@ mod tests {
             if let Some((project, workspace)) = placement {
                 on["placement"] = json!({"project_ref": project, "workspace_ref": workspace});
             }
+            Self::with(&on, "paseo")
+        }
+
+        /// The Swarm of the fixture `on`, whose sessions have the `kind`.
+        fn with(on: &Value, kind: &str) -> Self {
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle", "ext.paseo"]})
             };
             let session = |n: u32, member: &str| {
                 json!({"session_id": format!("sess_{n}123456789ABCDEFGHJKMNPQRS"),
-                    "member_id": member, "driver_id": DRV, "epoch": 1})
+                    "member_id": member, "driver_id": DRV, "epoch": 1,
+                    "binding": {"kind": kind, "handle": member}})
             };
             let launch = |member: &str| {
-                json!({"member_id": member, "binding_kind": "paseo",
+                json!({"member_id": member, "binding_kind": kind,
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc")})
             };
             let h = authority_harness::<S>(&json!({
@@ -335,6 +341,73 @@ mod tests {
         }
     }
 
+    /// The opaque placement of a created Swarm is that of its intents too, for everyone.
+    fn placement_of_a_created_swarm<S: FixtureStore>() {
+        let on = json!({"origin": "created", "created_title": "t", "created_placement": "w-old",
+            "authority": "kernel", "native_mode": "off"});
+        let mut w = World::<S>::with(&on, "paseo");
+        let p = json!({"swarm_id": SWARM, "member_id": "bob", "operation_id": w.op_id(),
+            "expected_session": w.h.session_of("bob").unwrap(), "replay_key": "rk-bob"});
+        w.done("operator", false, "member.reset", &p);
+        for echo in [false, true] {
+            let status = w.status(echo)["record"].clone();
+            for shown in [status, w.of(echo, "reset")] {
+                assert_eq!(shown["placement"], "w-old", "{shown}");
+                assert!(shown.get("paseo_placement").is_none(), "{shown}");
+            }
+        }
+        w.attach("driver", false, &json!(["paseo"]));
+        assert_eq!(w.leased("driver", false)[0]["placement"], "w-old");
+    }
+
+    /// A `rebind` carries the pair that the Swarm moves to, and the kind of the session that
+    /// it moves.
+    fn a_rebind_names_where_to<S: FixtureStore>() {
+        let on = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1,
+            "placement": pair("p", "w")});
+        for kind in ["paseo", "other"] {
+            let mut w = World::<S>::with(&on, kind);
+            w.move_to("q", "w", &["bob"]);
+            let wrong = if kind == "paseo" { "other" } else { "paseo" };
+            w.attach("driver", true, &json!([wrong]));
+            assert_eq!(w.leased("driver", true), Vec::<Value>::new());
+            w.attach("driver", true, &json!([kind]));
+            let got = w.leased("driver", true);
+            assert_eq!((got.len(), &got[0]["kind"]), (1, &json!("rebind")));
+            assert_eq!(got[0]["placement"], Q_W);
+            assert_eq!(got[0]["paseo_placement"], pair("q", "w"));
+        }
+    }
+
+    /// The `publish` of a plan waits for its `workspace` and then has the new pair. Work that
+    /// does not wait for it keeps its own.
+    fn only_what_waits_gets_it<S: FixtureStore>() {
+        let mut w = World::<S>::new(Some(("p", "w")));
+        let p = json!({"swarm_id": SWARM, "member_id": "bob", "operation_id": w.op_id(),
+            "expected_session": w.h.session_of("bob").unwrap(), "replay_key": "rk-bob"});
+        w.done("operator", true, "member.reset", &p);
+        let p = w.plan(&json!({
+            "workspace": {"binding_kind": "paseo", "project_ref": "q", "replay_key": "rk-x"},
+            "publication": {"binding_kind": "paseo", "publication_digest": digest("ee"),
+                "replay_key": "rk-y"}}));
+        w.done("operator", true, "policy.commit", &p);
+        let work = w.of(true, "workspace")["intent_id"].clone();
+        assert_eq!(w.of(true, "publish")["depends_on"], json!([work]));
+        // Driver 2 does the work of the plan; the session of `bob` is the other one's.
+        w.attach("driver2", true, &json!(["paseo"]));
+        let got = w.leased("driver2", true);
+        assert_eq!((got.len(), &got[0]["intent_id"]), (1, &work), "{got:?}");
+        let p = json!({"intent_id": work, "lease_epoch": got[0]["lease_epoch"],
+            "outcome": {"kind": "done", "placement": pair("q", "w")}});
+        w.done("driver2", true, "driver.intent_report", &p);
+        assert_eq!(w.of(true, "publish")["placement"], Q_W);
+        assert_eq!(w.of(true, "publish")["paseo_placement"], pair("q", "w"));
+        assert_eq!(w.of(true, "reset")["placement"], P_W);
+        assert_eq!(w.of(true, "reset")["paseo_placement"], pair("p", "w"));
+        let got = w.leased("driver2", true);
+        assert_eq!((got.len(), &got[0]["kind"]), (1, &json!("publish")));
+    }
+
     /// Where the two references meet counts.
     fn the_split_counts<S: FixtureStore>() {
         for (project, workspace, core) in [("ab", "c", AB_C), ("a", "bc", A_BC)] {
@@ -433,5 +506,6 @@ mod tests {
     }
 
     on_both_stores!(a_kind_is_required who_leases it_stays_with_its_driver placement_of_the_issue no_placement
-        the_split_counts after_a_new_workspace);
+        the_split_counts after_a_new_workspace placement_of_a_created_swarm
+        a_rebind_names_where_to only_what_waits_gets_it);
 }

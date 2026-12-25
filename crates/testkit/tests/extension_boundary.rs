@@ -591,7 +591,7 @@ mod tests {
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
                 ("IntentPart", 2),
-                ("paseo", 6),
+                ("paseo", 5),
                 ("placement", 7),
                 ("project_ref", 2),
                 ("publication_digest", 2),
@@ -605,9 +605,8 @@ mod tests {
                 ("KnownSeen", 2),
                 ("intent_for", 1),
                 ("intent_shown", 1),
-                ("mark_hidden_intents", 2),
                 ("placement_shown", 2),
-                ("shown_of_stored", 2),
+                ("store_result", 4),
             ],
         ),
         (

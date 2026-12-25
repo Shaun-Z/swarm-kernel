@@ -1948,6 +1948,43 @@ mod tests {
         }
     }
 
+    /// The `create` of a spawned and of an approved member has the placement of its issue.
+    fn placement_of_the_spawned<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        w.attach(1);
+        let p = w.kid("kid", "p2", "rk-kid");
+        w.done("driver", "member.spawn", &p);
+        let p = w.proposed("rk-late");
+        w.done("operator", "member.approve", &p);
+        for key in ["rk-kid", "rk-late"] {
+            let all = listed(&mut w, false);
+            let i = all.iter().find(|i| i["replay_key"] == key).unwrap();
+            assert_eq!(i["placement"], pair_digest("p"), "{i}");
+            let all = listed(&mut w, true);
+            let i = all.iter().find(|i| i["replay_key"] == key).unwrap();
+            assert_eq!(i["paseo_placement"]["project_ref"], "p", "{i}");
+        }
+    }
+
+    /// `session.open` belongs to the authority `kernel`: on a Swarm that went back, its
+    /// repeat is refused like that of every other member method.
+    fn opened_before_a_downgrade<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        w.echo = true;
+        let p = json!({"swarm_id": ON, "member_id": "bob", "credential": {},
+            "expected_session": w.session("bob"), "operation_id": "op-open"});
+        let first = w.done("operator", "session.open", &p);
+        let again = w.done("operator", "session.open", &p);
+        assert_eq!(again["session"], first["session"]);
+        let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        w.h.clock.advance(120_000);
+        w.h.tick().unwrap();
+        let back = json!({"operation_id": "op-back", "transition_id": id});
+        w.ext("paseo.swarm.mode.commit", &back);
+        let r = w.call("operator", "session.open", &p);
+        assert_eq!(reason(&r), "not_kernel_primary", "{r}");
+    }
+
     /// `member.terminate` lists the intents that it issued. The ID of a hidden one is not
     /// among them, in the answer, its repeat and the lookup, also when it is long gone.
     fn terminated<S: FixtureStore>() {
@@ -2760,5 +2797,6 @@ mod tests {
         cleanup_of_the_hidden hidden_bind_in_a_drain cursor_of_another_swarm
         placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
         no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back committed
-        no_answer_names_the_hidden);
+        no_answer_names_the_hidden
+        placement_of_the_spawned opened_before_a_downgrade);
 }
