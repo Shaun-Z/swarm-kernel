@@ -20,6 +20,7 @@ use swarm_kernel_proto::wire::{
 
 use super::intents::PlanRequest;
 use super::lifecycle::refused;
+use crate::ext_paseo::placement::PlanPart;
 
 use super::Outcome;
 use swarm_kernel_proto::handshake::Version;
@@ -119,8 +120,7 @@ impl<S: Store> Service<S> {
             &next,
             PlanRequest {
                 plan: Some(&plan),
-                publication: None,
-                workspace: None,
+                ext: PlanPart::default(),
             },
         )?;
         if write.lineage_revision != 0 {

@@ -412,8 +412,8 @@ pub struct Intent {
     /// The Swarm's placement at issue (SPEC §15.8). `None` also for one from a ledger
     /// that did not keep it.
     pub placement: Option<PlacementRecord>,
-    pub project_ref: Option<String>,
-    pub publication_digest: Option<[u8; 32]>,
+    /// The part of the extension, empty for work of the kernel.
+    pub ext: crate::ext_paseo::plan::IntentPart,
     pub depends_on: Vec<IntentId>,
     pub replay_key: ReplayKey,
     pub state: IntentState,

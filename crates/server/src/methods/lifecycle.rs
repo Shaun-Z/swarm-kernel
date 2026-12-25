@@ -16,6 +16,7 @@ use swarm_kernel_core::binding::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::plan::IntentPart;
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId,
     SwarmId,
@@ -66,7 +67,7 @@ use swarm_kernel_proto::handshake::Version;
 
 // ------------------------------------------------------------------ helpers
 
-pub(super) fn refused(reason: Reason) -> KernelError {
+pub(crate) fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }
 
@@ -76,7 +77,7 @@ pub(super) fn internal<E>(_: E) -> KernelError {
 
 /// A number the kernel counts or read before. The store refuses a stored one above the
 /// limit, so this is never damage.
-pub(super) fn uint(value: u64) -> Result<Uint53, KernelError> {
+pub(crate) fn uint(value: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(value).map_err(internal)
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn stored_positive(value: u64) -> Result<Positive, Unreadable> {
     Positive::try_from(value).map_err(unreadable)
 }
 
-pub(super) fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
+pub(crate) fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
     d.to_bytes().ok_or_else(|| invalid("a digest is not valid"))
 }
 
@@ -142,14 +143,14 @@ fn is_pending(p: &Proposal, now: WallMs) -> bool {
 
 /// The next intent sequence number after the Swarm's highest (`intent_max_seq`,
 /// one indexed read; settled intents keep their numbers until pruned).
-pub(super) fn next_seq(max: Option<u64>) -> Result<u64, KernelError> {
+pub(crate) fn next_seq(max: Option<u64>) -> Result<u64, KernelError> {
     match max {
         None => Ok(1),
         Some(seq) => seq.checked_add(1).ok_or(KernelError::Internal),
     }
 }
 
-pub(super) fn replay_in_use(intents: &[Intent], key: &ReplayKey) -> bool {
+pub(crate) fn replay_in_use(intents: &[Intent], key: &ReplayKey) -> bool {
     intents.iter().any(|i| i.is_open() && i.replay_key == *key)
 }
 
@@ -229,11 +230,12 @@ pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
         placement,
         paseo_placement,
         project_ref: i
+            .ext
             .project_ref
             .clone()
             .map(|r| r.try_into().map_err(unreadable))
             .transpose()?,
-        publication_digest: i.publication_digest.map(|d| Digest::sha256(&d)),
+        publication_digest: i.ext.publication_digest.map(|d| Digest::sha256(&d)),
         depends_on: i.depends_on.iter().map(|d| Str(*d)).collect(),
         replay_key: Str(i.replay_key.clone()),
         state: Str(i.state),
@@ -335,7 +337,7 @@ impl<S: Store> Service<S> {
 
     /// The authority record of a `kernel` Swarm (re-checked inside the method; the
     /// gate already refused the others).
-    pub(super) fn kernel_record(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
+    pub(crate) fn kernel_record(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
         let record = self.authority_of(swarm)?;
         if record.is_kernel() {
             Ok(record)
@@ -382,7 +384,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The §14.7 intent caps for one more intent (for `member`, when named).
-    pub(super) fn intent_caps(
+    pub(crate) fn intent_caps(
         &self,
         intents: &[Intent],
         member: Option<&MemberId>,
@@ -475,8 +477,7 @@ impl<S: Store> Service<S> {
             binding: None,
             launch: Some(launch),
             placement,
-            project_ref: None,
-            publication_digest: None,
+            ext: IntentPart::default(),
             depends_on: Vec::new(),
             replay_key,
             state: IntentState::Pending,

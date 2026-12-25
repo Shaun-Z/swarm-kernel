@@ -15,17 +15,16 @@ use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ext_paseo::plan::IntentPart;
 use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
-    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWrite, WallMs};
 use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::ext_paseo::ExtMethod;
-use swarm_kernel_proto::ext_paseo::plan::{PlacementChangeParams, PlacementChangeResult};
 use swarm_kernel_proto::ext_paseo::visible::mark_extension;
 use swarm_kernel_proto::lifecycle::{
     DriverIntentReportParams, IntentEvidence, IntentEvidenceWire, IntentListParams,
@@ -37,11 +36,12 @@ use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
 
 use super::Outcome;
 use super::domain::Stranded;
-use super::lifecycle::{after, digest_bytes, next_seq, refused, replay_in_use, uint};
+use super::lifecycle::{after, digest_bytes, next_seq, refused, replay_in_use};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
+use crate::ext_paseo::placement::PlanPart;
 use crate::ext_paseo::visible::KnownSeen;
 use crate::members::Members;
 use crate::service::{Service, Store, audit, extension_data, invalid, not_found, to_object};
@@ -49,14 +49,14 @@ use crate::service::{Service, Store, audit, extension_data, invalid, not_found, 
 // ------------------------------------------------------------------ helpers
 
 /// The current `seq`, advancing it for the next intent.
-pub(super) fn bump(seq: &mut u64) -> Result<u64, KernelError> {
+pub(crate) fn bump(seq: &mut u64) -> Result<u64, KernelError> {
     let current = *seq;
     *seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
     Ok(current)
 }
 
 /// What a new intent carries; [`Service::issue`] fills in the bookkeeping.
-pub(super) struct Spec {
+pub(crate) struct Spec {
     pub kind: IntentKind,
     pub member: Option<MemberId>,
     pub generation: Option<u64>,
@@ -65,8 +65,7 @@ pub(super) struct Spec {
     pub binding: Option<Vec<u8>>,
     pub launch: Option<LaunchDigests>,
     pub placement: Option<PlacementRecord>,
-    pub project_ref: Option<String>,
-    pub publication_digest: Option<[u8; 32]>,
+    pub ext: IntentPart,
     pub depends_on: Vec<IntentId>,
     pub replay_key: ReplayKey,
     pub exempt: bool,
@@ -89,8 +88,7 @@ impl Spec {
             binding: None,
             launch: None,
             placement: None,
-            project_ref: None,
-            publication_digest: None,
+            ext: IntentPart::default(),
             depends_on: Vec::new(),
             replay_key,
             exempt: false,
@@ -117,14 +115,14 @@ pub(super) fn archiving(write: &LifecycleWrite, stored: &[Intent], pinned: Sessi
         })
 }
 
-pub(super) fn pin(s: &SessionRecord) -> SessionPin {
+pub(crate) fn pin(s: &SessionRecord) -> SessionPin {
     SessionPin {
         session_id: s.session_id,
         epoch: s.epoch.get(),
     }
 }
 
-pub(super) fn pin_of(r: &SessionRef) -> SessionPin {
+pub(crate) fn pin_of(r: &SessionRef) -> SessionPin {
     SessionPin {
         session_id: r.session_id.0,
         epoch: r.epoch.get(),
@@ -198,7 +196,7 @@ fn state_result(
 
 /// The result `intents` of a plan or placement write: the new intents that name a
 /// member, in issue order.
-pub(super) fn member_intents(write: &LifecycleWrite) -> Vec<MemberIntentWire> {
+pub(crate) fn member_intents(write: &LifecycleWrite) -> Vec<MemberIntentWire> {
     let mut new: Vec<&Intent> = write
         .intents
         .iter()
@@ -236,16 +234,17 @@ pub(crate) struct KernelCommit {
 #[derive(Clone, Copy)]
 pub(crate) struct PlanRequest<'a> {
     pub plan: Option<&'a [swarm_kernel_proto::lifecycle::PlanEntryWire]>,
-    pub publication: Option<&'a swarm_kernel_proto::ext_paseo::plan::PublicationWire>,
-    pub workspace: Option<&'a swarm_kernel_proto::ext_paseo::plan::WorkspaceWire>,
+    pub ext: PlanPart<'a>,
 }
 
 impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
     fn from(p: &'a PolicyCommitParams) -> Self {
         Self {
             plan: p.plan.as_deref(),
-            publication: p.publication.as_ref(),
-            workspace: p.workspace.as_ref(),
+            ext: PlanPart {
+                publication: p.publication.as_ref(),
+                workspace: p.workspace.as_ref(),
+            },
         }
     }
 }
@@ -394,7 +393,7 @@ impl<S: Store> Service<S> {
     /// A new `pending` intent at `seq`; `create` intents of admitted lineage members
     /// use `create_intent` (their admission deadline), everything else expires with
     /// its kind's lifetime.
-    pub(super) fn issue(
+    pub(crate) fn issue(
         &self,
         spec: Spec,
         swarm: SwarmId,
@@ -426,8 +425,7 @@ impl<S: Store> Service<S> {
             binding: spec.binding,
             launch: spec.launch,
             placement: spec.placement,
-            project_ref: spec.project_ref,
-            publication_digest: spec.publication_digest,
+            ext: spec.ext,
             depends_on: spec.depends_on,
             replay_key: spec.replay_key,
             state: IntentState::Pending,
@@ -564,7 +562,7 @@ impl<S: Store> Service<S> {
     /// A policy member or a lineage member with any retained generation, live or
     /// terminated (the `not_found` / `revision_mismatch` split of reset and
     /// placement). A live member needs no read; otherwise one indexed point read.
-    pub(super) fn known_member(
+    pub(crate) fn known_member(
         &self,
         swarm: &SwarmId,
         members: &Members,
@@ -578,7 +576,7 @@ impl<S: Store> Service<S> {
     /// The member's current session and generation for an intent that acts on it:
     /// a policy member, or an `active` lineage member whose session is of its active
     /// generation. `None` when it has no such session.
-    fn current_of(
+    pub(crate) fn current_of(
         &self,
         swarm: &SwarmId,
         members: &Members,
@@ -795,32 +793,7 @@ impl<S: Store> Service<S> {
                 if i.kind.completes_by_bind() {
                     return Err(refused(Reason::BindRequired));
                 }
-                match (i.kind, placement) {
-                    (IntentKind::Workspace, Some(placement)) => {
-                        let placement = placement.to_core();
-                        // Dependents carry the new placement (§14.7).
-                        for d in self.store.open_intents(&i.swarm)? {
-                            if d.state == IntentState::Pending
-                                && d.depends_on.contains(&i.intent_id)
-                            {
-                                let mut carried = d.clone();
-                                carried.placement = Some(PlacementRecord::Paseo(placement.clone()));
-                                write.intents.push(upsert(carried, &d));
-                            }
-                        }
-                        write.placement = Some(PlacementWrite {
-                            expected: record.placement_revision,
-                            placement,
-                        });
-                    }
-                    (IntentKind::Workspace, None) => {
-                        return Err(invalid("a workspace intent's done report needs placement"));
-                    }
-                    (_, Some(_)) => {
-                        return Err(invalid("placement is reported only for a workspace intent"));
-                    }
-                    (_, None) => {}
-                }
+                self.workspace_done(&mut write, &i, placement.as_ref(), &record)?;
                 write.audit.push(audit("intent.done", detail));
                 self.end_archived(&mut write, &i)?;
                 settle(&i, IntentState::Done, None, now)
@@ -1370,100 +1343,6 @@ impl<S: Store> Service<S> {
         })
     }
 
-    // ------------------------------------------------------------ placement.change
-
-    pub(crate) fn placement_change(
-        &mut self,
-        caller: &Caller,
-        p: PlacementChangeParams,
-    ) -> Outcome {
-        let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
-        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
-        let key = Self::op_key(
-            caller,
-            Method::Extension(ExtMethod::PlacementChange),
-            &p.operation_id.0,
-        );
-        let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(caller, &key, &digest)? {
-            return Ok((result, Vec::new()));
-        }
-        let now = self.now();
-        let record = self.kernel_record(&swarm)?;
-        if p.expected_placement_revision.get() != record.placement_revision {
-            return Err(refused(Reason::RevisionMismatch));
-        }
-        let members = self.members(&swarm)?.ok_or_else(not_found)?;
-        let intents = self.store.open_intents(&swarm)?;
-        let placement = p.placement.to_core();
-        let mut seen_members = BTreeSet::new();
-        let mut seen_keys = BTreeSet::new();
-        let mut planned = Vec::with_capacity(p.rebind.len());
-        for e in &p.rebind {
-            let member = e.member_id.0.clone();
-            if !seen_members.insert(member.clone()) || !seen_keys.insert(e.replay_key.0.clone()) {
-                return Err(invalid("rebind names a member or replay_key twice"));
-            }
-            if !self.known_member(&swarm, &members, &member)? {
-                return Err(not_found());
-            }
-            let (session, generation) = self.current_of(&swarm, &members, &member)?;
-            let session = session
-                .filter(|s| pin(s) == pin_of(&e.expected_session))
-                .ok_or_else(|| refused(Reason::RevisionMismatch))?;
-            if replay_in_use(&intents, &e.replay_key.0) {
-                return Err(refused(Reason::ReplayKeyInUse));
-            }
-            self.intent_caps(&intents, Some(&member))?;
-            planned.push((member, generation, session, e.replay_key.0.clone()));
-        }
-        let open = intents.iter().filter(|i| i.is_open() && !i.exempt).count();
-        if open.saturating_add(planned.len()) > MAX_INTENTS_PER_SWARM {
-            return Err(self.busy());
-        }
-        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
-        for (member, generation, session, replay_key) in planned {
-            let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);
-            spec.member = Some(member);
-            spec.generation = generation;
-            spec.expected_session = Some(pin(&session));
-            spec.placement = Some(PlacementRecord::Paseo(placement.clone()));
-            // A rebind moves the session's own native object.
-            spec.binding_kind = Some(self.decoded(&swarm, "session", session_kind(&session))?);
-            let intent = self.issue(spec, swarm, seq, now)?;
-            seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
-            write.intents.push(IntentUpsert {
-                intent,
-                expected: None,
-            });
-        }
-        let revision = record
-            .placement_revision
-            .checked_add(1)
-            .ok_or(KernelError::Internal)?;
-        write.placement = Some(PlacementWrite {
-            expected: record.placement_revision,
-            placement,
-        });
-        let issued = member_intents(&write);
-        let result = to_object(&PlacementChangeResult {
-            placement_revision: uint(revision)?,
-            intents: issued,
-        })?;
-        write.audit.push(audit(
-            "placement.change",
-            format!(
-                "placement_revision {revision} rebind {} by {operator}",
-                p.rebind.len()
-            ),
-        ));
-        write.operation = Some(self.operation(key, digest, &result)?);
-        self.commit_lifecycle_write(write)?;
-        Ok((result, Vec::new()))
-    }
-
     // ------------------------------------------------------------ Apply plan
 
     /// The Apply plan of a `kernel` `policy.commit` (SPEC §14.8), added to `write`
@@ -1481,7 +1360,7 @@ impl<S: Store> Service<S> {
         let swarm = write.swarm;
         let now = write.at;
         let plan = p.plan.ok_or_else(|| refused(Reason::PlanInvalid))?;
-        let restore = p.workspace.is_some();
+        let restore = p.ext.workspace.is_some();
         // 1. Shape: one entry per member, unique replay keys, no archive/reset in a
         // Restore.
         let mut keys: BTreeSet<&ReplayKey> = BTreeSet::new();
@@ -1494,13 +1373,7 @@ impl<S: Store> Service<S> {
                 return Err(refused(Reason::PlanInvalid));
             }
         }
-        for extra in [
-            p.publication.as_ref().map(|x| &x.replay_key.0),
-            p.workspace.as_ref().map(|x| &x.replay_key.0),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for extra in p.ext.replay_keys() {
             if !keys.insert(extra) {
                 return Err(refused(Reason::PlanInvalid));
             }
@@ -1594,10 +1467,7 @@ impl<S: Store> Service<S> {
         }) {
             return Err(refused(Reason::ReplayKeyInUse));
         }
-        let extra = plan
-            .len()
-            .saturating_add(usize::from(p.publication.is_some()))
-            .saturating_add(usize::from(p.workspace.is_some()));
+        let extra = plan.len().saturating_add(p.ext.replay_keys().count());
         let counted = open.iter().filter(|i| !i.exempt).count();
         // The exempt-intent gate holds for a plan that issues any counted intent
         // (Lead ruling #1516); a plan that issues none cannot grow the open set.
@@ -1649,34 +1519,7 @@ impl<S: Store> Service<S> {
             Some(new) => new.authority.placement(),
             None => self.authority_of(&swarm)?.placement(),
         };
-        let mut roots: Vec<IntentId> = Vec::new();
-        if let Some(w) = &p.workspace {
-            let mut spec = Spec::new(
-                IntentKind::Workspace,
-                IntentOrigin::Restore,
-                w.replay_key.0.clone(),
-            );
-            spec.project_ref = Some(w.project_ref.as_str().to_owned());
-            spec.binding_kind = Some(w.binding_kind.0.clone());
-            let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
-            roots.push(intent.intent_id);
-            write.intents.push(IntentUpsert {
-                intent,
-                expected: None,
-            });
-        }
-        if let Some(pb) = &p.publication {
-            let mut spec = Spec::new(IntentKind::Publish, origin, pb.replay_key.0.clone());
-            spec.publication_digest = Some(digest_bytes(&pb.publication_digest)?);
-            spec.binding_kind = Some(pb.binding_kind.0.clone());
-            spec.depends_on = roots.clone();
-            let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
-            roots.push(intent.intent_id);
-            write.intents.push(IntentUpsert {
-                intent,
-                expected: None,
-            });
-        }
+        let roots = self.issue_plan_part(write, p.ext, origin, &mut seq)?;
         for e in plan {
             write.intents.push(IntentUpsert {
                 intent: self.plan_intent(
@@ -1697,7 +1540,7 @@ impl<S: Store> Service<S> {
             format!(
                 "entries {} publication {} workspace {}",
                 plan.len(),
-                p.publication.is_some(),
+                p.ext.publication.is_some(),
                 restore
             ),
         ));
@@ -1899,8 +1742,7 @@ mod tests {
             binding: None,
             launch: None,
             placement: None,
-            project_ref: None,
-            publication_digest: None,
+            ext: IntentPart::default(),
             depends_on: Vec::new(),
             replay_key: ReplayKey::parse("rk").expect("replay key"),
             state,

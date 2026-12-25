@@ -271,13 +271,12 @@ mod tests {
         ),
         (
             "core/src/lineage.rs",
-            "H1-6 part 4",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
+                ("IntentPart", 1),
                 ("Placement", 4),
-                ("paseo", 1),
+                ("paseo", 2),
                 ("placement", 7),
-                ("project_ref", 1),
-                ("publication_digest", 1),
                 ("switch", 1),
             ],
         ),
@@ -404,7 +403,12 @@ mod tests {
         ),
         (
             "proto/src/lifecycle.rs",
-            "H1-6 part 4",
+            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
+            &[("mode_revision", 1), ("switch", 1)],
+        ),
+        (
+            "proto/src/lifecycle.rs",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
                 ("PlacementWire", 3),
                 ("paseo", 2),
@@ -415,11 +419,6 @@ mod tests {
         ),
         (
             "proto/src/lifecycle.rs",
-            "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
-            &[("mode_revision", 1), ("switch", 1)],
-        ),
-        (
-            "proto/src/lifecycle.rs",
             "stays: the revision of the core `placement`",
             &[("placement_revision", 1)],
         ),
@@ -427,11 +426,6 @@ mod tests {
             "proto/src/preauth.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[("paseo", 1), ("serves_extension", 2)],
-        ),
-        (
-            "proto/src/wire.rs",
-            "H1-6 part 4",
-            &[("PublicationWire", 1), ("WorkspaceWire", 1)],
         ),
         (
             "proto/src/wire.rs",
@@ -447,6 +441,11 @@ mod tests {
             "proto/src/wire.rs",
             "stays: `registration` of `swarm.create`",
             &[("registration", 1)],
+        ),
+        (
+            "proto/src/wire.rs",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
+            &[("PublicationWire", 1), ("WorkspaceWire", 1)],
         ),
         (
             "server/src/caller.rs",
@@ -513,7 +512,12 @@ mod tests {
         (
             "server/src/methods/control.rs",
             "stays: `swarm.create` has fields of these names",
-            &[("placement", 2), ("registration", 4)],
+            &[("paseo", 1), ("placement", 3), ("registration", 4)],
+        ),
+        (
+            "server/src/methods/control.rs",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
+            &[("PlanPart", 2)],
         ),
         (
             "server/src/methods/control.rs",
@@ -537,18 +541,13 @@ mod tests {
         ),
         (
             "server/src/methods/intents.rs",
-            "H1-6 part 4",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
-                ("Placement", 2),
-                ("PlacementChange", 1),
-                ("PlacementChangeParams", 2),
-                ("PlacementChangeResult", 2),
-                ("PublicationWire", 1),
-                ("WorkspaceWire", 1),
-                ("paseo", 8),
-                ("placement", 31),
-                ("project_ref", 6),
-                ("publication_digest", 6),
+                ("IntentPart", 3),
+                ("Placement", 1),
+                ("PlanPart", 3),
+                ("paseo", 4),
+                ("placement", 16),
             ],
         ),
         (
@@ -566,22 +565,15 @@ mod tests {
         (
             "server/src/methods/intents.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
-            &[("ExtMethod", 2), ("kernel_only", 1)],
+            &[("kernel_only", 1)],
         ),
         (
             "server/src/methods/intents.rs",
-            "stays: the revision of the core `placement`",
-            &[("placement_revision", 6)],
-        ),
-        (
-            "server/src/methods/lifecycle.rs",
-            "H1-6 part 4",
+            "stays: the kernel hands the extension its part of a plan, a report or a row",
             &[
-                ("paseo", 5),
-                ("placement", 7),
-                ("project_ref", 3),
-                ("publication_digest", 3),
-                ("switch", 1),
+                ("issue_plan_part", 1),
+                ("replay_keys", 2),
+                ("workspace_done", 1),
             ],
         ),
         (
@@ -593,6 +585,18 @@ mod tests {
             "server/src/methods/lifecycle.rs",
             "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[("mode_revision", 2)],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
+            &[
+                ("IntentPart", 2),
+                ("paseo", 6),
+                ("placement", 7),
+                ("project_ref", 2),
+                ("publication_digest", 2),
+                ("switch", 1),
+            ],
         ),
         (
             "server/src/methods/lifecycle.rs",
@@ -668,18 +672,6 @@ mod tests {
         ),
         (
             "store/src/authority.rs",
-            "H1-6 part 4",
-            &[
-                ("Placement", 2),
-                ("placement", 5),
-                ("placement_project", 2),
-                ("placement_workspace", 2),
-                ("project_ref", 6),
-                ("workspace_ref", 6),
-            ],
-        ),
-        (
-            "store/src/authority.rs",
             "H1-6 part 5",
             &[
                 ("ADOPTED_EVENT", 2),
@@ -740,6 +732,18 @@ mod tests {
         ),
         (
             "store/src/authority.rs",
+            "H1-7",
+            &[
+                ("Placement", 2),
+                ("placement", 5),
+                ("placement_project", 2),
+                ("placement_workspace", 2),
+                ("project_ref", 6),
+                ("workspace_ref", 6),
+            ],
+        ),
+        (
+            "store/src/authority.rs",
             "stays: the revision of the core `placement`",
             &[("placement_revision", 6)],
         ),
@@ -789,23 +793,26 @@ mod tests {
         ),
         (
             "store/src/lifecycle.rs",
-            "H1-6 part 4",
+            "H1-6 part 5",
+            &[("swarm_transitions", 1)],
+        ),
+        (
+            "store/src/lifecycle.rs",
+            "H1-7",
             &[
-                ("Placement", 3),
-                ("paseo", 3),
+                ("Placement", 1),
                 ("placement", 7),
                 ("placement_project", 4),
                 ("placement_workspace", 4),
-                ("project_ref", 7),
-                ("publication_digest", 3),
-                ("switch", 1),
-                ("workspace_ref", 4),
+                ("project_ref", 3),
+                ("publication_digest", 2),
+                ("workspace_ref", 1),
             ],
         ),
         (
             "store/src/lifecycle.rs",
-            "H1-6 part 5",
-            &[("swarm_transitions", 1)],
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
+            &[("paseo", 1)],
         ),
         (
             "store/src/lifecycle.rs",
@@ -814,13 +821,17 @@ mod tests {
         ),
         (
             "store/src/lifecycle.rs",
-            "stays: the revision of the core `placement`",
-            &[("placement_revision", 2)],
+            "stays: the kernel hands the extension its part of a plan, a report or a row",
+            &[
+                ("part_from", 2),
+                ("placement_columns", 2),
+                ("placement_from", 2),
+            ],
         ),
         (
-            "store/src/schema.rs",
-            "H1-6 part 4",
-            &[("publication_digest", 1)],
+            "store/src/lifecycle.rs",
+            "stays: the revision of the core `placement`",
+            &[("placement_revision", 2)],
         ),
         (
             "store/src/schema.rs",
@@ -835,6 +846,7 @@ mod tests {
                 ("placement_project", 2),
                 ("placement_workspace", 2),
                 ("project_ref", 1),
+                ("publication_digest", 1),
                 ("registration_project", 1),
                 ("registration_revision", 2),
                 ("registration_title", 1),
@@ -861,7 +873,6 @@ mod tests {
             "stays: the revision of the core `placement`",
             &[("placement_revision", 3)],
         ),
-        ("store/src/start.rs", "H1-6 part 4", &[("placement", 3)]),
         (
             "store/src/start.rs",
             "H1-6 part 5",
@@ -878,6 +889,7 @@ mod tests {
                 ("manifest", 2),
                 ("mode_revision", 7),
                 ("native_mode", 1),
+                ("placement", 3),
                 ("shadow", 22),
                 ("shadow_aggregates", 4),
                 ("shadow_aliases", 1),
@@ -1219,12 +1231,12 @@ mod tests {
             places("IntentOrigin::Placement"),
             at(&[
                 decides,
-                // The `cleanup` of an intent of the extension, and the `rebind` itself.
-                ("server/src/methods/intents.rs", "IntentOrigin::Placement"),
                 (
-                    "server/src/methods/intents.rs",
+                    "server/src/ext_paseo/placement.rs",
                     "let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);"
                 ),
+                // The `cleanup` of an intent of the extension.
+                ("server/src/methods/intents.rs", "IntentOrigin::Placement"),
                 // The same rule as a filter of the list.
                 ("store/src/lifecycle.rs", "IntentOrigin::Placement,"),
             ])

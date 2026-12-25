@@ -1,5 +1,6 @@
 //! The tables of the Paseo migration extension (SPEC §15.12): switches, their settlements and
 //! hand-back records, and shadow comparison.
 
+pub(crate) mod intents;
 pub(crate) mod shadow;
 pub(crate) mod switch;

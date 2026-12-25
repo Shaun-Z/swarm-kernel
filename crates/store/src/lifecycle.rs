@@ -7,9 +7,8 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use swarm_kernel_core::authority::{AuthMethod, PlacementRecord};
+use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::EffectDomain;
-use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
     SessionId, SwarmId,
@@ -26,12 +25,13 @@ use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
 use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
+use crate::ext_paseo::intents::{part_from, placement_columns, placement_from};
 use crate::{
     ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
     commit_policy_in, points, push_audit, record_operation, session_record,
 };
 
-fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
+pub(crate) fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
     <[u8; 32]>::try_from(v).map_err(|_| corrupt())
 }
 
@@ -445,16 +445,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             (None, None) => None,
             _ => return Err(corrupt()),
         };
-        let placement = match (b.2, b.3, d.5) {
-            (Some(project_ref), Some(workspace_ref), None) => {
-                Some(PlacementRecord::Paseo(Placement {
-                    project_ref,
-                    workspace_ref,
-                }))
-            }
-            (None, None, opaque) => opaque.map(PlacementRecord::Opaque),
-            _ => return Err(corrupt()),
-        };
+        let placement = placement_from(b.2, b.3, d.5)?;
         // The leasing principal and its `attach_epoch` come together (both absent on
         // a lease from before store version 14), only with a lease, and an
         // `attach_epoch` is never 0 (Lead #141 item 2).
@@ -518,8 +509,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             binding: a.9,
             launch,
             placement,
-            project_ref: b.4,
-            publication_digest: b.5.map(bytes32).transpose()?,
+            ext: part_from(b.4, b.5)?,
             depends_on,
             replay_key: parse::<ReplayKey>(&b.7)?,
             state,
@@ -557,11 +547,7 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
             if IntentState::parse(&s) == Some(*state) && uint(e)? == *epoch => {}
         _ => return Err(StoreError::Conflict),
     }
-    let (pair, opaque) = match &i.placement {
-        None => (None, None),
-        Some(PlacementRecord::Paseo(pair)) => (Some(pair), None),
-        Some(PlacementRecord::Opaque(text)) => (None, Some(text.as_str())),
-    };
+    let [project, workspace, opaque] = placement_columns(i.placement.as_ref());
     tx.execute(
         &format!(
             "INSERT INTO intents ({INTENT_COLUMNS})
@@ -592,10 +578,10 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
             i.binding,
             i.launch.map(|l| l.launch.to_vec()),
             i.launch.map(|l| l.prompt.to_vec()),
-            pair.map(|p| p.project_ref.as_str()),
-            pair.map(|p| p.workspace_ref.as_str()),
-            i.project_ref,
-            i.publication_digest.map(|d| d.to_vec()),
+            project,
+            workspace,
+            i.ext.project_ref,
+            i.ext.publication_digest.map(|d| d.to_vec()),
             join(&i.depends_on),
             i.replay_key.as_str(),
             i.state.as_str(),

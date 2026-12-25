@@ -1275,10 +1275,10 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
         };
         lines.push(field("placement", text));
     }
-    if let Some(r) = &i.project_ref {
+    if let Some(r) = &i.ext.project_ref {
         lines.push(field("project_ref", quoted(r)));
     }
-    if let Some(d) = &i.publication_digest {
+    if let Some(d) = &i.ext.publication_digest {
         lines.push(field("publication", format!("sha256:{}", hex(d))));
     }
     lines.push(field("action", action));

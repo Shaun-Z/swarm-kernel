@@ -8,6 +8,7 @@ pub mod comparison;
 pub(crate) mod downgrade;
 pub(crate) mod manifest;
 pub(crate) mod offline;
+pub(crate) mod placement;
 pub(crate) mod register;
 pub(crate) mod shadow;
 pub(crate) mod switch;

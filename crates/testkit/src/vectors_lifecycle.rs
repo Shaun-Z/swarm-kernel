@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::{EffectDomain, intent_may_have_run};
+use swarm_kernel_core::ext_paseo::plan::IntentPart;
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState,
@@ -337,8 +338,10 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .transpose()?,
             launch,
             placement: None,
-            project_ref: None,
-            publication_digest: opt_digest(i, "publication_digest")?,
+            ext: IntentPart {
+                project_ref: None,
+                publication_digest: opt_digest(i, "publication_digest")?,
+            },
             depends_on: i
                 .get("depends_on")
                 .and_then(Value::as_array)

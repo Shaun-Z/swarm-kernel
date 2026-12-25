@@ -7,6 +7,7 @@
 //! the Orchestrator's default rules include guide access, and `paseo.read` or
 //! `swarm.propose` grant guide reading.
 
+pub mod plan;
 pub mod shadow;
 pub mod switch;
 

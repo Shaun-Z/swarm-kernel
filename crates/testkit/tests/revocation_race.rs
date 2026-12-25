@@ -19,6 +19,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+    use swarm_kernel_core::ext_paseo::plan::IntentPart;
     use swarm_kernel_core::ids::{
         BindingKind, DeliveryId, DriverId, IntentId, MemberId, NodeId, ReplayKey, SessionId,
         SwarmId,
@@ -256,8 +257,7 @@ mod tests {
             binding: None,
             launch: None,
             placement: None,
-            project_ref: None,
-            publication_digest: None,
+            ext: IntentPart::default(),
             depends_on: Vec::new(),
             replay_key: ReplayKey::parse("rk-late").unwrap(),
             state: IntentState::Pending,
