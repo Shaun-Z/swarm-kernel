@@ -639,12 +639,18 @@ mod tests {
     fn check_refusal(name: &str, intent: Value, refuse: &[Value; 2], want: bool) {
         let key = intent["replay_key"].clone();
         let epoch = intent["lease_epoch"].clone();
+        // The `cleanup` of an intent of the extension is marked as its work (SPEC §15.12).
+        let origin = if intent["kind"] == "rebind" {
+            "placement"
+        } else {
+            "superseded"
+        };
         let mut lists = json!({"name": "after", "result_fields": {
             "intents.0.state": "failed", "intents.0.lease_epoch": epoch}});
         let mut lease_fields = json!({"name": "lease", "result": {"intents": []}});
         if want {
             lists["result_fields"] = json!({"intents.0.kind": "cleanup",
-                "intents.0.state": "pending", "intents.0.origin": "superseded",
+                "intents.0.state": "pending", "intents.0.origin": origin,
                 "intents.0.outcome_unknown": false, "intents.0.lease_epoch": 0,
                 "intents.0.replay_key": key, "intents.1.state": "failed",
                 "intents.1.lease_epoch": epoch});
@@ -848,8 +854,13 @@ mod tests {
         ]));
         let entries = [(I1, 2, "refused"), (I2, 2, "refused")];
         let pair = |kind: &str| {
+            let origin = if kind == "rebind" {
+                "placement"
+            } else {
+                "superseded"
+            };
             json!([{"kind": kind, "state": "failed"},
-                {"kind": "cleanup", "state": "pending", "origin": "superseded"}])
+                {"kind": "cleanup", "state": "pending", "origin": origin}])
         };
         run(
             "two refusals",

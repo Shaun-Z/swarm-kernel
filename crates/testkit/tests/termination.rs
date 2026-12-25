@@ -729,7 +729,7 @@ mod tests {
         k.operator("intent.resolve", &retry(I1));
         assert_eq!(k.lease(), ["rk-first"]);
         k.bind_kid("rk-first", "agent-1");
-        k.cleaned_up("rk-second", SUPERSEDED, "superseded");
+        k.cleaned_up("rk-second", SUPERSEDED, "placement");
     }
 
     /// The archive of a terminated member is `uncertain` while another member is created;
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(k.lease(), ["rk-rebind"]);
         k.lapse("rk-rebind");
         k.wait(QUARTER_HOUR);
-        k.cleaned_up("rk-rebind", EXPIRED, "superseded");
+        k.cleaned_up("rk-rebind", EXPIRED, "placement");
     }
 
     /// With a `never_bound` member in the same tick: both cleanups get their own place
