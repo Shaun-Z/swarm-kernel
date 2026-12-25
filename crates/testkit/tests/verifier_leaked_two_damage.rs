@@ -221,8 +221,8 @@ mod tests {
     fn world() -> H {
         let (mut w, members) = first_world();
         elsewhere(&mut w, &members);
-        // Nobody leases it.
-        w.spawn("b", 0, 2, "b-late", "codex");
+        // Nobody leases it. In this Swarm driver B set the place.
+        w.spawn("b", 1, 2, "b-late", "codex");
         w.h
     }
 

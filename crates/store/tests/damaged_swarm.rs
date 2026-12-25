@@ -12107,9 +12107,9 @@ mod tests {
                                  WHERE swarm_id = '{BAD}';
                              UPDATE swarm_authority SET origin = 'created', mode_revision = 0,
                                  placement_revision = 0, placement_project = NULL,
-                                 placement_workspace = NULL, registration_project = NULL,
-                                 registration_workspace = NULL, registration_title = NULL,
-                                 registration_revision = 0 WHERE swarm_id = '{BAD}'"
+                                 placement_workspace = NULL, placed_by = NULL,
+                                 registration_project = NULL, registration_workspace = NULL,
+                                 registration_title = NULL, registration_revision = 0 WHERE swarm_id = '{BAD}'"
                         ))
                         .unwrap();
                     let o = caller(&self.h, "operator");
