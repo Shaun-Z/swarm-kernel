@@ -124,6 +124,11 @@ fn intents_of(
             read::<IntentStateResult>(result)?;
             Vec::new()
         }
+        // It names no intent, but holds a field that only a connection with the echo gets.
+        Method::DriverAttach => {
+            read::<DriverAttachResult>(result)?;
+            Vec::new()
+        }
         // Only a connection with the echo asks for one of these.
         Method::Extension(_) => Vec::new(),
         _ if result.contains_key("intents") => return Err(UnreadableRecord),
@@ -198,6 +203,24 @@ mod tests {
                 let shown = shown_of_stored(method, result.clone(), echo);
                 assert_eq!(shown, Err(UnreadableRecord), "{method:?}");
             }
+        }
+    }
+
+    /// The revision in the result of an attach is the extension's, also under a damaged name.
+    #[test]
+    fn an_attach_is_read_strictly() {
+        let result = |name: &str| {
+            let r = json!({"driver_epoch": 2, name: 3});
+            r.as_object().cloned().unwrap()
+        };
+        let whole = result("mode_revision");
+        let bare = json!({"driver_epoch": 2}).as_object().cloned();
+        let shown =
+            |r: &Map<String, Value>, echo| shown_of_stored(Method::DriverAttach, r.clone(), echo);
+        assert_eq!(shown(&whole, true), Ok(Some(whole.clone())));
+        assert_eq!(shown(&whole, false), Ok(bare));
+        for echo in [false, true] {
+            assert_eq!(shown(&result("mode_revisioo"), echo), Err(UnreadableRecord));
         }
     }
 }

@@ -1357,6 +1357,400 @@ mod tests {
         used(set, "expected_mode_revision", "driver.attach");
     }
 
+    /// What a switch away from `kernel` does to the open deliveries and the waiting proposals:
+    /// nothing as long as there is none, and an abort brings no proposal back.
+    fn ended_by_a_switch<S: FixtureStore>(set: &mut Used) {
+        let on = json!({"swarm_id": ON});
+        for answer in ["member.approve", "member.reject"] {
+            for way in ["none", "aborted", "switched"] {
+                let mut w = World::<S>::new(false);
+                w.attach(1);
+                let p = json!({"swarm_id": ON, "session": w.session("alice"),
+                    "operation_id": "op-cred"});
+                let alice = w.done("operator", "session.credential.issue", &p);
+                let p = json!({"swarm_id": ON, "session": w.session("rob"), "report_id": "r1",
+                    "state": "unavailable", "reason": "usage_limit",
+                    "retry_after_ms": 60_000_000});
+                w.done("driver", "driver.availability", &p);
+                let running = json!({"sessions": [{"session": w.session("lead"),
+                    "state": "running"}]});
+                w.done("driver", "driver.occupancy", &running);
+                let leased = w.send("lead", "alice", "m-leased")["message_id"].clone();
+                w.done("driver", "driver.lease", &json!({}));
+                let queued = w.send("lead", "bob", "m-queued")["message_id"].clone();
+                let mut p = w.proposed("rk-late");
+                if answer == "member.reject" {
+                    p.as_object_mut().unwrap().remove("proposal_digest");
+                }
+                if way != "none" {
+                    w.heard.clear();
+                    let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+                    if way == "aborted" {
+                        let p = json!({"transition_id": id, "reason": "r",
+                            "operation_id": "op-abort"});
+                        w.ext("paseo.swarm.mode.abort", &p);
+                    } else {
+                        w.h.clock.advance(61_000);
+                        w.h.tick().unwrap();
+                        let p = json!({"transition_id": id, "operation_id": "op-back"});
+                        w.ext("paseo.swarm.mode.commit", &p);
+                        w.import(99);
+                        w.attach(2);
+                    }
+                }
+                let switched = way == "switched";
+                let want = if switched {
+                    [["uncertain", "expired"]; 2]
+                } else {
+                    [["dispatching", "queued"]; 2]
+                };
+                let list = w.done("operator", "message.list", &on)["messages"].clone();
+                let got = [&leased, &queued].map(|id| {
+                    let listed = list.as_array().unwrap().iter();
+                    let listed = listed.clone().find(|m| &m["message_id"] == id).unwrap();
+                    let p = json!({"message_id": id});
+                    let one = w.done("operator", "message.get", &p);
+                    [listed, &one["message"]].map(|m| m["delivery"]["state"].clone())
+                });
+                for (n, [listed, one]) in got.iter().enumerate() {
+                    assert_eq!([listed, one], [want[0][n], want[1][n]], "{way} {n}");
+                }
+                let told = w.heard.iter().filter_map(|e| match e {
+                    Event::MessageState { params, .. } => Some(json!(params)["state"].clone()),
+                    _ => None,
+                });
+                let told: BTreeSet<String> = told.map(|s| s.to_string()).collect();
+                let ends = ["\"expired\"", "\"uncertain\""].map(str::to_owned);
+                assert_eq!(told == BTreeSet::from(ends), switched, "{way} {told:?}");
+                // `swarm.status` counts the open ones, and says what is known of a member.
+                let status = w.done("operator", "swarm.status", &on);
+                let of = |member: &str| {
+                    let all = status["members"].as_array().unwrap().iter();
+                    all.clone().find(|m| m["member_id"] == member).unwrap()
+                };
+                assert_eq!(of("bob")["queued_in"], u64::from(!switched), "{status}");
+                assert_eq!(of("rob").get("availability").is_none(), switched);
+                assert_eq!(of("lead").get("occupancy").is_none(), switched);
+                let id = alice["credential_id"].as_str().unwrap().parse().unwrap();
+                let c = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
+                let info = w.call_as(&c.at(Version::V0_3), "alice", "session.info", &json!({}));
+                let ended = reason(&info) == "unauthenticated";
+                assert_eq!(ended, switched, "{way}: {info}");
+
+                let shown = w.done("operator", "member.proposals", &on);
+                let now = &shown["proposals"][0]["state"];
+                let closed = way != "none";
+                assert_eq!(now, if closed { "superseded" } else { "pending" });
+                let r = w.call("operator", answer, &p);
+                let why = if closed { "proposal_closed" } else { "none" };
+                assert_eq!(reason(&r), why, "{answer} {way}: {r}");
+            }
+            used(set, "proposal_closed", answer);
+        }
+        for place in [
+            "message.list",
+            "message.get",
+            "message.state",
+            "swarm.status",
+            "member.proposals",
+        ] {
+            used(set, "state", place);
+        }
+    }
+
+    /// The hidden `rebind` of `rob` is done, by `who`.
+    fn moved_by<S: FixtureStore>(w: &mut World<S>, who: &str) {
+        w.echo = true;
+        let all = w.done(who, "driver.intents", &json!({"swarm_id": ON}));
+        assert_eq!(all["intents"][0]["kind"], "rebind", "{all}");
+        let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+            "intent_id": all["intents"][0]["intent_id"],
+            "binding": {"kind": "paseo", "agent_id": "new"}});
+        w.done(who, "session.bind", &p);
+        w.echo = false;
+    }
+
+    /// Two drivers with the echo, attached.
+    fn with_two_drivers<S: FixtureStore>(intents: &[Value]) -> World<S> {
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack", "lifecycle", "availability", "ext.paseo"]})
+        };
+        let principals = json!({"operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                "capabilities": ["ext.paseo", "availability"]},
+            "driver": driver(DRV), "driver2": driver("drv_2123456789ABCDEFGHJKMNPQRS")});
+        let mut w = World::<S>::seeded_with(intents, &json!({"principals": principals}));
+        w.echo = true;
+        w.attach(1);
+        let p = json!({"swarm_id": ON, "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": "op-second"});
+        w.done("driver2", "driver.attach", &p);
+        w.echo = false;
+        w
+    }
+
+    /// The core work that a done hidden `rebind` leaves, and the answers that follow from it.
+    fn after_a_move<S: FixtureStore>(set: &mut Used) {
+        let rebind = || invisible("move", "rebind", json!({}));
+        // A delivery that may have been handed over does not follow the member.
+        for who in ["nobody", "driver", "driver2"] {
+            let mut w = with_two_drivers::<S>(&[rebind()]);
+            w.send("lead", "rob", "m1");
+            let l = w.done("driver", "driver.lease", &json!({}))["leases"][0].clone();
+            let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+                "outcome": {"kind": "uncertain"}});
+            w.done("driver", "driver.report", &p);
+            if who != "nobody" {
+                moved_by(&mut w, who);
+            }
+            // The old owner archives its agent, unless it took the new one itself.
+            let all = listed(&mut w, false);
+            let kinds: Vec<&Value> = all.iter().map(|i| &i["kind"]).collect();
+            let archive = json!("archive");
+            let want = if who == "driver2" {
+                vec![&archive]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(kinds, want, "{who}");
+            if let [archive] = &all[..] {
+                assert_eq!(archive["origin"], "superseded");
+                let leased = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+                assert_eq!(leased["intents"][0]["intent_id"], archive["intent_id"]);
+            }
+            let p = json!({"swarm_id": ON, "delivery_id": l["delivery_id"], "action": "requeue",
+                "accept_duplicate": true, "operation_id": "op-again"});
+            let r = w.call("operator", "delivery.resolve", &p);
+            let why = if who == "nobody" {
+                "none"
+            } else {
+                "owner_changed"
+            };
+            assert_eq!(reason(&r), why, "{who}: {r}");
+        }
+        used(set, "owner_changed", "delivery.resolve");
+        // The new session belongs to the driver that completed the move. A delivery that waits
+        // and may have reached the old one becomes `uncertain`.
+        for who in ["nobody", "driver", "driver2"] {
+            let mut w = with_two_drivers::<S>(&[rebind()]);
+            w.send("lead", "rob", "m1");
+            let l = w.done("driver", "driver.lease", &json!({}))["leases"][0].clone();
+            let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+                "outcome": {"kind": "uncertain"}});
+            w.done("driver", "driver.report", &p);
+            let p = json!({"swarm_id": ON, "delivery_id": l["delivery_id"], "action": "requeue",
+                "accept_duplicate": true, "operation_id": "op-again"});
+            w.done("operator", "delivery.resolve", &p);
+            if who != "nobody" {
+                moved_by(&mut w, who);
+            }
+            let p = json!({"message_id": l["message"]["message_id"]});
+            let shown = w.done("operator", "message.get", &p);
+            let want = if who == "nobody" {
+                "queued"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(
+                shown["message"]["delivery"]["state"], want,
+                "{who}: {shown}"
+            );
+            w.send("lead", "rob", "m2");
+            let (owner, other) = if who == "driver2" {
+                ("driver2", "driver")
+            } else {
+                ("driver", "driver2")
+            };
+            let mut leased = |d| w.done(d, "driver.lease", &json!({}))["leases"].clone();
+            assert_eq!(leased(other), json!([]), "{who}");
+            assert_eq!(leased(owner).as_array().unwrap().len(), 1, "{who}");
+            let end = json!({"swarm_id": ON, "session": w.session("rob"), "reason": "exited",
+                "operation_id": "op-end"});
+            let r = w.call(other, "session.end", &end);
+            assert_eq!(r["error"]["code"], "not_found", "{who}: {r}");
+            w.done(owner, "session.end", &end);
+        }
+        used(set, "not_found", "session.end");
+        // A `reset` that had started ends too, and its driver cleans up.
+        let ran = json!({"state": "uncertain", "lease_epoch": 1, "driver_id": DRV});
+        let mut w = World::<S>::seeded(&[intent("core", "reset", "rob", ran)]);
+        w.echo = true;
+        w.attach(1);
+        let p = w.moved("proj-9", &["rob"]);
+        w.ext("paseo.placement.change", &p);
+        moved_by(&mut w, "driver");
+        let mut all = listed(&mut w, false);
+        all.sort_by_key(|i| i["kind"].to_string());
+        let shown = |i: &Value| ["kind", "state", "origin"].map(|k| i[k].clone());
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(shown(&all[0]), ["cleanup", "pending", "superseded"]);
+        assert_eq!(shown(&all[1]), ["reset", "failed", "reset"]);
+        assert_eq!(all[1]["reason"], "superseded");
+        let leased = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+        assert_eq!(leased["intents"][0]["intent_id"], all[0]["intent_id"]);
+        used(set, "superseded", "intent.list");
+        // The driver learns that its session is the current one, whoever asks.
+        let mut w = World::<S>::seeded(&[rebind()]);
+        w.echo = true;
+        w.attach(1);
+        moved_by(&mut w, "driver");
+        let bind = |id: &str, op: &str| {
+            json!({"swarm_id": ON, "member_id": "rob", "operation_id": op,
+                "intent_id": intent_id(id), "binding": {"kind": "paseo", "agent_id": "new"}})
+        };
+        let again = w.done("driver", "session.bind", &bind("move", "op-bind"));
+        assert_eq!(again["session"], w.session("rob"));
+        let ask = json!({"method": "session.bind", "operation_id": "op-bind"});
+        let looked = w.done("driver", "operation.lookup", &ask);
+        assert_eq!(looked["result"], again);
+        // Under another operation the intent is one that never existed.
+        let hidden = w.call("driver", "session.bind", &bind("move", "op-1"));
+        let never = w.call("driver", "session.bind", &bind("never", "op-2"));
+        assert_eq!((reason(&hidden), &hidden), ("intent_stale", &never));
+    }
+
+    /// A generated member that a switch imports has no launch, so nothing can start it again.
+    fn without_a_launch<S: FixtureStore>(set: &mut Used) {
+        for moved in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            let p = w.kid("kid", "p2", "rk-kid");
+            w.done("driver", "member.spawn", &p);
+            let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+            let p = json!({"swarm_id": ON, "member_id": "kid", "operation_id": "op-kid",
+                "intent_id": all["intents"][0]["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": "kid"}});
+            w.done("driver", "session.bind", &p);
+            if moved {
+                w.back();
+                let mut p = w.commit(&MEMBERS);
+                p.as_object_mut().unwrap().remove("plan");
+                let kid = json!({"member_id": "kid", "role_id": "worker", "pool": "p1",
+                    "parent_member_id": "lead"});
+                p["policy"]["members"].as_array_mut().unwrap().push(kid);
+                w.ext("policy.commit", &p);
+                let id = w.begin_kernel_with(99, &["kid"]);
+                w.commit_binding(&id, &[&MEMBERS[..], &["kid"]].concat());
+                w.attach(2);
+            }
+            let p = w.reset("kid", "rk-again");
+            let r = w.call("operator", "member.reset", &p);
+            let why = if moved { "launch_unknown" } else { "none" };
+            assert_eq!(reason(&r), why, "{r}");
+        }
+        used(set, "launch_unknown", "member.reset");
+    }
+
+    /// Core work whose time is over before it was leased: because a hidden `publish` came
+    /// first, or because a switch drains.
+    fn never_leased<S: FixtureStore>(set: &mut Used) {
+        let on = json!({"swarm_id": ON});
+        for hidden in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            let mut p = w.plan(Value::Null);
+            if hidden {
+                p["publication"] = json!({"publication_digest": digest("ee"),
+                    "binding_kind": "paseo", "replay_key": "rk-hidden"});
+            }
+            w.ext("policy.commit", &p);
+            w.done("driver", "driver.intents", &on);
+            w.h.clock.advance(901_000);
+            w.h.tick().unwrap();
+            let all = listed(&mut w, false);
+            let shown = (all.len(), &all[0]["state"], all[0].get("reason"));
+            let expired = json!("expired");
+            let want = if hidden {
+                (1, &json!("failed"), Some(&expired))
+            } else {
+                (1, &json!("uncertain"), None)
+            };
+            assert_eq!(shown, want);
+        }
+        used(set, "expired", "intent.list");
+        for drains in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            if drains {
+                w.begin(json!({"to": "native", "native_mode": "off"}));
+            }
+            let p = json!({"swarm_id": ON, "scope": "one", "actor": w.session("lead"),
+                "target_member_id": "kit", "operation_id": "op-end"});
+            w.done("driver", "member.terminate", &p);
+            let leased = w.done("driver", "driver.intents", &on);
+            let leased = leased["intents"].as_array().unwrap().len();
+            assert_eq!(leased, usize::from(!drains));
+            let state = if drains { "pending" } else { "dispatching" };
+            let all = listed(&mut w, false);
+            assert_eq!(
+                (&all[0]["kind"], &all[0]["state"]),
+                (&json!("archive"), &json!(state))
+            );
+            assert_eq!(w.done("operator", "swarm.status", &on)["intents"][state], 1);
+        }
+        used(set, "pending", "intent.list");
+        used(set, "pending", "swarm.status");
+    }
+
+    /// An `operation_id` that ended a hidden intent is used up, and a lookup does not say so.
+    fn used_operation<S: FixtureStore>(set: &mut Used) {
+        for spent in [false, true] {
+            let core = intent("core", "reset", "bob", json!({}));
+            let mut w = World::<S>::seeded(&[invisible("move", "rebind", json!({})), core]);
+            let end = |id: &str| json!({"intent_id": intent_id(id), "action": "abandon", "operation_id": "op-x"});
+            if spent {
+                w.ext("intent.resolve", &end("move"));
+            }
+            let ask = json!({"method": "intent.resolve", "operation_id": "op-x"});
+            let looked = w.done("operator", "operation.lookup", &ask);
+            assert_eq!(looked, json!({"status": "absent"}));
+            let r = w.call("operator", "intent.resolve", &end("core"));
+            let why = if spent { "operation_conflict" } else { "none" };
+            assert_eq!(reason(&r), why, "{r}");
+        }
+        used(set, "operation_conflict", "intent.resolve");
+    }
+
+    /// Hidden work that may have run holds its member for good, and ends at the request of an
+    /// operator with the echo.
+    fn held_for_good<S: FixtureStore>(set: &mut Used) {
+        for kind in ["rebind", "cleanup"] {
+            let mut i = invisible(
+                "move",
+                kind,
+                json!({"state": "uncertain", "lease_epoch": 1, "driver_id": DRV}),
+            );
+            i["origin"] = json!("placement");
+            let mut w = World::<S>::seeded(&[i]);
+            w.attach(1);
+            for _ in 0..40 {
+                w.h.clock.advance(86_400_000);
+                w.h.tick().unwrap();
+            }
+            w.attach(2);
+            let entry = w.reset_entry("rob");
+            let p = w.plan(entry);
+            let r = w.call("operator", "policy.commit", &p);
+            assert_eq!(reason(&r), "member_busy", "{kind}: {r}");
+            assert!(listed(&mut w, false).is_empty());
+            let all = listed(&mut w, true);
+            let end = json!({"intent_id": all[0]["intent_id"], "action": "abandon",
+                "operation_id": "op-end"});
+            w.ext("intent.resolve", &end);
+            // An abandoned `rebind` leaves a `cleanup`, which holds the member too.
+            for i in listed(&mut w, true) {
+                if i["state"] == "pending" {
+                    let mut end = end.clone();
+                    end["intent_id"] = i["intent_id"].clone();
+                    end["operation_id"] = json!("op-end-2");
+                    w.ext("intent.resolve", &end);
+                }
+            }
+            w.done("operator", "policy.commit", &p);
+        }
+        used(set, "member_busy", "policy.commit");
+    }
+
     fn twins<S: FixtureStore>() {
         let named = exceptions();
         let (mut a, mut b) = (World::<S>::new(false), World::<S>::new(true));
@@ -1390,6 +1784,12 @@ mod tests {
         switched::<S>(&mut set);
         downgraded::<S>(&mut set);
         old_attach::<S>(&mut set);
+        ended_by_a_switch::<S>(&mut set);
+        after_a_move::<S>(&mut set);
+        without_a_launch::<S>(&mut set);
+        never_leased::<S>(&mut set);
+        used_operation::<S>(&mut set);
+        held_for_good::<S>(&mut set);
         let differ: Vec<_> = set.symmetric_difference(&named).collect();
         assert!(
             differ.is_empty(),
