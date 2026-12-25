@@ -9,10 +9,12 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
+    use rusqlite::Connection;
     use serde_json::{Value, json};
+    use swarm_kernel_core::ext_paseo::switch::HandbackPart;
     use swarm_kernel_core::ids::IntentId;
     use swarm_kernel_core::operator::gate_kind;
-    use swarm_kernel_core::traits::Clock;
+    use swarm_kernel_core::traits::{AuthorityStore, Clock};
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
@@ -209,6 +211,11 @@ mod tests {
         }
     }
 
+    /// The record of hidden work in a stored result never leaves the kernel.
+    fn no_record(name: &str, text: &str) {
+        assert!(!text.contains("\"ext_paseo\""), "{name}: {text}");
+    }
+
     struct World<S: FixtureStore> {
         h: Harness<S>,
         names: Names,
@@ -316,6 +323,7 @@ mod tests {
             }
             let r = self.h.call(&c, method, p);
             let raw = r.raw.clone();
+            no_record(method, &String::from_utf8_lossy(&raw));
             self.heard.extend(r.events);
             Value::Object(
                 r.result.unwrap_or_else(|e| {
@@ -455,6 +463,10 @@ mod tests {
                 Some(e) => json!({"error": e}),
                 None => answer,
             };
+            no_record(
+                name,
+                &format!("{answer} {}", String::from_utf8_lossy(&r.raw)),
+            );
             let mut events = r.events;
             self.h.clock.advance(1_000);
             events.extend(self.h.tick().unwrap());
@@ -1066,6 +1078,44 @@ mod tests {
         }
     }
 
+    /// A `reset` that waited for a session which a hidden `rebind` replaces, and what a caller
+    /// that still names that session gets.
+    fn replaced<S: FixtureStore>(set: &mut Used) {
+        let answers = [false, true].map(|moves| {
+            let mut w = World::<S>::seeded(&[invisible("move", "rebind", json!({}))]);
+            w.echo = true;
+            w.attach(1);
+            w.echo = false;
+            let p = w.reset("rob", "rk-core");
+            w.done("operator", "member.reset", &p);
+            if moves {
+                let all = w.ext("driver.intents", &json!({"swarm_id": ON}));
+                let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+                    "intent_id": all["intents"][0]["intent_id"],
+                    "binding": {"kind": "paseo", "agent_id": "new"}});
+                w.echo = true;
+                w.done("driver", "session.bind", &p);
+                w.echo = false;
+            }
+            let core = w.intents().remove(0);
+            assert_eq!(core["replay_key"], "rk-core");
+            let mut p = p;
+            p["replay_key"] = json!("rk-again");
+            p["operation_id"] = json!("op-again");
+            let again = w.call("operator", "member.reset", &p);
+            [
+                core["state"].clone(),
+                core.get("reason").cloned().unwrap_or_default(),
+                json!(reason(&again)),
+            ]
+        });
+        // Without the move the member has an open `reset`, and the session is the current one.
+        assert_eq!(answers[0][..2], [json!("pending"), Value::Null]);
+        assert_ne!(answers[0][2], "revision_mismatch");
+        assert_eq!(answers[1], ["cancelled", "superseded", "revision_mismatch"]);
+        used(set, "superseded", "intent.list");
+    }
+
     /// Core work that a switch refuses or ends.
     fn switched<S: FixtureStore>(set: &mut Used) {
         let mut w = World::<S>::new(false);
@@ -1204,6 +1254,7 @@ mod tests {
         }
         refusals::<S>(&mut set);
         waiting::<S>(&mut set);
+        replaced::<S>(&mut set);
         switched::<S>(&mut set);
         downgraded::<S>(&mut set);
         old_attach::<S>(&mut set);
@@ -1583,6 +1634,127 @@ mod tests {
             assert!(r.result.is_ok(), "{:?}", r.result);
             w.heard.extend(r.events);
             assert_eq!(hints(&mut w), more, "{kind} waits");
+        }
+    }
+
+    /// A result whose record of hidden work was damaged is a damaged row for everyone. It is
+    /// never answered without the filter, and the answer does not say what was hidden.
+    #[test]
+    fn a_damaged_record_answers_nothing() {
+        let other = intent_id("other");
+        for (method, of_the_other) in [("member.terminate", "true"), ("intent.resolve", "[7]")] {
+            let mut said = BTreeSet::new();
+            for damage in [
+                "json_set(result, '$.ext_paseo', json('false'))".to_owned(),
+                "json_set(result, '$.ext_paseo', json('[]'))".to_owned(),
+                "json_set(result, '$.ext_paseo', json('[7]'))".to_owned(),
+                format!("json_set(result, '$.ext_paseo', json('{of_the_other}'))"),
+                "json_set(result, '$.ext_paseo', json('null'))".to_owned(),
+                "json_set(result, '$.ext_paseo', 'x')".to_owned(),
+                format!("json_set(result, '$.ext_paseo', json_array('{other}'))"),
+                "replace(result, 'ext_paseo', 'ext_pasen')".to_owned(),
+            ] {
+                for echo in [false, true] {
+                    let mut w = World::<SqliteStore>::seeded_with(
+                        &[invisible(
+                            "move",
+                            "rebind",
+                            json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV,
+                                "generation": 1, "member_id": "kid"}),
+                        )],
+                        &json!({"sessions": [{"session_id": session_id("lead"),
+                                "member_id": "lead", "driver_id": DRV, "epoch": 1}],
+                            "lineage": [{"member_id": "kid", "parent_member_id": "lead",
+                                "provider": "p2", "state": "admitted"}]}),
+                    );
+                    w.attach(1);
+                    let p = if method == "intent.resolve" {
+                        json!({"intent_id": intent_id("move"), "action": "abandon",
+                            "operation_id": "op-end"})
+                    } else {
+                        json!({"swarm_id": ON, "target_member_id": "kid",
+                            "operation_id": "op-end", "scope": "remove"})
+                    };
+                    w.ext(method, &p);
+                    let dir = w.h.service.store().dir().unwrap().to_owned();
+                    let db = Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                    let sql = format!(
+                        "UPDATE operations SET result = CAST({} AS BLOB) WHERE method = '{method}'",
+                        damage.replace("result,", "CAST(result AS TEXT),")
+                    );
+                    let marked = "SELECT count(*) FROM operations WHERE CAST(result AS TEXT) GLOB '*ext_paseo*'";
+                    let marked: u32 = db.query_row(marked, [], |r| r.get(0)).unwrap();
+                    assert_eq!(marked, 1, "{method}");
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1);
+                    w.echo = echo;
+                    let ask = json!({"method": method, "operation_id": "op-end"});
+                    let r = w.call("operator", "operation.lookup", &ask);
+                    assert!(r.get("result").is_none(), "{damage}: {r}");
+                    said.insert(r.to_string());
+                    // Without the echo the hidden intent is refused before the repeat.
+                    if echo || method == "member.terminate" {
+                        let r = w.call("operator", method, &p);
+                        assert!(r.get("result").is_none(), "{damage}: {r}");
+                        said.insert(r.to_string());
+                    }
+                }
+            }
+            assert_eq!(said.len(), 1, "{method}: {said:#?}");
+        }
+    }
+
+    /// The hand-back record of a downgrade after operations on hidden work: `ext` looks for
+    /// the record of it in every answer, and here also in what is stored.
+    fn handed_back<S: FixtureStore>() {
+        let ran = json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV});
+        let mut of_kid = ran.clone();
+        of_kid["generation"] = json!(1);
+        of_kid["member_id"] = json!("kid");
+        let mut w = World::<S>::seeded_with(
+            &[
+                invisible("move", "rebind", of_kid),
+                invisible("publish", "publish", json!({})),
+            ],
+            &json!({"sessions": [{"session_id": session_id("lead"), "member_id": "lead",
+                    "driver_id": DRV, "epoch": 1}],
+                "lineage": [{"member_id": "kid", "parent_member_id": "lead",
+                    "provider": "p2", "state": "admitted"}]}),
+        );
+        w.attach(1);
+        let resolve = json!({"intent_id": intent_id("publish"), "action": "abandon",
+            "operation_id": "op-resolve"});
+        w.ext("intent.resolve", &resolve);
+        let end = json!({"swarm_id": ON, "target_member_id": "kid", "scope": "remove",
+            "operation_id": "op-end"});
+        let end = w.ext("member.terminate", &end);
+        assert_eq!(end["intents"].as_array().unwrap().len(), 1, "{end}");
+        let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+        w.h.clock.advance(120_000);
+        w.h.tick().unwrap();
+        let p = json!({"operation_id": "op-back", "transition_id": id});
+        let done = w.ext("paseo.swarm.mode.commit", &p);
+        let mut p = json!({"swarm_id": ON, "handback_id": done["handback_id"]});
+        for name in ["header", "policy"] {
+            p["part"] = json!(name);
+            w.ext("paseo.swarm.handback.get", &p);
+        }
+        for (name, part) in [
+            ("lineage", HandbackPart::Lineage),
+            ("intents", HandbackPart::Intents),
+            ("deliveries", HandbackPart::Deliveries),
+        ] {
+            p["part"] = json!(name);
+            let page = w.ext("paseo.swarm.handback.get", &p);
+            let id = done["handback_id"].as_str().unwrap().parse().unwrap();
+            let store = w.h.service.store();
+            let stored = AuthorityStore::handback_items(store, &id, part, 0, 100).unwrap();
+            if name == "intents" {
+                assert_eq!(stored.len(), 1, "{page}");
+                assert_eq!(page["intents"][0]["intent_id"], end["intents"][0]);
+            }
+            for item in stored {
+                no_record(name, &String::from_utf8_lossy(&item));
+            }
         }
     }
 
@@ -2320,5 +2492,5 @@ mod tests {
         generated_in_format_2 after_an_abort hints_of_a_cleanup terminated
         cleanup_of_the_hidden hidden_bind_in_a_drain cursor_of_another_swarm
         placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
-        no_hint_for_the_hidden cleanup_in_other_ways finished_move);
+        no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back);
 }

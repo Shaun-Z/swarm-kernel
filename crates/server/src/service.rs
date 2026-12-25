@@ -891,7 +891,8 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<Map<String, Value>>, KernelError> {
         match serde_json::from_slice(result) {
             Ok(Value::Object(map)) if !map.is_empty() => {
-                Ok(shown_of_stored(method, map, caller.extension))
+                shown_of_stored(method, map, caller.extension)
+                    .map_err(|_| self.damaged_unnamed("operation"))
             }
             _ => Err(self.damaged_unnamed("operation")),
         }

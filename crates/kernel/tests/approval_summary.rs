@@ -116,7 +116,11 @@ mod tests {
     }
 
     fn text(h: &Harness<SqliteStore>, method: &str, params: &Value) -> Result<String, String> {
-        operator::summary_of(&h.service, &request(method, params)?)
+        let said = operator::summary_of(&h.service, &request(method, params)?);
+        // The record of hidden work in a stored result never leaves the kernel.
+        let (Ok(told) | Err(told)) = &said;
+        assert!(!told.contains("ext_paseo"), "{told}");
+        said
     }
 
     /// Without what differs for every request.
@@ -525,6 +529,17 @@ mod tests {
             );
             assert_eq!(ended, want.len(), "{shown}");
             assert!(shown.contains("  binding kind:   \""), "{shown}");
+            // The stored result records that the work was hidden. No text of a later request
+            // has the record: `text` looks for it.
+            let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(db).unwrap();
+            let marked =
+                "SELECT count(*) FROM operations WHERE CAST(result AS TEXT) GLOB '*ext_paseo*'";
+            let marked: u32 = db.query_row(marked, [], |r| r.get(0)).unwrap();
+            assert_eq!(marked, u32::from(id != THIRD));
+            for later in [FIRST, SECOND, THIRD, LAST] {
+                let _ = text(&h, "intent.resolve", &abandon(later));
+            }
         }
     }
 

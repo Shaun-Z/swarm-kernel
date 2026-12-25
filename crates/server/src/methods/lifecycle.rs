@@ -1071,6 +1071,8 @@ impl<S: Store> Service<S> {
         write.operation = Some(self.operation(key, digest, &result)?);
         // The first answer is what the caller gets for a repeat.
         let result = shown_of_stored(Method::MemberTerminate, result, caller.extension)
+            .ok()
+            .flatten()
             .ok_or(KernelError::Internal)?;
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
