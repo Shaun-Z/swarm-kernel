@@ -13,6 +13,7 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ext_paseo::switch::HandbackPart;
     use swarm_kernel_core::ids::IntentId;
+    use swarm_kernel_core::lineage::IntentState;
     use swarm_kernel_core::operator::gate_kind;
     use swarm_kernel_core::traits::{AuthorityStore, Clock};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -189,6 +190,12 @@ mod tests {
         }
     }
 
+    /// Every intent ID in `text`, in whatever field it stands.
+    fn intent_ids(text: &str) -> BTreeSet<IntentId> {
+        let rest = text.match_indices("int_").map(|(at, _)| &text[at..]);
+        rest.filter_map(|t| t.get(..30)?.parse().ok()).collect()
+    }
+
     /// No answer without the echo names a field, a kind or a key of the extension.
     fn no_trace(name: &str, answer: &Value) {
         let text = answer.to_string();
@@ -229,6 +236,9 @@ mod tests {
         approve: bool,
         /// Whether the calls of the script have the echo.
         echo: bool,
+        /// Of the calls without the echo that worked, by method: how many there were, how
+        /// many issued or changed hidden work, and how many came while such work was open.
+        met: BTreeMap<String, [usize; 3]>,
     }
 
     impl<S: FixtureStore> World<S> {
@@ -265,6 +275,7 @@ mod tests {
                 next: 0,
                 approve: true,
                 echo: false,
+                met: BTreeMap::new(),
             }
         }
 
@@ -310,6 +321,52 @@ mod tests {
             c.with_extension(extension).on(ConnectionId(1))
         }
 
+        /// The hidden intents of the Swarm, and the state of each.
+        fn hidden(&self) -> BTreeMap<IntentId, IntentState> {
+            let all = self.h.service.store().all_intents(&self.h.swarm).unwrap();
+            let hidden = all.iter().filter(|i| i.is_extension());
+            hidden.map(|i| (i.intent_id, i.state)).collect()
+        }
+
+        /// Every call of these tests. Whatever the method is, a caller without the echo gets
+        /// no ID of a hidden intent: not in the answer, and not in an event.
+        fn ask(&mut self, c: &Caller, method: &str, p: &Value) -> Response {
+            let before = self.hidden();
+            let r = self.h.call(c, method, p);
+            if !c.extension {
+                let answer = r.result.as_ref().ok();
+                let raw = String::from_utf8_lossy(&r.raw);
+                self.only_visible(method, p, &format!("{answer:?} {raw} {:?}", r.events));
+                if answer.is_some() {
+                    let after = self.hidden();
+                    let met = self.met.entry(method.to_owned()).or_default();
+                    let open = after.values().any(|s| !s.is_terminal());
+                    for (n, count) in [true, after != before, open].iter().zip(met) {
+                        *count = count.saturating_add(usize::from(*n));
+                    }
+                }
+            }
+            r
+        }
+
+        /// Each intent ID in `seen` is that of a stored intent that is not hidden. The one
+        /// that nobody stored is allowed only when the request named it.
+        fn only_visible(&self, method: &str, p: &Value, seen: &str) {
+            for id in intent_ids(seen) {
+                match self.h.service.store().intent(&id).unwrap() {
+                    Some(i) => assert!(
+                        !i.is_extension(),
+                        "{method} {p}: the ID of a hidden {} in {seen}",
+                        i.kind
+                    ),
+                    None => assert!(
+                        p.to_string().contains(&id.to_string()),
+                        "{method} {p}: {id} is no stored intent in {seen}"
+                    ),
+                }
+            }
+        }
+
         /// A call with the echo, which has to work.
         fn ext(&mut self, method: &str, p: &Value) -> Value {
             let role = if method.starts_with("driver.") {
@@ -321,7 +378,7 @@ mod tests {
             if role == "operator" && gate_kind(method).is_some() {
                 self.h.approve(role, method, p).unwrap();
             }
-            let r = self.h.call(&c, method, p);
+            let r = self.ask(&c, method, p);
             let raw = r.raw.clone();
             no_record(method, &String::from_utf8_lossy(&raw));
             self.heard.extend(r.events);
@@ -363,7 +420,7 @@ mod tests {
 
         fn policy_revision(&mut self) -> Value {
             let c = self.who("operator", true);
-            let r = self.h.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
+            let r = self.ask(&c, "policy.get", &json!({"swarm_id": SWARM}));
             r.result.unwrap()["revision"].clone()
         }
 
@@ -470,6 +527,12 @@ mod tests {
             let mut events = r.events;
             self.h.clock.advance(1_000);
             events.extend(self.h.tick().unwrap());
+            // No event of the core names an intent, whoever hears it.
+            assert_eq!(
+                intent_ids(&format!("{events:?}")),
+                BTreeSet::new(),
+                "{name}"
+            );
             for e in &events {
                 self.events.insert(match e {
                     Event::DeliveryAvailable { .. } => "delivery.available",
@@ -511,7 +574,7 @@ mod tests {
             if label == "operator" && gate_kind(method).is_some() && self.approve {
                 self.h.approve(label, method, p).unwrap();
             }
-            let r = self.h.call(c, method, p);
+            let r = self.ask(c, method, p);
             if r.result.is_ok() {
                 self.answered.insert(method.to_owned());
             }
@@ -567,7 +630,7 @@ mod tests {
         /// The extension gives up its only open intent.
         fn settle_hidden(&mut self) {
             let c = self.who("operator", true);
-            let all = self.h.call(&c, "intent.list", &json!({"swarm_id": SWARM}));
+            let all = self.ask(&c, "intent.list", &json!({"swarm_id": SWARM}));
             let all = all.result.unwrap()["intents"].clone();
             let hidden = all
                 .as_array()
@@ -789,6 +852,32 @@ mod tests {
         w.done("driver", "driver.detach", &p);
         w.done("operator", "swarm.status", &swarm);
         w.done("operator", "message.list", &swarm);
+    }
+
+    /// The core methods whose results, in any version, can hold an intent ID.
+    fn results_with_intents() -> BTreeSet<String> {
+        fn holds(v: &Value) -> bool {
+            match v {
+                Value::Object(o) => {
+                    let named = |r: &Value| r.as_str().is_some_and(|r| r.ends_with("/intent_id"));
+                    // An intent on the wire is a definition of its own.
+                    let whole = |r: &Value| r.as_str().is_some_and(|r| r.contains("$defs/intent"));
+                    o.get("$ref").is_some_and(|r| named(r) || whole(r)) || o.values().any(holds)
+                }
+                Value::Array(a) => a.iter().any(holds),
+                _ => false,
+            }
+        }
+        let mut found = BTreeSet::new();
+        for file in std::fs::read_dir(protocol().join("schema")).unwrap() {
+            let schema: Value =
+                serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+            for (k, v) in schema["$defs"].as_object().cloned().unwrap_or_default() {
+                let name = k.split_once(".result").map(|(n, _)| n.to_owned());
+                found.extend(name.filter(|n| !n.starts_with("paseo.") && holds(&v)));
+            }
+        }
+        found
     }
 
     /// The core methods and the events of the schemas.
@@ -1369,7 +1458,7 @@ mod tests {
         // The approval of the refused call is still open, and works with the echo.
         let p = json!({"intent_id": ids[0], "action": "abandon", "operation_id": "op-end"});
         let c = w.who("operator", true);
-        let r = w.h.call(&c, "intent.resolve", &p);
+        let r = w.ask(&c, "intent.resolve", &p);
         assert_eq!(r.result.unwrap()["state"], "failed");
         // Its result is stored, and does not show either.
         let c = w.call("operator", "intent.resolve", &p);
@@ -1412,7 +1501,7 @@ mod tests {
 
     fn page<S: FixtureStore>(w: &mut World<S>, echo: bool, p: &Value) -> (Vec<String>, Value) {
         let c = w.who("operator", echo);
-        let r = w.h.call(&c, "intent.list", p);
+        let r = w.ask(&c, "intent.list", p);
         let r = r.result.unwrap_or_else(|e| panic!("{p}: {e:?}"));
         let ids = r["intents"].as_array().unwrap().iter();
         let ids = ids
@@ -1630,7 +1719,7 @@ mod tests {
                 "outcome": {"kind": "refused", "retryable": false, "reason": "no"}});
             // `done` keeps the events for the comparison of two Swarms.
             let c = w.who("driver", false);
-            let r = w.h.call(&c, "driver.intent_report", &p);
+            let r = w.ask(&c, "driver.intent_report", &p);
             assert!(r.result.is_ok(), "{:?}", r.result);
             w.heard.extend(r.events);
             assert_eq!(hints(&mut w), more, "{kind} waits");
@@ -1923,7 +2012,7 @@ mod tests {
                 let ask = json!({"method": method, "operation_id": p["operation_id"]});
                 let shown = w.done(who, "operation.lookup", &ask);
                 let c = w.who(who, true);
-                let whole = w.h.call(&c, "operation.lookup", &ask).result.unwrap();
+                let whole = w.ask(&c, "operation.lookup", &ask).result.unwrap();
                 assert_eq!(whole["status"], "committed", "{method}");
                 // The digest is that of the request as it was sent.
                 let sent = request_digest_bytes(method, p.as_object().unwrap()).unwrap();
@@ -2102,7 +2191,7 @@ mod tests {
     /// The open and ended intents as a caller with or without the echo gets them.
     fn listed<S: FixtureStore>(w: &mut World<S>, echo: bool) -> Vec<Value> {
         let c = w.who("operator", echo);
-        let r = w.h.call(&c, "intent.list", &json!({"swarm_id": ON}));
+        let r = w.ask(&c, "intent.list", &json!({"swarm_id": ON}));
         r.result.unwrap()["intents"].as_array().unwrap().clone()
     }
 
@@ -2272,7 +2361,7 @@ mod tests {
                 let mut bytes = tag.clone();
                 bytes.extend(id.as_u128().to_be_bytes());
                 let p = json!({"swarm_id": ON, "limit": 1, "cursor": base64(&bytes)});
-                let r = w.h.call(&c, "intent.list", &p);
+                let r = w.ask(&c, "intent.list", &p);
                 let raw: Value = serde_json::from_slice(&r.raw).unwrap();
                 raw["error"].clone()
             });
@@ -2305,11 +2394,11 @@ mod tests {
         ];
         for (state, step) in steps {
             if let Some((method, p)) = step {
-                w.h.call(&c, method, &p).result.unwrap();
+                w.ask(&c, method, &p).result.unwrap();
             }
             for epoch in [1, 7] {
                 let p = json!({"intent_id": i["intent_id"], "lease_epoch": epoch, "outcome": done});
-                let r = w.h.call(&c, "driver.intent_report", &p);
+                let r = w.ask(&c, "driver.intent_report", &p);
                 let raw = String::from_utf8_lossy(&r.raw).into_owned();
                 assert!(
                     raw.contains("invalid_params"),
@@ -2375,7 +2464,7 @@ mod tests {
                 "accept_duplicate": true, "operation_id": "op-again"});
             let c = w.who("operator", true);
             w.h.approve("operator", "intent.resolve", &p).unwrap();
-            let r = w.h.call(&c, "intent.resolve", &p);
+            let r = w.ask(&c, "intent.resolve", &p);
             assert!(r.result.is_ok(), "{:?}", r.result);
             let mut heard = hints(&r.events);
             w.h.clock.advance(60_000);
@@ -2488,9 +2577,81 @@ mod tests {
         w.done("operator", "member.reset", &p);
     }
 
+    /// Every core method whose result can hold an intent ID, while a hidden `rebind` that may
+    /// have run is open: the call, its repeat and its lookup. [`World::ask`] looks at the IDs.
+    /// The list comes from the schemas, so a method that is new there fails until it is here.
+    fn no_answer_names_the_hidden<S: FixtureStore>() {
+        let mut met: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+        for end in ["terminate", "remove the parent", "remove the member"] {
+            let mut ran = json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV});
+            if end == "remove the member" {
+                ran["member_id"] = json!("rob");
+            } else {
+                ran["member_id"] = json!("kid");
+                ran["generation"] = json!(1);
+            }
+            let sessions = ["lead", "bob"].map(|m| {
+                json!({"session_id": session_id(m), "member_id": m, "driver_id": DRV, "epoch": 1})
+            });
+            let mut w = World::<S>::seeded_with(
+                &[invisible("move", "rebind", ran)],
+                &json!({"sessions": sessions, "lineage": [{"member_id": "kid",
+                    "parent_member_id": "rob", "provider": "p2", "state": "admitted"}]}),
+            );
+            w.attach(1);
+            let on = json!({"swarm_id": ON});
+            w.done("operator", "intent.list", &on);
+            w.done("driver", "driver.intents", &on);
+            let mut calls = vec![("operator", "member.reset", w.reset("bob", "rk-bob"))];
+            calls.push(("driver", "member.spawn", w.kid("new", "p2", "rk-new")));
+            calls.push(("operator", "member.approve", w.proposed("rk-late")));
+            if end == "terminate" {
+                let p = json!({"swarm_id": ON, "scope": "remove", "target_member_id": "kid",
+                    "operation_id": "op-end"});
+                calls.push(("operator", "member.terminate", p));
+            } else {
+                calls.push(("operator", "policy.commit", Value::Null));
+            }
+            let made = json!({"operation_id": "op-made", "policy": policy(&["lead"]),
+                "registration": {"locator": end, "team_id": "team"}, "plan": []});
+            calls.push(("operator", "swarm.create", made));
+            for (who, method, mut p) in calls {
+                if p.is_null() {
+                    p = w.commit(&["lead", "alice", "bob"]);
+                }
+                let first = w.done(who, method, &p);
+                assert_eq!(w.done(who, method, &p), first, "{method}");
+                let ask = json!({"method": method, "operation_id": p["operation_id"]});
+                let stored = w.done(who, "operation.lookup", &ask);
+                assert_eq!(stored["result"], first, "{method}");
+            }
+            let left = w.ext("intent.list", &on);
+            let left = left["intents"].as_array().unwrap();
+            let cleanup = left.iter().find(|i| i["kind"] == "cleanup");
+            assert_eq!(cleanup.unwrap()["origin"], "placement", "{end}");
+            for (method, n) in &w.met {
+                let all = met.entry(method.clone()).or_default();
+                for (all, n) in all.iter_mut().zip(n) {
+                    *all = all.saturating_add(*n);
+                }
+            }
+        }
+        // None of them only passed because there was nothing to hide.
+        for method in results_with_intents() {
+            let [calls, issued, open] = met.get(&method).copied().unwrap_or_default();
+            assert!(
+                calls > 0 && open > 0,
+                "{method} never met hidden work: {met:?}"
+            );
+            let ends = ["member.terminate", "policy.commit"].contains(&method.as_str());
+            assert_eq!(issued > 0, ends, "{method}: {met:?}");
+        }
+    }
+
     on_both_stores!(twins leases cleanups lookups hidden_ids origins cursors stored_results extension_data
         generated_in_format_2 after_an_abort hints_of_a_cleanup terminated
         cleanup_of_the_hidden hidden_bind_in_a_drain cursor_of_another_swarm
         placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
-        no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back);
+        no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back
+        no_answer_names_the_hidden);
 }
