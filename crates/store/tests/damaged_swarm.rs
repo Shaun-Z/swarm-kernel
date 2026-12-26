@@ -16471,7 +16471,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// state, and what the loss gives.
         const UNSEEN_NONE: [(&str, &str); 28] = [
             ("availability.probe", "one message more is tried"),
-            ("intents.reason", "a report"),
+            // A late report of work that was given up is answered like one of work that failed,
+            // without the audit event. State and power are the same.
+            ("intents.reason", "another answer to a late report"),
             ("lineage.activated_at terminated", "history"),
             // It is read for a session that is still live, which is damage as well.
             ("lineage.activated_epoch terminated", "history"),
