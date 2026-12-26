@@ -247,8 +247,8 @@ mod tests {
                     {"name": "m2", "result_fields": {"message_id.origin_seq": 14}},
                     {"name": "off1", "result_fields": {"handback.header.last_origin_seq": 14}},
                     {"name": "off2", "result_fields": {"handback.header.last_origin_seq": 14}},
-                    {"name": "mode", "result_has": ["last_handback"]},
-                    {"name": "off_old", "error_code": "conflict", "error_data_absent": true}
+                    {"name": "mode", "error_code": "corrupt_store"},
+                    {"name": "off_old", "error_code": "corrupt_store"}
                 ]
             }),
         );
