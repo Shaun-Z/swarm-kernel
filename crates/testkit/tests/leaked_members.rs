@@ -1154,6 +1154,35 @@ mod tests {
         assert!(served(&w.restarted()));
     }
 
+    fn served(w: &World<SqliteStore>) -> bool {
+        w.h.service.is_served(&swarm())
+    }
+
+    /// Starts on what the damage left. The Swarm is not served; returns the notes.
+    fn unserved(mut w: World<SqliteStore>) -> (World<SqliteStore>, Vec<String>) {
+        w.h = w.h.restart().expect("restart");
+        assert!(!served(&w));
+        let notes = w.h.service.take_notes();
+        (w, notes)
+    }
+
+    /// The list of a member that a switch brought has at least the drivers of its parent, as
+    /// that of any other. One that lost a driver would hide the member from `--leaked`.
+    #[test]
+    fn a_start_finds_the_shortened_list_of_an_imported_member() {
+        let w = World::<SqliteStore>::imported(true).restarted();
+        assert!(served(&w));
+        assert_eq!(w.asked("sub"), (by(&[DRV_A, DRV_B]), false));
+        let sql =
+            format!("UPDATE used_members SET asked_by = '[\"{DRV_B}\"]' WHERE member_id = 'sub'");
+        damage(&w, &sql, 1);
+        let (_, notes) = unserved(w);
+        assert!(
+            notes[0].contains(" lineage or used member ID row is damaged"),
+            "{notes:?}"
+        );
+    }
+
     /// Retention removes the `create` of a member that runs. That alone makes nobody's
     /// member the driver's, and does not hide the driver's own.
     fn old<S: FixtureStore>() {

@@ -1120,9 +1120,10 @@ impl SqliteStore {
 
     /// Records the Swarms with a live generated member or a pending proposal that the list of
     /// who asked for it does not fit (SPEC §12.2 "A leaked token"): it has the drivers that
-    /// asked, and those of its parent. One that the extension brought keeps the list that its ID
-    /// had, whatever parent the policy gives it now. A parent can gain drivers while its Swarm is
-    /// `native`, so only a live member of a `kernel` Swarm is compared with it.
+    /// asked, and those of its parent. One that the extension brought has at least those of its
+    /// parent: nobody need have asked for it, and a proposal of an earlier member says nothing
+    /// of it. A parent can gain drivers while its Swarm is `native`, so only a live member of a
+    /// `kernel` Swarm is compared with it.
     fn members_as_asked(&self, look: Look<'_>) -> Result<(), OpenError> {
         let mut used: BTreeMap<(String, String), Used> = BTreeMap::new();
         let sql = format!(
@@ -1176,8 +1177,9 @@ impl SqliteStore {
         let sql = format!(
             "SELECT swarm_id, member_id, admitted_at, parent_member_id,
                  {} AND EXISTS (SELECT 1 FROM swarm_authority NOT INDEXED
-                     WHERE swarm_authority.swarm_id = t.swarm_id AND authority = '{}')
-             FROM lineage AS t NOT INDEXED WHERE {} AND NOT {EXT_BROUGHT}",
+                     WHERE swarm_authority.swarm_id = t.swarm_id AND authority = '{}'),
+                 {EXT_BROUGHT}
+             FROM lineage AS t NOT INDEXED WHERE {}",
             unsettled("lineage"),
             Authority::Kernel.as_str(),
             look.at("lineage")
@@ -1205,7 +1207,9 @@ impl SqliteStore {
             let below = row.get(4) != Ok(true)
                 || above.is_some_and(|p| p.restored.is_some() || holds(&p.asked_by));
             let proposal = approved.get(&(swarm.clone(), member, at));
-            if list.is_empty() || !below || !proposal.is_none_or(holds) {
+            let brought = row.get(5) == Ok(true);
+            let asked = brought || (!list.is_empty() && proposal.is_none_or(holds));
+            if !below || !asked {
                 let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
                 self.damaged(Some(swarm), "lineage or used member ID");
             }
