@@ -496,14 +496,22 @@ mod tests {
         vec![
             (
                 "lineage",
-                copied("lineage", &first, &[("member_id", "'solo'")]),
+                copied(
+                    "lineage",
+                    &first,
+                    &[("member_id", "'solo'"), ("counted", "0")],
+                ),
             ),
             (
                 "lineage parent",
                 copied(
                     "lineage",
                     &first,
-                    &[("member_id", "'solo2'"), ("parent_member_id", "'solo'")],
+                    &[
+                        ("member_id", "'solo2'"),
+                        ("parent_member_id", "'solo'"),
+                        ("counted", "0"),
+                    ],
                 ),
             ),
             (

@@ -2049,6 +2049,7 @@ mod tests {
             "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
                  prompt_digest, binding_kind)
                VALUES ('{BAD}', 'bob', 0, zeroblob(32), zeroblob(32), 'paseo');
+             UPDATE lineage SET counted = 1 WHERE member_id = 'gone';
              INSERT INTO spawn_history VALUES ('{BAD}', 'gone', {NOW});"
         ))
         .unwrap();
