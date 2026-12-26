@@ -64,7 +64,7 @@ mod tests {
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]}},
             "authority": {SWARM: {"authority": authority, "native_mode": "off",
-                "mode_revision": u8::from(authority == "kernel")}},
+                "mode_revision": if authority == "kernel" { 1 } else { 2 }}},
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1}],
@@ -399,17 +399,18 @@ mod tests {
             assert_eq!(states(&mut h), [row("between", "expired", false)]);
         }
 
-        /// A commit on `native` ends the session of a removed member and leaves her open
-        /// deliveries to the switch. As at the end of every session, one that may have reached
-        /// it is not offered again (§15.9).
-        pub fn a_native_commit_ends_the_session_and_settles_nothing<S: FixtureStore>() {
+        /// A commit on `native` takes the same from a removed member as one on `kernel`: her session
+        /// and her open deliveries, of the others none.
+        pub fn a_native_commit_takes_the_session_and_the_deliveries<S: FixtureStore>() {
             let mut h = waiting::<S>("native");
             let mut want = states(&mut h);
-            let bound = want.iter_mut().find(|r| r.0 == "to-unknown").expect("row");
-            assert_eq!((bound.1.as_str(), bound.2), ("queued", true));
-            bound.1 = "uncertain".to_owned();
+            for (_, state, unknown) in want.iter_mut().filter(|r| !r.0.starts_with("other")) {
+                *unknown |= state != "queued";
+                *state = if *unknown { "uncertain" } else { "expired" }.to_owned();
+            }
             ok(&commit(&mut h, 1, &["lead", "bob"]));
             assert_eq!(states(&mut h), want);
+            assert_eq!(session_of(&h, "alice"), None);
         }
 
         /// A member that is removed on a `native` Swarm and comes back is another one: nothing
@@ -523,9 +524,9 @@ mod tests {
             assert!(open.is_empty(), "{open:?}");
         }
 
-        /// A removal on `native` settles no delivery of hers; the switch to `kernel` does, so that no
-        /// message waits for, or goes out from, somebody who is not a member (§14.9).
-        pub fn a_switch_settles_what_a_removed_member_left<S: FixtureStore>() {
+        /// A removal on `native` settles her deliveries and no other. The switch to `kernel` waits
+        /// for those, and nothing is left for it to settle (§14.9).
+        pub fn a_switch_waits_for_the_messages_that_a_removal_leaves<S: FixtureStore>() {
             let mut h = waiting::<S>("native");
             ok(&commit(&mut h, 1, &["lead", "bob"]));
             let wire: PolicyWire = serde_json::from_value(policy(&["lead", "bob"])).expect("wire");
@@ -539,27 +540,32 @@ mod tests {
                 "import": [], "parentless_generated": [],
                 "resulting_policy_digest": wire.digest().expect("digest").as_str(),
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 41,
-                "expected_mode_revision": 0, "expected_policy_revision": 2,
+                "expected_mode_revision": 2, "expected_policy_revision": 2,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
                 "expected_driver_epoch": 1});
-            let begun = ok(&approved(&mut h, "paseo.swarm.mode.begin", &p, 7));
+            // `other` is of members that stay.
+            let r = approved(&mut h, "paseo.swarm.mode.begin", &p, 7);
+            let raw: Value = serde_json::from_slice(&r.raw).expect("json");
+            let data = &raw["error"]["data"];
+            assert_eq!(
+                (&data["reason"], &data["count"]),
+                (&json!("open_deliveries"), &json!(1))
+            );
+            let until = data["expires_at_ms"].as_u64().expect("time");
+            h.clock.advance(until.checked_sub(NOW).expect("later"));
+            h.tick().expect("tick");
+            let begun = ok(&approved(&mut h, "paseo.swarm.mode.begin", &p, 8));
             let p = json!({"operation_id": "end", "transition_id": begun["transition_id"],
                 "bindings": [{"member_id": "lead", "driver_id": DRV,
                     "binding": {"kind": "paseo", "agent_id": "lead"}}]});
             let done = ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
-            let settled = [
-                row("from-dispatching", "uncertain", true),
-                row("from-queued", "expired", false),
-                row("other", "queued", false),
-                row("to-queued", "expired", false),
-                row("to-unknown", "uncertain", true),
-            ];
-            assert_eq!(states(&mut h), settled);
-            let counted = json!([
-                {"kind": "delivery", "state": "expired", "reason": "member_terminated", "count": 2},
-                {"kind": "delivery", "state": "uncertain", "reason": "member_terminated", "count": 1}
-            ]);
-            assert_eq!(done["settled"], counted);
+            let over = ["expired", "uncertain"];
+            let states = states(&mut h);
+            assert!(
+                states.iter().all(|r| over.contains(&r.1.as_str())),
+                "{states:?}"
+            );
+            assert_eq!(done["settled"], json!([]));
         }
     }
 
@@ -567,11 +573,11 @@ mod tests {
         an_adopted_child_of_a_removed_member_stays,
         an_adopted_member_is_removed_for_good,
         an_adopted_member_that_never_bound,
-        a_switch_settles_what_a_removed_member_left,
+        a_switch_waits_for_the_messages_that_a_removal_leaves,
         a_removed_member_leaves_nothing_open,
         an_adopted_member_keeps_its_deliveries,
         a_removed_parent_and_its_child,
-        a_native_commit_ends_the_session_and_settles_nothing,
+        a_native_commit_takes_the_session_and_the_deliveries,
         a_member_that_comes_back_on_native_has_no_session,
     );
 

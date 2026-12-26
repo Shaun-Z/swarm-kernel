@@ -11,8 +11,10 @@ use swarm_kernel_core::traits::StoreError;
 
 use crate::codec::Flag;
 use crate::damage::Of;
+use crate::ext_paseo::native::traces;
 use crate::start::{
-    Decoded, Look, Owner, SWARM_ID, Swarms, Table, Word, of_swarm, read, readable, table_rows, word,
+    Decoded, Look, Owner, SWARM_ID, Swarms, Table, Word, of_swarm, open_err, read, readable,
+    table_rows, word,
 };
 use crate::{OpenError, SqliteStore};
 
@@ -266,6 +268,24 @@ impl SqliteStore {
     pub(crate) fn extension_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         self.switches_as_begun(swarms)?;
         self.authority_as_switched(swarms)
+    }
+
+    /// Records the Swarms that were never under the kernel by their authority record and have
+    /// rows or numbers of such a time ([`traces`]), and names the tables for the repair.
+    pub(crate) fn native_from_the_beginning(
+        &self,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
+        for (swarm, tables) in traces(&self.conn).map_err(|e| open_err(&e))? {
+            self.damaged(Some(swarm), "authority");
+            let tables: Vec<&str> = tables.into_iter().collect();
+            notes.push(format!(
+                "swarm {swarm}: its authority says that it was never under the kernel, but these \
+                 tables say otherwise: {}",
+                tables.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     /// Records the Swarms with an open switch that is not the one its operator began: its

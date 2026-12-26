@@ -268,7 +268,10 @@ fn read_grants_cover_the_read_set_of_one_swarm_and_are_multi_use() {
 
 #[test]
 fn a_restart_purges_grants_of_the_previous_instance() {
-    let f = with(passphrase(), "grants", json!([grant_for("res-1")]));
+    // The delivery is one that only a Swarm under the kernel has.
+    let kernel = json!({SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}});
+    let f = with(passphrase(), "authority", kernel);
+    let f = with(f, "grants", json!([grant_for("res-1")]));
     run(
         json!({"fixture": f, "steps": [
             {"name": "restart", "restart": true},

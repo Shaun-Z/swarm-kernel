@@ -413,6 +413,7 @@ impl SqliteStore {
         self.rows_as_read(&swarms, Look::Ledger)?;
         self.states_with_times(&swarms, Look::Ledger)?;
         self.extension_as_switched(&swarms)?;
+        self.native_from_the_beginning(&mut notes)?;
         self.members_as_approved(Look::Ledger)?;
         self.members_as_answered(Look::Ledger)?;
         self.members_as_asked(Look::Ledger)?;
@@ -2105,7 +2106,7 @@ pub(crate) fn table_rows(
     Ok(())
 }
 
-fn open_err(e: &rusqlite::Error) -> OpenError {
+pub(crate) fn open_err(e: &rusqlite::Error) -> OpenError {
     OpenError::from(sql_err(e))
 }
 
@@ -2370,9 +2371,7 @@ mod tests {
                      INSERT INTO swarm_authority (swarm_id, authority, driver_epoch,
                          worker_generation, placement_revision, registered_at, lineage_revision,
                          origin, created_title, created_placement)
-                       VALUES ('{SWARM}', 'native', 0, 0, 0, 1, 0, 'registered', '', '');
-                     INSERT INTO paseo_swarms VALUES
-                       ('{SWARM}', 'off', 0, '', '', '', '', '', '', 0);
+                       VALUES ('{SWARM}', 'kernel', 0, 0, 0, 1, 0, 'created', '', '');
                      INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy,
                          committed_at, committed_by)
                        VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
@@ -2652,6 +2651,26 @@ mod tests {
         )
     }
 
+    /// [`one_swarm`] after a switch and a hand-back, so that it can have rows of the kernel.
+    #[cfg(unix)]
+    fn handed_back() -> String {
+        one_swarm()
+            + &format!(
+                "UPDATE paseo_swarms SET mode_revision = 2 WHERE swarm_id = '{S}';
+                 INSERT INTO paseo_swarm_transitions VALUES ('trn_2123456789ABCDEFGHJKMNPQRS',
+                     '{S}', 'op', 'kernel', 'native', 'committed', 0, 0, 1, NULL,
+                     'op_2123456789ABCDEFGHJKMNPQRS', NULL, CAST(json_object('swarm_id', '{S}',
+                         'operation_id', 'op', 'to', 'native', 'drain_timeout_ms', 0,
+                         'expected_mode_revision', 1, 'expected_policy_revision', 1,
+                         'expected_lineage_revision', 0, 'expected_placement_revision', 0) AS BLOB),
+                     1, 1, 0, 0, 1, NULL,
+                     (SELECT policy_digest FROM policies WHERE swarm_id = '{S}'));
+                 INSERT INTO paseo_switch_settlements
+                     (transition_id, item_ref, kind, disposition, recorded_at)
+                   VALUES ('trn_2123456789ABCDEFGHJKMNPQRS', 'i', 'message', 'delivered', 0);"
+            )
+    }
+
     #[cfg(unix)]
     fn delivery(sender: &str, recipient: &str, state: &str) -> String {
         let over = if terminal_states().contains(state) {
@@ -2723,7 +2742,7 @@ mod tests {
     fn a_damaged_name_keeps_the_record_of_the_spawn() {
         for (n, table) in ["lineage", "spawn_history"].into_iter().enumerate() {
             for broken in ["", "no name"] {
-                let fill = one_swarm()
+                let fill = handed_back()
                     + &generated("kid", "lead", "terminated")
                     + &format!(
                         "UPDATE lineage SET counted = 1;
@@ -2778,7 +2797,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_parent_without_a_row_marks_only_under_the_kernel() {
-        let fill = one_swarm()
+        let fill = handed_back()
             + &generated("up", "lead", "active")
             + &generated("down", "up", "active")
             + "DELETE FROM lineage WHERE member_id = 'up'";
@@ -2795,7 +2814,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_that_nobody_had_is_damage() {
-        let over = one_swarm()
+        let over = handed_back()
             + &delivery("lead", "lead", "consumed")
             + &proposal("wish", "lead", "rejected")
             + &generated("kid", "lead", "terminated")
@@ -2813,9 +2832,9 @@ mod tests {
                      '', 'r', 'cancelled', 0, 0, 1, 2, 2, 'superseded', 0, 'paseo', '', 0);"
             );
         let open = [
-            one_swarm() + &delivery("lead", "lead", "queued"),
-            one_swarm() + &proposal("wish", "lead", "pending"),
-            one_swarm() + &generated("kid", "lead", "active"),
+            handed_back() + &delivery("lead", "lead", "queued"),
+            handed_back() + &proposal("wish", "lead", "pending"),
+            handed_back() + &generated("kid", "lead", "active"),
         ];
         let settled = crate::used::NAMING_ROWS.map(|(table, _, columns)| (table, columns, &over));
         let [delivery, proposal, lineage] = &open;
@@ -2901,11 +2920,12 @@ mod tests {
         let id = |n: usize| format!("dlv_{n}123456789ABCDEFGHJKMNPQRS");
         const NOBODY: &str = "swarm_4123456789ABCDEFGHJKMNPQRS";
         // Two open deliveries and a settled one, and a Swarm beside them.
-        let beside = one_swarm()
+        let beside = handed_back()
             .replace(S, OTHER)
+            .replace("trn_2", "trn_3")
             .replace("'l', 't'", "'m', 't'")
             .replace("INSERT INTO meta", "REPLACE INTO meta");
-        let mut fill = one_swarm() + &beside;
+        let mut fill = handed_back() + &beside;
         fill += &format!("INSERT INTO seqs VALUES ('{S}', '{NODE}', 3), ('{OTHER}', '{NODE}', 3);");
         for (n, state) in [(1, "queued"), (2, "queued"), (3, "consumed")] {
             let of = delivery("lead", "lead", state)

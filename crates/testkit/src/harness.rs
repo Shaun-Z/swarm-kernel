@@ -771,12 +771,14 @@ impl<S: FixtureStore> Harness<S> {
         Ok(native)
     }
 
-    /// The host has the Swarm again, as if the kernel had never had it. Only the numbers of
-    /// the attachments stay as far as they came.
+    /// The host has the Swarm again, after a switch and a hand-back that settled and ended
+    /// nothing. Such a ledger is what a repair leaves of rows that a hand-back passed over
+    /// (SPEC §14.9). The numbers of the attachments stay as far as they came.
     pub fn to_host(&mut self, mut native: AuthorityRecord) -> Result<(), String> {
         let now = self.authority()?;
         native.driver_epoch = now.driver_epoch;
         native.worker_generation = now.worker_generation;
+        native.ext.mode_revision = now.ext.mode_revision.saturating_add(1);
         self.service.store_mut().seed_authority(native)
     }
 

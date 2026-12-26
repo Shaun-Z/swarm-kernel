@@ -47,6 +47,7 @@
         "not_kernel_authority",
         "not_extension_swarm",
         "swarm_exists",
+        "open_deliveries",
         "binding_in_use",
         "credential_limit",
         "kind_change_gated",

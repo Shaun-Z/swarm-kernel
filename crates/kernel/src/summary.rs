@@ -1737,10 +1737,9 @@ fn begin_lines<S: Store>(
     lines.extend([
         field("open now", open_text(&open)),
         "    It can change until the commit. The commit ends every session, intent and generated \
-         member that is there before it, also a session that a driver bound on the native path. \
-         Only the sessions that the commit itself binds are open afterwards. A message ends when \
-         its sender or recipient is no member afterwards, and is uncertain when a driver may \
-         have delivered it; the kernel delivers the others."
+         member that is there before it. Only the sessions that the commit itself binds are open \
+         afterwards. The kernel refuses the commit while a message of an earlier time under the \
+         kernel still waits, and delivers none of them afterwards: what is uncertain stays so."
             .to_owned(),
         field(
             "closes",

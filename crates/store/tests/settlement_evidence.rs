@@ -45,6 +45,16 @@ mod tests {
     /// alice is configured, kid is generated; each has a session with a live credential.
     fn harness(authority: &str, native_mode: &str) -> H {
         let session = |id: &str, member: &str| json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1});
+        // No kernel makes a session in a Swarm that was never switched.
+        let sessions = if authority == "kernel" {
+            json!([
+                session(LEAD, "lead"),
+                session(ALICE, "alice"),
+                session(KID, "kid")
+            ])
+        } else {
+            json!([])
+        };
         let grants = json!([{"capability": "team.message", "scope": "*"}]);
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
@@ -61,7 +71,7 @@ mod tests {
                     "operator": OP, "capabilities": ["ext.paseo"]}},
             "authority": {SWARM: {"authority": authority, "native_mode": native_mode,
                 "mode_revision": u8::from(authority == "kernel")}},
-            "sessions": [session(LEAD, "lead"), session(ALICE, "alice"), session(KID, "kid")],
+            "sessions": sessions,
             "grants": []
         }))
         .unwrap();

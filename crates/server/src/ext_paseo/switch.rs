@@ -14,7 +14,7 @@ use crate::approval::Everybody;
 use crate::members::lineage_grants;
 use swarm_kernel_core::authority::{Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::authz::effective_grants;
-use swarm_kernel_core::delivery::{DeliveryState, LossReason};
+use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::{
     ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
@@ -271,6 +271,8 @@ impl<S: Store> Service<S> {
         let k = p
             .kernel_fields()
             .ok_or_else(|| invalid("the to: kernel fields are required"))?;
+        // Asked now, so that the host does not stop its Driver for a commit that refuses.
+        self.store.may_leave_native(&swarm)?;
         // 4. The Drivers that may own imported sessions.
         for d in k.drivers {
             self.check_switch_driver(operator, &d.0)?;
@@ -733,6 +735,7 @@ impl<S: Store> Service<S> {
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
         check_commit_bindings(&bound)?;
+        self.store.may_leave_native(&swarm)?;
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
@@ -773,43 +776,14 @@ impl<S: Store> Service<S> {
                 u64::try_from(old.len()).map_err(|_| KernelError::Internal)?,
             );
         }
-        // An open delivery whose sender or recipient is not a member after this commit
-        // loses authorization: a member retired here, or one that a policy commit removed
-        // while the Swarm was `native`, which settles nothing (SPEC §14.6, §14.9).
-        let stays = |id: &MemberId| {
-            imported.contains_key(id) || resulting.members.iter().any(|m| m.member_id.0 == *id)
-        };
-        // One of a member that stays is settled only while its lease is open: that lease is
-        // of the driver epoch which ends here, so its driver may still deliver it.
-        let open = [
-            DeliveryState::Queued,
-            DeliveryState::Dispatching,
-            DeliveryState::Uncertain,
-        ];
-        let open = self.store.deliveries_in(&swarm, &open)?;
-        for d in &open {
-            let (loss, kind) = if !(stays(&d.sender) && stays(&d.recipient)) {
-                (LossReason::MemberTerminated, "delivery.member_terminated")
-            } else if d.status.state == DeliveryState::Dispatching {
-                (LossReason::SwitchAbandoned, "delivery.switch_abandoned")
-            } else {
-                continue;
-            };
-            let note = audit(kind, format!("{} reason {}", d.delivery_id, loss.as_str()));
-            if let Some(w) = self.plan_loss(d, loss, note, false)? {
-                let key = (
-                    SettledKind::Delivery,
-                    w.next.state.as_str().to_owned(),
-                    Some(loss.as_str().to_owned()),
-                );
-                let n = settled.entry(key).or_insert(0);
-                *n = n.saturating_add(1);
-                write.deliveries.push(w);
-            }
-        }
+        // Nothing waits and nothing is leased ([`SwitchStore::may_leave_native`]). What may have
+        // been handed over stays `uncertain`.
+        let uncertain = self
+            .store
+            .deliveries_in(&swarm, &[DeliveryState::Uncertain])?;
         // Then what is left of the earlier period ends (SPEC §14.9). A binding below makes
         // a new session, also for the same native object.
-        self.end_period(&mut write, Authority::Kernel, &open)?;
+        self.end_period(&mut write, Authority::Kernel, &uncertain)?;
         // Imports, in policy order, each as its member's next generation.
         let mut sessions = Vec::new();
         let mut session_wires = Vec::new();

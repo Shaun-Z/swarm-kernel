@@ -37,8 +37,6 @@ macro_rules! shadow_tests {
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "observer2": {"kind": "observer", "id": OBS2, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]}},
-            "sessions": [
-                {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV}],
             "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}
         })
     }

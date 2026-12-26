@@ -209,16 +209,17 @@ impl<S: Store> Service<S> {
             ));
         }
         self.given_again(&swarm, &next)?;
-        // On a `native` Swarm nothing else of a removed member ends: the host decides there.
+        // On a `native` Swarm its generated members stay: the host decides there.
         let ends = match &lifecycle {
             Some(_) => None,
-            None => self.sessions_of_removed(&swarm, &next)?,
+            None => self.ends_of_removed(&swarm, &next)?,
         };
         if let Some(mut write) = ends {
             write.policy = Some(record);
             write.operation = Some(self.operation(key, digest, &result)?);
+            let deliveries = write.deliveries.clone();
             self.commit_lifecycle_write(write)?;
-            return Ok((result, Vec::new()));
+            return Ok((result, self.committed_events(&deliveries)));
         }
         if let Some(kernel) = lifecycle {
             let mut write = kernel.write;

@@ -354,6 +354,17 @@ impl ErrorWire {
                 data.insert("swarm_id".into(), Value::from(swarm.to_string()));
                 Some(data)
             }
+            KernelError::OpenDeliveries { count, until } => {
+                let mut data = Object::new();
+                let number = |n: u64| Value::from(n.min(MAX_SAFE_INTEGER));
+                data.insert(
+                    "reason".into(),
+                    Value::from(Reason::OpenDeliveries.as_str()),
+                );
+                data.insert("count".into(), number(*count));
+                data.insert("expires_at_ms".into(), number(until.0));
+                Some(data)
+            }
             KernelError::UnsupportedVersion { supported } => {
                 let mut data = Object::new();
                 data.insert("supported".into(), Value::from(supported.clone()));
@@ -410,6 +421,15 @@ impl ErrorWire {
                                                     .is_ok()
                                             },
                                         )
+                                }
+                                // SPEC §14.9: how many, and when the last one ends.
+                                Reason::OpenDeliveries => {
+                                    d.len() == 3
+                                        && ["count", "expires_at_ms"].iter().all(|k| {
+                                            d.get(*k)
+                                                .and_then(Value::as_u64)
+                                                .is_some_and(|n| n <= MAX_SAFE_INTEGER)
+                                        })
                                 }
                                 _ => d.len() == 1,
                             }

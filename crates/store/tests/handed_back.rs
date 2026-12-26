@@ -87,14 +87,25 @@ mod tests {
             Self::with(&registered)
         }
 
-        /// Never switched. The sessions are as `session.bind` of a 0.2 client leaves them.
+        /// Handed back. `lead` and `bob` still have the sessions whose rows the hand-back could
+        /// not read, and somebody repaired them since.
         fn native() -> Self {
+            let mut w = Self::empty(&json!({"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}));
+            w.hand_back(Back::Online);
+            w.as_an_older_kernel_left_it();
+            w
+        }
+
+        /// Never switched.
+        fn never() -> Self {
             Self::with(&json!({"authority": "native", "native_mode": "off",
                 "mode_revision": 0}))
         }
 
-        /// [`Self::native`] with a message for `bob` that its driver `a` has leased.
-        fn native_with_a_lease() -> Self {
+        /// [`Self::native`] with two messages that the hand-back passed over too: one for
+        /// `bob` that its driver `a` has leased, and one for `lead` that nobody has.
+        fn native_with_messages() -> Self {
             let mut w = Self::native();
             let host = w.h.to_kernel().unwrap();
             w.attach("a");
@@ -102,16 +113,22 @@ mod tests {
             assert_eq!(w.lease("a").len(), 1);
             w.send("a", "bob", "lead").unwrap();
             w.h.to_host(host).unwrap();
-            w
+            // Only a start takes a repaired row up.
+            let World { h, n } = w;
+            World {
+                h: h.restart().unwrap(),
+                n,
+            }
         }
 
-        fn with(authority: &Value) -> Self {
+        /// The Swarm with its two sessions, before anybody did anything.
+        fn empty(authority: &Value) -> Self {
             let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "provider": "p"});
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]})
             };
-            let f = json!({
+            let mut f = json!({
                 "clock": {"now_utc_ms": NOW},
                 "policy": {"format": 1, "orchestrator_member_id": "lead",
                     "roles": [
@@ -133,8 +150,18 @@ mod tests {
                         "binding": agent("agent-lead")},
                     {"session_id": BOB, "member_id": "bob", "driver_id": A, "epoch": 1,
                         "binding": agent("agent-bob")}]});
+            // No kernel makes a session in a Swarm that was never switched.
+            if *authority
+                == json!({"authority": "native", "native_mode": "off", "mode_revision": 0})
+            {
+                f["sessions"] = json!([]);
+            }
             let h = authority_harness::<SqliteStore>(&f).unwrap();
-            let mut w = Self { h, n: 0 };
+            Self { h, n: 0 }
+        }
+
+        fn with(authority: &Value) -> Self {
+            let mut w = Self::empty(authority);
             if authority["authority"] == "native" {
                 return w;
             }
@@ -201,7 +228,7 @@ mod tests {
         }
 
         /// A request of the operator with its approval.
-        fn gated(&mut self, method: &str, p: &Value) -> Result<Value, Refused> {
+        fn approve(&mut self, method: &str, p: &Value) {
             self.n = self.n.saturating_add(1);
             let mut id = [7; 32];
             id[..4].copy_from_slice(&self.n.to_be_bytes());
@@ -222,6 +249,10 @@ mod tests {
                 consumed_at: None,
             };
             self.h.service.store_mut().seed_grant(&grant).unwrap();
+        }
+
+        fn gated(&mut self, method: &str, p: &Value) -> Result<Value, Refused> {
+            self.approve(method, p);
             self.call("operator", method, p)
         }
 
@@ -463,7 +494,8 @@ mod tests {
             Ok(r)
         }
 
-        fn before_take_over(&mut self, import: &[&str], bindings: &[(&str, &str, &str)]) -> Value {
+        /// The approved request that begins the switch to the kernel.
+        fn take_over_request(&mut self, import: &[&str]) -> Value {
             let (mut policy, _) = self.policy();
             let members = policy["members"].as_array_mut().unwrap();
             members.retain(|m| !import.iter().any(|i| m["member_id"] == *i));
@@ -476,7 +508,13 @@ mod tests {
                 "confirmed_differences": [], "drivers": [A, B], "last_native_seq": 0,
                 "drain_timeout_ms": 60_000, "host": host()});
             let p = self.switch_params(&to);
-            let t = self.gated("paseo.swarm.mode.begin", &p).unwrap();
+            self.approve("paseo.swarm.mode.begin", &p);
+            p
+        }
+
+        fn before_take_over(&mut self, import: &[&str], bindings: &[(&str, &str, &str)]) -> Value {
+            let p = self.take_over_request(import);
+            let t = self.call("operator", "paseo.swarm.mode.begin", &p).unwrap();
             let bindings: Vec<Value> = bindings
                 .iter()
                 .map(|(m, d, a)| json!({"member_id": m, "driver_id": d, "binding": agent(a)}))
@@ -1050,10 +1088,10 @@ mod tests {
         }
     }
 
-    /// The first switch of a Swarm that was never under the kernel. `bob` was bound by a 0.2
-    /// client before, and the host names no live session for him.
+    /// A switch after a hand-back that passed over `bob`'s session (SPEC §14.9 "Damage"). The
+    /// host names no live session for him.
     #[test]
-    fn a_first_switch_leaves_no_session_that_it_did_not_bind() {
+    fn a_switch_leaves_no_session_that_it_did_not_bind() {
         let mut w = World::native();
         w.take_over(&[], &[LEAD_BACK]).unwrap();
         let r = w.send("a", "bob", "lead");
@@ -1162,42 +1200,154 @@ mod tests {
         }
     }
 
-    /// The first switch of a Swarm, with one message in the hands of its
-    /// driver and one that nobody has taken. The same native session is bound again.
+    /// Messages that a hand-back passed over stop the switch, before it begins, and end in a
+    /// `native` Swarm at their deadline. The answer says how many and until when. What the
+    /// driver may have delivered stays uncertain.
     #[test]
-    fn a_first_switch_strands_what_a_driver_still_holds() {
-        let mut w = World::native_with_a_lease();
-        let r = w
-            .take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
-            .unwrap();
-        let settled = json!([{"kind": "delivery", "state": "uncertain",
-            "reason": "switch_abandoned", "count": 1}]);
-        assert_eq!(r["settled"], settled);
-        let (id, state) = w.uncertain("bob");
-        assert_eq!(state, "uncertain stranded");
-        let leases = w.lease("a");
-        let to: Vec<_> = leases
-            .iter()
-            .map(|l| &l["message"]["to_member_id"])
-            .collect();
-        assert_eq!(to, ["lead"], "{leases:?}");
-        assert_eq!(
-            w.requeue(&id).err(),
-            Some(refused("conflict", "owner_changed"))
-        );
+    fn a_switch_waits_for_messages_of_before_the_hand_back() {
+        // The approval is used up, as with every refusal.
+        const STATES: &str = "SELECT delivery_id || state FROM deliveries UNION ALL
+            SELECT transition_id || phase FROM paseo_swarm_transitions ORDER BY 1";
+        let mut w = World::native_with_messages();
+        let deadline = "SELECT CAST(max(expires_at) AS TEXT) FROM deliveries";
+        let deadline: u64 = w.rows(deadline).remove(0).parse().unwrap();
+        let stopped = |w: &mut World, count: u64| {
+            let p = w.take_over_request(&[]);
+            let before = w.rows(STATES);
+            let c = w.h.caller("operator").unwrap().on(ConnectionId(3));
+            let r = w.h.call(&c, "paseo.swarm.mode.begin", &p);
+            let raw: Value = serde_json::from_slice(&r.raw).unwrap();
+            let data = json!({"reason": "open_deliveries", "count": count,
+                "expires_at_ms": deadline});
+            assert_eq!(raw["error"]["code"], "conflict", "{raw}");
+            assert_eq!(raw["error"]["data"], data);
+            assert_eq!(w.rows(STATES), before);
+            assert!(w.h.service.is_served(&SWARM.parse().unwrap()));
+        };
+        stopped(&mut w, 2);
+        // A lease without an attachment lapses with the next pass.
+        w.h.tick().unwrap();
+        assert_eq!(w.uncertain("bob").1, "uncertain");
+        stopped(&mut w, 1);
+        let now = w.h.clock.wall().0;
+        w.h.clock.advance(deadline.checked_sub(now).unwrap());
+        w.h.tick().unwrap();
+        assert_eq!(w.uncertain("lead").1, "expired");
+        let bindings = [LEAD_BACK, ("bob", A, "agent-bob")];
+        let r = w.take_over(&[], &bindings).unwrap();
+        assert_eq!(r["settled"], json!([]));
+        assert!(w.lease("a").is_empty());
+    }
+
+    /// What a hand-back left uncertain ends at its deadline in the `native` Swarm. The timer
+    /// does not say that it was not delivered, and nothing makes it wait again.
+    #[test]
+    fn what_a_hand_back_left_uncertain_ends_at_its_deadline() {
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            let all =
+                "SELECT recipient || ' ' || state || ' ' || stranded || ' ' || outcome_unknown
+                       FROM deliveries ORDER BY recipient";
+            assert_eq!(
+                w.rows(all),
+                ["bob uncertain 1 1", "x uncertain 1 1"],
+                "{how:?}"
+            );
+            let deadline = w.rows("SELECT CAST(max(expires_at) AS TEXT) FROM deliveries");
+            let deadline: u64 = deadline[0].parse().unwrap();
+            let now = w.h.clock.wall().0;
+            w.h.clock.advance(deadline.checked_sub(now).unwrap());
+            w.h.tick().unwrap();
+            assert_eq!(w.rows(all), ["bob expired 1 1", "x expired 1 1"], "{how:?}");
+            let (id, _) = w.uncertain("bob");
+            w.requeue(&id).unwrap_err();
+            w = w.restarted();
+            assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{how:?}");
+            assert_eq!(w.rows(all), ["bob expired 1 1", "x expired 1 1"], "{how:?}");
+        }
+    }
+
+    /// The host runs the generated members of a handed-back Swarm: a policy that removes the
+    /// parent leaves them and gives nobody work for them. The next switch retires them.
+    #[test]
+    fn generated_members_stay_when_their_parent_is_removed_on_native() {
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            let lineage = "SELECT member_id || ' ' || state || ' ' || quote(terminated_reason)
+                           FROM lineage";
+            let revision = "SELECT CAST(lineage_revision AS TEXT) FROM swarm_authority";
+            let work = "SELECT intent_id || kind || state FROM intents ORDER BY 1";
+            let before = [lineage, revision, work].map(|sql| w.rows(sql));
+            assert_eq!(before[0], ["x active NULL"], "{how:?}");
+            let (mut policy, expected) = w.policy();
+            policy["orchestrator_member_id"] = json!("bob");
+            let members = policy["members"].as_array_mut().unwrap();
+            members.retain(|m| m["member_id"] != "lead");
+            let p = json!({"swarm_id": SWARM, "expected_revision": expected,
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op()});
+            w.gated("policy.commit", &p).unwrap();
+            assert_eq!(
+                [lineage, revision, work].map(|sql| w.rows(sql)),
+                before,
+                "{how:?}"
+            );
+            w = w.restarted();
+            assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{how:?}");
+            assert_eq!(
+                [lineage, revision, work].map(|sql| w.rows(sql)),
+                before,
+                "{how:?}"
+            );
+            w.take_over(&[], &[("bob", A, "agent-bob")]).unwrap();
+            assert_eq!(
+                w.rows(lineage),
+                ["x terminated 'switch_retired'"],
+                "{how:?}"
+            );
+            assert_eq!(w.rows(work), before[2], "{how:?}");
+        }
+    }
+
+    /// The commit asks again: a message that came back between the two stops it, and the
+    /// switch stays open.
+    #[test]
+    fn a_switch_that_has_begun_waits_too() {
+        let mut w = World::native_with_messages();
+        let hide = |w: &World, state: &str, was: &str| {
+            let sql = "UPDATE deliveries SET state = ?1 WHERE state = ?2";
+            assert!(w.db().execute(sql, [state, was]).unwrap() > 0);
+        };
+        w.h.tick().unwrap();
+        hide(&w, "uncertain", "queued");
+        let p = w.before_take_over(&[], &[LEAD_BACK]);
+        let sql = "UPDATE deliveries SET state = 'queued' WHERE recipient = 'lead'";
+        assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+        let before = w.h.service.store().snapshot().unwrap();
+        let r = w.call("operator", "paseo.swarm.mode.commit", &p);
+        assert_eq!(r.err(), Some(refused("conflict", "open_deliveries")));
+        assert_eq!(w.h.service.store().snapshot().unwrap(), before);
+        hide(&w, "uncertain", "queued");
+        w.call("operator", "paseo.swarm.mode.commit", &p).unwrap();
     }
 
     /// The driver that held the lease may still say what became of the message, and nobody
     /// else (Lead #850). As after every advance of the driver epoch, `driver.reconcile`
     /// takes the evidence and `driver.report` does not (SPEC §14.2 "Old epochs").
     #[test]
-    fn late_evidence_for_the_lease_of_before_the_first_switch_counts() {
+    fn late_evidence_for_a_lease_of_before_the_switch_counts() {
         for (evidence, state) in [
             ("handed_off", "handed_off stranded"),
             ("not_attempted", "uncertain stranded"),
             ("unknown", "uncertain stranded"),
         ] {
-            let mut w = World::native_with_a_lease();
+            let mut w = World::native_with_messages();
+            // The lease lapses with a pass, and the message for `lead` with its deadline, which
+            // leaves this one as it is.
+            w.h.tick().unwrap();
+            let lead = "DELETE FROM deliveries WHERE recipient = 'lead'";
+            assert_eq!(w.db().execute(lead, []).unwrap(), 1);
             w.take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
                 .unwrap();
             let (id, _) = w.uncertain("bob");
@@ -1302,11 +1452,11 @@ mod tests {
     /// it, and it stays over when the name comes back. `damaged: false` is the sound control.
     #[test]
     fn a_switch_stops_beside_the_hidden_session_of_a_member_that_was_removed() {
-        for first_switch in [true, false] {
+        for only_repaired in [true, false] {
             for damaged in [false, true] {
                 for named_before_the_repair in [false, true] {
-                    let case = format!("{first_switch} {damaged} {named_before_the_repair}");
-                    let mut w = if first_switch {
+                    let case = format!("{only_repaired} {damaged} {named_before_the_repair}");
+                    let mut w = if only_repaired {
                         World::native()
                     } else {
                         let mut w = World::new();
@@ -1670,7 +1820,7 @@ mod tests {
             assert!(!w.h.service.is_served(&SWARM.parse().unwrap()), "{how:?}");
         }
         // One that was never switched needs no approval, as before.
-        let mut w = World::native();
+        let mut w = World::never();
         w.db().execute_batch(no_passphrase).unwrap();
         commit(&mut w).unwrap();
     }
@@ -1821,5 +1971,345 @@ mod tests {
             assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{seed}");
         }
         assert!(met.iter().all(|n| *n > 10) && late > 10, "{met:?} {late}");
+    }
+
+    // ------------------------------------------ what no kernel writes in a `native` Swarm
+
+    /// The columns that name a Swarm, but for those of the rows that a Swarm has whoever has the
+    /// authority. A new table of either kind has to be named here or in the rule.
+    fn only_under_the_kernel(w: &World) -> Vec<(String, String)> {
+        const ALWAYS: [&str; 10] = [
+            "swarms",
+            "swarm_authority",
+            "paseo_swarms",
+            "policies",
+            "used_members",
+            "grants",
+            "operator_grants",
+            "paseo_swarm_transitions",
+            "paseo_shadow_windows",
+            "audit",
+        ];
+        let named = "SELECT t.name || ' ' || c.name FROM sqlite_schema AS t,
+                         pragma_table_info(t.name) AS c
+                     WHERE t.type = 'table' AND c.name IN ('swarm', 'swarm_id') ORDER BY 1";
+        let all = w.rows(named).into_iter().map(|r| {
+            let (table, column) = r.split_once(' ').unwrap();
+            (table.to_owned(), column.to_owned())
+        });
+        all.filter(|(t, _)| !ALWAYS.contains(&t.as_str())).collect()
+    }
+
+    /// One row in `table` that names the Swarm. Nothing else of it is sound.
+    fn plant(w: &World, table: &str, column: &str) {
+        let db = w.db();
+        // The counters are of the whole ledger: a row above them would refuse the start.
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+             UPDATE counters SET value = 9",
+        )
+        .unwrap();
+        let columns = w.rows(&format!(
+            "SELECT name || ' ' || type FROM pragma_table_info('{table}')"
+        ));
+        let values = columns.iter().map(|c| match c.split_once(' ').unwrap() {
+            (name, _) if name == column => format!("'{SWARM}'"),
+            (_, "INTEGER") => "1".to_owned(),
+            (_, "BLOB") => "x'01'".to_owned(),
+            _ => "'x'".to_owned(),
+        });
+        let values: Vec<String> = values.collect();
+        let sql = format!("INSERT INTO {table} VALUES ({})", values.join(", "));
+        assert_eq!(db.execute(&sql, []).unwrap(), 1, "{table}");
+    }
+
+    /// What the next start says about the Swarm.
+    fn notes_of(w: World) -> Vec<String> {
+        let dir = w.h.service.store().dir().unwrap().to_owned();
+        let mut store = SqliteStore::open_to_serve(&dir, Arc::new(Failpoints::new())).unwrap();
+        store.take_start_notes()
+    }
+
+    /// A Swarm that was never under the kernel has no row of it and no number above 0. Each one
+    /// alone stops the switch, before it begins and before the commit, and marks the Swarm
+    /// at the next start, with the name of the table.
+    #[test]
+    fn a_swarm_that_was_never_under_the_kernel_has_nothing_of_it() {
+        type Plant = Box<dyn Fn(&World)>;
+        let mut cases: Vec<(String, Plant)> = Vec::new();
+        for (table, column) in only_under_the_kernel(&World::never()) {
+            let of = table.clone();
+            cases.push((table, Box::new(move |w| plant(w, &of, &column))));
+        }
+        assert_eq!(cases.len(), 15);
+        for (table, set) in [
+            ("swarm_authority", "driver_epoch = 1"),
+            ("swarm_authority", "worker_generation = 1"),
+            ("swarm_authority", "lineage_revision = 1"),
+            ("swarm_authority", "placement_revision = 1"),
+            (
+                "paseo_swarms",
+                "placement_project = 'p', placement_workspace = 'w', placed_by = 'operator'",
+            ),
+            ("grants", "attach_epoch = 1, kinds = 'paseo'"),
+        ] {
+            let sql = format!("UPDATE {table} SET {set}");
+            let sql = if table == "grants" {
+                format!("{sql} WHERE principal = '{A}'")
+            } else {
+                sql
+            };
+            let change = move |w: &World| assert_eq!(w.db().execute(&sql, []).unwrap(), 1);
+            cases.push((table.to_owned(), Box::new(change)));
+        }
+        const BEGUN: &str = "SELECT phase FROM paseo_swarm_transitions";
+        for (table, change) in cases {
+            // Before it begins.
+            let mut w = World::never();
+            // The request names the numbers as they are.
+            let number = table == "swarm_authority";
+            let early = (!number).then(|| w.take_over_request(&[]));
+            change(&w);
+            let p = early.unwrap_or_else(|| w.take_over_request(&[]));
+            let r = w.call("operator", "paseo.swarm.mode.begin", &p);
+            assert_eq!(r.err(), Some(refused("corrupt_store", "")), "{table}");
+            assert_eq!(w.rows(BEGUN), [""; 0], "{table}");
+            let notes = notes_of(w);
+            let says = format!("never under the kernel, but these tables say otherwise: {table}");
+            assert!(
+                notes.iter().any(|n| n.ends_with(&says)),
+                "{table}: {notes:?}"
+            );
+            // Between the begin and the commit.
+            let mut w = World::never();
+            let p = w.before_take_over(&[], &[]);
+            change(&w);
+            let r = w.finish(Change::Kernel, &p);
+            let changed = number && r == Err("conflict".to_owned());
+            assert!(
+                changed || r == Err("corrupt_store".to_owned()),
+                "{table} {r:?}"
+            );
+            assert_eq!(w.rows(BEGUN), ["fencing_in"], "{table}");
+            // At the start, for this Swarm.
+            let served = w.restarted().h.service.is_served(&SWARM.parse().unwrap());
+            assert!(!served, "{table}");
+        }
+    }
+
+    /// What honestly happens to a Swarm that was never under the kernel leaves nothing of it: a
+    /// policy, a switch that was begun or aborted, a refused attach and downgrade.
+    #[test]
+    fn a_swarm_that_was_never_under_the_kernel_stays_sound() {
+        let mut w = World::never();
+        let swarm = SWARM.parse().unwrap();
+        w.commit(&[], "bob", None).unwrap();
+        let attach = json!({"swarm_id": SWARM, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "attach"});
+        w.call("a", "driver.attach", &attach).unwrap_err();
+        let begun = w.before_take_over(&[], &[]);
+        w = w.restarted();
+        assert!(w.h.service.is_served(&swarm));
+        let abort = json!({"transition_id": begun["transition_id"], "operation_id": w.op(),
+            "reason": "test"});
+        w.done("operator", "paseo.swarm.mode.abort", &abort);
+        let mut down = w.switch_params(&json!({"native_mode": "off"}));
+        down.as_object_mut().unwrap().remove("to");
+        w.finish(Change::Offline, &down).unwrap_err();
+        // The row of a grant was lost, and a human wrote it again.
+        let all = "SELECT principal || ' ' || attach_epoch FROM grants ORDER BY principal";
+        let grants = w.rows(all);
+        let lost = "DELETE FROM grants WHERE principal = ?1";
+        assert_eq!(w.db().execute(lost, [A]).unwrap(), 1);
+        w = w.restarted();
+        assert!(w.h.service.is_served(&swarm));
+        let again =
+            "INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+             VALUES (?1, ?2, 0, 0, '')";
+        assert_eq!(w.db().execute(again, [A, SWARM]).unwrap(), 1);
+        assert_eq!(w.rows(all), grants);
+        w = w.restarted();
+        assert!(w.h.service.is_served(&swarm));
+        assert_eq!(notes_of(w), [""; 0]);
+    }
+
+    /// The written way for an operator who does not want to wait for the messages of before the
+    /// hand-back (SPEC §15.11), for one that was held and for one that may have arrived too.
+    #[test]
+    fn messages_of_before_the_hand_back_are_ended_by_hand() {
+        for held in [false, true] {
+            for unknown in [0, 1] {
+                let case = format!("held {held} unknown {unknown}");
+                let mut w = World::native_with_messages();
+                w.h.tick().unwrap();
+                let week = NOW + 7 * 24 * 3_600_000;
+                let hold = if held {
+                    format!(
+                        ", hold = 'held', expires_at = {week}, hard_end = {week}, held_remaining = 1000"
+                    )
+                } else {
+                    String::new()
+                };
+                let sql = format!(
+                    "UPDATE deliveries SET outcome_unknown = {unknown}{hold} WHERE recipient = 'lead'"
+                );
+                assert_eq!(w.db().execute(&sql, []).unwrap(), 1);
+                w = w.restarted();
+                assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{case}");
+                w.h.tick().unwrap();
+                let p = w.take_over_request(&[]);
+                let r = w.call("operator", "paseo.swarm.mode.begin", &p);
+                assert_eq!(
+                    r.err(),
+                    Some(refused("conflict", "open_deliveries")),
+                    "{case}"
+                );
+                // The repair, with the kernel stopped.
+                let repair = "UPDATE deliveries SET expires_at = ?1,
+                        hard_end = CASE WHEN hard_end IS NOT NULL THEN ?1 END
+                    WHERE state IN ('queued', 'dispatching')";
+                assert_eq!(
+                    w.db()
+                        .execute(repair, [i64::try_from(NOW).unwrap()])
+                        .unwrap(),
+                    1,
+                    "{case}"
+                );
+                w = w.restarted();
+                assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{case}");
+                w.h.tick().unwrap();
+                let end = "SELECT state || ' ' || outcome_unknown FROM deliveries WHERE recipient = 'lead'";
+                let state = if unknown == 1 { "uncertain" } else { "expired" };
+                assert_eq!(w.rows(end), [format!("{state} {unknown}")], "{case}");
+                w.take_over(&[], &[LEAD_BACK]).unwrap();
+                assert!(w.lease("a").is_empty(), "{case}");
+            }
+        }
+    }
+
+    impl World {
+        /// [`Self::native`], and `lead` has a live credential that the hand-back passed over.
+        fn with_a_credential() -> Self {
+            let mut w = Self::native();
+            let host = w.h.to_kernel().unwrap();
+            w.attach("a");
+            let p = json!({"swarm_id": SWARM, "session": w.latest("lead")});
+            w.done("a", "session.credential.issue", &p);
+            w.h.to_host(host).unwrap();
+            w.restarted()
+        }
+
+        /// The same rows in a Swarm that says it was never under the kernel. Its next start
+        /// marks it.
+        fn looks_never_switched(self) -> Self {
+            let sql = "DELETE FROM paseo_handback_items; DELETE FROM paseo_handbacks;
+                 DELETE FROM paseo_switch_settlements; DELETE FROM paseo_switch_manifest;
+                 DELETE FROM paseo_swarm_transitions; UPDATE paseo_swarms SET mode_revision = 0";
+            self.db().execute_batch(sql).unwrap();
+            let w = self.restarted();
+            assert!(!w.h.service.is_served(&SWARM.parse().unwrap()));
+            w
+        }
+
+        /// The current sessions of `lead` and `bob`, and the live credentials.
+        fn power(&self) -> (Vec<String>, Vec<String>) {
+            let open = "SELECT member || ' ' || suspended FROM sessions
+                        WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+            let live = "SELECT state FROM credentials WHERE state = 'live'";
+            (self.rows(open), self.rows(live))
+        }
+
+        fn leaked(&mut self) {
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let of = PrincipalRef::Driver(A.parse().unwrap());
+            let at = self.h.clock.wall();
+            let store = self.h.service.store_mut();
+            store.rotate_leaked(&of, [9; 32], at, &forms).unwrap();
+        }
+    }
+
+    /// Revoking a driver, rotating it as leaked and revoking a credential take the power of a
+    /// session away in a `native` Swarm, also in one that is marked.
+    #[test]
+    fn what_takes_power_away_asks_for_no_authority() {
+        for marked in [false, true] {
+            let world = || {
+                let w = World::with_a_credential();
+                let both = vec!["bob 0".to_owned(), "lead 0".to_owned()];
+                assert_eq!(w.power(), (both, vec!["live".to_owned()]));
+                if marked { w.looks_never_switched() } else { w }
+            };
+            let none: Vec<String> = Vec::new();
+            let mut w = world();
+            let of = PrincipalRef::Driver(A.parse().unwrap());
+            w.h.service.revoke_principal(&of).unwrap();
+            assert_eq!(w.power(), (none.clone(), none.clone()), "{marked}: revoked");
+            let mut w = world();
+            w.leaked();
+            let (sessions, live) = w.power();
+            assert!(sessions.iter().all(|s| !s.ends_with(" 0")), "{sessions:?}");
+            assert_eq!(
+                (sessions.len(), live),
+                (2, none.clone()),
+                "{marked}: leaked"
+            );
+            let mut w = world();
+            let id = w.rows("SELECT credential_id FROM credentials").remove(0);
+            let p = json!({"swarm_id": SWARM, "credential_id": id});
+            w.done("operator", "session.credential.revoke", &p);
+            assert_eq!(w.power().1, none, "{marked}: credential");
+        }
+    }
+
+    /// A human who accepts a suspended session in a `native` Swarm gives it nothing: neither
+    /// there, nor after the next switch, which ends it.
+    #[test]
+    fn an_accepted_session_gets_nothing_on_native() {
+        use swarm_kernel_core::operator::{Acceptance, OperatorStore as _, SeenSession};
+        let mut w = World::with_a_credential();
+        w.leaked();
+        let swarm = SWARM.parse().unwrap();
+        let shown = w.h.service.store().show_sessions(&swarm).unwrap();
+        let seen: Vec<SeenSession> = (shown.iter())
+            .filter_map(|s| {
+                Some(SeenSession {
+                    member: s.member.clone()?,
+                    session: s.session?,
+                    epoch: s.epoch?,
+                    suspended: s.suspended??,
+                })
+            })
+            .collect();
+        assert_eq!(seen.len(), 2);
+        let (op, at) = (OP.parse().unwrap(), w.h.clock.wall());
+        let done =
+            w.h.service
+                .store_mut()
+                .accept_sessions(&op, 1, &swarm, &seen, at);
+        assert_eq!(done, Ok(Acceptance::Done { still_suspended: 0 }));
+        let accepted = w.power();
+        assert_eq!(
+            accepted,
+            (vec!["bob 0".to_owned(), "lead 0".to_owned()], vec![])
+        );
+        let nothing = |w: &mut World, session: &Value, why: &[&str]| {
+            let send = json!({"swarm_id": SWARM, "from": session, "to": "bob", "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": w.op()});
+            let issue = json!({"swarm_id": SWARM, "session": session});
+            for (m, p) in [("message.send", send), ("session.credential.issue", issue)] {
+                let (code, reason) = w.call("a", m, &p).unwrap_err();
+                assert!(
+                    why.contains(&format!("{code} {reason}").trim()),
+                    "{m}: {code} {reason}"
+                );
+            }
+        };
+        let old = w.latest("lead");
+        nothing(&mut w, &old, &["conflict not_kernel_primary"]);
+        assert!(w.lease("a").is_empty());
+        w.take_over(&[], &[LEAD_BACK]).unwrap();
+        assert_eq!(w.power().0, ["lead 0"]);
+        assert_ne!(w.latest("lead"), old);
+        nothing(&mut w, &old, &["conflict stale_session", "conflict"]);
     }
 }

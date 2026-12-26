@@ -146,6 +146,9 @@ pub enum Reason {
     /// 0.4 (SPEC §15.5): `swarm.create` with the natural key of a Swarm in the
     /// caller's scopes; the error carries that Swarm ([`KernelError::SwarmExists`]).
     SwarmExists,
+    /// 0.4 (SPEC §14.9): a switch to `kernel` while messages from before the hand-back are
+    /// open; the error says how many and until when ([`KernelError::OpenDeliveries`]).
+    OpenDeliveries,
     /// 0.4 (SPEC §15.3 check 8): a credential ceiling entry is not delegable from
     /// the member's effective grants.
     CeilingExceeds,
@@ -155,7 +158,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 52] = [
+    pub const ALL: [Reason; 53] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -206,6 +209,7 @@ impl Reason {
         Reason::NotExtensionSwarm,
         Reason::NotKernelAuthority,
         Reason::SwarmExists,
+        Reason::OpenDeliveries,
         Reason::CeilingExceeds,
         Reason::CredentialLimit,
     ];
@@ -262,6 +266,7 @@ impl Reason {
             Reason::NotExtensionSwarm => "not_extension_swarm",
             Reason::NotKernelAuthority => "not_kernel_authority",
             Reason::SwarmExists => "swarm_exists",
+            Reason::OpenDeliveries => "open_deliveries",
             Reason::CeilingExceeds => "ceiling_exceeds",
             Reason::CredentialLimit => "credential_limit",
         }
@@ -344,6 +349,10 @@ pub enum KernelError {
     /// §15.5): `conflict` / `swarm_exists` with `data.swarm_id`.
     #[error("{}", refusal_message(Reason::SwarmExists))]
     SwarmExists { swarm: crate::ids::SwarmId },
+    /// A switch to `kernel` while messages from before the hand-back are open (SPEC §14.9):
+    /// `conflict` / `open_deliveries` with `data.count` and `data.expires_at_ms`.
+    #[error("{}", refusal_message(Reason::OpenDeliveries))]
+    OpenDeliveries { count: u64, until: WallMs },
 }
 
 fn refusal_message(reason: Reason) -> String {
@@ -384,6 +393,7 @@ impl KernelError {
             KernelError::Refused(reason) => reason.code(),
             KernelError::SpawnRefused { .. } => Reason::SpawnRefused.code(),
             KernelError::SwarmExists { .. } => Reason::SwarmExists.code(),
+            KernelError::OpenDeliveries { .. } => Reason::OpenDeliveries.code(),
         }
     }
 }
@@ -402,6 +412,9 @@ impl From<crate::traits::StoreError> for KernelError {
             StoreError::NotLive => KernelError::Refused(Reason::NotLive),
             StoreError::CredentialLimit => KernelError::Refused(Reason::CredentialLimit),
             StoreError::CreatedSwarm => KernelError::Refused(Reason::NotExtensionSwarm),
+            StoreError::OpenDeliveries { count, until } => {
+                KernelError::OpenDeliveries { count, until }
+            }
             StoreError::Exhausted | StoreError::Injected(_) | StoreError::Unavailable => {
                 KernelError::Internal
             }

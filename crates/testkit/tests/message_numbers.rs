@@ -92,16 +92,16 @@ mod tests {
         expected(p, now)
     }
 
-    const FIRST: [u64; 4] = [0, 1, 0, 0];
+    const FIRST: [u64; 4] = [2, 1, 0, 0];
 
-    /// A `native` Swarm whose own node has the number 7 already; every begin of this file
+    /// A Swarm that was handed back, whose own node has the number 7 already; every begin of this file
     /// is approved.
     fn fixture() -> Value {
         let grants: Vec<Value> = [
             to_kernel("op-b", 41, FIRST),
             to_kernel("op-b2", 41, FIRST),
-            to_kernel("op-b3", 45, [2, 2, 1, 2]),
-            to_native("op-o", [1, 2, 1, 1]),
+            to_kernel("op-b3", 45, [4, 2, 1, 2]),
+            to_native("op-o", [3, 2, 1, 1]),
         ]
         .into_iter()
         .map(|p| {
@@ -113,7 +113,7 @@ mod tests {
         json!({
             "policy": policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "off",
-                "mode_revision": 0}},
+                "mode_revision": 2}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
@@ -203,7 +203,7 @@ mod tests {
                     abort,
                     begin("b2", to_kernel("op-b2", 3, FIRST)),
                     commit("c", "op-c2", "b2", true),
-                    attach(1),
+                    attach(3),
                     send("m", "c")
                 ]),
                 json!({"step_expectations": [
@@ -214,7 +214,7 @@ mod tests {
                     begin("b", to_kernel("op-b", 41, FIRST)),
                     faulty,
                     commit("c", "op-c", "b", true),
-                    attach(1),
+                    attach(3),
                     send("m", "c")
                 ]),
                 json!({"step_expectations": [
@@ -266,7 +266,7 @@ mod tests {
             json!([
                 begin("b", to_kernel("op-b", 41, FIRST)),
                 commit("c", "op-c", "b", true),
-                begin("o", to_native("op-o", [1, 2, 1, 1])),
+                begin("o", to_native("op-o", [3, 2, 1, 1])),
                 commit("o2", "op-o2", "o", false),
                 {"name": "old", "forget_message_numbers": true},
                 get("header", "header"),
@@ -304,7 +304,7 @@ mod tests {
         let node: NodeId = NODE.parse().unwrap();
         let other = NodeId::from_u128(9);
         let revisions = Revisions {
-            mode: 0,
+            mode: 2,
             policy: 1,
             lineage: 0,
             placement: 0,
@@ -353,7 +353,7 @@ mod tests {
                 change: ModeChange {
                     authority: Authority::Kernel,
                     native_mode: NativeMode::Off,
-                    mode_revision: 1,
+                    mode_revision: 3,
                     driver_epoch: 1,
                 },
                 lifecycle: LifecycleWrite::new(swarm, WallMs(NOW), 0),

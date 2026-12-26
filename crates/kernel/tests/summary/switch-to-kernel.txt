@@ -43,5 +43,5 @@ Approve this kernel request?
     An imported member that has no session when its admission deadline passes ends, and every generated member below it ends with it, also one that has a session.
       without a session for "kid" these end too: "grandkid"
   open now:       messages 3 intents 0 pending proposals 0 generated members 0 sessions 0
-    It can change until the commit. The commit ends every session, intent and generated member that is there before it, also a session that a driver bound on the native path. Only the sessions that the commit itself binds are open afterwards. A message ends when its sender or recipient is no member afterwards, and is uncertain when a driver may have delivered it; the kernel delivers the others.
+    It can change until the commit. The commit ends every session, intent and generated member that is there before it. Only the sessions that the commit itself binds are open afterwards. The kernel refuses the commit while a message of an earlier time under the kernel still waits, and delivers none of them afterwards: what is uncertain stays so.
   closes:         no shadow window

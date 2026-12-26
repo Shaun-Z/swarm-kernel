@@ -20,6 +20,7 @@ use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 use crate::authority::{ranged, read};
 use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
+use crate::ext_paseo::native::may_leave;
 use crate::ext_paseo::swarms::set_mode;
 use crate::{AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation};
 
@@ -452,6 +453,7 @@ fn commit_in(
     }
     faults.check(points::SWITCH_AFTER_CAS)?;
     if c.change.authority == Authority::Kernel {
+        may_leave(tx, &w.swarm)?;
         // An approved launch is of the kernel period it was approved in. `NOT INDEXED`: a row
         // that has lost its index entry is found, and SQLite then refuses the switch.
         tx.execute(
@@ -879,6 +881,10 @@ fn settlement_rows(
 }
 
 impl SwitchStore for SqliteStore {
+    fn may_leave_native(&self, swarm: &SwarmId) -> Result<(), StoreError> {
+        self.read_for(swarm, "authority", |c| may_leave(c, swarm))
+    }
+
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
         self.read_for(swarm, "transition", |c| {
             // `mode_revision` is the one at begin, which every commit raises: it orders

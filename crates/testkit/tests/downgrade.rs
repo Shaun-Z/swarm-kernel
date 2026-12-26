@@ -622,6 +622,9 @@ mod tests {
         // under it the begin succeeds (control).
         for (entries, refused) in [(80, true), (77, false)] {
             let mut f = fixture();
+            for of_the_kernel in ["sessions", "messages", "deliveries"] {
+                f[of_the_kernel] = json!([]);
+            }
             f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
             "mode_revision": 0}});
             f["policy"]["roles"]

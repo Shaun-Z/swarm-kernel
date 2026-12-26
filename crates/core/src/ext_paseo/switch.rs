@@ -534,6 +534,11 @@ pub struct DrainAtStart {
 
 /// What the store keeps for the switch of a registered Swarm (SPEC §14.9, §12.5).
 pub trait SwitchStore {
+    /// Whether a `native` Swarm can go to the kernel (SPEC §14.9). [`StoreError::Corrupt`] when
+    /// it was never there and has rows or numbers of such a time, and
+    /// [`StoreError::OpenDeliveries`] when messages from before the hand-back are open. A
+    /// commit toward `kernel` asks again in its transaction.
+    fn may_leave_native(&self, swarm: &SwarmId) -> Result<(), StoreError>;
     /// The last committed switch of the Swarm, if any: the one with the highest
     /// `mode_revision` at begin, never by wall-clock time. Rows without that revision
     /// come last, by commit time.

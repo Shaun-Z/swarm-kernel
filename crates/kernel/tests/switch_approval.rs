@@ -694,7 +694,7 @@ mod tests {
         let mut policy = native_policy();
         policy["members"][3].as_object_mut().unwrap().remove("pool");
         let mut w = World::with(json!({"policy": policy, "sessions": [],
-            "authority": {SWARM: {"authority": "native", "native_mode": "off"}}}));
+            "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 2}}}));
         let p = w.coming();
         let e = w.shown("paseo.swarm.mode.begin", &p).unwrap_err();
         assert!(e.contains("no pool"), "{e}");
@@ -814,7 +814,7 @@ mod tests {
     fn a_session_that_cannot_be_read_is_not_left_out() {
         let mut away = World::kernel();
         let mut back = World::with(json!({"policy": native_policy(),
-            "authority": {SWARM: {"authority": "native", "native_mode": "off"}}}));
+            "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 2}}}));
         let requests = [away.leaving(), back.coming()];
         for (w, p) in [&mut away, &mut back].into_iter().zip(&requests) {
             w.shown("paseo.swarm.mode.begin", p).unwrap();
@@ -1149,9 +1149,9 @@ mod tests {
     /// beside what the ledger has after the commit.
     #[test]
     fn the_ledger_after_a_switch_to_kernel_is_what_the_text_said() {
-        // `lead` and `bob` have a session of the native path.
+        // `lead` and `bob` have a session that the hand-back could not read, and a repair since.
         let mut w = World::with(json!({"policy": native_policy(),
-            "authority": {SWARM: {"authority": "native", "native_mode": "off"}},
+            "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 2}},
             "lineage": [{"member_id": "old", "parent_member_id": "lead", "state": "active",
                 "depth": 1, "provider": "fast", "grants": [], "generation": 1}],
             "intents": [{"intent_id": "int_0123456789ABCDEFGHJKMNPQRS", "kind": "cleanup",
@@ -1172,9 +1172,9 @@ mod tests {
             .unwrap();
         says(
             &shown,
-            "The commit ends every session, intent and generated member that is there before it, \
-             also a session that a driver bound on the native path. Only the sessions that the \
-             commit itself binds are open afterwards.",
+            "The commit ends every session, intent and generated member that is there before it. \
+             Only the sessions that the commit itself binds are open afterwards. The kernel \
+             refuses the commit while a message of an earlier time under the kernel still waits",
         );
         assert_eq!(w.live(), ["kid", "lead"]);
         assert_eq!(imported(&w), ["grandkid", "kid"]);

@@ -298,6 +298,12 @@ pub(crate) fn refuses_proposals(policy: &Policy) -> bool {
         .is_none_or(|p| p.out_of_policy == OutOfPolicy::Refuse)
 }
 
+/// The configured members that `next` removes.
+fn removed_by<'a>(members: &'a Members, next: &Policy) -> BTreeSet<&'a MemberId> {
+    let removed = members.policy.members().map(|m| &m.id);
+    removed.filter(|id| next.member(id).is_none()).collect()
+}
+
 /// The live generated members below the configured ones that `next` removes, deepest first.
 /// The operator named an adopted member in the policy: it stays, and the cascade does not go
 /// through it (SPEC §14.8).
@@ -1526,17 +1532,16 @@ impl<S: Store> Service<S> {
             )?;
             // A later member with the ID of a removed one gets nothing that was sent to
             // it or by it (SPEC §15.4 "Removal and termination").
-            let removed = members.policy.members().map(|m| &m.id);
-            let removed: BTreeSet<_> = removed.filter(|id| next.member(id).is_none()).collect();
+            let removed = removed_by(members, next);
             if !removed.is_empty() {
-                self.settle_ended_deliveries(&mut write, &|m| removed.contains(m), false)?;
+                self.settle_removed_deliveries(&mut write, &removed)?;
                 self.end_adopted_generations(&mut write, &removed, by)?;
             }
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p.into())?;
         if let Some(members) = &members {
-            self.end_removed_sessions(&mut write, members, next)?;
+            self.end_removed_sessions(&mut write, &removed_by(members, next))?;
         }
         let deliveries = write.deliveries.clone();
         let intents = super::intents::member_intents(&write);
@@ -1660,10 +1665,13 @@ impl<S: Store> Service<S> {
         Ok(())
     }
 
-    /// The write that ends the current sessions of the members that `next` removes from a
-    /// `native` Swarm, or `None` when none has one. Without it a member that comes back under
-    /// the ID would find the session of the earlier one as its own (SPEC §15.4).
-    pub(crate) fn sessions_of_removed(
+    /// The write with what the members lose that `next` removes from a `native` Swarm: the open
+    /// deliveries, the current sessions and their credentials, as on a `kernel` one. `None` when
+    /// they have none, as always in a sound ledger. Without it a member that comes back under the
+    /// ID would find the session and the messages of the earlier one as its own (SPEC §15.4).
+    /// The generated members below them stay: they are the host's, and the next switch
+    /// retires them (SPEC §14.8).
+    pub(crate) fn ends_of_removed(
         &mut self,
         swarm: &SwarmId,
         next: &Policy,
@@ -1674,8 +1682,22 @@ impl<S: Store> Service<S> {
         self.removed_are_known(swarm, &members, next)?;
         let record = self.authority_of(swarm)?;
         let mut write = LifecycleWrite::new(*swarm, self.now(), record.lineage_revision);
-        self.end_removed_sessions(&mut write, &members, next)?;
-        Ok((!write.ended_sessions.is_empty()).then_some(write))
+        let removed = removed_by(&members, next);
+        self.settle_removed_deliveries(&mut write, &removed)?;
+        self.end_removed_sessions(&mut write, &removed)?;
+        let ends = !(write.ended_sessions.is_empty() && write.deliveries.is_empty());
+        Ok(ends.then_some(write))
+    }
+
+    /// Settles, in the commit's write, the open deliveries of the members the new policy
+    /// removes ([`Self::settle_ended_deliveries`]).
+    fn settle_removed_deliveries(
+        &self,
+        write: &mut LifecycleWrite,
+        removed: &BTreeSet<&MemberId>,
+    ) -> Result<(), KernelError> {
+        self.settle_ended_deliveries(write, &|m| removed.contains(m), false)?;
+        Ok(())
     }
 
     /// Ends, in the commit's write, the current session of every configured member
@@ -1686,18 +1708,12 @@ impl<S: Store> Service<S> {
     fn end_removed_sessions(
         &self,
         write: &mut LifecycleWrite,
-        members: &Members,
-        next: &Policy,
+        removed: &BTreeSet<&MemberId>,
     ) -> Result<(), KernelError> {
-        let removed: Vec<MemberId> = members
-            .policy
-            .members()
-            .filter(|m| next.member(&m.id).is_none())
-            .map(|m| m.id.clone())
-            .collect();
         if removed.is_empty() {
             return Ok(());
         }
+        let removed: Vec<MemberId> = removed.iter().map(|id| (*id).clone()).collect();
         let mut seq = self.next_free_seq(write)?;
         for session in self
             .current_sessions_of(&write.swarm, &removed)?

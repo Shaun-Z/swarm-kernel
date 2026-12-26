@@ -281,6 +281,22 @@ mod tests {
         }
     }
 
+    /// The new grants of an adoption are no trace of a time under the kernel (SPEC §14.9).
+    fn an_adopted_swarm_that_was_never_under_the_kernel_is_served<S: FixtureStore>() {
+        let mut fixture = fixture("native");
+        fixture["authority"][SWARM]["mode_revision"] = json!(0);
+        let mut k = Kit::<S>::of(&fixture);
+        k.revoke(OP.parse().unwrap());
+        let op = k.operator();
+        let driver = k.create(Some(op), PrincipalKind::Driver);
+        k.adopt(op, &swarm()).unwrap();
+        k.h = k.h.restart().unwrap();
+        assert!(k.h.service.is_served(&swarm()));
+        assert_eq!(k.record().ext.mode_revision, 0);
+        let all = [PrincipalRef::Operator(op), driver];
+        assert_eq!(k.holders(&swarm()), BTreeSet::from(all));
+    }
+
     /// An open transition in either phase is aborted, never committed; the authority
     /// stays and the new operator can begin again.
     fn an_open_transition_is_aborted<S: FixtureStore>() {
@@ -998,6 +1014,7 @@ mod tests {
 
     both_stores!(
         adoption_gives_the_swarm_and_changes_nothing_else,
+        an_adopted_swarm_that_was_never_under_the_kernel_is_served,
         an_open_transition_is_aborted,
         an_adoption_leaves_the_message_counter,
         refusals_change_nothing,

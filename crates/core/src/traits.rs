@@ -142,6 +142,10 @@ pub enum StoreError {
     /// A switch step on a created Swarm, which never switches (SPEC §15.12).
     #[error("a created swarm never switches")]
     CreatedSwarm,
+    /// A switch to `kernel` while messages from before the hand-back wait or are leased (SPEC
+    /// §14.9). `until` is the latest end of their time. Nothing was written.
+    #[error("{count} messages from before the hand-back are open")]
+    OpenDeliveries { count: u64, until: WallMs },
     #[error(transparent)]
     Injected(#[from] InjectedFault),
     #[error("storage is unavailable")]

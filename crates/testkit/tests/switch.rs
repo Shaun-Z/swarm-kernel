@@ -521,8 +521,11 @@ mod tests {
     fn old_exempt_intents_never_refuse_the_import() {
         let items = manifest();
         let m = manifest_of(&items);
-        let open = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut open = begin_params("op-b", json!(["kid"]), &m, 2);
+        open["expected_mode_revision"] = json!(2);
         let mut f = fixture();
+        f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "off",
+            "mode_revision": 2}});
         f["intents"] = exempt_intents(600);
         grant(&mut f, "operator", &open);
         run(
@@ -534,11 +537,11 @@ mod tests {
             json!({
                 "step_expectations": [
                     {"name": "b", "result_has": ["transition_id"]},
-                    {"name": "c", "result_fields": {"mode_revision": 1, "settled": [
+                    {"name": "c", "result_fields": {"mode_revision": 3, "settled": [
                         {"kind": "intent", "state": "failed", "reason": "switch_abandoned",
                             "count": 600}]}}
                 ],
-                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 3}},
                 "lineage": {"kid": {"state": "active", "generation": 1}}
             }),
         );

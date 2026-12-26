@@ -324,8 +324,8 @@ mod tests {
         ),
         (
             "kernel/src/leaked.rs",
-            "stays: the output of the rotation names the Swarms whose placement a human has to check, and the method that changes it (SPEC §12.2)",
-            &[("paseo", 1), ("placement", 3)],
+            "stays: the output of the rotation names the Swarms whose placement a human has to check, and the method that changes it, and says what the next switch does to a session that it suspended (SPEC §12.2)",
+            &[("paseo", 1), ("placement", 3), ("switch", 1)],
         ),
         (
             "kernel/src/main.rs",
@@ -902,6 +902,7 @@ mod tests {
                 ("EXT_WORDS", 2),
                 ("ext_contradictions", 2),
                 ("extension_as_switched", 1),
+                ("native_from_the_beginning", 1),
                 ("parts_as_marked", 1),
             ],
         ),

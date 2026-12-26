@@ -83,7 +83,7 @@ mod tests {
     fn on_native() -> Value {
         let mut f = fixture();
         f["attached"] = json!(false);
-        for of_the_kernel in ["messages", "deliveries"] {
+        for of_the_kernel in ["sessions", "messages", "deliveries"] {
             f[of_the_kernel] = json!([]);
         }
         f

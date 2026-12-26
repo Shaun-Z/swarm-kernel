@@ -2,6 +2,7 @@
 //! hand-back records, and shadow comparison.
 
 pub(crate) mod intents;
+pub(crate) mod native;
 pub(crate) mod schema;
 pub(crate) mod shadow;
 pub(crate) mod start;

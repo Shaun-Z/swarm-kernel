@@ -1034,7 +1034,53 @@ impl AuthorityStore for MemoryStore {
     }
 }
 
+/// As the SQLite `may_leave`.
+fn may_leave(t: &Tables, swarm: &SwarmId) -> Result<(), StoreError> {
+    let a = authority_of(t, swarm)?.ok_or(StoreError::Conflict)?;
+    if a.ext.mode_revision == 0 {
+        let numbers = a.driver_epoch == 0
+            && a.worker_generation == 0
+            && a.lineage_revision == 0
+            && a.placement_revision == 0;
+        let rows = t.sessions.values().any(|s| s.swarm == *swarm)
+            || t.credentials.values().any(|(c, _)| c.swarm == *swarm)
+            || t.availability.keys().any(|k| k.0 == *swarm)
+            || t.lanes.keys().any(|k| k.0 == *swarm)
+            || t.seqs.keys().any(|k| k.0 == *swarm)
+            || t.messages.keys().any(|k| k.swarm == *swarm)
+            || t.deliveries.values().any(|d| d.message_id.swarm == *swarm)
+            || t.idempotency.keys().any(|k| k.0 == *swarm)
+            || t.lineage.keys().any(|k| k.0 == *swarm)
+            || t.launches.keys().any(|k| k.0 == *swarm)
+            || t.spawn_history.iter().any(|s| s.swarm == *swarm)
+            || t.proposals.values().any(|p| p.swarm == *swarm)
+            || t.intents.values().any(|i| i.swarm == *swarm)
+            || t.handbacks.values().any(|h| h.meta.swarm == *swarm)
+            || t.attachments.keys().any(|k| k.0 == *swarm);
+        if rows || !numbers {
+            return Err(StoreError::corrupt());
+        }
+    }
+    let open = t.deliveries.values().filter(|d| {
+        d.message_id.swarm == *swarm
+            && matches!(
+                d.status.state,
+                DeliveryState::Queued | DeliveryState::Dispatching
+            )
+    });
+    let (count, until) = open.fold((0u64, None), |(n, until), d| {
+        (n.saturating_add(1), until.max(Some(d.expires_at)))
+    });
+    until.map_or(Ok(()), |until| {
+        Err(StoreError::OpenDeliveries { count, until })
+    })
+}
+
 impl SwitchStore for MemoryStore {
+    fn may_leave_native(&self, swarm: &SwarmId) -> Result<(), StoreError> {
+        may_leave(self.read()?, swarm)
+    }
+
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
         let t = self.read()?;
         // The revision at begin, as the SQLite store; a seeded switch has none.
@@ -1346,6 +1392,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 return Err(StoreError::Conflict);
             }
             if c.change.authority == Authority::Kernel {
+                may_leave(t, &w.swarm)?;
                 t.launches.retain(|(swarm, _, _), _| *swarm != w.swarm);
             }
             commit_lifecycle_in(t, &c.lifecycle)?;
