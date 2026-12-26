@@ -2044,6 +2044,23 @@ mod tests {
         }
     }
 
+    /// A message whose state no kernel writes ends as one that cannot be read: it may have
+    /// been handed over.
+    #[test]
+    fn a_message_in_a_state_that_no_kernel_writes_may_have_arrived() {
+        for (state, unknown) in [("queued", 0), ("x", 1), ("admitted", 1)] {
+            let mut w = World::<SqliteStore>::new();
+            w.send("a", LEAD, "carol", "x");
+            damage(&w, &format!("UPDATE deliveries SET state = '{state}'"), 1);
+            assert_eq!(w.rotate_only().total.messages_ended, 1, "{state}");
+            let ended = format!(
+                "UPDATE deliveries SET stranded = stranded
+                 WHERE state = 'expired' AND outcome_unknown = {unknown}"
+            );
+            damage(&w, &ended, 1);
+        }
+    }
+
     /// Work whose own list or whose work cannot be read, or is gone, waits for nobody known.
     #[test]
     fn work_that_waits_for_the_unknown_ends() {

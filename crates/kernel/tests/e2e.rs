@@ -764,6 +764,8 @@ mod tests {
         for (sql, starts) in [
             ("UPDATE deliveries SET stranded = 7", true),
             ("UPDATE deliveries SET state = 'x'", true),
+            // No kernel leaves this one, and nothing would ever happen to it.
+            ("UPDATE deliveries SET state = 'admitted'", true),
             ("INSERT INTO meta VALUES ('m', 'x')", false),
             (
                 "PRAGMA writable_schema = ON;

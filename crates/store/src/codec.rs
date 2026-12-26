@@ -140,7 +140,7 @@ impl Row {
         let text = |i: usize| r.get::<_, String>(i).map_err(g);
         let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
         let flag = |i: usize| r.get(i).map(|Flag(f)| f).map_err(g);
-        let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::corrupt())?;
+        let state = stored_state(&text(6)?).ok_or(StoreError::corrupt())?;
         let optional = |i: usize| {
             r.get::<_, Option<i64>>(i)
                 .map_err(g)
@@ -257,6 +257,13 @@ impl Row {
             Err(StoreError::corrupt())
         }
     }
+}
+
+/// The state in a row of `deliveries`. No row has `admitted`: a delivery is stored as
+/// `queued` in the transaction that admits it. Nothing leases or expires an `admitted`
+/// row, so its message would wait without anyone being told.
+pub(crate) fn stored_state(word: &str) -> Option<DeliveryState> {
+    DeliveryState::parse(word).filter(|s| *s != DeliveryState::Admitted)
 }
 
 #[cfg(test)]
