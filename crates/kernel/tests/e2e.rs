@@ -1024,10 +1024,7 @@ mod tests {
             (&out["credentials_ended"], &out["swarms"][0]["ended"]),
             (&json!(2), &json!(2))
         );
-        assert_eq!(
-            (&out["sessions_suspended"], &out["sessions_ended"]),
-            (&json!(1), &json!(0))
-        );
+        assert_eq!(out["sessions_suspended"], json!(1));
         // The commit was before the exit of the command: the next request is refused, whether
         // the timer has closed the connection by then or not.
         let send = |to: &str| {

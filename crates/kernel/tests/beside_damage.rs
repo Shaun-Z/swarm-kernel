@@ -816,7 +816,7 @@ mod tests {
     /// What ended in one Swarm: credentials, and messages whose sender nobody can read.
     fn ended_in(swarm: &str, ended: u64, sessions: u64, messages: u64) -> Value {
         json!({"swarm_id": swarm, "ended": ended, "sessions": sessions, "messages_ended": messages,
-            "messages_withdrawn": 0, "sessions_suspended": 0, "sessions_ended": 0,
+            "messages_withdrawn": 0, "sessions_suspended": 0, 
             "work_ended": 0, "members_terminated": 0, "proposals_rejected": 0})
     }
 

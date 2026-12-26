@@ -11,7 +11,7 @@
 //! that comes back later revives it. The service reads the same state again at each
 //! request, as a second defence. A rotation ends nothing (§12.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
 use crate::lineage::LineageState;
@@ -185,9 +185,9 @@ pub struct Leaked {
     /// The first [`LEAKED_LISTED`] members whose messages those are, each once.
     pub mail_of: Vec<(Option<SwarmId>, Option<MemberId>)>,
     pub mail_of_count: u64,
-    /// The members whose session ended in a `native` Swarm. Never cut: where such a Swarm was
-    /// never switched, no other command names them.
-    pub members_without_session: Vec<(Option<SwarmId>, Option<MemberId>)>,
+    /// The `native` Swarms in which a session was open, and is suspended now. A sound ledger
+    /// has none there.
+    pub native_suspended: BTreeSet<SwarmId>,
     /// The first [`LEAKED_LISTED`] live generated members that count as asked for by the
     /// driver.
     pub spawned: Vec<SpawnedMember>,
@@ -227,7 +227,6 @@ pub struct Ended {
     pub messages_ended: u64,
     pub messages_withdrawn: u64,
     pub sessions_suspended: u64,
-    pub sessions_ended: u64,
     pub work_ended: u64,
     pub members_terminated: u64,
     pub proposals_rejected: u64,
@@ -239,7 +238,6 @@ impl Ended {
             (&mut self.messages_ended, more.messages_ended),
             (&mut self.messages_withdrawn, more.messages_withdrawn),
             (&mut self.sessions_suspended, more.sessions_suspended),
-            (&mut self.sessions_ended, more.sessions_ended),
             (&mut self.work_ended, more.work_ended),
             (&mut self.members_terminated, more.members_terminated),
             (&mut self.proposals_rejected, more.proposals_rejected),

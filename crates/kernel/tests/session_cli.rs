@@ -345,7 +345,6 @@ mod tests {
             messages_ended: 11,
             messages_withdrawn: 12,
             sessions_suspended: 13,
-            sessions_ended: 14,
             work_ended: 15,
             members_terminated: 16,
             proposals_rejected: 17,
@@ -359,6 +358,7 @@ mod tests {
             spawned_adopted: 21,
             open_archives: vec![(Some(swarm), 22), (None, 1)],
             placements: vec![swarm],
+            native_suspended: [swarm].into(),
             spawn_again: vec![(swarm, "lost".parse().unwrap())],
             total,
             ..Leaked::default()
@@ -370,7 +370,6 @@ mod tests {
             ("messages_ended", 11),
             ("messages_withdrawn", 12),
             ("sessions_suspended", 13),
-            ("sessions_ended", 14),
             ("work_ended", 15),
             ("members_terminated", 16),
             ("proposals_rejected", 17),
@@ -384,7 +383,6 @@ mod tests {
         }
         for list in [
             "messages_of",
-            "members_without_session",
             "spawned",
             "adopted_ended",
             "open_archives",
@@ -413,6 +411,7 @@ mod tests {
             "End each one that you do not know: member.terminate",
             "21 of them are in the policy too",
             "Accept those that you know: swarm-kernel session accept",
+            "Accept none of these sessions",
             "\"adopted_ended\"",
             "Spawn each one again under another ID",
         ] {

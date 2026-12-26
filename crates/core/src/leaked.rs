@@ -215,15 +215,11 @@ impl<K> Default for Found<K> {
 pub enum Change<K> {
     /// The session gets the number of this rotation in place of an older one.
     Suspend(K),
-    /// The session ends as `revoked`.
-    EndSession(K),
     /// The delivery takes this status. A lease of it stays recorded, so that a late report
     /// meets the terminal rule (SPEC §7.1).
     Expire(K, DeliveryStatus),
     /// The delivery leaves the inbox of its recipient.
     Withdraw(K),
-    /// The delivery becomes `uncertain` and gets the mark of SPEC §15.9.
-    Strand(K),
     SettleIntent(K, IntentState, SettlementReason),
     IssueIntent(Box<Intent>),
     /// The generation ends, by the kernel.
@@ -350,9 +346,9 @@ pub fn plan<K: Clone>(
     };
     let ended = p.unstarted();
     let left = left_behind(found, &ended);
-    let without_session = p.sessions(&left, out);
+    p.sessions(&left, out);
     out.ends_with_parent = left.into_iter().collect();
-    p.messages(&without_session, out);
+    p.messages(out);
     p.members(&ended, out);
     p.proposals();
     p.work(&ended, out)?;
@@ -551,17 +547,11 @@ impl<K: Clone> Planner<'_, K> {
                 .is_some_and(|by| by.iter().all(others))
     }
 
-    /// Suspends the current sessions of the driver, or ends them where it can bind again by
-    /// itself. Returns the members that have none now.
+    /// Suspends the current sessions of the driver, whoever has the authority.
     /// Those of its generated members at other drivers are suspended too, and those of `left`:
     /// nobody of them acts until the kernel ends it, or a human accepts it because the one
     /// above it is back.
-    fn sessions(
-        &mut self,
-        left: &BTreeSet<(SwarmId, MemberId)>,
-        out: &mut Leaked,
-    ) -> BTreeSet<(SwarmId, MemberId)> {
-        let mut without = BTreeSet::new();
+    fn sessions(&mut self, left: &BTreeSet<(SwarmId, MemberId)>, out: &mut Leaked) {
         let found = self.found;
         for s in found.sessions.iter().filter(|s| s.current) {
             let of = s.swarm.zip(s.member.clone());
@@ -571,7 +561,6 @@ impl<K: Clone> Planner<'_, K> {
             {
                 continue;
             }
-            let own = s.owner == Some(SessionOwner::Driver(self.whose.driver));
             let native = s.swarm.and_then(|w| self.found.authority.get(&w));
             let text = format!(
                 "session {} member {} epoch {}",
@@ -579,32 +568,19 @@ impl<K: Clone> Planner<'_, K> {
                 shown(s.member.as_ref()),
                 shown(s.epoch.map(Epoch::get).as_ref())
             );
-            // Of one whose owner cannot be read, nobody can say who would bind it again.
-            if own && native == Some(&Authority::Native) {
-                let text = format!("{text} driver {} reason revoked", self.whose.driver);
-                self.push(
-                    Change::EndSession(s.key.clone()),
-                    s.swarm,
-                    "session.ended",
-                    text,
-                );
-                add(&mut self.count(s.swarm).sessions_ended);
-                let member = (s.swarm, s.member.clone());
-                out.members_without_session.push(member);
-                without.extend(s.swarm.zip(s.member.clone()));
-            } else {
-                let text = format!("{text} owner {}", shown(s.owner.as_ref()));
-                self.push(
-                    Change::Suspend(s.key.clone()),
-                    s.swarm,
-                    "session.suspended",
-                    text,
-                );
-                add(&mut self.count(s.swarm).sessions_suspended);
-                self.suspended.extend(s.id);
+            let text = format!("{text} owner {}", shown(s.owner.as_ref()));
+            self.push(
+                Change::Suspend(s.key.clone()),
+                s.swarm,
+                "session.suspended",
+                text,
+            );
+            add(&mut self.count(s.swarm).sessions_suspended);
+            self.suspended.extend(s.id);
+            if native == Some(&Authority::Native) {
+                out.native_suspended.extend(s.swarm);
             }
         }
-        without
     }
 
     /// Whether another principal readably vouched for the sender.
@@ -619,9 +595,8 @@ impl<K: Clone> Planner<'_, K> {
     }
 
     /// Ends every message that the driver vouched for, or that one of its generated members
-    /// sent, and that is not settled. One that is `handed_off` leaves the inbox. What was
-    /// bound to a session that ends is stranded.
-    fn messages(&mut self, without_session: &BTreeSet<(SwarmId, MemberId)>, out: &mut Leaked) {
+    /// sent, and that is not settled. One that is `handed_off` leaves the inbox.
+    fn messages(&mut self, out: &mut Leaked) {
         let found = self.found;
         let mut mail_of = BTreeSet::new();
         for d in &found.deliveries {
@@ -629,30 +604,6 @@ impl<K: Clone> Planner<'_, K> {
             let (change, text) = if self.others_message(d.sender)
                 && !self.theirs(d.swarm, d.from.as_ref(), Sent::At(d.admission_order))
             {
-                let gone = d.swarm.zip(d.recipient.clone());
-                let bound = match d.state {
-                    Some(DeliveryState::Uncertain) => true,
-                    Some(DeliveryState::Queued) => d.outcome_unknown == Some(true),
-                    _ => false,
-                };
-                if !bound
-                    || d.stranded != Some(false)
-                    || !gone.is_some_and(|to| without_session.contains(&to))
-                {
-                    continue;
-                }
-                self.steps.push(Step {
-                    change: Change::Strand(d.key.clone()),
-                    swarm: d.swarm,
-                    delivery: d.id,
-                    event: AuditEvent {
-                        kind: "delivery.stranded",
-                        detail: format!(
-                            "{name} member {} after session_change reason owner_changed",
-                            shown(d.recipient.as_ref())
-                        ),
-                    },
-                });
                 continue;
             } else if d.state == Some(DeliveryState::HandedOff) {
                 add(&mut self.count(d.swarm).messages_withdrawn);

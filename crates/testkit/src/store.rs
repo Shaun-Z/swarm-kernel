@@ -13,9 +13,7 @@ use swarm_kernel_core::authority::{AttachmentRecord, Authority, AuthorityRecord}
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
 };
-use swarm_kernel_core::binding::{
-    DeliveryDomain, SessionEndReason, SessionOwner, owner_fits_bytes,
-};
+use swarm_kernel_core::binding::{DeliveryDomain, SessionOwner, owner_fits_bytes};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, LEAKED_LISTED, Leaked,
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
@@ -49,8 +47,8 @@ use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
     ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED,
     OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
-    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionEnded, SessionKey, SessionRecord,
-    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError,
+    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -3653,21 +3651,12 @@ fn leaked_apply(t: &mut Tables, plan: leaked::Plan<Key>, at: WallMs) -> Result<(
                 });
                 of(&mut t.sessions, &id)?.suspended = Some(n);
             }
-            Change::EndSession(Key::Session(id)) => {
-                let reason = SessionEndReason::Revoked;
-                of(&mut t.sessions, &id)?.ended = Some(SessionEnded { at, reason });
-            }
             Change::Expire(Key::Delivery(id), status) => {
                 let d = of(&mut t.deliveries, &id)?;
                 d.status = status;
                 t.terminal_at.insert(id, at);
             }
             Change::Withdraw(Key::Delivery(id)) => of(&mut t.deliveries, &id)?.withdrawn = true,
-            Change::Strand(Key::Delivery(id)) => {
-                let d = of(&mut t.deliveries, &id)?;
-                d.status = DeliveryStatus::new(DeliveryState::Uncertain, true);
-                d.domain.stranded = true;
-            }
             Change::SettleIntent(Key::Intent(id), state, reason) => {
                 let i = of(&mut t.intents, &id)?;
                 (i.state, i.reason, i.settled_at) = (state, Some(reason), Some(at));

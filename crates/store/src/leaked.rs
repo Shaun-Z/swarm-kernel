@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use swarm_kernel_core::asked::{self, Used};
 use swarm_kernel_core::authority::Authority;
-use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, SessionOwner};
+use swarm_kernel_core::binding::{EffectDomain, SessionOwner};
 use swarm_kernel_core::credential::{
     CredentialState, EndCause, LEAKED_LISTED, Leaked, LeakedSwarm, NotCovered, ended_event,
 };
@@ -654,11 +654,6 @@ fn apply(
                     params![row, n],
                 )
             }
-            Change::EndSession(row) => tx.execute(
-                "UPDATE sessions NOT INDEXED SET state = 'ended', ended_at = ?2, end_reason = ?3
-                 WHERE rowid = ?1",
-                params![row, time, SessionEndReason::Revoked.as_str()],
-            ),
             Change::Expire(row, status) => tx.execute(
                 "UPDATE deliveries NOT INDEXED SET state = ?2, outcome_unknown = ?3,
                     terminal_at = ?4, withdrawn = 0
@@ -668,11 +663,6 @@ fn apply(
             Change::Withdraw(row) => tx.execute(
                 "UPDATE deliveries NOT INDEXED SET withdrawn = 1 WHERE rowid = ?1",
                 [row],
-            ),
-            Change::Strand(row) => tx.execute(
-                "UPDATE deliveries NOT INDEXED SET state = ?2, outcome_unknown = 1, stranded = 1
-                 WHERE rowid = ?1",
-                params![row, DeliveryState::Uncertain.as_str()],
             ),
             Change::SettleIntent(row, state, reason) => tx.execute(
                 "UPDATE intents NOT INDEXED SET state = ?2, reason = ?3, settled_at = ?4

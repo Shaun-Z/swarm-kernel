@@ -18,7 +18,6 @@ fn counts(e: &Ended) -> Map<String, Value> {
         ("messages_ended", e.messages_ended),
         ("messages_withdrawn", e.messages_withdrawn),
         ("sessions_suspended", e.sessions_suspended),
-        ("sessions_ended", e.sessions_ended),
         ("work_ended", e.work_ended),
         ("members_terminated", e.members_terminated),
         ("proposals_rejected", e.proposals_rejected),
@@ -63,11 +62,6 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         let mail: Vec<_> = mail.map(|(s, m)| member(s.as_ref(), m.as_ref())).collect();
         out.insert("messages_of_count".into(), json!(done.mail_of_count));
         out.insert("messages_of".into(), json!(mail));
-        let without = done.members_without_session.iter();
-        let without: Vec<_> = without
-            .map(|(s, m)| member(s.as_ref(), m.as_ref()))
-            .collect();
-        out.insert("members_without_session".into(), json!(without));
         let spawned = done.spawned.iter();
         let spawned: Vec<_> = spawned
             .map(|m| {
@@ -313,13 +307,6 @@ fn for_driver(done: &Leaked, revoked: bool, out: &mut Vec<String>) {
         }
         .to_owned(),
     );
-    if t.sessions_ended > 0 {
-        out.push(format!(
-            "{} session(s) in native Swarms are ended (\"members_without_session\"). Each member \
-             gets nothing until its own driver binds it again.",
-            t.sessions_ended
-        ));
-    }
     if done.spawned_count > 0 {
         let mut text = format!(
             "3. {} generated member(s) that it asked for, or that such a member asked for, or of \
@@ -349,6 +336,19 @@ fn for_driver(done: &Leaked, revoked: bool, out: &mut Vec<String>) {
              that the holder chose. End that one (3.). When the driver does not declare the kind of a session, nobody is offered the reset: let the driver \
              end it (session.end) and issue a new create.",
             t.sessions_suspended
+        ));
+    }
+    if !done.native_suspended.is_empty() {
+        let swarms = done.native_suspended.iter().take(20);
+        let swarms: Vec<String> = swarms.map(ToString::to_string).collect();
+        out.push(format!(
+            "4. {} of the Swarms with a suspended session are native: {}. A sound ledger has no \
+             open session there. Either somebody changed the ledger, or a session row was \
+             repaired after the Swarm went back to its host. Accept none of these sessions \
+             before somebody has looked at the ledger. The next switch of the Swarm to the \
+             kernel ends them.",
+            done.native_suspended.len(),
+            swarms.join(", ")
         ));
     }
     if t.work_ended > 0 || !done.adopted_ended.is_empty() {

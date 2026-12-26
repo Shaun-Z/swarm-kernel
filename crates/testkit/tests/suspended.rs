@@ -647,8 +647,8 @@ mod tests {
         both!(withdraws_once);
     }
 
-    /// The rotation ends the sessions of the driver on a `native` Swarm too, and names each
-    /// member (SPEC §12.2, step 1).
+    /// A session on a `native` Swarm is damage. The rotation suspends it as any other, and names
+    /// the Swarm (SPEC §12.2, step 1).
     fn on_native<S: FixtureStore>() {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
@@ -677,23 +677,17 @@ mod tests {
         let store = h.service.store_mut();
         let done = store.rotate_leaked(&id, [9; 32], WallMs(NOW + 1), &forms);
         let done = done.expect("rotate").expect("stored");
-        assert_eq!(
-            (done.total.sessions_ended, done.total.sessions_suspended),
-            (2, 0)
-        );
-        let mut names: Vec<String> = (done.members_without_session.iter())
-            .map(|(_, m)| m.as_ref().expect("name").to_string())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["bob", "lead"]);
+        assert_eq!(done.total.sessions_suspended, 2);
+        assert_eq!(done.native_suspended, [h.swarm].into());
         for member in ["bob", "lead"] {
             let now = (h.service.store()).current_session(&h.swarm, &member.parse().expect("id"));
-            assert_eq!(now.expect("read"), None, "{member}");
+            let now = now.expect("read").expect("still there");
+            assert!(now.suspended.is_some(), "{member}");
         }
     }
 
     #[test]
-    fn each_member_of_a_native_swarm_whose_session_ended_is_named() {
+    fn a_session_of_a_native_swarm_is_suspended_too() {
         both!(on_native);
     }
 
@@ -915,7 +909,6 @@ mod tests {
                 "deliveries WHERE state = 'expired'",
                 "deliveries WHERE state = 'handed_off' AND withdrawn = 1",
                 "sessions WHERE suspended > 0",
-                "sessions WHERE ended_at IS NOT NULL",
                 "intents WHERE state IN ('failed', 'cancelled')",
                 "lineage WHERE state = 'terminated'",
                 "proposals WHERE state = 'rejected'",
@@ -938,7 +931,6 @@ mod tests {
             t.messages_ended,
             t.messages_withdrawn,
             t.sessions_suspended,
-            t.sessions_ended,
             t.work_ended,
             t.members_terminated,
             t.proposals_rejected,
