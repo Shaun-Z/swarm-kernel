@@ -929,6 +929,7 @@ fn opening(e: OpenError) -> String {
 }
 
 /// As [`opening`], for the commands that say where another failure comes from.
+#[cfg(unix)]
 fn not_opened(e: OpenError) -> String {
     match e {
         OpenError::Incompatible(_) | OpenError::WrongNumber(_) => opening(e),
