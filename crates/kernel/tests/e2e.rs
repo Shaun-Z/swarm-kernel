@@ -118,7 +118,9 @@ mod tests {
                 .unwrap();
             let mut kernel = Kernel { child: Some(child) };
             let started = Instant::now();
-            while self.instance().is_none() || self.instance() == previous {
+            // One read for both questions: the new kernel removes the old file before it writes
+            // its own, and a second read in that gap would find none and end the wait.
+            while self.instance().is_none_or(|now| Some(now) == previous) {
                 let exited = kernel.child.as_mut().unwrap().try_wait().unwrap();
                 assert!(exited.is_none(), "kernel ended at start: {exited:?}");
                 let waited = started.elapsed();
