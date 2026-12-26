@@ -7,6 +7,39 @@ use std::path::PathBuf;
 
 use swarm_kernel_proto::handshake::PrincipalKind;
 
+/// Whether a command opens the ledger itself, without a running kernel.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Ledger {
+    Opens,
+    No,
+}
+
+/// Every command of the binary. [`parse`] refuses one that is not here, so a test that
+/// goes through this list misses none.
+pub const COMMANDS: [(&str, Ledger); 21] = [
+    ("serve", Ledger::Opens),
+    ("status", Ledger::No),
+    ("version", Ledger::No),
+    ("principal create", Ledger::Opens),
+    ("principal rotate", Ledger::Opens),
+    ("principal revoke", Ledger::Opens),
+    ("principal list", Ledger::Opens),
+    ("credential list", Ledger::Opens),
+    ("session list", Ledger::Opens),
+    ("session accept", Ledger::Opens),
+    ("operator passphrase set", Ledger::Opens),
+    ("operator passphrase change", Ledger::Opens),
+    ("operator passphrase recover", Ledger::Opens),
+    ("operator passphrase status", Ledger::Opens),
+    ("operator approve", Ledger::Opens),
+    ("swarm downgrade", Ledger::Opens),
+    ("swarm downgrade prepare", Ledger::Opens),
+    ("swarm adopt", Ledger::Opens),
+    ("swarm show", Ledger::Opens),
+    ("swarm receipt show", Ledger::Opens),
+    ("swarm receipt consume", Ledger::Opens),
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Serve,
@@ -213,6 +246,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         }
     };
     let get = |name: &str| options.get(name).map(|v| (*v).to_owned());
+    let first = match (command, sub) {
+        ("operator", Some("set" | "change" | "recover" | "status")) => "operator passphrase",
+        _ => command,
+    };
     let command = match (command, sub) {
         ("serve", None) => {
             allow(&[])?;
@@ -380,6 +417,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         }
         (other, _) => return Err(format!("unknown command {other}")),
     };
+    let name = match (first, sub) {
+        (first, None) => first.to_owned(),
+        (first, Some(sub)) => format!("{first} {sub}"),
+    };
+    if !COMMANDS.iter().any(|(known, _)| *known == name) {
+        return Err(format!("unknown command {name}"));
+    }
     Ok(Invocation { home, command })
 }
 
@@ -789,6 +833,25 @@ mod tests {
             &["swarm", "downgrade", "--new-recovery-code"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Every name in the list is a command. That every command is in the list needs no
+    /// test: `parse` refuses the others.
+    #[test]
+    fn the_list_has_only_commands() {
+        for (name, _) in COMMANDS {
+            let words: Vec<&str> = name.split(' ').collect();
+            let unknown = p(&words).err().filter(|e| e.starts_with("unknown"));
+            assert_eq!(unknown, None, "{name}");
+        }
+        for name in [
+            "principals",
+            "principal",
+            "swarm receipt",
+            "operator status",
+        ] {
+            assert!(p(&name.split(' ').collect::<Vec<_>>()).is_err(), "{name}");
         }
     }
 }
