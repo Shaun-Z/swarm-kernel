@@ -166,6 +166,15 @@ mod tests {
                 work(),
                 rest.clone(),
             ),
+            // A part beside an intent that says it has none.
+            (
+                format!(
+                    "INSERT INTO paseo_intents
+                     VALUES ('{PLAIN}', '{SWARM}', '', '', '', 'p', x'')"
+                ),
+                work(),
+                rest.clone(),
+            ),
             // A part that names another Swarm says something about both.
             (
                 format!("UPDATE paseo_intents SET swarm_id = '{OTHER}'"),
@@ -272,6 +281,15 @@ mod tests {
             "DELETE FROM paseo_intents WHERE intent_id NOT IN (SELECT intent_id FROM intents)"
                 .to_owned(),
         );
-        assert_eq!(served(&h.restart().unwrap()).len(), 3);
+        let h = h.restart().unwrap();
+        assert_eq!(served(&h).len(), 3);
+        // Nothing but the start reads ended work, and it finds a part that nobody announced.
+        run(
+            &h,
+            format!(
+                "INSERT INTO paseo_intents VALUES ('{PLACE}', '{SWARM}', '', '', '', 'p', x'')"
+            ),
+        );
+        assert_eq!(served(&h.restart().unwrap()), [CREATED, OTHER]);
     }
 }

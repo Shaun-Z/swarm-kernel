@@ -2763,6 +2763,32 @@ mod tests {
         (marks.iter().map(|d| d.kind).collect(), notes)
     }
 
+    /// The number of the last suspension is never "none given".
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_counter_of_suspensions_refuses_the_start() {
+        let dir = ledger_at("suspension", &one_swarm());
+        change(&dir, "DELETE FROM counters WHERE name = 'suspension'");
+        assert!(matches!(serve(&dir), Err(OpenError::Corrupt)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Under a native host the parent of a member can be one that the kernel has no row of. Only
+    /// where the kernel ends members does a lost parent keep an end from its children.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_without_a_row_marks_only_under_the_kernel() {
+        let fill = one_swarm()
+            + &generated("up", "lead", "active")
+            + &generated("down", "up", "active")
+            + "DELETE FROM lineage WHERE member_id = 'up'";
+        let dir = ledger_at("no-parent", &fill);
+        assert_eq!(started(&dir), (vec![], vec![]));
+        change(&dir, "UPDATE swarm_authority SET authority = 'kernel'");
+        assert!(started(&dir).0.contains(&"lineage member"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A name that the Swarm never used marks it, in whichever table and also in a row that is
     /// settled. The start names it with the row, and does not record it, neither at this start
     /// nor at the next. So does a name whose record is lost.

@@ -1545,6 +1545,19 @@ mod tests {
                 "UPDATE intents SET lease_driver_epoch = NULL, lease_idempotent = NULL",
                 "UPDATE intents SET lease_driver_epoch = 1, lease_idempotent = 0",
             ),
+            // What the kind, the origin and the outcome of an intent need.
+            (
+                "UPDATE intents SET origin = 'spawn', generation = NULL",
+                "UPDATE intents SET origin = 'spawn', generation = 1",
+            ),
+            (
+                "UPDATE intents SET kind = 'archive'",
+                "UPDATE intents SET kind = 'create'",
+            ),
+            (
+                "UPDATE intents SET outcome_unknown = 1",
+                "UPDATE intents SET outcome_unknown = 0",
+            ),
         ] {
             set(damage);
             assert_eq!(read_intent(), Err(StoreError::corrupt()), "{damage}");
