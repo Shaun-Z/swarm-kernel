@@ -269,7 +269,8 @@
       {
         "name": "first",
         "result": {
-          "driver_epoch": 1
+          "driver_epoch": 1,
+          "attach_epoch": 1
         }
       },
       {
@@ -281,7 +282,8 @@
       {
         "name": "equal",
         "result": {
-          "driver_epoch": 2
+          "driver_epoch": 2,
+          "attach_epoch": 2
         }
       },
       {
@@ -307,7 +309,8 @@
       {
         "name": "higher",
         "result": {
-          "driver_epoch": 3
+          "driver_epoch": 3,
+          "attach_epoch": 3
         }
       },
       {
@@ -318,7 +321,8 @@
       {
         "name": "back",
         "result": {
-          "driver_epoch": 4
+          "driver_epoch": 4,
+          "attach_epoch": 4
         }
       }
     ],

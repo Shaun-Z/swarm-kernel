@@ -194,6 +194,7 @@
         "result_fields": {
           "record.authority": "kernel",
           "record.mode_revision": 0,
+          "origin": "created",
           "record.placement_revision": 1,
           "policy_revision": 1,
           "lineage_revision": 0
@@ -203,6 +204,7 @@
         "name": "list",
         "result_fields": {
           "swarms.0.team_id": "team-alpha",
+          "swarms.0.origin": "created",
           "swarms.0.authority": "kernel",
           "swarms.0.mode_revision": 0,
           "swarms.0.policy_revision": 1,

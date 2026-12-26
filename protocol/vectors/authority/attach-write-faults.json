@@ -195,6 +195,7 @@
               "name": "retry",
               "result": {
                 "driver_epoch": 1,
+                "attach_epoch": 1,
                 "mode_revision": 1
               }
             }
@@ -274,6 +275,7 @@
               "name": "retry",
               "result": {
                 "driver_epoch": 1,
+                "attach_epoch": 1,
                 "mode_revision": 1
               }
             }
@@ -353,6 +355,7 @@
               "name": "retry",
               "result": {
                 "driver_epoch": 1,
+                "attach_epoch": 1,
                 "mode_revision": 1
               }
             }
@@ -432,6 +435,7 @@
               "name": "retry",
               "result": {
                 "driver_epoch": 1,
+                "attach_epoch": 1,
                 "mode_revision": 1
               }
             }

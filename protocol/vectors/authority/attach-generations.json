@@ -310,6 +310,7 @@
         "name": "a5",
         "result": {
           "driver_epoch": 1,
+          "attach_epoch": 1,
           "mode_revision": 1
         }
       },
@@ -322,6 +323,7 @@
         "name": "again",
         "result": {
           "driver_epoch": 2,
+          "attach_epoch": 2,
           "mode_revision": 1
         }
       },
@@ -329,6 +331,7 @@
         "name": "a7",
         "result": {
           "driver_epoch": 3,
+          "attach_epoch": 3,
           "mode_revision": 1
         }
       },
@@ -340,6 +343,7 @@
         "name": "again_w2",
         "result": {
           "driver_epoch": 4,
+          "attach_epoch": 4,
           "mode_revision": 1
         }
       },
@@ -347,6 +351,7 @@
         "name": "same_op_w1",
         "result": {
           "driver_epoch": 5,
+          "attach_epoch": 5,
           "mode_revision": 1
         }
       },
@@ -378,6 +383,7 @@
           "status": "committed",
           "result": {
             "driver_epoch": 5,
+            "attach_epoch": 5,
             "mode_revision": 1
           }
         }

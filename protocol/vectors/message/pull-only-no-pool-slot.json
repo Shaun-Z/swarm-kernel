@@ -214,9 +214,15 @@
       {
         "name": "status",
         "result_fields": {
-          "providers.0.occupied": 0,
-          "providers.0.dispatching": 0
-        }
+          "pools.0.occupied": 0,
+          "pools.0.dispatching": 0,
+          "members.1.member_id": "bob",
+          "members.1.owner": "op_0123456789ABCDEFGHJKMNPQRS",
+          "members.1.pull_only": true
+        },
+        "result_absent": [
+          "members.1.owner_attached"
+        ]
       },
       {
         "name": "l",
