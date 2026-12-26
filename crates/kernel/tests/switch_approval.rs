@@ -868,10 +868,13 @@ mod tests {
     #[test]
     fn the_approval_names_the_pool_that_an_import_loses() {
         let last = "had this name before under the kernel, last as generation 2 (ended: removed)";
-        for (pool, tail) in [
-            (json!("fast"), "\n"),
-            (json!("slow"), ", last pool \"fast\"\n"),
-            (Value::Null, ", last pool \"fast\"\n"),
+        let free = ", last pool \"fast\" (no cap: uncapped)\n";
+        for (pool, uncapped, tail) in [
+            (json!("fast"), false, "\n"),
+            (json!("slow"), false, ", last pool \"fast\"\n"),
+            (Value::Null, false, ", last pool \"fast\"\n"),
+            (json!("slow"), true, free),
+            (Value::Null, true, free),
         ] {
             let mut w = World::native();
             let mut policy = native_policy();
@@ -880,6 +883,9 @@ mod tests {
                 Value::Null => kid.remove("pool"),
                 p => kid.insert("pool".into(), p.clone()),
             };
+            if uncapped {
+                policy["concurrency"]["pools"] = json!({"slow": 1});
+            }
             w.commit_policy(&policy);
             let p = w.coming();
             let shown = w.shown("paseo.swarm.mode.begin", &p).unwrap();

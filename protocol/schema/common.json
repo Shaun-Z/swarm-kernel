@@ -450,23 +450,6 @@
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9._:-]+$"
     },
-    "placement": {
-      "type": "object",
-      "x-closed": true,
-      "properties": {
-        "project_ref": {
-          "$ref": "#/$defs/opaque_ref"
-        },
-        "workspace_ref": {
-          "$ref": "#/$defs/opaque_ref"
-        }
-      },
-      "required": [
-        "project_ref",
-        "workspace_ref"
-      ],
-      "additionalProperties": false
-    },
     "authority": {
       "description": "native exists only for Swarms of the Paseo extension (SPEC §15.12).",
       "enum": [

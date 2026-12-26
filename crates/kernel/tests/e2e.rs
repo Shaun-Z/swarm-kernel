@@ -24,6 +24,7 @@ mod tests {
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::growth;
+    use swarm_kernel_testkit::schema::handshake_faults;
 
     const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
     const SWARM_TEAM: &str = "core";
@@ -268,12 +269,19 @@ mod tests {
                 "client_nonce": b64::encode(&[7u8; 32])});
             let mut r = c.call("hello", hello.clone())?;
             r.remove(growth::FIELD);
+            let answers = |method: &str, r: &serde_json::Map<String, Value>| {
+                let mut r = Value::Object(r.clone());
+                as_today(&mut r);
+                let faults = handshake_faults(role, method, &r);
+                assert!(faults.is_empty(), "{faults:?}");
+            };
+            answers("hello", &r);
             let params: HelloParams = serde_json::from_value(hello).unwrap();
             let result: HelloResult = serde_json::from_value(Value::Object(r.clone())).unwrap();
             assert_eq!(r["kernel_instance_id"], d["kernel_instance_id"]);
             let t = transcript(&params, &result).unwrap();
             assert!(verify_proof(&secret, &t, &result.proof.0), "kernel proof");
-            c.call("auth", json!({"token": token}))?;
+            answers("auth", &c.call("auth", json!({"token": token}))?);
             Ok(c)
         }
 
@@ -2271,6 +2279,57 @@ mod tests {
         // A length that no frame may have ends the connection, as without the proxy.
         later.stream.write_all(&u32::MAX.to_be_bytes()).unwrap();
         assert_eq!(later.end(), "closed");
+    }
+
+    /// A Swarm is never deleted, so an operator may have any number of them. Everybody who has
+    /// them logs in and reads them all, also with the smallest frame (SPEC §5, §14.2).
+    #[test]
+    fn no_number_of_swarms_locks_anybody_out() {
+        let home = Home::new(Some(json!({"format": 1, "max_frame": 16_384})));
+        let _kernel = home.serve();
+        let (op_id, op_token) = home.principal("operator", None);
+        let (_, driver) = home.principal("driver", Some(&op_id));
+        let (_, observer) = home.principal("observer", Some(&op_id));
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.4").unwrap();
+        let mut all = std::collections::BTreeSet::new();
+        for total in [257, 2_000] {
+            for n in all.len()..total {
+                let p = json!({"locator": format!("l{n}"), "team_id": SWARM_TEAM,
+                    "operation_id": format!("r{n}")});
+                let made = op.call("paseo.swarm.register", p).unwrap();
+                all.insert(made["swarm_id"].as_str().unwrap().to_owned());
+            }
+            for (role, token) in [
+                ("operator", &op_token),
+                ("driver", &driver),
+                ("observer", &observer),
+            ] {
+                // An observer has always the echo (SPEC §13.1).
+                let echo: &[&str] = if role == "observer" {
+                    &["ext.paseo"]
+                } else {
+                    &[]
+                };
+                let mut c = Client::connect_with(&home, role, token, "0.4", echo).unwrap();
+                let (mut seen, mut read, mut p) = (Vec::new(), 0, json!({"limit": 200}));
+                loop {
+                    let page = c.call("swarm.list", p.clone()).unwrap();
+                    read += 1;
+                    for s in page["swarms"].as_array().unwrap() {
+                        let fields = s.as_object().unwrap().len();
+                        assert_eq!(fields == 1, role != "operator", "{role}: {s}");
+                        seen.push(s["swarm_id"].as_str().unwrap().to_owned());
+                    }
+                    match page.get("next_cursor") {
+                        Some(next) => p["cursor"] = next.clone(),
+                        None => break,
+                    }
+                }
+                assert_eq!(seen.len(), total, "{role}: each once");
+                assert!(read > 1, "{role}: in pages");
+                assert!(seen.iter().all(|s| all.contains(s)), "{role}");
+            }
+        }
     }
 
     /// SPEC §12.2 "A leaked token", step by step with the real program: a thief with the token

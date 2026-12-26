@@ -161,10 +161,17 @@ pub struct SwarmListEntry {
     pub lineage_revision: Uint53,
 }
 
+/// What a driver and an observer read (SPEC §14.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SwarmListResult {
-    pub swarms: Vec<SwarmListEntry>,
+pub struct SwarmListId {
+    pub swarm_id: Str<SwarmId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmListResult<E = SwarmListEntry> {
+    pub swarms: Vec<E>,
     #[serde(
         default,
         deserialize_with = "present",

@@ -19,7 +19,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::authority::{
     DriverAttachParams, DriverAttachResult, OperationLookupParams, OperationLookupResult,
-    SwarmListEntry, SwarmListParams, SwarmListResult,
+    SwarmListEntry, SwarmListId, SwarmListParams, SwarmListResult,
 };
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 
@@ -664,12 +664,20 @@ impl<S: Store> Service<S> {
     /// `swarm_id`). Read-only: it never creates, matches or rebinds (SPEC §14.2).
     pub(crate) fn swarm_list(&mut self, caller: &Caller, p: SwarmListParams) -> Outcome {
         let limit = usize::from(p.limit.unwrap_or(SwarmListParams::DEFAULT_LIMIT));
+        if caller.operator_id().is_none() && p.team_id.is_some() {
+            return Err(KernelError::InvalidParams(
+                "team_id is only for an operator".into(),
+            ));
+        }
         let tag = crate::cursor::list_tag(&caller.principal, &p)?;
         let after = p
             .cursor
             .as_ref()
             .map(|c| crate::cursor::decode_swarm_position(c, tag))
             .transpose()?;
+        if caller.operator_id().is_none() {
+            return self.swarm_ids(caller, limit, tag, after.map(|(_, swarm)| swarm));
+        }
         let mut rows: Vec<(SwarmRecord, AuthorityRecord)> = Vec::new();
         self.contain_damage();
         let scoped = self.scoped_swarms(caller)?;
@@ -730,6 +738,51 @@ impl<S: Store> Service<S> {
             last = Some(row);
         }
         result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        Ok((to_object(&result)?, Vec::new()))
+    }
+
+    /// `swarm.list` for a driver and an observer: only the IDs, by ID. It reads no row of a
+    /// Swarm, so it names a damaged one too and hides none beside it. Only a grant that names
+    /// no Swarm refuses it: nobody knows whose it was.
+    fn swarm_ids(
+        &mut self,
+        caller: &Caller,
+        limit: usize,
+        tag: [u8; 8],
+        after: Option<SwarmId>,
+    ) -> Outcome {
+        self.contain_damage();
+        let mut all: BTreeSet<SwarmId> = caller.scopes.clone();
+        all.extend(self.store.granted_swarms(caller.principal)?);
+        let unnamed = Damage {
+            whose: Whose::Nobody,
+            kind: "grant",
+        };
+        if self.contain_damage().contains(&unnamed) {
+            return Err(self.already_met());
+        }
+        let cursor_at = |swarm: SwarmId| crate::cursor::encode_swarm_position(tag, 0, swarm);
+        let mut result = SwarmListResult {
+            swarms: Vec::new(),
+            next_cursor: all.first().copied().map(cursor_at).transpose()?,
+        };
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        let mut more = false;
+        for swarm in all {
+            if after.is_some_and(|a| swarm <= a) {
+                continue;
+            }
+            let entry = SwarmListId {
+                swarm_id: Str(swarm),
+            };
+            if result.swarms.len() == limit || !budget.take(encoded_len(&entry)?) {
+                more = true;
+                break;
+            }
+            result.swarms.push(entry);
+        }
+        let last = result.swarms.last().filter(|_| more).map(|e| e.swarm_id.0);
+        result.next_cursor = last.map(cursor_at).transpose()?;
         Ok((to_object(&result)?, Vec::new()))
     }
 

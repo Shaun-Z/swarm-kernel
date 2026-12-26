@@ -5,7 +5,8 @@
 //! - Every object that is not closed gets the field `later_field`.
 //! - Before the first answer after `auth`, and then before every eighth, comes the event
 //!   `later.event`.
-//! - On request, each value of one enum turns into `later_value`.
+//! - On request, each value of one enum turns into `later_value`. The counters of
+//!   `swarm.status` then count each open delivery or intent as `uncertain`.
 //!
 //! The handshake answer `hello` stays as it is where the proof covers it, and gets the new
 //! field like every other answer.
@@ -128,13 +129,15 @@ impl Connection {
             let name = r.named(&own).map(|_| own);
             ("result", name.unwrap_or_else(|| format!("{method}.result")))
         } else {
-            // The data of an error is open; its schema depends on the code.
-            if let Some(Value::Object(data)) = out.frame.pointer_mut("/error/data") {
-                data.insert(FIELD.to_owned(), later());
-            }
-            return out;
+            // The schema of the data depends on the code.
+            ("error", format!("{}_data", text(frame, "/error/code")))
         };
-        if let (Some((doc, schema)), Some(old)) = (r.named(&name), frame.get(part)) {
+        let at = match part {
+            "error" => "/error/data".to_owned(),
+            _ => format!("/{part}"),
+        };
+        if let (Some((doc, schema)), Some(old)) = (r.named(&name), frame.pointer(&at)) {
+            let slot = at;
             let at = Walk {
                 r,
                 echo: self.echo,
@@ -143,11 +146,43 @@ impl Connection {
             };
             let mut new = old.clone();
             at.grow(doc, &name, schema, old, &mut new, &mut out.enums);
-            if let Some(slot) = out.frame.get_mut(part) {
+            if name == "swarm.status.result" {
+                self.count_unknown(&mut new);
+            }
+            if let Some(slot) = out.frame.pointer_mut(&slot) {
                 *slot = new;
             }
         }
         out
+    }
+}
+
+impl Connection {
+    /// A state that is not over and that a client does not know is counted as `uncertain`.
+    fn count_unknown(&self, status: &mut Value) {
+        let Value::Object(status) = status else {
+            return;
+        };
+        let (rows, open) = match self.unknown.as_deref() {
+            Some("delivery_state") => ("pools", ["queued", "dispatching"]),
+            Some("intent_state") => ("intents", ["pending", "dispatching"]),
+            _ => return,
+        };
+        let rows = match status.get_mut(rows) {
+            Some(Value::Array(rows)) => rows.iter_mut().collect(),
+            Some(one) => vec![one],
+            None => Vec::new(),
+        };
+        for row in rows.into_iter().filter_map(Value::as_object_mut) {
+            let mut all = row.get("uncertain").and_then(Value::as_u64).unwrap_or(0);
+            for name in open {
+                if let Some(n) = row.get_mut(name) {
+                    all = all.saturating_add(n.as_u64().unwrap_or(0));
+                    *n = json!(0);
+                }
+            }
+            row.insert("uncertain".to_owned(), json!(all));
+        }
     }
 }
 

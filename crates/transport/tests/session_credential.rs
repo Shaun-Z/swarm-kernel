@@ -349,7 +349,6 @@ mod tests {
         assert_eq!(p["swarm_id"], json!(SWARM));
         assert_eq!(p["member_id"], json!("alice"));
         assert_eq!(p["session"], json!({"session_id": ALICE, "epoch": 1}));
-        assert_eq!(ok["result"]["scopes"], json!([SWARM]));
 
         let unknown = Client::session(&k, 99).err().unwrap();
         assert_eq!(

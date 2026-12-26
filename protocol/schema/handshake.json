@@ -34,19 +34,10 @@
             "session"
           ],
           "additionalProperties": false
-        },
-        "scopes": {
-          "type": "array",
-          "items": {
-            "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
-          },
-          "minItems": 1,
-          "maxItems": 1
         }
       },
       "required": [
-        "principal",
-        "scopes"
+        "principal"
       ],
       "additionalProperties": false
     },
@@ -202,20 +193,10 @@
               "additionalProperties": false
             }
           ]
-        },
-        "scopes": {
-          "description": "Swarms this credential may act on; empty means none yet (operator before paseo.swarm.register or swarm.create).",
-          "type": "array",
-          "items": {
-            "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
-          },
-          "maxItems": 256,
-          "uniqueItems": true
         }
       },
       "required": [
-        "principal",
-        "scopes"
+        "principal"
       ],
       "additionalProperties": false
     }

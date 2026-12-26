@@ -83,7 +83,7 @@ mod tests {
         ("session.info", "session"),
         ("session.open", "operator"),
         ("swarm.create", "operator"),
-        ("swarm.list", "operator"),
+        ("swarm.list", "operator driver observer"),
         ("swarm.status", "operator driver"),
     ];
 

@@ -97,6 +97,25 @@
       "required": [],
       "additionalProperties": false
     },
+    "swarm.list.params_driver": {
+      "description": "A driver and an observer do not filter by team (SPEC §14.2).",
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "swarm.list.params_observer": {
+      "$ref": "#/$defs/swarm.list.params_driver"
+    },
     "swarm_list_entry": {
       "type": "object",
       "properties": {
@@ -137,6 +156,19 @@
       ],
       "additionalProperties": false
     },
+    "swarm_list_id": {
+      "description": "What a driver and an observer read (SPEC §14.2).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
     "swarm.list.result": {
       "type": "object",
       "properties": {
@@ -163,6 +195,29 @@
         "swarms"
       ],
       "additionalProperties": false
+    },
+    "swarm.list.result_driver": {
+      "description": "A driver and an observer read only the IDs; the echo adds nothing (SPEC §14.2).",
+      "type": "object",
+      "properties": {
+        "swarms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/swarm_list_id"
+          },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
+        }
+      },
+      "required": [
+        "swarms"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.list.result_observer": {
+      "$ref": "#/$defs/swarm.list.result_driver"
     },
     "operation.lookup.params": {
       "type": "object",
@@ -755,7 +810,9 @@
     "swarm.list": {
       "since": "0.3",
       "roles": [
-        "operator"
+        "operator",
+        "driver",
+        "observer"
       ]
     },
     "operation.lookup": {

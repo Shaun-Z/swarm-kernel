@@ -14,8 +14,8 @@ mod tests {
     use swarm_kernel_core::ids::CredentialId;
     use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, WallMs};
     use swarm_kernel_proto::b64;
-    use swarm_kernel_proto::handshake::{AuthResult, ClientRole, PrincipalKind};
-    use swarm_kernel_proto::preauth::{Authenticated, TokenVerifier};
+    use swarm_kernel_proto::handshake::{ClientRole, PrincipalKind};
+    use swarm_kernel_proto::preauth::{Authenticated, Login, TokenVerifier};
     use swarm_kernel_proto::text::Str;
     use swarm_kernel_server::auth::{PrincipalVerifier, revoke_principal};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -98,7 +98,7 @@ mod tests {
         c
     }
 
-    fn verify<S: FixtureStore>(h: &Harness<S>, token: &[u8; 32]) -> Option<AuthResult> {
+    fn verify<S: FixtureStore>(h: &Harness<S>, token: &[u8; 32]) -> Option<Login> {
         let now = WallMs(h.clock_now());
         PrincipalVerifier::new(h.service.store())
             .at(now)
@@ -149,8 +149,8 @@ mod tests {
     /// Object-safe access to one harness, so each test runs on both backends.
     trait Case {
         fn issue(&mut self, n: u8) -> (CredentialId, [u8; 32]);
-        fn verify(&self, token: &[u8; 32]) -> Option<AuthResult>;
-        fn verifier_without_clock(&self, token: &[u8; 32]) -> Option<AuthResult>;
+        fn verify(&self, token: &[u8; 32]) -> Option<Login>;
+        fn verifier_without_clock(&self, token: &[u8; 32]) -> Option<Login>;
         fn live(&self, id: CredentialId) -> bool;
         fn live_at_epoch(&self, id: CredentialId, epoch: u64) -> bool;
         fn state(&self, id: &CredentialId) -> Option<CredentialState>;
@@ -168,10 +168,10 @@ mod tests {
         fn issue(&mut self, n: u8) -> (CredentialId, [u8; 32]) {
             issue(self, n)
         }
-        fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
+        fn verify(&self, token: &[u8; 32]) -> Option<Login> {
             verify(self, token)
         }
-        fn verifier_without_clock(&self, token: &[u8; 32]) -> Option<AuthResult> {
+        fn verifier_without_clock(&self, token: &[u8; 32]) -> Option<Login> {
             PrincipalVerifier::new(self.service.store()).verify(token)
         }
         fn live(&self, id: CredentialId) -> bool {
@@ -283,7 +283,7 @@ mod tests {
         });
     }
 
-    fn authenticated(role: ClientRole, auth: AuthResult) -> Authenticated {
+    fn authenticated(role: ClientRole, auth: Login) -> Authenticated {
         Authenticated {
             role,
             version: swarm_kernel_proto::SUPPORTED_VERSIONS[0],

@@ -14,7 +14,8 @@ mod tests {
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::NoTokens;
 
-    /// An observer gets `forbidden` for every method but its own two submissions, and its connection stays open.
+    /// An observer gets `forbidden` for every method but its own two submissions and
+    /// `swarm.list`, and its connection stays open.
     #[test]
     fn an_observer_is_forbidden_every_kernel_primary_method() {
         let swarm = SwarmId::from_u128(1);
@@ -23,7 +24,9 @@ mod tests {
         let r = SeededRandom::new(1);
         let mut swept = 0u32;
         for (id, m) in (1u64..).zip(Method::ALL) {
-            if m.is_submission() || matches!(m, Method::Hello | Method::Auth) {
+            // `swarm.list` gives it the IDs of its Swarms and nothing else (SPEC §14.2).
+            let open = matches!(m, Method::Hello | Method::Auth | Method::SwarmList);
+            if m.is_submission() || open {
                 continue;
             }
             swept = swept.saturating_add(1);

@@ -45,6 +45,22 @@
       ],
       "additionalProperties": false
     },
+    "paseo_done": {
+      "description": "The outcome done, with the ext.paseo echo (SPEC §15.12).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "done"
+        },
+        "placement": {
+          "$ref": "#/$defs/paseo_placement"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
     "paseo_registration": {
       "type": "object",
       "properties": {
@@ -128,7 +144,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement_ref"
         },
         "paseo_placement": {
-          "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement"
+          "$ref": "#/$defs/paseo_placement"
         },
         "transition": {
           "$ref": "urn:swarm-kernel:0.4:authority#/$defs/transition_view"
@@ -293,7 +309,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement_ref"
         },
         "paseo_placement": {
-          "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement"
+          "$ref": "#/$defs/paseo_placement"
         },
         "project_ref": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/opaque_ref"
@@ -610,7 +626,7 @@
           "maximum": 16384
         },
         "placement": {
-          "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement"
+          "$ref": "#/$defs/paseo_placement"
         },
         "import": {
           "type": "array",
@@ -1968,7 +1984,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
         "placement": {
-          "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement"
+          "$ref": "#/$defs/paseo_placement"
         },
         "rebind": {
           "type": "array",

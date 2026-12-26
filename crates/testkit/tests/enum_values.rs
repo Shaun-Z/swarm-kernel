@@ -43,6 +43,9 @@ tests/chain_fence.rs an_acknowledgement_rests_on_the_senders_ancestors
     message.ack.result/results/result=closed
 tests/intent_evidence.rs evidence_settles_during_a_drain_and_the_hand_back_follows
     paseo.swarm.mode.manifest.result/phase=draining_out
+tests/lifecycle.rs an_out_of_policy_spawn_is_refused_with_every_reason_and_stores_nothing
+    spawn_refused_data/reasons=depth
+    spawn_refused_data/reasons=rate
 tests/lifecycle.rs reset_reuses_the_approved_launch_and_placement_change_issues_rebinds
     paseo_intent/origin=reset
 tests/manifest.rs a_terminal_intent_shows_its_reason

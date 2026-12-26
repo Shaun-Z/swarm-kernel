@@ -225,7 +225,10 @@ impl Method {
             Method::OperationLookup => {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
             }
-            Method::SwarmList => role == ClientRole::Operator,
+            Method::SwarmList => matches!(
+                role,
+                ClientRole::Operator | ClientRole::Driver | ClientRole::Observer
+            ),
             Method::DriverAttach => role == ClientRole::Driver,
             // SPEC §14.15, `availability.json` `x-methods`.
             Method::DriverAvailability => role == ClientRole::Driver,
@@ -1103,11 +1106,12 @@ mod tests {
             Method::DriverAttach,
         ] {
             assert_eq!(Method::parse(m.as_str()), Some(m));
-            assert!(!m.allowed(ClientRole::Observer));
+            assert_eq!(m.allowed(ClientRole::Observer), m == Method::SwarmList);
         }
         assert!(
             Method::SwarmList.allowed(ClientRole::Operator)
-                && !Method::SwarmList.allowed(ClientRole::Driver)
+                && Method::SwarmList.allowed(ClientRole::Driver)
+                && !Method::SwarmList.allowed(ClientRole::Session)
         );
         assert!(
             Method::DriverAttach.allowed(ClientRole::Driver)
@@ -1161,8 +1165,10 @@ mod tests {
                 ),
                 "{m:?}"
             );
-            // An observer may call only the two submissions (SPEC §13.2).
-            assert_eq!(m.allowed(ClientRole::Observer), m.is_submission(), "{m:?}");
+            // An observer may call only the two submissions (SPEC §13.2) and read the IDs of
+            // its Swarms.
+            let observer = m.is_submission() || m == Method::SwarmList;
+            assert_eq!(m.allowed(ClientRole::Observer), observer, "{m:?}");
             if m.is_submission() {
                 assert!(!m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
             }

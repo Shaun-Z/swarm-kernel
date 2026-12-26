@@ -176,7 +176,9 @@ fn a_natural_key_hit_keeps_the_registration_refs() {
 #[test]
 fn swarm_list_pages_oldest_first_and_filters_by_team() {
     let mut f = fixture();
-    f["principals"]["operator"]["scopes"] = json!([SWARM, OTHER, THIRD]);
+    for who in ["operator", "driver_a"] {
+        f["principals"][who]["scopes"] = json!([SWARM, OTHER, THIRD]);
+    }
     let f = with(
         f,
         "authority",
@@ -186,6 +188,11 @@ fn swarm_list_pages_oldest_first_and_filters_by_team() {
             THIRD: {"registered_at_ms": 20, "authority": "kernel", "mode_revision": 1}
         }),
     );
+    // A driver reads the IDs only, by ID.
+    let mut all = [SWARM, OTHER, THIRD];
+    all.sort_unstable();
+    let (first, last) = all.split_at(2);
+    let ids = |of: &[&str]| -> Value { of.iter().map(|s| json!({"swarm_id": s})).collect() };
     run(
         json!({"fixture": f, "steps": [
             {"name": "p1", "method": "swarm.list", "params": {"limit": 2}},
@@ -193,7 +200,13 @@ fn swarm_list_pages_oldest_first_and_filters_by_team() {
             {"name": "team", "method": "swarm.list", "params": {"team_id": "no-such-team"}},
             {"name": "bad_limit", "method": "swarm.list", "params": {"limit": 201}},
             {"name": "bad_cursor", "method": "swarm.list", "params": {"limit": 1, "use_cursor_from": "p1"}},
-            {"name": "driver", "caller": "driver_a", "method": "swarm.list", "params": {}}
+            {"name": "driver", "caller": "driver_a", "method": "swarm.list", "params": {"limit": 2}},
+            {"name": "driver_2", "caller": "driver_a", "method": "swarm.list",
+                "params": {"limit": 2, "use_cursor_from": "driver"}},
+            {"name": "driver_other", "caller": "driver_b", "method": "swarm.list",
+                "params": {"limit": 2, "use_cursor_from": "driver"}},
+            {"name": "driver_team", "caller": "driver_a", "method": "swarm.list",
+                "params": {"team_id": "team-x"}}
         ]}),
         json!({"step_expectations": [
             {"name": "p1", "swarm_ids": [OTHER, THIRD], "result_has": ["next_cursor"]},
@@ -201,7 +214,10 @@ fn swarm_list_pages_oldest_first_and_filters_by_team() {
             {"name": "team", "result": {"swarms": []}},
             {"name": "bad_limit", "error_code": "invalid_params"},
             {"name": "bad_cursor", "error_code": "invalid_params"},
-            {"name": "driver", "error_code": "forbidden"}
+            {"name": "driver", "result_fields": {"swarms": ids(first)}, "result_has": ["next_cursor"]},
+            {"name": "driver_2", "result": {"swarms": ids(last)}},
+            {"name": "driver_other", "error_code": "invalid_params"},
+            {"name": "driver_team", "error_code": "invalid_params"}
         ]}),
     );
 }

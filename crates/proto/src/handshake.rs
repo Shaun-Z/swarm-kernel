@@ -329,7 +329,6 @@ impl Principal {
 #[serde(deny_unknown_fields)]
 pub struct AuthResult {
     pub principal: Principal,
-    pub scopes: Vec<Str<SwarmId>>,
 }
 
 /// Validation of `hello.params` beyond its types: list sizes and uniqueness.

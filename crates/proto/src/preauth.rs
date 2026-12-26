@@ -7,14 +7,15 @@
 
 use crate::ext_paseo::serves_extension;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, SwarmId};
 use swarm_kernel_core::traits::RandomSource;
 
 use crate::envelope::{self, Envelope, Method, encode_error, encode_response};
 use crate::frame::{MAX_FRAME, PRE_AUTH_MAX_FRAME};
 use crate::handshake::{
-    AuthParams, AuthResult, CapabilityName, ClientRole, HelloParams, HelloResult, PrincipalKind,
-    Version, negotiate_capabilities, proof, select_version, transcript, validate_hello,
+    AuthParams, AuthResult, CapabilityName, ClientRole, HelloParams, HelloResult, Principal,
+    PrincipalKind, Version, negotiate_capabilities, proof, select_version, transcript,
+    validate_hello,
 };
 use crate::text::{Bytes32, Str};
 
@@ -44,7 +45,15 @@ impl std::fmt::Debug for KernelHello {
 /// Resolves a bearer token to the principal it was issued to. Implementations compare
 /// tokens in constant time and never log them.
 pub trait TokenVerifier {
-    fn verify(&self, token: &[u8; 32]) -> Option<AuthResult>;
+    fn verify(&self, token: &[u8; 32]) -> Option<Login>;
+}
+
+/// What a token stands for. The answer names only the principal (SPEC §5): the number of
+/// Swarms has no limit, and the client reads them with `swarm.list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    pub principal: Principal,
+    pub scopes: Vec<Str<SwarmId>>,
 }
 
 /// The authenticated outcome handed to the post-auth dispatcher.
@@ -53,7 +62,7 @@ pub struct Authenticated {
     pub role: ClientRole,
     /// The negotiated, proof-bound protocol version (SPEC §5, §13.1).
     pub version: Version,
-    pub auth: AuthResult,
+    pub auth: Login,
     /// The capabilities the kernel accepted.
     pub capabilities: Vec<Str<CapabilityName>>,
     pub max_frame: u32,
@@ -239,19 +248,22 @@ impl PreAuth {
             // A session credential (SPEC §15.3).
             ClientRole::Session => PrincipalKind::Session,
         };
-        let Some(result) = tokens
+        let Some(login) = tokens
             .verify(token)
             .filter(|r| r.principal.kind == expected && r.principal.is_valid())
         else {
             return close(Some(id), &KernelError::Unauthenticated);
         };
-        match encode_response(id, &result) {
+        let answer = AuthResult {
+            principal: login.principal.clone(),
+        };
+        match encode_response(id, &answer) {
             Ok(reply) => PreAuthStep::Authenticated {
                 reply,
                 session: Box::new(Authenticated {
                     role,
                     version,
-                    auth: result,
+                    auth: login,
                     capabilities,
                     max_frame: self.kernel.max_frame,
                 }),
@@ -286,8 +298,8 @@ mod tests {
 
     struct OneToken;
     impl TokenVerifier for OneToken {
-        fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
-            (token == &[0x33; 32]).then(|| AuthResult {
+        fn verify(&self, token: &[u8; 32]) -> Option<Login> {
+            (token == &[0x33; 32]).then(|| Login {
                 principal: Principal::new(
                     PrincipalKind::Driver,
                     "drv_0123456789ABCDEFGHJKMNPQRS".into(),

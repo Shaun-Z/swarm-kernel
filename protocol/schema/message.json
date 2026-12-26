@@ -77,7 +77,7 @@
                   "handed_off",
                   "uncertain"
                 ],
-                "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
+                "x-unknown": "It may have reached you already: act on it only if you do not know this message_id, then acknowledge it."
               },
               "expires_at_ms": {
                 "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -141,7 +141,7 @@
                   "closed",
                   "not_found"
                 ],
-                "x-unknown": "Not acknowledged: ask again later, and not without a limit."
+                "x-unknown": "Not acknowledged: ask again later, and not without a limit. Do not act on the message a second time."
               }
             },
             "required": [

@@ -26,8 +26,10 @@ use swarm_kernel_core::traits::{MonoMs, RandomError, RandomSource, WallMs};
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::envelope::{self, Envelope, Method};
 use swarm_kernel_proto::frame::{FrameDecoder, FrameError, PRE_AUTH_MAX_FRAME};
-use swarm_kernel_proto::handshake::{AuthResult, HelloParams, HelloResult, Version, transcript};
-use swarm_kernel_proto::preauth::{KernelHello, PreAuth, PreAuthStep, TokenVerifier};
+use swarm_kernel_proto::handshake::{
+    HelloParams, HelloResult, Principal, PrincipalKind, Version, transcript,
+};
+use swarm_kernel_proto::preauth::{KernelHello, Login, PreAuth, PreAuthStep, TokenVerifier};
 use swarm_kernel_proto::wire::{
     DeliveryResolveParams, DriverReconcileParams, DriverReportParams, Outcome, ResolveAction,
 };
@@ -466,14 +468,15 @@ impl RandomSource for BytesRandom {
     }
 }
 
-struct Tokens(Vec<([u8; 32], AuthResult)>);
+struct Tokens(Vec<([u8; 32], Principal)>);
 
 impl TokenVerifier for Tokens {
-    fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
-        self.0
-            .iter()
-            .find(|(t, _)| t == token)
-            .map(|(_, r)| r.clone())
+    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
+        let (_, principal) = self.0.iter().find(|(t, _)| t == token)?;
+        Some(Login {
+            principal: principal.clone(),
+            scopes: Vec::new(),
+        })
     }
 }
 
@@ -534,24 +537,15 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
         if let Some(text) = t.as_str() {
             // A bare token: issued to a default driver principal.
             let token = b64::decode_32(text).map_err(|e| format!("{e:?}"))?;
-            let result = serde_json::from_value(serde_json::json!({
-                "principal": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS"},
-                "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]}))
-            .map_err(|e| e.to_string())?;
-            tokens.push((token, result));
+            let id = "drv_0123456789ABCDEFGHJKMNPQRS".to_owned();
+            tokens.push((token, Principal::new(PrincipalKind::Driver, id, None)));
             continue;
         }
         let token = b64::decode_32(t.get("token").and_then(Value::as_str).ok_or("token")?)
             .map_err(|e| format!("{e:?}"))?;
-        let mut result = Map::new();
-        result.insert(
-            "principal".into(),
-            t.get("principal").cloned().ok_or("principal")?,
-        );
-        result.insert("scopes".into(), t.get("scopes").cloned().ok_or("scopes")?);
-        let result: AuthResult =
-            serde_json::from_value(Value::Object(result)).map_err(|e| e.to_string())?;
-        tokens.push((token, result));
+        let principal = t.get("principal").cloned().ok_or("principal")?;
+        let principal = serde_json::from_value(principal).map_err(|e| e.to_string())?;
+        tokens.push((token, principal));
     }
     Ok(HandshakeCtx {
         kernel: KernelHello {
@@ -744,12 +738,10 @@ fn run_handshake(v: &Vector) -> R {
         check("proof", b64::encode(&r.proof.0), want.to_owned())?;
     }
     if let PreAuthStep::Authenticated { session, .. } = &last {
-        let auth = serde_json::to_value(&session.auth).map_err(|e| e.to_string())?;
         if let Some(want) = exp.get("principal") {
-            check("principal", auth.get("principal"), Some(want))?;
-        }
-        if let Some(want) = exp.get("scopes") {
-            check("scopes", auth.get("scopes"), Some(want))?;
+            let principal = &session.auth.principal;
+            let principal = serde_json::to_value(principal).map_err(|e| e.to_string())?;
+            check("principal", &principal, want)?;
         }
     }
     let mut forbidden: Vec<String> = exp

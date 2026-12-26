@@ -193,7 +193,8 @@
               "depth",
               "pool",
               "rate"
-            ]
+            ],
+            "x-unknown": "Show it and decide nothing by it."
           },
           "minItems": 1,
           "maxItems": 5,
@@ -249,7 +250,9 @@
                 "binding_in_use",
                 "kind_change_gated",
                 "owner_changed",
-                "not_extension_swarm"
+                "not_extension_swarm",
+                "capability_required",
+                "already_committed"
               ]
             }
           },

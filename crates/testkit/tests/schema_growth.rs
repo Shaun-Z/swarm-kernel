@@ -115,6 +115,11 @@ fn sent(name: &str) -> bool {
     name.contains(".result") || EVENTS.iter().any(|e| name.ends_with(e))
 }
 
+/// The data of an error.
+fn refused(name: &str) -> bool {
+    name.ends_with("_data")
+}
+
 fn taken(name: &str) -> bool {
     name.ends_with(".params") && !sent(name)
 }
@@ -166,6 +171,51 @@ fn an_unknown_value_in_an_answer_has_a_meaning() {
         .map(|(place, _)| place)
         .collect();
     assert_eq!(without, Vec::<&String>::new());
+
+    // A client goes by the code where it does not know the reason.
+    let data = reach(Registry::get(), refused);
+    let enums = data
+        .iter()
+        .filter(|(place, f)| f.schema.get("enum").is_some() && !place.ends_with("/reason"));
+    let (mut seen, mut without) = (0, Vec::new());
+    for (place, f) in enums {
+        seen += 1;
+        if f.schema.get("x-unknown").is_none() {
+            without.push(place);
+        }
+    }
+    assert_eq!((seen, without), (1, Vec::new()));
+}
+
+/// The proxy counts what it makes unknown, and the reasons in the data of an error grow.
+#[test]
+fn an_unknown_state_is_counted_and_an_unknown_reason_arrives() {
+    let status = json!({"id": 1, "result": {"pools": [
+            {"pool": "p", "dispatching": 1, "queued": 2, "uncertain": 3}],
+        "intents": {"pending": 1, "dispatching": 0, "uncertain": 0}}});
+    for (of, pool, intents) in [
+        ("delivery_state", [0, 0, 6], [1, 0, 0]),
+        ("intent_state", [1, 2, 3], [0, 0, 1]),
+        ("outage_reason", [1, 2, 3], [1, 0, 0]),
+    ] {
+        let later = Connection::new(Some(of.to_owned())).grown("swarm.status", &status);
+        let read = |at: &str| later.frame.pointer(at).and_then(Value::as_u64);
+        let got =
+            ["dispatching", "queued", "uncertain"].map(|n| read(&format!("/result/pools/0/{n}")));
+        assert_eq!(got, pool.map(Some), "{of}");
+        let got =
+            ["pending", "dispatching", "uncertain"].map(|n| read(&format!("/result/intents/{n}")));
+        assert_eq!(got, intents.map(Some), "{of}");
+    }
+    let data = json!({"reason": "spawn_refused", "reasons": ["count"]});
+    let refused = json!({"id": 1, "error": {"code": "forbidden", "message": "no", "data": data}});
+    let place = "spawn_refused_data/reasons";
+    let later = Connection::new(Some(place.to_owned())).grown("member.spawn", &refused);
+    assert_eq!(later.enums, [(place.to_owned(), "count".to_owned())]);
+    let data = &later.frame["error"]["data"];
+    assert_eq!(data["reasons"], json!([VALUE]));
+    assert_eq!(data["reason"], "spawn_refused");
+    assert!(data.get(FIELD).is_some());
 }
 
 /// A fixed value in an answer has no `x-unknown`: another value there, and another shape of

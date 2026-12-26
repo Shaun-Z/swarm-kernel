@@ -90,7 +90,13 @@ impl Counts {
             DeliveryState::Queued => self.queued = self.queued.saturating_add(1),
             DeliveryState::Dispatching => self.dispatching = self.dispatching.saturating_add(1),
             DeliveryState::Uncertain => self.uncertain = self.uncertain.saturating_add(1),
-            _ => {}
+            // Each state has its arm: a new one that is not over is counted too, as
+            // `uncertain` if nothing fits better (SPEC §15.15).
+            DeliveryState::Admitted
+            | DeliveryState::HandedOff
+            | DeliveryState::Failed
+            | DeliveryState::Expired
+            | DeliveryState::Consumed => {}
         }
     }
 }
@@ -391,7 +397,8 @@ impl<S: Store> Service<S> {
                 IntentState::Pending => bump(&mut by_state, "pending"),
                 IntentState::Dispatching => bump(&mut by_state, "dispatching"),
                 IntentState::Uncertain => bump(&mut by_state, "uncertain"),
-                _ => {}
+                // As for the deliveries above.
+                IntentState::Done | IntentState::Failed | IntentState::Cancelled => {}
             }
         }
         intents.pending = uint(by_state.get("pending").copied().unwrap_or(0))?;

@@ -152,6 +152,7 @@
     },
     "proposal": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "proposal_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/proposal_id"
@@ -869,20 +870,24 @@
     "intent_outcome": {
       "oneOf": [
         {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "done"
+          "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "done"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false
             },
-            "placement": {
-              "description": "Only with the ext.paseo echo, else invalid_params (SPEC §15.12).",
-              "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement"
+            {
+              "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_done"
             }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
+          ]
         },
         {
           "type": "object",

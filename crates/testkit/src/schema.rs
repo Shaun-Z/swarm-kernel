@@ -504,8 +504,28 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
             let faults = r.faults(&name, value, caller.extension);
             out.extend(faults.into_iter().map(|f| format!("{name}{f}")));
         }
+        // What it says that another method answered is an answer of that method.
+        if let ("operation.lookup", Some(inner)) = (method, result.get("result")) {
+            let of = params.get("method").and_then(Value::as_str);
+            let name = format!("{}.result", of.unwrap_or_default());
+            let faults = r.faults(&name, inner, caller.extension);
+            out.extend(faults.into_iter().map(|f| format!("{method} {name}{f}")));
+        }
     }
     out
+}
+
+/// What is wrong with the `result` of `hello` or `auth`, which come before there is a
+/// caller, for a client with this role.
+pub fn handshake_faults(role: &str, method: &str, result: &Value) -> Vec<String> {
+    let r = Registry::get();
+    let own = format!("{method}.result_{role}");
+    let name = match r.named(&own) {
+        Some(_) => own,
+        None => format!("{method}.result"),
+    };
+    let faults = r.faults(&name, result, false);
+    faults.into_iter().map(|f| format!("{name}{f}")).collect()
 }
 
 /// What is wrong with the whole `frame` of an event, and with its params.

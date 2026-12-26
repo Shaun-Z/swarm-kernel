@@ -1834,7 +1834,7 @@ fn import_text<S: Store>(
         };
         // Another pool has another limit, and without one there is none.
         let pool = match &b.pool {
-            Some(p) if b.pool != member.pool => format!(", last pool {}", quoted(p.as_str())),
+            Some(p) if b.pool != member.pool => format!(", last pool {}", pool_text(Some(p), caps)),
             _ => String::new(),
         };
         lines.push(format!(

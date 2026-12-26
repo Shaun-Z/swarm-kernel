@@ -27,8 +27,7 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::adopt::AdoptRecord;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::ext_paseo::handback::HandbackRecordOutput;
-use swarm_kernel_proto::handshake::AuthResult;
-use swarm_kernel_proto::preauth::TokenVerifier;
+use swarm_kernel_proto::preauth::{Login, TokenVerifier};
 use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
@@ -88,7 +87,7 @@ impl Response {
 pub struct NoTokens;
 
 impl TokenVerifier for NoTokens {
-    fn verify(&self, _token: &[u8; 32]) -> Option<AuthResult> {
+    fn verify(&self, _token: &[u8; 32]) -> Option<Login> {
         None
     }
 }

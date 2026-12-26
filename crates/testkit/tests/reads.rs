@@ -386,6 +386,68 @@ mod tests {
         );
     }
 
+    /// SPEC §15.15: whatever is not over is in a counter. Each state has another number here.
+    #[test]
+    fn swarm_status_counts_every_open_delivery_and_intent() {
+        let mut f = fixture();
+        (f["messages"], f["deliveries"]) = (json!([]), json!([]));
+        let mut n = 0;
+        for (state, count) in [
+            ("queued", 1),
+            ("dispatching", 2),
+            ("uncertain", 3),
+            ("handed_off", 1),
+            ("failed", 1),
+        ] {
+            for _ in 0..count {
+                n += 1;
+                let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": n});
+                f["messages"].as_array_mut().unwrap().push(json!({
+                    "message_id": id, "thread_id": "t", "summary": "s", "body": "b",
+                    "from_member_id": "alice", "to_member_id": "bob",
+                    "admitted_at_utc_ms": NOW}));
+                let mut d = json!({"message_id": id, "state": state,
+                    "delivery_id": format!("dlv_0{n}23456789ABCDEFGHJKMNPQRS"),
+                    "lease_epoch": u8::from(state != "queued"),
+                    "lease_open": state == "dispatching",
+                    "outcome_unknown": state == "uncertain",
+                    "expires_at_utc_ms": NOW + 1_800_000});
+                if state != "queued" {
+                    d["lease_holder"] = json!("driver_a");
+                }
+                f["deliveries"].as_array_mut().unwrap().push(d);
+            }
+        }
+        let mut intents = Vec::new();
+        for (state, count) in [
+            ("pending", 1),
+            ("dispatching", 2),
+            ("uncertain", 3),
+            ("done", 1),
+        ] {
+            for _ in 0..count {
+                let n = intents.len();
+                let mut i = json!({"intent_id": format!("int_0{n}23456789ABCDEFGHJKMNPQRS"),
+                    "kind": "create", "member_id": "bob", "origin": "apply",
+                    "replay_key": format!("rk-{n}"), "launch_digest": d("aa"),
+                    "prompt_digest": d("bb"), "binding_kind": "paseo", "state": state,
+                    "lease_epoch": u8::from(state != "pending")});
+                if state == "uncertain" {
+                    i["outcome_unknown"] = json!(true);
+                    i["pin"] = json!({"driver_id": DRV, "kind": "paseo"});
+                }
+                intents.push(i);
+            }
+        }
+        f["intents"] = json!(intents);
+        run(
+            json!({"fixture": f, "steps": [status("s", "operator", None)]}),
+            json!({"step_expectations": [{"name": "s", "result_fields": {
+                "pools.1.queued": 1, "pools.1.dispatching": 2, "pools.1.uncertain": 3,
+                "intents.pending": 1, "intents.dispatching": 2, "intents.uncertain": 3}}]}),
+        );
+    }
+
     /// Lead ruling #1693 D3: at most 512 members per page, by ID, with a cursor;
     /// the aggregates repeat on every page.
     #[test]

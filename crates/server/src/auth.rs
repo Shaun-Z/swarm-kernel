@@ -11,8 +11,8 @@ use swarm_kernel_core::traits::{
     StoreError, WallMs,
 };
 use swarm_kernel_proto::b64;
-use swarm_kernel_proto::handshake::{AuthResult, Principal, PrincipalKind};
-use swarm_kernel_proto::preauth::TokenVerifier;
+use swarm_kernel_proto::handshake::{Principal, PrincipalKind};
+use swarm_kernel_proto::preauth::{Login, TokenVerifier};
 use swarm_kernel_proto::text::{Positive, Str};
 use swarm_kernel_proto::wire::SessionRef;
 
@@ -113,7 +113,7 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
     /// A session credential: its row, compared in constant time, live and not
     /// expired, its session current and its issuer able to act. The member's state
     /// is checked by the service, at authentication and at every request.
-    fn verify_credential(&self, hash: &[u8; 32]) -> Option<AuthResult> {
+    fn verify_credential(&self, hash: &[u8; 32]) -> Option<Login> {
         let now = self.now?;
         let (credential, stored) = self.store.credential_by_token(hash).ok()??;
         if !equal(&stored, hash) || credential.state != CredentialState::Live {
@@ -139,7 +139,7 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
             session_id: Str(credential.session),
             epoch,
         });
-        Some(AuthResult {
+        Some(Login {
             principal,
             scopes: vec![Str(credential.swarm)],
         })
@@ -147,13 +147,13 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for PrincipalVerifier<'_, S> {
-    fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
+    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
         self.store.at_login(|| self.verify_token(token))
     }
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S> {
-    fn verify_token(&self, token: &[u8; 32]) -> Option<AuthResult> {
+    fn verify_token(&self, token: &[u8; 32]) -> Option<Login> {
         let hash = token_hash(token);
         // Any store failure refuses: identity is uncertain.
         let Some(record) = self.store.principal_by_token(&hash).ok()? else {
@@ -166,7 +166,7 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
         self.store.live_principal(&record.id).ok()??;
         let principal = wire_principal(&record)?;
         self.epoch.set(Some(record.epoch));
-        Some(AuthResult {
+        Some(Login {
             principal,
             scopes: record.scopes.iter().map(|s| Str(*s)).collect(),
         })
