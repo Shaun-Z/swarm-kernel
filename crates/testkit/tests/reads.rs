@@ -162,10 +162,6 @@ mod tests {
             {"name": "unattached", "connection": "x", "caller": "driver_a",
                 "method": "capability.check", "params": {"swarm_id": SWARM,
                     "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
-                    "purpose": "other"}},
-            {"name": "lower", "connection": "w2", "version": "0.2", "caller": "driver_a",
-                "method": "capability.check", "params": {"swarm_id": SWARM,
-                    "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
                     "purpose": "other"}}
         ]);
         run(
@@ -192,8 +188,7 @@ mod tests {
                     allowed("alice_bob", true),
                     {"name": "unknown_actor", "error_code": "not_found"},
                     refused("stale_actor", "forbidden", "not_live"),
-                    refused("unattached", "conflict", "not_attached"),
-                    {"name": "lower", "error_code": "protocol_error", "closed": true}
+                    refused("unattached", "conflict", "not_attached")
                 ],
                 "audit_counts": {"capability.checked": 17},
                 "audit_details": {"capability.checked": {
@@ -344,9 +339,7 @@ mod tests {
                     "params": {"sessions": [{"session": {"session_id": BOB, "epoch": 1},
                         "state": "running"}]}},
                 status("after", "operator", None),
-                status("driver", "driver_a", Some("w")),
-                {"name": "lower", "version": "0.2", "caller": "operator", "method": "swarm.status",
-                    "params": {"swarm_id": SWARM}}
+                status("driver", "driver_a", Some("w"))
             ]}),
             json!({"step_expectations": [
                 {"name": "before_attach", "result_fields": {"attached": false}},
@@ -383,8 +376,7 @@ mod tests {
                     "intents.uncertain": 0
                 }, "result_has": ["as_of", "record", "lineage_revision"],
                    "result_absent": ["members_next_cursor"]},
-                {"name": "driver", "result_fields": {"members.1.occupancy": "running"}},
-                {"name": "lower", "error_code": "protocol_error", "closed": true}
+                {"name": "driver", "result_fields": {"members.1.occupancy": "running"}}
             ]}),
         );
     }
@@ -531,18 +523,15 @@ mod tests {
         other: &str,
         method: &str,
         params: Value,
-        version: &str,
     ) -> Vec<Value> {
         let first = format!("{prefix}_first");
         let mut next = params.clone();
         next["use_cursor_from"] = json!(first);
         vec![
-            json!({"name": first, "caller": caller, "version": version, "method": method,
+            json!({"name": first, "caller": caller, "method": method,
                 "params": params}),
-            json!({"name": format!("{prefix}_owner"), "caller": caller, "version": version,
-                "method": method, "params": next.clone()}),
-            json!({"name": format!("{prefix}_foreign"), "caller": other, "version": version,
-                "method": method, "params": next}),
+            json!({"name": format!("{prefix}_owner"), "caller": caller, "method": method, "params": next.clone()}),
+            json!({"name": format!("{prefix}_foreign"), "caller": other, "method": method, "params": next}),
         ]
     }
 
@@ -561,21 +550,20 @@ mod tests {
     /// tests.
     #[test]
     fn cursors_are_bound_to_the_principal_on_every_paged_read() {
-        // 0.2 on a never-switched native Swarm: message.list.
+        // On a never-switched native Swarm: message.list.
         let mut steps = bound_pages(
             "m2",
             "operator",
             "operator2",
             "message.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.2",
         );
         let mut expect = bound_expectations("m2", "messages");
         run(
             json!({"fixture": paging_fixture("native"), "steps": steps}),
             json!({"step_expectations": expect}),
         );
-        // 0.3 on a kernel Swarm: message.list (operator and driver viewer),
+        // On a kernel Swarm: message.list (operator and driver viewer),
         // swarm.list, intent.list, member.proposals and swarm.status members.
         steps = vec![attach("w")];
         expect = Vec::new();
@@ -585,7 +573,6 @@ mod tests {
             "operator2",
             "message.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("m3", "messages"));
         steps.extend(bound_pages(
@@ -594,7 +581,6 @@ mod tests {
             "operator2",
             "swarm.list",
             json!({"limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("s3", "swarms"));
         steps.extend(bound_pages(
@@ -603,7 +589,6 @@ mod tests {
             "operator2",
             "intent.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("i3", "intents"));
         steps.extend(bound_pages(
@@ -612,7 +597,6 @@ mod tests {
             "operator2",
             "member.proposals",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("p3", "proposals"));
         steps.extend(bound_pages(
@@ -621,7 +605,6 @@ mod tests {
             "driver_b",
             "intent.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("d3", "intents"));
         // An operator's cursor is not a driver's either.
@@ -659,39 +642,29 @@ mod tests {
         );
     }
 
-    /// P3-11b: `message.get` and `message.list` carry `as_of` at 0.3 only. At 0.2
-    /// on a native Swarm the result has no `as_of` and the same message fields (a
-    /// 0.2 client is refused on a kernel Swarm before any read, SPEC §14.1).
+    /// P3-11b: `message.get` and `message.list` carry `as_of`.
     #[test]
-    fn message_reads_carry_as_of_only_at_0_3() {
+    fn message_reads_carry_as_of() {
         let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
         for authority in ["native", "kernel"] {
             let mode = if authority == "kernel" { 1 } else { 0 };
             let mut steps = Vec::new();
             let mut expect = Vec::new();
-            for version in ["0.2", "0.3"] {
-                steps.push(json!({"name": format!("get_{version}"), "version": version,
-                    "caller": "operator", "method": "message.get",
-                    "params": {"message_id": id}}));
-                steps.push(
-                    json!({"name": format!("list_{version}"), "version": version,
-                    "caller": "operator", "method": "message.list",
-                    "params": {"swarm_id": SWARM, "limit": 5}}),
-                );
-            }
+            steps.push(
+                json!({"name": "get", "caller": "operator", "method": "message.get",
+                "params": {"message_id": id}}),
+            );
+            steps.push(
+                json!({"name": "list", "caller": "operator", "method": "message.list",
+                "params": {"swarm_id": SWARM, "limit": 5}}),
+            );
             for kind in ["get", "list"] {
                 let field = if kind == "get" {
                     "message.summary"
                 } else {
                     "messages.0.summary"
                 };
-                expect.push(if authority == "kernel" {
-                    json!({"name": format!("{kind}_0.2"), "error_code": "forbidden"})
-                } else {
-                    json!({"name": format!("{kind}_0.2"),
-                        "result_fields": {field: "s"}, "result_absent": ["as_of"]})
-                });
-                expect.push(json!({"name": format!("{kind}_0.3"),
+                expect.push(json!({"name": kind,
                     "result_fields": {field: "s", "as_of.mode_revision": mode,
                         "as_of.read_at_ms": NOW}}));
             }
@@ -700,11 +673,6 @@ mod tests {
                 json!({"step_expectations": expect}),
             );
         }
-    }
-
-    fn with_version(mut step: Value) -> Value {
-        step["version"] = json!("0.2");
-        step
     }
 
     fn feed(name: &str, caller: &str, method: &str, viewer: Option<Value>) -> Value {
@@ -750,14 +718,11 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 feed("get", "driver_a", "message.get", Some(at(ALICE, 1))),
-                feed("list", "driver_a", "message.list", Some(at(BOB, 1))),
-                with_version(feed("list_0.2", "driver_a", "message.list", Some(at(BOB, 1))))
+                feed("list", "driver_a", "message.list", Some(at(BOB, 1)))
             ]}),
             json!({"step_expectations": [
                 refused("get", "conflict", "not_kernel_primary"),
-                refused("list", "conflict", "not_kernel_primary"),
-                // A lower client: `forbidden` without `data` (SPEC §14.1).
-                {"name": "list_0.2", "error_code": "forbidden"}
+                refused("list", "conflict", "not_kernel_primary")
             ]}),
         );
         let mut f = fixture();

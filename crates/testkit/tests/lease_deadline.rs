@@ -96,22 +96,17 @@ fn fixture(authority: &str, denied: bool) -> Value {
     })
 }
 
-/// The lease of every kind of session: a `native` Swarm in each version, and a
-/// `kernel` Swarm, whose Driver must be attached.
-fn sessions() -> Vec<(&'static str, &'static str, Vec<Value>)> {
+/// The lease of every kind of session: a `native` Swarm and a `kernel`
+/// Swarm, whose Driver must be attached.
+fn sessions() -> Vec<(&'static str, Vec<Value>)> {
     let attach = json!({"name": "attach", "connection": "w", "caller": "driver",
         "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
             "expected_mode_revision": 1, "operation_id": "op-attach"}});
-    vec![
-        ("native", "0.1", Vec::new()),
-        ("native", "0.2", Vec::new()),
-        ("native", "0.3", Vec::new()),
-        ("kernel", "0.3", vec![attach]),
-    ]
+    vec![("native", Vec::new()), ("kernel", vec![attach])]
 }
 
-fn lease(version: &str, advance_ms: u64) -> Value {
-    json!({"name": "lease", "connection": "w", "version": version, "caller": "driver",
+fn lease(advance_ms: u64) -> Value {
+    json!({"name": "lease", "connection": "w", "caller": "driver",
         "method": "driver.lease", "params": {}, "advance_ms": advance_ms})
 }
 
@@ -119,13 +114,13 @@ fn lease(version: &str, advance_ms: u64) -> Value {
 /// its pair waits behind it, and the next timer pass settles it and frees the pair.
 #[test]
 fn a_message_whose_time_is_over_goes_to_nobody() {
-    for (authority, version, first) in sessions() {
-        let what = format!("{authority} {version}");
+    for (authority, first) in sessions() {
+        let what = authority;
         let steps = |rest: Vec<Value>| [first.clone(), rest].concat();
 
         run(
             json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE - 1)])}),
+                vec![lease(MINUTE - 1)])}),
             json!({"step_expectations": [
                     {"name": "lease", "leases": [FIRST, OTHER_SENDER]}]}),
             &format!("{what}, before"),
@@ -134,7 +129,7 @@ fn a_message_whose_time_is_over_goes_to_nobody() {
         // was already handed to the Driver.
         run(
             json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE)])}),
+                vec![lease(MINUTE)])}),
             json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                 "delivery_states": {
                     FIRST: {"state": "queued", "lease_epoch": 0},
@@ -143,11 +138,11 @@ fn a_message_whose_time_is_over_goes_to_nobody() {
                 "audit_counts": {"delivery.deadline": 0}}),
             &format!("{what}, at the deadline"),
         );
-        let mut again = lease(version, 0);
+        let mut again = lease(0);
         again["name"] = json!("again");
         run(
             json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE), json!({"name": "pass", "tick": true}), again])}),
+                vec![lease(MINUTE), json!({"name": "pass", "tick": true}), again])}),
             json!({"step_expectations": [
                     {"name": "lease", "leases": [OTHER_SENDER]},
                     {"name": "again", "leases": [SECOND]}],
@@ -164,15 +159,15 @@ fn a_message_whose_time_is_over_goes_to_nobody() {
 /// one whose sender lost the permission.
 #[test]
 fn the_deadline_is_checked_before_the_authorization() {
-    for (authority, version, first) in sessions() {
-        let steps = |advance: u64| [first.clone(), vec![lease(version, advance)]].concat();
+    for (authority, first) in sessions() {
+        let steps = |advance: u64| [first.clone(), vec![lease(advance)]].concat();
         for (advance, state, lost) in [(MINUTE - 1, "expired", 2), (MINUTE, "queued", 0)] {
             run(
                 json!({"fixture": fixture(authority, true), "steps": steps(advance)}),
                 json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                     "delivery_states": {FIRST: {"state": state, "lease_epoch": 0}},
                     "audit_counts": {"delivery.authorization_lost": lost}}),
-                &format!("{authority} {version}, {advance} ms"),
+                &format!("{authority}, {advance} ms"),
             );
         }
     }

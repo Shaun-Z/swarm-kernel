@@ -17,7 +17,6 @@ mod tests {
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{IntentId, MemberId, SwarmId};
     use swarm_kernel_core::lineage::IntentState;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -110,7 +109,7 @@ mod tests {
             method: &str,
             params: Value,
         ) -> Result<Map<String, Value>, &'static str> {
-            let r = h.call_at(&self.caller, Version::V0_3, method, &params);
+            let r = h.call(&self.caller, method, &params);
             match r.ok() {
                 Some(ok) => Ok(ok.clone()),
                 None => Err(r.code().unwrap_or("none")),
@@ -302,12 +301,7 @@ mod tests {
 
         // Until the operator abandons it.
         let operator = h.caller("operator").unwrap();
-        let resolved = h.call_at(
-            &operator,
-            Version::V0_3,
-            "intent.resolve",
-            &abandon_params(),
-        );
+        let resolved = h.call(&operator, "intent.resolve", &abandon_params());
         let resolved = resolved.ok().cloned().unwrap_or_default();
         assert_eq!(resolved.get("state"), Some(&json!("failed")), "{store}");
         let closed = h.service.store().intent(&archive).unwrap().unwrap();

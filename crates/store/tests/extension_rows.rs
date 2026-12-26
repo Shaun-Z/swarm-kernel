@@ -6,7 +6,6 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -75,7 +74,7 @@ mod tests {
 
     fn code(h: &mut H, who: &str, method: &str, p: &Value) -> Option<String> {
         let c = h.caller(who).unwrap().on(ConnectionId(4));
-        let c = c.at(Version::V0_3).with_extension(true);
+        let c = c.with_extension(true);
         h.call(&c, method, p).code().map(str::to_owned)
     }
 

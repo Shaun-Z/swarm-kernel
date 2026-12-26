@@ -12,7 +12,6 @@ mod tests {
     use swarm_kernel_core::ids::{CredentialId, OperationId};
     use swarm_kernel_core::traits::{OperationKey, PrincipalRef};
     use swarm_kernel_proto::b64;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -83,7 +82,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).expect("caller").on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     fn attach<S: FixtureStore>(h: &mut Harness<S>, who: &str) {

@@ -50,8 +50,6 @@ use swarm_kernel_proto::wire::{
     grant_to_core,
 };
 
-use serde_json::{Map, Value};
-
 use super::Outcome;
 use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
 use super::left_over::{orphans, with_everybody_below};
@@ -64,7 +62,6 @@ use crate::ext_paseo::visible::KnownSeen;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
-use swarm_kernel_proto::handshake::Version;
 
 // ------------------------------------------------------------------ helpers
 
@@ -247,15 +244,6 @@ pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
         settled_at_ms: i.settled_at.map(|t| stored_uint(t.0)).transpose()?,
         reason: i.reason.map(Str),
     })
-}
-
-/// The result of `member.terminate` for a session of `version`: before 0.4 it has no
-/// `unarchived_members`, whichever version made the call that is repeated (SPEC §14.6).
-fn terminate_result_at(version: Version, mut result: Map<String, Value>) -> Map<String, Value> {
-    if version < Version::V0_4 {
-        result.remove("unarchived_members");
-    }
-    result
 }
 
 fn names(members: &[MemberId]) -> String {
@@ -956,7 +944,7 @@ impl<S: Store> Service<S> {
         let key = Self::op_key(caller, Method::MemberTerminate, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
-            return Ok((terminate_result_at(caller.version, result), Vec::new()));
+            return Ok((result, Vec::new()));
         }
         let now = self.now();
         let record = self.kernel_record(&swarm)?;
@@ -1074,7 +1062,7 @@ impl<S: Store> Service<S> {
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
         let events = self.committed_events(&deliveries);
-        Ok((terminate_result_at(caller.version, result), events))
+        Ok((result, events))
     }
 
     /// Settles, inside `write`, the open deliveries to and from the members that `ended`
@@ -1493,13 +1481,12 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
         let record = self.authority_of(swarm)?;
         if !record.is_kernel() {
-            // Format 2 on a `native` Swarm needs the `ext.paseo` echo, which a session below
-            // 0.3 cannot have (SPEC §15.10, §15.12).
+            // Format 2 on a `native` Swarm needs the `ext.paseo` echo (SPEC §15.10,
+            // §15.12).
             if next.format() == PolicyFormat::V2 && !caller.extension {
                 return Err(refused(Reason::NotKernelPrimary));
             }
-            // The plan exists only on `kernel` Swarms (§14.8): 0.1/0.2 behaviour is
-            // unchanged elsewhere.
+            // The plan exists only on `kernel` Swarms (§14.8).
             if p.has_plan_fields() {
                 return Err(invalid("plan is refused on a native Swarm"));
             }
@@ -1752,20 +1739,16 @@ impl<S: Store> Service<S> {
         }))
     }
 
-    /// `as_of` for a read on any Swarm (SPEC §14.11), only for 0.3 sessions; lower
-    /// sessions get none, so their results keep the 0.1/0.2 shape byte for byte.
+    /// `as_of` for a read on any Swarm (SPEC §14.11).
     pub(crate) fn as_of_for(
         &self,
         caller: &Caller,
         swarm: &SwarmId,
         now: WallMs,
-    ) -> Result<Option<AsOf>, KernelError> {
-        if caller.version < Version::V0_3 {
-            return Ok(None);
-        }
+    ) -> Result<AsOf, KernelError> {
         let record = self.authority_of(swarm)?;
         let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
-        self.as_of(caller, &record, policy_revision, now).map(Some)
+        self.as_of(caller, &record, policy_revision, now)
     }
 
     pub(crate) fn lineage_get(&mut self, caller: &Caller, p: LineageGetParams) -> Outcome {

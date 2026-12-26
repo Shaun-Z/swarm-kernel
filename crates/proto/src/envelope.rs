@@ -16,7 +16,7 @@ use crate::authority;
 use crate::availability;
 use crate::credential;
 use crate::ext_paseo::{ExtMethod, ExtParams};
-use crate::handshake::{ClientRole, Version};
+use crate::handshake::ClientRole;
 use crate::inbox;
 use crate::lifecycle;
 use crate::strict::{self, StrictError};
@@ -176,45 +176,6 @@ impl Method {
         }
     }
 
-    /// The first protocol version that defines the method. In a session negotiated
-    /// at an earlier version it is an unknown method (SPEC §13.1).
-    pub const fn since(self) -> Version {
-        match self {
-            Method::Extension(_)
-            | Method::SwarmList
-            | Method::OperationLookup
-            | Method::DriverAttach
-            | Method::MemberSpawn
-            | Method::MemberApprove
-            | Method::MemberReject
-            | Method::MemberTerminate
-            | Method::LineageGet
-            | Method::MemberProposals
-            | Method::DriverIntents
-            | Method::DriverIntentReport
-            | Method::IntentResolve
-            | Method::IntentList
-            | Method::MemberReset
-            | Method::CapabilityCheck
-            | Method::SwarmStatus
-            | Method::DriverAvailability
-            | Method::MemberRelease
-            // 0.4 methods (SPEC §15.4), served in 0.3 sessions until H1-7 negotiates
-            // 0.4 (Lead #119 Q1).
-            | Method::DriverDetach
-            | Method::SessionEnd
-            | Method::SessionOpen
-            | Method::SwarmCreate
-            // SPEC §15.3 and §15.9, served in 0.3 sessions until H1-7 (Lead #330 Q1).
-            | Method::SessionCredentialIssue
-            | Method::SessionCredentialRevoke
-            | Method::SessionInfo
-            | Method::MessageAck
-            | Method::MessageInbox => Version::V0_3,
-            _ => Version::V0_1,
-        }
-    }
-
     /// Whether the method belongs to the migration extension, which only a connection
     /// that asked for it may use (SPEC §15.12).
     pub const fn is_extension(self) -> bool {
@@ -360,18 +321,11 @@ pub struct ErrorWire {
 }
 
 impl ErrorWire {
-    /// The wire form of a kernel error in a 0.1/0.2 session. `message` is the error's
-    /// `Display`, which never contains secrets or message content.
+    /// The wire form of a kernel error; a refusal carries `data: {"reason"}` (SPEC §14.1).
+    /// `message` is the error's `Display`, which never contains secrets or message content.
     pub fn from_error(error: &KernelError) -> Self {
-        Self::from_error_at(error, Version::V0_2)
-    }
-
-    /// The wire form of a kernel error in a session negotiated at `version`: a 0.3
-    /// refusal carries `data: {"reason"}`; lower sessions never receive `data` on
-    /// `forbidden`, `conflict` or `invalid_params` (SPEC §14.1).
-    pub fn from_error_at(error: &KernelError, version: Version) -> Self {
         let data = match error {
-            KernelError::Refused(reason) if version >= Version::V0_3 => {
+            KernelError::Refused(reason) => {
                 let mut data = Object::new();
                 data.insert("reason".into(), Value::from(reason.as_str()));
                 Some(data)
@@ -379,7 +333,7 @@ impl ErrorWire {
             KernelError::SpawnRefused {
                 reasons,
                 next_available_at,
-            } if version >= Version::V0_3 => {
+            } => {
                 let mut data = Object::new();
                 data.insert("reason".into(), Value::from(Reason::SpawnRefused.as_str()));
                 data.insert(
@@ -394,7 +348,7 @@ impl ErrorWire {
                 }
                 Some(data)
             }
-            KernelError::SwarmExists { swarm } if version >= Version::V0_3 => {
+            KernelError::SwarmExists { swarm } => {
                 let mut data = Object::new();
                 data.insert("reason".into(), Value::from(Reason::SwarmExists.as_str()));
                 data.insert("swarm_id".into(), Value::from(swarm.to_string()));
@@ -429,23 +383,16 @@ impl ErrorWire {
         }
     }
 
-    /// `data` is present exactly for `unsupported_version` and `busy`, with their shapes
-    /// (the root of `error.json`, sessions below 0.3).
+    /// `unsupported_version` and `busy` have `data` with their shapes. `forbidden`,
+    /// `conflict` and `invalid_params` may carry `{"reason"}` from their closed enum, and
+    /// `spawn_refused` its reasons (`error.json#/$defs/error_v0_3`). No other code has any.
     pub fn data_valid(&self) -> bool {
-        self.data_valid_at(Version::V0_2)
-    }
-
-    /// [`Self::data_valid`] for a session negotiated at `version`: from 0.3,
-    /// `forbidden`, `conflict` and `invalid_params` may also carry `{"reason"}` from
-    /// their closed enum, and `spawn_refused` its reasons
-    /// (`error.json#/$defs/error_v0_3`).
-    pub fn data_valid_at(&self, version: Version) -> bool {
         let data = self.data.as_ref();
         let reasoned = matches!(
             self.code.0,
             ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
         );
-        if version >= Version::V0_3 && reasoned {
+        if reasoned {
             return data.is_none_or(|d| {
                 d.get("reason")
                     .and_then(Value::as_str)
@@ -491,8 +438,7 @@ impl ErrorWire {
                         .is_some_and(|v| v <= MAX_SAFE_INTEGER)
                         // SPEC §15.11: `credential_limit` is the one `busy` with a
                         // reason, and it has no `retry_after_ms`.
-                        || (version >= Version::V0_3
-                            && d.get("reason").and_then(Value::as_str)
+                        || (d.get("reason").and_then(Value::as_str)
                                 == Some(Reason::CredentialLimit.as_str())))
             }),
             _ => data.is_none(),
@@ -593,23 +539,17 @@ impl DecodeError {
     }
 }
 
-/// Decodes one frame payload into an envelope, with the error rules of 0.1/0.2.
+/// Decodes one frame payload.
 pub fn decode(payload: &[u8]) -> Result<Envelope, DecodeError> {
-    decode_at(payload, Version::V0_2)
-}
-
-/// Decodes one frame payload of a session negotiated at `version` (error `data`
-/// rules differ from 0.3, SPEC §14.1).
-pub fn decode_at(payload: &[u8], version: Version) -> Result<Envelope, DecodeError> {
     let no_id = |error| DecodeError { id: None, error };
     strict::check(payload).map_err(|e| no_id(protocol(strict_reason(e))))?;
     let mut map: Object =
         serde_json::from_slice(payload).map_err(|_| no_id(protocol("invalid JSON or UTF-8")))?;
     let id = request_id(map.get("id")).ok();
-    classify(&mut map, version).map_err(|error| DecodeError { id, error })
+    classify(&mut map).map_err(|error| DecodeError { id, error })
 }
 
-fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError> {
+fn classify(map: &mut Object) -> Result<Envelope, KernelError> {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable();
     match keys.as_slice() {
@@ -634,7 +574,7 @@ fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError>
                 .remove("error")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .ok_or(protocol("malformed error object"))?;
-            if !error.data_valid_at(version) {
+            if !error.data_valid() {
                 return Err(protocol("malformed error data"));
             }
             Ok(Envelope::Error { id, error })
@@ -827,18 +767,6 @@ impl Params {
             | Params::SessionCapabilityCheck(_) => Named::None,
         }
     }
-
-    /// The lowest protocol version whose schema admits these params: a field added
-    /// in a later version is not part of the method's schema in an earlier session
-    /// (`invalid_params`).
-    pub fn min_version(&self) -> Version {
-        match self {
-            Params::SessionBind(p) if p.intent_id.is_some() => Version::V0_3,
-            Params::PolicyCommit(p) if p.has_plan_fields() => Version::V0_3,
-            Params::DriverReconcile(p) if p.intents.is_some() => Version::V0_3,
-            _ => Version::V0_1,
-        }
-    }
 }
 
 /// [`parse_params`] for a caller of `role`: `message.send` and `capability.check` have
@@ -956,21 +884,11 @@ pub fn encode_response<T: Serialize>(id: u64, result: &T) -> Result<Vec<u8>, Ker
 }
 
 pub fn encode_error(id: u64, error: &KernelError) -> Result<Vec<u8>, KernelError> {
-    encode_error_at(id, error, Version::V0_2)
-}
-
-/// An error response in a session negotiated at `version` ([`ErrorWire::from_error_at`]).
-pub fn encode_error_at(
-    id: u64,
-    error: &KernelError,
-    version: Version,
-) -> Result<Vec<u8>, KernelError> {
     let mut map = Object::new();
     map.insert("id".into(), Value::from(id));
     map.insert(
         "error".into(),
-        serde_json::to_value(ErrorWire::from_error_at(error, version))
-            .map_err(|_| KernelError::Internal)?,
+        serde_json::to_value(ErrorWire::from_error(error)).map_err(|_| KernelError::Internal)?,
     );
     encode_value(&Value::Object(map))
 }
@@ -1093,39 +1011,27 @@ mod tests {
     }
 
     #[test]
-    fn reason_data_only_in_0_3_sessions() {
+    fn a_refusal_carries_its_reason() {
         let refused = KernelError::Refused(Reason::NotAttached);
-        let low = ErrorWire::from_error_at(&refused, Version::V0_2);
-        assert_eq!((low.code.0, low.data.as_ref()), (ErrorCode::Conflict, None));
-        let high = ErrorWire::from_error_at(&refused, Version::V0_3);
+        let wire = ErrorWire::from_error(&refused);
         assert_eq!(
-            high.data.as_ref().and_then(|d| d.get("reason")),
+            wire.data.as_ref().and_then(|d| d.get("reason")),
             Some(&Value::from("not_attached"))
         );
-        assert!(high.data_valid_at(Version::V0_3) && !high.data_valid_at(Version::V0_2));
-        let frame = encode_error_at(4, &refused, Version::V0_3).unwrap();
-        assert!(matches!(
-            decode_at(&frame, Version::V0_3),
-            Ok(Envelope::Error { id: 4, .. })
-        ));
-        assert_eq!(decode(&frame).unwrap_err().code(), ErrorCode::ProtocolError);
-        // A reason of another code, or outside the enum, is malformed even in 0.3.
+        assert!(wire.data_valid());
+        let frame = encode_error(4, &refused).unwrap();
+        assert!(matches!(decode(&frame), Ok(Envelope::Error { id: 4, .. })));
+        // A reason of another code, or outside the enum, is malformed.
         for bad in [
             br#"{"id":1,"error":{"code":"forbidden","message":"m","data":{"reason":"not_attached"}}}"#.as_slice(),
             br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"grant_missing"}}}"#,
             br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"not_attached","x":1}}}"#,
             br#"{"id":1,"error":{"code":"not_found","message":"m","data":{"reason":"not_attached"}}}"#,
         ] {
-            assert_eq!(decode_at(bad, Version::V0_3).unwrap_err().code(), ErrorCode::ProtocolError);
+            assert_eq!(decode(bad).unwrap_err().code(), ErrorCode::ProtocolError);
         }
-        // 0.3 errors from 0.1/0.2 rules may omit data.
-        assert!(
-            decode_at(
-                br#"{"id":1,"error":{"code":"forbidden","message":"m"}}"#,
-                Version::V0_3
-            )
-            .is_ok()
-        );
+        // Not every refusal has a reason.
+        assert!(decode(br#"{"id":1,"error":{"code":"forbidden","message":"m"}}"#).is_ok());
     }
 
     #[test]
@@ -1135,7 +1041,7 @@ mod tests {
             reasons: vec![SpawnReason::Count, SpawnReason::Rate],
             next_available_at: Some(WallMs(7)),
         };
-        let wire = ErrorWire::from_error_at(&refused, Version::V0_3);
+        let wire = ErrorWire::from_error(&refused);
         assert_eq!(wire.code.0, ErrorCode::Forbidden);
         assert_eq!(
             wire.data.clone().map(Value::Object),
@@ -1144,16 +1050,11 @@ mod tests {
                 "next_available_at_ms": 7})
             )
         );
-        assert!(wire.data_valid_at(Version::V0_3));
-        assert!(
-            ErrorWire::from_error_at(&refused, Version::V0_2)
-                .data
-                .is_none()
-        );
+        assert!(wire.data_valid());
         let valid = |data: Value| {
             let frame = serde_json::json!({"id": 1, "error": {"code": "forbidden", "message": "m",
                 "data": data}});
-            decode_at(frame.to_string().as_bytes(), Version::V0_3).is_ok()
+            decode(frame.to_string().as_bytes()).is_ok()
         };
         assert!(valid(
             serde_json::json!({"reason": "spawn_refused", "reasons": ["disabled", "count",
@@ -1175,13 +1076,12 @@ mod tests {
     }
 
     #[test]
-    fn authority_methods_are_0_3_with_their_roles() {
+    fn authority_methods_have_their_roles() {
         for m in [
             Method::SwarmList,
             Method::OperationLookup,
             Method::DriverAttach,
         ] {
-            assert_eq!(m.since(), Version::V0_3);
             assert_eq!(Method::parse(m.as_str()), Some(m));
             assert!(!m.allowed(ClientRole::Observer));
         }
@@ -1247,7 +1147,6 @@ mod tests {
                 assert!(!m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
             }
         }
-        assert_eq!(Method::PolicyCommit.since(), Version::V0_1);
         assert!(!Method::Hello.allowed(ClientRole::Operator));
     }
 }

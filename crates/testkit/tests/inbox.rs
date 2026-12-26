@@ -150,7 +150,7 @@ mod tests {
             .caller(who)
             .unwrap()
             .on(ConnectionId(u64::from(who == "driver")));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -173,7 +173,7 @@ mod tests {
 
     fn try_ack<S: FixtureStore>(h: &mut Harness<S>, who: &Caller, ids: &[Value]) -> Response {
         let p = json!({"message_ids": ids});
-        h.call_at(who, "0.4".parse().unwrap(), "message.ack", &p)
+        h.call(who, "message.ack", &p)
     }
 
     /// The results of `message.ack` for messages `ns`, which it names in their order.
@@ -237,7 +237,7 @@ mod tests {
     }
 
     fn try_inbox<S: FixtureStore>(h: &mut Harness<S>, who: &Caller, p: &Value) -> Response {
-        h.call_at(who, "0.4".parse().unwrap(), "message.inbox", p)
+        h.call(who, "message.inbox", p)
     }
 
     #[track_caller]
@@ -272,7 +272,7 @@ mod tests {
 
     fn history<S: FixtureStore>(h: &mut Harness<S>, who: &Caller) -> Vec<u64> {
         let p = json!({"swarm_id": SWARM});
-        let r = ok(&h.call_at(who, "0.4".parse().unwrap(), "message.list", &p));
+        let r = ok(&h.call(who, "message.list", &p));
         let list = r["messages"].as_array().unwrap();
         list.iter()
             .map(|m| m["message_id"]["origin_seq"].as_u64().unwrap())
@@ -337,7 +337,7 @@ mod tests {
         alice.credential_epoch = Some(1);
         let p = json!({"to": "bob",
             "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k"});
-        let sent = ok(&h.call_at(&alice, "0.4".parse().unwrap(), "message.send", &p));
+        let sent = ok(&h.call(&alice, "message.send", &p));
         let r = inbox(&mut h, &who, &json!({}));
         let last = &r["items"][4]["message"];
         assert_eq!(last["message_id"], sent["message_id"]);
@@ -518,7 +518,7 @@ mod tests {
             assert_eq!(r.code(), Some("invalid_params"), "{p}");
         }
         let p = json!({"swarm_id": SWARM, "limit": 1, "cursor": at});
-        let r = h.call_at(&who, "0.4".parse().unwrap(), "message.list", &p);
+        let r = h.call(&who, "message.list", &p);
         assert_eq!(r.code(), Some("invalid_params"));
         assert!(!stored(&h, 2).exposed);
         // Also when the message it names is handled by now.
@@ -620,7 +620,7 @@ mod tests {
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
         let p = json!({"limit": 1});
-        let r = h.call_at(&who, "0.4".parse().unwrap(), "message.inbox", &p);
+        let r = h.call(&who, "message.inbox", &p);
         assert_eq!(numbers(&ok(&r)), [2]);
         assert!(ok(&r).get("next_cursor").is_none());
         for n in [1, 3] {

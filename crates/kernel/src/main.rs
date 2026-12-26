@@ -25,9 +25,13 @@ use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
+use swarm_kernel_proto::SUPPORTED_VERSIONS;
 use swarm_kernel_proto::envelope::parse_params;
 
-const PROTOCOL_VERSIONS: [&str; 3] = ["0.1", "0.2", "0.3"];
+/// The protocol versions this kernel offers (SPEC §5).
+fn protocol_versions() -> Vec<String> {
+    SUPPORTED_VERSIONS.iter().map(ToString::to_string).collect()
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,7 +74,7 @@ fn run(inv: Invocation) -> Result<(), String> {
     match inv.command {
         Command::Version => emit(&json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "protocol_versions": PROTOCOL_VERSIONS,
+            "protocol_versions": protocol_versions(),
         })),
         Command::Status => status(&home::resolve(inv.home.as_deref())?),
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),
@@ -961,7 +965,7 @@ fn not_revoked(e: &OpenError, id: &str) -> String {
 fn status(home: &Path) -> Result<(), String> {
     let mut out = serde_json::Map::new();
     out.insert("running".into(), json!(false));
-    out.insert("versions".into(), json!(PROTOCOL_VERSIONS));
+    out.insert("versions".into(), json!(protocol_versions()));
     if std::fs::symlink_metadata(home).is_ok() {
         // `status` creates nothing (SPEC §12.3): no probe file, only a lock attempt.
         home::check_home_readonly(home)?;
@@ -1055,7 +1059,7 @@ fn serve(home: &Path) -> Result<(), String> {
         created.socket(&socket)?;
         let discovery = json!({
             "format": 1,
-            "versions": PROTOCOL_VERSIONS,
+            "versions": protocol_versions(),
             "endpoint": { "transport": "unix", "path": socket.display().to_string() },
             "kernel_instance_id": instance.to_string(),
             "pid": std::process::id(),

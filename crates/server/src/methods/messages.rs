@@ -26,7 +26,7 @@ use super::availability::recipient_availability;
 /// an inbox (its fields beside the record, the sender's credential and `as_of`).
 pub(super) const LEASE_WRAPPER: usize = 2_048;
 
-/// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
+/// Bytes reserved for `"as_of":{…}` in a `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
 pub(super) const AS_OF_RESERVE: usize = 320;
 
@@ -432,7 +432,7 @@ impl<S: Store> Service<S> {
             .ok_or_else(not_found)?;
         let (message, _) = self.decoded(&id.swarm, "message", record(&stored))?;
         let now = self.now();
-        let as_of = self.as_of_for(caller, &id.swarm, now)?;
+        let as_of = Some(self.as_of_for(caller, &id.swarm, now)?);
         let result = to_object(&MessageGetResult { message, as_of })?;
         // Only possible after max_frame was lowered by configuration (SPEC §7).
         let size = serde_json::to_vec(&result)
@@ -462,14 +462,10 @@ impl<S: Store> Service<S> {
         let limit = usize::from(p.limit.unwrap_or(MessageListParams::DEFAULT_LIMIT));
         // Read before the page, in the same service step (SPEC §14.11).
         let now = self.now();
-        let as_of = self.as_of_for(caller, &swarm, now)?;
+        let as_of = Some(self.as_of_for(caller, &swarm, now)?);
         let mut page = Vec::new();
         let mut more = false;
-        let mut used = super::driver::RESPONSE_OVERHEAD.saturating_add(if as_of.is_some() {
-            AS_OF_RESERVE
-        } else {
-            0
-        });
+        let mut used = super::driver::RESPONSE_OVERHEAD.saturating_add(AS_OF_RESERVE);
         // As many as are missing, and one more to see whether there are more. When filters
         // leave most of them out, the next reads are larger.
         let mut after = after;

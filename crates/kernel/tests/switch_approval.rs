@@ -147,7 +147,7 @@ mod tests {
         /// The answer, or the reason (else the code) of a refusal.
         fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, String> {
             let c = self.h.caller(who).unwrap().on(ConnectionId(1));
-            let r = self.h.call_at(&c, "0.3".parse().unwrap(), method, p);
+            let r = self.h.call(&c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }
@@ -789,8 +789,7 @@ mod tests {
             .execute("DELETE FROM grants WHERE principal = ?1", [OP])
             .unwrap();
         assert_eq!(gone, 1);
-        let r =
-            w.h.call_at(&other, "0.3".parse().unwrap(), "paseo.swarm.mode.begin", &p);
+        let r = w.h.call(&other, "paseo.swarm.mode.begin", &p);
         assert_eq!(r.code(), Some("not_found"));
         assert_eq!(used(&w), [true]);
 

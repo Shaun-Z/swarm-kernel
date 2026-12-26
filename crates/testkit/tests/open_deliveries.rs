@@ -6,7 +6,6 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -53,7 +52,7 @@ mod tests {
 
         fn ask(&mut self, method: &str, p: &Value) -> Result<Map<String, Value>, String> {
             let c = self.caller();
-            let r = self.h.call_at(&c, Version::V0_3, method, p);
+            let r = self.h.call(&c, method, p);
             r.ok()
                 .cloned()
                 .ok_or_else(|| String::from_utf8_lossy(&r.raw).into_owned())

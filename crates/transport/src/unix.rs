@@ -16,7 +16,6 @@ use swarm_kernel_proto::ext_paseo::shadow::{
 };
 use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::inbox::{InboxAvailableParams, MessageStateParamsV04};
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
 use swarm_kernel_proto::text::Str;
@@ -446,9 +445,8 @@ impl<S: Store> Engine<S> {
             .values()
             .filter(|c| {
                 c.conn.caller().is_some_and(|k| {
-                    receives(c.conn.version(), k, event, |k, s| {
-                        self.service.caller_sees_swarm(k, s)
-                    }) && self.may_receive(k)
+                    receives(k, event, |k, s| self.service.caller_sees_swarm(k, s))
+                        && self.may_receive(k)
                 })
             })
             .collect()
@@ -508,22 +506,11 @@ impl<S: Store> Engine<S> {
                 Event::MessageState {
                     params, stranded, ..
                 } => {
-                    // The mark is a field of 0.4 (SPEC §15.9).
-                    let (marked, plain): (Vec<_>, Vec<_>) = self
-                        .audience(event)
-                        .into_iter()
-                        .partition(|c| *stranded && c.conn.version() >= Version::V0_4);
-                    if !marked.is_empty() {
-                        let params = MessageStateParamsV04::new(params, true);
-                        let payload = envelope::encode_event(EventName::MessageState, &params);
-                        self.send_event(event, &payload.unwrap_or_default(), &marked, budget);
-                    }
-                    if plain.is_empty() {
-                        continue;
-                    }
+                    let params = MessageStateParamsV04::new(params, *stranded);
                     (
-                        envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
-                        plain,
+                        envelope::encode_event(EventName::MessageState, &params)
+                            .unwrap_or_default(),
+                        self.audience(event),
                     )
                 }
                 Event::InboxAvailable { swarm, .. } => (
@@ -1087,39 +1074,25 @@ async fn reader(
     log.info(&format!("conn {conn}: closed"));
 }
 
-/// Whether a connection negotiated at `version`, authenticated as `caller`,
-/// receives `event` (SPEC §7.1, §9, §14.1). A connection below the event's
-/// `min_version` (0.3 for an event about a `kernel` Swarm, set by the service)
-/// never does. Otherwise `delivery.available` goes to the driver's connections,
+/// Whether a connection authenticated as `caller` receives `event` (SPEC §7.1, §9,
+/// §14.1). `delivery.available` goes to the driver's connections,
 /// and `message.state` to the driver that attested the sender, if one did, and to operators
 /// that see the Swarm (`sees_swarm`); observers receive no events (SPEC §13.2).
 /// `lifecycle.available` names its one connection and is routed by the caller.
 fn receives(
-    version: Version,
     caller: &Caller,
     event: &Event,
     sees_swarm: impl FnOnce(&Caller, &SwarmId) -> bool,
 ) -> bool {
     match event {
-        Event::DeliveryAvailable {
-            driver,
-            min_version,
-        } => version >= *min_version && caller.principal == PrincipalRef::Driver(*driver),
-        Event::MessageState {
-            swarm,
-            driver,
-            min_version,
-            ..
-        } => {
-            version >= *min_version
-                && match caller.principal {
-                    PrincipalRef::Driver(d) => Some(d) == *driver,
-                    PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
-                    // A session reads states with message.get and message.list; its
-                    // own event is `inbox.available`.
-                    PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
-                }
-        }
+        Event::DeliveryAvailable { driver } => caller.principal == PrincipalRef::Driver(*driver),
+        Event::MessageState { swarm, driver, .. } => match caller.principal {
+            PrincipalRef::Driver(d) => Some(d) == *driver,
+            PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
+            // A session reads states with message.get and message.list; its
+            // own event is `inbox.available`.
+            PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
+        },
         Event::LifecycleAvailable { .. } => false,
         Event::InboxAvailable { swarm, member } => {
             matches!(caller.principal, PrincipalRef::Session(_))
@@ -1333,12 +1306,8 @@ mod tests {
     mod audience {
         use super::super::receives;
         use swarm_kernel_core::ids::{DriverId, OperatorId, SwarmId};
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::Event;
         use swarm_kernel_server::caller::Caller;
-
-        const KERNEL: Version = Version::V0_3;
-        const NATIVE: Version = Version::V0_1;
 
         fn swarm() -> SwarmId {
             SwarmId::from_u128(1)
@@ -1348,14 +1317,11 @@ mod tests {
             DriverId::from_u128(2)
         }
 
-        fn available(min_version: Version) -> Event {
-            Event::DeliveryAvailable {
-                driver: driver(),
-                min_version,
-            }
+        fn available() -> Event {
+            Event::DeliveryAvailable { driver: driver() }
         }
 
-        fn state(min_version: Version) -> Event {
+        fn state() -> Event {
             Event::MessageState {
                 swarm: swarm(),
                 driver: Some(driver()),
@@ -1366,7 +1332,6 @@ mod tests {
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap(),
                 stranded: false,
-                min_version,
             }
         }
 
@@ -1378,68 +1343,36 @@ mod tests {
             Caller::driver(driver(), [swarm()], false)
         }
 
-        /// SPEC §14.1 (Lead ruling #1647 R2): an event about a `kernel` Swarm
-        /// (`min_version` 0.3) reaches 0.3 operators and drivers and never a 0.1 or
-        /// 0.2 one; an event about a `native` Swarm reaches every version as before.
+        /// SPEC §9: work goes to its driver, a state to the attesting driver and to operators.
         #[test]
-        fn kernel_swarm_events_skip_lower_sessions() {
+        fn an_event_reaches_its_driver_and_a_state_the_operators() {
             let sees = |_: &Caller, _: &SwarmId| true;
-            for (event, operator_receives) in [
-                (available(KERNEL), false),
-                (available(NATIVE), false),
-                (state(KERNEL), true),
-                (state(NATIVE), true),
-            ] {
-                let kernel = matches!(
-                    event,
-                    Event::DeliveryAvailable { min_version, .. }
-                        | Event::MessageState { min_version, .. } if min_version == KERNEL
+            for (event, operator_receives) in [(available(), false), (state(), true)] {
+                assert!(receives(&own_driver(), &event, sees), "{event:?}");
+                assert_eq!(
+                    receives(&operator(), &event, sees),
+                    operator_receives,
+                    "{event:?}"
                 );
-                for version in [Version::V0_1, Version::V0_2, Version::V0_3] {
-                    let allowed = !kernel || version >= Version::V0_3;
-                    assert_eq!(
-                        receives(version, &own_driver(), &event, sees),
-                        allowed,
-                        "driver {version:?} {event:?}"
-                    );
-                    assert_eq!(
-                        receives(version, &operator(), &event, sees),
-                        allowed && operator_receives,
-                        "operator {version:?} {event:?}"
-                    );
-                }
             }
         }
 
-        /// The version tag narrows, never widens, the 0.2 audience: another driver,
-        /// an operator that does not see the Swarm and observers receive nothing at
-        /// any version; `lifecycle.available` is routed by connection, not here.
+        /// Another driver, an operator that does not see the Swarm and observers receive
+        /// nothing; `lifecycle.available` is routed by connection, not here.
         #[test]
-        fn the_tag_never_widens_the_audience() {
+        fn nobody_else_receives_an_event() {
             let other = Caller::driver(DriverId::from_u128(9), [swarm()], false);
             let observer =
                 Caller::observer(swarm_kernel_core::ids::ObserverId::from_u128(4), [swarm()]);
-            for event in [
-                available(NATIVE),
-                available(KERNEL),
-                state(NATIVE),
-                state(KERNEL),
-            ] {
-                for version in [Version::V0_2, Version::V0_3] {
-                    assert!(!receives(version, &other, &event, |_, _| true));
-                    assert!(!receives(version, &observer, &event, |_, _| true));
-                    assert!(!receives(version, &operator(), &event, |_, _| false));
-                }
+            for event in [available(), state()] {
+                assert!(!receives(&other, &event, |_, _| true));
+                assert!(!receives(&observer, &event, |_, _| true));
+                assert!(!receives(&operator(), &event, |_, _| false));
             }
             let lifecycle = Event::LifecycleAvailable {
                 connection: swarm_kernel_server::caller::ConnectionId(1),
             };
-            assert!(!receives(
-                Version::V0_3,
-                &own_driver(),
-                &lifecycle,
-                |_, _| true
-            ));
+            assert!(!receives(&own_driver(), &lifecycle, |_, _| true));
         }
     }
 
@@ -1475,7 +1408,7 @@ mod tests {
                 false,
             ),
         ] {
-            let got = receives(Version::V0_4, &caller, &event, |_, _| true);
+            let got = receives(&caller, &event, |_, _| true);
             assert_eq!(got, want, "{caller:?}");
         }
     }
@@ -1522,7 +1455,7 @@ mod tests {
                     engine: Engine {
                         service: h.service,
                         hello: KernelHello {
-                            versions: vec![Version::V0_3],
+                            versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
                             instance: KernelInstanceId::from_u128(2),
                             node: NodeId::from_u128(1),
                             max_frame: MAX_FRAME,
@@ -1545,10 +1478,6 @@ mod tests {
 
             /// An authenticated connection `conn` of `who` at credential epoch `epoch`.
             fn connect(&mut self, conn: u64, who: u64, epoch: u64) {
-                self.connect_at(conn, who, epoch, Version::V0_3);
-            }
-
-            fn connect_at(&mut self, conn: u64, who: u64, epoch: u64, version: Version) {
                 let (out, received) = amsc::unbounded_channel();
                 let shared = Arc::new(Shared {
                     authenticated: AtomicBool::new(true),
@@ -1561,9 +1490,8 @@ mod tests {
                     closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
-                let mut connection =
-                    Connection::authenticated_at(self.principals[&who].clone(), version)
-                        .with_id(ConnectionId(conn));
+                let mut connection = Connection::authenticated(self.principals[&who].clone())
+                    .with_id(ConnectionId(conn));
                 connection.set_credential_epoch(epoch);
                 let state = ConnState {
                     conn: connection,
@@ -1599,10 +1527,7 @@ mod tests {
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap();
                 self.engine.route(&[
-                    Event::DeliveryAvailable {
-                        driver,
-                        min_version: Version::V0_3,
-                    },
+                    Event::DeliveryAvailable { driver },
                     Event::LifecycleAvailable {
                         connection: ConnectionId(hinted),
                     },
@@ -1611,7 +1536,6 @@ mod tests {
                         driver: Some(driver),
                         params,
                         stranded,
-                        min_version: Version::V0_3,
                     },
                 ]);
             }
@@ -1654,16 +1578,13 @@ mod tests {
             }
         }
 
-        /// SPEC §15.9: `stranded` is a field of 0.4. An older connection gets the event
-        /// without it, and nobody gets it as `false`.
+        /// SPEC §15.9: a stranded message is marked, and nobody gets the mark as `false`.
         #[test]
-        fn the_stranded_mark_reaches_no_older_connection() {
-            const NEW: u64 = 9;
+        fn the_stranded_mark_is_sent_only_when_it_is_set() {
             for stranded in [false, true] {
                 let mut kit = Kit::new();
-                kit.connect_at(NEW, OPERATOR, 1, Version::V0_4);
                 kit.route_marked(DRIVER, stranded);
-                for (conn, want) in [(OPERATOR, false), (DRIVER, false), (NEW, stranded)] {
+                for conn in [OPERATOR, DRIVER] {
                     let mut states = Vec::new();
                     while let Ok(Out::Frame(bytes)) =
                         kit.received.get_mut(&conn).unwrap().try_recv()
@@ -1676,7 +1597,7 @@ mod tests {
                     }
                     assert_eq!(states.len(), 1, "{conn}");
                     let mark = states[0].get("stranded");
-                    let want = want.then_some(&serde_json::Value::Bool(true));
+                    let want = stranded.then_some(&serde_json::Value::Bool(true));
                     assert_eq!(mark, want, "{conn} {stranded}");
                     assert_eq!(states[0]["state"], "queued");
                 }
@@ -1877,9 +1798,9 @@ mod tests {
             let obs =
                 create_principal(store, &rng, Some(op_id), PrincipalKind::Observer, AT).unwrap();
             for (conn, role, version, issued) in [
-                (20, "operator", "0.3", &op),
-                (21, "driver", "0.3", &drv),
-                (22, "observer", "0.3", &obs),
+                (20, "operator", "0.4", &op),
+                (21, "driver", "0.4", &drv),
+                (22, "observer", "0.4", &obs),
             ] {
                 let token =
                     rotate_principal(kit.engine.service.store_mut(), &rng, &issued.principal, AT)

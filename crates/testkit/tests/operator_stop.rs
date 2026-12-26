@@ -8,7 +8,6 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::authority::AuthMethod;
     use swarm_kernel_core::traits::{ControlStore, OperationKey, PrincipalRef};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -95,8 +94,8 @@ mod tests {
         fn answer(&mut self, who: &str, method: &str, params: &Value) -> Value {
             let caller = self.h.caller(who).unwrap();
             let connection = ConnectionId(if who == "driver" { 1 } else { 1_000 });
-            let caller = caller.on(connection).at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let caller = caller.on(connection);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": method, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)

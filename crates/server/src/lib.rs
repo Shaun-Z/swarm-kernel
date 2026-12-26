@@ -1,4 +1,4 @@
-//! Request service of the swarm communication kernel (protocol 0.1). It executes every
+//! Request service of the swarm communication kernel. It executes every
 //! method over the core traits — stores, clock, randomness, failpoints — and returns a
 //! response plus the events to route. No I/O, no async, no sleeping: timers advance
 //! only through [`service::Service::tick`].

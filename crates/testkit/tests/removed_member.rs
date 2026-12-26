@@ -85,7 +85,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = caller(h, who);
-        h.call_at(&c, "0.3".parse().expect("version"), method, p)
+        h.call(&c, method, p)
     }
 
     /// Approved and called by the operator.

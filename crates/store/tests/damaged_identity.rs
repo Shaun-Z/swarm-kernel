@@ -14,7 +14,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuditEvent, PrincipalRef, PrincipalStore, StoreError, WallMs, WriteFence,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::preauth::TokenVerifier;
     use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -131,7 +130,7 @@ mod tests {
     }
 
     fn call(h: &mut H, c: &Caller, method: &str, p: &Value) -> Result<(), String> {
-        let r = h.call_at(c, Version::V0_3, method, p);
+        let r = h.call(c, method, p);
         match r.code() {
             None => Ok(()),
             Some(code) => Err(code.to_owned()),

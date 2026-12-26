@@ -219,15 +219,16 @@ mod tests {
 
         /// hello (verifying the kernel's proof against the discovery file), then auth.
         fn connect(home: &Home, role: &str, token: &str) -> Result<Self, Value> {
-            Self::connect_at(home, role, token, "0.1")
+            let capabilities: &[&str] = if role == "driver" { &["ack"] } else { &[] };
+            Self::connect_with(home, role, token, "0.4", capabilities)
         }
 
         /// As [`Client::connect`], offering only protocol `version`.
         fn connect_at(home: &Home, role: &str, token: &str, version: &str) -> Result<Self, Value> {
             let capabilities: &[&str] = match (role, version) {
-                ("driver", "0.3") => &["ack", "lifecycle"],
+                ("driver", "0.4") => &["ack", "lifecycle"],
                 ("driver", _) => &["ack"],
-                ("operator" | "observer", "0.3") => &["ext.paseo"],
+                ("operator" | "observer", "0.4") => &["ext.paseo"],
                 _ => &[],
             };
             Self::connect_with(home, role, token, version, capabilities)
@@ -334,14 +335,6 @@ mod tests {
                 };
             }
         }
-
-        /// Whether the kernel closed the connection. The read timeout was set when the
-        /// client connected; no socket option is touched here, because on Darwin that
-        /// fails with EINVAL after the peer has closed.
-        fn closed(&mut self) -> bool {
-            let mut b = [0u8; 1];
-            matches!(self.stream.read(&mut b), Ok(0) | Err(_))
-        }
     }
 
     fn code(e: &Value) -> &str {
@@ -373,7 +366,7 @@ mod tests {
     fn setup(home: &Home) -> Setup {
         let (op_id, op_token) = home.principal("operator", None);
         let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
-        let mut op = Client::connect_at(home, "operator", &op_token, "0.3").unwrap();
+        let mut op = Client::connect_at(home, "operator", &op_token, "0.4").unwrap();
         let reg = op
             .call(
                 "paseo.swarm.register",
@@ -480,7 +473,7 @@ mod tests {
         let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 1})));
         let _kernel = home.serve();
         let (_, token) = home.principal("operator", None);
-        let mut first = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
+        let mut first = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
         let err = Client::connect(&home, "operator", &token).err().unwrap();
         assert_eq!(code(&err), "busy");
         let reg = json!({"locator": "l", "team_id": "t", "operation_id": "o"});
@@ -863,7 +856,7 @@ mod tests {
         assert_eq!(code(&refused.unwrap()), "unauthenticated");
         s.drv.call("driver.lease", json!({})).unwrap();
         set("1");
-        let mut op = Client::connect(&home, "operator", &s.op_token).unwrap();
+        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.4").unwrap();
         op.call("policy.get", json!({"swarm_id": s.swarm})).unwrap();
     }
 
@@ -922,7 +915,7 @@ mod tests {
             os::now(),
         )
         .unwrap();
-        let mut op = Client::connect_at(&home, "operator", &op_token, "0.3").unwrap();
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.4").unwrap();
         let member = |id: &str| json!({"member_id": id, "role_id": "worker"});
         let create = json!({"operation_id": "create",
             "registration": {"locator": "loc", "team_id": "t"},
@@ -936,7 +929,7 @@ mod tests {
         let swarm = created["swarm_id"].clone();
         let attach = json!({"swarm_id": swarm, "worker_generation": 1,
             "binding_kinds": ["acme.chat"], "operation_id": "attach"});
-        let mut drv = Client::connect_at(&home, "driver", &driver_token, "0.3").unwrap();
+        let mut drv = Client::connect_at(&home, "driver", &driver_token, "0.4").unwrap();
         drv.call("driver.attach", attach.clone()).unwrap();
         let intents = drv
             .call("driver.intents", json!({"swarm_id": swarm}))
@@ -959,7 +952,7 @@ mod tests {
         let open = json!({"swarm_id": swarm, "member_id": "carol", "expected_session": null,
             "credential": {}, "operation_id": "open"});
         let (opened, _) = approved(&home, &mut op, &op_id, "session.open", &open);
-        let session = |token: &str| Client::connect_at(&home, "session", token, "0.3");
+        let session = |token: &str| Client::connect_at(&home, "session", token, "0.4");
         let mut asks = session(&tokens[0]).unwrap();
         let mut waits = session(&tokens[1]).unwrap();
         let mut carol = session(text(&opened["token"])).unwrap();
@@ -1016,7 +1009,7 @@ mod tests {
         // The session is still there, and what came for it. It gets nothing, not even a
         // credential, until a human knows it again.
         assert_eq!(drv.end(), "closed");
-        let mut drv = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
+        let mut drv = Client::connect_at(&home, "driver", text(&out["token"]), "0.4").unwrap();
         let mut attach = attach;
         attach["worker_generation"] = json!(2);
         attach["operation_id"] = json!("attach-2");
@@ -1116,14 +1109,14 @@ mod tests {
         let mut s = setup(&home);
         let (obs_id, obs_token) = home.principal("observer", Some(&s.op_id));
         assert!(obs_id.starts_with("obs_"));
-        // Protocol 0.1 knows neither the observer role nor the shadow methods.
+        // Without the extension there is neither the observer role nor the shadow methods.
         assert_eq!(
             code(
                 &Client::connect(&home, "observer", &obs_token)
                     .err()
                     .unwrap()
             ),
-            "unauthenticated"
+            "forbidden"
         );
         let mut old = Client::connect(&home, "operator", &s.op_token).unwrap();
         assert_eq!(
@@ -1131,9 +1124,8 @@ mod tests {
                 &old.call("paseo.shadow.windows", json!({"swarm_id": s.swarm}))
                     .unwrap_err()
             ),
-            "protocol_error"
+            "forbidden"
         );
-        assert!(old.closed());
         let swarm = s.swarm.clone();
         let messages = |s: &mut Setup| {
             let mut listed =
@@ -1145,7 +1137,7 @@ mod tests {
         };
         let before = messages(&mut s);
 
-        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.3").unwrap();
+        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.4").unwrap();
         let opened = op
             .call(
                 "paseo.shadow.window.open",
@@ -1156,7 +1148,7 @@ mod tests {
             )
             .unwrap();
         let window = opened["window_id"].as_str().unwrap().to_owned();
-        let mut obs = Client::connect_at(&home, "observer", &obs_token, "0.3").unwrap();
+        let mut obs = Client::connect_at(&home, "observer", &obs_token, "0.4").unwrap();
         assert_eq!(
             code(
                 &obs.call("policy.get", json!({"swarm_id": s.swarm}))
@@ -1255,7 +1247,7 @@ mod tests {
     fn status_and_version_print_no_secrets() {
         let home = Home::new(None);
         let (ok, v) = home.cli(&["version"]);
-        assert!(ok && v["protocol_versions"] == json!(["0.1", "0.2", "0.3"]));
+        assert!(ok && v["protocol_versions"] == json!(["0.4"]));
         let _kernel = home.serve();
         let secret = home.discovery()["discovery_secret"]
             .as_str()
@@ -1416,7 +1408,7 @@ mod tests {
         assert!(run(&["principal", "rotate", "--id", DRV, "--token-file", &token]).0);
         let token = std::fs::read_to_string(&token).unwrap().trim().to_owned();
         let kernel = home.serve();
-        let mut driver = Client::connect_at(&home, "driver", &token, "0.3").unwrap();
+        let mut driver = Client::connect_at(&home, "driver", &token, "0.4").unwrap();
         let attached = driver
             .call(
                 "driver.attach",
@@ -1561,7 +1553,7 @@ mod tests {
         ]);
         assert_eq!(consumed.0, Some(0), "{consumed:?}");
         assert_eq!(receipt(), consumed);
-        let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
+        let mut client = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
         let mut answers = || {
             let swarm = json!({"swarm_id": SWARM});
             let mode = client.call("paseo.swarm.mode.get", swarm.clone()).unwrap();
@@ -1589,7 +1581,7 @@ mod tests {
 
         // The next kernel recovers the `-wal`: it has the same facts and can write.
         let kernel = home.serve();
-        let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
+        let mut client = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
         let swarm = json!({"swarm_id": SWARM});
         let mode = client.call("paseo.swarm.mode.get", swarm).unwrap();
         assert_eq!(Value::Object(mode), answered["mode"]);
@@ -1883,7 +1875,7 @@ mod tests {
         fn attach(&mut self, generation: u64) {
             let echo = ["ack", "lifecycle", "ext.paseo"];
             let token = &self.s.driver_token;
-            let mut drv = Client::connect_with(&self.home, "driver", token, "0.3", &echo).unwrap();
+            let mut drv = Client::connect_with(&self.home, "driver", token, "0.4", &echo).unwrap();
             let p = json!({"swarm_id": self.s.swarm, "worker_generation": generation,
                 "binding_kinds": ["paseo"], "operation_id": self.op("attach")});
             drv.call("driver.attach", p).unwrap();
@@ -1974,7 +1966,7 @@ mod tests {
         assert!(!kernel.wait().0);
         m.downgrade();
         let _kernel = m.home.serve();
-        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.3").unwrap();
+        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.4").unwrap();
         assert_eq!(m.authority(), "native");
     }
 
@@ -2028,7 +2020,7 @@ mod tests {
         assert!(!kernel.wait().0);
         let receipt = m.downgrade();
         let _kernel = m.home.serve();
-        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.3").unwrap();
+        m.s.op = Client::connect_at(&m.home, "operator", &m.s.op_token, "0.4").unwrap();
         assert_eq!(m.authority(), "native");
         assert_eq!(placed(&mut m), last);
         let now = m.mode();
@@ -2057,7 +2049,7 @@ mod tests {
                 } else {
                     own.to_vec()
                 };
-                let mut c = Client::connect_with(&home, role, token, "0.3", &with).unwrap();
+                let mut c = Client::connect_with(&home, role, token, "0.4", &with).unwrap();
                 let r = c.call("paseo.swarm.mode.get", of.clone());
                 let why = r.as_ref().err().map(code);
                 assert_eq!(why, (!echo).then_some("forbidden"), "{role}: {r:?}");
@@ -2065,7 +2057,7 @@ mod tests {
         }
         // An observer has only methods of the extension, so without the echo it is no client.
         for (echo, end) in [(&["ext.paseo"][..], None), (&[], Some("forbidden"))] {
-            let c = Client::connect_with(&home, "observer", &observer, "0.3", echo);
+            let c = Client::connect_with(&home, "observer", &observer, "0.4", echo);
             assert_eq!(c.as_ref().err().map(code), end);
         }
         let mut op = s.op;
@@ -2157,7 +2149,7 @@ mod tests {
             os::now(),
         )
         .unwrap();
-        let mut op = Client::connect_at(&home, "operator", &op_token, "0.3").unwrap();
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.4").unwrap();
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         let member = |id: &str| json!({"member_id": id, "role_id": "boss"});
         let plan = |action: &str, id: &str| {
@@ -2196,7 +2188,7 @@ mod tests {
                 "operation_id": format!("bind-{handle}")});
             c.call("session.bind", p).unwrap()["session"].clone()
         };
-        let mut honest = Client::connect_at(&home, "driver", &stolen, "0.3").unwrap();
+        let mut honest = Client::connect_at(&home, "driver", &stolen, "0.4").unwrap();
         attach(&mut honest, 1).unwrap();
         let mut known = std::collections::BTreeMap::new();
         let lead = bind(&mut honest, "lead", "acme.chat", "lead");
@@ -2206,7 +2198,7 @@ mod tests {
         let (opened, _) = approved(&home, &mut op, &op_id, "session.open", &open);
         known.insert("carol".to_owned(), opened["session"].clone());
         let mut carol =
-            Client::connect_at(&home, "session", text(&opened["token"]), "0.3").unwrap();
+            Client::connect_at(&home, "session", text(&opened["token"]), "0.4").unwrap();
         for to in ["alice", "lead"] {
             carol
                 .call(
@@ -2225,7 +2217,7 @@ mod tests {
         approved(&home, &mut op, &op_id, "policy.commit", &started);
 
         // The thief. It starts alice before the honest driver does.
-        let mut thief = Client::connect_at(&home, "driver", &stolen, "0.3").unwrap();
+        let mut thief = Client::connect_at(&home, "driver", &stolen, "0.4").unwrap();
         attach(&mut thief, 9_007_199_254_740_991).unwrap();
         let own = bind(&mut thief, "alice", "acme.chat", "his-own");
         let issue = json!({"swarm_id": swarm, "session": own});
@@ -2294,7 +2286,7 @@ mod tests {
 
         // Step 1. The number is smaller than any that the thief left. The only work is what
         // removes an agent: no `create` of the thief's members.
-        let mut honest = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
+        let mut honest = Client::connect_at(&home, "driver", text(&out["token"]), "0.4").unwrap();
         attach(&mut honest, 2).unwrap();
         let leases = honest.call("driver.lease", json!({})).unwrap();
         assert_eq!(leases["leases"], json!([]));
@@ -2419,7 +2411,7 @@ mod tests {
             os::now(),
         )
         .unwrap();
-        let mut op = Client::connect_at(&home, "operator", &op_token, "0.3").unwrap();
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.4").unwrap();
         let entry = |member: &str| {
             json!({"action": "create", "member_id": member, "binding_kind": "acme.chat",
                 "launch_digest": format!("sha256:{}", "b".repeat(64)),
@@ -2437,7 +2429,7 @@ mod tests {
         let swarm = created["swarm_id"].clone();
 
         // The driver starts both members and gives each session its credential.
-        let mut drv = Client::connect_at(&home, "driver", &driver_token, "0.3").unwrap();
+        let mut drv = Client::connect_at(&home, "driver", &driver_token, "0.4").unwrap();
         drv.call(
             "driver.attach",
             json!({"swarm_id": swarm, "worker_generation": 1,
@@ -2467,7 +2459,7 @@ mod tests {
                 )
                 .unwrap();
             let token = text(&issued["token"]).to_owned();
-            let agent = Client::connect_at(&home, "session", &token, "0.3").unwrap();
+            let agent = Client::connect_at(&home, "session", &token, "0.4").unwrap();
             (agent, token, bound["session"].clone())
         };
         let (mut alice, alice_token, _) = start("alice");
@@ -2525,7 +2517,7 @@ mod tests {
             assert!(seen.contains(line), "{seen}");
         }
         let carol_token = text(&opened["token"]).to_owned();
-        let mut carol = Client::connect_at(&home, "session", &carol_token, "0.3").unwrap();
+        let mut carol = Client::connect_at(&home, "session", &carol_token, "0.4").unwrap();
         // Another member's message is not carol's to read.
         assert_eq!(
             code(&carol.call("message.get", get).unwrap_err()),
@@ -2597,7 +2589,7 @@ mod tests {
         // A login that meets damage is refused, and the log blames no Swarm for it.
         let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
         assert_eq!(db.execute("UPDATE policies SET revision = -1", []), Ok(1));
-        assert!(Client::connect_at(&home, "session", &carol_token, "0.3").is_err());
+        assert!(Client::connect_at(&home, "session", &carol_token, "0.4").is_err());
         // The next request takes up what the login met.
         let _ = op.call("message.list", json!({"swarm_id": swarm}));
 

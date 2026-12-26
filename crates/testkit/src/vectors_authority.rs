@@ -11,7 +11,6 @@
 //! `input.fixture` takes the existing harness keys (`policy`, `principals`,
 //! `sessions`, `messages`, `deliveries`, `operations`, `clock`, `config`) plus:
 //!
-//! - `version`: the default session version, `"0.3"` when absent.
 //! - `authority`: `{swarm_id: record}`. A record overrides the native/off/0 default
 //!   field by field: `authority`, `native_mode`, `mode_revision`, `driver_epoch`,
 //!   `worker_generation`, `placement_revision`, `placement {project_ref,
@@ -165,7 +164,6 @@ use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
 use swarm_kernel_proto::ext_paseo::switch::RegistrationWire;
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::Digest;
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
@@ -219,10 +217,6 @@ fn uint(v: &Value, key: &str) -> Result<u64, String> {
 
 fn opt_uint(v: &Value, key: &str, default: u64) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(default)
-}
-
-fn version(t: &str) -> Result<Version, String> {
-    t.parse().map_err(|_| format!("bad version `{t}`"))
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -383,14 +377,11 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
 struct Conn {
     id: ConnectionId,
     label: String,
-    version: Version,
     open: bool,
 }
 
 struct Runner<S: FixtureStore> {
     h: Harness<S>,
-    /// The session version of steps that name none (`fixture.version`, default 0.3).
-    default_version: Version,
     conns: BTreeMap<String, Conn>,
     next_conn: u64,
     next_request: u64,
@@ -442,16 +433,14 @@ impl<S: FixtureStore> Runner<S> {
         Ok((label, c))
     }
 
-    /// The connection of a step. A named connection keeps its principal and version;
+    /// The connection of a step. A named connection keeps its principal;
     /// naming one that was closed opens a new connection (a reconnect).
-    fn connection(&mut self, step: &Value, label: &str) -> Result<(ConnectionId, Version), String> {
-        let wanted = step
-            .get("version")
-            .and_then(Value::as_str)
-            .map(version)
-            .transpose()?;
+    fn connection(&mut self, step: &Value, label: &str) -> Result<ConnectionId, String> {
+        if step.get("version").is_some() {
+            return Err("a step names no version: every session speaks 0.4".into());
+        }
         let Some(name) = step.get("connection").and_then(Value::as_str) else {
-            return Ok((self.fresh_id(), wanted.unwrap_or(self.default_version)));
+            return Ok(self.fresh_id());
         };
         let reopen = self.conns.get(name).is_none_or(|c| !c.open);
         if reopen {
@@ -461,7 +450,6 @@ impl<S: FixtureStore> Runner<S> {
                 Conn {
                     id,
                     label: label.to_owned(),
-                    version: wanted.unwrap_or(self.default_version),
                     open: true,
                 },
             );
@@ -470,10 +458,7 @@ impl<S: FixtureStore> Runner<S> {
         if c.label != label {
             return Err(format!("connection {name} belongs to {}", c.label));
         }
-        if wanted.is_some_and(|w| w != c.version) {
-            return Err(format!("connection {name} is at version {}", c.version));
-        }
-        Ok((c.id, c.version))
+        Ok(c.id)
     }
 
     fn close(&mut self, name: &str) -> R {
@@ -495,8 +480,8 @@ impl<S: FixtureStore> Runner<S> {
         results: &BTreeMap<String, Map<String, Value>>,
     ) -> Result<Response, String> {
         let (label, caller) = self.caller(step, results)?;
-        let (id, version) = self.connection(step, &label)?;
-        let caller = caller.on(id).at(version);
+        let id = self.connection(step, &label)?;
+        let caller = caller.on(id);
         let mut params = step.get("params").cloned().ok_or("params")?;
         if let Some(p) = params.as_object_mut()
             && let Some(from) = p.remove("use_cursor_from")
@@ -549,7 +534,7 @@ impl<S: FixtureStore> Runner<S> {
         let payload =
             json!({"id": self.next_request, "method": text(step, "method")?, "params": params})
                 .to_string();
-        let mut conn = Connection::authenticated_at(caller.clone(), version);
+        let mut conn = Connection::authenticated(caller.clone());
         let (raw, events, closed) =
             match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
                 Step::Execute {
@@ -579,7 +564,7 @@ impl<S: FixtureStore> Runner<S> {
         if closed && let Some(name) = step.get("connection").and_then(Value::as_str) {
             self.close(name)?;
         }
-        let result = match envelope::decode_at(&raw, version) {
+        let result = match envelope::decode(&raw) {
             Ok(Envelope::Response { result, .. }) => Ok(result),
             Ok(Envelope::Error { error, .. }) => Err(error),
             Ok(_) => return Err("not a response".into()),
@@ -602,7 +587,7 @@ impl<S: FixtureStore> Runner<S> {
                 Ok(Value::Object(map)) => Ok(map),
                 _ => return Err("the record does not encode as an object".into()),
             },
-            Err(e) => Err(ErrorWire::from_error_at(&e, Version::V0_3)),
+            Err(e) => Err(ErrorWire::from_error(&e)),
         };
         Ok(Response {
             raw: Vec::new(),
@@ -842,24 +827,20 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
     }
     // Each event with its internal routing tag (P3-11a, Lead ruling #1647 R2):
     // "message.state 0.3", "delivery.available 0.1", "lifecycle.available".
-    if let Some(want) = e.get("event_versions").and_then(Value::as_array) {
+    if let Some(want) = e.get("events").and_then(Value::as_array) {
         let tagged: Vec<Value> = r
             .events
             .iter()
             .map(|ev| {
                 Value::from(match ev {
-                    Event::DeliveryAvailable { min_version, .. } => {
-                        format!("delivery.available {min_version}")
-                    }
+                    Event::DeliveryAvailable { .. } => "delivery.available".to_owned(),
                     Event::LifecycleAvailable { .. } => "lifecycle.available".to_owned(),
                     Event::InboxAvailable { .. } => "inbox.available".to_owned(),
-                    Event::MessageState { min_version, .. } => {
-                        format!("message.state {min_version}")
-                    }
+                    Event::MessageState { .. } => "message.state".to_owned(),
                 })
             })
             .collect();
-        check("event_versions", &tagged, want)?;
+        check("events", &tagged, want)?;
     }
     if let Some(ids) = e.get("leases").and_then(Value::as_array) {
         let leased: Vec<&Value> = got
@@ -1215,9 +1196,7 @@ fn silent_step<S: FixtureStore>(
         for c in runner.conns.values_mut() {
             c.open = false;
         }
-        let Runner {
-            h, default_version, ..
-        } = runner;
+        let Runner { h, .. } = runner;
         if let Some(ms) = step.get("wall_back_ms").and_then(Value::as_u64) {
             let now = swarm_kernel_core::traits::Clock::wall(&*h.clock);
             h.clock.set_wall(WallMs(now.0.saturating_sub(ms)));
@@ -1242,7 +1221,6 @@ fn silent_step<S: FixtureStore>(
         }
         runner = Runner {
             h,
-            default_version,
             conns: BTreeMap::new(),
             next_conn: 1_000_000,
             next_request: 0,
@@ -1261,16 +1239,15 @@ fn run_one<S: FixtureStore>(
     let mut h = Harness::<S>::without_grants(fixture, |_| {})?;
     seed(&mut h, fixture)?;
     h.seed_grants(fixture)?;
-    let default_version = version(
-        fixture
-            .get("version")
-            .or_else(|| vector_input.get("version"))
-            .and_then(Value::as_str)
-            .unwrap_or("0.3"),
-    )?;
+    if fixture
+        .get("version")
+        .or_else(|| vector_input.get("version"))
+        .is_some()
+    {
+        return Err("a vector names no version: every session speaks 0.4".into());
+    }
     let mut runner = Runner {
         h,
-        default_version,
         conns: BTreeMap::new(),
         next_conn: 0,
         next_request: 0,

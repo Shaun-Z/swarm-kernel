@@ -108,7 +108,7 @@ mod tests {
             .caller(who)
             .unwrap()
             .on(ConnectionId(u64::from(who == "driver")));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -131,7 +131,7 @@ mod tests {
 
     fn try_ack(h: &mut H, who: &Caller, ids: &[Value]) -> Response {
         let p = json!({"message_ids": ids});
-        h.call_at(who, "0.4".parse().unwrap(), "message.ack", &p)
+        h.call(who, "message.ack", &p)
     }
 
     /// The results of `message.ack` for messages `ns`, which it names in their order.

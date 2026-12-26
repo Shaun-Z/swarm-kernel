@@ -1,4 +1,4 @@
-//! Wire types of shadow comparison (protocol 0.2, SPEC §13), mirroring
+//! Wire types of shadow comparison (SPEC §13), mirroring
 //! `protocol/schema/ext-paseo.json`. The plain structs and enums below the marker were
 //! produced from that schema field for field; the observation union, whose data shape
 //! depends on (`fact`) or (`operation`, `stage`), is decoded by hand. Every type

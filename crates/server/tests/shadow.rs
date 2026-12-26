@@ -6,12 +6,9 @@
 macro_rules! shadow_tests {
     ($store:ty) => {
     use serde_json::{Map, Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::Caller;
-    use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_testkit::backend::FixtureStore;
-    use swarm_kernel_testkit::fakes::SeededRandom;
-    use swarm_kernel_testkit::harness::{Harness, NoTokens, Response, SWARM};
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::store::points;
 
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
@@ -1074,23 +1071,6 @@ macro_rules! shadow_tests {
         let mut changed = gap.clone();
         changed["count"] = json!(5);
         assert_eq!(h.call(&obs, "paseo.shadow.gap", &changed).code(), Some("conflict"));
-    }
-
-    #[test]
-    fn only_0_3_sessions_know_the_shadow_methods() {
-        let h = harness();
-        let r = SeededRandom::new(1);
-        let report = br#"{"id":1,"method":"paseo.shadow.report","params":{"swarm_id":"swarm_0123456789ABCDEFGHJKMNPQRS"}}"#;
-        for version in [Version::V0_1, Version::V0_2] {
-            let mut conn = Connection::authenticated_at(who(&h, "operator"), version);
-            assert!(matches!(
-                conn.on_payload(report, &r, &NoTokens),
-                Step::Respond { reply: Some(_), close: true }
-            ));
-        }
-        // The same request in 0.3 is executed.
-        let mut conn = Connection::authenticated_at(who(&h, "operator"), Version::V0_3);
-        assert!(matches!(conn.on_payload(report, &r, &NoTokens), Step::Execute { .. }));
     }
 
     #[test]

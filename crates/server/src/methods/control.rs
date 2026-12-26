@@ -23,7 +23,6 @@ use super::lifecycle::refused;
 use crate::ext_paseo::placement::PlanPart;
 
 use super::Outcome;
-use swarm_kernel_proto::handshake::Version;
 
 use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
@@ -242,11 +241,6 @@ impl<S: Store> Service<S> {
         let record = self.store.policy(&swarm)?.ok_or_else(not_found)?;
         let revision = record.revision;
         let view = self.decoded(&swarm, "policy", policy_view(record))?;
-        // A session below 0.3 does not know format 2: `forbidden`, as for all that it cannot
-        // follow (SPEC §14.1, §15.12). It ends with those sessions in H1-7.
-        if caller.version < Version::V0_3 && view.policy.format > 1 {
-            return Err(KernelError::Forbidden);
-        }
         let (result, size) = policy_get_result(&view)?;
         // Only possible after max_frame was lowered by configuration (SPEC §7.1):
         // `internal` with an operational note, as `message.get`.

@@ -18,7 +18,7 @@ mod tests {
     use swarm_kernel_core::ids::{HandbackId, NodeId, OperatorId, SwarmId, TransitionId};
     use swarm_kernel_core::lineage::LifecycleWrite;
     use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
-    use swarm_kernel_proto::handshake::{PrincipalKind, Version};
+    use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_server::auth::create_principal;
     use swarm_kernel_server::{AdoptCheck, caller::ConnectionId};
     use swarm_kernel_store::SqliteStore;
@@ -50,7 +50,7 @@ mod tests {
         });
         let mut h = authority_harness::<S>(&f).unwrap();
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, Version::V0_3, "swarm.create", &p);
+        let r = h.call(&c, "swarm.create", &p);
         let ok: &serde_json::Map<String, Value> = r.ok().unwrap_or_else(|| panic!("{r:?}"));
         let swarm = ok["swarm_id"].as_str().unwrap().parse().unwrap();
         (h, swarm)

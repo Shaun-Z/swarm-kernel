@@ -17,7 +17,6 @@ mod tests {
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{CredentialId, NodeId};
     use swarm_kernel_core::traits::{AuditEvent, FaultInjector, OutboxStore, PrincipalRef, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
@@ -55,17 +54,15 @@ mod tests {
         }))
         .expect("harness");
         let driver = h.caller("driver_a").expect("caller").on(ConnectionId(1));
-        let a = h.call_at(
+        let a = h.call(
             &driver,
-            Version::V0_3,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
                 "binding_kinds": ["paseo"], "operation_id": "a"}),
         );
         assert!(a.ok().is_some(), "{a:?}");
-        let r = h.call_at(
+        let r = h.call(
             &driver,
-            Version::V0_3,
             "session.credential.issue",
             &json!({"swarm_id": SWARM, "session": {"session_id": ALICE, "epoch": 1}}),
         );
@@ -159,7 +156,7 @@ mod tests {
             held.recv_timeout(Duration::from_secs(10))
                 .expect("the other connection holds the lock");
         });
-        let r = h.call_at(&session(id), Version::V0_3, "message.send", &send());
+        let r = h.call(&session(id), "message.send", &send());
         let handle = done.lock().expect("lock").take().expect("the end ran");
         assert_eq!(handle.join().expect("thread"), Ok(()));
         assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
@@ -170,7 +167,7 @@ mod tests {
     #[test]
     fn a_session_send_without_interference_is_stored() {
         let (mut h, id) = harness();
-        let r = h.call_at(&session(id), Version::V0_3, "message.send", &send());
+        let r = h.call(&session(id), "message.send", &send());
         assert!(r.ok().is_some(), "{r:?}");
         assert_eq!(queued(&h), 1);
     }

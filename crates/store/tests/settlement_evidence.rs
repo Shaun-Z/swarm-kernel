@@ -148,7 +148,7 @@ mod tests {
 
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, "0.3".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     fn attach(h: &mut H) {
@@ -721,8 +721,7 @@ mod tests {
         // The way out that the line offers.
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
         let p = json!({"swarm_id": SWARM, "credential_id": of});
-        let v = "0.4".parse().unwrap();
-        let r = h.call_at(&c, v, "session.credential.revoke", &p);
+        let r = h.call(&c, "session.credential.revoke", &p);
         assert!(r.ok().is_some(), "{r:?}");
         let w = write(&h);
         h.service.store_mut().commit_lifecycle(w).unwrap();
@@ -786,9 +785,8 @@ mod tests {
         let sql = "UPDATE operations SET result = x'7b' WHERE operation_id = 'end'";
         damage(&h, "operations", sql);
         let who = h.caller("driver").unwrap().on(ConnectionId(1));
-        let who = who.at("0.3".parse().unwrap());
         for lines in [1, 0] {
-            let mut conn = Session::authenticated_at(who.clone(), who.version);
+            let mut conn = Session::authenticated(who.clone());
             let raw = json!({"id": 1, "method": "session.end", "params": p}).to_string();
             let step = conn.on_payload(raw.as_bytes(), &SeededRandom::new(1), &NoTokens);
             let Step::Execute { method, params, .. } = step else {

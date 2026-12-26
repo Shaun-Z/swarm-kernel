@@ -13,7 +13,6 @@ mod tests {
     use swarm_kernel_core::traits::NoFaults;
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -72,7 +71,7 @@ mod tests {
     impl World {
         fn call(&mut self, method: &str, p: &Value) -> Response {
             let c = self.h.caller("operator").unwrap();
-            let c = c.on(ConnectionId(3)).at(Version::V0_3);
+            let c = c.on(ConnectionId(3));
             self.h.call(&c, method, p)
         }
 

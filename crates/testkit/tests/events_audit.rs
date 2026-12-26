@@ -18,7 +18,6 @@ mod tests {
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{DeliveryId, DriverId};
     use swarm_kernel_core::traits::OutboxStore;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::{Event, Reply};
     use swarm_kernel_store::{SqliteStore, points};
@@ -82,15 +81,12 @@ mod tests {
     }
 
     fn caller(h: &H, who: &str) -> Caller {
-        h.caller(who)
-            .expect("caller")
-            .on(ConnectionId(1))
-            .at(Version::V0_3)
+        h.caller(who).expect("caller").on(ConnectionId(1))
     }
 
     fn call(h: &mut H, who: &str, method: &str, params: &Value) -> Response {
         let c = caller(h, who);
-        h.call_at(&c, Version::V0_3, method, params)
+        h.call(&c, method, params)
     }
 
     /// Executes `params` as `who` the way the transport does and returns the reply
@@ -100,7 +96,7 @@ mod tests {
         use swarm_kernel_testkit::harness::NoTokens;
         let c = caller(h, who);
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(c.clone());
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         else {

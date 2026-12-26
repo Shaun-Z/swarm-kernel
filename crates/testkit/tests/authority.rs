@@ -134,38 +134,11 @@ fn existing_swarms_read_native_off_revision_zero() {
 }
 
 #[test]
-fn lower_sessions_get_bare_forbidden_on_kernel_swarms_and_no_0_3_methods() {
-    let f = with(fixture(), "authority", kernel(1));
-    run(
-        json!({"fixture": f, "steps": [
-            {"name": "policy_get", "version": "0.2", "method": "policy.get", "params": {"swarm_id": SWARM}},
-            {"name": "list", "version": "0.1", "method": "message.list", "params": {"swarm_id": SWARM}},
-            {"name": "send", "version": "0.2", "caller": "driver_a", "method": "message.send", "params": {
-                "swarm_id": SWARM, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
-                "to": "bob", "thread_id": "t1", "summary": "s", "body": "b", "idempotency_key": "k1"}},
-            {"name": "lease", "version": "0.2", "caller": "driver_a", "method": "driver.lease", "params": {}},
-            {"name": "mode_get_0_2", "connection": "c", "version": "0.2", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
-            {"name": "policy_get_0_3", "method": "policy.get", "params": {"swarm_id": SWARM}}
-        ]}),
-        json!({"step_expectations": [
-            {"name": "policy_get", "error_code": "forbidden", "error_data_absent": true},
-            {"name": "list", "error_code": "forbidden", "error_data_absent": true},
-            {"name": "send", "error_code": "forbidden", "error_data_absent": true},
-            {"name": "lease", "result": {"leases": []}},
-            {"name": "mode_get_0_2", "error_code": "protocol_error", "closed": true},
-            {"name": "policy_get_0_3", "result_fields": {"revision": 1}}
-        ]}),
-    );
-}
-
-#[test]
-fn registration_refs_are_0_3_only_and_a_natural_key_hit_keeps_them() {
+fn a_natural_key_hit_keeps_the_registration_refs() {
     let refs = json!({"project_ref": "proj-a", "workspace_ref": "ws-1", "team_title": "Team"});
     let other = json!({"project_ref": "proj-b", "workspace_ref": "ws-2", "team_title": "Other"});
     run(
         json!({"fixture": fixture(), "steps": [
-            {"name": "low", "version": "0.2", "method": "paseo.swarm.register", "params": {
-                "locator": "/p", "team_id": "team-x", "operation_id": "r0", "registration": refs}},
             {"name": "reg", "method": "paseo.swarm.register", "params": {
                 "locator": "/p", "team_id": "team-x", "operation_id": "r1", "registration": refs}},
             {"name": "hit", "method": "paseo.swarm.register", "params": {
@@ -175,7 +148,6 @@ fn registration_refs_are_0_3_only_and_a_natural_key_hit_keeps_them() {
             {"name": "list", "method": "swarm.list", "params": {"team_id": "team-x"}}
         ]}),
         json!({"step_expectations": [
-            {"name": "low", "error_code": "protocol_error"},
             {"name": "reg", "result_fields": {"created": true}},
             {"name": "hit", "result_fields": {"created": false}},
             {"name": "plain", "result_fields": {"created": true}}
@@ -592,28 +564,26 @@ fn a_superseded_attachments_lease_is_refused_after_a_restart() {
 }
 
 #[test]
-fn managed_native_refuses_driver_work_at_every_version() {
+fn managed_native_refuses_driver_work() {
     let f = with(
         fixture(),
         "authority",
         json!({SWARM: {"authority": "native", "native_mode": "shadow", "mode_revision": 2}}),
     );
-    let send = |name: &str, version: &str| {
-        json!({"name": name, "version": version, "caller": "driver_a", "method": "message.send", "params": {
+    let send = |name: &str| {
+        json!({"name": name, "caller": "driver_a", "method": "message.send", "params": {
             "swarm_id": SWARM, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
             "to": "bob", "thread_id": "t1", "summary": "s", "body": "b", "idempotency_key": format!("k-{name}")}})
     };
     run(
         json!({"fixture": f, "steps": [
-            send("low", "0.2"),
-            send("high", "0.3"),
+            send("high"),
             {"name": "lease", "caller": "driver_a", "method": "driver.lease", "params": {}},
-            {"name": "op_read", "version": "0.2", "method": "message.list", "params": {"swarm_id": SWARM}},
+            {"name": "op_read", "method": "message.list", "params": {"swarm_id": SWARM}},
             {"name": "op_policy", "method": "policy.get", "params": {"swarm_id": SWARM}},
             attach("attach", "w", 1, 2)
         ]}),
         json!({"step_expectations": [
-            {"name": "low", "error_code": "forbidden", "error_data_absent": true},
             {"name": "high", "error_code": "conflict", "error_reason": "not_kernel_primary"},
             {"name": "lease", "result": {"leases": []}},
             {"name": "op_read", "result_has": ["messages"]},
@@ -630,14 +600,12 @@ fn missing_or_unreadable_authority_fails_closed() {
         run(
             json!({"fixture": f, "steps": [
                 {"name": "get", "method": "policy.get", "params": {"swarm_id": SWARM}},
-                {"name": "low", "version": "0.2", "method": "policy.get", "params": {"swarm_id": SWARM}},
                 {"name": "mode", "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}},
                 {"name": "list", "method": "swarm.list", "params": {}},
                 {"name": "lease", "caller": "driver_a", "method": "driver.lease", "params": {}}
             ]}),
             json!({"step_expectations": [
                 {"name": "get", "error_code": "corrupt_store"},
-                {"name": "low", "error_code": "corrupt_store"},
                 {"name": "mode", "error_code": "corrupt_store"},
                 {"name": "list", "error_code": "corrupt_store"},
                 {"name": "lease", "result": {"leases": []}}
@@ -707,35 +675,24 @@ fn send_on(name: &str, conn: Option<&str>) -> Value {
     }
 }
 
-/// SPEC §14.1 (Lead ruling #1647 R2): the service tags each event with the lowest
-/// negotiated version that may receive it, from the authority of the Swarm it is
-/// about: 0.1 for a `native` Swarm, 0.3 for a `kernel` Swarm. (The transport
-/// filters on the tag alone; see `swarm-kernel-transport` `receives`.)
+/// The events of one `message.send` (SPEC §9, §15.9).
 #[test]
-fn events_are_tagged_by_the_swarms_authority() {
-    run(
-        json!({"fixture": fixture(), "steps": [send_on("native", None)]}),
-        json!({"step_expectations": [{"name": "native",
-            "event_versions": ["message.state 0.1", "delivery.available 0.1", "inbox.available"]}]}),
-    );
+fn a_message_raises_its_events_in_order() {
     run(
         json!({"fixture": with(fixture(), "authority", kernel(1)), "steps": [
             attach("a", "w", 1, 1),
             send_on("kernel", Some("w"))
         ]}),
         json!({"step_expectations": [{"name": "kernel",
-            "event_versions": ["message.state 0.3", "delivery.available 0.3", "inbox.available"]}]}),
+            "events": ["message.state", "delivery.available", "inbox.available"]}]}),
     );
 }
 
-/// `delivery.available` stays paced per driver (one per interval); a hint that
-/// covers work in a `native` Swarm reaches every version (tag 0.1), one that covers
-/// only `kernel` work reaches 0.3 connections only. Here `driver_a` serves the
-/// `kernel` Swarm and a `native` one (OTHER), where binding a session raises a
-/// native hint. `inbox.available` has its own pace, one per interval and member: the
+/// `delivery.available` stays paced per driver (one per interval), over all its Swarms: here
+/// `driver_a` serves the `kernel` Swarm and binds a session in OTHER. `inbox.available` has its own pace, one per interval and member: the
 /// message of `k2` is announced with that of `k3`.
 #[test]
-fn delivery_available_tags_follow_the_pending_work() {
+fn delivery_available_is_paced_per_driver() {
     let mut f = with(fixture(), "authority", kernel(1));
     f["principals"]["operator"]["scopes"] = json!([SWARM, OTHER]);
     f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
@@ -758,14 +715,14 @@ fn delivery_available_tags_follow_the_pending_work() {
                 "method": "message.send", "params": send_on("k4", None)["params"]}
         ]}),
         json!({"step_expectations": [
-            {"name": "k1", "event_versions":
-                ["message.state 0.3", "delivery.available 0.3", "inbox.available"]},
-            {"name": "k2", "event_versions": ["message.state 0.3"]},
-            {"name": "k3", "event_versions":
-                ["message.state 0.3", "delivery.available 0.3", "inbox.available"]},
-            {"name": "bind", "event_versions": []},
-            {"name": "k4", "event_versions":
-                ["message.state 0.3", "delivery.available 0.1", "inbox.available"]}
+            {"name": "k1", "events":
+                ["message.state", "delivery.available", "inbox.available"]},
+            {"name": "k2", "events": ["message.state"]},
+            {"name": "k3", "events":
+                ["message.state", "delivery.available", "inbox.available"]},
+            {"name": "bind", "events": []},
+            {"name": "k4", "events":
+                ["message.state", "delivery.available", "inbox.available"]}
         ]}),
     );
 }
@@ -793,8 +750,8 @@ fn only_a_current_idle_occupancy_entry_raises_a_delivery_hint() {
             lease.clone()
         ]}),
         json!({"step_expectations": [
-            {"name": "stale", "event_versions": []},
-            {"name": "current", "event_versions": ["delivery.available 0.3"]},
+            {"name": "stale", "events": []},
+            {"name": "current", "events": ["delivery.available"]},
             {"name": "lease", "leases": [DLV]}
         ]}),
     );
@@ -807,8 +764,8 @@ fn only_a_current_idle_occupancy_entry_raises_a_delivery_hint() {
             lease
         ]}),
         json!({"step_expectations": [
-            {"name": "stale", "event_versions": []},
-            {"name": "stale_again", "event_versions": []},
+            {"name": "stale", "events": []},
+            {"name": "stale_again", "events": []},
             {"name": "lease", "leases": [DLV]}
         ]}),
     );

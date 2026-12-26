@@ -17,7 +17,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore as _, StoreError, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{Shown, ShownCredential, SqliteStore, points};
@@ -276,7 +275,7 @@ mod tests {
         let id = who(if name == "driver_a" { DRV_A } else { DRV_B });
         let stored = h.service.store().principal(&id).expect("read");
         c.credential_epoch = Some(stored.expect("row").epoch);
-        let r = h.call_at(&c, Version::V0_3, method, p);
+        let r = h.call(&c, method, p);
         serde_json::from_slice(&r.raw).expect("answer")
     }
 
@@ -467,9 +466,8 @@ mod tests {
             });
             let mut c = Caller::session(id(1), swarm()).on(ConnectionId(7));
             c.credential_epoch = Some(1);
-            let r = h.call_at(
+            let r = h.call(
                 &c,
-                Version::V0_3,
                 "message.send",
                 &json!({"to": "alice", "thread_id": "t", "summary": "s", "body": "b",
                     "idempotency_key": "k"}),

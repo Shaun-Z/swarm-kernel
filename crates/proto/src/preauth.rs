@@ -178,14 +178,10 @@ impl PreAuth {
                 .collect();
             return close(Some(id), &KernelError::UnsupportedVersion { supported });
         };
-        let capabilities = negotiate_capabilities(hello.role, version, &hello.capabilities);
+        let capabilities = negotiate_capabilities(hello.role, &hello.capabilities);
         // Observers belong to the extension (SPEC §15.12). The refusal comes before any
-        // token, so it says nothing about one. In 0.1 the role is reserved (SPEC §5) and
-        // its `auth` is refused.
-        if hello.role == ClientRole::Observer
-            && version >= Version::V0_2
-            && !serves_extension(&capabilities)
-        {
+        // token, so it says nothing about one.
+        if hello.role == ClientRole::Observer && !serves_extension(&capabilities) {
             return close(Some(id), &KernelError::Forbidden);
         }
         let mut nonce = [0u8; 32];
@@ -239,15 +235,9 @@ impl PreAuth {
         let expected = match role {
             ClientRole::Operator => PrincipalKind::Operator,
             ClientRole::Driver => PrincipalKind::Driver,
-            // Reserved in a 0.1 session (SPEC §5).
-            ClientRole::Observer if version >= Version::V0_2 => PrincipalKind::Observer,
-            // A session credential (SPEC §15.3), served from 0.3 until H1-7
-            // negotiates 0.4 (Lead #330 Q1).
-            ClientRole::Session if version >= Version::V0_3 => PrincipalKind::Session,
-            // Reserved (SPEC §5).
-            ClientRole::Session | ClientRole::Observer => {
-                return close(Some(id), &KernelError::Unauthenticated);
-            }
+            ClientRole::Observer => PrincipalKind::Observer,
+            // A session credential (SPEC §15.3).
+            ClientRole::Session => PrincipalKind::Session,
         };
         let Some(result) = tokens
             .verify(token)
@@ -309,7 +299,7 @@ mod tests {
     }
 
     fn kernel() -> PreAuth {
-        kernel_of(vec![Version::V0_1])
+        kernel_of(vec![Version::V0_4])
     }
 
     fn kernel_of(versions: Vec<Version>) -> PreAuth {
@@ -328,7 +318,7 @@ mod tests {
     }
 
     fn hello(role: &str) -> Value {
-        json!({"id":1,"method":"hello","params":{"versions":["0.1"],"role":role,"capabilities":["ack"],"client_nonce":"ERERERERERERERERERERERERERERERERERERERERERE"}})
+        json!({"id":1,"method":"hello","params":{"versions":["0.4"],"role":role,"capabilities":["ack"],"client_nonce":"ERERERERERERERERERERERERERERERERERERERERERE"}})
     }
 
     fn error_code(step: &PreAuthStep) -> Option<String> {
@@ -383,7 +373,7 @@ mod tests {
             Some("protocol_error")
         );
         let mut old = hello("driver");
-        old["params"]["versions"] = json!(["0.0"]);
+        old["params"]["versions"] = json!(["0.0", "0.1", "0.2", "0.3"]);
         assert_eq!(
             error_code(&send(&mut kernel(), old)).as_deref(),
             Some("unsupported_version")
@@ -439,45 +429,42 @@ mod tests {
     }
 
     /// SPEC §15.1, §15.12: who gets the echo, and that an observer needs it. It is refused
-    /// before `auth`, so the answer says nothing about a token. In 0.1 the role is reserved.
+    /// before `auth`, so the answer says nothing about a token.
     #[test]
     fn the_extension_echo_and_the_observer() {
-        for version in ["0.1", "0.2", "0.3"] {
-            for role in ["operator", "driver", "observer", "session"] {
-                for asked in [true, false] {
-                    let case = format!("{role} {version} asked {asked}");
-                    let mut k = kernel_of(vec![Version::V0_1, Version::V0_2, Version::V0_3]);
-                    let mut h = hello(role);
-                    h["params"]["versions"] = json!([version]);
-                    h["params"]["capabilities"] = match asked {
-                        true => json!(["ext.paseo"]),
-                        false => json!([]),
-                    };
-                    let step = send(&mut k, h);
-                    let given = asked && version == "0.3" && role != "session";
-                    if role == "observer" && version != "0.1" && !given {
-                        assert_eq!(error_code(&step).as_deref(), Some("forbidden"), "{case}");
-                        // Closed: a token that follows is not looked at.
-                        for token in ["MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM", "x"] {
-                            let auth = json!({"id":2,"method":"auth","params":{"token":token}});
-                            assert_eq!(
-                                send(&mut k, auth),
-                                PreAuthStep::Close { reply: None },
-                                "{case}"
-                            );
-                        }
-                        continue;
+        for role in ["operator", "driver", "observer", "session"] {
+            for asked in [true, false] {
+                let case = format!("{role} asked {asked}");
+                let mut k = kernel();
+                let mut h = hello(role);
+                h["params"]["capabilities"] = match asked {
+                    true => json!(["ext.paseo"]),
+                    false => json!([]),
+                };
+                let step = send(&mut k, h);
+                let given = asked && role != "session";
+                if role == "observer" && !given {
+                    assert_eq!(error_code(&step).as_deref(), Some("forbidden"), "{case}");
+                    // Closed: a token that follows is not looked at.
+                    for token in ["MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM", "x"] {
+                        let auth = json!({"id":2,"method":"auth","params":{"token":token}});
+                        assert_eq!(
+                            send(&mut k, auth),
+                            PreAuthStep::Close { reply: None },
+                            "{case}"
+                        );
                     }
-                    let PreAuthStep::Continue { reply } = step else {
-                        panic!("{case}: {step:?}")
-                    };
-                    let reply: Value = serde_json::from_slice(&reply).unwrap();
-                    let echoed = &reply["result"]["capabilities"];
-                    let echo = echoed
-                        .as_array()
-                        .is_some_and(|c| c.contains(&json!("ext.paseo")));
-                    assert_eq!(echo, given, "{case}: {reply}");
+                    continue;
                 }
+                let PreAuthStep::Continue { reply } = step else {
+                    panic!("{case}: {step:?}")
+                };
+                let reply: Value = serde_json::from_slice(&reply).unwrap();
+                let echoed = &reply["result"]["capabilities"];
+                let echo = echoed
+                    .as_array()
+                    .is_some_and(|c| c.contains(&json!("ext.paseo")));
+                assert_eq!(echo, given, "{case}: {reply}");
             }
         }
     }
@@ -485,7 +472,7 @@ mod tests {
     #[test]
     fn rejects_out_of_range_max_frame() {
         let mut cfg = KernelHello {
-            versions: vec![Version::V0_1],
+            versions: vec![Version::V0_4],
             instance: KernelInstanceId::from_u128(1),
             node: NodeId::from_u128(1),
             max_frame: 16_383,

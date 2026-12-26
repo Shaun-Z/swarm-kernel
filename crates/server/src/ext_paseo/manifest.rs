@@ -129,9 +129,7 @@ impl<S: Store> Service<S> {
             (n, Some(uint(n)?))
         };
         let now = self.now();
-        let as_of = self
-            .as_of_for(caller, &swarm, now)?
-            .ok_or(KernelError::Internal)?;
+        let as_of = self.as_of_for(caller, &swarm, now)?;
         let mut result = SwarmModeManifestResult {
             transition_id: Str(id),
             to: Str(detail.record.to),

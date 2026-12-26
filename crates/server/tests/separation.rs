@@ -9,23 +9,21 @@ mod tests {
 
     use swarm_kernel_core::ids::{ObserverId, SwarmId};
     use swarm_kernel_proto::envelope::Method;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::Caller;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::NoTokens;
 
-    /// An observer in a 0.3 session gets `forbidden` for every method of SPEC §14 (every
-    /// method since 0.3 but its own two submissions), and its connection stays open.
+    /// An observer gets `forbidden` for every method but its own two submissions, and its connection stays open.
     #[test]
     fn an_observer_is_forbidden_every_kernel_primary_method() {
         let swarm = SwarmId::from_u128(1);
         let caller = Caller::observer(ObserverId::from_u128(2), [swarm]).with_extension(true);
-        let mut conn = Connection::authenticated_at(caller, Version::V0_3);
+        let mut conn = Connection::authenticated(caller);
         let r = SeededRandom::new(1);
         let mut swept = 0u32;
         for (id, m) in (1u64..).zip(Method::ALL) {
-            if m.since() != Version::V0_3 || m.is_submission() {
+            if m.is_submission() || matches!(m, Method::Hello | Method::Auth) {
                 continue;
             }
             swept = swept.saturating_add(1);

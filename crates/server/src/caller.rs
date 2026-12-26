@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use swarm_kernel_core::ids::{CredentialId, DriverId, MemberId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::ext_paseo::serves_extension;
-use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
+use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind};
 use swarm_kernel_proto::preauth::Authenticated;
 
 /// Who is calling, as established by `auth` (SPEC §5).
@@ -19,9 +19,9 @@ pub struct Caller {
     pub idempotent_deliver: bool,
     /// The driver declared the accepted `lifecycle` capability (SPEC §5, §14.7).
     pub lifecycle: bool,
-    /// The driver declared `idempotent_lifecycle`, accepted from 0.3 (SPEC §14.7).
+    /// The driver declared `idempotent_lifecycle`, accepted (SPEC §14.7).
     pub idempotent_lifecycle: bool,
-    /// The caller declared `availability`, accepted from 0.3 for drivers and operators
+    /// The caller declared `availability`, accepted for drivers and operators
     /// (SPEC §14.15).
     pub availability: bool,
     /// The connection asked for the migration extension and the kernel serves it (SPEC
@@ -30,9 +30,6 @@ pub struct Caller {
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
-    /// The session's negotiated protocol version (0.2 for in-process callers unless
-    /// set): 0.3 rules apply only from 0.3 (SPEC §14.1).
-    pub version: Version,
     /// The transport connection the request arrived on. A Driver attachment belongs
     /// to one connection (SPEC §14.2); `None` (in-process callers) is never attached.
     pub connection: Option<ConnectionId>,
@@ -56,7 +53,6 @@ impl Caller {
             availability: false,
             extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
             member: None,
         }
@@ -76,7 +72,6 @@ impl Caller {
             availability: false,
             extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
             member: None,
         }
@@ -92,7 +87,6 @@ impl Caller {
             availability: false,
             extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
             member: None,
         }
@@ -109,7 +103,6 @@ impl Caller {
             availability: false,
             extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
             member: None,
         }
@@ -155,16 +148,9 @@ impl Caller {
         }
         .map(|caller| {
             caller
-                .at(auth.version)
                 .with_availability(has(AVAILABILITY))
                 .with_extension(serves_extension(&auth.capabilities))
         })
-    }
-
-    /// The same caller in a session negotiated at `version`.
-    pub fn at(mut self, version: Version) -> Self {
-        self.version = version;
-        self
     }
 
     /// The same driver with the lifecycle capabilities it declared and the kernel

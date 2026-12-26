@@ -6,7 +6,6 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::{DeliveryId, IntentId, ProposalId, SessionId, SwarmId};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::{Caller, Event};
@@ -45,12 +44,12 @@ mod tests {
 
     fn operator<S: FixtureStore>(h: &Harness<S>) -> Caller {
         let caller = h.caller("operator").unwrap();
-        caller.on(ConnectionId(1)).at(Version::V0_3)
+        caller.on(ConnectionId(1))
     }
 
     /// One request as `operator` in a 0.3 session of its own.
     fn call<S: FixtureStore>(h: &mut Harness<S>, name: &str, params: &Value) -> Answer {
-        let mut conn = Connection::authenticated_at(operator(h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(h));
         call_on(h, &mut conn, name, params)
     }
 
@@ -256,15 +255,15 @@ mod tests {
         assert!(report.bytes <= MIN_FRAME);
         let window = &report.body["result"]["window"]["window_id"];
         let observer = h.caller("observer").unwrap();
-        let observer = observer.on(ConnectionId(2)).at(Version::V0_3);
-        let mut conn = Connection::authenticated_at(observer.clone(), Version::V0_3);
+        let observer = observer.on(ConnectionId(2));
+        let mut conn = Connection::authenticated(observer.clone());
         for i in 0..GAPS {
             let gap = json!({"window_id": window, "gap_id": format!("gap-{i}"),
                 "reason": "baseline_missing", "count": 1, "from": NOW - 1, "to": NOW});
             let noted = call_by(&mut h, &mut conn, &observer, 1, "paseo.shadow.gap", &gap);
             assert!(noted.code().is_none(), "{}", noted.body);
         }
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let report = call_on(&mut h, &mut conn, "paseo.shadow.report", &swarm);
         assert_eq!(report.code(), Some("internal"));
         assert!(
@@ -366,18 +365,18 @@ mod tests {
             call_by(h, conn, &caller, id, "lineage.get", &swarm)
         };
         let mut h = authority_harness::<S>(&f).unwrap();
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let whole = lineage(&mut h, &mut conn);
         assert!(whole.bytes > MIN_FRAME, "{} bytes", whole.bytes);
 
         let mut h = at_frame(h, whole.bytes);
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let exact = lineage(&mut h, &mut conn);
         assert!(exact.code().is_none(), "{}", exact.body);
         assert_eq!(exact.bytes, whole.bytes);
 
         let mut h = at_frame(h, whole.bytes.saturating_sub(1));
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let over = lineage(&mut h, &mut conn);
         assert_eq!(over.code(), Some("internal"), "one byte too many");
         let next = call_on(&mut h, &mut conn, "paseo.swarm.mode.get", &swarm);
@@ -433,7 +432,7 @@ mod tests {
             }
         };
 
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let first = call_on(&mut h, &mut conn, method, params);
         refused(&first, method);
         let expired = |e: &Event| matches!(e, Event::MessageState { .. });
@@ -522,7 +521,7 @@ mod tests {
                 "request": {"method": method, "params": second}}),
         );
         let mut h = authority_harness::<S>(&f).unwrap();
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let lookup = |h: &mut Harness<S>, conn: &mut Connection, params: &Value| {
             let of = json!({"method": method, "operation_id": params["operation_id"]});
             call_on(h, conn, "operation.lookup", &of)

@@ -26,7 +26,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuthorityStore, ControlStore, NoFaults, PrincipalRef, PrincipalStore, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::{Config, OfflineRequest, Service};
     use swarm_kernel_store::{DB_FILE, SqliteStore};
@@ -159,9 +158,9 @@ mod tests {
         method: &str,
         params: Value,
     ) -> Result<Value, KernelError> {
-        let caller = h.caller("operator").unwrap().at(Version::V0_3);
+        let caller = h.caller("operator").unwrap();
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(caller.clone());
         let step = conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { id, method, params } = step else {
             panic!("not a request of 0.3");

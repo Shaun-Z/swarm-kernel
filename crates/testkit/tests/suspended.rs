@@ -16,7 +16,6 @@ mod tests {
         PrincipalStore as _, StoreError, WallMs,
     };
     use swarm_kernel_proto::envelope::Method;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, temp_store_dir};
@@ -259,7 +258,7 @@ mod tests {
             if !matches!(self.h.service.credential_current(c), Ok(true)) {
                 return Err("unauthenticated".to_owned());
             }
-            let r = self.h.call_at(c, Version::V0_3, m, p);
+            let r = self.h.call(c, m, p);
             if let Some(ok) = r.ok() {
                 return Ok(ok.clone());
             }
@@ -664,7 +663,7 @@ mod tests {
             let c = h.caller(who).expect("caller").on(ConnectionId(1));
             let p = json!({"swarm_id": SWARM, "member_id": "bob",
                 "binding": {"kind": "paseo", "agent_id": handle}, "operation_id": handle});
-            let r = h.call_at(&c, Version::V0_1, "session.bind", &p);
+            let r = h.call(&c, "session.bind", &p);
             assert_eq!(
                 r.code(),
                 None,

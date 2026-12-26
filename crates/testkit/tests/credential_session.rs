@@ -14,7 +14,7 @@ mod tests {
     use swarm_kernel_core::ids::CredentialId;
     use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, WallMs};
     use swarm_kernel_proto::b64;
-    use swarm_kernel_proto::handshake::{AuthResult, ClientRole, PrincipalKind, Version};
+    use swarm_kernel_proto::handshake::{AuthResult, ClientRole, PrincipalKind};
     use swarm_kernel_proto::preauth::{Authenticated, TokenVerifier};
     use swarm_kernel_proto::text::Str;
     use swarm_kernel_server::auth::{PrincipalVerifier, revoke_principal};
@@ -75,7 +75,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).expect("caller").on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     /// Issues alice's `n`th credential as `issuer`: its ID and token.
@@ -93,7 +93,7 @@ mod tests {
 
     /// The caller the transport builds for the credential at epoch 1.
     fn session_caller(id: CredentialId) -> Caller {
-        let mut c = Caller::session(id, SWARM.parse().expect("swarm")).at(Version::V0_3);
+        let mut c = Caller::session(id, SWARM.parse().expect("swarm"));
         c.credential_epoch = Some(1);
         c
     }
@@ -286,7 +286,7 @@ mod tests {
     fn authenticated(role: ClientRole, auth: AuthResult) -> Authenticated {
         Authenticated {
             role,
-            version: Version::V0_3,
+            version: swarm_kernel_proto::SUPPORTED_VERSIONS[0],
             auth,
             capabilities: Vec::new(),
             max_frame: 1_048_576,

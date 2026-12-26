@@ -75,9 +75,9 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// The closed `data.reason` values of protocol 0.3 (SPEC §14.13, `error.json`
+/// The closed `data.reason` values of the protocol (SPEC §14.13, `error.json`
 /// `forbidden_data`, `conflict_data`, `invalid_params_data`). Each belongs to exactly
-/// one code. Sessions below 0.3 receive the code without `data` (SPEC §14.1).
+/// one code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reason {
     ApprovalRequired,
@@ -306,7 +306,7 @@ impl fmt::Display for Reason {
 pub enum KernelError {
     #[error("protocol violation: {0}")]
     Protocol(&'static str),
-    #[error("no common protocol version")]
+    #[error("protocol {} required", supported.join(" or "))]
     UnsupportedVersion { supported: Vec<String> },
     #[error("authentication failed")]
     Unauthenticated,

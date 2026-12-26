@@ -14,7 +14,6 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
@@ -45,7 +44,7 @@ mod tests {
     fn call(h: &mut Harness<SqliteStore>, who: &str, method: &str, p: &Value) -> Value {
         let on = ConnectionId(if who == "driver" { 1 } else { 2 });
         let c = h.caller(who).unwrap().on(on);
-        let r: Response = h.call_at(&c, Version::V0_3, method, p);
+        let r: Response = h.call(&c, method, p);
         let reply: Value = serde_json::from_slice(&r.raw).unwrap();
         assert!(reply.get("error").is_none(), "{method}: {reply}");
         reply["result"].clone()

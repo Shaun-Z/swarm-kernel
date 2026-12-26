@@ -24,7 +24,7 @@ mod tests {
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::{PrincipalKind, Version};
+    use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::auth::{create_principal, rotate_principal};
     use swarm_kernel_server::caller::ConnectionId;
@@ -192,8 +192,8 @@ mod tests {
 
         fn begin(&mut self, authority: &str) {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1)).at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let caller = caller.on(ConnectionId(1));
+            let mut conn = Connection::authenticated(caller.clone());
             let payload =
                 json!({"id": 1, "method": "paseo.swarm.mode.begin", "params": begin(authority)});
             let Step::Execute { id, method, params } = conn.on_payload(
@@ -339,7 +339,6 @@ mod tests {
         let owner: OperatorId = OP.parse().unwrap();
         let who = Caller::operator(owner, [])
             .on(ConnectionId(1))
-            .at(Version::V0_3)
             .with_extension(true);
         let mut begun = begin("native");
         begun["last_native_seq"] = json!(41);
@@ -613,9 +612,7 @@ mod tests {
         let mut k = Kit::<S>::new("native");
         let (a, b, c) = (k.operator(), k.operator(), k.operator());
         let reg = |k: &mut Kit<S>, op: OperatorId, id: &str| {
-            let caller = Caller::operator(op, [])
-                .at(Version::V0_3)
-                .with_extension(true);
+            let caller = Caller::operator(op, []).with_extension(true);
             let params = json!({"locator": "loc", "team_id": "team", "operation_id": id});
             let r = k.h.call(&caller, "paseo.swarm.register", &params);
             r.ok().cloned().ok_or(r.code())
@@ -718,7 +715,7 @@ mod tests {
         };
         assert!(k.adopt(op, &swarm()).unwrap().adopted);
         k.h = k.h.restart().unwrap();
-        let on = |c: Caller, n: u64| c.on(ConnectionId(n)).at(Version::V0_3);
+        let on = |c: Caller, n: u64| c.on(ConnectionId(n));
         let operator = on(Caller::operator(op, []), 1).with_extension(true);
         let driver = on(
             Caller::driver(drv, [], false).with_lifecycle(true, false),
@@ -849,9 +846,7 @@ mod tests {
     /// (SPEC §14.2); without it `paseo.swarm.mode.get` refuses instead of leaving it out.
     fn a_managed_native_swarm_without_its_hand_back_is_damaged<S: FixtureStore>() {
         let mut k = Kit::<S>::new("native");
-        let operator = Caller::operator(OP.parse().unwrap(), [])
-            .at(Version::V0_3)
-            .with_extension(true);
+        let operator = Caller::operator(OP.parse().unwrap(), []).with_extension(true);
         let get = json!({"swarm_id": SWARM});
         let refused = k.ask(&operator, "paseo.swarm.mode.get", &get).unwrap_err();
         assert_eq!(refused["code"], "corrupt_store");
@@ -885,9 +880,7 @@ mod tests {
         let mut k = Kit::<MemoryStore>::new("kernel");
         let a = k.operator();
         let params = json!({"locator": "loc", "team_id": "team", "operation_id": "r"});
-        let caller = Caller::operator(a, [])
-            .at(Version::V0_3)
-            .with_extension(true);
+        let caller = Caller::operator(a, []).with_extension(true);
         let made = k.h.call(&caller, "paseo.swarm.register", &params);
         let other: SwarmId = made.ok().unwrap()["swarm_id"]
             .as_str()
@@ -921,7 +914,7 @@ mod tests {
 
         /// The result or the error of one request.
         fn ask(&mut self, caller: &Caller, name: &str, params: &Value) -> Result<Value, Value> {
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": name, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)

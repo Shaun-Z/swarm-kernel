@@ -16,7 +16,6 @@ mod tests {
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::canonical;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -1580,13 +1579,9 @@ mod tests {
         name: &str,
         params: &Value,
     ) -> Vec<u8> {
-        let caller = h
-            .caller(label)
-            .unwrap()
-            .on(ConnectionId(connection))
-            .at(Version::V0_3);
+        let caller = h.caller(label).unwrap().on(ConnectionId(connection));
         let payload = json!({"id": 1, "method": name, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(caller.clone());
         match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
                 let digest = conn.request_digest(id);

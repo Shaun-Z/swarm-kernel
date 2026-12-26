@@ -1,4 +1,4 @@
-//! Shadow comparison methods (protocol 0.2, SPEC §13): windows (operator),
+//! Shadow comparison methods (SPEC §13): windows (operator),
 //! submissions (observer), reports (operator), and the timer passes for missing
 //! stages and retention. Shadow writes never touch delivery state.
 

@@ -17,7 +17,6 @@ mod tests {
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{DriverId, NodeId};
     use swarm_kernel_core::traits::{FaultInjector, OutboxStore, PrincipalRef, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::{Config, Event, Service};
     use swarm_kernel_store::{SqliteStore, points};
@@ -166,9 +165,8 @@ mod tests {
             json!([])
         };
         let mut h = build(&grants);
-        let a = h.call_at(
+        let a = h.call(
             &driver(&h),
-            Version::V0_3,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
                 "binding_kinds": ["paseo"], "operation_id": "a"}),
@@ -199,7 +197,7 @@ mod tests {
                 }
             });
         }
-        let r = h.call_at(&caller, Version::V0_3, case.method, &case.params);
+        let r = h.call(&caller, case.method, &case.params);
         if when == When::Between {
             let handle = done.lock().expect("lock").take().expect("the write ran");
             assert_eq!(handle.join().expect("thread"), Ok(()));
@@ -265,7 +263,7 @@ mod tests {
         let mut h = between;
         let caller = driver(&h);
         if case.method != "member.approve" && case.params.get("swarm_id").is_some() {
-            let again = h.call_at(&caller, Version::V0_3, case.method, &case.params);
+            let again = h.call(&caller, case.method, &case.params);
             assert_eq!(error(&again)["code"].as_str(), Some(code), "{again:?}");
         }
         let (_, unrelated) = run(case, DRV_C, When::Between);
@@ -296,9 +294,8 @@ mod tests {
     /// A session principal with a new credential of `sess`.
     fn session(h: &mut H, sess: &str) -> Caller {
         let d = driver(h);
-        let r = h.call_at(
+        let r = h.call(
             &d,
-            Version::V0_3,
             "session.credential.issue",
             &json!({"swarm_id": SWARM, "session": {"session_id": sess, "epoch": 1}}),
         );
@@ -350,12 +347,7 @@ mod tests {
     fn an_approval_rests_on_the_ancestors() {
         let mut h = build(&json!([]));
         let operator = h.caller("operator").expect("operator");
-        let list = h.call_at(
-            &operator,
-            Version::V0_3,
-            "member.proposals",
-            &json!({"swarm_id": SWARM}),
-        );
+        let list = h.call(&operator, "member.proposals", &json!({"swarm_id": SWARM}));
         let digest = ok(&list)["proposals"][0]["proposal_digest"].clone();
         let c = Case {
             point: points::LIFECYCLE,
@@ -387,7 +379,7 @@ mod tests {
             point: points::APPLY,
             prepare: |h| {
                 let d = driver(h);
-                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                ok(&h.call(&d, "message.send", &send(Some(KID))));
                 d
             },
             method: "driver.lease",
@@ -406,7 +398,7 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].lease_epoch, 0);
         let d = driver(&between);
-        let next = between.call_at(&d, Version::V0_3, c.method, &c.params);
+        let next = between.call(&d, c.method, &c.params);
         assert_eq!(ok(&next)["leases"], json!([]));
         assert_eq!(stored(&before), stored(&between));
         let (_, unrelated) = run(&c, DRV_C, When::Between);
@@ -421,7 +413,7 @@ mod tests {
             point: points::APPLY,
             prepare: |h| {
                 let d = driver(h);
-                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                ok(&h.call(&d, "message.send", &send(Some(KID))));
                 session(h, ALICE)
             },
             method: "message.ack",
@@ -452,7 +444,7 @@ mod tests {
             point: points::APPLY,
             prepare: |h| {
                 let d = driver(h);
-                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                ok(&h.call(&d, "message.send", &send(Some(KID))));
                 session(h, ALICE)
             },
             method: "message.inbox",
@@ -486,7 +478,7 @@ mod tests {
             point: points::APPLY,
             prepare: |h| {
                 let d = driver(h);
-                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                ok(&h.call(&d, "message.send", &send(Some(KID))));
                 // The hint of the admission itself is out of the way.
                 h.clock
                     .advance(h.service.config().available_interval_ms.saturating_add(1));

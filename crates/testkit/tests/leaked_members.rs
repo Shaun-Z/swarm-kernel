@@ -15,7 +15,6 @@ mod tests {
         DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
     };
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
@@ -152,7 +151,7 @@ mod tests {
 
         fn ask(&mut self, who: &str, m: &str, p: &Value) -> Result<Map<String, Value>, String> {
             let c = self.caller(who);
-            let r = self.h.call_at(&c, Version::V0_3, m, p);
+            let r = self.h.call(&c, m, p);
             r.ok()
                 .cloned()
                 .ok_or_else(|| String::from_utf8_lossy(&r.raw).into_owned())

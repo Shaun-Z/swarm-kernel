@@ -234,7 +234,6 @@ mod tests {
 
     use super::*;
     use crate::envelope::Method;
-    use crate::handshake::Version;
 
     /// `ext-paseo.json` names the same methods with the same roles, and what each replaces.
     #[test]
@@ -248,7 +247,6 @@ mod tests {
             let method = Method::Extension(m);
             assert_eq!(Method::parse(m.as_str()), Some(method));
             assert!(method.is_extension() && Method::ALL.contains(&method));
-            assert_eq!(method.since(), Version::V0_3);
             for role in [
                 ClientRole::Operator,
                 ClientRole::Driver,

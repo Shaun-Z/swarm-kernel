@@ -21,7 +21,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuthorityStore, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::Harness;
@@ -264,12 +263,7 @@ mod tests {
         );
 
         let c = h.caller("next").unwrap();
-        let mode = h.call_at(
-            &c,
-            Version::V0_3,
-            "paseo.swarm.mode.get",
-            &json!({"swarm_id": SWARM}),
-        );
+        let mode = h.call(&c, "paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         let body: Value = serde_json::from_slice(&mode.raw).unwrap();
         assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
         assert_eq!(
@@ -285,7 +279,7 @@ mod tests {
             matches!(offline, KernelError::Refused(Reason::NotExtensionSwarm)),
             "{offline:?}"
         );
-        let policy = h.call_at(&c, Version::V0_3, "policy.get", &json!({"swarm_id": SWARM}));
+        let policy = h.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
         assert!(policy.ok().is_some(), "{policy:?}");
     }
 }

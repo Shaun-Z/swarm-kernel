@@ -309,8 +309,8 @@ mod tests {
         f["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
             "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let window = json!({"window_id": "open.window_id"});
-        let submit = |name: &str, version: &str| {
-            json!({"name": name, "version": version, "caller": "observer",
+        let submit = |name: &str| {
+            json!({"name": name, "caller": "observer",
                 "method": "paseo.shadow.submit", "params": {"use_results": window,
                 "observations": [{"observation_id": format!("obs-{name}"),
                     "observed_at": NOW, "capture": {"run_id": "run-1", "ordinal": 1},
@@ -325,8 +325,8 @@ mod tests {
                         "recipient_binding": "matched", "recipient_occupancy": "idle",
                         "recipient_reserved": false}}]}})
         };
-        let gap = |name: &str, version: &str| {
-            json!({"name": name, "version": version, "caller": "observer",
+        let gap = |name: &str| {
+            json!({"name": name, "caller": "observer",
                 "method": "paseo.shadow.gap", "params": {"use_results": window,
                 "gap_id": format!("gap-{name}"), "reason": "other", "count": 1,
                 "from": NOW - 1_000, "to": NOW}})
@@ -343,10 +343,8 @@ mod tests {
                 open("open"),
                 {"name": "flip", "seed_authority": {SWARM: {"authority": "kernel",
                     "native_mode": "off", "mode_revision": 3}}},
-                submit("submit_03", "0.3"),
-                submit("submit_02", "0.2"),
-                gap("gap_03", "0.3"),
-                gap("gap_02", "0.2"),
+                submit("submit"),
+                gap("gap"),
                 open("reopen"),
                 {"name": "close", "caller": "operator", "method": "paseo.shadow.window.close",
                     "params": {"use_results": window, "operation_id": "w-close",
@@ -354,10 +352,8 @@ mod tests {
             ]}),
             json!({"step_expectations": [
                 {"name": "open", "result_has": ["window_id"]},
-                refused("submit_03", "conflict", "not_native"),
-                {"name": "submit_02", "error_code": "protocol_error", "error_data_absent": true},
-                refused("gap_03", "conflict", "not_native"),
-                {"name": "gap_02", "error_code": "protocol_error", "error_data_absent": true},
+                refused("submit", "conflict", "not_native"),
+                refused("gap", "conflict", "not_native"),
                 refused("reopen", "conflict", "not_native"),
                 {"name": "close", "result_has": ["closed_at"]}
             ]}),

@@ -344,7 +344,6 @@ mod tests {
     // ------------------------------------------------------------ direct harness tests
 
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, Response};
@@ -356,7 +355,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, "swarm.create", p)
+        h.call(&c, "swarm.create", p)
     }
 
     fn count<S: FixtureStore>(h: &Harness<S>, kind: &str) -> usize {
@@ -588,20 +587,14 @@ mod tests {
             let created = call(&mut h, "operator", &p);
             let swarm = created.ok().unwrap()["swarm_id"].clone();
             let d = h.caller("driver_a").unwrap().on(ConnectionId(2));
-            let attach = h.call_at(
+            let attach = h.call(
                 &d,
-                Version::V0_3,
                 "driver.attach",
                 &json!({"swarm_id": swarm, "worker_generation": 1,
                     "binding_kinds": ["paseo"], "operation_id": "op-a"}),
             );
             assert!(attach.ok().is_some(), "{attach:?}");
-            let leased = h.call_at(
-                &d,
-                Version::V0_3,
-                "driver.intents",
-                &json!({"swarm_id": swarm}),
-            );
+            let leased = h.call(&d, "driver.intents", &json!({"swarm_id": swarm}));
             assert_eq!(
                 leased.ok().unwrap()["intents"].as_array().map(Vec::len),
                 Some(1)
@@ -658,7 +651,7 @@ mod tests {
             let a = h.caller("driver_a").unwrap().on(ConnectionId(1));
             let b = h.caller("driver_b").unwrap().on(ConnectionId(2));
             let ask = |h: &mut Harness<S>, c: &Caller, method: &str, p: Value| {
-                let r = h.call_at(c, Version::V0_3, method, &p);
+                let r = h.call(c, method, &p);
                 r.ok()
                     .cloned()
                     .unwrap_or_else(|| panic!("{store}: {method}: {r:?}"))
@@ -738,7 +731,6 @@ mod tests {
         use swarm_kernel_core::traits::{
             ControlStore, NoFaults, OperationKey, OperationRecord, PrincipalRef, WallMs,
         };
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::caller::ConnectionId;
         use swarm_kernel_store::{SqliteStore, points};
         use swarm_kernel_testkit::harness::{Harness, Response};
@@ -799,7 +791,7 @@ mod tests {
 
         fn call(h: &mut Harness<SqliteStore>, method: &str, p: &Value) -> Response {
             let c = h.caller("operator").unwrap().on(ConnectionId(1));
-            h.call_at(&c, Version::V0_3, method, p)
+            h.call(&c, method, p)
         }
 
         fn error(r: &Response) -> Value {
@@ -912,12 +904,12 @@ mod tests {
             assert_eq!(swarm_ids(&h).len(), 2);
         }
 
-        /// Lead #334 B1: a `paseo.swarm.register` at `version` whose natural key another
+        /// Lead #334 B1: a `paseo.swarm.register` whose natural key another
         /// connection takes with a real `swarm.create` by `creator`, after the
         /// register's checks and before its write. Returns the register's error,
         /// after checking that the refused call recorded nothing and that the
         /// created Swarm is what `swarm.create` made.
-        fn register_against_create(creator: &str, version: Version) -> Value {
+        fn register_against_create(creator: &str) -> Value {
             use swarm_kernel_core::authority::Authority;
             use swarm_kernel_core::ids::SwarmId;
             use swarm_kernel_core::traits::AuthorityStore;
@@ -943,11 +935,7 @@ mod tests {
                 h.node,
                 h.clock.clone(),
             );
-            let other = h
-                .caller(creator)
-                .unwrap()
-                .on(ConnectionId(2))
-                .at(Version::V0_3);
+            let other = h.caller(creator).unwrap().on(ConnectionId(2));
             let made: Arc<Mutex<Option<SwarmId>>> = Arc::new(Mutex::new(None));
             let slot = made.clone();
             h.faults.hook(points::REGISTER_SWARM, move || {
@@ -968,7 +956,7 @@ mod tests {
                     Some(created["swarm_id"].as_str().unwrap().parse().unwrap());
             });
             let c = h.caller("operator").unwrap().on(ConnectionId(1));
-            let r = h.call_at(&c, version, "paseo.swarm.register", &reg);
+            let r = h.call(&c, "paseo.swarm.register", &reg);
             let made = made.lock().unwrap().take().expect("the create ran");
 
             let key = OperationKey {
@@ -995,7 +983,7 @@ mod tests {
             if creator == "operator" {
                 // In scope, the gate now sees the created Swarm: the same call gets
                 // the same answer from it, so both passes decide alike.
-                let again = h.call_at(&c, version, "paseo.swarm.register", &reg);
+                let again = h.call(&c, "paseo.swarm.register", &reg);
                 assert_eq!(error(&again), raced, "the gate and the retry differ");
             }
             raced
@@ -1003,30 +991,14 @@ mod tests {
 
         #[test]
         fn a_register_that_loses_the_race_to_a_create_in_scope_is_refused() {
-            let e = register_against_create("operator", Version::V0_3);
+            let e = register_against_create("operator");
             assert_eq!(e["code"], json!("conflict"), "{e}");
             assert_eq!(e["data"]["reason"], json!("not_extension_swarm"), "{e}");
         }
 
-        /// A lower session has no `paseo.swarm.register` (SPEC §15.12), so there is no
-        /// race that it could lose.
-        #[test]
-        fn a_lower_session_has_no_register() {
-            for version in [Version::V0_1, Version::V0_2] {
-                let mut h = authority_harness::<SqliteStore>(&fixture()).unwrap();
-                let before = swarm_ids(&h);
-                let c = h.caller("operator").unwrap().on(ConnectionId(1));
-                let p = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"});
-                let r = h.call_at(&c, version, "paseo.swarm.register", &p);
-                assert_eq!(r.code(), Some("protocol_error"), "{version:?}");
-                assert!(r.closed, "{version:?}");
-                assert_eq!(swarm_ids(&h), before, "{version:?}");
-            }
-        }
-
         #[test]
         fn a_register_that_loses_the_race_to_a_create_out_of_scope_gets_not_found() {
-            let e = register_against_create("other", Version::V0_3);
+            let e = register_against_create("other");
             assert_eq!(e["code"], json!("not_found"), "{e}");
             assert!(e.get("data").is_none(), "{e}");
         }
@@ -1040,7 +1012,6 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use swarm_kernel_core::traits::NoFaults;
         use swarm_kernel_proto::envelope::{Method, parse_params};
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::{Config, Service};
         use swarm_kernel_store::points;
         use swarm_kernel_testkit::fakes::SeededRandom;
@@ -1056,11 +1027,7 @@ mod tests {
         let dir = h.service.store().dir().unwrap().to_owned();
         let node = h.node;
         let clock = h.clock.clone();
-        let c2 = h
-            .caller("operator")
-            .unwrap()
-            .on(ConnectionId(2))
-            .at(Version::V0_3);
+        let c2 = h.caller("operator").unwrap().on(ConnectionId(2));
         let p2 = p.clone();
         let slot: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
         let out = slot.clone();

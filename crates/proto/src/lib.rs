@@ -20,8 +20,4 @@ pub mod text;
 pub mod wire;
 
 /// Protocol versions this implementation supports.
-pub const SUPPORTED_VERSIONS: [handshake::Version; 3] = [
-    handshake::Version::V0_1,
-    handshake::Version::V0_2,
-    handshake::Version::V0_3,
-];
+pub const SUPPORTED_VERSIONS: [handshake::Version; 1] = [handshake::Version::V0_4];

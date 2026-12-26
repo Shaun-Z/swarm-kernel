@@ -20,7 +20,6 @@ mod tests {
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::event::Event;
@@ -573,9 +572,8 @@ mod tests {
                         driver,
                         params,
                         stranded,
-                        min_version,
                     } => json!({"event": "message.state", "params": params,
-                        "to": format!("{swarm} {driver:?} {stranded} {min_version}")}),
+                        "to": format!("{swarm} {driver:?} {stranded}")}),
                     other => json!(format!("{other:?}")),
                 })
                 .collect();
@@ -792,9 +790,7 @@ mod tests {
         let p = json!({"swarm_id": ON, "session": w.session("alice"), "operation_id": w.op_id()});
         let issued = w.done("operator", "session.credential.issue", &p);
         let id = issued["credential_id"].as_str().unwrap().parse().unwrap();
-        let alice = Caller::session(id, ON.parse().unwrap())
-            .on(ConnectionId(2))
-            .at(Version::V0_3);
+        let alice = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
         w.call_as(&alice, "alice", "session.info", &json!({}));
         w.call_as(&alice, "alice", "message.inbox", &json!({}));
         w.call_as(&alice, "alice", "message.list", &swarm);
@@ -1456,7 +1452,7 @@ mod tests {
                 assert_eq!(of("lead").get("occupancy").is_none(), switched);
                 let id = alice["credential_id"].as_str().unwrap().parse().unwrap();
                 let c = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
-                let info = w.call_as(&c.at(Version::V0_3), "alice", "session.info", &json!({}));
+                let info = w.call_as(&c, "alice", "session.info", &json!({}));
                 let ended = reason(&info) == "unauthenticated";
                 assert_eq!(ended, switched, "{way}: {info}");
 
@@ -1677,7 +1673,7 @@ mod tests {
                 // The credential of the old session ends, whoever has the new one.
                 let id = own["credential_id"].as_str().unwrap().parse().unwrap();
                 let c = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
-                let info = w.call_as(&c.at(Version::V0_3), member, "session.info", &json!({}));
+                let info = w.call_as(&c, member, "session.info", &json!({}));
                 let ended = reason(&info) == "unauthenticated";
                 assert_eq!(ended, owner != "nobody", "{at}: {info}");
 
@@ -2974,14 +2970,6 @@ mod tests {
         );
         let whole = w.ext("policy.get", &ask);
         assert_eq!(whole["policy"]["members"][4]["parent_member_id"], "lead");
-        // A session below 0.3 cannot carry the policy.
-        for version in [Version::V0_1, Version::V0_2] {
-            let c = w.h.caller("operator").unwrap().with_extension(false);
-            let r = w.h.call_at(&c, version, "policy.get", &ask);
-            assert_eq!(r.code(), Some("forbidden"));
-            let body: Value = serde_json::from_slice(&r.raw).unwrap();
-            assert!(body["error"].get("data").is_none(), "{body}");
-        }
         let id = w.begin_kernel_with(5, &["kid"]);
         w.commit_kernel(&id, true);
         w.attach(1);

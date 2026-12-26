@@ -284,7 +284,7 @@ mod tests {
             c.send(
                 json!({"id": 0, "method": "hello", "params": {"versions": [version],
                 "role": role,
-                "capabilities": if (role, version) == ("operator", "0.3") { &["ext.paseo"][..] } else { &[] },
+                "capabilities": if (role, version) == ("operator", "0.4") { &["ext.paseo"][..] } else { &[] },
                 "client_nonce": b64::encode(&[1; 32])}}),
             );
             let hello = c.read().unwrap();
@@ -301,11 +301,11 @@ mod tests {
         }
 
         fn session(k: &Kernel, n: u8) -> Result<Self, Value> {
-            Self::open(k, "session", "0.3", &b64::encode(&token(n))).map(|(c, _)| c)
+            Self::open(k, "session", "0.4", &b64::encode(&token(n))).map(|(c, _)| c)
         }
 
         fn operator(k: &Kernel) -> Self {
-            Self::open(k, "operator", "0.3", &k.token).unwrap().0
+            Self::open(k, "operator", "0.4", &k.token).unwrap().0
         }
 
         fn send(&mut self, v: Value) {
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn a_session_authenticates_and_every_refusal_is_the_same() {
         let k = start("auth", Limits::default());
-        let (_c, ok) = Client::open(&k, "session", "0.3", &b64::encode(&token(1))).unwrap();
+        let (_c, ok) = Client::open(&k, "session", "0.4", &b64::encode(&token(1))).unwrap();
         let p = &ok["result"]["principal"];
         assert_eq!(p["kind"], json!("session"), "{ok}");
         assert_eq!(p["id"], json!(id(1).to_string()));
@@ -364,23 +364,20 @@ mod tests {
             ("member removed", Client::session(&k, REMOVED).err()),
             (
                 "operator role",
-                Client::open(&k, "operator", "0.3", &b64::encode(&token(1))).err(),
+                Client::open(&k, "operator", "0.4", &b64::encode(&token(1))).err(),
             ),
             (
                 "driver role",
-                Client::open(&k, "driver", "0.3", &b64::encode(&token(1))).err(),
+                Client::open(&k, "driver", "0.4", &b64::encode(&token(1))).err(),
             ),
             (
                 "operator token",
-                Client::open(&k, "session", "0.3", &k.token).err(),
+                Client::open(&k, "session", "0.4", &k.token).err(),
             ),
         ] {
             let refused = refused.unwrap_or_else(|| panic!("{what} authenticated"));
             assert_eq!(refused["error"], unknown["error"], "{what}");
         }
-        // Reserved before 0.3: refused at `hello` or at `auth`, never served.
-        let early = Client::open(&k, "session", "0.2", &b64::encode(&token(1)));
-        assert!(early.is_err(), "0.2");
     }
 
     /// An expiry first seen at `auth` is recorded, not only refused: no timer runs

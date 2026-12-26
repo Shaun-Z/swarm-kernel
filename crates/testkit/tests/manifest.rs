@@ -378,9 +378,6 @@ mod tests {
                         "use_results": {"transition_id": "b.transition_id"}}},
                 page("zero", "operator", None, Some(0)),
                 page("big", "operator", None, Some(257)),
-                {"name": "lower", "connection": "low", "version": "0.2", "caller": "operator",
-                    "method": "paseo.swarm.mode.manifest", "params": {"swarm_id": SWARM,
-                        "use_results": {"transition_id": "b.transition_id"}}},
                 {"name": "deadline", "tick": true, "advance_ms": DRAIN_MS + 1},
                 step("c", "operator", "paseo.swarm.mode.commit", json!({"operation_id": "op-c",
                     "use_results": {"transition_id": "b.transition_id"}})),
@@ -396,7 +393,6 @@ mod tests {
                 {"name": "driver", "error_code": "forbidden"},
                 {"name": "zero", "error_code": "invalid_params"},
                 {"name": "big", "error_code": "invalid_params"},
-                {"name": "lower", "error_code": "protocol_error", "closed": true},
                 {"name": "c", "result_fields": {"mode_revision": 2}},
                 {"name": "after_commit", "error_code": "conflict",
                     "error_reason": "transition_closed"}

@@ -391,7 +391,6 @@ macro_rules! service_tests {
 
         // The operator registers a swarm: it and its driver gain it.
         let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
-            .at(swarm_kernel_proto::handshake::Version::V0_3)
             .with_extension(true);
         operator.credential_epoch = Some(1);
         let reg = h.call(&operator, "paseo.swarm.register",
@@ -600,7 +599,6 @@ macro_rules! service_tests {
             .principal;
         let PrincipalRef::Operator(op_id) = op else { panic!() };
         let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
-            .at(swarm_kernel_proto::handshake::Version::V0_3)
             .with_extension(true);
         assert_eq!(operator.credential_epoch, None);
         let reg = |team: &str, id: &str| json!({"locator": "loc", "team_id": team, "operation_id": id});
@@ -615,7 +613,6 @@ macro_rules! service_tests {
         // An operator without a stored row is refused as well: its identity is uncertain.
         let ghost_id = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
         let ghost = swarm_kernel_server::Caller::operator(ghost_id, [])
-            .at(swarm_kernel_proto::handshake::Version::V0_3)
             .with_extension(true);
         let swarms = h.service.store().swarms().unwrap().len();
         let unknown = h.call(&ghost, "paseo.swarm.register", &reg("c", "r3"));
@@ -639,7 +636,7 @@ macro_rules! service_tests {
         assert!(h.service.store().operation(&key).unwrap().is_none());
 
         // The connection then closes, as for any request of a revoked principal.
-        let mut conn = Connection::authenticated_at(operator.clone(), operator.version);
+        let mut conn = Connection::authenticated(operator.clone());
         let frame = json!({"id": 1, "method": "paseo.swarm.register", "params": late}).to_string();
         let step = conn.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { id, method, params } = step else { panic!("{step:?}") };

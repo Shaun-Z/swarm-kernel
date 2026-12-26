@@ -771,7 +771,6 @@ mod tests {
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[
                 ("ends_sessions", 1),
-                ("kernel_only", 2),
                 ("paseo", 4),
                 ("takes_operation_id", 1),
             ],

@@ -180,7 +180,7 @@ mod tests {
         let mut call = |method: &str, p: Value| {
             h.approve("operator", method, &p).unwrap();
             let c = h.caller("operator").unwrap().on(ConnectionId(1));
-            let r = h.call_at(&c, "0.3".parse().unwrap(), method, &p);
+            let r = h.call(&c, method, &p);
             r.ok()
                 .unwrap_or_else(|| panic!("{method}: {}", r.code().unwrap_or_default()))
                 .clone()
@@ -471,7 +471,7 @@ mod tests {
             let c = h.caller(who).unwrap().on(ConnectionId(at));
             let p = json!({"swarm_id": SWARM, "worker_generation": at, "binding_kinds": kinds,
                 "operation_id": format!("attach-{at}")});
-            let r = h.call_at(&c, "0.4".parse().unwrap(), "driver.attach", &p);
+            let r = h.call(&c, "driver.attach", &p);
             assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
         }
         let entry = |action: &str, member: &str, session: Value| {
@@ -546,7 +546,7 @@ mod tests {
                         attach(&mut h, "two", 20, &["acme.late", "paseo"]);
                     }
                     let c = h.caller("operator").unwrap().on(ConnectionId(1));
-                    let r = h.call_at(&c, "0.4".parse().unwrap(), "policy.commit", &p);
+                    let r = h.call(&c, "policy.commit", &p);
                     let raw = String::from_utf8_lossy(&r.raw);
                     let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
                     let db = rusqlite::Connection::open(db).unwrap();
@@ -580,9 +580,9 @@ mod tests {
             "expected_session": pin(KID, 4), "operation_id": "o-2"});
         h.approve("operator", "session.open", &open).unwrap();
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, "0.4".parse().unwrap(), "session.open", &open);
+        let r = h.call(&c, "session.open", &open);
         assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
-        let r = h.call_at(&c, "0.4".parse().unwrap(), "policy.commit", &p);
+        let r = h.call(&c, "policy.commit", &p);
         assert!(r.ok().is_none(), "{}", String::from_utf8_lossy(&r.raw));
         let told = text(&h, "policy.commit", &p).unwrap();
         assert!(
@@ -662,7 +662,7 @@ mod tests {
         let shown = text(h, method, p).unwrap();
         h.approve("operator", method, p).unwrap();
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, "0.3".parse().unwrap(), method, p);
+        let r = h.call(&c, method, p);
         assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
         let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
         let db = rusqlite::Connection::open(db).unwrap();
@@ -757,7 +757,7 @@ mod tests {
         assert!(shown.contains(&begun), "{shown}");
         h.approve("operator", "session.open", &open).unwrap();
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, "0.4".parse().unwrap(), "session.open", &open);
+        let r = h.call(&c, "session.open", &open);
         let raw = String::from_utf8_lossy(&r.raw);
         assert!(raw.contains("member_busy"), "{raw}");
     }

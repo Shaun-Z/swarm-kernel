@@ -13,7 +13,6 @@ mod tests {
     };
     use swarm_kernel_core::ids::{CredentialId, Epoch};
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
@@ -123,12 +122,8 @@ mod tests {
     }
 
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
-        call_at(h, who, Version::V0_4, method, p)
-    }
-
-    fn call_at(h: &mut H, who: &str, version: Version, method: &str, p: &Value) -> Response {
         let c = caller(h, who);
-        h.call_at(&c, version, method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -207,7 +202,7 @@ mod tests {
     fn works(h: &mut H, n: u8) -> bool {
         let mut c = Caller::session(id(n), h.swarm).on(ConnectionId(9));
         c.credential_epoch = Some(1);
-        let r = h.call_at(&c, Version::V0_4, "session.info", &json!({}));
+        let r = h.call(&c, "session.info", &json!({}));
         r.code().is_none()
     }
 
@@ -269,14 +264,9 @@ mod tests {
                 assert_eq!(audited(&h, "session.ended").len(), 2, "{set}");
                 assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
                 assert_eq!(audited(&h, "member.unarchived"), ["members kid"]);
-                // A repeat says the same, and never the field to a 0.3 session.
+                // A repeat says the same.
                 let again = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
                 assert_eq!(again, first, "{set}");
-                let v = Version::V0_3;
-                let old = call_at(&mut h, "operator", v, "member.terminate", &stop_all());
-                let mut without = first.clone();
-                without.remove("unarchived_members");
-                assert_eq!(ok(&old), without, "{set}");
                 // The Swarm is marked, whichever request met the row first.
                 let read = json!({"swarm_id": SWARM});
                 let r = call(&mut h, "operator", "swarm.status", &read);
@@ -288,27 +278,6 @@ mod tests {
                 assert!(works(&mut h, 4), "{set}");
             }
         }
-    }
-
-    /// A 0.3 session that makes the call itself never gets the field; the audit has it, and
-    /// a 0.4 session that repeats the call does too.
-    #[test]
-    fn a_0_3_session_never_gets_the_field() {
-        let mut h = harness();
-        damage(&h, KID, "binding = CAST('{}' AS BLOB)");
-        let v = Version::V0_3;
-        let old = ok(&call_at(
-            &mut h,
-            "operator",
-            v,
-            "member.terminate",
-            &stop_all(),
-        ));
-        assert_eq!(listed(&old, "terminated"), ["kid", "pal"]);
-        assert!(!old.contains_key("unarchived_members"));
-        assert_eq!(audited(&h, "member.unarchived"), ["members kid"]);
-        let new = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
-        assert_eq!(listed(&new, "unarchived_members"), ["kid"]);
     }
 
     /// `remove` does the same for its one target; damage of another member's session is no

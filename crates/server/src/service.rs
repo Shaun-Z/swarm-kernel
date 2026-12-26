@@ -14,7 +14,6 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
 use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
@@ -38,7 +37,6 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::ext_paseo::visible::{carries_extension, shown_of_stored};
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
 use crate::caller::{Caller, ConnectionId};
@@ -57,13 +55,11 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
 }
 
 /// `delivery.available` pacing for one driver: when one was last sent, and the Swarms
-/// with pending work. A `native` Swarm's work reaches every connection, a `kernel`
-/// Swarm's 0.3 connections only. Bounded by the Swarms with sessions of the driver.
+/// with pending work. Bounded by the Swarms with sessions of the driver.
 #[derive(Clone, Debug, Default)]
 struct Available {
     last: Option<MonoMs>,
-    native: BTreeSet<SwarmId>,
-    kernel: BTreeSet<SwarmId>,
+    pending: BTreeSet<SwarmId>,
 }
 
 /// Every store trait the service needs.
@@ -597,11 +593,6 @@ impl<S: Store> Service<S> {
     ) -> Reply {
         if !method.allowed(caller.role()) || method.is_extension() && !caller.extension {
             return Reply::error(KernelError::Forbidden);
-        }
-        // A method of a later version is unknown in this session (SPEC §13.1, §14.1);
-        // the connection enforces this, and so does the service for in-process use.
-        if method.since() > caller.version {
-            return Reply::error(KernelError::Protocol("unknown method"));
         }
         self.request_digest = request_digest.or_else(|| match serde_json::to_value(&params) {
             Ok(Value::Object(map)) => {
@@ -1305,7 +1296,6 @@ impl<S: Store> Service<S> {
             },
             params: state_params(delivery.message_id, delivery)?,
             stranded: delivery.domain.stranded,
-            min_version: self.event_floor(&delivery.message_id.swarm),
         })
     }
 
@@ -1366,17 +1356,6 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ delivery.available
-
-    /// The lowest negotiated version that may receive an event about `swarm`
-    /// (P3-11a, Lead ruling #1647 R2): 0.3 for a `kernel` Swarm, 0.1 for a `native`
-    /// one. An unknown or unreadable authority fails closed to 0.3, so an event
-    /// raised after a commit never turns into an error.
-    pub(crate) fn event_floor(&self, swarm: &SwarmId) -> Version {
-        match self.store.authority(swarm) {
-            Ok(Some(r)) if r.authority == Authority::Native => Version::V0_1,
-            _ => Version::V0_3,
-        }
-    }
 
     /// `member` has a newly `queued` delivery: `inbox.available` becomes pending, whatever
     /// holds back a push (SPEC §15.9, §14.15), and `delivery.available` for its driver.
@@ -1477,13 +1456,8 @@ impl<S: Store> Service<S> {
 
     /// Marks `delivery.available` pending for `driver` because of work in `swarm`.
     pub(crate) fn mark_available_for(&mut self, driver: DriverId, swarm: &SwarmId) {
-        let kernel_only = self.event_floor(swarm) > Version::V0_1;
         let entry = self.available.entry(driver).or_default();
-        if kernel_only {
-            entry.kernel.insert(*swarm);
-        } else {
-            entry.native.insert(*swarm);
-        }
+        entry.pending.insert(*swarm);
     }
 
     /// Pending `delivery.available` events whose driver was not sent one in the last
@@ -1494,24 +1468,12 @@ impl<S: Store> Service<S> {
         let mut events = Vec::new();
         for (driver, a) in &mut self.available {
             // Nothing is sent for the work of a damaged Swarm (SPEC §15.11).
-            a.native.retain(|s| !self.damaged.contains(s));
-            a.kernel.retain(|s| !self.damaged.contains(s));
+            a.pending.retain(|s| !self.damaged.contains(s));
             let due = a.last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
-            if !(a.native.is_empty() && a.kernel.is_empty()) && due {
-                // Native work reaches every connection (a 0.3 lease returns the
-                // kernel work too); kernel-only work reaches 0.3 connections only.
-                let min_version = if a.native.is_empty() {
-                    Version::V0_3
-                } else {
-                    Version::V0_1
-                };
-                a.native.clear();
-                a.kernel.clear();
+            if !a.pending.is_empty() && due {
+                a.pending.clear();
                 a.last = Some(now);
-                events.push(Event::DeliveryAvailable {
-                    driver: *driver,
-                    min_version,
-                });
+                events.push(Event::DeliveryAvailable { driver: *driver });
             }
         }
         // Of a damaged Swarm, `keep_served` drops them.

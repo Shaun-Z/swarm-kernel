@@ -15,7 +15,6 @@ use swarm_kernel_core::ext_paseo::shadow::{
 };
 use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
 use swarm_kernel_core::traits::{Clock, OperationKey, OperationRecord, PrincipalRef, WallMs};
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_server::comparison::compare::COMPARATOR_VERSION;
 use swarm_kernel_server::conn::{Connection, Step};
 
@@ -35,7 +34,6 @@ const QUEUE_SHARE: &str = "queue-share step is transport-level (crates/transport
 pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<Out> {
     let f: fn(&Vector) -> Out = match v.id.as_str() {
         "shadow-stage-flow-table-and-interior-missing" => flow_cases::<S>,
-        "shadow-version-boundary-0-1-and-0-2" => version_cases::<S>,
         "shadow-observer-principal-and-forbidden-methods" => observer_cases::<S>,
         _ if v.input.get("steps").is_some() => steps::<S>,
         _ => return None,
@@ -967,11 +965,10 @@ fn default_params(v: &Vector, method: &str) -> Result<Value, String> {
 fn call_at<S: FixtureStore>(
     h: &mut Harness<S>,
     caller: swarm_kernel_server::Caller,
-    version: Version,
     method: &str,
     params: &Value,
 ) -> (Option<Value>, bool) {
-    let mut conn = Connection::authenticated_at(caller.clone(), version);
+    let mut conn = Connection::authenticated(caller.clone());
     let payload = json!({"id": 1, "method": method, "params": params}).to_string();
     match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
         Step::Respond { reply, close } => {
@@ -986,40 +983,6 @@ fn call_at<S: FixtureStore>(
         }
         other => (Some(json!({"step": format!("{other:?}")})), false),
     }
-}
-
-fn version_of(case: &Value) -> Result<Version, String> {
-    let v = text(case, "version")?;
-    v.parse().map_err(|_| format!("version {v}"))
-}
-
-fn version_cases<S: FixtureStore>(v: &Vector) -> Out {
-    let mut diffs = Vec::new();
-    for case in v
-        .input
-        .get("cases")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = text(case, "name")?;
-        let (mut h, _) = harness::<S>(v)?;
-        let method = text(case, "method")?;
-        let params = match case.get("params") {
-            Some(p) => p.clone(),
-            None => default_params(v, method)?,
-        };
-        let caller = h.caller(text(case, "caller")?)?;
-        let (reply, closed) = call_at(&mut h, caller, version_of(case)?, method, &params);
-        check_case(
-            name,
-            field(case, "expected")?,
-            reply.as_ref(),
-            closed,
-            &mut diffs,
-        );
-    }
-    finish(diffs, None)
 }
 
 fn check_case(name: &str, e: &Value, reply: Option<&Value>, closed: bool, diffs: &mut Vec<String>) {
@@ -1096,7 +1059,7 @@ fn observer_cases<S: FixtureStore>(v: &Vector) -> Out {
             put(&mut params, "window_id", id);
         }
         let caller = h.caller(text(case, "role")?)?;
-        let (reply, closed) = call_at(&mut h, caller, version_of(case)?, method, &params);
+        let (reply, closed) = call_at(&mut h, caller, method, &params);
         check_case(
             name,
             field(case, "expected")?,

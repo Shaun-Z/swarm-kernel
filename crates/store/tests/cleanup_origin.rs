@@ -7,7 +7,6 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -82,7 +81,7 @@ mod tests {
                     p["operation_id"] = json!(format!("op-{n}"));
                 }
                 let c = w.h.caller(who).unwrap().on(ConnectionId(4));
-                let c = c.at(Version::V0_3).with_extension(true);
+                let c = c.with_extension(true);
                 w.h.clock.advance(1_000);
                 if who == "operator" {
                     w.h.approve(who, method, &p).unwrap();

@@ -1,10 +1,9 @@
 //! A repeated `operation_id` with other params (SPEC §7.1, H1-4 step f): every method
-//! names the reason from 0.3 on, and answers a bare `conflict` below it. Without Paseo.
+//! names the reason. Without Paseo.
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -17,7 +16,7 @@ mod tests {
             "concurrency": {"per_provider": {}, "expiry_minutes": expiry}})
     }
 
-    fn check<S: FixtureStore>(version: Version, reason: Option<&str>) {
+    fn check<S: FixtureStore>() {
         let mut h: Harness<S> = authority_harness(&json!({
             "clock": {"now_utc_ms": 1_700_000_000_000_u64},
             "policy": policy(30),
@@ -48,39 +47,29 @@ mod tests {
             ("operator", "policy.commit", commit(31), commit(32)),
             ("driver", "session.bind", bind("a"), bind("b")),
         ] {
-            // Only a 0.3 session has the methods of the extension.
-            if version < Version::V0_3 && method.starts_with("paseo.") {
-                continue;
-            }
             let caller = h.caller(who).expect("caller");
-            let done = h.call_at(&caller, version, method, &first);
+            let done = h.call(&caller, method, &first);
             let result = done
                 .ok()
                 .unwrap_or_else(|| panic!("{method}: {done:?}"))
                 .clone();
-            let r = h.call_at(&caller, version, method, &other);
+            let r = h.call(&caller, method, &other);
             let error = &serde_json::from_slice::<Value>(&r.raw).expect("json")["error"];
             assert_eq!(error["code"], "conflict", "{method}: {error}");
             assert_eq!(
                 error["data"]["reason"].as_str(),
-                reason,
+                Some("operation_conflict"),
                 "{method}: {error}"
             );
             // The stored result is still the first call's.
-            let again = h.call_at(&caller, version, method, &first);
+            let again = h.call(&caller, method, &first);
             assert_eq!(again.ok(), Some(&result), "{method}");
         }
     }
 
     #[test]
-    fn a_reused_operation_id_names_the_reason_from_0_3_on() {
-        for (version, reason) in [
-            (Version::V0_1, None),
-            (Version::V0_2, None),
-            (Version::V0_3, Some("operation_conflict")),
-        ] {
-            check::<MemoryStore>(version, reason);
-            check::<SqliteStore>(version, reason);
-        }
+    fn a_reused_operation_id_names_the_reason() {
+        check::<MemoryStore>();
+        check::<SqliteStore>();
     }
 }

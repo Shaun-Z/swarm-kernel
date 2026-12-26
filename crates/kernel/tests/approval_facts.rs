@@ -64,7 +64,7 @@ mod tests {
         /// The answer, or the reason (else the code) of a refusal.
         fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, String> {
             let c = self.h.caller(who).unwrap().on(ConnectionId(1));
-            let r = self.h.call_at(&c, "0.3".parse().unwrap(), method, p);
+            let r = self.h.call(&c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }

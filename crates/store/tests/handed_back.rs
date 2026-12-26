@@ -18,7 +18,6 @@ mod tests {
     use swarm_kernel_core::traits::{Clock as _, PrincipalRef, PrincipalStore as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{OfflineRequest, Service};
@@ -172,8 +171,7 @@ mod tests {
                     .query_row(sql, [id.to_string()], |r| r.get::<_, u32>(0));
                 c.credential_epoch = Some(epoch.unwrap().into());
             }
-            let v: Version = "0.4".parse().unwrap();
-            let r = self.h.call_at(&c, v, method, p);
+            let r = self.h.call(&c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }

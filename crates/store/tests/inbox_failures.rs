@@ -109,7 +109,7 @@ mod tests {
             .caller(who)
             .unwrap()
             .on(ConnectionId(u64::from(who == "driver")));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -131,7 +131,7 @@ mod tests {
     }
 
     fn try_inbox(h: &mut H, who: &Caller) -> Response {
-        h.call_at(who, "0.4".parse().unwrap(), "message.inbox", &json!({}))
+        h.call(who, "message.inbox", &json!({}))
     }
 
     /// The sequence numbers `message.inbox` lists.
@@ -346,7 +346,6 @@ mod tests {
         let next = "UPDATE deliveries SET state = 'failed', terminal_at = 1 WHERE seq = 2";
         meddle(&h, 1, next);
         let p = serde_json::from_value(json!({})).unwrap();
-        let who = who.at("0.4".parse().unwrap());
         let r = h
             .service
             .handle(&who, Method::MessageInbox, Params::MessageInbox(p));

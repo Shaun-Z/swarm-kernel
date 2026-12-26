@@ -12,7 +12,6 @@ mod tests {
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{CredentialId, DriverId};
     use swarm_kernel_core::traits::PolicyRecord;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::SqliteStore;
@@ -94,7 +93,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).expect("caller").on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     /// A credential for `session`, issued by its driver; the caller the transport
@@ -128,7 +127,7 @@ mod tests {
     }
 
     fn act<S: FixtureStore>(h: &mut Harness<S>, c: &Caller, method: &str, p: &Value) -> Response {
-        h.call_at(c, Version::V0_3, method, p)
+        h.call(c, method, p)
     }
 
     fn send(to: &str, key: &str) -> Value {

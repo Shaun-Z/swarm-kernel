@@ -138,7 +138,7 @@ bounded_text!(
 );
 bounded_text!(ErrorMessage, 1024, true);
 bounded_text!(
-    /// A harness scope entry (glob or host), carried but not interpreted in 0.1.
+    /// A harness scope entry (glob or host), carried but not interpreted.
     ScopeEntry,
     1024,
     true

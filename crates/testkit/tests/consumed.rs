@@ -110,7 +110,7 @@ mod tests {
         let labels = ["driver", "stranger", "operator"];
         let n = (1..).zip(labels).find(|(_, l)| *l == who).unwrap().0;
         let c = h.caller(who).unwrap().on(ConnectionId(n));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -133,7 +133,7 @@ mod tests {
         let bob = session(h);
         let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": n});
         let p = json!({"message_ids": [id]});
-        let r = ok(&h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p));
+        let r = ok(&h.call(&bob, "message.ack", &p));
         assert_eq!(r["results"][0]["result"], "consumed", "{r}");
     }
 
@@ -288,7 +288,7 @@ mod tests {
             let bob = session(&mut h);
             let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
             let mut ask = |method: &str, p: Value| {
-                let r = h.call_at(&bob, "0.4".parse().unwrap(), method, &p);
+                let r = h.call(&bob, method, &p);
                 r.ok()
                     .cloned()
                     .map(Value::Object)

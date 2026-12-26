@@ -20,7 +20,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, SessionRecord, StoreError, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::AdoptCheck;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::{Config, Service};
@@ -123,7 +122,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).expect("caller").on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     /// Approves exactly this call for `who`, as `operator approve` does.
@@ -233,7 +232,7 @@ mod tests {
     }
 
     fn act<S: FixtureStore>(h: &mut Harness<S>, c: &Caller, method: &str, p: &Value) -> Response {
-        h.call_at(c, Version::V0_3, method, p)
+        h.call(c, method, p)
     }
 
     fn send(to: &str, key: &str) -> Value {
@@ -727,11 +726,7 @@ mod tests {
                 }
                 let mut h = authority_harness::<S>(&f).expect("harness");
                 let bare = h.caller("operator").expect("caller").on(ConnectionId(1));
-                let echo = bare
-                    .clone()
-                    .on(ConnectionId(2))
-                    .at(Version::V0_3)
-                    .with_extension(true);
+                let echo = bare.clone().on(ConnectionId(2)).with_extension(true);
                 let p = with(params("bob", &Value::Null, 1), "credential", json!({}));
                 approve(&mut h, "operator", OPEN, &p, 1);
                 if registered {

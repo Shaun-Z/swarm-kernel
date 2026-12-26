@@ -15,7 +15,6 @@ mod tests {
     };
     use swarm_kernel_core::ids::{CredentialId, Epoch};
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -137,7 +136,7 @@ mod tests {
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Result<Value, String> {
         let mut c = h.caller(who).unwrap().on(ConnectionId(1));
         c.credential_epoch = Some(1);
-        let r = h.call_at(&c, Version::V0_4, method, p);
+        let r = h.call(&c, method, p);
         match r.code() {
             None => Ok(Value::Object(r.ok().unwrap().clone())),
             Some(code) => Err(code.to_owned()),

@@ -22,7 +22,6 @@ mod tests {
     use swarm_kernel_core::credential::{Ended, Leaked};
     use swarm_kernel_core::operator::OperatorStore as _;
     use swarm_kernel_core::traits::{ControlStore as _, PrincipalRef, PrincipalStore as _, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::{DB_FILE, SqliteStore};
     use swarm_kernel_testkit::fakes::forms;
@@ -506,7 +505,7 @@ mod tests {
         let mut call = |n: u64, method: &str, p: &Value| {
             let who = if n == 1 { "driver" } else { "other" };
             let caller = h.caller(who).unwrap().on(ConnectionId(n));
-            let r = h.call_at(&caller, Version::V0_4, method, p);
+            let r = h.call(&caller, method, p);
             let raw = String::from_utf8_lossy(&r.raw).into_owned();
             json!(r.ok().unwrap_or_else(|| panic!("{method}: {raw}")))
         };

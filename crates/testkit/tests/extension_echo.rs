@@ -1,5 +1,5 @@
 //! Who gets which method, for every method of the wire (SPEC §15.12, §15.14 area 8): role,
-//! `ext.paseo` echo, session version, kind of Swarm and params. The list of methods comes from
+//! `ext.paseo` echo, kind of Swarm and params. The list of methods comes from
 //! the schemas, so a new one fails here until somebody says who may call it. Both store
 //! backends, without Paseo.
 
@@ -9,7 +9,6 @@ mod tests {
     use std::path::Path;
 
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::Caller;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -26,71 +25,66 @@ mod tests {
     const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
-    const VERSIONS: [Version; 3] = [Version::V0_1, Version::V0_2, Version::V0_3];
     const ROLES: [&str; 4] = ["operator", "driver", "observer", "session"];
 
-    /// Every method: who may call it, and the first version that has it.
-    const METHODS: [(&str, &str, Version); 56] = [
-        ("capability.check", "driver session", Version::V0_3),
-        ("delivery.resolve", "operator", Version::V0_1),
-        ("driver.attach", "driver", Version::V0_3),
-        ("driver.availability", "driver", Version::V0_3),
-        ("driver.detach", "driver", Version::V0_3),
-        ("driver.intent_report", "driver", Version::V0_3),
-        ("driver.intents", "driver", Version::V0_3),
-        ("driver.lease", "driver", Version::V0_1),
-        ("driver.occupancy", "driver", Version::V0_1),
-        ("driver.reconcile", "driver", Version::V0_1),
-        ("driver.report", "driver", Version::V0_1),
-        ("intent.list", "operator driver", Version::V0_3),
-        ("intent.resolve", "operator", Version::V0_3),
-        ("lineage.get", "operator driver", Version::V0_3),
-        ("member.approve", "operator", Version::V0_3),
-        ("member.proposals", "operator driver", Version::V0_3),
-        ("member.reject", "operator", Version::V0_3),
-        ("member.release", "operator", Version::V0_3),
-        ("member.reset", "operator", Version::V0_3),
-        ("member.spawn", "driver", Version::V0_3),
-        ("member.terminate", "operator driver", Version::V0_3),
-        ("message.ack", "session", Version::V0_3),
-        ("message.get", "operator driver session", Version::V0_1),
-        ("message.inbox", "session", Version::V0_3),
-        ("message.list", "operator driver session", Version::V0_1),
-        ("message.send", "driver session", Version::V0_1),
-        ("operation.lookup", "operator driver", Version::V0_3),
-        ("paseo.placement.change", "operator", Version::V0_3),
-        ("paseo.shadow.gap", "observer", Version::V0_3),
-        ("paseo.shadow.report", "operator", Version::V0_3),
-        ("paseo.shadow.stages", "operator", Version::V0_3),
-        ("paseo.shadow.submit", "observer", Version::V0_3),
-        ("paseo.shadow.window.close", "operator", Version::V0_3),
-        ("paseo.shadow.window.discard", "operator", Version::V0_3),
-        ("paseo.shadow.window.open", "operator", Version::V0_3),
-        ("paseo.shadow.windows", "operator", Version::V0_3),
-        ("paseo.swarm.handback.consume", "operator", Version::V0_3),
-        ("paseo.swarm.handback.get", "operator", Version::V0_3),
-        ("paseo.swarm.mode.abort", "operator", Version::V0_3),
-        ("paseo.swarm.mode.begin", "operator", Version::V0_3),
-        ("paseo.swarm.mode.commit", "operator", Version::V0_3),
-        ("paseo.swarm.mode.get", "operator driver", Version::V0_3),
-        ("paseo.swarm.mode.manifest", "operator", Version::V0_3),
-        ("paseo.swarm.mode.settle", "operator", Version::V0_3),
-        ("paseo.swarm.register", "operator", Version::V0_3),
-        ("policy.commit", "operator", Version::V0_1),
-        ("policy.get", "operator", Version::V0_1),
-        ("session.bind", "driver", Version::V0_1),
-        ("session.credential.issue", "operator driver", Version::V0_3),
-        (
-            "session.credential.revoke",
-            "operator driver",
-            Version::V0_3,
-        ),
-        ("session.end", "operator driver", Version::V0_3),
-        ("session.info", "session", Version::V0_3),
-        ("session.open", "operator", Version::V0_3),
-        ("swarm.create", "operator", Version::V0_3),
-        ("swarm.list", "operator", Version::V0_3),
-        ("swarm.status", "operator driver", Version::V0_3),
+    /// Every method: who may call it.
+    const METHODS: [(&str, &str); 56] = [
+        ("capability.check", "driver session"),
+        ("delivery.resolve", "operator"),
+        ("driver.attach", "driver"),
+        ("driver.availability", "driver"),
+        ("driver.detach", "driver"),
+        ("driver.intent_report", "driver"),
+        ("driver.intents", "driver"),
+        ("driver.lease", "driver"),
+        ("driver.occupancy", "driver"),
+        ("driver.reconcile", "driver"),
+        ("driver.report", "driver"),
+        ("intent.list", "operator driver"),
+        ("intent.resolve", "operator"),
+        ("lineage.get", "operator driver"),
+        ("member.approve", "operator"),
+        ("member.proposals", "operator driver"),
+        ("member.reject", "operator"),
+        ("member.release", "operator"),
+        ("member.reset", "operator"),
+        ("member.spawn", "driver"),
+        ("member.terminate", "operator driver"),
+        ("message.ack", "session"),
+        ("message.get", "operator driver session"),
+        ("message.inbox", "session"),
+        ("message.list", "operator driver session"),
+        ("message.send", "driver session"),
+        ("operation.lookup", "operator driver"),
+        ("paseo.placement.change", "operator"),
+        ("paseo.shadow.gap", "observer"),
+        ("paseo.shadow.report", "operator"),
+        ("paseo.shadow.stages", "operator"),
+        ("paseo.shadow.submit", "observer"),
+        ("paseo.shadow.window.close", "operator"),
+        ("paseo.shadow.window.discard", "operator"),
+        ("paseo.shadow.window.open", "operator"),
+        ("paseo.shadow.windows", "operator"),
+        ("paseo.swarm.handback.consume", "operator"),
+        ("paseo.swarm.handback.get", "operator"),
+        ("paseo.swarm.mode.abort", "operator"),
+        ("paseo.swarm.mode.begin", "operator"),
+        ("paseo.swarm.mode.commit", "operator"),
+        ("paseo.swarm.mode.get", "operator driver"),
+        ("paseo.swarm.mode.manifest", "operator"),
+        ("paseo.swarm.mode.settle", "operator"),
+        ("paseo.swarm.register", "operator"),
+        ("policy.commit", "operator"),
+        ("policy.get", "operator"),
+        ("session.bind", "driver"),
+        ("session.credential.issue", "operator driver"),
+        ("session.credential.revoke", "operator driver"),
+        ("session.end", "operator driver"),
+        ("session.info", "session"),
+        ("session.open", "operator"),
+        ("swarm.create", "operator"),
+        ("swarm.list", "operator"),
+        ("swarm.status", "operator driver"),
     ];
 
     /// The names of 0.3 that the extension replaced, and the method that nothing replaces.
@@ -169,10 +163,10 @@ mod tests {
         (h, made.as_str().unwrap().to_owned())
     }
 
-    /// A connection of `role`. The kernel gives the echo to no session principal and to no
-    /// session below 0.3 (`negotiate_capabilities`); here a caller can have it all the same,
+    /// A connection of `role`. The kernel gives the echo to no session principal
+    /// (`negotiate_capabilities`); here a caller can have it all the same,
     /// so that the tests see that it changes nothing.
-    fn who<S: FixtureStore>(h: &Harness<S>, role: &str, echo: bool, version: Version) -> Caller {
+    fn who<S: FixtureStore>(h: &Harness<S>, role: &str, echo: bool) -> Caller {
         let caller = match role {
             "session" => Caller::session(
                 "cred_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
@@ -180,7 +174,7 @@ mod tests {
             ),
             _ => h.caller(role).unwrap(),
         };
-        caller.on(ConnectionId(3)).at(version).with_extension(echo)
+        caller.on(ConnectionId(3)).with_extension(echo)
     }
 
     /// Params that the schema accepts, for the Swarm `swarm`. A method that names no Swarm
@@ -251,22 +245,6 @@ mod tests {
         (r.code(), reason)
     }
 
-    /// The methods that a 0.1 frame may name are those that a 0.1 session has.
-    #[test]
-    fn the_envelope_lists_the_methods_of_0_1() {
-        let envelope: Value =
-            serde_json::from_str(include_str!("../../../protocol/schema/envelope.json")).unwrap();
-        let listed: BTreeSet<&str> = envelope["$defs"]["method"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m.as_str().unwrap())
-            .collect();
-        let first = METHODS.iter().filter(|(_, _, v)| *v == Version::V0_1);
-        let served = first.map(|(m, _, _)| *m).chain(["hello", "auth"]).collect();
-        assert_eq!(listed, served);
-    }
-
     /// Every method of the schemas has a row, and every row a method.
     #[test]
     fn the_table_has_every_method_of_the_schemas() {
@@ -307,30 +285,22 @@ mod tests {
         }
     }
 
-    /// Role × echo × version, with params that no method accepts. Whoever may call the method
+    /// Role × echo, with params that no method accepts. Whoever may call the method
     /// gets `invalid_params`, so nothing else refused it before its params were read.
     fn who_may_call_what<S: FixtureStore>() {
         let (mut h, _) = world::<S>(false);
         let broken = json!({"zz": 1});
-        for (method, roles, since) in METHODS {
+        for (method, roles) in METHODS {
             for role in ROLES {
-                for version in VERSIONS {
-                    for echo in [true, false] {
-                        let c = who(&h, role, echo, version);
-                        let r = h.call(&c, method, &broken);
-                        let case = format!("{method} {role} {version} echo {echo}: {r:?}");
-                        let extension = method.starts_with("paseo.");
-                        let may = roles.split(' ').any(|r| r == role) && (echo || !extension);
-                        let (want, closed) = if version < since {
-                            ("protocol_error", true)
-                        } else if may {
-                            ("invalid_params", false)
-                        } else {
-                            ("forbidden", false)
-                        };
-                        assert_eq!(r.code(), Some(want), "{case}");
-                        assert_eq!(r.closed, closed, "{case}");
-                    }
+                for echo in [true, false] {
+                    let c = who(&h, role, echo);
+                    let r = h.call(&c, method, &broken);
+                    let case = format!("{method} {role} echo {echo}: {r:?}");
+                    let extension = method.starts_with("paseo.");
+                    let may = roles.split(' ').any(|r| r == role) && (echo || !extension);
+                    let want = if may { "invalid_params" } else { "forbidden" };
+                    assert_eq!(r.code(), Some(want), "{case}");
+                    assert!(!r.closed, "{case}");
                 }
             }
         }
@@ -341,14 +311,12 @@ mod tests {
         let (mut h, _) = world::<S>(false);
         for method in GONE {
             for role in ROLES {
-                for version in VERSIONS {
-                    for echo in [true, false] {
-                        let c = who(&h, role, echo, version);
-                        let r = h.call(&c, method, &json!({"swarm_id": SWARM}));
-                        let case = format!("{method} {role} {version} echo {echo}: {r:?}");
-                        assert_eq!(r.code(), Some("protocol_error"), "{case}");
-                        assert!(r.closed, "{case}");
-                    }
+                for echo in [true, false] {
+                    let c = who(&h, role, echo);
+                    let r = h.call(&c, method, &json!({"swarm_id": SWARM}));
+                    let case = format!("{method} {role} echo {echo}: {r:?}");
+                    assert_eq!(r.code(), Some("protocol_error"), "{case}");
+                    assert!(r.closed, "{case}");
                 }
             }
         }
@@ -358,20 +326,16 @@ mod tests {
     /// one answer, whatever the params say and name. Nothing is written.
     fn a_refusal_does_not_depend_on_the_params<S: FixtureStore>() {
         let (mut h, made) = world::<S>(true);
-        let free = h.call(
-            &who(&h, "session", false, Version::V0_3),
-            "policy.get",
-            &json!({}),
-        );
+        let free = h.call(&who(&h, "session", false), "policy.get", &json!({}));
         assert_eq!(free.code(), Some("forbidden"));
         let audited = h.service.store().audit_len();
-        for (method, roles, _) in METHODS.iter().filter(|m| m.0.starts_with("paseo.")) {
+        for (method, roles) in METHODS.iter().filter(|m| m.0.starts_with("paseo.")) {
             for role in ROLES {
                 for echo in [true, false] {
                     if echo && roles.split(' ').any(|r| r == role) {
                         continue;
                     }
-                    let c = who(&h, role, echo, Version::V0_3);
+                    let c = who(&h, role, echo);
                     let mut params = vec![json!({}), json!({"zz": 1}), json!({"swarm_id": 7})];
                     for swarm in [SWARM, KERNEL, OUTSIDE, UNKNOWN, &made] {
                         params.push(valid(method, swarm));
@@ -394,10 +358,10 @@ mod tests {
     /// With the echo: a created Swarm is no Swarm of the extension, one outside the scopes
     /// and one that does not exist look the same, and a registered one is acted on.
     fn the_kind_of_swarm_decides<S: FixtureStore>() {
-        for (method, roles, _) in METHODS.iter().filter(|m| m.0.starts_with("paseo.")) {
+        for (method, roles) in METHODS.iter().filter(|m| m.0.starts_with("paseo.")) {
             let (mut h, made) = world::<S>(false);
             let role = roles.split(' ').next().unwrap();
-            let c = who(&h, role, true, Version::V0_3);
+            let c = who(&h, role, true);
             if !names_a_swarm(method) {
                 continue;
             }
@@ -431,7 +395,7 @@ mod tests {
     /// The natural key of a created Swarm, with the echo.
     fn a_created_swarm_is_not_registered<S: FixtureStore>() {
         let (mut h, _) = world::<S>(false);
-        let c = who(&h, "operator", true, Version::V0_3);
+        let c = who(&h, "operator", true);
         let p = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-r"});
         let r = h.call(&c, "paseo.swarm.register", &p);
         let want = (Some("conflict"), Some("not_extension_swarm".to_owned()));
@@ -453,7 +417,7 @@ mod tests {
             "paseo.swarm.handback.consume",
         ] {
             let (mut h, made) = world::<S>(true);
-            let c = who(&h, "operator", true, Version::V0_3);
+            let c = who(&h, "operator", true);
             let p = valid(method, &made);
             let without = h.call(&c, method, &p);
             h.approve("operator", method, &p).unwrap();
@@ -469,15 +433,15 @@ mod tests {
 
     /// The policy of a `native` Swarm belongs to the other orchestrator. Without the echo it
     /// is refused before a stored result is given out and before an approval is spent. With
-    /// the echo both still work. 0.1 and 0.2 sessions keep their rules until H1-7.
+    /// the echo both still work.
     fn the_policy_of_a_native_swarm_needs_the_echo<S: FixtureStore>() {
         let (mut h, _) = world::<S>(true);
         let commit = |id: &str, expected: u64| {
             json!({"swarm_id": SWARM, "operation_id": id, "expected_revision": expected,
                 "digest": format!("sha256:{}", "aa".repeat(32)), "policy": policy()})
         };
-        let with = who(&h, "operator", true, Version::V0_3);
-        let without = who(&h, "operator", false, Version::V0_3);
+        let with = who(&h, "operator", true);
+        let without = who(&h, "operator", false);
         let get = json!({"swarm_id": SWARM});
         h.approve("operator", "policy.commit", &commit("p-1", 1))
             .unwrap();
@@ -506,10 +470,6 @@ mod tests {
         assert_eq!(again.ok(), done.ok());
         assert!(h.call(&with, "policy.get", &get).ok().is_some());
         assert!(h.call(&with, "policy.commit", &next).ok().is_some());
-        for version in [Version::V0_1, Version::V0_2] {
-            let old = who(&h, "operator", false, version);
-            assert!(h.call(&old, "policy.get", &get).ok().is_some(), "{version}");
-        }
         // A `kernel` Swarm needs no echo.
         let r = h.call(&without, "policy.get", &json!({"swarm_id": KERNEL}));
         assert_ne!(r.code(), Some("conflict"), "{r:?}");

@@ -13,7 +13,6 @@ mod tests {
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
@@ -153,7 +152,7 @@ mod tests {
 
         /// The whole answer, result or error.
         fn answer(&mut self, caller: &Caller, name: &str, params: &Value) -> Value {
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": name, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -171,7 +170,7 @@ mod tests {
 
         fn operator(&mut self, name: &str, params: &Value) -> Value {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(1_000));
             self.request(&caller, name, params)
         }
 
@@ -182,7 +181,7 @@ mod tests {
 
         fn resolve_is_refused(&mut self, id: &str, reason: &str) {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(1_000));
             let body = self.answer(&caller, "intent.resolve", &retry(id));
             assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
             assert_eq!(body["error"]["data"]["reason"], json!(reason), "{body}");
@@ -190,7 +189,7 @@ mod tests {
 
         fn driver(&mut self, name: &str, params: &Value) -> Value {
             let caller = self.h.caller("driver").unwrap();
-            let caller = caller.on(ConnectionId(self.driver)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(self.driver));
             self.request(&caller, name, params)
         }
 

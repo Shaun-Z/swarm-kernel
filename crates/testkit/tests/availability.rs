@@ -264,23 +264,6 @@ mod tests {
         );
     }
 
-    /// Protocol 0.2 does not know the method: the connection ends.
-    #[test]
-    fn a_lower_version_does_not_know_the_method() {
-        let mut step = call(
-            "r",
-            "w",
-            "driver_a",
-            params(SWARM, ALICE, 1, "r", json!({"state": "available"})),
-        );
-        step["version"] = json!("0.2");
-        run(
-            json!({"fixture": fixture(), "steps": [step]}),
-            json!({"step_expectations": [
-                {"name": "r", "error_code": "protocol_error", "closed": true}]}),
-        );
-    }
-
     /// A `native` Swarm refuses the method, also without the capability, and a
     /// never-switched one too.
     #[test]

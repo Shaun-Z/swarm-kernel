@@ -116,8 +116,6 @@ fn a_passphrase_operator_needs_a_grant_and_consumes_it_once() {
     run(
         json!({"fixture": f, "steps": [
             resolve("without", "res-0"),
-            {"name": "low", "version": "0.2", "caller": "operator", "method": "delivery.resolve",
-                "params": resolve_params("res-0")},
             resolve("with", "res-1"),
             // A retry of the committed operation replays it and needs no grant.
             resolve("retry", "res-1"),
@@ -128,7 +126,6 @@ fn a_passphrase_operator_needs_a_grant_and_consumes_it_once() {
         json!({
             "step_expectations": [
                 {"name": "without", "error_code": "forbidden", "error_reason": "approval_required"},
-                {"name": "low", "error_code": "forbidden", "error_data_absent": true},
                 {"name": "with", "result_fields": {"state": "failed"}},
                 {"name": "retry", "same_result_as": "with"},
                 {"name": "other_operator", "result_fields": {"revision": 1}}

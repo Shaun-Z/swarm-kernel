@@ -1,10 +1,7 @@
-//! Protocol 0.3 authority methods and gates (SPEC §14.1, §14.2):
+//! Authority methods and gates (SPEC §14.1, §14.2):
 //! `swarm.list`, `operation.lookup`, `driver.attach`, the attached Driver connections
 //! of a `kernel` Swarm (one per driver principal, SPEC §15.4), lease revocation, and
-//! the version, managed-native, attachment and admission gates in front of the
-//! 0.1/0.2 methods.
-//!
-//! No production path makes a Swarm `kernel` yet (P3-10); only test fixtures do.
+//! the managed-native, attachment and admission gates in front of the other methods.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +24,6 @@ use swarm_kernel_proto::authority::{
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 
 use swarm_kernel_proto::ext_paseo::switch::RegistrationWire;
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 
 use super::Outcome;
@@ -202,8 +198,6 @@ pub(crate) enum DriverRefusal {
     /// The record could not be read: fail closed.
     Unread(KernelError),
     Error(Reason),
-    /// A lower session on a `kernel` or managed `native` Swarm.
-    Forbidden,
 }
 
 impl DriverRefusal {
@@ -211,7 +205,6 @@ impl DriverRefusal {
         match self {
             DriverRefusal::Unread(e) => e,
             DriverRefusal::Error(r) => refused(r),
-            DriverRefusal::Forbidden => KernelError::Forbidden,
         }
     }
 }
@@ -266,13 +259,6 @@ impl<S: Store> Service<S> {
             Err(e) => return DriverAccess::Refused(DriverRefusal::Unread(e)),
         };
         let managed = record.is_managed_native();
-        if caller.version < Version::V0_3 {
-            return if record.is_kernel() || managed {
-                DriverAccess::Refused(DriverRefusal::Forbidden)
-            } else {
-                DriverAccess::Native
-            };
-        }
         if managed {
             return DriverAccess::Refused(DriverRefusal::Error(Reason::NotKernelPrimary));
         }
@@ -473,11 +459,9 @@ impl<S: Store> Service<S> {
         }
         // The policy of a `native` Swarm belongs to the extension (SPEC §15.12): before the
         // replay and the gate, so that nothing stored is answered and no grant is spent.
-        // Sessions below 0.3 cannot ask for the echo and keep their rules; H1-7 ends them and
-        // with them this version test. Nothing else decides this rule.
+        // Nothing else decides this rule.
         if !record.is_kernel()
             && !caller.extension
-            && caller.version >= Version::V0_3
             && matches!(method, Method::PolicyCommit | Method::PolicyGet)
         {
             return Err(refused(Reason::NotKernelAuthority));
@@ -486,27 +470,20 @@ impl<S: Store> Service<S> {
         // `native` Swarm drivers cannot read (SPEC §14.11 Feed view proof).
         let managed_write =
             record.is_managed_native() && (is_driver_write(method) || is_driver_feed_read(params));
-        if caller.version < Version::V0_3 {
-            // A lower client cannot follow the 0.3 rules: `forbidden`, no `data`.
-            if record.is_kernel() || managed_write {
-                return Err(KernelError::Forbidden);
-            }
-        } else {
-            if managed_write || (is_kernel_only(method) && !record.is_kernel()) {
-                return Err(refused(Reason::NotKernelPrimary));
-            }
-            if let Method::Extension(m) = method
-                && ext_paseo::native_only(m)
-                && record.is_kernel()
-            {
-                return Err(refused(Reason::NotNative));
-            }
-            // Nobody can attach to a marked Swarm. A driver still ends its own sessions
-            // there: the owner in their rows is enough (SPEC §15.11).
-            let ends_in_damage = matches!(params, Params::SessionEnd(_)) && self.is_damaged(&swarm);
-            if record.is_kernel() && is_attached_only(caller, params) && !ends_in_damage {
-                self.check_attached(caller, &record)?;
-            }
+        if managed_write || (is_kernel_only(method) && !record.is_kernel()) {
+            return Err(refused(Reason::NotKernelPrimary));
+        }
+        if let Method::Extension(m) = method
+            && ext_paseo::native_only(m)
+            && record.is_kernel()
+        {
+            return Err(refused(Reason::NotNative));
+        }
+        // Nobody can attach to a marked Swarm. A driver still ends its own sessions
+        // there: the owner in their rows is enough (SPEC §15.11).
+        let ends_in_damage = matches!(params, Params::SessionEnd(_)) && self.is_damaged(&swarm);
+        if record.is_kernel() && is_attached_only(caller, params) && !ends_in_damage {
+            self.check_attached(caller, &record)?;
         }
         if is_admission(method) && record.open_phase().is_some() {
             return Err(refused(Reason::TransitionInProgress));

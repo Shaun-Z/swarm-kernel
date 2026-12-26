@@ -144,7 +144,7 @@ mod tests {
             .caller(who)
             .unwrap()
             .on(ConnectionId(u64::from(who == "driver")));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -167,7 +167,7 @@ mod tests {
 
     fn try_ack<S: FixtureStore>(h: &mut Harness<S>, who: &Caller, ids: &[Value]) -> Response {
         let p = json!({"message_ids": ids});
-        h.call_at(who, "0.4".parse().unwrap(), "message.ack", &p)
+        h.call(who, "message.ack", &p)
     }
 
     /// The results of `message.ack` for messages `ns`, which it names in their order.
@@ -360,7 +360,7 @@ mod tests {
             json!({"message_ids": [seq(1)], "swarm_id": SWARM}),
             json!({"message_ids": [seq(0)]}),
         ] {
-            let r = h.call_at(&who, "0.4".parse().unwrap(), "message.ack", &p);
+            let r = h.call(&who, "message.ack", &p);
             assert_eq!(r.code(), Some("invalid_params"), "{p}");
             assert_eq!(state(&h, 1).0, DeliveryState::Queued, "{p}");
         }

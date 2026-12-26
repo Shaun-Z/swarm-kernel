@@ -505,7 +505,7 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
                     .ok_or_else(|| "version".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![Version::V0_1],
+        None => swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
     };
     let instance =
         KernelInstanceId::parse(s(&["discovery_file", "kernel_instance_id"]).unwrap_or(DEFAULT_ID))
@@ -597,7 +597,7 @@ fn run_handshake(v: &Vector) -> R {
             }
             // As a `hello.client_nonce`, before authentication.
             let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
-                "versions": ["0.1"], "role": "driver", "capabilities": [], "client_nonce": text}});
+                "versions": ["0.4"], "role": "driver", "capabilities": [], "client_nonce": text}});
             let mut pre = PreAuth::new(ctx.kernel.clone()).ok_or("kernel config")?;
             let step = pre.on_payload(hello.to_string().as_bytes(), &ctx.nonce, &ctx.tokens);
             let PreAuthStep::Close { reply: Some(reply) } = step else {
@@ -622,7 +622,7 @@ fn run_handshake(v: &Vector) -> R {
     let version = ctx_value
         .get("version")
         .and_then(Value::as_str)
-        .unwrap_or("0.1");
+        .unwrap_or("0.4");
     let hello_done = ctx_value
         .get("hello_completed")
         .and_then(Value::as_bool)

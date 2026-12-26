@@ -549,7 +549,6 @@ mod tests {
     #[test]
     fn a_switch_stores_that_it_brought_the_placement() {
         use swarm_kernel_core::authority::PlacementOrigin;
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::caller::ConnectionId;
         use swarm_kernel_testkit::backend::FixtureStore;
         use swarm_kernel_testkit::vectors::authority_harness;
@@ -562,7 +561,7 @@ mod tests {
             let mut h = authority_harness::<S>(&f).unwrap();
             let op = h.caller("operator").unwrap().on(ConnectionId(1));
             let mut ask = |method: &str, p: &Value| {
-                let r = h.call_at(&op, Version::V0_3, method, p);
+                let r = h.call(&op, method, p);
                 r.ok().unwrap_or_else(|| panic!("{method}: {r:?}")).clone()
             };
             let transition = ask("paseo.swarm.mode.begin", &b)["transition_id"].clone();
@@ -594,7 +593,6 @@ mod tests {
         use swarm_kernel_core::traits::{
             AuthorityStore, ControlStore, NoFaults, PrincipalRef, WallMs,
         };
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::caller::ConnectionId;
         use swarm_kernel_server::{Config, Service};
         use swarm_kernel_store::points;
@@ -608,11 +606,10 @@ mod tests {
         grant(&mut f, "operator", &b);
         let mut h = authority_harness::<SqliteStore>(&f).unwrap();
         let op = h.caller("operator").unwrap().on(ConnectionId(1));
-        let begun = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.begin", &b);
+        let begun = h.call(&op, "paseo.swarm.mode.begin", &b);
         let transition = begun.ok().unwrap()["transition_id"].clone();
-        let settled = h.call_at(
+        let settled = h.call(
             &op,
-            Version::V0_3,
             "paseo.swarm.mode.settle",
             &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
         );
@@ -638,7 +635,7 @@ mod tests {
                 .map_err(|e| e.to_string());
             *out.lock().unwrap() = Some(r);
         });
-        let committed = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.commit",
+        let committed = h.call(&op, "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c", "transition_id": transition,
                 "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
         assert_eq!(slot.lock().unwrap().take(), Some(Ok(())));
@@ -649,19 +646,14 @@ mod tests {
         let swarm = SWARM.parse().unwrap();
         let record = store.authority(&swarm).unwrap().unwrap();
         assert_eq!(record.ext.mode_revision, 0);
-        let get = h.call_at(
-            &op,
-            Version::V0_3,
-            "paseo.swarm.mode.get",
-            &json!({"swarm_id": SWARM}),
-        );
+        let get = h.call(&op, "paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         let get = get.ok().unwrap();
         assert!(get.get("last_transition").is_none());
         // The transition stays open, so the operator can commit again without it.
         assert_eq!(get["record"]["transition"]["transition_id"], transition);
         assert_eq!(get["record"]["transition"]["phase"], "fencing_in");
         // Field for field the refusal a commit gets once the revocation is stored.
-        let again = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.commit",
+        let again = h.call(&op, "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c2", "transition_id": transition,
                 "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
         let error = |r: &swarm_kernel_testkit::harness::Response| {
@@ -681,12 +673,11 @@ mod tests {
         method: &str,
         params: &Value,
     ) -> (bool, bool) {
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::fakes::SeededRandom;
         use swarm_kernel_testkit::harness::NoTokens;
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(c.clone());
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         else {
@@ -716,7 +707,6 @@ mod tests {
         use swarm_kernel_core::traits::{
             AuthorityStore, ControlStore, FaultInjector, OperationKey, PrincipalRef, WallMs,
         };
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::caller::ConnectionId;
         use swarm_kernel_server::{Config, Service};
         use swarm_kernel_store::points;
@@ -730,11 +720,10 @@ mod tests {
         grant(&mut f, "operator", &b);
         let mut h = authority_harness::<SqliteStore>(&f).unwrap();
         let op = h.caller("operator").unwrap().on(ConnectionId(1));
-        let begun = h.call_at(&op, Version::V0_3, "paseo.swarm.mode.begin", &b);
+        let begun = h.call(&op, "paseo.swarm.mode.begin", &b);
         let transition = begun.ok().unwrap()["transition_id"].clone();
-        let settled = h.call_at(
+        let settled = h.call(
             &op,
-            Version::V0_3,
             "paseo.swarm.mode.settle",
             &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
         );
@@ -775,7 +764,7 @@ mod tests {
         });
         let (unauthenticated, closed) = wire_call_closing(
             &mut h,
-            &op.clone().at(Version::V0_3),
+            &op.clone(),
             "paseo.swarm.mode.commit",
             &json!({"operation_id": "op-c", "transition_id": transition, "bindings": []}),
         );
