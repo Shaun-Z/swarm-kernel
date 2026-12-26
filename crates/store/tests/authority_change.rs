@@ -18,6 +18,8 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::in_parts;
+    use swarm_kernel_testkit::parts::Part;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -1158,8 +1160,8 @@ mod tests {
         did
     }
 
-    fn all_sequences(native: bool, most: usize) {
-        let cases = part(sequences(native, most));
+    fn all_sequences(native: bool, most: usize, p: Part) {
+        let cases = p.take(part(sequences(native, most)));
         let did = sweep(&cases, |s| Ok(sequence(native, s)));
         println!("{did} of {} sequences", cases.len());
     }
@@ -1177,15 +1179,17 @@ mod tests {
         assert!(sequence(steps.starts_with(['n', 'i', 'k']), &steps));
     }
 
-    #[test]
-    fn who_can_act_after_any_sequence_of_changes() {
-        all_sequences(false, steps(3));
+    fn who_can_act_after_any_sequence_of_changes(p: Part) {
+        all_sequences(false, steps(3), p);
     }
 
-    #[test]
-    fn who_can_act_after_any_sequence_from_a_native_swarm() {
-        all_sequences(true, steps(3));
+    in_parts!(who_can_act_after_any_sequence_of_changes: part_0 part_1);
+
+    fn who_can_act_after_any_sequence_from_a_native_swarm(p: Part) {
+        all_sequences(true, steps(3), p);
     }
+
+    in_parts!(who_can_act_after_any_sequence_from_a_native_swarm: part_0 part_1);
 
     // ------------------------------------------------------------ one transaction
 

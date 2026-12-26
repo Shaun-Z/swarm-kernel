@@ -27,6 +27,8 @@ mod tests {
     use swarm_kernel_testkit::backend::{DirGuard, temp_store_dir};
     use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::in_parts;
+    use swarm_kernel_testkit::parts::Part;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -780,8 +782,7 @@ mod tests {
 
     /// Work for a member that ended, or a member whose work ended, that damage kept open: the
     /// start after the repair closes it before a driver is offered it.
-    #[test]
-    fn a_member_of_the_holder_does_not_start_after_a_repair() {
+    fn a_member_of_the_holder_does_not_start_after_a_repair(p: Part) {
         let sound = sound();
         let db = open(&sound.dir.join("ledger.sqlite3"));
         let mut cases = Vec::new();
@@ -806,6 +807,7 @@ mod tests {
                 }
             }
         }
+        let cases = p.take(cases);
         let wrong = Mutex::new(Vec::new());
         let ran = AtomicUsize::new(0);
         each(&cases, |(cell, name, to, was)| {
@@ -881,7 +883,9 @@ mod tests {
                 }
             }
         });
-        assert!(ran.load(Ordering::Relaxed) > 100);
+        // More than 100 over all parts.
+        let ran = ran.load(Ordering::Relaxed);
+        assert!(ran.saturating_mul(p.of) > 100, "{ran}");
         let wrong = wrong.into_inner().unwrap();
         assert!(
             wrong.is_empty(),
@@ -890,6 +894,8 @@ mod tests {
             &wrong[..wrong.len().min(20)]
         );
     }
+
+    in_parts!(a_member_of_the_holder_does_not_start_after_a_repair: part_0 part_1 part_2);
 
     /// The row of a member that has not started is missing. Its `create` is offered to nobody,
     /// neither before the rotation nor after it: whoever carried it out would start an agent

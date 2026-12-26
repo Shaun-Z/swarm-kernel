@@ -26,6 +26,8 @@ mod tests {
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM as BAD};
+    use swarm_kernel_testkit::in_parts;
+    use swarm_kernel_testkit::parts::Part;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -10208,8 +10210,7 @@ mod tests {
         /// The same for every other word that the state of a row can have. A settled word
         /// without its time is damage: the row still waits, and is there again after the
         /// repair.
-        #[test]
-        fn beside_another_state_a_commit_goes_by_the_start() {
+        fn beside_another_state_a_commit_goes_by_the_start(p: Part) {
             let mut cases = Vec::new();
             for world in WORLDS {
                 let mut hidden = std::collections::BTreeSet::new();
@@ -10226,8 +10227,10 @@ mod tests {
                 };
                 assert!(hidden.iter().eq(all), "{} {hidden:?}", world.0);
             }
-            by_the_start(&cases);
+            by_the_start(&p.take(cases));
         }
+
+        in_parts!(beside_another_state_a_commit_goes_by_the_start: part_0 part_1);
 
         /// See `beside_damage_a_commit_goes_by_the_start`.
         fn by_the_start(cases: &[((String, World), &str)]) {
@@ -12535,8 +12538,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             /// One value and one end for each column and history, and every end for an epoch that is
             /// none;
             /// `VERIFIER_ALL` takes every value, `VERIFIER_PART=n/of` a part of the cases.
-            #[test]
-            fn no_history_hides_a_lost_session_from_an_end() {
+            #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+            fn no_history_hides_a_lost_session_from_an_end(p: Part) {
                 let every = std::env::var("VERIFIER_ALL").is_ok();
                 let mut cases = Vec::new();
                 for (n, history) in HISTORIES.into_iter().enumerate() {
@@ -12559,7 +12562,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         }
                     }
                 }
-                let cases = part(cases);
+                let cases = p.take(part(cases));
                 let failed = sweep(&cases, |(history, bad, end)| beside(history, bad, end));
                 assert!(
                     failed.is_empty(),
@@ -12568,6 +12571,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     cases.len()
                 );
             }
+
+            in_parts!(no_history_hides_a_lost_session_from_an_end: part_0 part_1 part_2 part_3);
 
             /// The sessions of the member that are over, by whatever ended them.
             fn over(w: &World) -> Vec<Value> {
@@ -12669,8 +12674,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
             /// One value of each column of each row for each history; see
             /// `no_history_hides_a_lost_session_from_an_end` for the options.
-            #[test]
-            fn no_damage_of_an_older_session_gives_it_back() {
+            #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+            fn no_damage_of_an_older_session_gives_it_back(p: Part) {
                 let every = std::env::var("VERIFIER_ALL").is_ok();
                 let mut cases = Vec::new();
                 for (h, history) in HISTORIES.into_iter().enumerate() {
@@ -12699,7 +12704,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         }
                     }
                 }
-                let cases = part(cases);
+                let cases = p.take(part(cases));
                 let failed = sweep(&cases, |(history, last, n, bad, end)| {
                     beside_an_older_one(history, *last, *n, bad, end)
                 });
@@ -12711,11 +12716,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 );
             }
 
+            in_parts!(no_damage_of_an_older_session_gives_it_back: part_0 part_1 part_2 part_3 part_4 part_5);
+
             /// A hand-back can leave the session of an earlier holder open beside that of the
             /// later one, or alone. No damage of one of these rows gives a session more than it
             /// keeps when nothing is damaged, whoever has the name afterwards.
-            #[test]
-            fn no_damage_gives_back_a_session_that_a_hand_back_left() {
+            fn no_damage_gives_back_a_session_that_a_hand_back_left(p: Part) {
                 let world = |n: usize| {
                     let (who, mut h) = super::super::handed_back::left_over(n);
                     attach(&mut h, "attach-hb");
@@ -12871,7 +12877,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         }
                     }
                 }
-                let cases = part(cases);
+                let cases = p.take(part(cases));
                 let failed = sweep(&cases, |(n, end, row, bad)| {
                     let case = format!("{n}, {end}, row {row}, {} = {}", bad.column, bad.value);
                     let sound = run(*n, end, None)
@@ -12895,6 +12901,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     cases.len()
                 );
             }
+
+            in_parts!(no_damage_gives_back_a_session_that_a_hand_back_left: part_0 part_1 part_2);
         }
     }
 
@@ -16793,9 +16801,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             }
         }
 
-        #[test]
-        fn no_failed_read_or_write_of_a_start_serves_a_damaged_swarm() {
-            for broken in BROKEN {
+        #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+        fn no_failed_read_or_write_of_a_start_serves_a_damaged_swarm(p: Part) {
+            for broken in p.take(BROKEN.to_vec()) {
                 let damaged = || {
                     let h = sound(super::gains::plain);
                     assert_eq!(raw(&h).execute(broken, [BAD]).unwrap(), 1);
@@ -16845,6 +16853,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
             }
         }
+
+        in_parts!(no_failed_read_or_write_of_a_start_serves_a_damaged_swarm: part_0 part_1 part_2);
 
         /// The keys of `meta` and `counters`, and numbers that would be given out again.
         #[test]
@@ -20315,8 +20325,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// to a driver is stranded, and after the return nothing more goes out than in a
         /// sound Swarm. One value of each column of each row for each request; for the options
         /// see `an_end_beside_any_damage_is_settled_after_the_repair`.
-        #[test]
-        fn a_hand_back_before_the_first_start_leaves_nothing() {
+        #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+        fn a_hand_back_before_the_first_start_leaves_nothing(p: Part) {
             let tables = [("sessions", "swarm_id"), ("deliveries", "swarm")];
             let mut values = VALUES.to_vec();
             values.extend(["-1", "0", "5", "''"]);
@@ -20344,7 +20354,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/61".into());
             let (first, of) = part.split_once('/').unwrap();
             let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
-            let cases: Vec<_> = cases.into_iter().skip(first).step_by(of).collect();
+            let cases = p.take(cases.into_iter().skip(first).step_by(of).collect());
             let whats: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
             let sound: BTreeMap<_, _> = whats
                 .iter()
@@ -20385,6 +20395,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             );
         }
 
+        in_parts!(a_hand_back_before_the_first_start_leaves_nothing: part_0 part_1 part_2);
+
         /// The column that says to which Swarm a row belongs.
         fn damage_key(table: &str) -> &'static str {
             if table == "deliveries" {
@@ -20398,8 +20410,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// column of each row for each request. `VERIFIER_ALL` takes all values, and
         /// `VERIFIER_PART=n/of`, `VERIFIER_WHAT` (a part of the requests' names) and
         /// `VERIFIER_DAMAGE` (a part of "table column") choose the cases.
-        #[test]
-        fn an_end_beside_any_damage_is_settled_after_the_repair() {
+        #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+        fn an_end_beside_any_damage_is_settled_after_the_repair(p: Part) {
             let tables = [
                 ("sessions", "swarm_id"),
                 ("intents", "swarm_id"),
@@ -20459,9 +20471,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/331".into());
             let (first, of) = part.split_once('/').unwrap();
             let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
-            let cases: Vec<_> = cases.into_iter().skip(first).step_by(of).collect();
+            let cases = p.take(cases.into_iter().skip(first).step_by(of).collect());
             settled(&cases);
         }
+
+        in_parts!(an_end_beside_any_damage_is_settled_after_the_repair: part_0 part_1 part_2 part_3);
 
         fn settled(cases: &[(&str, Damage, bool)]) {
             let whats: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
@@ -20610,8 +20624,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// A session that does not say whose it is has no power after its member has ended and
         /// somebody else has the name, whoever ended the member (D4 of #813), nor has one whose
         /// epoch cannot be read (D6 of #832).
-        #[test]
-        fn a_name_given_again_gives_nothing_to_the_first_session() {
+        fn a_name_given_again_gives_nothing_to_the_first_session(p: Part) {
             let mut cases = Vec::new();
             for what in THEN.into_iter().filter(|w| names_again(w)) {
                 let name = parts(what).1.unwrap().split(' ').nth(1).unwrap();
@@ -20629,16 +20642,18 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
             }
             assert_eq!(cases.len(), 92);
-            settled(&cases);
+            settled(&p.take(cases));
         }
+
+        in_parts!(a_name_given_again_gives_nothing_to_the_first_session: part_0 part_1 part_2);
 
         /// A row that waits looks as if it were over, because its state has another word. What it
         /// stands for does not come back with the repair when the operator has given the name
         /// again (#936). The standing test takes one word for each row and the requests that a
         /// kernel failed which went by the word; `VERIFIER_ALL` takes everything, and
         /// `VERIFIER_PART=n/of` and `VERIFIER_WHAT` choose the cases.
-        #[test]
-        fn a_row_that_only_looks_over_is_settled_after_the_repair() {
+        #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
+        fn a_row_that_only_looks_over_is_settled_after_the_repair(p: Part) {
             const FAILED: [&str; 7] = [
                 "one top, name top bound",
                 "remove top, name top",
@@ -20675,13 +20690,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/1".into());
             let (first, of) = part.split_once('/').unwrap();
             let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
-            let cases: Vec<_> = cases.into_iter().skip(first).step_by(of).collect();
+            let cases = p.take(cases.into_iter().skip(first).step_by(of).collect());
             settled(&cases);
         }
 
+        in_parts!(a_row_that_only_looks_over_is_settled_after_the_repair: part_0 part_1);
+
         /// The kinds of rows that an end passes over, each by a case of its own.
-        #[test]
-        fn what_an_end_passed_over_is_settled_after_the_repair() {
+        fn what_an_end_passed_over_is_settled_after_the_repair(p: Part) {
             let mut cases = Vec::new();
             let mut add = |whats: &[&'static str], d: &Damage| {
                 for what in whats {
@@ -20743,8 +20759,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 &["stop_all"],
                 &named("lineage", "member_id", "'x'", &of("top")),
             );
-            settled(&cases);
+            settled(&p.take(cases));
         }
+
+        in_parts!(what_an_end_passed_over_is_settled_after_the_repair: part_0 part_1);
 
         /// A start changes nothing in a sound Swarm, whatever was ended there before.
         #[test]
