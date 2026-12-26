@@ -1326,6 +1326,17 @@ fn delivery_lines<S: Store>(store: &S, p: DeliveryResolveParams) -> Result<Lines
         accept_duplicate,
         operation_id: _, // in the head
     } = p;
+    let (action, effect) = match action {
+        wire::ResolveAction::Cancel => return Err("a cancel needs no approval".to_owned()),
+        wire::ResolveAction::Abandon => (
+            "abandon",
+            "The delivery ends as failed. The recipient may have seen the message.",
+        ),
+        wire::ResolveAction::Requeue => (
+            "requeue",
+            "The message is delivered again. The recipient may see it twice.",
+        ),
+    };
     let record = authority_of(store, &swarm_id.0)?;
     let d = store.delivery(&delivery_id.0).map_err(unreadable)?;
     let d = d
@@ -1337,16 +1348,6 @@ fn delivery_lines<S: Store>(store: &S, p: DeliveryResolveParams) -> Result<Lines
             d.status.state.as_str()
         ));
     }
-    let (action, effect) = match action {
-        wire::ResolveAction::Abandon => (
-            "abandon",
-            "The delivery ends as failed. The recipient may have seen the message.",
-        ),
-        wire::ResolveAction::Requeue => (
-            "requeue",
-            "The message is delivered again. The recipient may see it twice.",
-        ),
-    };
     Ok(vec![
         swarm_line(&record),
         field("delivery", d.delivery_id),

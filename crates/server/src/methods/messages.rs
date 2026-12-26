@@ -388,6 +388,8 @@ impl<S: Store> Service<S> {
                 expires_at_ms: longest,
                 stranded: true,
                 withdrawn: true,
+                // Never together with `withdrawn`, which is longer.
+                exposed: false,
             },
             sender_auth: SenderAuthWire::Session,
             credential_id: Some(Str(swarm_kernel_core::ids::CredentialId::from_u128(

@@ -15,11 +15,12 @@
         "action": {
           "enum": [
             "abandon",
+            "cancel",
             "requeue"
           ]
         },
         "accept_duplicate": {
-          "description": "Required as true for requeue when the driver lacks idempotent_deliver; MUST be absent for abandon.",
+          "description": "Required as true for requeue when the driver lacks idempotent_deliver; MUST be absent for abandon and cancel.",
           "type": "boolean"
         },
         "operation_id": {
@@ -36,7 +37,10 @@
       "if": {
         "properties": {
           "action": {
-            "const": "abandon"
+            "enum": [
+              "abandon",
+              "cancel"
+            ]
           }
         }
       },
@@ -54,9 +58,14 @@
         "state": {
           "enum": [
             "failed",
+            "expired",
             "queued"
           ],
           "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
+        },
+        "exposed": {
+          "description": "Present when the recipient may have read the message (SPEC §15.9).",
+          "const": true
         }
       },
       "required": [

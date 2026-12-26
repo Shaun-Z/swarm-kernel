@@ -1089,11 +1089,14 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
         }
         Method::DeliveryResolve => {
             let p: DeliveryResolveParams = envelope::typed_checked(params).map_err(bad)?;
-            let requeue = match p.action {
-                ResolveAction::Abandon => None,
-                ResolveAction::Requeue => Some(p.accept_duplicate.unwrap_or(false)),
+            let event = match p.action {
+                ResolveAction::Abandon => DeliveryEvent::OperatorAbandon,
+                ResolveAction::Cancel => DeliveryEvent::OperatorCancel,
+                ResolveAction::Requeue => DeliveryEvent::OperatorRequeue {
+                    accept_duplicate: p.accept_duplicate.unwrap_or(false),
+                },
             };
-            vec![SimOp::Resolve { caller, requeue }]
+            vec![SimOp::Resolve { caller, event }]
         }
         other => {
             return Err(format!(

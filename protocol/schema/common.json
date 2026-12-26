@@ -337,6 +337,10 @@
         "withdrawn": {
           "description": "Present when the rotation of a leaked driver token took the message out of the inbox (SPEC §12.2).",
           "const": true
+        },
+        "exposed": {
+          "description": "Present on a delivery that is queued, expired or failed and that the recipient may have read (SPEC §15.9).",
+          "const": true
         }
       },
       "required": [

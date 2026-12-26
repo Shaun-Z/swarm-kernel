@@ -126,11 +126,19 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
             expires_at_ms: uint53(d.expires_at.0)?,
             stranded: d.domain.stranded,
             withdrawn: d.withdrawn,
+            exposed: exposed(d),
         },
         sender_auth,
         credential_id,
     };
     Ok((record, c))
+}
+
+/// Whether the recipient may have read the message although its state does not say so
+/// (SPEC §15.9): the other states are those of a message that was handed over, or may be.
+pub fn exposed(d: &swarm_kernel_core::traits::DeliveryRecord) -> bool {
+    use swarm_kernel_core::delivery::DeliveryState as S;
+    d.exposed && matches!(d.status.state, S::Queued | S::Expired | S::Failed)
 }
 
 /// `message.state` params for a delivery.
@@ -145,6 +153,7 @@ pub fn state_params(
         outcome_unknown: delivery.status.outcome_unknown,
         stranded: delivery.domain.stranded,
         withdrawn: delivery.withdrawn,
+        exposed: exposed(delivery),
     })
 }
 

@@ -22,10 +22,10 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
-    DeliveryResolveParams, DriverBinding, DriverLeaseParams, DriverLeaseResult,
-    DriverOccupancyParams, DriverReconcileParams, DriverReconcileResult, DriverReportParams, Empty,
-    Lease, LeaseRecipient, Outcome as ReportOutcome, ResolveAction, ResolvedDelivery,
-    SessionOccupancy, SessionRef, StateResult, StateWire,
+    DeliveryResolveParams, DeliveryResolveResult, DriverBinding, DriverLeaseParams,
+    DriverLeaseResult, DriverOccupancyParams, DriverReconcileParams, DriverReconcileResult,
+    DriverReportParams, Empty, Lease, LeaseRecipient, Outcome as ReportOutcome, ResolveAction,
+    ResolvedDelivery, SessionOccupancy, SessionRef, StateResult, StateWire,
 };
 
 use super::Outcome;
@@ -1269,10 +1269,11 @@ impl<S: Store> Service<S> {
             .filter(|d| d.message_id.swarm == swarm)
             .ok_or_else(not_found)?;
         let event = match (p.action, p.accept_duplicate) {
-            (ResolveAction::Abandon, Some(_)) => {
+            (ResolveAction::Abandon | ResolveAction::Cancel, Some(_)) => {
                 return Err(invalid("accept_duplicate applies only to requeue"));
             }
             (ResolveAction::Abandon, None) => DeliveryEvent::OperatorAbandon,
+            (ResolveAction::Cancel, None) => DeliveryEvent::OperatorCancel,
             (ResolveAction::Requeue, accept) => DeliveryEvent::OperatorRequeue {
                 accept_duplicate: accept.unwrap_or(false),
             },
@@ -1280,9 +1281,16 @@ impl<S: Store> Service<S> {
         // Expiry first (SPEC §15.9): a stranded delivery past its deadline is
         // `expired`, and the resolve then gets `conflict`.
         let d = self.expire_stranded_first(d)?;
-        if d.status.state != DeliveryState::Uncertain {
+        if p.action == ResolveAction::Cancel {
+            // A driver that leased it first has won.
+            if d.status.state != DeliveryState::Queued {
+                return Err(KernelError::Conflict(
+                    "only a waiting delivery can be canceled",
+                ));
+            }
+        } else if d.status.state != DeliveryState::Uncertain {
             return Err(KernelError::Conflict(
-                "only an uncertain delivery can be resolved",
+                "only an uncertain delivery can be abandoned or queued again",
             ));
         }
         // No cross-domain requeue (SPEC §15.9): only an unstranded delivery whose
@@ -1315,8 +1323,13 @@ impl<S: Store> Service<S> {
                 format!("{} {:?}", Self::who(caller), p.action),
             ),
         };
-        let result = to_object(&StateResult {
+        let after = DeliveryRecord {
+            status: w.next,
+            ..d
+        };
+        let result = to_object(&DeliveryResolveResult {
             state: StateWire::from(w.next.state),
+            exposed: crate::content::exposed(&after),
         })?;
         let op = self.operation(key, digest, &result)?;
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;

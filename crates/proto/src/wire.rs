@@ -190,6 +190,9 @@ pub struct DeliveryView {
     /// The rotation of a leaked driver token took it out of the inbox (SPEC §12.2).
     #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
     pub withdrawn: bool,
+    /// The recipient may have read it, which the state does not say (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1157,6 +1160,7 @@ pub type DriverOccupancyResult = Empty;
 #[serde(rename_all = "snake_case")]
 pub enum ResolveAction {
     Abandon,
+    Cancel,
     Requeue,
 }
 
@@ -1175,7 +1179,14 @@ pub struct DeliveryResolveParams {
     pub operation_id: Str<OperationId>,
 }
 
-pub type DeliveryResolveResult = StateResult;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryResolveResult {
+    pub state: StateWire,
+    /// The recipient may have read it, which the state does not say (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
+}
 
 // ---------------------------------------------------------------- events
 
@@ -1194,6 +1205,9 @@ pub struct MessageStateParams {
     /// The rotation of a leaked driver token took it out of the inbox (SPEC §12.2).
     #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
     pub withdrawn: bool,
+    /// The recipient may have read it, which the state does not say (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
 }
 
 // ---------------------------------------------------------------- list limits
@@ -1231,9 +1245,9 @@ impl Limits for MessageListParams {
 }
 
 impl Limits for DeliveryResolveParams {
-    /// `accept_duplicate` is meaningless for `abandon` and must be absent.
+    /// `accept_duplicate` means something for `requeue` alone.
     fn within_limits(&self) -> bool {
-        !(self.action == ResolveAction::Abandon && self.accept_duplicate.is_some())
+        self.action == ResolveAction::Requeue || self.accept_duplicate.is_none()
     }
 }
 

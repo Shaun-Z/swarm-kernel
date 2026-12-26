@@ -52,7 +52,7 @@ pub enum SimOp {
     },
     Resolve {
         caller: Caller,
-        requeue: Option<bool>,
+        event: DeliveryEvent,
     },
     Deadline,
     AuthorizationLost,
@@ -178,17 +178,17 @@ impl DeliverySim {
                 }
                 self.apply_event(event)
             }
-            SimOp::Resolve { caller, requeue } => {
+            SimOp::Resolve { caller, event } => {
                 if caller != Caller::Operator {
                     return Err(SimError::Code(ErrorCode::Forbidden));
                 }
-                if state != DeliveryState::Uncertain {
+                let from = match event {
+                    DeliveryEvent::OperatorCancel => DeliveryState::Queued,
+                    _ => DeliveryState::Uncertain,
+                };
+                if state != from {
                     return Err(SimError::Code(ErrorCode::Conflict));
                 }
-                let event = match requeue {
-                    None => DeliveryEvent::OperatorAbandon,
-                    Some(accept_duplicate) => DeliveryEvent::OperatorRequeue { accept_duplicate },
-                };
                 self.apply_event(event)
             }
             SimOp::Deadline => self.apply_event(DeliveryEvent::Deadline),

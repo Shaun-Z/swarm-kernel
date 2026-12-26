@@ -126,6 +126,8 @@ pub enum DeliveryEvent {
     ReconcileUnknown,
     /// `delivery.resolve` with `abandon`.
     OperatorAbandon,
+    /// `delivery.resolve` with `cancel`: a waiting message ends.
+    OperatorCancel,
     /// `delivery.resolve` with `requeue`.
     OperatorRequeue { accept_duplicate: bool },
     /// SPEC §15.9 "Stranded": a bound delivery was found outside its deduplication
@@ -176,7 +178,7 @@ impl DeliveryEvent {
     }
 
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 22] = [
+    pub const ALL: [DeliveryEvent; 23] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -200,6 +202,7 @@ impl DeliveryEvent {
         DeliveryEvent::ReconcileNotAttempted,
         DeliveryEvent::ReconcileUnknown,
         DeliveryEvent::OperatorAbandon,
+        DeliveryEvent::OperatorCancel,
         DeliveryEvent::OperatorRequeue {
             accept_duplicate: true,
         },
@@ -284,6 +287,10 @@ pub fn transition(
                 Transition::to(S::Expired, false)
             })
         }
+
+        // The operator ends the wait whatever came before; the record goes on saying that
+        // an earlier attempt may have delivered it (SPEC §7.1).
+        (S::Queued, E::OperatorCancel) => Ok(Transition::to(S::Expired, unknown)),
 
         // The kernel cannot know whether the leased attempt ran (SPEC §14.6, §8).
         (S::Dispatching, E::AuthorizationLoss { .. }) => Ok(Transition::to(S::Uncertain, true)),
@@ -732,6 +739,20 @@ mod tests {
                 (S::Uncertain, false),
             ),
             (
+                S::Queued,
+                Some(true),
+                E::OperatorCancel,
+                None,
+                (S::Expired, true),
+            ),
+            (
+                S::Queued,
+                Some(false),
+                E::OperatorCancel,
+                None,
+                (S::Expired, false),
+            ),
+            (
                 S::Uncertain,
                 Some(true),
                 E::OperatorAbandon,
@@ -951,11 +972,10 @@ mod tests {
                             idempotent_deliver: idem,
                         },
                     ) {
-                        assert_ne!(
-                            t.next.state,
-                            S::Expired,
-                            "queued with unknown outcome must not expire: {event:?}"
-                        );
+                        // Only an operator ends it so, and the record keeps the doubt.
+                        let canceled = DeliveryStatus::new(S::Expired, true);
+                        assert_eq!(t.next.state == S::Expired, event == E::OperatorCancel);
+                        assert!(event != E::OperatorCancel || t.next == canceled);
                     }
                 }
             }

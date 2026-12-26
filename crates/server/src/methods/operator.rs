@@ -9,6 +9,7 @@ use swarm_kernel_core::ids::{OperationId, SwarmId};
 use swarm_kernel_core::operator::{Auth, GateKind, Grant, gate_kind, needs_grant};
 use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
 use swarm_kernel_proto::envelope::{Method, Named, Params};
+use swarm_kernel_proto::wire::ResolveAction;
 
 use crate::Caller;
 use crate::service::{Service, Store, audit};
@@ -171,6 +172,13 @@ impl<S: Store> Service<S> {
             }
             return Ok(());
         };
+        // To end one waiting message only takes something away, as `member.terminate`.
+        if let Params::DeliveryResolve(p) = params
+            && p.action == ResolveAction::Cancel
+        {
+            self.auth = token;
+            return Ok(());
+        }
         let has_passphrase = self.store.has_passphrase(&operator)?;
         // With a passphrase `intent.resolve` needs a grant on every Swarm. So the intent is
         // read only for a caller that has one, and nobody else learns that it is damaged.

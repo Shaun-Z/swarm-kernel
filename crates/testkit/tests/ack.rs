@@ -1,4 +1,5 @@
-//! `message.ack` (SPEC §15.9): a session acknowledges the messages of its member. On
+//! `message.ack` (SPEC §15.9): a session acknowledges the messages of its member, and
+//! `delivery.resolve` with `cancel` (§7.1): an operator ends a message that waits. On
 //! both stores and without Paseo. Crashes and races with another process are in
 //! `chain_fence.rs` and in the store's `ack_failures.rs`.
 
@@ -54,6 +55,8 @@ mod tests {
         a_held_delivery_is_released => held;
         an_operator_cannot_resolve_it => resolve;
         a_drain_accepts_it => drain;
+        an_operator_cancels_a_message_that_waits => cancel;
+        only_a_waiting_message_is_canceled => cancel_refused;
     }
 
     fn seq(n: u64) -> Value {
@@ -630,6 +633,96 @@ mod tests {
             assert_eq!(r.code(), Some("conflict"), "{action}");
         }
         assert_eq!(stored(&h, 1), d);
+    }
+
+    fn canceling(n: u64) -> Value {
+        json!({"swarm_id": SWARM, "delivery_id": dlv(n), "action": "cancel",
+            "operation_id": format!("cancel-{n}")})
+    }
+
+    /// Without an approval, also from an operator with a passphrase, and whatever the policy
+    /// says of the members. The answer, the record and the event say when the recipient may
+    /// have read it, and that an earlier attempt may have delivered it.
+    fn cancel<S: FixtureStore>() {
+        let mut f = fixture();
+        f["passphrases"] = json!(["operator"]);
+        let hold = json!({"exposed": true, "outcome_unknown": true, "lease_epoch": 1});
+        add(&mut f, 1, "bob", "queued", &json!({}));
+        add(&mut f, 2, "bob", "queued", &json!({"exposed": true}));
+        add(&mut f, 3, "bob", "queued", &hold);
+        add(&mut f, 4, "bob", "queued", &json!({}));
+        let mut h = harness::<S>(&f);
+        let who = bob(&mut h);
+        for (n, exposed, unknown) in [(1, false, false), (2, true, false), (3, true, true)] {
+            let r = call(&mut h, "operator", "delivery.resolve", &canceling(n));
+            let mut answer = json!({"state": "expired"});
+            if exposed {
+                answer["exposed"] = json!(true);
+            }
+            assert_eq!(ok(&r), answer, "{n}");
+            assert_eq!(announced(&r.events), [(dlv(n), "Expired".to_owned())]);
+            assert_eq!(state(&h, n), (DeliveryState::Expired, unknown));
+            assert_eq!(audits(&h, n).last().unwrap(), "delivery.resolved");
+            let p = json!({"message_id": seq(n)});
+            let record = ok(&call(&mut h, "operator", "message.get", &p));
+            let d = &record["message"]["delivery"];
+            assert_eq!(d["outcome_unknown"], json!(unknown), "{n}");
+            assert_eq!(d.get("exposed").is_some(), exposed, "{n}");
+            // The same call says the same, and a second one finds nothing that waits.
+            let again = call(&mut h, "operator", "delivery.resolve", &canceling(n));
+            assert_eq!((ok(&again), again.events.len()), (answer, 0));
+            let mut second = canceling(n);
+            second["operation_id"] = json!("second");
+            let r = call(&mut h, "operator", "delivery.resolve", &second);
+            assert_eq!(r.code(), Some("conflict"));
+        }
+        // The recipient is not told of it any more, and only the last one goes out.
+        assert_eq!(
+            ack(&mut h, &who, &[1, 2, 3]),
+            ["closed", "closed", "closed"]
+        );
+        assert_eq!(lease(&mut h), [dlv(4)]);
+    }
+
+    fn cancel_refused<S: FixtureStore>() {
+        let mut f = fixture();
+        f["passphrases"] = json!(["operator"]);
+        add(
+            &mut f,
+            1,
+            "bob",
+            "uncertain",
+            &json!({"outcome_unknown": true}),
+        );
+        add(&mut f, 2, "carol", "queued", &json!({}));
+        add(&mut f, 3, "alice", "consumed", &json!({}));
+        let mut h = harness::<S>(&f);
+        // The driver was faster.
+        assert_eq!(lease(&mut h), [dlv(2)]);
+        for n in 1..=3 {
+            let before = stored(&h, n);
+            let r = call(&mut h, "operator", "delivery.resolve", &canceling(n));
+            assert_eq!((r.code(), r.events.len()), (Some("conflict"), 0), "{n}");
+            assert_eq!(stored(&h, n), before);
+        }
+        let r = call(&mut h, "operator", "delivery.resolve", &canceling(9));
+        assert_eq!(r.code(), Some("not_found"));
+        let r = call(&mut h, "driver", "delivery.resolve", &canceling(2));
+        assert_eq!(r.code(), Some("forbidden"));
+        let mut twice = canceling(2);
+        twice["accept_duplicate"] = json!(true);
+        let r = call(&mut h, "operator", "delivery.resolve", &twice);
+        assert_eq!(r.code(), Some("invalid_params"));
+        // The other two actions keep their approval.
+        for action in ["abandon", "requeue"] {
+            let mut p = canceling(1);
+            p["action"] = json!(action);
+            let r = call(&mut h, "operator", "delivery.resolve", &p);
+            assert!(
+                String::from_utf8_lossy(&r.raw).contains("approval_required"),
+                "{action}"
+            );
+        }
     }
 
     /// Lead #417 item 5: the frozen manifest keeps what it says, and the commit takes
