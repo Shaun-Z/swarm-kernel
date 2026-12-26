@@ -479,7 +479,7 @@ mod tests {
         damage(
             &h,
             &format!(
-                "UPDATE sessions SET ended_at = 7, end_reason = 'lost', binding = x'00'
+                "UPDATE sessions SET state = 'ended', ended_at = 7, end_reason = 'lost', binding = x'00'
                  WHERE session_id = '{ALICE}'"
             ),
         );

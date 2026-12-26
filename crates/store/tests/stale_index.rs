@@ -36,7 +36,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000;
 
     /// What holds or gives power, and the condition for it.
-    const LIVE: [(&str, &str, &str); 8] = [
+    const LIVE: [(&str, &str, &str); 7] = [
         (
             "sessions",
             "session_id",
@@ -46,7 +46,6 @@ mod tests {
         ("lineage", "member_id", "state <> 'terminated'"),
         ("principals", "principal_id", "revoked = 0"),
         ("grants", "principal", "1"),
-        ("driver_attachments", "driver", "1"),
         ("deliveries", "recipient", "state = 'dispatching'"),
         ("intents", "kind || ' ' || member_id", "state = 'leased'"),
     ];
@@ -393,7 +392,7 @@ mod tests {
         assert!(stale > 2, "{stale}");
         // Nobody uses it: the `archive` goes out.
         let mut h = world();
-        let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'exited' WHERE member = 'zoe'";
+        let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'exited' WHERE member = 'zoe'";
         assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
         call(
             &mut h,
@@ -515,7 +514,6 @@ mod tests {
                 ("credentials", 3),
                 ("principals", 1),
                 ("grants", 1),
-                ("driver_attachments", 1),
                 ("deliveries", 1),
             ],
         );
@@ -530,7 +528,6 @@ mod tests {
                 ("credentials", 4),
                 ("principals", 3),
                 ("grants", 3),
-                ("driver_attachments", 2),
                 ("deliveries", 2),
             ],
         );

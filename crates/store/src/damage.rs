@@ -332,7 +332,8 @@ pub(crate) fn split<T>(
 fn shared_damage(c: &Connection) -> bool {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM counters
-            WHERE typeof(value) <> 'integer' OR value NOT BETWEEN 0 AND ?1)",
+            WHERE typeof(value) <> 'integer' OR value NOT BETWEEN 0 AND ?1)
+            OR (SELECT count(*) FROM counters) < 3",
         [MAX_NUMBER.cast_signed()],
         |r| r.get(0),
     )

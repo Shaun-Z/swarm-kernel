@@ -164,7 +164,7 @@ fn owner(driver: &str, attached: bool) -> Value {
 }
 
 fn driver_row(driver: &str, attached: bool) -> Value {
-    json!({"driver_id": driver, "attached": attached, "attach_epoch": 1,
+    json!({"driver_id": driver, "attached": attached, "attach_epoch": 2,
         "worker_generation": 1, "binding_kinds": ["paseo"]})
 }
 

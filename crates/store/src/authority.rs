@@ -269,20 +269,9 @@ fn attach_in(
     if !own_unchanged || !rises || w.attachment.kinds.is_empty() {
         return Err(StoreError::Conflict);
     }
-    tx.execute(
-        "INSERT INTO driver_attachments (swarm_id, driver, attach_epoch, worker_generation, kinds)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (swarm_id, driver) DO UPDATE SET attach_epoch = excluded.attach_epoch,
-           worker_generation = excluded.worker_generation, kinds = excluded.kinds",
-        params![
-            w.swarm.to_string(),
-            w.driver.to_string(),
-            int(w.attachment.attach_epoch)?,
-            int(w.attachment.worker_generation)?,
-            join_kinds(&w.attachment.kinds),
-        ],
-    )
-    .map_err(|e| sql_err(&e))?;
+    if store_attachment(tx, &w.swarm, &w.driver, &w.attachment)? != 1 {
+        return Err(StoreError::Conflict);
+    }
     faults.check(points::ATTACH_AFTER_CAS)?;
     let ctx = AuditCtx {
         at: w.operation.at,
@@ -295,6 +284,28 @@ fn attach_in(
     upsert_operation(tx, &w.operation)
 }
 
+/// The attachment is part of the row that gives the driver the Swarm. Returns the number of
+/// rows: without a grant there is nothing to attach to.
+fn store_attachment(
+    c: &Connection,
+    swarm: &SwarmId,
+    driver: &DriverId,
+    a: &AttachmentRecord,
+) -> Result<usize, StoreError> {
+    c.execute(
+        "UPDATE grants SET attach_epoch = ?3, worker_generation = ?4, kinds = ?5
+         WHERE principal = ?2 AND swarm_id = ?1",
+        params![
+            swarm.to_string(),
+            driver.to_string(),
+            int(a.attach_epoch)?,
+            int(a.worker_generation)?,
+            join_kinds(&a.kinds),
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+}
+
 /// Kinds are stored comma-separated: the kind pattern has no comma (SPEC §15.4).
 fn join_kinds(kinds: &[BindingKind]) -> String {
     kinds
@@ -304,13 +315,17 @@ fn join_kinds(kinds: &[BindingKind]) -> String {
         .join(",")
 }
 
-/// Decodes a stored attachment row. A row no kernel writes (epoch 0, kinds that
-/// an attach refuses: none, empty, `none`, duplicates, more than 8) is corrupt.
+/// Decodes the attachment in a grant; `None` is a driver that never attached. A row no kernel
+/// writes (epoch 0 beside anything else, kinds that an attach refuses: none, empty, `none`,
+/// duplicates, more than 8) is corrupt.
 fn attachment_row(
     epoch: i64,
     generation: i64,
     kinds: &str,
-) -> Result<AttachmentRecord, StoreError> {
+) -> Result<Option<AttachmentRecord>, StoreError> {
+    if (epoch, generation, kinds) == (0, 0, "") {
+        return Ok(None);
+    }
     let kinds = kinds
         .split(',')
         .map(|k| BindingKind::parse(k).map_err(|_| corrupt()))
@@ -319,11 +334,11 @@ fn attachment_row(
     if epoch == 0 || validate_binding_kinds(&kinds).is_err() {
         return Err(corrupt());
     }
-    Ok(AttachmentRecord {
+    Ok(Some(AttachmentRecord {
         attach_epoch: epoch,
         worker_generation: ranged(generation)?,
         kinds,
-    })
+    }))
 }
 
 pub(crate) fn attachment_in(
@@ -333,8 +348,8 @@ pub(crate) fn attachment_in(
 ) -> Result<Option<AttachmentRecord>, StoreError> {
     let row: Option<(i64, i64, String)> = c
         .query_row(
-            "SELECT attach_epoch, worker_generation, kinds FROM driver_attachments
-             WHERE swarm_id = ?1 AND driver = ?2",
+            "SELECT attach_epoch, worker_generation, kinds FROM grants
+             WHERE swarm_id = ?1 AND principal = ?2",
             params![swarm.to_string(), driver.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -342,6 +357,7 @@ pub(crate) fn attachment_in(
         .map_err(|e| sql_err(&e))?;
     row.map(|(epoch, generation, kinds)| attachment_row(epoch, generation, &kinds))
         .transpose()
+        .map(Option::flatten)
 }
 
 fn attachments_in(
@@ -350,8 +366,9 @@ fn attachments_in(
 ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
     let mut stmt = c
         .prepare(
-            "SELECT driver, attach_epoch, worker_generation, kinds FROM driver_attachments
-             WHERE swarm_id = ?1 ORDER BY driver",
+            "SELECT principal, attach_epoch, worker_generation, kinds FROM grants
+             WHERE swarm_id = ?1 AND (attach_epoch <> 0 OR worker_generation <> 0 OR kinds <> '')
+             ORDER BY principal",
         )
         .map_err(|e| sql_err(&e))?;
     let rows = stmt
@@ -368,7 +385,9 @@ fn attachments_in(
     for row in rows {
         let (driver, epoch, generation, kinds) = row.map_err(|e| sql_err(&e))?;
         let driver = DriverId::parse(&driver).map_err(|_| corrupt())?;
-        out.push((driver, attachment_row(epoch, generation, &kinds)?));
+        // The condition left out those that never attached.
+        let record = attachment_row(epoch, generation, &kinds)?.ok_or_else(corrupt)?;
+        out.push((driver, record));
     }
     Ok(out)
 }
@@ -458,21 +477,11 @@ impl SqliteStore {
         driver: &DriverId,
         a: &AttachmentRecord,
     ) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO driver_attachments
-                   (swarm_id, driver, attach_epoch, worker_generation, kinds)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    swarm.to_string(),
-                    driver.to_string(),
-                    int(a.attach_epoch)?,
-                    int(a.worker_generation)?,
-                    join_kinds(&a.kinds),
-                ],
-            )
-            .map(drop)
-            .map_err(|e| sql_err(&e))
+        self.seed_scope(
+            &swarm_kernel_core::traits::PrincipalRef::Driver(*driver),
+            swarm,
+        )?;
+        store_attachment(&self.conn, swarm, driver, a).map(drop)
     }
 
     /// Deletes the Swarm's authority record, leaving the Swarm registered

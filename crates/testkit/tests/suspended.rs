@@ -912,7 +912,7 @@ mod tests {
             [
                 "deliveries WHERE state = 'expired'",
                 "deliveries WHERE state = 'handed_off' AND withdrawn = 1",
-                "sessions WHERE suspended IS NOT NULL",
+                "sessions WHERE suspended > 0",
                 "sessions WHERE ended_at IS NOT NULL",
                 "intents WHERE state IN ('failed', 'cancelled')",
                 "lineage WHERE state = 'terminated'",

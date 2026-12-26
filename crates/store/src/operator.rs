@@ -47,9 +47,20 @@ pub(crate) fn check_operator(
 }
 
 pub(crate) fn reset_attempts(tx: &Connection) -> Result<(), StoreError> {
-    tx.execute("DELETE FROM operator_attempts", [])
-        .map_err(|e| sql_err(&e))
-        .map(drop)
+    set_attempts(tx, Attempts::default())
+}
+
+/// The row is made with the tables. Without it nobody knows how often somebody guessed, so
+/// no passphrase counts.
+fn set_attempts(tx: &Connection, attempts: Attempts) -> Result<(), StoreError> {
+    let next = attempts.next_attempt_at.map(|t| int(t.0)).transpose()?;
+    let known = tx
+        .execute(
+            "UPDATE operator_attempts SET failures = ?1, next_attempt_at = ?2 WHERE id = 1",
+            params![attempts.failures, next],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if known == 1 { Ok(()) } else { Err(corrupt()) }
 }
 
 /// Deletes the passphrase and every grant of `operator`, and every passphrase of nobody that
@@ -223,7 +234,7 @@ fn surely_none(c: &Connection) -> Result<(), StoreError> {
 }
 
 const GRANT_COLUMNS: &str = "grant_id, principal_id, node_id, instance_id, kind, method, swarm_id,
-    operation_id, request_digest, issued_at, expires_at, consumed_at, facts_digest";
+    operation_id, request_digest, issued_at, expires_at, consumed_at, facts_digest, used";
 
 type GrantRow = (
     Vec<u8>,
@@ -239,6 +250,7 @@ type GrantRow = (
     i64,
     Option<i64>,
     Option<Vec<u8>>,
+    bool,
 );
 
 fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
@@ -256,6 +268,7 @@ fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
         r.get(10)?,
         r.get(11)?,
         r.get(12)?,
+        r.get(13)?,
     ))
 }
 
@@ -276,8 +289,9 @@ fn grant(row: GrantRow) -> Result<Grant, StoreError> {
         request,
         issued,
         expires,
-        used,
+        consumed,
         facts,
+        used,
     ) = row;
     let kind = GrantKind::parse(&kind).ok_or_else(corrupt)?;
     let request_digest = request.as_deref().map(digest).transpose()?;
@@ -289,7 +303,7 @@ fn grant(row: GrantRow) -> Result<Grant, StoreError> {
             swarm.is_some() && request_digest.is_none() && op.is_none() && facts_digest.is_none()
         }
     };
-    if !consistent {
+    if !consistent || used != consumed.is_some() {
         return Err(corrupt());
     }
     Ok(Grant {
@@ -305,7 +319,7 @@ fn grant(row: GrantRow) -> Result<Grant, StoreError> {
         facts_digest,
         issued_at: WallMs(uint(issued)?),
         expires_at: WallMs(uint(expires)?),
-        consumed_at: used.map(uint).transpose()?.map(WallMs),
+        consumed_at: consumed.map(uint).transpose()?.map(WallMs),
     })
 }
 
@@ -316,7 +330,7 @@ fn grants(
 ) -> Result<Vec<Grant>, StoreError> {
     let mut stmt = c
         .prepare(&format!(
-            "SELECT {GRANT_COLUMNS} FROM operator_grants WHERE consumed_at IS NULL AND {filter}
+            "SELECT {GRANT_COLUMNS} FROM operator_grants WHERE used = 0 AND {filter}
              ORDER BY issued_at, grant_id"
         ))
         .map_err(|e| sql_err(&e))?;
@@ -388,12 +402,15 @@ impl OperatorStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            match row {
-                None => Ok(Attempts::default()),
-                Some((f, next)) => Ok(Attempts {
-                    failures: u32::try_from(f).map_err(|_| corrupt())?,
-                    next_attempt_at: next.map(uint).transpose()?.map(WallMs),
-                }),
+            let (failures, next) = row.ok_or_else(corrupt)?;
+            let attempts = Attempts {
+                failures: u32::try_from(failures).map_err(|_| corrupt())?,
+                next_attempt_at: next.map(uint).transpose()?.map(WallMs),
+            };
+            if attempts.is_consistent() {
+                Ok(attempts)
+            } else {
+                Err(corrupt())
             }
         })
     }
@@ -462,10 +479,10 @@ impl OperatorStore for SqliteStore {
                 }
                 if drop_grants {
                     tx.execute(
-                    "DELETE FROM operator_grants WHERE principal_id = ?1 AND consumed_at IS NULL",
-                    [operator.to_string()],
-                )
-                .map_err(|e| sql_err(&e))?;
+                        "DELETE FROM operator_grants WHERE principal_id = ?1 AND used = 0",
+                        [operator.to_string()],
+                    )
+                    .map_err(|e| sql_err(&e))?;
                 }
                 reset_attempts(tx)?;
                 audit(tx, at, &event)
@@ -484,16 +501,7 @@ impl OperatorStore for SqliteStore {
             points::PASSPHRASE_COMMIT,
             Of::All("attempt counter"),
             |tx, _| {
-                tx.execute(
-                "INSERT INTO operator_attempts (id, failures, next_attempt_at) VALUES (1, ?1, ?2)
-                 ON CONFLICT (id) DO UPDATE SET failures = excluded.failures,
-                    next_attempt_at = excluded.next_attempt_at",
-                params![
-                    attempts.failures,
-                    attempts.next_attempt_at.map(|t| int(t.0)).transpose()?
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
+                set_attempts(tx, attempts)?;
                 audit(tx, at, &event)
             },
         )
@@ -514,7 +522,7 @@ impl OperatorStore for SqliteStore {
                 tx.execute(
                     &format!(
                         "INSERT INTO operator_grants ({GRANT_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, 0)"
                     ),
                     params![
                         &g.grant_id.as_bytes()[..],
@@ -642,8 +650,8 @@ impl OperatorStore for SqliteStore {
             |tx, faults| {
                 let changed = tx
                     .execute(
-                        "UPDATE operator_grants SET consumed_at = ?2
-                         WHERE grant_id = ?1 AND consumed_at IS NULL AND kind = 'operation'",
+                        "UPDATE operator_grants SET used = 1, consumed_at = ?2
+                         WHERE grant_id = ?1 AND used = 0 AND kind = 'operation'",
                         params![&id.as_bytes()[..], int(at.0)?],
                     )
                     .map_err(|e| sql_err(&e))?;
@@ -675,7 +683,7 @@ impl SqliteStore {
         tx.execute(
             &format!(
                 "INSERT INTO operator_grants ({GRANT_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?12 IS NOT NULL)"
             ),
             params![
                 &g.grant_id.as_bytes()[..],

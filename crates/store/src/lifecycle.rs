@@ -805,8 +805,7 @@ pub(crate) fn commit_in(
             .as_ref()
             .map(|o| o.key.principal)
             .ok_or(StoreError::Conflict)?;
-        let by = (!w.keep_policy_committer).then_some(&by);
-        commit_policy_in(tx, faults, policy, w.at, by)?;
+        commit_policy_in(tx, faults, policy, w.at, &by, w.keep_policy_committer)?;
     }
     crate::availability::write_in(tx, &w.availability)?;
     audit_in(tx, w)?;

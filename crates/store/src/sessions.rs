@@ -76,11 +76,9 @@ fn shown(r: &rusqlite::Row<'_>) -> Result<ShownSession, StoreError> {
             .and_then(|v| Epoch::new(v).ok()),
         owner: text(4).and_then(|t| SessionOwner::parse(&t)),
         binding: r.get(5).ok(),
-        suspended: match r.get::<_, Option<i64>>(13) {
-            Ok(None) => Some(None),
-            Ok(Some(n)) => uint(n).ok().map(Some),
-            Err(_) => None,
-        },
+        suspended: (r.get::<_, i64>(13).ok())
+            .and_then(|n| uint(n).ok())
+            .map(|n| Some(n).filter(|n| *n > 0)),
         sound,
     })
 }
@@ -137,7 +135,7 @@ pub(crate) fn accept(
             for s in seen {
                 let done = tx
                     .execute(
-                        "UPDATE sessions SET suspended = NULL WHERE session_id = ?1",
+                        "UPDATE sessions SET suspended = 0 WHERE session_id = ?1",
                         [s.session.to_string()],
                     )
                     .map_err(|e| sql_err(&e))?;
@@ -156,8 +154,8 @@ pub(crate) fn accept(
             let left: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM sessions NOT INDEXED
-                     WHERE swarm_id = ?1 AND suspended IS NOT NULL
-                       AND ended_at IS NULL AND replaced_at IS NULL",
+                     WHERE swarm_id = ?1 AND suspended <> 0
+                       AND state = 'open' AND replaced_at IS NULL",
                     [swarm.to_string()],
                     |r| r.get(0),
                 )

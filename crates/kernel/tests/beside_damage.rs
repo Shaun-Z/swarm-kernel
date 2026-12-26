@@ -97,7 +97,7 @@ mod tests {
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).unwrap();
             // The fixture keeps the scopes in memory; a kernel stores them.
             home.sql(&format!(
-                "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES ('{OP}', '{SWARM}')"
+                "INSERT OR IGNORE INTO grants VALUES ('{OP}', '{SWARM}', 0, 0, '')"
             ));
             home
         }
@@ -243,7 +243,7 @@ mod tests {
             "UPDATE principals SET token_hash = randomblob(32) WHERE token_hash IS NULL;
              INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
                  VALUES ('{DRV}', 'driver', '{OP}', 1, randomblob(32), 0);
-             INSERT INTO grants VALUES ('{DRV}', '{SWARM}');
+             INSERT INTO grants VALUES ('{DRV}', '{SWARM}', 0, 0, '');
              INSERT OR REPLACE INTO counters VALUES ('admission_order', 1);
              INSERT OR REPLACE INTO seqs SELECT swarm, node, max(seq) FROM deliveries
                  GROUP BY swarm, node;
@@ -283,8 +283,9 @@ mod tests {
             "UPDATE deliveries SET stranded = 7",
             "UPDATE swarm_authority SET authority = 'x'",
             "UPDATE policies SET policy = x'00'",
-            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at)
-                 VALUES ('x', 'x', 'x', x'00', x'00', 1)",
+            "INSERT INTO operations (principal, method, operation_id, params_digest, request_digest,
+                 auth_method, grant_id, result, at)
+                 VALUES ('x', 'x', 'x', x'00', x'', 'none', '', x'00', 1)",
         ] {
             let home = damaged(elsewhere);
             let commands = || {

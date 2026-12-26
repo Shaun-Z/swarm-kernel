@@ -142,7 +142,7 @@ fn two_drivers_attach_side_by_side_and_lease_only_their_own_sessions() {
             "authority": {SWARM: {"driver_epoch": 2, "worker_generation": 5}},
             "attachments": {SWARM: {
                 DRV_A: {"attach_epoch": 1, "worker_generation": 5, "kinds": ["paseo"]},
-                DRV_B: {"attach_epoch": 1, "worker_generation": 1, "kinds": ["paseo"]}
+                DRV_B: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]}
             }},
             "audit_counts": {"driver.attached": 2, "driver.attach.stale_worker": 0,
                 "delivery.lapsed": 0}
@@ -182,8 +182,8 @@ fn closing_or_reattaching_fences_one_principal_only() {
                 D_TO_BOB: {"state": "handed_off"}
             },
             "attachments": {SWARM: {
-                DRV_A: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]},
-                DRV_B: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]}
+                DRV_A: {"attach_epoch": 3, "worker_generation": 1, "kinds": ["paseo"]},
+                DRV_B: {"attach_epoch": 4, "worker_generation": 1, "kinds": ["paseo"]}
             }},
             "audit_counts": {"delivery.lapsed": 1}
         }),
@@ -605,7 +605,7 @@ fn ownership_shows_each_sessions_owner_and_every_attachment_record() {
                 },
                 "drivers": [
                     driver_row(DRV_A, false, 1, json!(["paseo"])),
-                    driver_row(DRV_B, true, 1, json!(["acme.chat"]))
+                    driver_row(DRV_B, true, 2, json!(["acme.chat"]))
                 ]
             }}
         }),
@@ -621,7 +621,7 @@ fn ownership_shows_each_sessions_owner_and_every_attachment_record() {
                 "members": {"bob": owner(DRV_B, true), "lead": owner(DRV_A, true)},
                 "drivers": [
                     driver_row(DRV_A, true, 1, json!(["paseo"])),
-                    driver_row(DRV_B, true, 1, json!(["paseo"]))
+                    driver_row(DRV_B, true, 2, json!(["paseo"]))
                 ]
             }}
         }),
@@ -661,7 +661,7 @@ fn a_revoked_driver_loses_its_attachment_leases_and_sessions() {
             },
             "ownership": {SWARM: {
                 "members": {"bob": owner(DRV_B, true)},
-                "drivers": [driver_row(DRV_B, true, 1, json!(["paseo"]))]
+                "drivers": [driver_row(DRV_B, true, 2, json!(["paseo"]))]
             }},
             "audit_counts": {"delivery.lapsed": 1, "session.ended": 2},
             "audit_details": {"session.ended": {"count": 2,

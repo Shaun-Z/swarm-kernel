@@ -364,8 +364,8 @@ mod tests {
     fn replace_alice(h: &H) {
         raw(h)
             .execute_batch(&format!(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 SELECT '{NEXT}', swarm_id, member, 2, driver, binding
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 SELECT '{NEXT}', swarm_id, member, 2, driver, 'open', 0, binding
                  FROM sessions WHERE session_id = '{ALICE}';
                  UPDATE sessions SET replaced_at = {NOW} WHERE session_id = '{ALICE}'"
             ))

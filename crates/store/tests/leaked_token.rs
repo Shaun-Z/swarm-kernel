@@ -319,7 +319,7 @@ mod tests {
 
         leaked(&mut h, DRV_A);
         assert_eq!(attachment(&h, DRV_A), (1, 0));
-        assert_eq!(attachment(&h, DRV_B), (1, 5));
+        assert_eq!(attachment(&h, DRV_B), (2, 5));
         let record = h.service.store().authority(&swarm());
         let record = record.expect("read").expect("row");
         assert_eq!(record.worker_generation, LARGEST);
@@ -328,7 +328,7 @@ mod tests {
 
         let r = attach(&mut h, "driver_a", 2);
         assert!(r.get("error").is_none(), "{r}");
-        assert_eq!(attachment(&h, DRV_A), (2, 2));
+        assert_eq!(attachment(&h, DRV_A), (3, 2));
         // From here on the rule holds as before, and for the other driver it always did.
         for (name, generation) in [("driver_a", 1), ("driver_b", 4)] {
             let r = attach(&mut h, name, generation);
@@ -336,7 +336,7 @@ mod tests {
         }
         // The rotation of its operator is not one of the driver.
         leaked(&mut h, OP);
-        assert_eq!(attachment(&h, DRV_A), (2, 2));
+        assert_eq!(attachment(&h, DRV_A), (3, 2));
     }
 
     #[test]
@@ -351,8 +351,8 @@ mod tests {
         sql(
             &h,
             &format!(
-                "INSERT INTO driver_attachments
-                    (swarm_id, driver, attach_epoch, worker_generation, kinds)
+                "INSERT OR REPLACE INTO grants
+                    (swarm_id, principal, attach_epoch, worker_generation, kinds)
                  VALUES ('{SWARM}', '{DRV_A}', 3, {LARGEST}, 'paseo'),
                     ('{OTHER}', '{DRV_A}', 4, 9, '{PASTED}, x'),
                     ('{OTHER}', '{DRV_B}', 5, 7, 'paseo')"
@@ -360,7 +360,7 @@ mod tests {
         );
         leaked(&mut h, DRV_A);
         let all = "SELECT group_concat(attach_epoch || ':' || worker_generation, ' ')
-            FROM (SELECT * FROM driver_attachments ORDER BY attach_epoch)";
+            FROM (SELECT * FROM grants WHERE attach_epoch > 0 ORDER BY attach_epoch)";
         assert_eq!(cell(&h, all), "3:0 4:0 5:7");
         let last = audit(&h).pop().expect("audit");
         assert!(last.ends_with(" attachments 2"), "{last}");

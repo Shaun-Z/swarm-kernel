@@ -87,7 +87,6 @@ const TABLES: &[Table] = &[
     of("counters", "counter", Other::Refuse),
     of_swarm("credentials", "credential", SWARM_ID),
     of_swarm("deliveries", "delivery", SWARM),
-    of_swarm("driver_attachments", "attachment", SWARM_ID),
     Table {
         name: "grants",
         kind: "grant",
@@ -318,7 +317,7 @@ pub(crate) fn unsettled(table: &str) -> String {
     let over = match (table, settled(table)) {
         (_, Some((words, time))) => format!("state IN ({words}) AND {time} IS NOT NULL"),
         ("sessions", _) => format!(
-            "replaced_at >= 0 OR (ended_at >= 0 AND end_reason IN ({}))",
+            "replaced_at >= 0 OR (state = 'ended' AND ended_at >= 0 AND end_reason IN ({}))",
             list(SessionEndReason::ALL.iter().map(|r| r.as_str()))
         ),
         _ => "FALSE".to_owned(),
@@ -1640,39 +1639,83 @@ impl SqliteStore {
                 }
             }
         }
-        let mut attached: BTreeSet<(SwarmId, Option<String>)> = BTreeSet::new();
-        let sql = "SELECT swarm_id, driver FROM driver_attachments NOT INDEXED";
+        self.attachments_as_given(swarms, &known)
+    }
+
+    /// An attachment is part of the grant of a live driver, and its number comes from the
+    /// `driver_epoch` of the Swarm. So no lease has a number above that of its driver, unless a
+    /// row was lost or put back: a worker or a lease that is over could count again.
+    fn attachments_as_given(
+        &self,
+        swarms: &Swarms,
+        known: &BTreeMap<String, Known>,
+    ) -> Result<(), OpenError> {
+        let mut given: BTreeMap<SwarmId, i64> = BTreeMap::new();
+        let sql = "SELECT swarm_id, driver_epoch FROM swarm_authority NOT INDEXED";
         self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            attached.insert((swarm, row.get(1).ok()));
+            if let (Some(swarm), Ok(epoch)) = (swarms.registered_at(row, 0), row.get(1)) {
+                given.insert(swarm, epoch);
+            }
             Ok(())
         })?;
-        // Every attachment raises `driver_epoch`.
-        let mut never_attached = BTreeSet::new();
-        let sql = "SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE driver_epoch = 0";
+        let mut attached: BTreeMap<(SwarmId, String), i64> = BTreeMap::new();
+        let sql = "SELECT swarm_id, principal, attach_epoch FROM grants NOT INDEXED";
         self.each(sql, |row| {
-            never_attached.extend(swarms.registered_at(row, 0));
-            Ok(())
-        })?;
-        for (swarm, driver) in &attached {
-            // Revoking a driver deletes its attachments and its grants.
-            let had = match driver.as_ref().and_then(|d| known.get(d).map(|k| (d, k))) {
-                Some((d, Known::Live(PrincipalRef::Driver(_), _))) => has(d),
-                Some((_, Known::Damaged)) => continue,
-                _ => &none,
+            // A grant that names no Swarm grants nothing.
+            let Some(swarm) = swarms.registered_at(row, 0) else {
+                return Ok(());
             };
-            if had.contains(swarm) {
-                continue;
+            let (who, epoch) = (row.get::<_, String>(1).ok(), row.get::<_, i64>(2).ok());
+            // Revoking a driver deletes its grants. Without an attachment they give nothing.
+            let sound = epoch == Some(0)
+                || match who.as_ref().and_then(|w| known.get(w)) {
+                    Some(Known::Live(PrincipalRef::Driver(_), _)) => {
+                        epoch.is_some_and(|e| given.get(&swarm).is_some_and(|g| e <= *g))
+                    }
+                    Some(Known::Damaged) => true,
+                    _ => false,
+                };
+            if !sound {
+                self.damaged(Some(swarm), "attachment");
             }
-            self.damaged(Some(*swarm), "attachment");
-            // The row may have been of any Swarm that its driver has and is not attached to,
-            // if anybody ever attached to that one.
-            for other in had {
-                if !never_attached.contains(other) && !attached.contains(&(*other, driver.clone()))
-                {
-                    self.damaged(Some(*other), "attachment");
+            if let (Some(who), Some(epoch)) = (who, epoch) {
+                attached.insert((swarm, who), epoch);
+            }
+            Ok(())
+        })?;
+        for (sql, kind) in [
+            (
+                "SELECT swarm, holder, max(holder_attach_epoch) FROM deliveries NOT INDEXED
+                 WHERE holder_attach_epoch IS NOT NULL GROUP BY swarm, holder",
+                "delivery",
+            ),
+            (
+                "SELECT swarm_id, lease_driver, max(lease_attach_epoch) FROM intents NOT INDEXED
+                 WHERE lease_attach_epoch IS NOT NULL GROUP BY swarm_id, lease_driver",
+                "intent",
+            ),
+        ] {
+            self.each(sql, |row| {
+                let Some(swarm) = swarms.registered_at(row, 0) else {
+                    return Ok(());
+                };
+                let (who, epoch) = (row.get::<_, String>(1).ok(), row.get::<_, i64>(2).ok());
+                // The kernel reads a lease before it uses it, so a broken one is found there.
+                let (Some(who), Some(epoch)) = (who, epoch) else {
+                    return Ok(());
+                };
+                if given.get(&swarm).is_none_or(|g| epoch > *g) {
+                    self.damaged(Some(swarm), kind);
                 }
-            }
+                // The grants of a driver go when it is revoked, and no lease of it counts. Nor does
+                // one of a driver that never attached (0), as a repair by hand leaves it.
+                let live = matches!(known.get(&who), Some(Known::Live(..)));
+                let own = attached.get(&(swarm, who));
+                if live && own.is_none_or(|own| *own > 0 && epoch > *own) {
+                    self.damaged(Some(swarm), "attachment");
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -1724,13 +1767,13 @@ impl SqliteStore {
                 .conn
                 .query_row(&sql, [], |r| r.get(0))
                 .map_err(|e| open_err(&e))?;
-            if last.remove(name).unwrap_or(0) < highest {
+            if last.remove(name).is_none_or(|n| n < highest) {
                 return Err(OpenError::Corrupt);
             }
         }
         // A rotation never gives a number twice, whatever this counter says, so one that is
         // too low is damage of the Swarm that has the higher number.
-        let given = last.remove("suspension").unwrap_or(0);
+        let given = last.remove("suspension").ok_or(OpenError::Corrupt)?;
         let sql =
             format!("SELECT DISTINCT swarm_id FROM sessions NOT INDEXED WHERE suspended > {given}");
         self.each(&sql, |row| {
@@ -2111,8 +2154,9 @@ mod tests {
                 c.execute_batch(&format!(
                     "INSERT INTO swarms VALUES ('{SWARM}', 'p', 'l', 't');
                      INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy,
-                         committed_at)
-                       VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1);
+                         committed_at, committed_by)
+                       VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
+                         'op_2123456789ABCDEFGHJKMNPQRS');
                      INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, 'dlv_2123456789ABCDEFGHJKMNPQRS',
                          1, x'00');
                      INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient,
@@ -2120,7 +2164,7 @@ mod tests {
                          expires_at, admission_order)
                        VALUES ('dlv_2123456789ABCDEFGHJKMNPQRS', '{SWARM}', '{NODE}', 1, 'a', 'b', 'queued', 0, 0, 0, 0, 9, 3);
                      INSERT INTO lanes VALUES ('{SWARM}', 'b', 'a', 2);
-                     INSERT INTO counters VALUES ('admission_order', 3), ('lease_order', 2);
+                     REPLACE INTO counters VALUES ('admission_order', 3), ('lease_order', 2);
                      INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);",
                     policy_digest(policy.as_bytes())
                 ))
@@ -2259,8 +2303,8 @@ mod tests {
              PRAGMA schema_version = 999;";
         store.conn.execute_batch(sql).unwrap();
         let grant = "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
-                         kind, method, issued_at, expires_at)
-                     VALUES (zeroblob(32), 'op', 'n', NULL, 'read', 'paseo.shadow.report', 1, 2)";
+                         kind, method, used, issued_at, expires_at)
+                     VALUES (zeroblob(32), 'op', 'n', NULL, 'read', 'paseo.shadow.report', 0, 1, 2)";
         store.conn.execute_batch(grant).unwrap();
         let instance = "inst_2123456789ABCDEFGHJKMNPQRS".parse().unwrap();
         assert_eq!(
@@ -2301,7 +2345,8 @@ mod tests {
             let row = |(n, (who, method)): (usize, &(&str, &str))| {
                 format!(
                     "INSERT INTO operations (principal, method, operation_id, params_digest,
-                         result, at) VALUES ('{who}', '{method}', 'o{n}', x'00', x'00', 1);"
+                         request_digest, auth_method, grant_id, result, at)
+                     VALUES ('{who}', '{method}', 'o{n}', x'00', x'', 'none', '', x'00', 1);"
                 )
             };
             keys.iter().enumerate().map(row).collect()
@@ -2343,10 +2388,12 @@ mod tests {
         format!(
             "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
              INSERT INTO meta VALUES ('node_id', '{NODE}');
-             INSERT INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
+             REPLACE INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
              INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL);
-             INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
-               VALUES ('{S}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1);",
+             INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
+                 committed_by)
+               VALUES ('{S}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
+                 'op_2123456789ABCDEFGHJKMNPQRS');",
             policy_digest(policy.as_bytes())
         )
     }

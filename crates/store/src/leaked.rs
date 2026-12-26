@@ -240,7 +240,8 @@ pub(crate) fn end_leaked(
     // (SPEC §15.4). Leases and reports are held to `attach_epoch`, which stays.
     let attachments = tx
         .execute(
-            "UPDATE driver_attachments NOT INDEXED SET worker_generation = 0 WHERE driver = ?1",
+            "UPDATE grants NOT INDEXED SET worker_generation = 0
+             WHERE principal = ?1 AND (attach_epoch <> 0 OR worker_generation <> 0)",
             [principal(id)],
         )
         .map_err(|e| sql_err(&e))?;
@@ -609,7 +610,8 @@ fn members(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
 }
 
 /// The number for the sessions that this rotation suspends. The counter never repeats one,
-/// and a damaged counter does not stop the rotation.
+/// and a damaged counter does not stop the rotation. One that is missing stays missing: no
+/// kernel starts without it, and a repair can put the old row back.
 fn suspension(tx: &Connection) -> Result<u64, StoreError> {
     let last: Option<i64> = tx
         .query_row(
@@ -622,20 +624,11 @@ fn suspension(tx: &Connection) -> Result<u64, StoreError> {
         )
         .map_err(|e| sql_err(&e))?;
     let next = uint(last.unwrap_or(0))?.saturating_add(1);
-    let set = params![int(next)?];
-    let known = tx
-        .execute(
-            "UPDATE counters NOT INDEXED SET value = ?1 WHERE name = 'suspension'",
-            set,
-        )
-        .map_err(|e| sql_err(&e))?;
-    if known == 0 {
-        tx.execute(
-            "INSERT INTO counters (name, value) VALUES ('suspension', ?1)",
-            set,
-        )
-        .map_err(|e| sql_err(&e))?;
-    }
+    tx.execute(
+        "UPDATE counters NOT INDEXED SET value = ?1 WHERE name = 'suspension'",
+        [int(next)?],
+    )
+    .map_err(|e| sql_err(&e))?;
     Ok(next)
 }
 
@@ -661,7 +654,8 @@ fn apply(
                 )
             }
             Change::EndSession(row) => tx.execute(
-                "UPDATE sessions NOT INDEXED SET ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
+                "UPDATE sessions NOT INDEXED SET state = 'ended', ended_at = ?2, end_reason = ?3
+                 WHERE rowid = ?1",
                 params![row, time, SessionEndReason::Revoked.as_str()],
             ),
             Change::Expire(row, status) => tx.execute(

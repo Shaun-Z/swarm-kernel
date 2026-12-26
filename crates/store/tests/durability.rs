@@ -859,7 +859,7 @@ mod tests {
         c.execute_batch(&format!(
             "INSERT INTO swarms (swarm_id, project_id, locator, team_id)
                VALUES ('broken', 'proj_0123456789ABCDEFGHJKMNPQRS', 'l', 't');
-             INSERT INTO grants (principal, swarm_id) VALUES ('{OP}', 'broken');"
+             INSERT INTO grants VALUES ('{OP}', 'broken', 0, 0, '');"
         ))
         .unwrap();
         drop(c);
@@ -1491,7 +1491,7 @@ mod tests {
                  VALUES ('{I1}', '{SWARM}', 1, 'create', 'alice', 1, 'apply', zeroblob(32),
                      zeroblob(32), '', 'rk', 'dispatching', 1, 0, 1, 0, {NOW}, {expires_at}, 0,
                      'paseo', '{DRV}', 3);
-                 INSERT INTO driver_attachments (swarm_id, driver, attach_epoch,
+                 INSERT INTO grants (swarm_id, principal, attach_epoch,
                      worker_generation, kinds)
                  VALUES ('{SWARM}', '{DRV}', 1, 1, 'paseo');"
             ))
@@ -1536,17 +1536,17 @@ mod tests {
             set(repair);
             assert_eq!(read_intent(), Ok(true), "{repair}");
         }
-        for kinds in ["none", "paseo,paseo", "a,b,c,d,e,f,g,h,i", ""] {
-            set(&format!("UPDATE driver_attachments SET kinds = '{kinds}'"));
+        for kinds in ["none", "paseo,paseo", "a,b,c,d,e,f,g,h,i", ","] {
+            set(&format!("UPDATE grants SET kinds = '{kinds}'"));
             assert_eq!(
                 read_attachment(),
                 Err(StoreError::corrupt()),
                 "kinds {kinds:?}"
             );
         }
-        // `driver_attachments.attach_epoch` 0 cannot be written: the schema's CHECK
-        // refuses it.
-        set("UPDATE driver_attachments SET kinds = 'paseo'");
+        // Kinds without a number, or a number without kinds, cannot be written: the schema's
+        // CHECK refuses them.
+        set("UPDATE grants SET kinds = 'paseo'");
         assert_eq!(read_attachment(), Ok(true));
     }
 
@@ -1564,11 +1564,11 @@ mod tests {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(&format!(
             "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
-             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}',
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}', 'open', 0,
                  CAST('{{\"kind\":\"paseo\",\"agent_id\":\"x\"}}' AS BLOB));
-             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}',
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}', 'open', 0,
                  CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));"
         ))
         .unwrap();
@@ -1596,9 +1596,9 @@ mod tests {
         c.execute_batch("BEGIN").unwrap();
         for epoch in 1..=300_u32 {
             c.execute(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding,
                     replaced_at)
-                 VALUES (?1, ?2, 'alice', ?3, ?4, CAST('{\"kind\":\"paseo\",\"handle\":\"h\"}' AS BLOB),
+                 VALUES (?1, ?2, 'alice', ?3, ?4, 'open', 0, CAST('{\"kind\":\"paseo\",\"handle\":\"h\"}' AS BLOB),
                     CASE WHEN ?3 < 300 THEN 1 END)",
                 rusqlite::params![
                     format!("sess_{epoch:026}"),
@@ -1613,7 +1613,7 @@ mod tests {
         let indexed = |c: &Connection| -> i64 {
             c.query_row(
                 "SELECT COUNT(*) FROM sessions INDEXED BY sessions_open_by_driver
-                 WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
+                 WHERE driver = ?1 AND state = 'open' AND replaced_at IS NULL",
                 [DRV],
                 |r| r.get(0),
             )
@@ -1623,7 +1623,7 @@ mod tests {
         let plan: String = c
             .query_row(
                 "EXPLAIN QUERY PLAN SELECT session_id FROM sessions AS s
-                 WHERE s.driver = 'd' AND s.ended_at IS NULL AND s.replaced_at IS NULL",
+                 WHERE s.driver = 'd' AND s.state = 'open' AND s.replaced_at IS NULL",
                 [],
                 |r| r.get(3),
             )

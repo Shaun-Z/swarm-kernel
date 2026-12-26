@@ -793,7 +793,7 @@ mod tests {
             if gone == "bob" {
                 let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
                 let db = rusqlite::Connection::open(db).unwrap();
-                let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                let open = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                     WHERE member = 'bob' AND end_reason = 'terminated'";
                 assert_eq!(db.execute(open, []).unwrap(), 1);
             }

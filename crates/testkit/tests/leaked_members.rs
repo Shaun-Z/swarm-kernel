@@ -1732,7 +1732,7 @@ mod tests {
             let suspended = |session: &str| -> bool {
                 let dir = w.h.service.store().dir().expect("dir");
                 let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
-                let sql = "SELECT suspended IS NOT NULL FROM sessions WHERE session_id = ?1";
+                let sql = "SELECT suspended > 0 FROM sessions WHERE session_id = ?1";
                 db.query_row(sql, [session], |r| r.get(0)).expect("row")
             };
             assert_eq!(suspended(&own), !spared, "{sql}");
@@ -1752,7 +1752,7 @@ mod tests {
             1,
         );
         assert_eq!(w.rotate_only().total.sessions_suspended, 2);
-        let marked = "UPDATE sessions SET suspended = suspended WHERE suspended IS NOT NULL";
+        let marked = "UPDATE sessions SET suspended = suspended WHERE suspended > 0";
         damage(&w, &format!("{marked} AND session_id = '{kid}'"), 1);
     }
 

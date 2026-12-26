@@ -606,7 +606,7 @@ fn adopt_in(
     faults.check(points::SWITCH_AFTER_CAS)?;
     for who in std::iter::once(&operator).chain(&granted) {
         tx.execute(
-            "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds) VALUES (?1, ?2, 0, 0, '')",
             params![who, swarm],
         )
         .map_err(|e| sql_err(&e))?;

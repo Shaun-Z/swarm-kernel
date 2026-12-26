@@ -45,6 +45,9 @@ pub(crate) fn make(c: &Connection, version: u32) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// What a missing value would hide has a stored value of its own: `used`, `state`, 0 or an
+/// empty value. A missing value or row is then damage (SPEC §15.11).
+///
 /// The tables of the kernel itself. Those of the extension follow them.
 const CORE: &str = concat!(
     r"
@@ -57,6 +60,8 @@ CREATE TABLE counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 ) STRICT;
+INSERT INTO counters (name, value)
+    VALUES ('admission_order', 0), ('lease_order', 0), ('suspension', 0);
 
 CREATE TABLE principals (
     principal_id TEXT PRIMARY KEY,
@@ -74,7 +79,13 @@ CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS N
 CREATE TABLE grants (
     principal TEXT NOT NULL,
     swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
-    PRIMARY KEY (principal, swarm_id)
+    attach_epoch INTEGER NOT NULL CHECK (attach_epoch >= 0),
+    worker_generation INTEGER NOT NULL CHECK (worker_generation >= 0),
+    kinds TEXT NOT NULL,
+    PRIMARY KEY (principal, swarm_id),
+    CHECK ((attach_epoch = 0) = (kinds = '')),
+    CHECK (attach_epoch > 0 OR worker_generation = 0),
+    CHECK (attach_epoch = 0 OR substr(principal, 1, 4) = 'drv_')
 ) STRICT;
 
 CREATE TABLE operator_passphrase (
@@ -89,8 +100,10 @@ CREATE TABLE operator_passphrase (
 CREATE TABLE operator_attempts (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     failures INTEGER NOT NULL,
-    next_attempt_at INTEGER
+    next_attempt_at INTEGER,
+    CHECK ((failures > 3) = (next_attempt_at IS NOT NULL))
 ) STRICT;
+INSERT INTO operator_attempts (id, failures) VALUES (1, 0);
 
 CREATE TABLE operator_grants (
     grant_id BLOB PRIMARY KEY,
@@ -104,12 +117,14 @@ CREATE TABLE operator_grants (
     request_digest BLOB,
     issued_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL CHECK (used IN (0, 1)),
     consumed_at INTEGER,
     facts_digest BLOB CHECK (facts_digest IS NULL OR length(facts_digest) = 32),
+    CHECK ((used = 1) = (consumed_at IS NOT NULL)),
     CHECK ((kind = 'operation') = (facts_digest IS NOT NULL))
 ) STRICT;
 CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
-    WHERE consumed_at IS NULL;
+    WHERE used = 0;
 
 CREATE TABLE operations (
     principal TEXT NOT NULL,
@@ -118,9 +133,9 @@ CREATE TABLE operations (
     params_digest BLOB NOT NULL,
     result BLOB NOT NULL,
     at INTEGER NOT NULL,
-    request_digest BLOB,
-    auth_method TEXT,
-    grant_id TEXT,
+    request_digest BLOB NOT NULL CHECK (length(request_digest) IN (0, 32)),
+    auth_method TEXT NOT NULL,
+    grant_id TEXT NOT NULL CHECK (grant_id = '' OR auth_method <> 'none'),
     PRIMARY KEY (principal, method, operation_id)
 ) STRICT;
 
@@ -180,16 +195,7 @@ CREATE TABLE policies (
     policy_digest TEXT NOT NULL,
     policy BLOB NOT NULL,
     committed_at INTEGER NOT NULL,
-    committed_by TEXT
-) STRICT;
-
-CREATE TABLE driver_attachments (
-    swarm_id TEXT NOT NULL,
-    driver TEXT NOT NULL,
-    attach_epoch INTEGER NOT NULL CHECK (attach_epoch >= 1),
-    worker_generation INTEGER NOT NULL CHECK (worker_generation >= 0),
-    kinds TEXT NOT NULL,
-    PRIMARY KEY (swarm_id, driver)
+    committed_by TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE used_members (
@@ -206,15 +212,18 @@ CREATE TABLE sessions (
     epoch INTEGER NOT NULL,
     driver TEXT NOT NULL,
     binding BLOB NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'ended')),
     ended_at INTEGER,
     end_reason TEXT CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited',
         'lost', 'detached', 'revoked', 'terminated', 'authority_changed')),
     replaced_at INTEGER,
-    suspended INTEGER CHECK (suspended >= 1),
-    UNIQUE (swarm_id, member, epoch)
+    suspended INTEGER NOT NULL CHECK (suspended >= 0),
+    UNIQUE (swarm_id, member, epoch),
+    CHECK ((state = 'ended') = (ended_at IS NOT NULL)),
+    CHECK ((state = 'ended') = (end_reason IS NOT NULL))
 ) STRICT;
 CREATE INDEX sessions_open_by_driver ON sessions (driver)
-    WHERE ended_at IS NULL AND replaced_at IS NULL;
+    WHERE state = 'open' AND replaced_at IS NULL;
 
 CREATE TABLE credentials (
     credential_id TEXT PRIMARY KEY,

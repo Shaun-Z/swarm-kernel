@@ -115,7 +115,7 @@ mod tests {
             .unwrap();
         // The fixture keeps the scopes in memory; a kernel stores them.
         for who in [OP, DRV, OTHER, IDLE] {
-            let grant = "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)";
+            let grant = "INSERT OR IGNORE INTO grants VALUES (?1, ?2, 0, 0, '')";
             home.ledger().execute(grant, [who, SWARM]).unwrap();
         }
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -300,8 +300,8 @@ mod tests {
     fn a_session_behind_a_damaged_one_ends() {
         let home = home();
         home.damage(&format!(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, replaced_at)
-             SELECT 'sess_3123456789ABCDEFGHJKMNPQRS', swarm_id, member, 7, driver, x'00', 1
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding, replaced_at)
+             SELECT 'sess_3123456789ABCDEFGHJKMNPQRS', swarm_id, member, 7, driver, 'open', 0, x'00', 1
              FROM sessions WHERE session_id = '{ALICE}'"
         ));
         let (ok, stderr) = home.revoke(DRV);

@@ -375,7 +375,10 @@ mod tests {
             ("member = 'earlier'", false),
             // Damaged, but of somebody else.
             ("member = 'earlier', epoch = -1", false),
-            ("member = '', ended_at = 6, end_reason = 'exited'", false),
+            (
+                "member = '', state = 'ended', ended_at = 6, end_reason = 'exited'",
+                false,
+            ),
             ("member = '', replaced_at = 6", false),
             // Pull-only: nothing native is behind it.
             (
@@ -389,10 +392,10 @@ mod tests {
                 let db = raw(&h);
                 db.execute_batch(&format!(
                     "PRAGMA foreign_keys = OFF;
-                     UPDATE sessions SET ended_at = 5, end_reason = 'exited'
+                     UPDATE sessions SET state = 'ended', ended_at = 5, end_reason = 'exited'
                      WHERE session_id = '{KID}';
-                     INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                     SELECT '{new}', swarm_id, member, 2, driver, binding FROM sessions
+                     INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                     SELECT '{new}', swarm_id, member, 2, driver, 'open', 0, binding FROM sessions
                      WHERE session_id = '{KID}';
                      UPDATE sessions SET {sql} WHERE session_id = '{new}'"
                 ))
@@ -420,7 +423,7 @@ mod tests {
             let mut h = harness();
             raw(&h)
                 .execute_batch(&format!(
-                    "UPDATE sessions SET ended_at = 5, end_reason = 'exited'
+                    "UPDATE sessions SET state = 'ended', ended_at = 5, end_reason = 'exited'
                      WHERE session_id = '{KID}';
                      UPDATE lineage SET activated_epoch = {since} WHERE member_id = 'kid'"
                 ))
@@ -682,8 +685,8 @@ mod tests {
         let mut h = harness();
         raw(&h)
             .execute_batch(&format!(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver,
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver, 'open', 0,
                      CAST('{{\"kind\":\"paseo\",\"agent_id\":\"far\"}}' AS BLOB)
                  FROM sessions WHERE session_id = '{KID}'"
             ))

@@ -60,7 +60,7 @@ pub(crate) struct Attachment {
 
 /// Volatile attachment state. Attachments belong to live connections, so a restart
 /// starts with none: every lease issued to an attachment lapses (no revival). The
-/// principals' `attach_epoch` counters are stored (`driver_attachments`).
+/// principals' `attach_epoch` numbers are stored (`grants`).
 #[derive(Debug, Default)]
 pub(crate) struct Attachments {
     pub by_swarm: BTreeMap<SwarmId, BTreeMap<DriverId, Attachment>>,

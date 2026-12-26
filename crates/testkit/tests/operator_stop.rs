@@ -244,20 +244,17 @@ mod tests {
         assert_eq!(k.policy(), policy);
     }
 
-    /// The revision of a Stop All keeps the committer of the one it replaces, known or
-    /// not; the audit event names the caller.
+    /// The revision of a Stop All keeps the committer of the one it replaces; the audit event names the caller.
     fn the_committer_is_kept<S: FixtureStore>() {
-        for committer in [None, Some(OP), Some(PLAIN)] {
-            let committer = committer.map(|id| PrincipalRef::Operator(id.parse().unwrap()));
+        for committer in [OP, PLAIN] {
+            let committer = PrincipalRef::Operator(committer.parse().unwrap());
             let mut k = Kit::<S>::new(&fixture());
-            if let Some(who) = committer {
-                let swarm = k.h.swarm;
-                let store = k.h.service.store_mut();
-                store.seed_policy_committer(&swarm, who).unwrap();
-            }
+            let swarm = k.h.swarm;
+            let store = k.h.service.store_mut();
+            store.seed_policy_committer(&swarm, committer).unwrap();
             let out = k.ok("plain", "member.terminate", &stop_all("op-x"));
             assert_eq!(out["policy_revision"], json!(2));
-            assert_eq!(k.committer(), committer);
+            assert_eq!(k.committer(), Some(committer));
             assert!(k.audit("member.terminate")[0].contains(&format!(" by {PLAIN} ")));
         }
     }

@@ -449,13 +449,14 @@ pub fn decide_driver_attach(
     if own.is_none() && records >= MAX_ATTACHMENTS {
         return Err(DriverAttachRefusal::Full);
     }
-    let bump = |e: u64| {
-        e.checked_add(1)
-            .filter(|e| *e <= MAX_SAFE_INTEGER)
-            .ok_or(DriverAttachRefusal::Exhausted)
-    };
-    let driver_epoch = bump(record.driver_epoch)?;
-    let attach_epoch = bump(own.map_or(0, |a| a.attach_epoch))?;
+    // Also the `attach_epoch` of this attachment. It is above every number that an attachment
+    // to this Swarm ever had, so no lease of an earlier one comes back, whatever the ledger
+    // still knows about that one.
+    let driver_epoch = record
+        .driver_epoch
+        .checked_add(1)
+        .filter(|e| *e <= MAX_SAFE_INTEGER && own.is_none_or(|a| a.attach_epoch < *e))
+        .ok_or(DriverAttachRefusal::Exhausted)?;
     Ok(DriverAttach {
         swarm: Attach {
             driver_epoch,
@@ -463,7 +464,7 @@ pub fn decide_driver_attach(
             reattach: own.is_some_and(|a| a.worker_generation == worker_generation),
         },
         attachment: AttachmentRecord {
-            attach_epoch,
+            attach_epoch: driver_epoch,
             worker_generation,
             kinds: kinds.to_vec(),
         },
@@ -579,10 +580,10 @@ mod tests {
     }
 
     #[test]
-    fn a_first_attach_starts_its_own_epoch_at_one() {
+    fn an_attach_has_the_new_number_of_the_swarm() {
         let r = kernel(1, 4, 7);
         let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"]), Some(1)).unwrap();
-        assert_eq!(a.attachment.attach_epoch, 1);
+        assert_eq!(a.attachment.attach_epoch, 5);
         assert_eq!(a.attachment.worker_generation, 0);
         assert_eq!(a.attachment.kinds, kinds(&["opencode"]));
         // The Swarm-level epoch rises with every attach; the Swarm keeps its highest
@@ -599,7 +600,7 @@ mod tests {
         let a =
             decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"]), Some(1)).unwrap();
         assert!(a.reattach);
-        assert_eq!(a.attachment.attach_epoch, 4);
+        assert_eq!(a.attachment.attach_epoch, 5);
         let a =
             decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"]), Some(1)).unwrap();
         assert!(!a.reattach);

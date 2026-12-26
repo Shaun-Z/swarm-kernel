@@ -555,7 +555,7 @@ impl ShadowStore for SqliteStore {
 
     fn policy_committer(&self, swarm: &SwarmId) -> Result<Option<PrincipalRef>, StoreError> {
         self.read_for(swarm, "policy", |c| {
-            let who: Option<Option<String>> = c
+            let who: Option<String> = c
                 .query_row(
                     "SELECT committed_by FROM policies WHERE swarm_id = ?1",
                     [swarm.to_string()],
@@ -563,9 +563,7 @@ impl ShadowStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            who.flatten()
-                .map(|w| crate::parse_principal(&w))
-                .transpose()
+            who.map(|w| crate::parse_principal(&w)).transpose()
         })
     }
 

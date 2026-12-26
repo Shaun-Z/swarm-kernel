@@ -55,7 +55,7 @@ mod tests {
 
     /// The tables of the kernel: the columns that are its own, and those of the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
-    const KERNEL_TABLES: [(&str, &str, &str); 27] = [
+    const KERNEL_TABLES: [(&str, &str, &str); 26] = [
         ("audit", "id at swarm delivery_id kind detail", ""),
         (
             "availability",
@@ -81,11 +81,10 @@ mod tests {
             "",
         ),
         (
-            "driver_attachments",
-            "swarm_id driver attach_epoch worker_generation kinds",
+            "grants",
+            "principal swarm_id attach_epoch worker_generation kinds",
             "",
         ),
-        ("grants", "principal swarm_id", ""),
         (
             "idempotency",
             "swarm sender key fingerprint node seq delivery_id admitted_at",
@@ -133,7 +132,7 @@ mod tests {
             "operator_grants",
             "grant_id principal_id node_id instance_id kind method swarm_id \
              operation_id request_digest issued_at expires_at consumed_at \
-             facts_digest",
+             facts_digest used",
             "",
         ),
         (
@@ -164,7 +163,7 @@ mod tests {
         (
             "sessions",
             "session_id swarm_id member epoch driver binding ended_at \
-             end_reason replaced_at suspended",
+             end_reason replaced_at state suspended",
             "",
         ),
         ("spawn_history", "swarm_id member_id at", ""),

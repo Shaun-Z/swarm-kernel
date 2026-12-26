@@ -15,14 +15,14 @@ mod tests {
     use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
-    use swarm_kernel_core::traits::{Clock as _, WallMs};
+    use swarm_kernel_core::traits::{Clock as _, PrincipalRef, PrincipalStore as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{OfflineRequest, Service};
-    use swarm_kernel_store::{SqliteStore, points};
+    use swarm_kernel_store::{OpenError, SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -142,6 +142,14 @@ mod tests {
             Connection::open(file).unwrap()
         }
 
+        /// For damage that no kernel writes.
+        fn loose(&self) -> Connection {
+            let db = self.db();
+            db.execute_batch("PRAGMA ignore_check_constraints = ON")
+                .unwrap();
+            db
+        }
+
         fn rows(&self, sql: &str) -> Vec<String> {
             let db = self.db();
             let mut stmt = db.prepare(sql).unwrap();
@@ -155,7 +163,15 @@ mod tests {
                 "b" => 2,
                 _ => 3,
             });
-            let c = self.h.caller(who).unwrap().on(on);
+            let mut c = self.h.caller(who).unwrap().on(on);
+            // The newest token of a driver, also after a rotation.
+            if let (true, PrincipalRef::Driver(id)) = (c.credential_epoch.is_some(), &c.principal) {
+                let sql = "SELECT epoch FROM principals WHERE principal_id = ?1";
+                let epoch = self
+                    .db()
+                    .query_row(sql, [id.to_string()], |r| r.get::<_, u32>(0));
+                c.credential_epoch = Some(epoch.unwrap().into());
+            }
             let v: Version = "0.4".parse().unwrap();
             let r = self.h.call_at(&c, v, method, p);
             if let Some(ok) = r.ok() {
@@ -320,8 +336,12 @@ mod tests {
                 return r.map(|r| r.to_string()).map_err(|(code, _)| code);
             }
             let faults = Arc::new(Failpoints::new());
-            let store =
-                SqliteStore::open(self.h.service.store().dir().unwrap(), faults.clone()).unwrap();
+            let dir = self.h.service.store().dir().unwrap();
+            // As the command answers: it opens no ledger with a broken rule (SPEC §12.5).
+            let store = SqliteStore::open(dir, faults.clone()).map_err(|e| {
+                assert_eq!(e, OpenError::Corrupt);
+                "corrupt_store".to_owned()
+            })?;
             self.n = self.n.saturating_add(1);
             let random = Arc::new(SeededRandom::new(u64::from(self.n)));
             let config = *self.h.service.config();
@@ -355,7 +375,7 @@ mod tests {
 
         /// An older kernel ended no session. A later one of the same member replaced it.
         fn as_an_older_kernel_left_it(&self) {
-            let sql = "UPDATE sessions AS s SET ended_at = NULL, end_reason = NULL,
+            let sql = "UPDATE sessions AS s SET state = 'open', ended_at = NULL, end_reason = NULL,
                            replaced_at = (SELECT s.ended_at FROM sessions AS t
                                WHERE t.swarm_id = s.swarm_id AND t.member = s.member
                                    AND t.epoch = s.epoch + 1)
@@ -488,11 +508,11 @@ mod tests {
             let db = w.db();
             db.execute("DELETE FROM intents WHERE kind = 'archive'", [])
                 .unwrap();
-            let sql = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+            let sql = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                        WHERE session_id = ?1";
             let id = old["session_id"].as_str().unwrap();
             assert_eq!(db.execute(sql, [id]).unwrap(), 1);
-            let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'authority_changed'
+            let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'authority_changed'
                        WHERE member = 'bob'";
             assert_eq!(db.execute(sql, []).unwrap(), 1);
             w.spawn_as_an_older_kernel("x");
@@ -1119,7 +1139,7 @@ mod tests {
     fn a_change_of_authority_strands_every_bound_delivery() {
         for change in CHANGES {
             let (mut w, p) = World::before(change);
-            let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'lost' WHERE member = 'bob'";
+            let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'lost' WHERE member = 'bob'";
             assert_eq!(w.db().execute(sql, []).unwrap(), 1);
             w.finish(change, &p).unwrap();
             for name in ["bob", "x"] {
@@ -1228,7 +1248,7 @@ mod tests {
                 ));
                 let set = |w: &World, to: &str| {
                     let sql = format!("UPDATE sessions SET {column} = {to} WHERE rowid = {row}");
-                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                    assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
                 };
                 set(&w, value);
                 let before = w.h.service.store().snapshot().unwrap();
@@ -1292,7 +1312,8 @@ mod tests {
                     let old = w.latest("bob");
                     assert_eq!(old["session_id"], BOB);
                     w.commit(&[], "bob", None).unwrap();
-                    let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                    let open =
+                        "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                         WHERE session_id = ?1 AND end_reason = 'terminated'";
                     assert_eq!(w.db().execute(open, [BOB]).unwrap(), 1);
                     let mut p = w.before_take_over(&[], &[LEAD_BACK]);
@@ -1366,12 +1387,17 @@ mod tests {
                 let (mut w, mut p) = World::before(change);
                 let set = |w: &World, to: &str| {
                     let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{BOB}'");
-                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                    assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
                 };
                 let over = format!(
                     "SELECT coalesce(end_reason, 'open') FROM sessions WHERE session_id = '{BOB}'"
                 );
                 set(&w, &format!("swarm_id = 'x', {damage}"));
+                if change == Change::Offline && damage.starts_with("ended_at") {
+                    // The end contradicts the state, which the offline command refuses anywhere.
+                    assert_eq!(w.finish(change, &p).unwrap_err(), "corrupt_store");
+                    continue;
+                }
                 if change != Change::Kernel {
                     w.finish(change, &p).unwrap();
                     p = w.before_take_over(&[], &[LEAD_BACK]);
@@ -1443,7 +1469,7 @@ mod tests {
             "operation_id": "end-x"});
         w.done("operator", "member.terminate", &p);
         let db = w.db();
-        let reopen = "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE member = 'x'";
+        let reopen = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE member = 'x'";
         assert_eq!(db.execute(reopen, []).unwrap(), 1);
         let ended: i64 = db
             .query_row(
@@ -1496,7 +1522,7 @@ mod tests {
             "operation_id": "end-kid"});
         w.done("operator", "member.terminate", &p);
         let id = kid["session_id"].as_str().unwrap();
-        let reopen = "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE session_id = ?1";
+        let reopen = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE session_id = ?1";
         assert_eq!(w.db().execute(reopen, [id]).unwrap(), 1);
         let times =
             w.rows("SELECT transition_id || ' ' || committed_at FROM swarm_transitions ORDER BY 1");
@@ -1560,7 +1586,10 @@ mod tests {
     /// A session that is over cannot act again: its row stops no switch, whatever it names.
     #[test]
     fn a_row_without_a_swarm_that_is_over_stops_no_switch() {
-        for over in ["ended_at = 5, end_reason = 'archived'", "replaced_at = 5"] {
+        for over in [
+            "state = 'ended', ended_at = 5, end_reason = 'archived'",
+            "replaced_at = 5",
+        ] {
             let (mut w, p) = World::before(Change::Kernel);
             let sql = format!(
                 "UPDATE sessions SET swarm_id = 'x', member = '?', {over} WHERE session_id = '{BOB}'"
@@ -1628,5 +1657,114 @@ mod tests {
         let mut w = World::native();
         w.db().execute_batch(no_passphrase).unwrap();
         commit(&mut w).unwrap();
+    }
+
+    /// Every attach takes the new `driver_epoch` of the Swarm as its number (SPEC §15.4). So no
+    /// number is given twice, and none is above `driver_epoch`, whatever happens in between: a
+    /// switch in either direction, an offline downgrade, a rotation after a leak, a restart, and
+    /// a grant that a human wrote again after its row was lost. A ledger in which it held is
+    /// always served, and a report under a number from before is never taken.
+    #[test]
+    fn no_number_of_an_attachment_comes_back() {
+        let number = |w: &World, sql: &str| -> i64 {
+            let sql = format!("SELECT coalesce(({sql}), 0)");
+            w.db().query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        let (mut met, mut late) = ([0_u32; 7], 0_u32);
+        for seed in 1..=20_u64 {
+            let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % n
+            };
+            let mut w = World::new();
+            let mut last = number(&w, "SELECT driver_epoch FROM swarm_authority");
+            let mut given: Vec<i64> = vec![last];
+            let mut leased: Vec<(Value, i64)> = Vec::new();
+            for _ in 0..40 {
+                let who = ["a", "b"][usize::try_from(below(2)).unwrap()];
+                let id = if who == "a" { A } else { B };
+                let on_kernel = number(&w, "SELECT authority = 'kernel' FROM swarm_authority") == 1;
+                let step = usize::try_from(below(10)).unwrap().min(6);
+                met[step] = met[step].saturating_add(1);
+                match step {
+                    0 => {
+                        if on_kernel {
+                            let how = BACK[usize::try_from(below(2)).unwrap()];
+                            w.hand_back(how);
+                        } else {
+                            let p = w.before_take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")]);
+                            w.finish(Change::Kernel, &p).unwrap();
+                        }
+                    }
+                    1 => {
+                        let forms = swarm_kernel_testkit::fakes::forms();
+                        let of = PrincipalRef::Driver(id.parse().unwrap());
+                        let at = w.h.clock.wall();
+                        let store = w.h.service.store_mut();
+                        let mut token = [9; 32];
+                        token[..8].copy_from_slice(&below(u64::MAX).to_be_bytes());
+                        store.rotate_leaked(&of, token, at, &forms).unwrap();
+                    }
+                    2 => w = w.restarted(),
+                    // The row of the grant was lost, and a human wrote it again.
+                    3 => {
+                        let sql = "UPDATE grants SET attach_epoch = 0, worker_generation = 0,
+                                       kinds = '' WHERE principal = ?1";
+                        assert_eq!(w.db().execute(sql, [id]).unwrap(), 1);
+                        w = w.restarted();
+                    }
+                    4 if on_kernel => {
+                        if w.send("a", "lead", "bob").is_err() {
+                            w.attach("a");
+                            let _ = w.send("a", "lead", "bob");
+                        }
+                        let r = w.call("a", "driver.lease", &json!({"max": 8}));
+                        let own =
+                            format!("SELECT attach_epoch FROM grants WHERE principal = '{A}'");
+                        let own = number(&w, &own);
+                        for l in r.iter().flat_map(|r| r["leases"].as_array().unwrap()) {
+                            leased.push((l.clone(), own));
+                        }
+                    }
+                    5 => {
+                        for (l, n) in std::mem::take(&mut leased) {
+                            let own = "SELECT attach_epoch FROM grants WHERE principal = ";
+                            let own = number(&w, &format!("{own}'{A}'"));
+                            let p = json!({"delivery_id": l["delivery_id"],
+                                "lease_epoch": l["lease_epoch"],
+                                "outcome": {"kind": "handed_off"}});
+                            let r = w.call("a", "driver.report", &p);
+                            assert!(r.is_err() || own == n, "{seed}: {l} {n} {own} {r:?}");
+                            late += u32::from(own != n);
+                        }
+                    }
+                    _ if on_kernel => w.attach(who),
+                    _ => {}
+                }
+                let now = number(&w, "SELECT driver_epoch FROM swarm_authority");
+                assert!(now >= last, "{seed}: {last} {now}");
+                let own = format!("SELECT attach_epoch FROM grants WHERE principal = '{id}'");
+                let own = number(&w, &own);
+                if step == 6 && on_kernel {
+                    assert!(
+                        own == now && !given.contains(&own),
+                        "{seed}: {own} {given:?}"
+                    );
+                    given.push(own);
+                }
+                last = now;
+                let above = "SELECT count(*) FROM (SELECT attach_epoch AS n FROM grants UNION ALL
+                        SELECT holder_attach_epoch FROM deliveries UNION ALL
+                        SELECT lease_attach_epoch FROM intents)
+                    WHERE n > (SELECT driver_epoch FROM swarm_authority)";
+                assert_eq!(number(&w, above), 0, "{seed}");
+            }
+            let w = w.restarted();
+            assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{seed}");
+        }
+        assert!(met.iter().all(|n| *n > 10) && late > 10, "{met:?} {late}");
     }
 }

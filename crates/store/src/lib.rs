@@ -30,7 +30,7 @@ macro_rules! session_latest {
 macro_rules! session_current {
     ($from:literal) => {
         concat!(
-            "s.ended_at IS NULL AND s.replaced_at IS NULL AND ",
+            "s.state = 'open' AND s.ended_at IS NULL AND s.replaced_at IS NULL AND ",
             session_latest!($from)
         )
     };
@@ -41,7 +41,8 @@ const SESSION_LATEST: &str = session_latest!("sessions");
 /// takes power away finds its rows this way: an index that lost a row must not leave
 /// anything alive that the answer says has ended (SPEC §15.11).
 const ALL_SESSIONS: &str = "all_sessions AS MATERIALIZED (
-    SELECT session_id, swarm_id, member, epoch, ended_at, replaced_at FROM sessions NOT INDEXED)";
+    SELECT session_id, swarm_id, member, epoch, state, ended_at, replaced_at
+    FROM sessions NOT INDEXED)";
 
 pub(crate) use session_latest;
 
@@ -1025,18 +1026,18 @@ fn check_principal(
 // ---------------------------------------------------------------- helpers
 
 fn counter_next(tx: &Connection, name: &str) -> Result<u64, StoreError> {
+    // The counters are made with the tables: a missing one is damage.
     let current: Option<i64> = tx
         .query_row("SELECT value FROM counters WHERE name = ?1", [name], |r| {
             r.get(0)
         })
         .optional()
         .map_err(|e| sql_err(&e))?;
-    let next = uint(current.unwrap_or(0))?
+    let next = uint(current.ok_or_else(corrupt)?)?
         .checked_add(1)
         .ok_or(StoreError::Exhausted)?;
     tx.execute(
-        "INSERT INTO counters (name, value) VALUES (?1, ?2)
-         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        "UPDATE counters SET value = ?2 WHERE name = ?1",
         params![name, int(next)?],
     )
     .map_err(|e| sql_err(&e))?;
@@ -1066,6 +1067,9 @@ fn push_audit(tx: &Connection, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<
     .map(drop)
 }
 
+/// The stored word of an operation that no approval or passphrase was asked for.
+const UNGATED: &str = "none";
+
 /// Records an operation that is evaluated afresh on every call (`driver.attach`, SPEC
 /// §14.2): a repeat with the same params replaces the stored result, so lookup shows
 /// the latest commit; different params are a conflict.
@@ -1087,9 +1091,9 @@ pub(crate) fn upsert_operation(tx: &Connection, op: &OperationRecord) -> Result<
                 &op.params_digest[..],
                 op.result,
                 int(op.at.0)?,
-                op.request_digest.as_ref().map(|d| &d[..]),
-                op.auth.map(|a| a.method.as_str()),
-                op.auth.and_then(|a| a.grant).map(|g| g.to_string()),
+                op.request_digest.as_ref().map_or(&[][..], |d| &d[..]),
+                op.auth.map_or(UNGATED, |a| a.method.as_str()),
+                (op.auth.and_then(|a| a.grant)).map_or_else(String::new, |g| g.to_string()),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1113,9 +1117,9 @@ fn record_operation(tx: &Connection, op: &OperationRecord) -> Result<(), StoreEr
                 &op.params_digest[..],
                 op.result,
                 int(op.at.0)?,
-                op.request_digest.as_ref().map(|d| &d[..]),
-                op.auth.map(|a| a.method.as_str()),
-                op.auth.and_then(|a| a.grant).map(|g| g.to_string()),
+                op.request_digest.as_ref().map_or(&[][..], |d| &d[..]),
+                op.auth.map_or(UNGATED, |a| a.method.as_str()),
+                (op.auth.and_then(|a| a.grant)).map_or_else(String::new, |g| g.to_string()),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1857,13 +1861,15 @@ macro_rules! binding_parts {
 pub(crate) use binding_parts;
 
 /// The columns [`session_record`] reads, from `sessions AS s`. The ninth says that the row
-/// contradicts itself: its member's latest session, not ended, yet marked as replaced.
+/// contradicts itself: its member's latest session, not ended, yet marked as replaced, or a
+/// word that does not fit the time of the end.
 /// The last four are the parts of the binding.
 const SESSION_COLUMNS: &str = concat!(
     "s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.binding, s.ended_at, s.end_reason,
-     s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
+     s.state IS NOT iif(s.ended_at IS NULL, 'open', 'ended')
+        OR (s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
     session_latest!("sessions"),
-    ", ",
+    "), ",
     binding_parts!("s.binding"),
     ", s.suspended"
 );
@@ -1905,7 +1911,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
     );
     let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
     let sound = !r.get::<_, bool>(8)? && binding_reads(r, 9)?;
-    let suspended: Option<i64> = r.get(13)?;
+    let suspended: i64 = r.get(13)?;
     Ok((|| {
         if !sound {
             return Err(corrupt());
@@ -1932,10 +1938,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
                 .ok_or_else(corrupt)?,
             binding,
             ended,
-            suspended: match suspended {
-                None => None,
-                Some(n) => Some(uint(n).ok().filter(|n| *n > 0).ok_or_else(corrupt)?),
-            },
+            suspended: Some(uint(suspended)?).filter(|n| *n > 0),
         })
     })())
 }
@@ -2062,7 +2065,7 @@ fn end_damaged_session(
         value.map_or_else(|| "unreadable".to_owned(), |v| v.to_string())
     }
     tx.execute(
-        "UPDATE sessions SET ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
+        "UPDATE sessions SET state = 'ended', ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
         params![s.row, int(at.0)?, reason.as_str()],
     )
     .map_err(|e| sql_err(&e))?;
@@ -2324,15 +2327,15 @@ impl ControlStore for SqliteStore {
             authority::insert(tx, &record)?;
             faults.check(points::REGISTER_AFTER_AUTHORITY)?;
             tx.execute(
-                "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+                "INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds) VALUES (?1, ?2, 0, 0, '')",
                 params![principal(&scope_to), swarm.swarm_id.to_string()],
             )
             .map_err(|e| sql_err(&e))?;
             // The registering operator's live drivers gain the swarm too (SPEC §12.2).
             if let PrincipalRef::Operator(_) = scope_to {
                 tx.execute(
-                    "INSERT OR IGNORE INTO grants (principal, swarm_id)
-                     SELECT principal_id, ?2 FROM principals
+                    "INSERT OR IGNORE INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+                     SELECT principal_id, ?2, 0, 0, '' FROM principals
                      WHERE operator = ?1 AND revoked = 0",
                     params![principal(&scope_to), swarm.swarm_id.to_string()],
                 )
@@ -2406,9 +2409,9 @@ impl ControlStore for SqliteStore {
             points::POLICY_COMMIT,
             Of::Swarm(&policy.swarm, "policy, member, session or credential"),
             |tx, faults| {
-                let by = Some(&operation.key.principal);
+                let by = &operation.key.principal;
                 let removed = credential::configured(tx, &policy.swarm)?;
-                commit_policy_in(tx, faults, &policy, operation.at, by)?;
+                commit_policy_in(tx, faults, &policy, operation.at, by, false)?;
                 credential::settle_in(tx, &policy.swarm, operation.at, &removed, false)?;
                 record_operation(tx, &operation)
             },
@@ -2793,7 +2796,8 @@ pub(crate) fn commit_policy_in(
     faults: &dyn FaultInjector,
     policy: &PolicyRecord,
     at: WallMs,
-    by: Option<&PrincipalRef>,
+    by: &PrincipalRef,
+    keep_committer: bool,
 ) -> Result<(), StoreError> {
     let current: Option<i64> = tx
         .query_row(
@@ -2815,7 +2819,7 @@ pub(crate) fn commit_policy_in(
          ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
            digest = excluded.digest, policy_digest = excluded.policy_digest,
            policy = excluded.policy, committed_at = excluded.committed_at,
-           committed_by = COALESCE(excluded.committed_by, policies.committed_by)",
+           committed_by = iif(?8, policies.committed_by, excluded.committed_by)",
         params![
             policy.swarm.to_string(),
             int(policy.revision)?,
@@ -2823,7 +2827,8 @@ pub(crate) fn commit_policy_in(
             policy.policy_digest,
             policy.policy,
             int(policy.committed_at.0)?,
-            by.map(principal)
+            principal(by),
+            keep_committer
         ],
     )
     .map_err(|e| sql_err(&e))?;
@@ -2859,8 +2864,8 @@ pub(crate) fn end_session_in(
     }
     let changed = tx
         .execute(
-            "UPDATE sessions NOT INDEXED SET ended_at = ?2, end_reason = ?3
-             WHERE session_id = ?1 AND ended_at IS NULL",
+            "UPDATE sessions NOT INDEXED SET state = 'ended', ended_at = ?2, end_reason = ?3
+             WHERE session_id = ?1 AND state = 'open'",
             params![end.session_id.to_string(), int(at.0)?, end.reason.as_str()],
         )
         .map_err(|e| sql_err(&e))?;
@@ -2967,13 +2972,13 @@ pub(crate) fn create_swarm_in(
     authority::insert(tx, &c.authority)?;
     // The operator and every live principal created under it (SPEC §12.2).
     tx.execute(
-        "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+        "INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds) VALUES (?1, ?2, 0, 0, '')",
         params![principal(&operator), swarm.swarm_id.to_string()],
     )
     .map_err(|e| sql_err(&e))?;
     tx.execute(
-        "INSERT OR IGNORE INTO grants (principal, swarm_id)
-         SELECT principal_id, ?2 FROM principals WHERE operator = ?1 AND revoked = 0",
+        "INSERT OR IGNORE INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+         SELECT principal_id, ?2, 0, 0, '' FROM principals WHERE operator = ?1 AND revoked = 0",
         params![principal(&operator), swarm.swarm_id.to_string()],
     )
     .map_err(|e| sql_err(&e))?;
@@ -3017,8 +3022,9 @@ pub(crate) fn bind_session_in(
     // but is no longer current.
     let inserted = tx
         .execute(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, suspended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, state,
+                 suspended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7) ON CONFLICT DO NOTHING",
             params![
                 session.session_id.to_string(),
                 session.swarm.to_string(),
@@ -3026,7 +3032,7 @@ pub(crate) fn bind_session_in(
                 int(session.epoch.get())?,
                 session.owner.to_string(),
                 session.binding,
-                suspended.or(session.suspended).map(int).transpose()?
+                int(suspended.or(session.suspended).unwrap_or(0))?
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -3432,8 +3438,8 @@ impl PrincipalStore for SqliteStore {
             }
             if let Some(parent) = parent {
                 tx.execute(
-                    "INSERT OR IGNORE INTO grants (principal, swarm_id)
-                     SELECT ?1, swarm_id FROM grants WHERE principal = ?2",
+                    "INSERT OR IGNORE INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+                     SELECT ?1, swarm_id, 0, 0, '' FROM grants WHERE principal = ?2",
                     params![principal(&id), parent],
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -3569,17 +3575,9 @@ impl PrincipalStore for SqliteStore {
                     }
                     principal_audit(tx, "principal.revoked", target, at)?;
                 }
-                // SPEC §15.4 "Revoking a driver principal": its attachment records go (which
-                // frees their slots, Lead #160), and every session it owns ends, in this
-                // transaction. A revoked principal never attaches again, so its
-                // `attach_epoch` counter is not needed any more.
-                for d in &drivers {
-                    tx.execute(
-                        "DELETE FROM driver_attachments NOT INDEXED WHERE driver = ?1",
-                        [d.to_string()],
-                    )
-                    .map_err(|e| sql_err(&e))?;
-                }
+                // SPEC §15.4 "Revoking a driver principal": its attachments went with its grants
+                // (which frees their slots, Lead #160), and every session it owns ends, in this
+                // transaction.
                 faults.check(points::REVOKE_AFTER_ATTACHMENTS)?;
                 for w in endings {
                     if commit_ending(tx, faults, w)? {
@@ -3673,7 +3671,7 @@ impl SqliteStore {
     pub fn seed_scope(&mut self, who: &PrincipalRef, swarm: &SwarmId) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds) VALUES (?1, ?2, 0, 0, '')",
                 params![principal(who), swarm.to_string()],
             )
             .map_err(|e| sql_err(&e))
@@ -3704,8 +3702,9 @@ impl SqliteStore {
     pub fn seed_policy(&mut self, p: &PolicyRecord) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
+                    committed_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'op_00000000000000000000000000')",
                 params![p.swarm.to_string(), int(p.revision)?, p.digest, p.policy_digest, p.policy, int(p.committed_at.0)?],
             )
             .map_err(|e| sql_err(&e))?;
@@ -3719,8 +3718,8 @@ impl SqliteStore {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
-                   ended_at, end_reason, suspended)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                   ended_at, end_reason, suspended, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, iif(?7 IS NULL, 'open', 'ended'))",
                 params![
                     s.session_id.to_string(),
                     s.swarm.to_string(),
@@ -3730,7 +3729,7 @@ impl SqliteStore {
                     s.binding,
                     s.ended.map(|e| int(e.at.0)).transpose()?,
                     s.ended.map(|e| e.reason.as_str()),
-                    s.suspended.map(int).transpose()?,
+                    int(s.suspended.unwrap_or(0))?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -3892,7 +3891,6 @@ impl SqliteStore {
             "operator_passphrase",
             "operator_attempts",
             "operator_grants",
-            "driver_attachments",
             "intents",
             "credentials",
         ])?);
@@ -3980,14 +3978,7 @@ impl SqliteStore {
     /// The `operations` row of `key`, uncounted ([`ControlStore::operation`] counts it).
     fn operation_row(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
         self.read(Of::Nobody("operation"), |c| {
-            type OpRow = (
-                Vec<u8>,
-                Vec<u8>,
-                i64,
-                Option<Vec<u8>>,
-                Option<String>,
-                Option<String>,
-            );
+            type OpRow = (Vec<u8>, Vec<u8>, i64, Vec<u8>, String, String);
             let row: Option<OpRow> = c
                 .query_row(
                     "SELECT params_digest, result, at, request_digest, auth_method, grant_id
@@ -4012,23 +4003,25 @@ impl SqliteStore {
                 .optional()
                 .map_err(|e| sql_err(&e))?;
             row.map(|(digest, result, at, request, method, grant)| {
-                let auth = match (method, grant) {
-                    (None, None) => None,
-                    (Some(m), g) => Some(Auth {
-                        method: AuthMethod::parse(&m).ok_or_else(corrupt)?,
-                        grant: g
-                            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
-                            .transpose()?,
+                let grant = match grant.as_str() {
+                    "" => None,
+                    g => Some(GrantId::parse(g).ok_or_else(corrupt)?),
+                };
+                let auth = match (method.as_str(), grant) {
+                    (UNGATED, None) => None,
+                    (m, grant) => Some(Auth {
+                        method: AuthMethod::parse(m).ok_or_else(corrupt)?,
+                        grant,
                     }),
-                    (None, Some(_)) => return Err(corrupt()),
                 };
                 Ok(OperationRecord {
                     key: key.clone(),
                     params_digest: <[u8; 32]>::try_from(digest.as_slice())
                         .map_err(|_| corrupt())?,
-                    request_digest: request
-                        .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
-                        .transpose()?,
+                    request_digest: match request.as_slice() {
+                        [] => None,
+                        d => Some(<[u8; 32]>::try_from(d).map_err(|_| corrupt())?),
+                    },
                     result,
                     at: WallMs(uint(at)?),
                     auth,

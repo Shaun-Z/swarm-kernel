@@ -492,8 +492,8 @@ fn attach_epochs_are_stored_per_principal_and_only_rise() {
                 {"name": "a3", "result": {"driver_epoch": 4, "mode_revision": 1}}
             ],
             "attachments": {SWARM: {
-                DRV_A: {"attach_epoch": 3, "worker_generation": 3, "kinds": ["paseo"]},
-                DRV_B: {"attach_epoch": 1, "worker_generation": 1, "kinds": ["paseo"]}
+                DRV_A: {"attach_epoch": 4, "worker_generation": 3, "kinds": ["paseo"]},
+                DRV_B: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]}
             }}
         }),
     );

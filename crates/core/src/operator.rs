@@ -182,6 +182,11 @@ pub struct Attempts {
 }
 
 impl Attempts {
+    /// Above the free failures there is always a time (SPEC §12.4).
+    pub fn is_consistent(&self) -> bool {
+        (self.failures > FREE_ATTEMPTS) == self.next_attempt_at.is_some()
+    }
+
     /// The time left before another attempt, if any.
     pub fn wait(&self, now: WallMs) -> Option<u64> {
         self.next_attempt_at
