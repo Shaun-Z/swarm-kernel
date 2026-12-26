@@ -3927,6 +3927,10 @@ mod tests {
                 ),
             ] {
                 let h = begin();
+                if table == "operator_passphrase" {
+                    let has = "UPDATE principals SET has_passphrase = 1 WHERE principal_id = ?1";
+                    assert_eq!(raw(&h).execute(has, [OP]), Ok(1));
+                }
                 assert!(execute_loose(&h, table, sql), "{sql}");
                 assert!(offline_refuses(&h), "{sql}");
                 assert_eq!(notes(&h).unwrap(), [line], "{sql}");
@@ -4215,8 +4219,8 @@ mod tests {
             ] {
                 db.execute(
                     "INSERT OR IGNORE INTO principals (principal_id, kind, operator, epoch,
-                     token_hash, revoked)
-                 VALUES (?1, ?2, ?3, 1, randomblob(32), 0)",
+                     token_hash, revoked, has_passphrase)
+                 VALUES (?1, ?2, ?3, 1, randomblob(32), 0, 0)",
                     (id, kind, operator),
                 )
                 .unwrap();
@@ -5363,8 +5367,9 @@ mod tests {
                 let sql = format!("UPDATE availability SET {set} WHERE swarm_id = '{BAD}'");
                 assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
             }
-            let sql = "INSERT INTO principals (principal_id, kind, operator, epoch, revoked)
-                 VALUES (?1, ?2, ?3, 1, 0)";
+            let sql = "INSERT INTO principals (principal_id, kind, operator, epoch, revoked,
+                     has_passphrase)
+                 VALUES (?1, ?2, ?3, 1, 0, 0)";
             for (kind, id, operator) in [
                 ("operator", OP3, None),
                 ("driver", DRV3, Some(OP3)),
@@ -12946,7 +12951,7 @@ mod tests {
                 }
                 db.execute(
                     "INSERT OR REPLACE INTO principals (principal_id, kind, operator, epoch,
-                         token_hash, revoked) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                         token_hash, revoked, has_passphrase) VALUES (?1, ?2, ?3, 1, ?4, ?5, 0)",
                     rusqlite::params![
                         who,
                         kind,
@@ -16185,6 +16190,9 @@ mod tests {
                 let h = sound(begin);
                 let sql = "INSERT INTO operator_passphrase SELECT principal_id, 'p', 'r', 1, 1, 1
                            FROM principals WHERE kind = 'operator' AND revoked = 0";
+                assert!(raw(&h).execute(sql, []).unwrap() > 0);
+                let sql = "UPDATE principals SET has_passphrase = 1
+                           WHERE kind = 'operator' AND revoked = 0";
                 assert!(raw(&h).execute(sql, []).unwrap() > 0);
                 let sql = "UPDATE operator_attempts SET failures = 4, next_attempt_at = 1";
                 assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);

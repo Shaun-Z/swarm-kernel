@@ -168,16 +168,18 @@ mod tests {
              DELETE FROM principals WHERE principal_id NOT IN ('{A}', '{A_DRIVER}');
              UPDATE principals SET revoked = 0, epoch = 1, token_hash = randomblob(32);
              INSERT INTO operator_passphrase VALUES ('{A}', 'p', 'r', 1, 1, 1);
-             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-                 VALUES ('{GONE}', 'operator', NULL, 2, NULL, 1)"
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                     revoked, has_passphrase)
+                 VALUES ('{GONE}', 'operator', NULL, 2, NULL, 1, 0)"
         ))
         .unwrap();
         for o in others {
             let token = if o.token { "randomblob(32)" } else { "NULL" };
             db.execute(
                 &format!(
-                    "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-                     VALUES (?1, ?2, NULL, 1, {token}, ?3)"
+                    "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                     revoked, has_passphrase)
+                     VALUES (?1, ?2, NULL, 1, {token}, ?3, 0)"
                 ),
                 rusqlite::params![o.id, o.kind, o.revoked],
             )
@@ -189,6 +191,12 @@ mod tests {
         for n in nobodys {
             phrase(&db, n);
         }
+        db.execute_batch(
+            "UPDATE principals SET has_passphrase = principal_id IN
+                 (SELECT principal_id FROM operator_passphrase)
+             WHERE kind = 'operator' AND revoked = 0",
+        )
+        .unwrap();
         let sql = "SELECT coalesce(max(rowid), 0) FROM audit";
         db.query_row(sql, [], |r| r.get(0)).unwrap()
     }

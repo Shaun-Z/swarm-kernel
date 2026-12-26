@@ -467,6 +467,8 @@ mod tests {
     fn no_passphrase(w: &World) {
         let sql = "DELETE FROM operator_passphrase";
         assert_eq!(raw(&w.h).execute(sql, []).unwrap(), 1);
+        let sql = "UPDATE principals SET has_passphrase = 0 WHERE has_passphrase = 1";
+        assert_eq!(raw(&w.h).execute(sql, []).unwrap(), 1);
     }
 
     const LOOKS_NEVER_SWITCHED: &str = "UPDATE swarm_authority SET mode_revision = 0 WHERE swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS'";
