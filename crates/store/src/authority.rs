@@ -4,6 +4,7 @@
 //! half-present optional group or a missing row of a registered Swarm is
 //! [`StoreError::Corrupt`], so every caller refuses (fail closed).
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
     AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
@@ -88,30 +89,24 @@ pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
 /// registered without a valid record.
 pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
-    let registered: Option<String> = c
-        .query_row(
-            "SELECT swarm_id FROM swarms WHERE swarm_id = ?1",
-            [swarm.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    if registered.is_none() {
-        return Ok(None);
-    }
-    let transition = open_transition(c, swarm)?;
     let sql = format!(
-        "SELECT {} FROM swarm_authority LEFT JOIN paseo_swarms USING (swarm_id)
-         WHERE swarm_id = ?1",
+        "SELECT {} FROM swarms LEFT JOIN swarm_authority USING (swarm_id)
+           LEFT JOIN paseo_swarms USING (swarm_id)
+         WHERE swarms.swarm_id = ?1",
         authority_columns()
     );
     c.query_row(&sql, [swarm.to_string()], |r| {
-        authority_from(swarm, r, transition)
+        if r.get_ref(0)? == ValueRef::Null {
+            return Ok(Err(missing()));
+        }
+        match open_transition(c, swarm) {
+            Ok(transition) => authority_from(swarm, r, transition),
+            Err(e) => Ok(Err(e)),
+        }
     })
     .optional()
     .map_err(|e| sql_err(&e))?
-    .ok_or_else(missing)?
-    .map(Some)
+    .transpose()
 }
 
 fn authority_from(

@@ -1949,17 +1949,28 @@ fn current_session_of(
     swarm: &SwarmId,
     member: &MemberId,
 ) -> Result<Option<SessionRecord>, StoreError> {
-    c.query_row(
-        &format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions AS s {by} WHERE s.swarm_id = ?1 AND s.member = ?2
-             ORDER BY s.epoch DESC LIMIT 1"
-        ),
-        params![swarm.to_string(), member.as_str()],
-        session_record,
-    )
-    .optional()
-    .map_err(|e| sql_err(&e))?
-    .transpose()
+    latest_session(&mut latest_sessions(c, by)?, swarm, member)
+}
+
+/// The statement of [`latest_session`]. To prepare it costs more than to run it.
+fn latest_sessions<'c>(c: &'c Connection, by: &str) -> Result<rusqlite::Statement<'c>, StoreError> {
+    c.prepare(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions AS s {by} WHERE s.swarm_id = ?1 AND s.member = ?2
+         ORDER BY s.epoch DESC LIMIT 1"
+    ))
+    .map_err(|e| sql_err(&e))
+}
+
+fn latest_session(
+    statement: &mut rusqlite::Statement<'_>,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<SessionRecord>, StoreError> {
+    statement
+        .query_row(params![swarm.to_string(), member.as_str()], session_record)
+        .optional()
+        .map_err(|e| sql_err(&e))?
+        .transpose()
 }
 
 /// The latest session of each member that `driver` bound and that has not ended
@@ -2611,6 +2622,24 @@ impl ControlStore for SqliteStore {
             .filter(|s| s.ended.is_none());
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
+    }
+
+    fn current_sessions(
+        &self,
+        swarm: &SwarmId,
+        members: &[&MemberId],
+    ) -> Result<Vec<Option<SessionRecord>>, StoreError> {
+        let rows: Vec<Option<SessionRecord>> = self.read_for(swarm, "session", |c| {
+            let mut statement = latest_sessions(c, self.by())?;
+            (members.iter())
+                .map(|m| {
+                    let latest = latest_session(&mut statement, swarm, m)?;
+                    Ok(latest.filter(|s| s.ended.is_none()))
+                })
+                .collect()
+        })?;
+        self.count_rows(rows.iter().flatten().count());
+        Ok(rows)
     }
 
     fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {

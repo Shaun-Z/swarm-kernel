@@ -891,6 +891,18 @@ pub trait ControlStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
+    /// [`Self::current_session`] of each of `members`, in their order. A store may read them
+    /// together; an error of one is the error of all. Empty where a store is without the
+    /// Swarm because of its damage.
+    fn current_sessions(
+        &self,
+        swarm: &SwarmId,
+        members: &[&MemberId],
+    ) -> Result<Vec<Option<SessionRecord>>, StoreError> {
+        (members.iter())
+            .map(|m| self.current_session(swarm, m))
+            .collect()
+    }
     /// The highest-epoch session of `member` in `swarm`, ended or not: the epoch a
     /// new bind follows.
     fn latest_session(

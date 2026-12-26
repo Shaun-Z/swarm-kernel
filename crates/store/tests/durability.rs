@@ -809,7 +809,21 @@ mod tests {
                 "{point}: partial state"
             );
 
-            h.service.revoke_principal(&id).unwrap();
+            // The sessions read together are those read one by one, open and ended.
+            let ids = ["carol", "nobody", "alice", "bob"].map(|m| m.parse().unwrap());
+            let mut open = Vec::new();
+            for end in [false, true] {
+                if end {
+                    h.service.revoke_principal(&id).unwrap();
+                }
+                let store = h.service.store();
+                let together = store.current_sessions(&swarm, &ids.each_ref()).unwrap();
+                let alone = ids.each_ref();
+                let alone = alone.map(|m| store.current_session(&swarm, m).unwrap());
+                assert_eq!(together, alone);
+                open.push(together.iter().flatten().count());
+            }
+            assert_eq!(open, [3, 0]);
             let store = h.service.store();
             for member in ["alice", "bob", "carol"] {
                 let member = member.parse().unwrap();

@@ -1030,8 +1030,11 @@ impl<S: Store> Service<S> {
             .collect();
         let mut sessions = BTreeMap::new();
         let mut suspended = BTreeSet::new();
-        for id in ids {
-            let Some(s) = self.store.current_session(swarm, &id)? else {
+        let current = self
+            .store
+            .current_sessions(swarm, &ids.iter().collect::<Vec<_>>())?;
+        for (id, s) in ids.into_iter().zip(current) {
+            let Some(s) = s else {
                 continue;
             };
             if !members.owns(&s) {
@@ -1077,19 +1080,17 @@ impl<S: Store> Service<S> {
         Ok(true)
     }
 
-    /// The current sessions of `ids` (one indexed point read each), by member.
+    /// The current sessions of `ids`, by member.
     pub(crate) fn current_sessions_of<'a>(
         &self,
         swarm: &SwarmId,
         ids: impl IntoIterator<Item = &'a MemberId>,
     ) -> Result<BTreeMap<MemberId, SessionRecord>, KernelError> {
-        let mut out = BTreeMap::new();
-        for id in ids {
-            if let Some(s) = self.store.current_session(swarm, id)? {
-                out.insert(id.clone(), s);
-            }
-        }
-        Ok(out)
+        let ids: Vec<&MemberId> = ids.into_iter().collect();
+        let current = self.store.current_sessions(swarm, &ids)?;
+        Ok((ids.into_iter().zip(current))
+            .filter_map(|(id, s)| Some((id.clone(), s?)))
+            .collect())
     }
 
     /// [`Self::current_sessions_of`] for what takes power away: a session whose row cannot
