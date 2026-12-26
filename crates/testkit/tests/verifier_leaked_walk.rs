@@ -142,9 +142,11 @@ mod tests {
         held: Vec<(&'static str, Value)>,
         did: BTreeMap<&'static str, u64>,
         trace: Vec<String>,
+        /// Whether more than the test says can happen: only in a random history.
+        random: bool,
     }
 
-    impl<S: FixtureStore> World<S> {
+    impl<S: FixtureStore + 'static> World<S> {
         fn new(seed: u64, asks: bool) -> Self {
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
@@ -189,6 +191,7 @@ mod tests {
                 held: Vec::new(),
                 did: BTreeMap::new(),
                 trace: Vec::new(),
+                random: false,
             };
             w.attach();
             w
@@ -745,8 +748,17 @@ mod tests {
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
             let begun = self.gated("paseo.swarm.mode.begin", &p);
             let begun = begun.unwrap_or_else(|e| panic!("begin {e}"));
+            if self.random && self.dice.one_in(3) {
+                self.note("leak in drain", "");
+                self.leak_raw();
+            }
             self.h().clock.advance(DRAIN.saturating_add(1));
-            self.h().tick().expect("tick");
+            // At random also neither: the commit is the first to look at it.
+            if self.random && self.dice.one_in(3) {
+                self.restart();
+            } else if !self.random || self.dice.one_in(2) {
+                self.h().tick().expect("tick");
+            }
             let live = self.generated();
             let p = json!({"operation_id": self.op(), "transition_id": begun["transition_id"]});
             let r = self.done("operator", "paseo.swarm.mode.commit", &p);
@@ -890,6 +902,28 @@ mod tests {
 
         // -------------------------------------------------------- the rotation
 
+        fn leak_raw(&mut self) {
+            let who = self.h().principal_ref("a").expect("principal");
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let now = self.h().clock.wall();
+            let before = self.seen();
+            let owners: BTreeMap<String, bool> = self
+                .past
+                .keys()
+                .filter_map(|m| self.session(m).map(|s| (m.clone(), s.of_a)))
+                .collect();
+            let store = self.h().service.store_mut();
+            store
+                .rotate_leaked(&who, [252; 32], now, &forms)
+                .expect("rotate")
+                .expect("stored");
+            let after = self.seen();
+            let ends = self.left_behind();
+            let wrong = self.judge(&before, &after, &owners, &ends);
+            assert!(wrong.is_empty(), "drain {wrong:#?}\n{:#?}", self.trace);
+            self.attach();
+        }
+
         fn leak(&mut self) {
             let before = self.seen();
             let owners: BTreeMap<String, bool> = self
@@ -929,10 +963,16 @@ mod tests {
             );
             self.note("leak", "");
             if self.kernel {
-                self.settle(&ends);
-                self.attach();
+                if self.random && self.dice.one_in(2) {
+                    self.between(&ends);
+                } else {
+                    self.settle(&ends);
+                    self.attach();
+                }
             }
-            self.accept(&BTreeSet::new());
+            if self.kernel {
+                self.accept(&BTreeSet::new());
+            }
         }
 
         /// The members below one that the rotation ended: they act no more, and the next tick or start ends exactly them. When an operator starts a new
@@ -974,6 +1014,98 @@ mod tests {
                 }
             }
             self.nobody_left_behind();
+        }
+
+        /// Requests between the rotation and the next pass.
+        fn between(&mut self, ends: &BTreeSet<String>) {
+            self.attach();
+            let n0 = self.mail.len();
+            for _ in 0..self.dice.below(8) {
+                match self.dice.below(12) {
+                    0 | 1 => self.spawn(),
+                    2 => self.decide(true),
+                    3 => self.adopt(),
+                    4 => self.remove(),
+                    5 => self.bring_back(),
+                    6 => self.create(),
+                    7 => self.work(),
+                    8 => self.send(),
+                    9 => self.deliver(),
+                    10 => self.reset(),
+                    _ => {
+                        let all = BTreeSet::new();
+                        self.try_accept(&all);
+                    }
+                }
+                let left = self.left_behind();
+                for m in &left {
+                    if ends.contains(m) {
+                        assert!(
+                            self.session(m).is_none_or(|s| s.suspended),
+                            "{m} acts\n{:#?}",
+                            self.trace
+                        );
+                    }
+                }
+            }
+            for m in &self.mail[n0..] {
+                if ends.contains(&m.from)
+                    && !self.configured.contains(&m.from)
+                    && self.left_behind().contains(&m.from)
+                {
+                    panic!("{} sent\n{:#?}", m.from, self.trace);
+                }
+            }
+            if !ends.is_empty() {
+                self.note("between", &format!("{ends:?}"));
+            }
+            let want = self.left_behind();
+            let live = self.generated();
+            if self.dice.one_in(2) {
+                self.restart();
+            } else {
+                self.h().tick().expect("tick");
+                self.attach();
+            }
+            for m in live {
+                let over = self.lineage(&m).is_none_or(|s| s == "terminated");
+                assert_eq!(
+                    over,
+                    want.contains(&m),
+                    "{m} of {want:?}\n{:#?}",
+                    self.trace
+                );
+            }
+            self.nobody_left_behind();
+        }
+
+        fn try_accept(&mut self, not: &BTreeSet<String>) {
+            let names: Vec<String> = self
+                .past
+                .keys()
+                .filter(|m| !not.contains(*m))
+                .cloned()
+                .collect();
+            for m in names {
+                if let Some(w) = self.waits(&m) {
+                    let left = self.left_behind().contains(&m);
+                    if let Some(sq) =
+                        (self.store() as &dyn std::any::Any).downcast_ref::<SqliteStore>()
+                    {
+                        let o = sq
+                            .show_origins(&swarm(), &swarm_kernel_testkit::fakes::forms())
+                            .expect("o");
+                        let shown = o.get(&member(&m)).is_some_and(|o| o.ends_with_parent);
+                        assert_eq!(shown, left, "list {m}\n{:#?}", self.trace);
+                        self.note("listed", &m);
+                    }
+                    if left {
+                        continue;
+                    }
+                    assert!(self.accepts(&[w]));
+                    self.note("accept early", &m);
+                }
+            }
         }
 
         /// Everything in which the rotation did not do what the history asks for.
@@ -1188,11 +1320,12 @@ mod tests {
         first..first.saturating_add(of("WALKS").unwrap_or(40))
     }
 
-    fn walk<S: FixtureStore>(asks: bool) {
+    fn walk<S: FixtureStore + 'static>(asks: bool) {
         let mut did: BTreeMap<&str, u64> = BTreeMap::new();
         for seed in seeds() {
             let mut w = World::<S>::new(seed, asks);
             w.trace.push(format!("seed {seed}"));
+            w.random = true;
             for _ in 0..80 {
                 w.step();
             }
@@ -1259,7 +1392,7 @@ mod tests {
         walk::<MemoryStore>(true);
     }
 
-    impl<S: FixtureStore> World<S> {
+    impl<S: FixtureStore + 'static> World<S> {
         /// Every open work is done by `who`.
         fn all_work(&mut self, who: &'static str) {
             let got = self.done(who, "driver.intents", &json!({"swarm_id": SWARM}));
@@ -1318,7 +1451,7 @@ mod tests {
     /// What the earlier agent of `kid` asked for stays the holder's, although `kid` has a new
     /// agent: it ends while it is pending, and also after a human approved it. The new agent
     /// can ask for the same, and that is nobody's but B's. `leak` compares each time.
-    fn old_and_new_agent<S: FixtureStore>() {
+    fn old_and_new_agent<S: FixtureStore + 'static>() {
         let mut w = World::<S>::with_kid();
         w.spawn_below("kid", "early", "other");
         w.spawn_below("kid", "sub", "other");
@@ -1341,7 +1474,7 @@ mod tests {
 
     /// Both asked for the same proposal, one after the other: it ends. B asks again, and what
     /// a human approves then is not the holder's.
-    fn both_asked<S: FixtureStore>() {
+    fn both_asked<S: FixtureStore + 'static>() {
         let mut w = World::<S>::new(1, true);
         w.spawn_below("lead", "sub", "other");
         // An operator starts a new agent for lead, at B.
@@ -1360,7 +1493,7 @@ mod tests {
     /// A switch brings `up` without a session and `down` below it with one. `up` never starts
     /// and ends: so does `down`, and its Swarm is served after every later start, however
     /// long ago that was.
-    fn ends_with_its_parent<S: FixtureStore>(before_the_prune: bool) {
+    fn ends_with_its_parent<S: FixtureStore + 'static>(before_the_prune: bool) {
         let mut w = World::<S>::new(1, false);
         w.hand_back();
         w.host = [("up", "lead"), ("down", "up")]
@@ -1412,7 +1545,7 @@ mod tests {
 
     /// A asked for the first of `names`, and the host spawned the second below it and the third
     /// below that. The switch names a session for the lower two only.
-    fn below_what_the_rotation_ends<S: FixtureStore>(then: Then, names: [&str; 3]) {
+    fn below_what_the_rotation_ends<S: FixtureStore + 'static>(then: Then, names: [&str; 3]) {
         let [up, down, last] = names;
         let mut w = World::<S>::new(1, true);
         w.spawn_below("lead", up, "codex");
@@ -1508,7 +1641,7 @@ mod tests {
         }
     }
 
-    impl<S: FixtureStore> World<S> {
+    impl<S: FixtureStore + 'static> World<S> {
         /// The host has these generated members, each below the one named beside it.
         fn hosts(&mut self, all: &[(&str, &str)]) {
             for (m, p) in all {
@@ -1539,7 +1672,7 @@ mod tests {
 
     /// In a `native` Swarm the host decides who lives. The rotation tells nobody there that the
     /// kernel is about to end them.
-    fn nobody_ends_with_a_parent_in_a_native_swarm<S: FixtureStore>() {
+    fn nobody_ends_with_a_parent_in_a_native_swarm<S: FixtureStore + 'static>() {
         let mut w = World::<S>::new(1, true);
         w.spawn_below("lead", "up", "codex");
         w.hand_back();
@@ -1685,5 +1818,76 @@ mod tests {
     fn what_both_asked_for_ends_and_can_be_asked_for_again() {
         both_asked::<SqliteStore>();
         both_asked::<MemoryStore>();
+    }
+
+    /// Every history has members below one that the rotation ends; then random requests.
+    fn between_leak_and_pass<S: FixtureStore + 'static>() {
+        let mut did: BTreeMap<&str, u64> = BTreeMap::new();
+        for seed in seeds() {
+            let mut w = World::<S>::new(seed, true);
+            w.trace.push(format!("seed {seed}"));
+            w.random = true;
+            w.spawn_below("lead", "up", "codex");
+            w.spawn_below("lead", "side", "codex");
+            if w.dice.one_in(2) {
+                w.all_work("b");
+            }
+            w.hand_back();
+            w.host = [
+                ("up", "lead"),
+                ("down", "up"),
+                ("last", "down"),
+                ("other", "up"),
+            ]
+            .map(|(m, p)| (m.to_owned(), p.to_owned()))
+            .into();
+            for (m, p) in w.host.clone() {
+                w.parents.insert(m.clone(), p);
+                w.past.entry(m).or_insert(Past {
+                    of_a: true,
+                    new_agent: None,
+                });
+            }
+            let next = w.configured.clone();
+            assert!(w.commit(&next, &[]));
+            w.switch_without(Some("up"));
+            for _ in 0..w.dice.below(6) {
+                match w.dice.below(6) {
+                    0 => w.spawn(),
+                    1 => w.send(),
+                    2 => w.adopt(),
+                    3 => w.reset(),
+                    4 => w.work(),
+                    _ => w.configure(),
+                }
+            }
+            for _ in 0..4 {
+                w.leak();
+                for _ in 0..3 {
+                    w.step();
+                }
+                if !w.kernel {
+                    w.switch();
+                }
+            }
+            for (what, n) in w.did {
+                let all = did.entry(what).or_default();
+                *all = all.saturating_add(n);
+            }
+        }
+        for what in ["leak in drain", "between", "listed", "accept early"] {
+            // Only the SQLite store lists who ends with its parent.
+            let sqlite = std::any::type_name::<S>().contains("SqliteStore");
+            let wanted = sqlite || what != "listed";
+            assert!(!wanted || did.contains_key(what), "{what}: {did:?}");
+        }
+    }
+    #[test]
+    fn requests_between_a_leak_and_the_next_pass_sqlite() {
+        between_leak_and_pass::<SqliteStore>();
+    }
+    #[test]
+    fn requests_between_a_leak_and_the_next_pass_memory() {
+        between_leak_and_pass::<MemoryStore>();
     }
 }
