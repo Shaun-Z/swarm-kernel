@@ -266,6 +266,10 @@ Add them to the files above.
 
 ## 7. 0.1/0.2 error-data vector call
 
+> **Superseded by SPEC §15.15 (H1-7 part 5).** The vector is now
+> `errors/unknown-data-ignored.json`: a 0.4 client goes by the `code` and ignores
+> unknown `data`. The text below is kept as the record of the decision for 0.1/0.2.
+
 `errors/unexpected-data-field-rejected.json` is correct for 0.1/0.2: the root
 `error.json` defines `data` only for `unsupported_version` and `busy`, and those
 codes are the only ones whose `if/then` requires it. The description is misleading
