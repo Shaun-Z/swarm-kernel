@@ -1310,7 +1310,8 @@ impl SqliteStore {
     /// Records the Swarms with the authority `kernel` in which the row of a generated member is
     /// gone while a live member is below it. The end of a member above it would not reach
     /// those below. Retention keeps the row as long as there is a live child. A member that
-    /// nobody asked for was brought by a policy only, and needs no row.
+    /// nobody asked for was brought by a policy only, and needs no row. A child that the policy
+    /// names does not end with its parent, so it can outlive the row.
     fn parents_with_rows(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Name = (String, String);
         let of = |sql: &str| -> Result<BTreeSet<Name>, OpenError> {
@@ -1323,7 +1324,7 @@ impl SqliteStore {
             })?;
             Ok(out)
         };
-        let mut known = of(&format!(
+        let policy = of(&format!(
             "SELECT t.swarm_id, CASE WHEN m.type = 'object'
                  THEN json_extract(m.value, '$.member_id') END
              FROM policies AS t NOT INDEXED,
@@ -1332,19 +1333,31 @@ impl SqliteStore {
              WHERE {}",
             look.of("policies")
         ))?;
-        known.extend(of(&format!(
+        let mut known = of(&format!(
             "SELECT swarm_id, member_id FROM lineage NOT INDEXED WHERE {}",
             look.of("lineage")
-        ))?);
+        ))?;
         known.extend(of(&format!(
             "SELECT swarm_id, member_id FROM used_members NOT INDEXED
              WHERE asked_by = '[]' AND {}",
             look.of("used_members")
         ))?);
-        let named = of(&format!(
-            "SELECT swarm_id, parent_member_id FROM lineage NOT INDEXED WHERE {}",
+        known.extend(policy.iter().cloned());
+        let sql = format!(
+            "SELECT swarm_id, member_id, parent_member_id FROM lineage NOT INDEXED WHERE {}",
             look.of("lineage") + " AND " + &unsettled("lineage")
-        ))?;
+        );
+        let mut named: BTreeSet<Name> = BTreeSet::new();
+        self.each(&sql, |row| {
+            // What does not read here was marked by `rows_as_read`.
+            if let (Ok(swarm), Ok(member), Ok(parent)) = (row.get(0), row.get(1), row.get(2)) {
+                let child: Name = (swarm, member);
+                if !policy.contains(&child) {
+                    named.insert((child.0, parent));
+                }
+            }
+            Ok(())
+        })?;
         let mut kernel: BTreeSet<String> = BTreeSet::new();
         let sql = format!(
             "SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE authority = '{}'",

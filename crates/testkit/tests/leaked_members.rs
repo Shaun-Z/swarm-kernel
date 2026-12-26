@@ -70,6 +70,7 @@ mod tests {
         whoever_stands_below_a_member_that_the_rotation_ended_ends_too => left_below;
         whoever_gets_its_parent_back_in_time_stays => back_in_time;
         whoever_the_policy_names_stays_with_those_below => adopted_below;
+        whoever_the_policy_names_outlives_the_rows_of_its_parent => adopted_without_parent;
         a_parent_that_the_host_names_late_counts => late_parent;
         a_member_that_the_host_moves_keeps_its_drivers_and_gets_more => moved;
         what_a_revoked_driver_set_in_motion_ends_too => after_a_revocation;
@@ -350,6 +351,13 @@ mod tests {
                     "outcome": {"kind": "done"}});
                 self.done("b", "driver.intent_report", &p);
             }
+        }
+
+        /// The plan entry that a member with a session needs when the policy names it no more.
+        fn archive(&self, member: &str) -> Value {
+            let at = self.now(member);
+            json!([{"action": "archive", "member_id": member, "replay_key": format!("old-{member}"),
+                "expected_session": {"session_id": at["session_id"], "epoch": at["epoch"]}}])
         }
 
         fn commit(&mut self, more: &[&str], plan: &Value) {
@@ -777,6 +785,57 @@ mod tests {
             w = w.restarted();
             for m in BELOW {
                 assert_eq!(w.lineage(m), LineageState::Active, "{m}");
+            }
+        }
+    }
+
+    /// The policy names `sub` below kid, and `low` stands below it. Retention has deleted what
+    /// was known of kid when kid leaves the policy too. That ends neither of them. They end when
+    /// the policy names `sub` no more.
+    fn adopted_without_parent<S: FixtureStore>() {
+        for restarts in [false, true] {
+            let mut w = World::<S>::new();
+            let days = |w: &mut World<S>| {
+                for _ in 0..2 {
+                    w.h.clock.advance(40 * 86_400_000);
+                    w.h.tick().expect("tick");
+                }
+            };
+            w.member("a", LEAD, "kid", "b");
+            w.member("a", LEAD, "gone", "b");
+            w.remove("gone");
+            w.remove("kid");
+            days(&mut w);
+            w.commit(&["kid"], &create("kid"));
+            let kid = w.bind("kid", "b");
+            let epoch = w.now("kid")["epoch"].as_u64().expect("epoch");
+            w.spawn_at("b", &kid, epoch, "sub", "codex");
+            let sub = w.bind("sub", "b");
+            w.commit(&["kid", "sub"], &json!([]));
+            w.spawn("b", &sub, "low", "codex");
+            w.bind("low", "b");
+            let plan = w.archive("kid");
+            w.commit(&["sub"], &plan);
+            days(&mut w);
+            if restarts {
+                w = w.restarted();
+            }
+            // A commit that gives a used ID again looks at the same rows as a start.
+            w.commit(&["sub", "gone"], &create("gone"));
+            assert!(w.h.service.is_served(&swarm()), "{restarts}");
+            w.commit(&["sub"], &json!([]));
+            for m in ["sub", "low"] {
+                assert_eq!(w.lineage(m), LineageState::Active, "{m} {restarts}");
+            }
+            let plan = w.archive("sub");
+            w.commit(&[], &plan);
+            w.h.tick().expect("tick");
+            if restarts {
+                w = w.restarted();
+            }
+            assert!(w.h.service.is_served(&swarm()), "{restarts}");
+            for m in ["sub", "low"] {
+                assert_eq!(w.lineage(m), LineageState::Terminated, "{m} {restarts}");
             }
         }
     }
