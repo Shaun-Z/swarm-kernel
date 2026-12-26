@@ -611,7 +611,10 @@ fn settings(policy: &Policy) -> Vec<(&'static str, String)> {
         rate,
         out_of_policy,
     } = sp;
-    let pools: Vec<String> = allowed_pools.iter().map(|p| quoted(p.as_str())).collect();
+    let pools: Vec<String> = allowed_pools
+        .iter()
+        .map(|p| pool_text(Some(p), &c.pools))
+        .collect();
     let rate = rate.map(|r| format!("{} per {} minutes", r.max_spawns, r.window_minutes));
     vec![
         (

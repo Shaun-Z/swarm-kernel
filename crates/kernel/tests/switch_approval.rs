@@ -830,6 +830,40 @@ mod tests {
         }
     }
 
+    /// SPEC §15.6: the list of the pools in which a spawn needs nobody's approval says which of
+    /// them nothing limits. A pool can lose its cap and stay in the list.
+    #[test]
+    fn the_list_of_pools_says_which_have_no_cap() {
+        let with = |caps: Value| {
+            let mut p = kernel_policy();
+            p["spawn_policy"]["allowed_pools"] = json!(["fast", "zzz"]);
+            p["concurrency"]["pools"] = caps;
+            p
+        };
+        let list = |fast: &str, zzz: &str| format!("allowed_pools [\"fast\"{fast}, \"zzz\"{zzz}]");
+        const FREE: &str = " (no cap: uncapped)";
+        for (caps, after) in [
+            (json!({}), list(FREE, FREE)),
+            (json!({"zzz": 1}), list(FREE, "")),
+            (json!({"fast": 1, "zzz": 1}), list("", "")),
+        ] {
+            let mut w = World::with(json!({"policy": with(json!({"fast": 2})),
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}}}));
+            let p = json!({"swarm_id": SWARM, "expected_revision": w.policy_revision(),
+                "digest": digest("dd"), "policy": with(caps), "operation_id": w.op()});
+            let shown = w.shown("policy.commit", &p).unwrap();
+            let of = |start: &str| {
+                let line = shown
+                    .lines()
+                    .find(|l| l.starts_with(start) && l.contains("allowed_pools"));
+                line.unwrap_or_default().to_owned()
+            };
+            assert!(of("    before:").contains(&list("", FREE)), "{shown}");
+            assert!(of("    after:").contains(&after), "{after}: {shown}");
+        }
+    }
+
     /// A limit that goes away is named, also when only the host forgot the pool.
     #[test]
     fn the_approval_names_the_pool_that_an_import_loses() {
