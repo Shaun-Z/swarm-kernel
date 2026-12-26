@@ -430,12 +430,13 @@ mod tests {
         }
         fn transition(w: &World) -> String {
             // Not the one that the fixture has in place of the first switch.
-            let sql = "SELECT transition_id FROM swarm_transitions WHERE begin_params IS NOT NULL
+            let sql =
+                "SELECT transition_id FROM paseo_swarm_transitions WHERE begin_params IS NOT NULL
                 ORDER BY phase IN ('fencing_in', 'draining_out') DESC, rowid";
             first(w, sql, "trn_7123456789ABCDEFGHJKMNPQRS")
         }
         fn window_id(w: &World) -> String {
-            let sql = "SELECT window_id FROM shadow_windows ORDER BY rowid DESC";
+            let sql = "SELECT window_id FROM paseo_shadow_windows ORDER BY rowid DESC";
             first(w, sql, "win_7123456789ABCDEFGHJKMNPQRS")
         }
         fn delivery(w: &World, state: &str) -> String {
@@ -447,9 +448,9 @@ mod tests {
             first(w, sql, "int_7123456789ABCDEFGHJKMNPQRS")
         }
         fn handback(w: &World) -> (String, String) {
-            let sql = "SELECT handback_id FROM handbacks";
+            let sql = "SELECT handback_id FROM paseo_handbacks";
             let id = first(w, sql, "hbk_7123456789ABCDEFGHJKMNPQRS");
-            let sql = "SELECT digest FROM handbacks";
+            let sql = "SELECT digest FROM paseo_handbacks";
             (id, first(w, sql, &digest("aa")))
         }
         fn proposal(w: &World) -> (String, String) {
@@ -975,7 +976,7 @@ mod tests {
             assert_eq!(w.number(left), all.len() as u64);
             let window = field(&seen, "closes").contains("the open shadow window");
             assert_eq!(window, !again);
-            let left = "SELECT count(*) FROM shadow_windows WHERE state = 'open'";
+            let left = "SELECT count(*) FROM paseo_shadow_windows WHERE state = 'open'";
             assert_eq!(w.number(left), 0);
 
             // The mail that a member finds.
@@ -1068,7 +1069,7 @@ mod tests {
         "intents",
         "deliveries",
         "proposals",
-        "shadow_windows",
+        "paseo_shadow_windows",
     ];
 
     /// A value of the ledger that cannot be read refuses the text or is not in it.
@@ -1222,7 +1223,8 @@ mod tests {
         /// The request of one step: begin, settle the first or the second item, wait for the end
         /// of the drain, commit, abort.
         fn step(&mut self, step: char) -> Option<(&'static str, Value)> {
-            let open = "SELECT transition_id FROM swarm_transitions WHERE begin_params IS NOT NULL
+            let open =
+                "SELECT transition_id FROM paseo_swarm_transitions WHERE begin_params IS NOT NULL
                 ORDER BY started_at DESC, rowid DESC";
             let t = self.rows(open).first().cloned();
             let item =
@@ -1379,7 +1381,7 @@ mod tests {
     /// Every row that is about a switch or an authority has one of the states of the SPEC.
     #[track_caller]
     fn states_have_names(w: &mut World, case: &str) {
-        let bad = "SELECT transition_id || ' ' || phase FROM swarm_transitions
+        let bad = "SELECT transition_id || ' ' || phase FROM paseo_swarm_transitions
             WHERE begin_params IS NOT NULL AND NOT CASE phase
                 WHEN 'fencing_in' THEN to_authority = 'kernel' AND committed_at IS NULL
                     AND closed_at IS NULL
@@ -1391,12 +1393,12 @@ mod tests {
                 ELSE 0 END";
         assert_eq!(w.rows(bad), [""; 0], "{case}");
         let open = w.rows(
-            "SELECT t.transition_id FROM swarm_transitions AS t JOIN swarm_authority AS a
+            "SELECT t.transition_id FROM paseo_swarm_transitions AS t JOIN swarm_authority AS a
              USING (swarm_id) WHERE t.phase IN ('fencing_in', 'draining_out')
              AND t.from_authority = a.authority",
         );
         let all = w.number(
-            "SELECT count(*) FROM swarm_transitions WHERE phase IN ('fencing_in', 'draining_out')",
+            "SELECT count(*) FROM paseo_swarm_transitions WHERE phase IN ('fencing_in', 'draining_out')",
         );
         assert_eq!(
             u64::try_from(open.len()).unwrap(),
@@ -1498,9 +1500,9 @@ mod tests {
                 .map(|r| of(&r))
                 .collect();
             let record = [
-                "swarm_transitions",
-                "switch_settlements",
-                "switch_manifest",
+                "paseo_swarm_transitions",
+                "paseo_switch_settlements",
+                "paseo_switch_manifest",
                 "proposals",
             ];
             assert!(
@@ -1519,8 +1521,8 @@ mod tests {
     /// after one with a time, and after one whose time cannot be read.
     #[test]
     fn a_session_left_over_beside_the_last_switch() {
-        const NULL: &str = "UPDATE swarm_transitions SET committed_at = NULL";
-        let one = format!("{NULL} WHERE rowid = (SELECT min(rowid) FROM swarm_transitions)");
+        const NULL: &str = "UPDATE paseo_swarm_transitions SET committed_at = NULL";
+        let one = format!("{NULL} WHERE rowid = (SELECT min(rowid) FROM paseo_swarm_transitions)");
         for (switches, damage) in [(0, None), (2, None), (2, Some(NULL)), (2, Some(&*one))] {
             for restart in [false, true] {
                 let case = format!("{switches} {damage:?} {restart}");
@@ -1545,8 +1547,7 @@ mod tests {
                 }
                 let ended = "SELECT quote(end_reason) FROM sessions WHERE member = 'gone'";
                 let open = w.number("SELECT count(*) FROM sessions WHERE ended_at IS NULL");
-                let times =
-                    "SELECT CAST(rowid AS TEXT) || ' ' || committed_at FROM swarm_transitions";
+                let times = "SELECT CAST(rowid AS TEXT) || ' ' || committed_at FROM paseo_swarm_transitions";
                 let times = w.rows(times);
                 if let Some(sql) = damage {
                     assert!(w.sql(sql) > 0);
@@ -1567,7 +1568,7 @@ mod tests {
                     for t in &times {
                         let (id, at) = t.split_once(' ').unwrap();
                         w.sql(&format!(
-                            "UPDATE swarm_transitions SET committed_at = {at} WHERE rowid = {id}"
+                            "UPDATE paseo_swarm_transitions SET committed_at = {at} WHERE rowid = {id}"
                         ));
                     }
                     w = w.restarted();
@@ -1715,7 +1716,7 @@ mod tests {
             assert!(event.contains(&part), "{part}: {event}");
         }
         let kept = w.rows(
-            "SELECT CAST(begin_params AS TEXT) FROM swarm_transitions
+            "SELECT CAST(begin_params AS TEXT) FROM paseo_swarm_transitions
              WHERE begin_params IS NOT NULL",
         );
         let kept: Value = serde_json::from_str(&kept[0]).unwrap();
@@ -1935,7 +1936,7 @@ mod tests {
                 "SELECT count(*) FROM sessions WHERE ended_at IS NULL AND replaced_at IS NULL",
                 "SELECT count(*) FROM proposals WHERE state = 'pending'",
                 "SELECT count(*) FROM swarm_authority WHERE authority = 'kernel'
-                 AND swarm_id = (SELECT swarm_id FROM handbacks)",
+                 AND swarm_id = (SELECT swarm_id FROM paseo_handbacks)",
             ] {
                 if self.number(left) != 0 {
                     wrong.push(left.to_owned());
@@ -1953,7 +1954,7 @@ mod tests {
             // The host is given every generated member that lives.
             let live = "SELECT member_id FROM lineage WHERE state <> 'terminated' ORDER BY 1";
             let live = self.rows(live);
-            let id = self.rows("SELECT handback_id FROM handbacks");
+            let id = self.rows("SELECT handback_id FROM paseo_handbacks");
             let p = json!({"swarm_id": SWARM, "handback_id": id[0], "part": "lineage"});
             let given = self.done("operator", "paseo.swarm.handback.get", &p);
             let given = given["lineage"].as_array().unwrap().iter();

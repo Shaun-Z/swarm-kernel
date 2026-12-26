@@ -611,14 +611,14 @@ mod tests {
                         let of = |t: &'static str| {
                             indexes(&w.h, t).into_iter().map(move |i| Some((t, i)))
                         };
-                        let all = of("swarm_transitions").chain(of("handbacks"));
+                        let all = of("paseo_swarm_transitions").chain(of("paseo_handbacks"));
                         all.chain([None]).collect()
                     };
                     for index in lost {
                         let case = format!("{how:?} consumed {consumed} {restart} {index:?}");
                         let mut w = back(how, true);
                         if consumed {
-                            let sql = "UPDATE handbacks SET consumed_at = created_at,
+                            let sql = "UPDATE paseo_handbacks SET consumed_at = created_at,
                                 consumer_operation_id = 'c', consumer = 'human'";
                             assert_eq!(raw(&w.h).execute(sql, []).unwrap(), 1, "{case}");
                         }
@@ -669,8 +669,8 @@ mod tests {
     #[test]
     fn a_switch_or_a_hand_back_is_enough() {
         for (kept, gone) in [
-            ("swarm_transitions", "handbacks"),
-            ("handbacks", "swarm_transitions"),
+            ("paseo_swarm_transitions", "paseo_handbacks"),
+            ("paseo_handbacks", "paseo_swarm_transitions"),
         ] {
             let index_of = |w: &World| indexes(&w.h, kept);
             for index in index_of(&back(Back::Online, true))
@@ -681,7 +681,7 @@ mod tests {
                 let mut w = back(Back::Online, true);
                 raw(&w.h)
                     .execute_batch(&format!(
-                        "DELETE FROM handback_items; DELETE FROM {gone}; {LOOKS_NEVER_SWITCHED}"
+                        "DELETE FROM paseo_handback_items; DELETE FROM {gone}; {LOOKS_NEVER_SWITCHED}"
                     ))
                     .unwrap();
                 if let Some(index) = &index {
@@ -784,8 +784,8 @@ mod tests {
             for table in [
                 "swarm_authority",
                 "paseo_swarms",
-                "swarm_transitions",
-                "handbacks",
+                "paseo_swarm_transitions",
+                "paseo_handbacks",
                 "swarms",
             ] {
                 let columns = texts(

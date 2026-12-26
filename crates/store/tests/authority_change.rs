@@ -823,7 +823,7 @@ mod tests {
                     self.changed();
                     self.kernel = false;
                     let id = self
-                        .rows("SELECT max(handback_id) FROM handbacks")
+                        .rows("SELECT max(handback_id) FROM paseo_handbacks")
                         .remove(0);
                     self.record(&json!(id));
                     true

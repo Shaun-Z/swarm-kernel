@@ -60,7 +60,7 @@ mod tests {
         "policies",
         "swarms",
         "counters",
-        "swarm_transitions",
+        "paseo_swarm_transitions",
     ];
 
     fn session(swarm: usize, member: usize) -> String {
@@ -1296,14 +1296,15 @@ mod tests {
                 let sql = "INSERT INTO used_members (swarm_id, member_id, asked_by)
                     VALUES (?1, 'guest', ?2)";
                 assert_eq!(db.execute(sql, rusqlite::params![SWARM, list]), Ok(1));
-                db.execute("DELETE FROM swarm_transitions", []).unwrap();
+                db.execute("DELETE FROM paseo_swarm_transitions", [])
+                    .unwrap();
                 for (n, (swarm, import, at)) in switches.iter().enumerate() {
                     let params = if import.is_empty() {
                         "{".to_owned()
                     } else {
                         begin(import)
                     };
-                    let sql = "INSERT INTO swarm_transitions (transition_id, swarm_id,
+                    let sql = "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id,
                             operation_id, from_authority, to_authority, phase, started_at,
                             drain_deadline, committed_at, begin_params, mode_revision)
                         VALUES (?1, ?2, 'op', 'native', 'kernel', 'committed', 1, 1, ?3, ?4, ?5)";

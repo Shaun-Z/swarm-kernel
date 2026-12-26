@@ -163,7 +163,7 @@ mod tests {
              UPDATE deliveries SET terminal_at = 1000 WHERE seq = 5;
              UPDATE deliveries SET admission_order = admission_order * 10;
              INSERT INTO lanes VALUES ('{BAD}', 'lead', 'alice', 1);
-             INSERT INTO shadow_windows (window_id, swarm_id, observer, operator, state, opened_at,
+             INSERT INTO paseo_shadow_windows (window_id, swarm_id, observer, operator, state, opened_at,
                  closed_at, policy_revision, control_revision, mode_revision, trust,
                  baseline_trusted, control_rollback, comparator_version, policy, open_operation,
                  observations, facts, simulated_seq)
@@ -171,7 +171,7 @@ mod tests {
                  {NOW}, 1, 0, 0, CAST('{{\"host\":\"unknown\",\"members_sandboxed\":false,
                      \"operator_approved_baseline\":false}}' AS BLOB),
                  0, 0, 'v', x'7b7d', 'open', 0, 0, 0);
-             INSERT INTO shadow_attempts VALUES ('{window}', 'a',
+             INSERT INTO paseo_shadow_attempts VALUES ('{window}', 'a',
                  CAST('{{\"operation\":\"direct_send\",\"recorded\":[],\"pending\":[]}}' AS BLOB),
                  {NOW});",
             id("cred", BAD, 2),
@@ -190,8 +190,8 @@ mod tests {
             "credentials",
             "lanes",
             "seqs",
-            "shadow_windows",
-            "shadow_attempts",
+            "paseo_shadow_windows",
+            "paseo_shadow_attempts",
             "used_members",
         ] {
             copy(&db, table);
@@ -316,8 +316,8 @@ mod tests {
         ("sessions", "swarm_id"),
         ("swarm_authority", "swarm_id"),
         ("paseo_swarms", "swarm_id"),
-        ("shadow_windows", "swarm_id"),
-        ("shadow_attempts", "window_id"),
+        ("paseo_shadow_windows", "swarm_id"),
+        ("paseo_shadow_attempts", "window_id"),
     ];
 
     /// Every row of a Swarm, without the values that differ from run to run. `lanes`
@@ -517,22 +517,22 @@ mod tests {
                 "AND member = 'lead'",
                 false,
             ),
-            set("shadow attempt", "shadow_attempts", "", "", true),
-            set("shadow attempt", "shadow_attempts", "", "", true),
+            set("shadow attempt", "paseo_shadow_attempts", "", "", true),
+            set("shadow attempt", "paseo_shadow_attempts", "", "", true),
         ];
         let window = id("win", BAD, 1);
         let mut attempts = all.iter_mut().rev();
         for value in ["state = x'7b'", "attempt_id = CAST(x'ff' AS TEXT)"] {
             attempts.next().unwrap().sql =
-                format!("UPDATE shadow_attempts SET {value} WHERE window_id = '{window}'");
+                format!("UPDATE paseo_shadow_attempts SET {value} WHERE window_id = '{window}'");
         }
         // The open switch of the Swarm, and the manifest a drain leases from.
         let transition = |from: &str| {
             format!(
-                "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
                      from_authority, to_authority, phase, started_at, drain_deadline)
                  VALUES ('{t}', '{BAD}', 'op', '{from}', 'native', 'draining_out', 1, {NOW});
-                 INSERT INTO switch_manifest VALUES ('{t}', '{d}', 'delivery', 'queued', 0)",
+                 INSERT INTO paseo_switch_manifest VALUES ('{t}', '{d}', 'delivery', 'queued', 0)",
                 t = id("tr", BAD, 1),
                 d = id("dlv", BAD, 3),
             )
@@ -546,7 +546,7 @@ mod tests {
         all.push(Damage {
             kind: "manifest item",
             sql: format!(
-                "{}; UPDATE switch_manifest SET outcome_unknown = 7, state = CAST(x'ff' AS TEXT)",
+                "{}; UPDATE paseo_switch_manifest SET outcome_unknown = 7, state = CAST(x'ff' AS TEXT)",
                 transition("kernel")
             ),
             by_tick: false,
@@ -1471,11 +1471,11 @@ mod tests {
                 "window_id" => format!("= '{}'", id("win", BAD, 1)),
                 "transition_id" => {
                     format!(
-                        "IN (SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}')"
+                        "IN (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}')"
                     )
                 }
                 "handback_id" => {
-                    format!("IN (SELECT handback_id FROM handbacks WHERE swarm_id = '{BAD}')")
+                    format!("IN (SELECT handback_id FROM paseo_handbacks WHERE swarm_id = '{BAD}')")
                 }
                 // The issuers of its credentials. They belong to no Swarm.
                 "principal_id" => format!("IN ('{OP}', '{DRV}')"),
@@ -1489,8 +1489,8 @@ mod tests {
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
-            // `handback_items` has no rowid; its parts tell its rows apart.
-            let row_key = if *table == "handback_items" {
+            // `paseo_handback_items` has no rowid; its parts tell its rows apart.
+            let row_key = if *table == "paseo_handback_items" {
                 "part || seq"
             } else {
                 "rowid"
@@ -1882,9 +1882,9 @@ mod tests {
                 "resulting_policy_digest": policy.digest().unwrap().as_str(),
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
             &format!(
-                "DELETE FROM switch_settlements WHERE transition_id IN
-                     (SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}');
-                 DELETE FROM swarm_transitions WHERE swarm_id = '{BAD}';
+                "DELETE FROM paseo_switch_settlements WHERE transition_id IN
+                     (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}');
+                 DELETE FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}';
                  UPDATE swarm_authority SET authority = 'native' WHERE swarm_id = '{BAD}';
                  UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0
                      WHERE swarm_id = '{BAD}'"
@@ -1914,7 +1914,7 @@ mod tests {
     }
 
     const SWITCH: [(&str, &str); 3] = [
-        ("swarm_transitions", "swarm_id"),
+        ("paseo_swarm_transitions", "swarm_id"),
         ("swarm_authority", "swarm_id"),
         ("paseo_swarms", "swarm_id"),
     ];
@@ -1925,7 +1925,7 @@ mod tests {
             SWITCH[0],
             SWITCH[1],
             SWITCH[2],
-            ("switch_manifest", "transition_id"),
+            ("paseo_switch_manifest", "transition_id"),
             ("operator_grants", "swarm_id"),
         ];
         let damages = every_damage(&to_native(), &tables, &VALUES);
@@ -1946,7 +1946,7 @@ mod tests {
         let tables = [
             SWITCH[0],
             SWITCH[1],
-            ("switch_settlements", "transition_id"),
+            ("paseo_switch_settlements", "transition_id"),
         ];
         let damages = every_damage(&to_kernel(), &tables, &VALUES);
         assert!(damages.len() > 60, "{}", damages.len());
@@ -1975,7 +1975,7 @@ mod tests {
     fn a_gap_in_a_hand_back_is_no_shorter_list() {
         let ask = |h: &mut H| {
             let id: String = raw(h)
-                .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
+                .query_row("SELECT handback_id FROM paseo_handbacks", [], |r| r.get(0))
                 .unwrap();
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
             call(h, "operator", "paseo.swarm.handback.get", &p)
@@ -1984,8 +1984,8 @@ mod tests {
         let last = listed["deliveries"].as_array().unwrap().len() - 1;
         assert!(last > 2);
         for sql in [
-            "DELETE FROM handback_items",
-            "UPDATE handback_items SET seq = seq + 1000",
+            "DELETE FROM paseo_handback_items",
+            "UPDATE paseo_handback_items SET seq = seq + 1000",
         ] {
             // The first, one in the middle, the last, and the last two.
             for which in [
@@ -2008,8 +2008,8 @@ mod tests {
         let tables = [
             SWITCH[0],
             SWITCH[1],
-            ("handbacks", "swarm_id"),
-            ("handback_items", "handback_id"),
+            ("paseo_handbacks", "swarm_id"),
+            ("paseo_handback_items", "handback_id"),
         ];
         let first = handed_back();
         let damages = every_damage(&first, &tables, &VALUES);
@@ -2247,7 +2247,11 @@ mod tests {
     fn shadow_rows(h: &H, swarm: &str) -> Vec<String> {
         let db = raw(h);
         let mut all = Vec::new();
-        for table in ["shadow_attempts", "shadow_aggregates", "shadow_gaps"] {
+        for table in [
+            "paseo_shadow_attempts",
+            "paseo_shadow_aggregates",
+            "paseo_shadow_gaps",
+        ] {
             let sql = format!("SELECT * FROM {table} WHERE window_id = ?1 ORDER BY 1, 2, 3");
             let mut stmt = db.prepare(&sql).unwrap();
             let columns = stmt.column_count();
@@ -2267,7 +2271,7 @@ mod tests {
         let window = |n| id("win", BAD, n);
         let damage = |set: &str, of: &str| {
             format!(
-                "UPDATE shadow_attempts SET {set} WHERE window_id = '{}' AND attempt_id = '{of}'",
+                "UPDATE paseo_shadow_attempts SET {set} WHERE window_id = '{}' AND attempt_id = '{of}'",
                 window(1)
             )
         };
@@ -2280,7 +2284,7 @@ mod tests {
             damage("next_deadline = -1", "z"),
             // Met by the read of the window.
             format!(
-                "UPDATE shadow_windows SET state = 'x' WHERE window_id = '{}'",
+                "UPDATE paseo_shadow_windows SET state = 'x' WHERE window_id = '{}'",
                 window(1)
             ),
             String::new(),
@@ -2290,8 +2294,8 @@ mod tests {
             for swarm in [BAD, GOOD] {
                 for n in ["m", "z"] {
                     let sql = format!(
-                        "INSERT INTO shadow_attempts SELECT window_id, '{n}', state, next_deadline
-                         FROM shadow_attempts WHERE attempt_id = 'a' AND window_id = '{}'",
+                        "INSERT INTO paseo_shadow_attempts SELECT window_id, '{n}', state, next_deadline
+                         FROM paseo_shadow_attempts WHERE attempt_id = 'a' AND window_id = '{}'",
                         id("win", swarm, 1)
                     );
                     assert_eq!(db.execute(&sql, []).unwrap(), 1);
@@ -2322,19 +2326,19 @@ mod tests {
             // Marked by the pass, when it reads the window.
             (
                 false,
-                Some("UPDATE shadow_windows SET state = 'x' WHERE swarm_id"),
+                Some("UPDATE paseo_shadow_windows SET state = 'x' WHERE swarm_id"),
             ),
             // As above, by a column that the write does not read itself.
             (
                 false,
-                Some("UPDATE shadow_windows SET operator = 'x' WHERE swarm_id"),
+                Some("UPDATE paseo_shadow_windows SET operator = 'x' WHERE swarm_id"),
             ),
         ] {
             let mut h = harness();
             let db = raw(&h);
             db.execute_batch(
-                "DELETE FROM shadow_attempts;
-                 UPDATE shadow_windows SET state = 'open', closed_at = NULL",
+                "DELETE FROM paseo_shadow_attempts;
+                 UPDATE paseo_shadow_windows SET state = 'open', closed_at = NULL",
             )
             .unwrap();
             for swarm in [BAD, GOOD] {
@@ -2419,9 +2423,9 @@ mod tests {
             let mut h = harness();
             let watcher = WATCHER.parse().unwrap();
             let db = raw(&h);
-            db.execute("DELETE FROM shadow_attempts", []).unwrap();
+            db.execute("DELETE FROM paseo_shadow_attempts", []).unwrap();
             db.execute(
-                &format!("UPDATE shadow_windows SET state = 'x' WHERE swarm_id = '{BAD}'"),
+                &format!("UPDATE paseo_shadow_windows SET state = 'x' WHERE swarm_id = '{BAD}'"),
                 [],
             )
             .unwrap();
@@ -3229,9 +3233,9 @@ mod tests {
         "messages SET node",
         "messages SET seq",
         "swarm_authority SET swarm_id",
-        "handbacks SET swarm_id",
-        "handback_items SET handback_id",
-        "handback_items SET part",
+        "paseo_handbacks SET swarm_id",
+        "paseo_handback_items SET handback_id",
+        "paseo_handback_items SET part",
     ];
 
     /// Whoever answers `corrupt_store` says whose the damage is.
@@ -3283,7 +3287,11 @@ mod tests {
 
     #[test]
     fn no_damage_of_a_drain_is_answered_in_silence() {
-        let tables = [SWITCH[0], SWITCH[1], ("switch_manifest", "transition_id")];
+        let tables = [
+            SWITCH[0],
+            SWITCH[1],
+            ("paseo_switch_manifest", "transition_id"),
+        ];
         never_silent(&tables, to_native, every_method, |_| true);
     }
 
@@ -3292,7 +3300,7 @@ mod tests {
         let tables = [
             SWITCH[0],
             SWITCH[1],
-            ("switch_settlements", "transition_id"),
+            ("paseo_switch_settlements", "transition_id"),
         ];
         never_silent(&tables, to_kernel, every_method, |_| true);
     }
@@ -3302,8 +3310,8 @@ mod tests {
         let tables = [
             SWITCH[0],
             SWITCH[1],
-            ("handbacks", "swarm_id"),
-            ("handback_items", "handback_id"),
+            ("paseo_handbacks", "swarm_id"),
+            ("paseo_handback_items", "handback_id"),
         ];
         never_silent(&tables, handed_back, every_method, |_| true);
     }
@@ -3313,10 +3321,10 @@ mod tests {
         let h = harness();
         raw(&h)
             .execute_batch(
-                "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
+                "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
                  UPDATE swarm_authority SET authority = 'native';
                      UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
-                 DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
+                 DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
             )
             .unwrap();
         let mut h = h.restart().unwrap();
@@ -3353,20 +3361,19 @@ mod tests {
             db.execute(&sql, [&id("win", BAD, 1), &window]).unwrap();
         }
         // A count for one code.
-        let sql =
-            "INSERT INTO shadow_aggregates VALUES (?1, 'spawn', 'submit', 'mismatch', 'c', 1)";
+        let sql = "INSERT INTO paseo_shadow_aggregates VALUES (?1, 'spawn', 'submit', 'mismatch', 'c', 1)";
         db.execute(sql, [id("win", BAD, 1)]).unwrap();
         h.restart().unwrap()
     }
 
     const COMPARED: [(&str, &str); 7] = [
-        ("shadow_windows", "swarm_id"),
-        ("shadow_observations", "window_id"),
-        ("shadow_attempts", "window_id"),
-        ("shadow_captures", "window_id"),
-        ("shadow_lineage", "window_id"),
-        ("shadow_gaps", "window_id"),
-        ("shadow_aggregates", "window_id"),
+        ("paseo_shadow_windows", "swarm_id"),
+        ("paseo_shadow_observations", "window_id"),
+        ("paseo_shadow_attempts", "window_id"),
+        ("paseo_shadow_captures", "window_id"),
+        ("paseo_shadow_lineage", "window_id"),
+        ("paseo_shadow_gaps", "window_id"),
+        ("paseo_shadow_aggregates", "window_id"),
     ];
 
     fn observation(n: u64, more: &Value) -> Value {
@@ -3419,7 +3426,8 @@ mod tests {
         for damage in ["", "body = x'7b'", "body = x'5b5d'", "observed_at = -1"] {
             let mut h = compared();
             if !damage.is_empty() {
-                let sql = format!("UPDATE shadow_observations SET {damage} WHERE kind = 'fact'");
+                let sql =
+                    format!("UPDATE paseo_shadow_observations SET {damage} WHERE kind = 'fact'");
                 assert_eq!(raw(&h).execute(&sql, []).unwrap(), 2);
             }
             let (who, method, p) = comparisons(&h).pop().unwrap();
@@ -3579,9 +3587,9 @@ mod tests {
             ("intents", "swarm_id", "kind = 'x'"),
             ("proposals", "swarm_id", "state = 'x'"),
             ("credentials", "swarm_id", "member = ''"),
-            ("shadow_windows", "swarm_id", "state = 'x'"),
-            ("swarm_transitions", "swarm_id", "phase = 'x'"),
-            ("handbacks", "swarm_id", "digest = 'x'"),
+            ("paseo_shadow_windows", "swarm_id", "state = 'x'"),
+            ("paseo_swarm_transitions", "swarm_id", "phase = 'x'"),
+            ("paseo_handbacks", "swarm_id", "digest = 'x'"),
             ("swarm_authority", "swarm_id", "authority = 'x'"),
             ("swarms", "swarm_id", "team_id = ''"),
         ];
@@ -3594,8 +3602,8 @@ mod tests {
             let mut last = String::new();
             for (table, key, set) in damages {
                 let mut h = match table {
-                    "swarm_transitions" => to_native(),
-                    "handbacks" => handed_back(),
+                    "paseo_swarm_transitions" => to_native(),
+                    "paseo_handbacks" => handed_back(),
                     _ => harness(),
                 };
                 let (who, method, p) = by_id(&Ids::of_bad(&h), BAD).swap_remove(*n);
@@ -3861,7 +3869,7 @@ mod tests {
                 assert!(quick_check(&h)[0].starts_with("NULL value in "), "{sql}");
                 assert!(offline_refuses(&h));
                 // The rows below a window without its ID name no Swarm any more.
-                if sql.contains("shadow_windows SET window_id") {
+                if sql.contains("paseo_shadow_windows SET window_id") {
                     return refused(&h).then_some(()).ok_or(format!("{sql}: started"));
                 }
                 check(h, true, &control).map_err(|e| format!("{sql}: {e}"))
@@ -4025,8 +4033,8 @@ mod tests {
                 ),
                 // A window that is not there, and one that does not say whose it is.
                 (
-                    "shadow_attempts",
-                    "INSERT INTO shadow_attempts VALUES ('win_x', 'a', NULL, 1)".to_owned(),
+                    "paseo_shadow_attempts",
+                    "INSERT INTO paseo_shadow_attempts VALUES ('win_x', 'a', NULL, 1)".to_owned(),
                 ),
                 (
                     "principals",
@@ -4099,7 +4107,7 @@ mod tests {
                 let db = raw(&h);
                 db.execute_batch(&format!(
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
-                     INSERT INTO shadow_gaps (window_id, gap_id, source, reason, count, from_ms, to_ms)
+                     INSERT INTO paseo_shadow_gaps (window_id, gap_id, source, reason, count, from_ms, to_ms)
                        SELECT '{}', 'g' || i, 'x', 'r', 1, 1, 1 FROM n;",
                     id("win", BAD, 1)
                 ))
@@ -4110,7 +4118,7 @@ mod tests {
                         "PRAGMA writable_schema = ON;
                          UPDATE sqlite_schema SET rootpage =
                              (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
-                         WHERE name = 'switch_manifest';",
+                         WHERE name = 'paseo_switch_manifest';",
                     )
                     .unwrap();
                 }
@@ -4240,8 +4248,8 @@ mod tests {
                 ("deliveries", "swarm", "domain_driver"),
                 ("intents", "swarm_id", "lease_driver"),
                 ("credentials", "swarm_id", "issued_by"),
-                ("shadow_windows", "swarm_id", "operator"),
-                ("shadow_windows", "swarm_id", "observer"),
+                ("paseo_shadow_windows", "swarm_id", "operator"),
+                ("paseo_shadow_windows", "swarm_id", "observer"),
             ] {
                 let sql = format!(
                 "UPDATE {table} SET {column} = replace(replace(replace({column}, '{OP}', '{OP2}'),
@@ -5088,11 +5096,17 @@ mod tests {
         }
 
         const SWITCHED: [(&str, &str); 4] = [
-            ("swarm_transitions", "operator paseo.swarm.mode.settle"),
-            ("swarm_transitions", "operator paseo.swarm.mode.commit"),
-            ("swarm_transitions", "operator paseo.swarm.mode.abort"),
             (
-                "swarm_transitions",
+                "paseo_swarm_transitions",
+                "operator paseo.swarm.mode.settle",
+            ),
+            (
+                "paseo_swarm_transitions",
+                "operator paseo.swarm.mode.commit",
+            ),
+            ("paseo_swarm_transitions", "operator paseo.swarm.mode.abort"),
+            (
+                "paseo_swarm_transitions",
                 "operator paseo.swarm.mode.manifest in its own",
             ),
         ];
@@ -5101,9 +5115,12 @@ mod tests {
             SWITCHED[1],
             SWITCHED[2],
             SWITCHED[3],
-            ("handbacks", "operator paseo.swarm.handback.get in its own"),
             (
-                "handbacks",
+                "paseo_handbacks",
+                "operator paseo.swarm.handback.get in its own",
+            ),
+            (
+                "paseo_handbacks",
                 "operator paseo.swarm.handback.consume in its own",
             ),
         ];
@@ -5129,12 +5146,21 @@ mod tests {
             ("sessions", "driver session.credential.issue in its own"),
             ("sessions", "operator session.credential.issue in its own"),
             ("sessions", "operator session.credential.revoke in its own"),
-            ("shadow_windows", "observer paseo.shadow.gap"),
-            ("shadow_windows", "observer paseo.shadow.submit"),
-            ("shadow_windows", "operator paseo.shadow.report in its own"),
-            ("shadow_windows", "operator paseo.shadow.stages in its own"),
-            ("shadow_windows", "operator paseo.shadow.window.close"),
-            ("shadow_windows", "operator paseo.shadow.window.discard"),
+            ("paseo_shadow_windows", "observer paseo.shadow.gap"),
+            ("paseo_shadow_windows", "observer paseo.shadow.submit"),
+            (
+                "paseo_shadow_windows",
+                "operator paseo.shadow.report in its own",
+            ),
+            (
+                "paseo_shadow_windows",
+                "operator paseo.shadow.stages in its own",
+            ),
+            ("paseo_shadow_windows", "operator paseo.shadow.window.close"),
+            (
+                "paseo_shadow_windows",
+                "operator paseo.shadow.window.discard",
+            ),
         ];
 
         /// The rows that every Swarm has.
@@ -5173,8 +5199,8 @@ mod tests {
             let tables = [
                 SWITCH[0],
                 SWITCH[1],
-                ("handbacks", "swarm_id"),
-                ("handback_items", "handback_id"),
+                ("paseo_handbacks", "swarm_id"),
+                ("paseo_handback_items", "handback_id"),
             ];
             strangers_and_damage(handed_back, &tables, false, &HANDED_BACK);
         }
@@ -5189,12 +5215,12 @@ mod tests {
             copy(&db, "seqs");
             db.execute_batch(
                 "UPDATE counters SET value = 1000;
-                 UPDATE shadow_windows SET state = 'open', closed_at = NULL;
-                 INSERT INTO shadow_attempts SELECT window_id, 'm', state, next_deadline
-                   FROM shadow_attempts WHERE attempt_id = 'a';
-                 CREATE TEMP TABLE second AS SELECT * FROM shadow_windows;
+                 UPDATE paseo_shadow_windows SET state = 'open', closed_at = NULL;
+                 INSERT INTO paseo_shadow_attempts SELECT window_id, 'm', state, next_deadline
+                   FROM paseo_shadow_attempts WHERE attempt_id = 'a';
+                 CREATE TEMP TABLE second AS SELECT * FROM paseo_shadow_windows;
                  UPDATE second SET state = 'closed', closed_at = opened_at;
-                 CREATE TEMP TABLE due AS SELECT * FROM shadow_attempts;",
+                 CREATE TEMP TABLE due AS SELECT * FROM paseo_shadow_attempts;",
             )
             .unwrap();
             // A second window of each Swarm, already closed, with the same attempts.
@@ -5207,14 +5233,14 @@ mod tests {
                 ))
                 .unwrap();
             }
-            db.execute_batch("INSERT INTO shadow_windows SELECT * FROM second")
+            db.execute_batch("INSERT INTO paseo_shadow_windows SELECT * FROM second")
                 .unwrap();
 
             h.clock.advance(5_000);
             h.tick().unwrap();
             // That pass settled the attempts: they are due again.
             db.execute_batch(
-                "DELETE FROM shadow_attempts; INSERT INTO shadow_attempts SELECT * FROM due",
+                "DELETE FROM paseo_shadow_attempts; INSERT INTO paseo_shadow_attempts SELECT * FROM due",
             )
             .unwrap();
             let mut caller = h.caller("driver").unwrap().on(ConnectionId(1));
@@ -5235,7 +5261,11 @@ mod tests {
         fn compared(h: &H, swarm: &str) -> Vec<String> {
             let mut all = shadow_rows(h, swarm);
             let db = raw(h);
-            for table in ["shadow_attempts", "shadow_aggregates", "shadow_gaps"] {
+            for table in [
+                "paseo_shadow_attempts",
+                "paseo_shadow_aggregates",
+                "paseo_shadow_gaps",
+            ] {
                 let of = id("win", swarm, 2);
                 let sql =
                     format!("SELECT * FROM {table} WHERE window_id = '{of}' ORDER BY 1, 2, 3");
@@ -5286,7 +5316,7 @@ mod tests {
             let met = Mutex::new(std::collections::BTreeMap::<String, usize>::new());
             let h = waiting();
             let mut damages = every_damage(&h, &rows(), &VALUES);
-            let attempts = [("shadow_attempts", "window_id")];
+            let attempts = [("paseo_shadow_attempts", "window_id")];
             damages.extend(every_damage(&h, &attempts, &["-1"]));
             drop(h);
             let one = |sql: &String| -> Result<(), String> {
@@ -5337,8 +5367,8 @@ mod tests {
             for table in [
                 "deliveries",
                 "messages",
-                "shadow_attempts",
-                "shadow_windows",
+                "paseo_shadow_attempts",
+                "paseo_shadow_windows",
             ] {
                 assert!(met.contains_key(table), "{met:?}");
             }
@@ -5685,12 +5715,12 @@ mod tests {
             ("proposals", "state"),
             ("swarm_authority", "authority"),
             ("paseo_swarms", "native_mode"),
-            ("swarm_transitions", "phase"),
-            ("shadow_observations", "fact"),
-            ("shadow_observations", "operation"),
-            ("shadow_observations", "stage"),
-            ("shadow_observations", "classification"),
-            ("handback_items", "part"),
+            ("paseo_swarm_transitions", "phase"),
+            ("paseo_shadow_observations", "fact"),
+            ("paseo_shadow_observations", "operation"),
+            ("paseo_shadow_observations", "stage"),
+            ("paseo_shadow_observations", "classification"),
+            ("paseo_handback_items", "part"),
         ];
         const KEYS: [&str; 5] = [
             "swarm",
@@ -5701,9 +5731,9 @@ mod tests {
         ];
         /// The columns by which other rows find their Swarm.
         const PARENTS: [(&str, &str); 3] = [
-            ("shadow_windows", "window_id"),
-            ("swarm_transitions", "transition_id"),
-            ("handbacks", "handback_id"),
+            ("paseo_shadow_windows", "window_id"),
+            ("paseo_swarm_transitions", "transition_id"),
+            ("paseo_handbacks", "handback_id"),
         ];
         /// These rows mark no Swarm: `a_start_passes_over_rows_that_mark_no_swarm`.
         const OTHER: [&str; 2] = ["audit", "grants"];
@@ -5728,11 +5758,11 @@ mod tests {
                     continue;
                 };
                 let of = match *key {
-                    "window_id" => "SELECT window_id FROM shadow_windows WHERE swarm_id = ?1",
+                    "window_id" => "SELECT window_id FROM paseo_shadow_windows WHERE swarm_id = ?1",
                     "transition_id" => {
-                        "SELECT transition_id FROM swarm_transitions WHERE swarm_id = ?1"
+                        "SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = ?1"
                     }
-                    "handback_id" => "SELECT handback_id FROM handbacks WHERE swarm_id = ?1",
+                    "handback_id" => "SELECT handback_id FROM paseo_handbacks WHERE swarm_id = ?1",
                     _ => "SELECT ?1",
                 };
                 let sql = format!("SELECT 1 FROM {name} WHERE {key} IN ({of})");
@@ -5851,7 +5881,7 @@ mod tests {
                 e[1] = row(d);
             }
             damages.retain(|d| {
-                ends[&d.0].contains(&row(d)) && !d.1.contains("shadow_observations SET seq")
+                ends[&d.0].contains(&row(d)) && !d.1.contains("paseo_shadow_observations SET seq")
             });
             // Alone, and with the damage some places further: often in the same row.
             let mut cases: Vec<Vec<&(String, String)>> = damages.iter().map(|d| vec![d]).collect();
@@ -5887,7 +5917,8 @@ mod tests {
         #[test]
         fn a_hand_back_with_an_unknown_part_is_not_listed() {
             let h = handed_back();
-            let sql = "UPDATE handback_items SET part = 'x' WHERE part = 'deliveries' AND seq = 1";
+            let sql =
+                "UPDATE paseo_handback_items SET part = 'x' WHERE part = 'deliveries' AND seq = 1";
             assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
             let mut h = h.restart().unwrap();
             let sql = "SELECT json_extract(CAST(result AS TEXT), '$.handback_id')
@@ -5929,13 +5960,13 @@ mod tests {
         use super::*;
 
         const SHADOW: [(&str, &str); 7] = [
-            ("shadow_windows", "swarm_id"),
-            ("shadow_observations", "window_id"),
-            ("shadow_attempts", "window_id"),
-            ("shadow_captures", "window_id"),
-            ("shadow_lineage", "window_id"),
-            ("shadow_gaps", "window_id"),
-            ("shadow_aggregates", "window_id"),
+            ("paseo_shadow_windows", "swarm_id"),
+            ("paseo_shadow_observations", "window_id"),
+            ("paseo_shadow_attempts", "window_id"),
+            ("paseo_shadow_captures", "window_id"),
+            ("paseo_shadow_lineage", "window_id"),
+            ("paseo_shadow_gaps", "window_id"),
+            ("paseo_shadow_aggregates", "window_id"),
         ];
 
         fn stage(n: u64, attempt: &str, stage: &str, outcome: &str, data: &Value) -> Value {
@@ -5969,10 +6000,10 @@ mod tests {
             let h = harness();
             raw(&h)
                 .execute_batch(
-                    "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
+                    "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
                      UPDATE swarm_authority SET authority = 'native';
                          UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
-                     DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
+                     DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
                 )
                 .unwrap();
             let mut h = h
@@ -6025,7 +6056,7 @@ mod tests {
                     let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
                     db.execute(&sql, [&id("win", swarm, 1), &window]).unwrap();
                 }
-                let sql = "UPDATE shadow_observations
+                let sql = "UPDATE paseo_shadow_observations
                      SET body = CAST(replace(CAST(body AS TEXT), ?2, ?1) AS BLOB)";
                 db.execute(sql, [&id("win", swarm, 1), &window]).unwrap();
             }
@@ -6128,8 +6159,9 @@ mod tests {
             let (want, _) = people(&mut native(None));
             for seq in [(1_i64 << 52) - 2, (1 << 52) - 1, 1 << 52, (1 << 53) - 1] {
                 let mut h = native(None);
-                let sql = "UPDATE shadow_observations SET seq = ?1 WHERE seq = (SELECT max(seq)
-                    FROM shadow_observations WHERE window_id = ?2)";
+                let sql =
+                    "UPDATE paseo_shadow_observations SET seq = ?1 WHERE seq = (SELECT max(seq)
+                    FROM paseo_shadow_observations WHERE window_id = ?2)";
                 let of = rusqlite::params![seq, id("win", BAD, 1)];
                 assert_eq!(raw(&h).execute(sql, of).unwrap(), 1);
                 let (got, lines) = people(&mut h);
@@ -6169,7 +6201,7 @@ mod tests {
             let mut damages = every_damage(&native(None), &tables, &values);
             // The row number is shared by all Swarms: a new row of `GOOD` gets the next one,
             // which it cannot read back. Open until DAMAGE-CONTAIN step 2b (N1, Lead #547).
-            damages.retain(|d| !d.contains("shadow_observations SET seq"));
+            damages.retain(|d| !d.contains("paseo_shadow_observations SET seq"));
             assert!(damages.len() > 500, "{}", damages.len());
             let mut i = 0_usize;
             damages.retain(|_| {
@@ -6233,8 +6265,9 @@ mod tests {
             ] {
                 let case = format!("{count} {marked}");
                 let mut h = native(Some((3, 5)));
-                let sql =
-                    format!("UPDATE shadow_windows SET observations = {count} WHERE swarm_id = ?1");
+                let sql = format!(
+                    "UPDATE paseo_shadow_windows SET observations = {count} WHERE swarm_id = ?1"
+                );
                 assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1);
                 if marked {
                     // Met by a request of its own operator.
@@ -6515,7 +6548,7 @@ mod tests {
                 ("intents", "swarm_id", "state = 'x'"),
                 ("lineage", "swarm_id", "state = 'x'"),
                 ("sessions", "swarm_id", "end_reason = 'x'"),
-                ("shadow_windows", "swarm_id", "state = 'x'"),
+                ("paseo_shadow_windows", "swarm_id", "state = 'x'"),
             ] {
                 cases.push(format!(
                     "UPDATE {table} SET {broken}, {column} = '{PHANTOM}' WHERE {column} = '{BAD}'"
@@ -6536,12 +6569,17 @@ mod tests {
         fn a_row_below_a_lost_parent_refuses_the_start() {
             for (table, key, parent, world) in [
                 (
-                    "switch_manifest",
+                    "paseo_switch_manifest",
                     "transition_id",
-                    "swarm_transitions",
+                    "paseo_swarm_transitions",
                     to_native as fn() -> H,
                 ),
-                ("handback_items", "handback_id", "handbacks", handed_back),
+                (
+                    "paseo_handback_items",
+                    "handback_id",
+                    "paseo_handbacks",
+                    handed_back,
+                ),
             ] {
                 let any = format!("(SELECT min({key}) FROM {table})");
                 for sql in [
@@ -6565,14 +6603,14 @@ mod tests {
             change(
                 &h,
                 &format!(
-                    "DELETE FROM shadow_attempts WHERE window_id = '{}'",
+                    "DELETE FROM paseo_shadow_attempts WHERE window_id = '{}'",
                     id("win", GOOD, 1)
                 ),
             );
             assert!(notes(&h).is_ok());
             let table: String = raw(&h)
                 .query_row(
-                    "SELECT sql FROM sqlite_schema WHERE name = 'shadow_windows'",
+                    "SELECT sql FROM sqlite_schema WHERE name = 'paseo_shadow_windows'",
                     [],
                     |r| r.get(0),
                 )
@@ -6600,21 +6638,21 @@ mod tests {
             // Without its key the table takes the second row.
             schema(&format!(
                 "UPDATE sqlite_schema SET sql = replace(sql, 'window_id TEXT PRIMARY KEY',
-                     'window_id TEXT') WHERE name = 'shadow_windows';
+                     'window_id TEXT') WHERE name = 'paseo_shadow_windows';
                  DELETE FROM sqlite_schema WHERE {index}"
             ));
             change(
                 &h,
                 &format!(
-                    "UPDATE shadow_windows SET window_id = '{}' WHERE swarm_id = '{GOOD}'",
+                    "UPDATE paseo_shadow_windows SET window_id = '{}' WHERE swarm_id = '{GOOD}'",
                     id("win", BAD, 1)
                 ),
             );
             schema(&format!(
                 "UPDATE sqlite_schema SET sql = replace(sql, 'window_id TEXT',
-                     'window_id TEXT PRIMARY KEY') WHERE name = 'shadow_windows';
+                     'window_id TEXT PRIMARY KEY') WHERE name = 'paseo_shadow_windows';
                  INSERT INTO sqlite_schema VALUES ('index', 'sqlite_autoindex_shadow_windows_1',
-                     'shadow_windows', {page}, NULL)"
+                     'paseo_shadow_windows', {page}, NULL)"
             ));
             let quick: String = raw(&h)
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -7535,10 +7573,10 @@ mod tests {
             ] {
                 found(harness, &format!("UPDATE intents SET {set} {of}"), kind);
             }
-            let sql = "UPDATE swarm_transitions SET begin_policy_digest = NULL";
+            let sql = "UPDATE paseo_swarm_transitions SET begin_policy_digest = NULL";
             found(to_native, &format!("{sql} {of}"), "transition");
-            let sql = "UPDATE shadow_observations SET seq = -1 WHERE seq =
-                (SELECT min(seq) FROM shadow_observations JOIN shadow_windows USING (window_id)
+            let sql = "UPDATE paseo_shadow_observations SET seq = -1 WHERE seq =
+                (SELECT min(seq) FROM paseo_shadow_observations JOIN paseo_shadow_windows USING (window_id)
                  WHERE swarm_id = $BAD)";
             found(compared, sql, "shadow observation");
         }
@@ -7588,7 +7626,7 @@ mod tests {
                 let h = harness();
                 raw(&h)
                     .execute_batch(&format!(
-                        "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
+                        "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
                          UPDATE swarm_authority SET authority = 'native';
                          UPDATE paseo_swarms SET mode_revision = 0;
                          UPDATE swarm_authority SET authority = '{authority}'
@@ -7607,7 +7645,7 @@ mod tests {
                 let h = harness();
                 raw(&h)
                     .execute_batch(&format!(
-                        "UPDATE swarm_transitions SET mode_revision = NULL, closed_at = NULL;
+                        "UPDATE paseo_swarm_transitions SET mode_revision = NULL, closed_at = NULL;
                          UPDATE swarm_authority SET authority = '{authority}'"
                     ))
                     .unwrap();
@@ -7725,11 +7763,11 @@ mod tests {
 
         #[test]
         fn f8_a_switch_does_not_end_without_its_time() {
-            let sql = "UPDATE swarm_transitions SET phase = 'aborted'
+            let sql = "UPDATE paseo_swarm_transitions SET phase = 'aborted'
                        WHERE swarm_id = $BAD AND phase = 'draining_out'";
             found(to_native, sql, "transition");
             // Without its revision a switch would say nothing about the authority.
-            let sql = "UPDATE swarm_transitions SET mode_revision = NULL
+            let sql = "UPDATE paseo_swarm_transitions SET mode_revision = NULL
                        WHERE swarm_id = $BAD AND operation_id = 'op-begin'";
             found(to_native, sql, "transition");
             let h = handed_back();
@@ -7745,7 +7783,7 @@ mod tests {
                 "phase = 'aborted'",
             ] {
                 let sql = format!(
-                    "UPDATE swarm_transitions SET {set}
+                    "UPDATE paseo_swarm_transitions SET {set}
                      WHERE swarm_id = $BAD AND operation_id = 'op-begin'"
                 );
                 if set.ends_with("'aborted'") {
@@ -7781,10 +7819,10 @@ mod tests {
             let h = handed_back();
             raw(&h)
                 .execute_batch(&format!(
-                    "DELETE FROM switch_settlements;
-                     DELETE FROM swarm_transitions WHERE swarm_id = '{BAD}'
+                    "DELETE FROM paseo_switch_settlements;
+                     DELETE FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}'
                        AND operation_id <> 'op-begin';
-                     UPDATE swarm_transitions SET phase = 'aborted', committed_at = NULL
+                     UPDATE paseo_swarm_transitions SET phase = 'aborted', committed_at = NULL
                        WHERE swarm_id = '{BAD}'"
                 ))
                 .unwrap();
@@ -7842,12 +7880,12 @@ mod tests {
                 ),
                 (
                     String::new(),
-                    format!("UPDATE shadow_windows SET state = 'open' WHERE swarm_id = '{BAD}'"),
+                    format!("UPDATE paseo_shadow_windows SET state = 'open' WHERE swarm_id = '{BAD}'"),
                     "shadow window",
                 ),
                 (
                     String::new(),
-                    format!("UPDATE shadow_windows SET closed_at = NULL WHERE swarm_id = '{BAD}'"),
+                    format!("UPDATE paseo_shadow_windows SET closed_at = NULL WHERE swarm_id = '{BAD}'"),
                     "shadow window",
                 ),
             ] {
@@ -7860,7 +7898,7 @@ mod tests {
                 marked(h, kind);
             }
             let consumed = format!(
-                "UPDATE handbacks SET consumed_at = {NOW}, consumer_operation_id = 'x',
+                "UPDATE paseo_handbacks SET consumed_at = {NOW}, consumer_operation_id = 'x',
                      consumer = 'operator:{OP}'"
             );
             let h = handed_back();
@@ -7868,7 +7906,7 @@ mod tests {
             assert_eq!(restarted(h), (true, true));
             let h = handed_back();
             change(&h, &consumed);
-            change(&h, "UPDATE handbacks SET consumed_at = NULL");
+            change(&h, "UPDATE paseo_handbacks SET consumed_at = NULL");
             marked(h, "handback");
         }
 
@@ -7894,7 +7932,7 @@ mod tests {
                 ),
             ] {
                 let sql = format!(
-                    "UPDATE swarm_transitions SET {set}
+                    "UPDATE paseo_swarm_transitions SET {set}
                      WHERE swarm_id = $BAD AND operation_id = 'op-begin'"
                 );
                 found(world, &sql, "transition");
@@ -7910,13 +7948,13 @@ mod tests {
                 ("intents", "swarm_id", "outcome_unknown", "intent"),
                 ("intents", "swarm_id", "exempt", "intent"),
                 (
-                    "shadow_windows",
+                    "paseo_shadow_windows",
                     "swarm_id",
                     "baseline_trusted",
                     "shadow window",
                 ),
                 (
-                    "shadow_windows",
+                    "paseo_shadow_windows",
                     "swarm_id",
                     "control_rollback",
                     "shadow window",
@@ -7945,7 +7983,7 @@ mod tests {
                 &h,
                 "UPDATE operations SET result = CAST('{}' AS BLOB) WHERE operation_id = 'op-begin'",
             );
-            let sql = "SELECT CAST(begin_params AS TEXT) FROM swarm_transitions
+            let sql = "SELECT CAST(begin_params AS TEXT) FROM paseo_swarm_transitions
                        WHERE operation_id = 'op-begin'";
             let p: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let mut p: Value = serde_json::from_str(&p).unwrap();
@@ -7969,14 +8007,14 @@ mod tests {
         #[test]
         fn a_gap_of_an_unknown_source_is_damage() {
             let mut h = compared();
-            let sql = "SELECT window_id FROM shadow_gaps";
+            let sql = "SELECT window_id FROM paseo_shadow_gaps";
             let window: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let report = |h: &mut H| {
                 let p = json!({"swarm_id": BAD, "window_id": window});
                 call(h, "operator", "paseo.shadow.report", &p)
             };
             ok(&report(&mut h));
-            change(&h, "UPDATE shadow_gaps SET source = 'observex'");
+            change(&h, "UPDATE paseo_shadow_gaps SET source = 'observex'");
             assert_eq!(report(&mut h).code(), Some("corrupt_store"));
             assert!(!served(&h, BAD) && served(&h, GOOD));
         }
@@ -7990,7 +8028,7 @@ mod tests {
                 change(
                     &h,
                     &format!(
-                        "UPDATE swarm_transitions SET swarm_id = '{GOOD}'
+                        "UPDATE paseo_swarm_transitions SET swarm_id = '{GOOD}'
                          WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
                     ),
                 );
@@ -8014,7 +8052,7 @@ mod tests {
                     change(
                         &h,
                         &format!(
-                            "UPDATE swarm_transitions SET {set}
+                            "UPDATE paseo_swarm_transitions SET {set}
                              WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
                         ),
                     );
@@ -8024,25 +8062,25 @@ mod tests {
         }
 
         const MANIFEST: &str = "WHERE transition_id IN
-            (SELECT transition_id FROM swarm_transitions WHERE swarm_id = $BAD)";
+            (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = $BAD)";
 
         /// The manifest of a drain is the one that its begin answered: the commit would not
         /// wait for an item that is missing in it.
         #[test]
         fn f12_the_manifest_of_a_drain_is_the_one_that_was_frozen() {
             let an_intent = "AND kind = 'intent' AND item_ref IN (SELECT min(item_ref)
-                FROM switch_manifest WHERE kind = 'intent')";
+                FROM paseo_switch_manifest WHERE kind = 'intent')";
             let commit = |h: &mut H| {
                 let p = json!({"operation_id": "op-commit", "transition_id": transition(h)});
                 call(h, "operator", "paseo.swarm.mode.commit", &p)
             };
             for sql in [
                 format!(
-                    "UPDATE switch_manifest SET item_ref = 'int_0A23456789ABCDEFGHJKMNPQRN'
+                    "UPDATE paseo_switch_manifest SET item_ref = 'int_0A23456789ABCDEFGHJKMNPQRN'
                      {MANIFEST} {an_intent}"
                 ),
-                format!("DELETE FROM switch_manifest {MANIFEST} {an_intent}"),
-                format!("UPDATE switch_manifest SET kind = 'message' {MANIFEST} {an_intent}"),
+                format!("DELETE FROM paseo_switch_manifest {MANIFEST} {an_intent}"),
+                format!("UPDATE paseo_switch_manifest SET kind = 'message' {MANIFEST} {an_intent}"),
             ] {
                 found(to_native, &sql, "manifest item");
                 // A running kernel compares it when it commits.
@@ -8061,7 +8099,7 @@ mod tests {
         fn f12_a_drain_gets_only_its_own_answer() {
             let h = to_native();
             let own = format!(
-                "(SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}'
+                "(SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}'
                 AND phase = 'draining_out')"
             );
             for n in 0..20 {
@@ -8094,7 +8132,7 @@ mod tests {
             // An answer that names the sound switch of the other Swarm.
             let another = format!(
                 "result = CAST(json_set(CAST(result AS TEXT), '$.transition_id',
-                     (SELECT transition_id FROM swarm_transitions
+                     (SELECT transition_id FROM paseo_swarm_transitions
                       WHERE swarm_id = '{GOOD}')) AS BLOB)"
             );
             for set in [
@@ -8158,7 +8196,7 @@ mod tests {
         /// failed read at the start, whichever it is, serves no changed one.
         #[test]
         fn a_failed_check_serves_nothing_that_nobody_compared() {
-            let canonical = "UPDATE handback_items SET canonical =
+            let canonical = "UPDATE paseo_handback_items SET canonical =
                 CAST(replace(CAST(canonical AS TEXT), '\"alice\"', '\"bobby\"') AS BLOB)
                 WHERE part = 'deliveries'";
             for (world, sql) in [(sent as fn() -> H, BODY), (handed_back, canonical)] {
@@ -8205,8 +8243,8 @@ mod tests {
             }
             // `BAD` misses an item of its manifest, and another row does not read.
             for (table, sql) in [
-                ("switch_manifest", "kind = NULL"),
-                ("switch_manifest", "item_ref = CAST(x'ff' AS TEXT)"),
+                ("paseo_switch_manifest", "kind = NULL"),
+                ("paseo_switch_manifest", "item_ref = CAST(x'ff' AS TEXT)"),
                 ("operations", "result = NULL"),
                 ("operations", "principal = CAST(x'ff' AS TEXT)"),
             ] {
@@ -8214,8 +8252,8 @@ mod tests {
                 change(
                     &h,
                     &format!(
-                        "DELETE FROM switch_manifest WHERE kind = 'intent' AND transition_id IN
-                         (SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}')"
+                        "DELETE FROM paseo_switch_manifest WHERE kind = 'intent' AND transition_id IN
+                         (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}')"
                     ),
                 );
                 let set = format!(
@@ -8224,7 +8262,7 @@ mod tests {
                         "operation_id = 'op-begin'"
                     } else {
                         "(transition_id, item_ref) IN (SELECT transition_id, min(item_ref)
-                         FROM switch_manifest GROUP BY 1 ORDER BY 1 DESC LIMIT 1)"
+                         FROM paseo_switch_manifest GROUP BY 1 ORDER BY 1 DESC LIMIT 1)"
                     }
                 );
                 assert!(execute_loose(&h, table, &set), "{set}");
@@ -8239,12 +8277,12 @@ mod tests {
             let (from, to) = ("\"alice\"", "\"bobby\"");
             let h = handed_back();
             let id: String = raw(&h)
-                .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
+                .query_row("SELECT handback_id FROM paseo_handbacks", [], |r| r.get(0))
                 .unwrap();
             change(
                 &h,
                 &format!(
-                    "UPDATE handback_items SET canonical =
+                    "UPDATE paseo_handback_items SET canonical =
                          CAST(replace(CAST(canonical AS TEXT), '{from}', '{to}') AS BLOB)
                      WHERE part = 'deliveries' AND instr(CAST(canonical AS TEXT), '{from}') > 0"
                 ),
@@ -8254,9 +8292,9 @@ mod tests {
             let r = call(&mut h, "operator", "paseo.swarm.handback.get", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             for sql in [
-                "UPDATE handbacks SET digest = 'sha256:' || lower(hex(zeroblob(32)))",
-                "UPDATE handbacks SET deliveries_count = deliveries_count - 1",
-                "DELETE FROM handback_items WHERE part = 'policy'",
+                "UPDATE paseo_handbacks SET digest = 'sha256:' || lower(hex(zeroblob(32)))",
+                "UPDATE paseo_handbacks SET deliveries_count = deliveries_count - 1",
+                "DELETE FROM paseo_handback_items WHERE part = 'policy'",
             ] {
                 found(handed_back, sql, "handback");
             }
@@ -8370,7 +8408,7 @@ mod tests {
         #[test]
         fn g1_a_hand_back_is_of_the_swarm_that_it_names() {
             let text = |h: &H, column: &str| -> String {
-                let sql = format!("SELECT {column} FROM handbacks");
+                let sql = format!("SELECT {column} FROM paseo_handbacks");
                 raw(h).query_row(&sql, [], |r| r.get(0)).unwrap()
             };
             let ask = |h: &mut H, access: bool, swarm: &str| {
@@ -8387,7 +8425,7 @@ mod tests {
                     assert!(a.contains(code), "{a}");
                 }
             };
-            let moved = format!("UPDATE handbacks SET swarm_id = '{GOOD}'");
+            let moved = format!("UPDATE paseo_handbacks SET swarm_id = '{GOOD}'");
 
             let h = handed_back();
             change(&h, &moved);
@@ -8410,7 +8448,7 @@ mod tests {
                 "transition_id = 'trn_1A23456789ABCDEFGHJKMNPQRS'",
                 "handback_id = 'hbk_1A23456789ABCDEFGHJKMNPQRS'",
             ] {
-                let sql = format!("UPDATE handbacks SET {change_of}");
+                let sql = format!("UPDATE paseo_handbacks SET {change_of}");
                 let h = handed_back();
                 change(&h, &sql);
                 if change_of.starts_with("handback_id") {
@@ -8433,7 +8471,7 @@ mod tests {
                 ("transition_id = 'trn_1A23456789ABCDEFGHJKMNPQRS'", false),
             ] {
                 let h = handed_back();
-                change(&h, &format!("UPDATE handbacks SET {sql}"));
+                change(&h, &format!("UPDATE paseo_handbacks SET {sql}"));
                 let id = text(&h, "handback_id").parse().unwrap();
                 assert_eq!(h.service.handback_record(&id).is_ok(), read, "{sql}");
             }
@@ -13655,14 +13693,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         near(self, format!("ends session row {}", r[0]));
                     }
                 }
-                for r in rows(h, "SELECT rowid, window_id FROM shadow_windows", &[]) {
+                for r in rows(h, "SELECT rowid, window_id FROM paseo_shadow_windows", &[]) {
                     let p = json!({"swarm_id": GOOD, "window_id": r[1]});
                     if self.ask(h, &o, "paseo.shadow.report", &p).is_some() {
                         near(self, format!("reads window row {}", r[0]));
                     }
                 }
                 // No kernel writes a switch like the seeded one, which nobody began.
-                let sql = "SELECT rowid, transition_id FROM swarm_transitions
+                let sql = "SELECT rowid, transition_id FROM paseo_swarm_transitions
                      WHERE operation_id <> 'op-seeded-switch'";
                 for r in rows(h, sql, &[]) {
                     let p = json!({"swarm_id": GOOD, "transition_id": r[1]});
@@ -13675,7 +13713,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         near(self, format!("aborts switch row {}", r[0]));
                     }
                 }
-                for r in rows(h, "SELECT rowid, handback_id, digest FROM handbacks", &[]) {
+                for r in rows(
+                    h,
+                    "SELECT rowid, handback_id, digest FROM paseo_handbacks",
+                    &[],
+                ) {
                     for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                         let p = json!({"swarm_id": GOOD, "handback_id": r[1], "part": part});
                         if self.ask(h, &o, "paseo.swarm.handback.get", &p).is_some() {
@@ -13704,7 +13746,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         r["authority"], r["native_mode"]
                     ));
                 }
-                let sql = "SELECT handback_id FROM handbacks WHERE swarm_id = ?1";
+                let sql = "SELECT handback_id FROM paseo_handbacks WHERE swarm_id = ?1";
                 let id: Option<String> = raw(h).query_row(sql, [BAD], |r| r.get(0)).ok();
                 for part in ["policy", "lineage", "intents", "deliveries"] {
                     let Some(id) = &id else { break };
@@ -14059,13 +14101,21 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ),
             ("swarm_authority", "authority", &["native", "kernel"]),
             ("paseo_swarms", "native_mode", &["off", "shadow"]),
-            ("swarm_transitions", "from_authority", &["native", "kernel"]),
             (
-                "swarm_transitions",
+                "paseo_swarm_transitions",
+                "from_authority",
+                &["native", "kernel"],
+            ),
+            (
+                "paseo_swarm_transitions",
                 "phase",
                 &["draining_out", "fencing_in", "committed", "aborted"],
             ),
-            ("swarm_transitions", "to_authority", &["native", "kernel"]),
+            (
+                "paseo_swarm_transitions",
+                "to_authority",
+                &["native", "kernel"],
+            ),
         ];
 
         /// Other values of the same form for each stored value of `BAD` and for the rows that
@@ -14564,7 +14614,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                  credential names no session, its requests are refused",
             ),
             (
-                "shadow_windows.swarm_id",
+                "paseo_shadow_windows.swarm_id",
                 "",
                 &[
                     "*: the neighbour reads window row *",
@@ -14599,22 +14649,22 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "proposals.grants",
             "sessions.epoch",
             "sessions.swarm_id",
-            "shadow_attempts.state",
+            "paseo_shadow_attempts.state",
             "swarm_authority.created_placement",
             "swarm_authority.created_title",
             "swarm_authority.origin",
             "swarm_authority.placement_revision",
             "swarm_authority.registered_at",
-            "swarm_transitions.auth_method",
-            "swarm_transitions.begin_params",
-            "swarm_transitions.committed_at",
-            "swarm_transitions.drain_deadline",
-            "swarm_transitions.from_authority",
-            "swarm_transitions.grant_id",
-            "swarm_transitions.principal",
-            "swarm_transitions.started_at",
-            "swarm_transitions.to_authority",
-            "switch_manifest.outcome_unknown",
+            "paseo_swarm_transitions.auth_method",
+            "paseo_swarm_transitions.begin_params",
+            "paseo_swarm_transitions.committed_at",
+            "paseo_swarm_transitions.drain_deadline",
+            "paseo_swarm_transitions.from_authority",
+            "paseo_swarm_transitions.grant_id",
+            "paseo_swarm_transitions.principal",
+            "paseo_swarm_transitions.started_at",
+            "paseo_swarm_transitions.to_authority",
+            "paseo_switch_manifest.outcome_unknown",
         ];
 
         /// The driver is told to create the approved member that has no session yet.
@@ -14691,14 +14741,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         const SWITCHES: &[&str] = &[
             "deliveries",
             "grants",
-            "handback_items",
-            "handbacks",
+            "paseo_handback_items",
+            "paseo_handbacks",
             "paseo_swarms",
             "sessions",
             "swarm_authority",
-            "swarm_transitions",
-            "switch_manifest",
-            "switch_settlements",
+            "paseo_swarm_transitions",
+            "paseo_switch_manifest",
+            "paseo_switch_settlements",
         ];
 
         /// The start refuses, or it marks the Swarm, or nobody can do anything that they could
@@ -14915,22 +14965,25 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             };
             let other = turned(&t);
             let handbacks: Vec<String> = db
-                .prepare("SELECT handback_id FROM handbacks")
+                .prepare("SELECT handback_id FROM paseo_handbacks")
                 .unwrap()
                 .query_map([], |r| r.get(0))
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
-            let back = "(SELECT handback_id FROM handbacks)";
+            let back = "(SELECT handback_id FROM paseo_handbacks)";
             for (table, whose) in [
-                ("swarm_transitions", "operation_id = 'op-begin'".to_owned()),
-                ("switch_manifest", format!("transition_id = '{t}'")),
-                ("switch_settlements", format!("transition_id = '{t}'")),
+                (
+                    "paseo_swarm_transitions",
+                    "operation_id = 'op-begin'".to_owned(),
+                ),
+                ("paseo_switch_manifest", format!("transition_id = '{t}'")),
+                ("paseo_switch_settlements", format!("transition_id = '{t}'")),
                 ("operations", "operation_id = 'op-begin'".to_owned()),
                 ("swarm_authority", format!("swarm_id = '{BAD}'")),
                 ("paseo_swarms", format!("swarm_id = '{BAD}'")),
-                ("handback_items", format!("handback_id IN {back}")),
-                ("handbacks", "1".to_owned()),
+                ("paseo_handback_items", format!("handback_id IN {back}")),
+                ("paseo_handbacks", "1".to_owned()),
             ] {
                 let columns: Vec<(String, String)> = db
                     .prepare("SELECT name, type FROM pragma_table_info(?1)")
@@ -14976,7 +15029,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             for id in handbacks {
                 let id = turned(&id);
                 let part = |part: &str| -> Vec<Vec<u8>> {
-                    let sql = "SELECT canonical FROM handback_items
+                    let sql = "SELECT canonical FROM paseo_handback_items
                                WHERE handback_id = ?1 AND part = ?2 ORDER BY seq";
                     let mut items = db.prepare(sql).unwrap();
                     let items = items.query_map([id.as_str(), part], |r| r.get(0)).unwrap();
@@ -14990,7 +15043,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     intents.iter().map(Vec::as_slice),
                     part("deliveries").iter().map(Vec::as_slice),
                 );
-                let sql = "UPDATE handbacks SET digest = ?2 WHERE handback_id = ?1";
+                let sql = "UPDATE paseo_handbacks SET digest = ?2 WHERE handback_id = ?1";
                 assert_eq!(db.execute(sql, [id.as_str(), digest.as_str()]).unwrap(), 1);
             }
             h
@@ -15137,17 +15190,17 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     format!("swarm = '{GOOD}'")
                 } else if has("window_id") {
                     format!(
-                        "window_id IN (SELECT window_id FROM shadow_windows
+                        "window_id IN (SELECT window_id FROM paseo_shadow_windows
                              WHERE swarm_id = '{GOOD}')"
                     )
                 } else if has("transition_id") {
                     format!(
-                        "transition_id IN (SELECT transition_id FROM swarm_transitions
+                        "transition_id IN (SELECT transition_id FROM paseo_swarm_transitions
                              WHERE swarm_id = '{GOOD}')"
                     )
                 } else if has("handback_id") {
                     format!(
-                        "handback_id IN (SELECT handback_id FROM handbacks
+                        "handback_id IN (SELECT handback_id FROM paseo_handbacks
                              WHERE swarm_id = '{GOOD}')"
                     )
                 } else if table == "operations" {
@@ -15234,7 +15287,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         (first("intents", "state = 'failed'"), false),
                         (first("sessions", "end_reason = 'exited'"), false),
                         (first("lineage", "state = 'active'"), false),
-                        (first("shadow_windows", "closed_at = NULL"), false),
+                        (first("paseo_shadow_windows", "closed_at = NULL"), false),
                     ],
                 ),
                 2 => (
@@ -15255,14 +15308,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     draining,
                     vec![
                         (
-                            "DELETE FROM switch_manifest WHERE kind = 'intent' AND transition_id IN
-                             (SELECT transition_id FROM swarm_transitions WHERE swarm_id = $BAD)"
+                            "DELETE FROM paseo_switch_manifest WHERE kind = 'intent' AND transition_id IN
+                             (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = $BAD)"
                                 .to_owned(),
                             true,
                         ),
                         (
                             format!(
-                                "UPDATE swarm_transitions SET drain_deadline = started_at {BEGUN}"
+                                "UPDATE paseo_swarm_transitions SET drain_deadline = started_at {BEGUN}"
                             ),
                             false,
                         ),
@@ -15272,16 +15325,16 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     returned,
                     vec![
                         (
-                            "UPDATE handback_items SET canonical =
+                            "UPDATE paseo_handback_items SET canonical =
                                  CAST(replace(CAST(canonical AS TEXT), '\"alice\"', '\"bobby\"')
                                      AS BLOB)
                              WHERE part = 'deliveries' AND handback_id IN
-                                 (SELECT handback_id FROM handbacks WHERE swarm_id = $BAD)"
+                                 (SELECT handback_id FROM paseo_handbacks WHERE swarm_id = $BAD)"
                                 .to_owned(),
                             false,
                         ),
                         (
-                            format!("UPDATE swarm_transitions SET committed_at = NULL {BEGUN}"),
+                            format!("UPDATE paseo_swarm_transitions SET committed_at = NULL {BEGUN}"),
                             false,
                         ),
                     ],
@@ -15457,7 +15510,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "from_authority = to_authority",
             ] {
                 let sql = format!(
-                    "UPDATE swarm_transitions SET {set}
+                    "UPDATE paseo_swarm_transitions SET {set}
                      WHERE swarm_id = $BAD AND phase = 'draining_out'"
                 );
                 found(draining, &sql);
@@ -15474,12 +15527,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut h = draining();
             let t: String = raw(&h)
                 .query_row(
-                    "SELECT transition_id FROM swarm_transitions WHERE phase = 'draining_out'",
+                    "SELECT transition_id FROM paseo_swarm_transitions WHERE phase = 'draining_out'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            let sql = "UPDATE swarm_transitions SET closed_at = started_at
+            let sql = "UPDATE paseo_swarm_transitions SET closed_at = started_at
                 WHERE phase = 'draining_out'";
             assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
             h.clock.advance(HOUR);
@@ -15745,8 +15798,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 starts(h, "the clock was set back")
             };
             let times = |h: &H| -> (i64, i64) {
-                let sql = "SELECT (SELECT max(committed_at) FROM swarm_transitions),
-                     (SELECT created_at FROM handbacks WHERE transition_id IS NULL)";
+                let sql = "SELECT (SELECT max(committed_at) FROM paseo_swarm_transitions),
+                     (SELECT created_at FROM paseo_handbacks WHERE transition_id IS NULL)";
                 raw(h)
                     .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap()
@@ -16197,20 +16250,24 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             // An approval counts only for the kernel it was given to: none is in force now.
             ("operator_grants", "grant_id"),
             // What a comparison measured; nobody gets a right from it.
-            ("shadow_aggregates", "code"),
-            ("shadow_attempts", "attempt_id"),
-            ("shadow_captures", "run_id"),
-            ("shadow_gaps", "gap_id"),
-            ("shadow_lineage", "key"),
-            ("shadow_observations", "observation_id"),
+            ("paseo_shadow_aggregates", "code"),
+            ("paseo_shadow_attempts", "attempt_id"),
+            ("paseo_shadow_captures", "run_id"),
+            ("paseo_shadow_gaps", "gap_id"),
+            ("paseo_shadow_lineage", "key"),
+            ("paseo_shadow_observations", "observation_id"),
             // Any text.
             ("swarms", "locator"),
             // Read while the switch is open: at the start, or when it is committed.
-            ("switch_manifest", "item_ref"),
-            ("switch_settlements", "item_ref"),
+            ("paseo_switch_manifest", "item_ref"),
+            ("paseo_switch_settlements", "item_ref"),
         ];
         /// Tables without a row in any world.
-        const NO_ROWS: [&str; 3] = ["shadow_aliases", "shadow_proposals", "shadow_scope_changes"];
+        const NO_ROWS: [&str; 3] = [
+            "paseo_shadow_aliases",
+            "paseo_shadow_proposals",
+            "paseo_shadow_scope_changes",
+        ];
 
         /// A row whose key cannot be read is found by no request: it looks like a row that does
         /// not exist. So the start has to find it, unless this file says why not. A new table
@@ -16394,10 +16451,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         #[test]
         fn rows_without_the_row_that_names_their_swarm_refuse_the_start() {
             for (begin, parent) in [
-                (WORLDS[5].1, "shadow_windows"),
-                (WORLDS[1].1, "swarm_transitions"),
-                (WORLDS[2].1, "swarm_transitions"),
-                (WORLDS[3].1, "handbacks"),
+                (WORLDS[5].1, "paseo_shadow_windows"),
+                (WORLDS[1].1, "paseo_swarm_transitions"),
+                (WORLDS[2].1, "paseo_swarm_transitions"),
+                (WORLDS[3].1, "paseo_handbacks"),
                 (WORLDS[0].1, "swarms"),
             ] {
                 let h = sound(begin);
@@ -16672,9 +16729,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 (0, "lineage", "swarm_id", "state = 'x'"),
                 (0, "intents", "swarm_id", "state = 'x'"),
                 (0, "proposals", "swarm_id", "state = 'x'"),
-                (1, "swarm_transitions", "swarm_id", "phase = 'x'"),
-                (5, "shadow_observations", "", "stage = 'x'"),
-                (5, "shadow_observations", "", "operation = 'x'"),
+                (1, "paseo_swarm_transitions", "swarm_id", "phase = 'x'"),
+                (5, "paseo_shadow_observations", "", "stage = 'x'"),
+                (5, "paseo_shadow_observations", "", "operation = 'x'"),
                 (0, "credentials", "swarm_id", "state = 'x'"),
                 (0, "credentials", "swarm_id", &long),
                 (0, "credentials", "swarm_id", &nowhere),
@@ -16687,7 +16744,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             for (world, table, key, set) in cells {
                 let h = sound(WORLDS[world].1);
                 let whose = if key.is_empty() {
-                    "window_id IN (SELECT window_id FROM shadow_windows WHERE swarm_id = ?)"
+                    "window_id IN (SELECT window_id FROM paseo_shadow_windows WHERE swarm_id = ?)"
                         .replace('?', &format!("'{BAD}'"))
                 } else {
                     format!("{key} = '{BAD}'")
@@ -17060,11 +17117,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     continue;
                 };
                 let of = match *key {
-                    "window_id" => "SELECT window_id FROM shadow_windows WHERE swarm_id = ?1",
+                    "window_id" => "SELECT window_id FROM paseo_shadow_windows WHERE swarm_id = ?1",
                     "transition_id" => {
-                        "SELECT transition_id FROM swarm_transitions WHERE swarm_id = ?1"
+                        "SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = ?1"
                     }
-                    "handback_id" => "SELECT handback_id FROM handbacks WHERE swarm_id = ?1",
+                    "handback_id" => "SELECT handback_id FROM paseo_handbacks WHERE swarm_id = ?1",
                     _ => "SELECT ?1",
                 };
                 let sql = format!("SELECT 1 FROM {name} WHERE {key} IN ({of})");
@@ -17139,10 +17196,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "deliveries.swarm",
             "grants.principal",
             "grants.swarm_id",
-            "handback_items.handback_id",
-            "handback_items.part",
-            "handback_items.seq",
-            "handbacks.swarm_id",
+            "paseo_handback_items.handback_id",
+            "paseo_handback_items.part",
+            "paseo_handback_items.seq",
+            "paseo_handbacks.swarm_id",
             "intents.swarm_id",
             "lineage.member_id",
             "lineage.swarm_id",
@@ -17157,26 +17214,26 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "sessions.replaced_at",
             "sessions.session_id",
             "sessions.swarm_id",
-            "shadow_aggregates.window_id",
-            "shadow_captures.window_id",
-            "shadow_gaps.window_id",
-            "shadow_observations.window_id",
-            "shadow_windows.swarm_id",
-            "shadow_windows.window_id",
+            "paseo_shadow_aggregates.window_id",
+            "paseo_shadow_captures.window_id",
+            "paseo_shadow_gaps.window_id",
+            "paseo_shadow_observations.window_id",
+            "paseo_shadow_windows.swarm_id",
+            "paseo_shadow_windows.window_id",
             "swarm_authority.swarm_id",
-            "swarm_transitions.swarm_id",
+            "paseo_swarm_transitions.swarm_id",
             "swarms.swarm_id",
         ];
 
         /// A word or number that selects or orders rows: no search while the kernel runs, the start finds it.
         const HIDDEN: [&str; 7] = [
             "deliveries.state",
-            "shadow_observations.kind",
-            "shadow_observations.seq",
-            "swarm_transitions.mode_revision",
-            "swarm_transitions.phase",
-            "switch_manifest.item_ref",
-            "switch_manifest.transition_id",
+            "paseo_shadow_observations.kind",
+            "paseo_shadow_observations.seq",
+            "paseo_swarm_transitions.mode_revision",
+            "paseo_swarm_transitions.phase",
+            "paseo_switch_manifest.item_ref",
+            "paseo_switch_manifest.transition_id",
         ];
 
         /// Free text, a name or a number for which the written value is a sound one too.
@@ -17192,15 +17249,15 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "proposals.parent_member_id",
             "proposals.provider",
             "proposals.replay_key",
-            "shadow_aggregates.code",
-            "shadow_captures.run_id",
-            "shadow_gaps.reason",
-            "shadow_windows.close_operation",
-            "shadow_windows.comparator_version",
-            "shadow_windows.discard_operation",
-            "shadow_windows.open_operation",
-            "swarm_transitions.auth_method",
-            "swarm_transitions.operation_id",
+            "paseo_shadow_aggregates.code",
+            "paseo_shadow_captures.run_id",
+            "paseo_shadow_gaps.reason",
+            "paseo_shadow_windows.close_operation",
+            "paseo_shadow_windows.comparator_version",
+            "paseo_shadow_windows.discard_operation",
+            "paseo_shadow_windows.open_operation",
+            "paseo_swarm_transitions.auth_method",
+            "paseo_swarm_transitions.operation_id",
             "swarms.team_id",
         ];
 
@@ -17218,7 +17275,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let column = format!("{}.{}", words[1], words[3]);
             let is = |list: &[&str]| list.contains(&column.as_str());
             // Kernels before schema 9 did not store how a switch was approved.
-            let null = words[5] == "NULL" && column != "swarm_transitions.auth_method";
+            let null = words[5] == "NULL" && column != "paseo_swarm_transitions.auth_method";
             let named = seen.notes.iter().filter(|n| n.contains(BAD)).count();
             // One line for each mark, whoever asked and whatever the answer is.
             if seen.raw.contains("\"internal\"")
@@ -17459,8 +17516,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "stage = 'x' WHERE counter = 'mismatch'",
             ] {
                 let sql = format!(
-                    "UPDATE shadow_aggregates SET {set} AND rowid IN (SELECT a.rowid
-                         FROM shadow_aggregates AS a JOIN shadow_windows AS w USING (window_id)
+                    "UPDATE paseo_shadow_aggregates SET {set} AND rowid IN (SELECT a.rowid
+                         FROM paseo_shadow_aggregates AS a JOIN paseo_shadow_windows AS w USING (window_id)
                          WHERE w.swarm_id = ?1)"
                 );
                 let broken = || {
@@ -17678,8 +17735,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     ),
                 ),
                 _ => {
-                    let sql =
-                        "SELECT transition_id FROM swarm_transitions WHERE phase = 'draining_out'";
+                    let sql = "SELECT transition_id FROM paseo_swarm_transitions WHERE phase = 'draining_out'";
                     let t: String = raw(h).query_row(sql, [], |r| r.get(0)).unwrap();
                     let mut p = json!({"operation_id": "op", "transition_id": t});
                     if write.ends_with("abort") {
@@ -18887,13 +18943,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             for (begin, sql) in [
                 (
                     compared as fn() -> H,
-                    "UPDATE shadow_observations SET seq = -1 WHERE rowid = (SELECT o.rowid
-                         FROM shadow_observations AS o JOIN shadow_windows USING (window_id)
+                    "UPDATE paseo_shadow_observations SET seq = -1 WHERE rowid = (SELECT o.rowid
+                         FROM paseo_shadow_observations AS o JOIN paseo_shadow_windows USING (window_id)
                          WHERE swarm_id = ?1 LIMIT 1)",
                 ),
                 (
                     returned,
-                    "UPDATE swarm_transitions SET mode_revision = -1
+                    "UPDATE paseo_swarm_transitions SET mode_revision = -1
                      WHERE swarm_id = ?1 AND begin_params IS NOT NULL",
                 ),
                 (
@@ -18912,7 +18968,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 ),
                 (
                     draining,
-                    "UPDATE swarm_transitions SET begin_policy_digest = NULL
+                    "UPDATE paseo_swarm_transitions SET begin_policy_digest = NULL
                      WHERE swarm_id = ?1 AND phase = 'draining_out'",
                 ),
             ] {
@@ -20592,7 +20648,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             assert!(raw(&h).execute(open, []).unwrap() > 0);
             let ended = raw(&h).execute(
                 "UPDATE lineage SET state = 'terminated', terminated_reason = 'removed',
-                     terminated_at = (SELECT max(committed_at) + 1 FROM swarm_transitions),
+                     terminated_at = (SELECT max(committed_at) + 1 FROM paseo_swarm_transitions),
                      terminated_by = 'x'
                  WHERE swarm_id = ?1 AND member_id = 'gen' AND state = 'active'",
                 [BAD],
