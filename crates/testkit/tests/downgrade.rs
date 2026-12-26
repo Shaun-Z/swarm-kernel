@@ -129,10 +129,10 @@ mod tests {
             .unwrap()
             .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
         f["lineage"] = json!([
-            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "depth": 1,
+            {"member_id": "kid", "parent_member_id": "lead", "pool": "codex", "depth": 1,
                 "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
-            {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex", "depth": 2,
+            {"member_id": "grandkid", "parent_member_id": "kid", "pool": "codex", "depth": 2,
                 "state": "admitted", "grants": [{"capability": "team.message", "scope": "*"}]}
         ]);
         f["intents"] = json!([
@@ -143,9 +143,9 @@ mod tests {
         ]);
         f["proposals"] = json!([
             {"proposal_id": PROP, "parent_member_id": "kid", "member_id": "p1",
-                "provider": "claude", "grants": [], "depth": 2,
+                "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                "replay_key": "rk-p1", "reasons": ["provider"], "state": "pending",
+                "replay_key": "rk-p1", "reasons": ["pool"], "state": "pending",
                 "created_at_ms": NOW}
         ]);
         f
@@ -184,7 +184,7 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
@@ -239,7 +239,7 @@ mod tests {
                 commit("early", "op-c0"),
                 driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
                     "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "late",
-                    "provider": "codex", "grants": [], "request_digest": d("aa"),
+                    "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": d("aa"),
                     "launch_digest": d("bb"), "prompt_digest": d("cc"),
                     "replay_key": "rk-late", "operation_id": "op-spawn"})),
                 tick_past_deadline(),
@@ -595,7 +595,7 @@ mod tests {
                 "member.spawn",
                 json!({"swarm_id": SWARM,
                 "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
-                "provider": "codex", "grants": grants(entries), "request_digest": d("aa"),
+                "binding_kind": "paseo", "pool": "codex", "grants": grants(entries), "request_digest": d("aa"),
                 "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{member}"), "operation_id": format!("op-{member}")}),
             )
@@ -722,7 +722,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"member_id": "gone",
-                "parent_member_id": "lead", "provider": "codex", "state": "terminated",
+                "parent_member_id": "lead", "pool": "codex", "state": "terminated",
                 "grants": grants(80)}));
             if let Some(state) = reference {
                 f["intents"].as_array_mut().unwrap().push(json!({
@@ -761,7 +761,7 @@ mod tests {
         let mut f = fixture();
         f["config"] = json!({"max_frame": 16_384});
         let member = |id: &str| {
-            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+            json!({"member_id": id, "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "grants": grants(77)})
         };
         f["lineage"] = json!([member("k1"), member("k2"), member("k3")]);
@@ -915,7 +915,7 @@ mod tests {
                 step("list", "operator", "intent.list",
                     json!({"swarm_id": SWARM, "member_id": "kid", "state": "pending"})),
                 driver("bind", "session.bind", json!({"swarm_id": SWARM, "member_id": "lead",
-                    "binding": {"kind": "paseo", "agent_id": "agent-lead"},
+                    "binding": {"kind": "paseo", "handle": "agent-lead"},
                     "operation_id": "op-bind",
                     "use_results": {"intent_id": "list.intents.0.intent_id"}}))
             ]}),
@@ -1024,7 +1024,7 @@ mod tests {
         for i in 0..256 {
             let member = format!("g{i:03}");
             lineage.push(json!({"member_id": member, "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
+                "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
             f["sessions"]
                 .as_array_mut()
                 .unwrap()
@@ -1155,7 +1155,7 @@ mod tests {
                 "member.spawn",
                 json!({"swarm_id": SWARM,
                 "parent": {"session_id": LEAD, "epoch": 1}, "member_id": m,
-                "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+                "binding_kind": "paseo", "pool": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{m}"), "operation_id": format!("op-s{i}")}),
             ));
@@ -1174,7 +1174,7 @@ mod tests {
                 &format!("bind{i}"),
                 "session.bind",
                 json!({"swarm_id": SWARM,
-                "member_id": m, "binding": {"kind": "paseo", "agent_id": format!("agent-{m}")},
+                "member_id": m, "binding": {"kind": "paseo", "handle": format!("agent-{m}")},
                 "operation_id": format!("op-bind{i}"),
                 "use_results": {"intent_id": format!("s{i}.intent_id")}}),
             ));
@@ -1237,12 +1237,12 @@ mod tests {
             for i in 0..256 {
                 lineage.push(
                     json!({"member_id": format!("l{i:03}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}),
+                    "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}),
                 );
             }
             for g in 1..=open {
                 lineage.push(json!({"member_id": "old", "generation": g,
-                    "parent_member_id": "lead", "provider": "codex", "depth": 1,
+                    "parent_member_id": "lead", "pool": "codex", "depth": 1,
                     "state": "terminated", "terminated_reason": "terminated"}));
                 intents.push(if g <= 1_024 {
                     json!({"intent_id": iid(g), "kind": "cleanup", "member_id": "old",
@@ -1433,12 +1433,12 @@ mod tests {
         for i in 0..49_000u32 {
             lineage.push(
                 json!({"member_id": format!("x{i}"), "parent_member_id": "lead",
-                "provider": "codex", "state": "terminated"}),
+                "pool": "codex", "state": "terminated"}),
             );
         }
         for g in 1..=1_000u32 {
             lineage.push(json!({"member_id": "ghost", "generation": g,
-                "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+                "parent_member_id": "lead", "pool": "codex", "state": "terminated"}));
         }
         let sessions = f["sessions"].as_array_mut().unwrap();
         for i in 0..1_000u32 {
@@ -1452,16 +1452,16 @@ mod tests {
         for i in 0..300u32 {
             proposals.push(
                 json!({"proposal_id": rid("prop_", i), "parent_member_id": "kid",
-                "member_id": format!("p{i}"), "provider": "claude", "grants": [], "depth": 2,
+                "member_id": format!("p{i}"), "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                "replay_key": format!("rk-old-p{i}"), "reasons": ["provider"],
+                "replay_key": format!("rk-old-p{i}"), "reasons": ["pool"],
                 "state": "rejected", "created_at_ms": NOW - 1_000}),
             );
         }
         let spawn = |name: &str, member: &str| {
             let p = json!({"swarm_id": SWARM,
                 "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
-                "provider": "codex", "grants": [], "request_digest": d("aa"),
+                "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": d("aa"),
                 "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{member}"), "operation_id": format!("op-{name}")});
             driver(name, "member.spawn", p)
@@ -1537,7 +1537,7 @@ mod tests {
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"member_id": format!("old{i}"),
-                    "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+                    "parent_member_id": "lead", "pool": "codex", "state": "terminated"}));
                 f["sessions"].as_array_mut().unwrap().push(json!({
                     "session_id": rid("sess_", i), "member_id": format!("old{i}"),
                     "driver_id": DRV, "epoch": 1}));
@@ -1774,7 +1774,7 @@ mod tests {
             let pad = "x".repeat(i % 7);
             lineage.push(
                 json!({"member_id": format!("k{i}{pad}"), "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "admitted"}),
+                "pool": "codex", "depth": 1, "state": "admitted"}),
             );
             let mut intent = exempt(i, "gone", i);
             intent["replay_key"] = json!(format!("rk-ex-{i}{pad}"));
@@ -1786,7 +1786,7 @@ mod tests {
         for i in 0..3 {
             lineage.push(
                 json!({"member_id": format!("z{i}"), "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "admitted", "grants": grants(77)}),
+                "pool": "codex", "depth": 1, "state": "admitted", "grants": grants(77)}),
             );
         }
         f["lineage"] = json!(lineage);
@@ -1849,13 +1849,13 @@ mod tests {
     fn default_frame<S: FixtureStore>() {
         const FRAME: usize = 1_048_576;
         let mut wide = grants(76);
-        wide[0]["scope"][0] = json!("0".repeat(158));
+        wide[0]["scope"][0] = json!("0".repeat(162));
         let mut f = fixture();
         f["lineage"] = json!(
             (0..150)
                 .map(
                     |i| json!({"member_id": format!("k{i:03}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                    "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                 )
                 .collect::<Vec<_>>()
         );
@@ -1962,7 +1962,7 @@ mod tests {
                 {"name": "deadline", "tick": true, "advance_ms": wait},
                 step("reattach", "driver_a", "driver.attach",
                     json!({"swarm_id": SWARM, "worker_generation": 2,
-                        "expected_mode_revision": 2, "operation_id": "op-attach-2"}))
+                        "binding_kinds": ["paseo"], "operation_id": "op-attach-2"}))
             ]}),
             json!({
                 "step_expectations": [

@@ -748,11 +748,11 @@ mod tests {
 
         // The new driver attaches. It is offered the old reset, but no message for a
         // session of the revoked driver, and it cannot speak for one.
-        let attach = |n: u64, mode: u64| {
-            json!({"swarm_id": SWARM, "worker_generation": n, "expected_mode_revision": mode,
+        let attach = |n: u64| {
+            json!({"swarm_id": SWARM, "worker_generation": n, "binding_kinds": ["paseo"],
                 "operation_id": format!("attach-{n}")})
         };
-        k.ask(&driver, "driver.attach", &attach(1, 1)).unwrap();
+        k.ask(&driver, "driver.attach", &attach(1)).unwrap();
         let idle = json!({"sessions": [{"session": {"session_id": ALICE, "epoch": 1},
             "state": "idle"}]});
         let ignored = k.ask(&driver, "driver.occupancy", &idle).unwrap();
@@ -831,7 +831,7 @@ mod tests {
         let back = k.ask(&operator, "paseo.swarm.mode.begin", &back).unwrap();
         let bound_to = |member: &str, handle: &str| {
             json!({"member_id": member, "driver_id": drv.to_string(),
-                "binding": {"kind": "paseo", "agent_id": handle}})
+                "binding": {"kind": "paseo", "handle": handle}})
         };
         // One `(kind, handle)` per Driver (SPEC §15.4 `binding_in_use`, §15.12): a
         // commit that binds two members to one handle is refused before any effect.
@@ -853,7 +853,7 @@ mod tests {
         assert!(kernel.get("last_handback").is_none(), "{kernel}");
 
         // Messages flow again, at the next epoch of each member.
-        k.ask(&driver, "driver.attach", &attach(2, 3)).unwrap();
+        k.ask(&driver, "driver.attach", &attach(2)).unwrap();
         let lead = k.h.session_of("lead").unwrap();
         assert_eq!(lead["epoch"], 2);
         k.ask(&driver, "message.send", &send(&lead, "k2")).unwrap();
@@ -1064,7 +1064,7 @@ mod tests {
                 let p = json!({"transition_id": begun["transition_id"],
                     "operation_id": format!("commit-{swarm}"),
                     "bindings": [{"member_id": "lead", "driver_id": DRV,
-                        "binding": {"kind": "paseo", "agent_id": format!("agent-{swarm}")}}]});
+                        "binding": {"kind": "paseo", "handle": format!("agent-{swarm}")}}]});
                 let r = k.ask(&caller, "paseo.swarm.mode.commit", &p);
                 if *swarm == SOUND {
                     assert_eq!(r.unwrap()["mode_revision"], 1);

@@ -9,8 +9,8 @@ use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::damage::Of;
 use crate::{
-    AuditCtx, SESSION_COLUMNS, SqliteStore, current_session_of, points, push_audit, readably_ended,
-    session_record, sql_err, uint,
+    AuditCtx, SESSION_COLUMNS, SESSION_WIDTH, SqliteStore, current_session_of, points, push_audit,
+    readably_ended, session_record, sql_err, uint,
 };
 
 /// A row of `sessions` as far as it can be read.
@@ -76,7 +76,7 @@ fn shown(r: &rusqlite::Row<'_>) -> Result<ShownSession, StoreError> {
             .and_then(|v| Epoch::new(v).ok()),
         owner: text(4).and_then(|t| SessionOwner::parse(&t)),
         binding: r.get(5).ok(),
-        suspended: (r.get::<_, i64>(13).ok())
+        suspended: (r.get::<_, i64>(SESSION_WIDTH - 1).ok())
             .and_then(|n| uint(n).ok())
             .map(|n| Some(n).filter(|n| *n > 0)),
         sound,

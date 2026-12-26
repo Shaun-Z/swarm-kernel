@@ -210,16 +210,15 @@ mod tests {
         );
     }
 
-    /// Lead #201: a plan reset without a kind keeps the expected session's kind and so
-    /// goes only to its owner; a plan create without a kind is 0.3 input (`paseo`); a
-    /// create naming a kind goes only to a driver that declared it.
+    /// A plan reset that keeps the kind of the expected session goes only to its owner, and
+    /// a create only to a driver that declared its kind (SPEC §15.8).
     #[test]
-    fn a_plan_entry_without_a_kind_keeps_the_session_kind_or_is_0_3_input() {
+    fn each_plan_entry_goes_to_a_driver_of_its_kind() {
         let plan = commit(
             "op-plan",
             json!([
-                entry("reset", "alice", None),
-                entry("create", "carol", None),
+                entry("reset", "alice", Some("acme.chat")),
+                entry("create", "carol", Some("paseo")),
                 entry("create", "dave", Some("acme.chat"))
             ]),
         );
@@ -251,12 +250,14 @@ mod tests {
         );
     }
 
-    /// A plan entry's `binding_kind` names the kind of a new session: an `archive`
-    /// entry with one, the pull-only `none` and a kind outside the pattern are
+    /// A plan entry's `binding_kind` names the kind of a new session: a `create` or `reset`
+    /// without one, an `archive` with one, the pull-only `none` and a kind outside the pattern are
     /// `invalid_params`, and nothing is issued.
     #[test]
     fn plan_entry_kinds_that_name_no_new_session_are_invalid() {
         let cases = [
+            ("create", entry("create", "carol", None)),
+            ("reset", entry("reset", "alice", None)),
             ("archive", entry("archive", "alice", Some("acme.chat"))),
             ("none", entry("reset", "alice", Some("none"))),
             ("pattern", entry("create", "carol", Some("Acme.Chat"))),

@@ -86,7 +86,7 @@ mod tests {
         json!({
             "policy": policy(),
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
-            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "fast",
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "fast",
                 "grants": [{"capability": "team.message", "scope": ["bob"]}],
                 "state": "active", "admitted_at_ms": NOW}],
             "principals": {
@@ -107,7 +107,7 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
@@ -140,7 +140,7 @@ mod tests {
     fn spawn(name: &str, member: &str, grants: Value) -> Value {
         json!({"name": name, "connection": "w", "caller": "driver_a", "method": "member.spawn",
             "params": {"swarm_id": SWARM, "parent": {"session_id": ALICE, "epoch": 1},
-                "member_id": member, "provider": "fast", "grants": grants,
+                "member_id": member, "binding_kind": "paseo", "pool": "fast", "grants": grants,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{name}"), "operation_id": format!("op-{name}")}})
     }

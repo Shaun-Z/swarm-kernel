@@ -319,11 +319,6 @@ impl<S: Store> Service<S> {
                     m.member_id.0
                 )));
             }
-            // The commit gives every generation a pool. Without one it could only refuse,
-            // with the approval already spent.
-            if m.pool.is_none() {
-                return Err(invalid("an imported member has no pool"));
-            }
         }
         let mut resulting = policy.clone();
         resulting.members.retain(|m| m.parent_member_id.is_none());
@@ -1013,14 +1008,7 @@ impl<S: Store> Service<S> {
                 member_id: id.clone(),
                 generation,
                 parent: parent.0.clone(),
-                // A lineage generation always has a pool: a member without one cannot be
-                // imported.
-                pool: m
-                    .pool
-                    .as_ref()
-                    .ok_or_else(|| invalid("an imported member has no pool"))?
-                    .0
-                    .clone(),
+                pool: m.pool.as_ref().map(|p| p.0.clone()),
                 grants_json: self.decoded(
                     swarm,
                     "policy",

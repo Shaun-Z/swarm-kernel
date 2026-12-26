@@ -1,7 +1,7 @@
 //! The per-Swarm authority record and the Driver attachment rules (SPEC §14.2).
 //!
 //! Pure: the store persists [`AuthorityRecord`]s, the server keeps the single
-//! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
+//! attached connection per Swarm, and [`decide_driver_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
 use crate::ext_paseo::switch::{Placement, Registration, SwitchState, TransitionPhase};
@@ -297,52 +297,6 @@ pub struct Attach {
     pub driver_epoch: u64,
     /// The Swarm's highest accepted `worker_generation` after this attach.
     pub worker_generation: u64,
-    /// The same worker reattached (equal generation) rather than a new one.
-    pub reattach: bool,
-}
-
-/// Why `driver.attach` was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttachRefusal {
-    /// `conflict` with this reason. `StaleWorker` also writes an audit event.
-    Conflict(Reason),
-    /// The epoch cannot advance within the protocol's integer range.
-    Exhausted,
-}
-
-/// The `driver.attach` rules of SPEC §14.2, in check order: a `fencing_in` switch
-/// (`transition_in_progress`), a `native` Swarm (`not_kernel_authority`), the mode
-/// revision (`revision_mismatch`), then the worker generation (`stale_worker` when
-/// lower; equal reattaches; higher supersedes). A `draining_out` switch does not
-/// refuse: the frozen manifest stays with the transition.
-pub fn decide_attach(
-    record: &AuthorityRecord,
-    worker_generation: u64,
-    expected_mode_revision: u64,
-) -> Result<Attach, AttachRefusal> {
-    use AttachRefusal::Conflict;
-    if record.open_phase() == Some(TransitionPhase::FencingIn) {
-        return Err(Conflict(Reason::TransitionInProgress));
-    }
-    if !record.is_kernel() {
-        return Err(Conflict(Reason::NotKernelAuthority));
-    }
-    if record.ext.mode_revision != expected_mode_revision {
-        return Err(Conflict(Reason::RevisionMismatch));
-    }
-    if worker_generation < record.worker_generation {
-        return Err(Conflict(Reason::StaleWorker));
-    }
-    let driver_epoch = record
-        .driver_epoch
-        .checked_add(1)
-        .filter(|e| *e <= MAX_SAFE_INTEGER)
-        .ok_or(AttachRefusal::Exhausted)?;
-    Ok(Attach {
-        driver_epoch,
-        worker_generation,
-        reattach: worker_generation == record.worker_generation,
-    })
 }
 
 /// At most this many attachment records per Swarm, one per driver principal, attached
@@ -402,7 +356,7 @@ pub fn validate_binding_kinds(kinds: &[BindingKind]) -> Result<(), KindsError> {
     Ok(())
 }
 
-/// Why a 0.4 `driver.attach` was refused.
+/// Why `driver.attach` was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverAttachRefusal {
     /// `conflict` with this reason.
@@ -415,7 +369,7 @@ pub enum DriverAttachRefusal {
 }
 
 /// The `driver.attach` rules of SPEC §15.4 for one driver principal, in check order:
-/// the Swarm-level checks of §14.2 (`fencing_in`, `native`, mode revision), the
+/// the Swarm-level checks of §14.2 (`fencing_in`, `native`), the
 /// principal's own worker generation (`stale_worker` when lower; equal reattaches;
 /// higher supersedes), then the attachment limit. `own` is the principal's stored
 /// record, if it ever attached; `records` counts the Swarm's stored attachment
@@ -423,14 +377,12 @@ pub enum DriverAttachRefusal {
 /// new one beyond [`MAX_ATTACHMENTS`] records is `busy`. An attach supersedes only
 /// the same principal's attachment.
 /// The kinds' shape is checked before ([`validate_binding_kinds`]).
-/// `expected_mode_revision` is the 0.3 parameter; the 0.4 attach has none (`None`).
 pub fn decide_driver_attach(
     record: &AuthorityRecord,
     own: Option<&AttachmentRecord>,
     records: usize,
     worker_generation: u64,
     kinds: &[BindingKind],
-    expected_mode_revision: Option<u64>,
 ) -> Result<DriverAttach, DriverAttachRefusal> {
     use DriverAttachRefusal::Conflict;
     if record.open_phase() == Some(TransitionPhase::FencingIn) {
@@ -438,9 +390,6 @@ pub fn decide_driver_attach(
     }
     if !record.is_kernel() {
         return Err(Conflict(Reason::NotKernelAuthority));
-    }
-    if expected_mode_revision.is_some_and(|r| r != record.ext.mode_revision) {
-        return Err(Conflict(Reason::RevisionMismatch));
     }
     if own.is_some_and(|a| worker_generation < a.worker_generation) {
         return Err(Conflict(Reason::StaleWorker));
@@ -460,7 +409,6 @@ pub fn decide_driver_attach(
         swarm: Attach {
             driver_epoch,
             worker_generation: record.worker_generation.max(worker_generation),
-            reattach: own.is_some_and(|a| a.worker_generation == worker_generation),
         },
         attachment: AttachmentRecord {
             attach_epoch: driver_epoch,
@@ -581,7 +529,7 @@ mod tests {
     #[test]
     fn an_attach_has_the_new_number_of_the_swarm() {
         let r = kernel(1, 4, 7);
-        let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"]), Some(1)).unwrap();
+        let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"])).unwrap();
         assert_eq!(a.attachment.attach_epoch, 5);
         assert_eq!(a.attachment.worker_generation, 0);
         assert_eq!(a.attachment.kinds, kinds(&["opencode"]));
@@ -596,16 +544,14 @@ mod tests {
     fn generations_are_per_principal() {
         let r = kernel(1, 4, 9);
         // Another principal's higher generation does not make this one stale.
-        let a =
-            decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"]), Some(1)).unwrap();
+        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"])).unwrap();
         assert!(a.reattach);
         assert_eq!(a.attachment.attach_epoch, 5);
-        let a =
-            decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"]), Some(1)).unwrap();
+        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"])).unwrap();
         assert!(!a.reattach);
         assert_eq!(a.attachment.worker_generation, 5);
         assert_eq!(
-            decide_driver_attach(&r, Some(&own(3, 2)), 0, 1, &kinds(&["paseo"]), Some(1)),
+            decide_driver_attach(&r, Some(&own(3, 2)), 0, 1, &kinds(&["paseo"])),
             Err(DriverAttachRefusal::Conflict(Reason::StaleWorker))
         );
     }
@@ -614,39 +560,25 @@ mod tests {
     fn a_seventeenth_record_is_refused_but_a_reattach_is_not() {
         let r = kernel(1, 4, 0);
         assert_eq!(
-            decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"]), Some(1)),
+            decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"])),
             Err(DriverAttachRefusal::Full)
         );
         // A principal that already has one of the 16 records always fits.
         assert!(
-            decide_driver_attach(
-                &r,
-                Some(&own(1, 0)),
-                MAX_ATTACHMENTS,
-                0,
-                &kinds(&["paseo"]),
-                Some(1)
-            )
-            .is_ok()
+            decide_driver_attach(&r, Some(&own(1, 0)), MAX_ATTACHMENTS, 0, &kinds(&["paseo"]))
+                .is_ok()
         );
     }
 
     #[test]
     fn driver_attach_keeps_the_swarm_level_checks_and_never_wraps() {
         let mut r = kernel(1, 4, 0);
-        assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(2)),
-            Err(DriverAttachRefusal::Conflict(Reason::RevisionMismatch))
-        );
         r.authority = Authority::Native;
         assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(1)),
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"])),
             Err(DriverAttachRefusal::Conflict(Reason::NotKernelAuthority))
         );
-        // The 0.4 attach has no mode revision to compare.
-        assert!(
-            decide_driver_attach(&kernel(1, 4, 0), None, 0, 0, &kinds(&["paseo"]), None).is_ok()
-        );
+        assert!(decide_driver_attach(&kernel(1, 4, 0), None, 0, 0, &kinds(&["paseo"])).is_ok());
         let r = kernel(1, 4, 0);
         assert_eq!(
             decide_driver_attach(
@@ -654,48 +586,14 @@ mod tests {
                 Some(&own(MAX_SAFE_INTEGER, 0)),
                 0,
                 0,
-                &kinds(&["paseo"]),
-                Some(1)
+                &kinds(&["paseo"])
             ),
             Err(DriverAttachRefusal::Exhausted)
         );
         let r = kernel(1, MAX_SAFE_INTEGER, 0);
         assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(1)),
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"])),
             Err(DriverAttachRefusal::Exhausted)
-        );
-    }
-
-    #[test]
-    fn attach_generations() {
-        let r = kernel(1, 4, 7);
-        assert_eq!(
-            decide_attach(&r, 6, 1),
-            Err(AttachRefusal::Conflict(Reason::StaleWorker))
-        );
-        assert_eq!(
-            decide_attach(&r, 7, 1),
-            Ok(Attach {
-                driver_epoch: 5,
-                worker_generation: 7,
-                reattach: true
-            })
-        );
-        assert_eq!(
-            decide_attach(&r, 9, 1),
-            Ok(Attach {
-                driver_epoch: 5,
-                worker_generation: 9,
-                reattach: false
-            })
-        );
-        assert_eq!(
-            decide_attach(&r, 9, 2),
-            Err(AttachRefusal::Conflict(Reason::RevisionMismatch))
-        );
-        assert_eq!(
-            decide_attach(&kernel(1, MAX_SAFE_INTEGER, 0), 0, 1),
-            Err(AttachRefusal::Exhausted)
         );
     }
 
@@ -705,17 +603,17 @@ mod tests {
         native.authority = Authority::Native;
         assert!(native.is_managed_native());
         assert_eq!(
-            decide_attach(&native, 0, 2),
-            Err(AttachRefusal::Conflict(Reason::NotKernelAuthority))
+            decide_driver_attach(&native, None, 0, 0, &kinds(&["paseo"])),
+            Err(DriverAttachRefusal::Conflict(Reason::NotKernelAuthority))
         );
         native.ext.transition = Some(transition(TransitionPhase::FencingIn));
         assert_eq!(
-            decide_attach(&native, 0, 2),
-            Err(AttachRefusal::Conflict(Reason::TransitionInProgress))
+            decide_driver_attach(&native, None, 0, 0, &kinds(&["paseo"])),
+            Err(DriverAttachRefusal::Conflict(Reason::TransitionInProgress))
         );
         let mut draining = kernel(1, 0, 0);
         draining.ext.transition = Some(transition(TransitionPhase::DrainingOut));
-        assert!(decide_attach(&draining, 0, 1).is_ok());
+        assert!(decide_driver_attach(&draining, None, 0, 0, &kinds(&["paseo"])).is_ok());
         assert_eq!(admission(&draining), Err(Reason::TransitionInProgress));
         assert_eq!(admission(&kernel(1, 0, 0)), Ok(()));
     }

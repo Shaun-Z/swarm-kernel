@@ -330,7 +330,9 @@ impl<S: Store> Service<S> {
                 None => match retired.get(&d.recipient) {
                     Some(p) => p.clone(),
                     None => {
-                        let p = self.latest_lineage(&swarm, &d.recipient)?.map(|m| m.pool);
+                        let p = self
+                            .latest_lineage(&swarm, &d.recipient)?
+                            .and_then(|m| m.pool);
                         retired.insert(d.recipient.clone(), p.clone());
                         p
                     }

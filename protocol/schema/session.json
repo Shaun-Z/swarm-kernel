@@ -88,7 +88,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
         "binding": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4"
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
         },
         "operation_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"

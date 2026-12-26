@@ -263,24 +263,29 @@ mod tests {
         );
     }
 
-    /// A generated member without a pool cannot be imported: `begin` says so, and not the
-    /// commit, after the drain.
+    /// A generated member without a pool goes on without one (SPEC §15.6).
     #[test]
-    fn an_import_without_a_pool_is_refused_at_begin() {
+    fn an_import_without_a_pool_has_none_under_the_kernel() {
         let mut f = fixture();
         f["policy"]["members"][2]
             .as_object_mut()
             .unwrap()
             .remove("pool")
             .unwrap();
-        let p = begin_params("op-b", json!(["kid"]), &manifest_of(&manifest()), 2);
+        let items = manifest();
+        let p = begin_params("op-b", json!(["kid"]), &manifest_of(&items), 2);
         grant(&mut f, "operator", &p);
+        let bindings = json!({"bindings": [binding("kid", DRV, "agent-kid")]});
         run(
-            json!({"fixture": f, "steps": [step("b", "operator", "paseo.swarm.mode.begin", p)]}),
-            json!({
-                "step_expectations": [{"name": "b", "error_code": "invalid_params"}],
-                "authority": {SWARM: {"authority": "native", "mode_revision": 0}}
-            }),
+            json!({"fixture": f, "steps": [
+                step("b", "operator", "paseo.swarm.mode.begin", p),
+                settle("s", "op-s", items),
+                commit("c", "op-c", bindings),
+                step("lineage", "operator", "lineage.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({"step_expectations": [
+                {"name": "lineage", "result_fields": {"members.0.member_id": "kid"},
+                    "result_absent": ["members.0.pool"]}]}),
         );
     }
 
@@ -344,7 +349,7 @@ mod tests {
 
     fn binding(member: &str, driver: &str, agent: &str) -> Value {
         json!({"member_id": member, "driver_id": driver,
-            "binding": {"kind": "paseo", "agent_id": agent}})
+            "binding": {"kind": "paseo", "handle": agent}})
     }
 
     /// Commit toward `kernel`: one transaction imports `kid` as lineage generation
@@ -446,9 +451,9 @@ mod tests {
         f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "off",
             "mode_revision": 2, "driver_epoch": 4}});
         f["lineage"] = json!([
-            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "state": "active",
+            {"member_id": "kid", "parent_member_id": "lead", "pool": "codex", "state": "active",
                 "grants": [{"capability": "team.message", "scope": "*"}]},
-            {"member_id": "orphan", "parent_member_id": "lead", "provider": "codex",
+            {"member_id": "orphan", "parent_member_id": "lead", "pool": "codex",
                 "state": "active", "grants": []}
         ]);
         grant(&mut f, "operator", &b);

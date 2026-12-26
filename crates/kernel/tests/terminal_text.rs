@@ -139,7 +139,7 @@ mod tests {
                         "workspace_ref": "w", "team_title": title}}},
                 "sessions": [{"session_id": ALICE, "member_id": "alice", "epoch": 1,
                     "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-                    "binding": {"kind": "paseo", "agent_id": "BINDING"}}]
+                    "binding": {"kind": "paseo", "handle": "BINDING"}}]
             }))
             .unwrap();
             let r = request(

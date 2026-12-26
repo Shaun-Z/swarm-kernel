@@ -48,29 +48,6 @@
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*(\\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"
     },
-    "driver_binding_v0_4": {
-      "x-since": "0.4",
-      "description": "Replaces driver_binding (const kind paseo) in 0.4 (SPEC §15.4).",
-      "type": "object",
-      "properties": {
-        "kind": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
-        },
-        "handle": {
-          "description": "Native session handle; opaque. The only place native IDs may appear (SPEC §2).",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256,
-          "x-maxUtf8Bytes": 256,
-          "pattern": "^[\\x21-\\x7E]+$"
-        }
-      },
-      "required": [
-        "kind",
-        "handle"
-      ],
-      "additionalProperties": false
-    },
     "pool_id": {
       "x-since": "0.4",
       "description": "Operator-defined concurrency pool (SPEC §15.6). Replaces provider; the kernel does not know what a pool stands for.",
@@ -240,19 +217,25 @@
       "additionalProperties": false
     },
     "driver_binding": {
-      "description": "Driver-specific handle for a session. The only place native IDs may appear (SPEC §2).",
+      "description": "A session as its driver names it: the kind of driver and its handle (SPEC §15.4).",
       "type": "object",
       "properties": {
-        "kind": { "const": "paseo" },
-        "agent_id": {
+        "kind": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+        },
+        "handle": {
+          "description": "Native session handle; opaque. The only place native IDs may appear (SPEC §2).",
           "type": "string",
           "minLength": 1,
-          "maxLength": 128,
-          "x-maxUtf8Bytes": 128,
+          "maxLength": 256,
+          "x-maxUtf8Bytes": 256,
           "pattern": "^[\\x21-\\x7E]+$"
         }
       },
-      "required": ["kind", "agent_id"],
+      "required": [
+        "kind",
+        "handle"
+      ],
       "additionalProperties": false
     },
     "delivery_state": {

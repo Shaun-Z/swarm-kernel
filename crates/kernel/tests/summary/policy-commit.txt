@@ -51,7 +51,7 @@ Approve this kernel request?
   closes:         0 pending proposals
   plan entries:   3
     create "new" binding_kind "acme.chat" launch_digest sha256:1111111111111111111111111111111111111111111111111111111111111111 prompt_digest sha256:1212121212121212121212121212121212121212121212121212121212121212 replay_key "rk-1"
-    reset "bob" session sess_0123456789ABCDEFGHJKMNPQRS epoch 7 binding_kind (absent, and the session is not the current one) launch_digest sha256:1313131313131313131313131313131313131313131313131313131313131313 prompt_digest sha256:1414141414141414141414141414141414141414141414141414141414141414 replay_key "rk-2"
+    reset "bob" session sess_0123456789ABCDEFGHJKMNPQRS epoch 7 binding_kind "paseo" launch_digest sha256:1313131313131313131313131313131313131313131313131313131313131313 prompt_digest sha256:1414141414141414141414141414141414141414141414141414141414141414 replay_key "rk-2"
     archive "lead" session sess_0123456789ABCDEFGHJKMNPQRS epoch 1 replay_key "rk-3"
   publication:    digest sha256:1515151515151515151515151515151515151515151515151515151515151515 binding_kind "paseo" replay_key "rk-4"
   workspace:      a new one for project_ref "p-new" binding_kind "paseo" replay_key "rk-5"

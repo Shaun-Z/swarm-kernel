@@ -96,7 +96,7 @@ mod tests {
             member_id: "kid".parse().unwrap(),
             generation: 1,
             parent: "lead".parse().unwrap(),
-            pool: "claude".parse().unwrap(),
+            pool: Some("claude".parse().unwrap()),
             grants_json: Some(b"[]".to_vec()),
             depth: 1,
             state: LineageState::Active,

@@ -216,15 +216,13 @@ mod tests {
         );
         // H1-2 (Lead #168): no two current sessions of a Swarm share (owner, kind,
         // handle). Current: the member's latest epoch, not ended, of a member whose
-        // latest lineage generation (if any) is not terminated. Bindings are stored
-        // in the 0.3 (`agent_id`) or 0.4 (`handle`) shape.
+        // latest lineage generation (if any) is not terminated.
         assert_eq!(
             scalar(
                 "WITH cur AS (
                     SELECT s.swarm_id, s.driver,
                         json_extract(CAST(s.binding AS TEXT), '$.kind') AS kind,
-                        COALESCE(json_extract(CAST(s.binding AS TEXT), '$.handle'),
-                                 json_extract(CAST(s.binding AS TEXT), '$.agent_id')) AS handle
+                        json_extract(CAST(s.binding AS TEXT), '$.handle') AS handle
                     FROM sessions s
                     WHERE s.ended_at IS NULL
                       AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
@@ -576,7 +574,7 @@ mod tests {
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
                 "intent_id": INTENT,
-                "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
+                "binding": {"kind": "paseo", "handle": "a"}, "operation_id": "b1"}),
             )
         }
         match point {
@@ -817,7 +815,6 @@ mod tests {
     fn a_failed_driver_revocation_changes_nothing_and_the_retry_ends_its_sessions() {
         use swarm_kernel_core::authority::AttachmentRecord;
         use swarm_kernel_core::binding::SessionEndReason;
-        use swarm_kernel_core::ids::BindingKind;
         use swarm_kernel_core::traits::{
             AuthorityStore, ControlStore, OutboxStore, PrincipalRef, PrincipalStore,
         };
@@ -843,7 +840,7 @@ mod tests {
             let record = AttachmentRecord {
                 attach_epoch: 1,
                 worker_generation: 1,
-                kinds: vec![BindingKind::paseo()],
+                kinds: vec!["paseo".parse().unwrap()],
             };
             h.service
                 .store_mut()
@@ -1649,7 +1646,7 @@ mod tests {
             "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
              INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
                  VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}', 'open', 0,
-                 CAST('{{\"kind\":\"paseo\",\"agent_id\":\"x\"}}' AS BLOB));
+                 CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));
              INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
                  VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}', 'open', 0,
                  CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));"
@@ -2063,7 +2060,7 @@ mod tests {
         };
         let member = |name: &str, generation: u32, state: &str| {
             json!({"member_id": name, "generation": generation, "parent_member_id": "lead",
-                "provider": "codex", "state": state})
+                "pool": "codex", "state": state})
         };
         let live = member("kid", 1, "active");
         let mut all = vec![live.clone()];

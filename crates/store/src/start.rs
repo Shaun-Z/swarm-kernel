@@ -21,7 +21,7 @@ use swarm_kernel_core::traits::{
     AdmittedOnce, Damage, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
 };
 
-use crate::codec::{MAX_NUMBER, Row, sql_err};
+use crate::codec::{MAX_NUMBER, NO_POOL, Row, sql_err};
 use crate::damage::Of;
 use crate::ext_paseo::start::{
     EXT_BROUGHT, EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
@@ -1042,7 +1042,7 @@ impl SqliteStore {
     }
 
     /// Records the Swarms with a member that an approved proposal admitted, but with
-    /// another parent, provider or list of grants. The approval gave both rows one time.
+    /// another parent, pool or list of grants. The approval gave both rows one time.
     fn members_as_approved(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Admitted = (String, String, i64);
         type Given = (String, String, Option<Vec<u8>>);
@@ -1053,7 +1053,7 @@ impl SqliteStore {
             ))
         };
         let mut approved: BTreeMap<Admitted, Given> = BTreeMap::new();
-        let sql = "SELECT swarm_id, member_id, decided_at, parent_member_id, provider, grants
+        let sql = "SELECT swarm_id, member_id, decided_at, parent_member_id, pool, grants
                    FROM proposals NOT INDEXED WHERE state = 'approved'";
         self.each(sql, |row| {
             // What does not read here was marked by `rows_as_read`.
@@ -1063,7 +1063,7 @@ impl SqliteStore {
         // More than one generation may have been admitted within a millisecond.
         let mut found: BTreeMap<Admitted, bool> = BTreeMap::new();
         let sql = format!(
-            "SELECT swarm_id, member_id, admitted_at, parent_member_id, provider, grants
+            "SELECT swarm_id, member_id, admitted_at, parent_member_id, pool, grants
              FROM lineage NOT INDEXED WHERE {}",
             look.at("lineage")
         );
@@ -1091,7 +1091,7 @@ impl SqliteStore {
     fn members_as_answered(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Member = (String, i64);
         /// Parent, pool, grants as JSON text, depth and the time of the admission.
-        type Facts = (String, String, Option<String>, i64, i64);
+        type Facts = (String, Option<String>, Option<String>, i64, i64);
         let mut swarm_of: BTreeMap<String, String> = BTreeMap::new();
         let sql = "SELECT intent_id, swarm_id FROM intents NOT INDEXED WHERE kind = 'create'";
         self.each(sql, |row| {
@@ -1123,7 +1123,7 @@ impl SqliteStore {
             "member.member_id",
             "member.generation",
             "member.parent_member_id",
-            "member.provider",
+            "member.pool",
             "member.grants",
             "member.depth",
             "member.admitted_at_ms",
@@ -1152,7 +1152,8 @@ impl SqliteStore {
         })?;
         // Grants that do not read are refused by whoever reads them.
         let sql = format!(
-            "SELECT swarm_id, member_id, generation, parent_member_id, provider,
+            "SELECT swarm_id, member_id, generation, parent_member_id,
+                nullif(pool, '{NO_POOL}'),
                 CASE WHEN json_valid(CAST(grants AS TEXT)) THEN json(CAST(grants AS TEXT)) END,
                 depth, admitted_at FROM lineage NOT INDEXED WHERE {}",
             look.at("lineage")
@@ -2713,7 +2714,7 @@ mod tests {
         };
         format!(
             "INSERT INTO proposals VALUES ('prop_2123456789ABCDEFGHJKMNPQRS', '{S}', '{parent}',
-                 '{name}', 'p', CAST('null' AS BLOB), 1, zeroblob(32), zeroblob(32), zeroblob(32),
+                 '{name}', 'p', 'acme.chat', CAST('null' AS BLOB), 1, zeroblob(32), zeroblob(32), zeroblob(32),
                  'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL, '[\"drv_2123456789ABCDEFGHJKMNPQRS\"]');",
             PROPOSAL_LIFETIME_MS
         )

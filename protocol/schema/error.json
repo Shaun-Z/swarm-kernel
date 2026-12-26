@@ -119,7 +119,7 @@
         "reason": { "const": "spawn_refused" },
         "reasons": {
           "type": "array",
-          "items": { "enum": ["disabled", "count", "depth", "provider", "rate"] },
+          "items": { "enum": ["disabled", "count", "depth", "pool", "rate"] },
           "minItems": 1,
           "maxItems": 5,
           "uniqueItems": true

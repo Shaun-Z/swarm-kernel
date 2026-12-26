@@ -88,7 +88,7 @@ mod tests {
             member_id: "kid".parse().expect("member"),
             generation: 1,
             parent: "lead".parse().expect("member"),
-            pool: "claude".parse().expect("pool"),
+            pool: Some("claude".parse().expect("pool")),
             grants_json: Some(b"[]".to_vec()),
             depth: 1,
             state,

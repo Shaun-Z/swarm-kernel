@@ -3,42 +3,6 @@
   "$id": "urn:swarm-kernel:0.1:driver",
   "title": "Swarm Kernel Protocol 0.1 — driver lease cycle (SPEC §7, §8; ADR 034151 §5, ADR 034152 §1)",
   "$defs": {
-    "driver.attach.params_v0_4": {
-      "x-since": "0.4",
-      "description": "One attachment per (Swarm, driver principal); up to 16 per Swarm (SPEC §15.4).",
-      "type": "object",
-      "properties": {
-        "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
-        },
-        "worker_generation": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "binding_kinds": {
-          "description": "none is reserved for pull-only sessions and refused here (SPEC §15.4).",
-          "type": "array",
-          "items": {
-            "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
-            "not": {
-              "const": "none"
-            }
-          },
-          "minItems": 1,
-          "maxItems": 8,
-          "uniqueItems": true
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        }
-      },
-      "required": [
-        "swarm_id",
-        "worker_generation",
-        "binding_kinds",
-        "operation_id"
-      ],
-      "additionalProperties": false
-    },
     "driver.attach.result_v0_4": {
       "x-since": "0.4",
       "type": "object",
@@ -136,7 +100,7 @@
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
             },
             "binding": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4"
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
             }
           },
           "required": [

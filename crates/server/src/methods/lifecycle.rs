@@ -11,15 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
-use swarm_kernel_core::binding::{
-    EffectDomain, SessionEndReason, SessionOwner, kind_from_0_3_input,
-};
+use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, SessionOwner};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::plan::IntentPart;
 use swarm_kernel_core::ids::{
-    DeliveryId, DriverId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId,
-    SwarmId,
+    BindingKind, DeliveryId, DriverId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey,
+    SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -172,7 +170,7 @@ pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, Unrea
         member_id: Str(m.member_id.clone()),
         generation: stored_positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
-        provider: Str(m.pool.clone()),
+        pool: m.pool.clone().map(Str),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),
@@ -187,7 +185,8 @@ pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, Unreadable> {
         proposal_id: Str(p.proposal_id),
         parent_member_id: Str(p.parent.clone()),
         member_id: Str(p.member_id.clone()),
-        provider: Str(p.pool.clone()),
+        pool: p.pool.clone().map(Str),
+        binding_kind: Str(p.binding_kind.clone()),
         grants: grants_wire(&p.grants_json)?,
         depth: p.depth,
         request_digest: Digest::sha256(&p.request_digest),
@@ -408,7 +407,7 @@ impl<S: Store> Service<S> {
         swarm: SwarmId,
         member_id: MemberId,
         parent: MemberId,
-        pool: swarm_kernel_core::ids::PoolId,
+        pool: Option<PoolId>,
         grants_json: Vec<u8>,
         depth: u32,
         now: WallMs,
@@ -455,7 +454,7 @@ impl<S: Store> Service<S> {
         &self,
         m: &LineageMember,
         origin: IntentOrigin,
-        launch: LaunchDigests,
+        (launch, binding_kind): (LaunchDigests, BindingKind),
         placement: Option<PlacementRecord>,
         replay_key: ReplayKey,
         seq: u64,
@@ -479,9 +478,7 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            // A spawned or approved member's kind comes with the 0.4 `member.spawn`
-            // and proposal in H1-7 (Lead #201); until then it is 0.3 input.
-            binding_kind: kind_from_0_3_input(),
+            binding_kind,
             pin: None,
             issued_at: m.admitted_at,
             expires_at: after(m.admitted_at, ADMISSION_DEADLINE_MS),
@@ -499,7 +496,7 @@ impl<S: Store> Service<S> {
         &self,
         swarm: &SwarmId,
         policy: &SpawnPolicy,
-        pool: &PoolId,
+        pool: Option<&PoolId>,
         depth: u32,
         members: &Members,
         now: WallMs,
@@ -521,7 +518,7 @@ impl<S: Store> Service<S> {
                     .map(|at| after(at, rate.window_ms()));
             }
         }
-        let reasons = policy.reasons(Some(pool), depth, members.entries.len(), recent);
+        let reasons = policy.reasons(pool, depth, members.entries.len(), recent);
         Ok((reasons, room_at))
     }
 
@@ -561,8 +558,8 @@ impl<S: Store> Service<S> {
         };
         let request_digest = digest_bytes(&p.request_digest)?;
         let replay_key = p.replay_key.0.clone();
-        // The 0.3 spawn parameter `provider` names the child's pool (SPEC §15.6).
-        let pool = p.provider.0.clone();
+        let pool = p.pool.as_ref().map(|p| p.0.clone());
+        let binding_kind = p.binding_kind.0.clone();
         let asker = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let asker = BTreeSet::from([asker]);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
@@ -573,7 +570,7 @@ impl<S: Store> Service<S> {
             .saturating_add(1);
         let spawn_policy = members.policy.spawn_policy().cloned().unwrap_or_default();
         let (reasons, next_available_at) =
-            self.spawn_reasons(&swarm, &spawn_policy, &pool, depth, &members, now)?;
+            self.spawn_reasons(&swarm, &spawn_policy, pool.as_ref(), depth, &members, now)?;
         // `refuse`: every reason at once, before the hard caps. Nothing but the audit
         // event is stored, so the same `operation_id` is evaluated afresh.
         if !reasons.is_empty() && spawn_policy.out_of_policy == OutOfPolicy::Refuse {
@@ -599,7 +596,7 @@ impl<S: Store> Service<S> {
         if let Some(existing) = pending.iter().find(|x| x.member_id == member_id) {
             if !existing.same_request(
                 &parent,
-                &pool,
+                (pool.as_ref(), &binding_kind),
                 &grants_json,
                 &request_digest,
                 &launch,
@@ -648,7 +645,7 @@ impl<S: Store> Service<S> {
             let intent = self.create_intent(
                 &member,
                 IntentOrigin::Spawn,
-                launch,
+                (launch, binding_kind),
                 record.placement(),
                 replay_key,
                 next_seq(self.store.intent_max_seq(&swarm)?)?,
@@ -689,6 +686,7 @@ impl<S: Store> Service<S> {
                 parent: parent.clone(),
                 member_id: member_id.clone(),
                 pool,
+                binding_kind,
                 grants_json,
                 depth,
                 request_digest,
@@ -845,7 +843,7 @@ impl<S: Store> Service<S> {
         let intent = self.create_intent(
             &member,
             IntentOrigin::Approve,
-            proposal.launch,
+            (proposal.launch, proposal.binding_kind.clone()),
             record.placement(),
             proposal.replay_key.clone(),
             next_seq(self.store.intent_max_seq(&swarm)?)?,
@@ -2136,7 +2134,7 @@ impl<S: Store> Service<S> {
         if !self
             .attachments
             .get(&swarm, &driver)
-            .is_some_and(|a| a.kinds.contains(&p.binding.kind))
+            .is_some_and(|a| a.kinds.contains(&p.binding.kind.0))
         {
             return Err(refused(Reason::BindingKindUndeclared));
         }
@@ -2194,7 +2192,7 @@ impl<S: Store> Service<S> {
                 self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
             })
             // The bind uses the intent's kind, from its pinned domain (SPEC §15.8).
-            && intent_kind(&intent) == p.binding.kind
+            && intent_kind(&intent) == p.binding.kind.0
             && self.may_act_pinned(caller, &intent)
             && pinned;
         if !current {

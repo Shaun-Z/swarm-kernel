@@ -103,10 +103,10 @@ fn kernel(revision: u64) -> Value {
     json!({SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": revision}})
 }
 
-fn attach(name: &str, conn: &str, generation: u64, revision: u64) -> Value {
+fn attach(name: &str, conn: &str, generation: u64) -> Value {
     json!({"name": name, "connection": conn, "caller": "driver_a", "method": "driver.attach",
         "params": {"swarm_id": SWARM, "worker_generation": generation,
-                   "expected_mode_revision": revision, "operation_id": format!("op-{name}")}})
+                   "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")}})
 }
 
 fn transition(phase: &str, from: &str, to: &str) -> Value {
@@ -251,29 +251,32 @@ fn attach_worker_generations_epochs_and_audit() {
     f["principals"]["driver_a"]["capabilities"] = json!(["ack", "lifecycle", "ext.paseo"]);
     run(
         json!({"fixture": f, "steps": [
-            attach("a5", "w1", 5, 1),
-            attach("a4", "w2", 4, 1),
-            attach("again", "w1", 5, 1),
-            attach("a7", "w2", 7, 1),
-            attach("rev", "w3", 9, 2),
+            attach("a5", "w1", 5),
+            attach("a4", "w2", 4),
+            attach("again", "w1", 5),
+            attach("a7", "w2", 7),
+            // A mode revision is no longer part of the attach (SPEC §15.4).
+            {"name": "rev", "connection": "w3", "caller": "driver_a", "method": "driver.attach",
+                "params": {"swarm_id": SWARM, "worker_generation": 9, "binding_kinds": ["paseo"],
+                    "expected_mode_revision": 1, "operation_id": "op-rev"}},
             // Same operation_id, same params: evaluated afresh, never replayed
             // (SPEC §14.2): w2 reattaches, then w1 takes the attachment over.
             {"name": "again_w2", "connection": "w2", "caller": "driver_a", "method": "driver.attach",
-                "params": {"swarm_id": SWARM, "worker_generation": 7, "expected_mode_revision": 1, "operation_id": "op-a7"}},
+                "params": {"swarm_id": SWARM, "worker_generation": 7, "binding_kinds": ["paseo"], "operation_id": "op-a7"}},
             {"name": "same_op_w1", "connection": "w1", "caller": "driver_a", "method": "driver.attach",
-                "params": {"swarm_id": SWARM, "worker_generation": 7, "expected_mode_revision": 1, "operation_id": "op-a7"}},
+                "params": {"swarm_id": SWARM, "worker_generation": 7, "binding_kinds": ["paseo"], "operation_id": "op-a7"}},
             {"name": "lease_w1", "connection": "w1", "caller": "driver_a", "method": "driver.intents",
                 "params": {"swarm_id": SWARM}},
             {"name": "w2_revoked", "connection": "w2", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w2",
+                    "binding": {"kind": "paseo", "handle": "agent-1"}, "operation_id": "b-w2",
                     "intent_id": INTENT}},
             {"name": "w1_bound", "connection": "w1", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w1",
+                    "binding": {"kind": "paseo", "handle": "agent-1"}, "operation_id": "b-w1",
                     "intent_id": INTENT}},
             {"name": "other_params", "connection": "w1", "caller": "driver_a", "method": "driver.attach",
-                "params": {"swarm_id": SWARM, "worker_generation": 8, "expected_mode_revision": 1, "operation_id": "op-a7"}},
+                "params": {"swarm_id": SWARM, "worker_generation": 8, "binding_kinds": ["paseo"], "operation_id": "op-a7"}},
             {"name": "lookup", "caller": "driver_a", "method": "operation.lookup",
                 "params": {"method": "driver.attach", "operation_id": "op-a7"}}
         ]}),
@@ -283,7 +286,7 @@ fn attach_worker_generations_epochs_and_audit() {
                 {"name": "a4", "error_code": "conflict", "error_reason": "stale_worker"},
                 {"name": "again", "result": {"driver_epoch": 2, "mode_revision": 1}},
                 {"name": "a7", "result": {"driver_epoch": 3, "mode_revision": 1}},
-                {"name": "rev", "error_code": "conflict", "error_reason": "revision_mismatch"},
+                {"name": "rev", "error_code": "invalid_params"},
                 {"name": "again_w2", "result": {"driver_epoch": 4, "mode_revision": 1}},
                 {"name": "same_op_w1", "result": {"driver_epoch": 5, "mode_revision": 1}},
                 {"name": "w2_revoked", "error_code": "conflict", "error_reason": "attachment_revoked"},
@@ -301,15 +304,15 @@ fn attach_worker_generations_epochs_and_audit() {
 #[test]
 fn attach_gates_native_managed_and_transitions() {
     let cases = json!([
-        {"name": "native", "fixture": {}, "steps": [attach("a", "w", 1, 0)],
+        {"name": "native", "fixture": {}, "steps": [attach("a", "w", 1)],
          "expected": {"step_expectations": [{"name": "a", "error_code": "conflict", "error_reason": "not_kernel_authority"}]}},
         {"name": "fencing_in", "fixture": {"authority": {SWARM: {"mode_revision": 1, "authority": "native",
             "transition": transition("fencing_in", "native", "kernel")}}},
-         "steps": [attach("a", "w", 1, 1)],
+         "steps": [attach("a", "w", 1)],
          "expected": {"step_expectations": [{"name": "a", "error_code": "conflict", "error_reason": "transition_in_progress"}]}},
         {"name": "draining_out", "fixture": {"authority": {SWARM: {"mode_revision": 1, "authority": "kernel",
             "transition": transition("draining_out", "kernel", "native")}}},
-         "steps": [attach("a", "w", 1, 1),
+         "steps": [attach("a", "w", 1),
                    {"name": "commit", "connection": "w", "caller": "driver_a", "method": "message.send", "params": {
                         "swarm_id": SWARM, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
                         "to": "bob", "thread_id": "t1", "summary": "s", "body": "b", "idempotency_key": "k1"}},
@@ -333,15 +336,15 @@ fn attached_only_methods_and_supersede() {
     let bind = |name: &str, conn: &str| {
         json!({"name": name, "connection": conn, "caller": "driver_a", "method": "session.bind",
             "params": {"swarm_id": SWARM, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": format!("b-{name}"),
+                "binding": {"kind": "paseo", "handle": "agent-1"}, "operation_id": format!("b-{name}"),
                 "intent_id": INTENT}})
     };
     run(
         json!({"fixture": f, "steps": [
             bind("unattached", "w1"),
-            attach("a1", "w1", 1, 1),
+            attach("a1", "w1", 1),
             bind("bound", "w1"),
-            attach("a2", "w2", 2, 1),
+            attach("a2", "w2", 2),
             bind("revoked", "w1"),
             {"name": "list_viewer", "connection": "w1", "caller": "driver_a", "method": "message.list",
                 "params": {"swarm_id": SWARM, "viewer": {"session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": 1}}},
@@ -365,10 +368,10 @@ fn close_and_supersede_lapse_leases_without_revival() {
     run(
         json!({"fixture": f.clone(), "steps": [
             lease("unattached", "w1"),
-            attach("a1", "w1", 1, 1),
+            attach("a1", "w1", 1),
             lease("leased", "w1"),
             {"name": "close", "close": "w1"},
-            attach("a2", "w1", 1, 1),
+            attach("a2", "w1", 1),
             lease("after", "w1")
         ]}),
         json!({
@@ -383,9 +386,9 @@ fn close_and_supersede_lapse_leases_without_revival() {
     // Supersede: a report under the old epoch is `epoch_advanced`.
     run(
         json!({"fixture": f, "steps": [
-            attach("a1", "w1", 1, 1),
+            attach("a1", "w1", 1),
             lease("leased", "w1"),
-            attach("a2", "w2", 2, 1),
+            attach("a2", "w2", 2),
             {"name": "old_report", "connection": "w1", "caller": "driver_a", "method": "driver.report",
                 "params": {"delivery_id": DLV, "lease_epoch": 1, "outcome": {"kind": "handed_off"}}},
             {"name": "new_report", "connection": "w2", "caller": "driver_a", "method": "driver.report",
@@ -410,14 +413,14 @@ fn restart_drops_attachments_and_lapses_their_leases() {
     let f = with(fixture(), "authority", kernel(1));
     run(
         json!({"fixture": f, "steps": [
-            attach("a1", "w1", 3, 1),
+            attach("a1", "w1", 3),
             {"name": "leased", "connection": "w1", "caller": "driver_a", "method": "driver.lease", "params": {}},
             {"name": "restart", "restart": true},
             {"name": "tick", "tick": true},
             {"name": "bind", "connection": "w1", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b1"}},
-            attach("a2", "w1", 3, 1)
+                    "binding": {"kind": "paseo", "handle": "agent-1"}, "operation_id": "b1"}},
+            attach("a2", "w1", 3)
         ]}),
         json!({
             "step_expectations": [
@@ -436,7 +439,7 @@ const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
 fn attach_as(name: &str, conn: &str, caller: &str, generation: u64) -> Value {
     json!({"name": name, "connection": conn, "caller": caller, "method": "driver.attach",
         "params": {"swarm_id": SWARM, "worker_generation": generation,
-                   "expected_mode_revision": 1, "operation_id": format!("op-{name}")}})
+                   "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")}})
 }
 
 /// H1-2 (SPEC §15.4): each driver principal's attachment is stored. Its
@@ -581,7 +584,7 @@ fn managed_native_refuses_driver_work() {
             {"name": "lease", "caller": "driver_a", "method": "driver.lease", "params": {}},
             {"name": "op_read", "method": "message.list", "params": {"swarm_id": SWARM}},
             {"name": "op_policy", "method": "policy.get", "params": {"swarm_id": SWARM}},
-            attach("attach", "w", 1, 2)
+            attach("attach", "w", 1)
         ]}),
         json!({"step_expectations": [
             {"name": "high", "error_code": "conflict", "error_reason": "not_kernel_authority"},
@@ -627,11 +630,11 @@ fn attach_write_faults_leave_no_trace() {
             json!({"fixture": f.clone(), "steps": [
                 {"name": "a", "fail_point": point, "connection": "w", "caller": "driver_a",
                     "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-                    "expected_mode_revision": 1, "operation_id": "op-a"}},
+                    "binding_kinds": ["paseo"], "operation_id": "op-a"}},
                 {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b1"}},
-                attach("retry", "w", 1, 1)
+                        "binding": {"kind": "paseo", "handle": "agent-1"}, "operation_id": "b1"}},
+                attach("retry", "w", 1)
             ]}),
             json!({
                 "step_expectations": [
@@ -680,7 +683,7 @@ fn send_on(name: &str, conn: Option<&str>) -> Value {
 fn a_message_raises_its_events_in_order() {
     run(
         json!({"fixture": with(fixture(), "authority", kernel(1)), "steps": [
-            attach("a", "w", 1, 1),
+            attach("a", "w", 1),
             send_on("kernel", Some("w"))
         ]}),
         json!({"step_expectations": [{"name": "kernel",
@@ -698,7 +701,7 @@ fn delivery_available_is_paced_per_driver() {
     f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
     run(
         json!({"fixture": f, "steps": [
-            attach("a", "w", 1, 1),
+            attach("a", "w", 1),
             send_on("k1", Some("w")),
             send_on("k2", Some("w")),
             {"name": "k3", "advance_ms": 100, "connection": "w", "caller": "driver_a",
@@ -735,7 +738,7 @@ fn only_a_current_idle_occupancy_entry_raises_a_delivery_hint() {
         "method": "driver.lease", "params": {}});
     run(
         json!({"fixture": f.clone(), "steps": [
-            attach("a", "w", 1, 1),
+            attach("a", "w", 1),
             occupancy("stale", 2),
             occupancy("current", 1),
             lease.clone()
@@ -749,7 +752,7 @@ fn only_a_current_idle_occupancy_entry_raises_a_delivery_hint() {
     // Only stale entries: still no hint, and the delivery is leased all the same.
     run(
         json!({"fixture": f, "steps": [
-            attach("a", "w", 1, 1),
+            attach("a", "w", 1),
             occupancy("stale", 2),
             occupancy("stale_again", 7),
             lease

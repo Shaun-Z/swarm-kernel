@@ -205,7 +205,7 @@ mod tests {
         // comes with negotiation (H1-7). Any other kind is `{kind, handle}`.
         assert_eq!(
             *binding_a,
-            json!({"kind": "paseo", "agent_id": "paseo-alice"})
+            json!({"kind": "paseo", "handle": "paseo-alice"})
         );
         assert_eq!(
             *binding_b,

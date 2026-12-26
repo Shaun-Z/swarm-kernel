@@ -116,7 +116,7 @@ mod tests {
                 "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                 "state": "queued", "outcome_unknown": false, "lease_epoch": 0,
                 "lease_open": false, "expires_at_utc_ms": NOW + 1_800_000}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "grants": []}],
             "intents": [{"intent_id": "int_0123456789ABCDEFGHJKMNPQRS", "kind": "create",
                 "member_id": "kid", "generation": 1, "origin": "spawn", "replay_key": "rk",

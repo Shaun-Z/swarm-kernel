@@ -270,45 +270,6 @@
       ],
       "additionalProperties": false
     },
-    "plan_entry_v0_4": {
-      "x-since": "0.4",
-      "description": "Core plan entry in 0.4; publication and workspace are extension fields (SPEC §15.8, §15.12).",
-      "type": "object",
-      "properties": {
-        "action": {
-          "enum": [
-            "create",
-            "reset",
-            "archive"
-          ]
-        },
-        "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-        },
-        "expected_session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
-        },
-        "launch_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "binding_kind": {
-          "description": "create and reset: the kind of the new session (SPEC §15.8).",
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
-        },
-        "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
-        }
-      },
-      "required": [
-        "action",
-        "member_id",
-        "replay_key"
-      ],
-      "additionalProperties": false
-    },
     "registration_v0_4": {
       "x-since": "0.4",
       "description": "swarm.create registration: the natural key (locator, team_id) plus a title and the Project location recorded as data (SPEC §15.5).",
@@ -347,7 +308,7 @@
         "plan": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/plan_entry_v0_4"
+            "$ref": "#/$defs/plan_entry"
           },
           "maxItems": 512
         }
@@ -375,7 +336,7 @@
           "description": "create entries only.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/plan_entry_v0_4"
+            "$ref": "#/$defs/plan_entry"
           },
           "maxItems": 512
         }
@@ -456,7 +417,7 @@
         "plan": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/plan_entry_v0_4"
+            "$ref": "#/$defs/plan_entry"
           },
           "maxItems": 512
         }
@@ -485,7 +446,7 @@
 
     "plan_entry": {
       "x-since": "0.3",
-      "description": "One Apply plan entry (SPEC §14.8). create and reset need both digests; reset and archive need expected_session.",
+      "description": "One Apply plan entry (SPEC §14.8). create and reset need both digests and the binding_kind of the new session, never none (SPEC §15.8); reset and archive need expected_session.",
       "type": "object",
       "properties": {
         "action": { "enum": ["create", "reset", "archive"] },
@@ -493,6 +454,7 @@
         "expected_session": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
         "launch_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
         "prompt_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+        "binding_kind": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind" },
         "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
       },
       "required": ["action", "member_id", "replay_key"],
@@ -500,8 +462,8 @@
       "allOf": [
         {
           "if": { "properties": { "action": { "enum": ["create", "reset"] } } },
-          "then": { "required": ["launch_digest", "prompt_digest"] },
-          "else": { "not": { "anyOf": [{ "required": ["launch_digest"] }, { "required": ["prompt_digest"] }] } }
+          "then": { "required": ["launch_digest", "prompt_digest", "binding_kind"] },
+          "else": { "not": { "anyOf": [{ "required": ["launch_digest"] }, { "required": ["prompt_digest"] }, { "required": ["binding_kind"] }] } }
         },
         {
           "if": { "properties": { "action": { "enum": ["reset", "archive"] } } },

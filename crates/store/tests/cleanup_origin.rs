@@ -117,7 +117,7 @@ mod tests {
                 if turn == "first" {
                     let p = json!({"swarm_id": SWARM, "member_id": "bob",
                         "intent_id": i["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": "new"}});
+                        "binding": {"kind": "paseo", "handle": "new"}});
                     session = call(&mut w, "driver", "session.bind", p)["session"].clone();
                 } else {
                     let p = json!({"intent_id": i["intent_id"],

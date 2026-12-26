@@ -518,7 +518,7 @@ mod tests {
                 .iter()
                 .map(|m| {
                     json!({"member_id": m, "driver_id": driver,
-                        "binding": {"kind": "paseo", "agent_id": m}})
+                        "binding": {"kind": "paseo", "handle": m}})
                 })
                 .collect();
             let p =
@@ -629,7 +629,7 @@ mod tests {
         /// Params that spawn `member`: in pool `p2` at once, in `p1` after an approval.
         fn kid(&mut self, member: &str, pool: &str, key: &str) -> Value {
             json!({"swarm_id": SWARM, "parent": self.session("lead"),
-                "member_id": member, "provider": pool, "grants": [],
+                "member_id": member, "binding_kind": "paseo", "pool": pool, "grants": [],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": key, "operation_id": self.op_id()})
         }
@@ -757,7 +757,7 @@ mod tests {
         }
         let create = w.done("driver", "driver.intents", &swarm)["intents"][0].clone();
         let bind = json!({"swarm_id": ON, "member_id": "kid", "operation_id": w.op_id(),
-            "intent_id": create["intent_id"], "binding": {"kind": "paseo", "agent_id": "kid"}});
+            "intent_id": create["intent_id"], "binding": {"kind": "paseo", "handle": "kid"}});
         w.done("driver", "session.bind", &bind);
         let p = json!({"intent_id": create["intent_id"], "lease_epoch": create["lease_epoch"],
             "outcome": {"kind": "done"}});
@@ -821,7 +821,7 @@ mod tests {
         p["plan"] = json!([{"action": "create", "member_id": "carol", "binding_kind": "paseo",
             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
             "replay_key": "rk-carol"},
-            {"action": "reset", "member_id": "alice", "expected_session": w.session("alice"),
+            {"action": "reset", "binding_kind": "paseo", "member_id": "alice", "expected_session": w.session("alice"),
             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
             "replay_key": "rk-alice-2"}]);
         w.done("operator", "policy.commit", &p);
@@ -844,7 +844,7 @@ mod tests {
         let leased = leased["intents"].as_array().unwrap();
         let reset = leased.iter().find(|i| i["member_id"] == "alice").unwrap();
         let p = json!({"swarm_id": ON, "member_id": "alice", "operation_id": w.op_id(),
-            "intent_id": reset["intent_id"], "binding": {"kind": "paseo", "agent_id": "alice2"}});
+            "intent_id": reset["intent_id"], "binding": {"kind": "paseo", "handle": "alice2"}});
         w.done("driver", "session.bind", &p);
         let p = json!({"sessions": [{"session": old, "state": "running"}], "deliveries": []});
         w.done("driver", "driver.reconcile", &p);
@@ -1219,7 +1219,7 @@ mod tests {
                 let all = w.ext("driver.intents", &json!({"swarm_id": ON}));
                 let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
                     "intent_id": all["intents"][0]["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "new"}});
+                    "binding": {"kind": "paseo", "handle": "new"}});
                 w.echo = true;
                 w.done("driver", "session.bind", &p);
                 w.echo = false;
@@ -1258,7 +1258,7 @@ mod tests {
         };
         assert_eq!(state(&mut w), (json!("pending"), None));
         let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
-            "intent_id": moved, "binding": {"kind": "paseo", "agent_id": "fixture-agent-bob"}});
+            "intent_id": moved, "binding": {"kind": "paseo", "handle": "fixture-agent-bob"}});
         w.echo = true;
         w.done("driver", "session.bind", &p);
         w.echo = false;
@@ -1288,7 +1288,7 @@ mod tests {
             w.done("driver", "driver.intent_report", &p);
         }
         let bind = json!({"swarm_id": ON, "member_id": "carol", "operation_id": w.op_id(),
-            "intent_id": ended, "binding": {"kind": "paseo", "agent_id": "carol"}});
+            "intent_id": ended, "binding": {"kind": "paseo", "handle": "carol"}});
 
         let id = w.begin(json!({"to": "native", "native_mode": "off"}));
         // `done` checks that nothing names the open transition.
@@ -1365,16 +1365,15 @@ mod tests {
         used(set, "downgraded", "intent.list");
     }
 
-    /// The 0.3 form of an attach names the revision that no answer gives.
-    fn old_attach<S: FixtureStore>(set: &mut Used) {
+    /// An attach names no mode revision, so a switch and a return leave no trace in its answer.
+    fn attach_tells_nothing<S: FixtureStore>() {
         let answers = [false, true].map(|history| {
             let mut w = World::<S>::new(history);
-            let p = json!({"swarm_id": ON, "worker_generation": 1, "expected_mode_revision": 1,
+            let p = json!({"swarm_id": ON, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": w.op_id()});
             reason(&w.call("driver", "driver.attach", &p)).to_owned()
         });
-        assert_eq!(answers, ["none", "revision_mismatch"]);
-        used(set, "expected_mode_revision", "driver.attach");
+        assert_eq!(answers, ["none", "none"]);
     }
 
     /// What a switch away from `kernel` does to the open deliveries and the waiting proposals:
@@ -1489,7 +1488,7 @@ mod tests {
         assert_eq!(all["intents"][0]["kind"], "rebind", "{all}");
         let p = json!({"swarm_id": ON, "member_id": member, "operation_id": "op-bind",
             "intent_id": all["intents"][0]["intent_id"],
-            "binding": {"kind": "paseo", "agent_id": "new"}});
+            "binding": {"kind": "paseo", "handle": "new"}});
         w.done(who, "session.bind", &p);
         w.echo = false;
     }
@@ -1619,7 +1618,7 @@ mod tests {
         moved_by(&mut w, "driver");
         let bind = |id: &str, op: &str| {
             json!({"swarm_id": ON, "member_id": "rob", "operation_id": op,
-                "intent_id": intent_id(id), "binding": {"kind": "paseo", "agent_id": "new"}})
+                "intent_id": intent_id(id), "binding": {"kind": "paseo", "handle": "new"}})
         };
         let again = w.done("driver", "session.bind", &bind("move", "op-bind"));
         assert_eq!(again["session"], w.session("rob"));
@@ -1711,7 +1710,7 @@ mod tests {
                     calls.push((
                         "member.spawn",
                         json!({"swarm_id": ON, "parent": s,
-                        "member_id": "kid", "provider": "p2", "grants": [],
+                        "member_id": "kid", "binding_kind": "paseo", "pool": "p2", "grants": [],
                         "request_digest": digest("aa"), "launch_digest": digest("bb"),
                         "prompt_digest": digest("cc"), "replay_key": "rk-kid",
                         "operation_id": "op-kid"}),
@@ -1776,7 +1775,7 @@ mod tests {
             let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
             let p = json!({"swarm_id": ON, "member_id": "kid", "operation_id": "op-kid",
                 "intent_id": all["intents"][0]["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": "kid"}});
+                "binding": {"kind": "paseo", "handle": "kid"}});
             w.done("driver", "session.bind", &p);
             if moved {
                 w.back();
@@ -1807,8 +1806,7 @@ mod tests {
             w.attach(1);
             let mut p = w.plan(Value::Null);
             if hidden {
-                p["publication"] = json!({"publication_digest": digest("ee"),
-                    "binding_kind": "paseo", "replay_key": "rk-hidden"});
+                p["publication"] = json!({"publication_digest": digest("ee"), "binding_kind": "paseo", "replay_key": "rk-hidden"});
             }
             w.ext("policy.commit", &p);
             w.done("driver", "driver.intents", &on);
@@ -1940,7 +1938,7 @@ mod tests {
         replaced::<S>(&mut set);
         switched::<S>(&mut set);
         downgraded::<S>(&mut set);
-        old_attach::<S>(&mut set);
+        attach_tells_nothing::<S>();
         ended_by_a_switch::<S>(&mut set);
         after_a_move::<S>(&mut set);
         of_another_driver::<S>(&mut set);
@@ -1993,7 +1991,7 @@ mod tests {
                     "session.bind",
                     json!({"swarm_id": ON, "member_id": "rob",
                     "operation_id": "op-bind", "intent_id": id,
-                    "binding": {"kind": "paseo", "agent_id": "rob"}}),
+                    "binding": {"kind": "paseo", "handle": "rob"}}),
                 )
             },
             |id, _| {
@@ -2365,7 +2363,7 @@ mod tests {
                         &json!({"sessions": [{"session_id": session_id("lead"),
                                 "member_id": "lead", "driver_id": DRV, "epoch": 1}],
                             "lineage": [{"member_id": "kid", "parent_member_id": parent,
-                                "provider": "p2", "state": "admitted"}]}),
+                                "pool": "p2", "state": "admitted"}]}),
                     );
                     w.attach(1);
                     let p = if method == "intent.resolve" {
@@ -2461,7 +2459,7 @@ mod tests {
                     &json!({"sessions": [{"session_id": session_id("lead"), "member_id": "lead",
                             "driver_id": DRV, "epoch": 1}],
                         "lineage": [{"member_id": "kid", "parent_member_id": "rob",
-                            "provider": "p2", "state": "admitted"}]}),
+                            "pool": "p2", "state": "admitted"}]}),
                 );
                 w.attach(1);
                 w.echo = echo;
@@ -2504,7 +2502,7 @@ mod tests {
             &json!({"sessions": [{"session_id": session_id("lead"), "member_id": "lead",
                     "driver_id": DRV, "epoch": 1}],
                 "lineage": [{"member_id": "kid", "parent_member_id": "lead",
-                    "provider": "p2", "state": "admitted"}]}),
+                    "pool": "p2", "state": "admitted"}]}),
         );
         w.attach(1);
         let resolve = json!({"intent_id": intent_id("publish"), "action": "abandon",
@@ -2683,7 +2681,7 @@ mod tests {
             let mut w = World::<S>::seeded_with(
                 &[invisible("move", kind, ran.clone())],
                 &json!({"sessions": sessions, "lineage": [{"member_id": "kid",
-                    "parent_member_id": "lead", "provider": "p2", "state": "admitted"}]}),
+                    "parent_member_id": "lead", "pool": "p2", "state": "admitted"}]}),
             );
             w.attach(1);
             w.echo = echo;
@@ -3049,7 +3047,7 @@ mod tests {
                     let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
                     let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
                         "intent_id": all["intents"][0]["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": "new"}});
+                        "binding": {"kind": "paseo", "handle": "new"}});
                     w.done("driver", "session.bind", &p);
                 }
                 "expired" => w.h.clock.advance(86_400_000),
@@ -3086,7 +3084,7 @@ mod tests {
             assert_eq!(status["intents"]["pending"], 0, "{name}");
             let id = cleanup["intent_id"].as_str().unwrap().to_owned();
             let answers = [id.clone(), intent_id("never")].map(|id| {
-                let binding = json!({"kind": "paseo", "agent_id": "rob"});
+                let binding = json!({"kind": "paseo", "handle": "rob"});
                 [
                     (
                         "operator",
@@ -3145,7 +3143,7 @@ mod tests {
             w.begin(json!({"to": "native", "native_mode": "off"}));
             let answers = ["move", "never"].map(|id| {
                 let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
-                    "intent_id": intent_id(id), "binding": {"kind": "paseo", "agent_id": "rob"}});
+                    "intent_id": intent_id(id), "binding": {"kind": "paseo", "handle": "rob"}});
                 w.call("driver", "session.bind", &p)
             });
             assert_eq!(reason(&answers[1]), "intent_stale");
@@ -3321,7 +3319,7 @@ mod tests {
                 let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
                 let p = json!({"swarm_id": ON, "member_id": "kid", "operation_id": "op-bind",
                     "intent_id": all["intents"][0]["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "kid"}});
+                    "binding": {"kind": "paseo", "handle": "kid"}});
                 w.done("driver", "session.bind", &p);
                 if hidden {
                     let p = w.moved("proj-kid", &["kid"]);
@@ -3387,7 +3385,7 @@ mod tests {
         let all = all["intents"].as_array().unwrap();
         assert_eq!((all.len(), &all[0]["kind"]), (1, &json!("rebind")));
         let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
-            "intent_id": all[0]["intent_id"], "binding": {"kind": "paseo", "agent_id": "new"}});
+            "intent_id": all[0]["intent_id"], "binding": {"kind": "paseo", "handle": "new"}});
         w.done("driver", "session.bind", &p);
         w.echo = false;
         assert_eq!(
@@ -3418,7 +3416,7 @@ mod tests {
             let mut w = World::<S>::seeded_with(
                 &[invisible("move", "rebind", ran)],
                 &json!({"sessions": sessions, "lineage": [{"member_id": "kid",
-                    "parent_member_id": "rob", "provider": "p2", "state": "admitted"}]}),
+                    "parent_member_id": "rob", "pool": "p2", "state": "admitted"}]}),
             );
             w.attach(1);
             let on = json!({"swarm_id": ON});

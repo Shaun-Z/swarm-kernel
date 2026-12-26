@@ -1078,7 +1078,7 @@ mod tests {
         };
         assert!(valid(
             serde_json::json!({"reason": "spawn_refused", "reasons": ["disabled", "count",
-                "depth", "provider", "rate"]})
+                "depth", "pool", "rate"]})
         ));
         for bad in [
             serde_json::json!({"reason": "spawn_refused"}),

@@ -74,14 +74,14 @@ mod tests {
                 {"session_id": BOB, "member_id": "bob", "driver_id": DRV_C, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1}],
             "lineage": [
-                {"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+                {"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                     "depth": 1, "state": "active", "activated_epoch": 1, "grants": all},
-                {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex",
+                {"member_id": "grandkid", "parent_member_id": "kid", "pool": "codex",
                     "depth": 2, "state": "admitted", "grants": []}],
             "proposals": [{"proposal_id": PROP, "parent_member_id": "kid", "member_id": "p1",
-                "provider": "claude", "grants": [], "depth": 2, "request_digest": d("aa"),
+                "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2, "request_digest": d("aa"),
                 "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": "rk-p1",
-                "reasons": ["provider"], "state": "pending", "created_at_ms": NOW}],
+                "reasons": ["pool"], "state": "pending", "created_at_ms": NOW}],
             "passphrases": ["operator"],
             "grants": grants
         }))
@@ -323,7 +323,7 @@ mod tests {
             prepare: |h| driver(h),
             method: "member.spawn",
             params: json!({"swarm_id": SWARM, "parent": {"session_id": KID, "epoch": 1},
-                "member_id": "new", "provider": "codex", "grants": [],
+                "member_id": "new", "binding_kind": "paseo", "pool": "codex", "grants": [],
                 "request_digest": d("aa"), "launch_digest": d("bb"),
                 "prompt_digest": d("cc"), "replay_key": "rk-new", "operation_id": "op-s"}),
         };

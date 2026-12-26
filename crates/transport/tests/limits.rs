@@ -283,7 +283,7 @@ mod tests {
         let lineage: Vec<Value> = (0..3)
             .map(|i| {
                 json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted",
+                    "pool": "codex", "depth": 1, "state": "admitted",
                     "grants": [{"capability": "files.read", "scope": scope}]})
             })
             .collect();

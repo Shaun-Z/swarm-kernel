@@ -179,7 +179,7 @@ mod tests {
                 "b",
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "kid", "intent_id": spawned["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "kid"}, "operation_id": "bind-kid"}),
+                    "binding": {"kind": "paseo", "handle": "kid"}, "operation_id": "bind-kid"}),
             );
             w.kid = bound["session"].clone();
             let kid = w.kid["session_id"].as_str().expect("id").to_owned();
@@ -297,7 +297,7 @@ mod tests {
 
         fn spawn(&self, parent: &str, name: &str, pool: &str) -> Value {
             json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": name, "provider": pool,
+                "member_id": name, "binding_kind": "paseo", "pool": pool,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),

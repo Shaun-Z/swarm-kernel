@@ -294,7 +294,7 @@ mod tests {
             "native_mode": "shadow", "mode_revision": max, "policy_revision": max,
             "lineage_revision": max});
         let proposal = json!({"proposal_id": id("prop_"), "parent_member_id": name,
-            "member_id": name, "provider": name, "grants": [], "depth": 16,
+            "member_id": name, "binding_kind": "paseo", "pool": name, "grants": [], "depth": 16,
             "request_digest": digest, "launch_digest": digest, "prompt_digest": digest,
             "replay_key": key, "reasons": reasons, "proposal_digest": digest,
             "state": longest(ProposalState::ALL, ProposalState::as_str), "created_at_ms": max,
@@ -304,7 +304,7 @@ mod tests {
             "kind": longest(IntentKind::ALL, IntentKind::as_str), "member_id": name,
             "generation": max, "origin": longest(IntentOrigin::ALL, IntentOrigin::as_str),
             "expected_session": {"session_id": id("sess_"), "epoch": max},
-            "binding": {"kind": "paseo", "agent_id": key}, "launch_digest": digest,
+            "binding": {"kind": "paseo", "handle": key}, "launch_digest": digest,
             "prompt_digest": digest, "placement": digest, "paseo_placement": place, "project_ref": opaque,
             "publication_digest": digest, "depends_on": [id("int_"), id("int_")],
             "replay_key": key, "state": longest(IntentState::ALL, IntentState::as_str),

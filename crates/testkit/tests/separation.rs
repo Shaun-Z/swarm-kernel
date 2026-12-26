@@ -97,7 +97,7 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
@@ -121,7 +121,7 @@ mod tests {
             name,
             "member.spawn",
             json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": member, "provider": "codex",
+                "member_id": member, "binding_kind": "paseo", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{name}"), "operation_id": format!("op-{name}")}),
@@ -190,7 +190,7 @@ mod tests {
                 send("to_ghost", LEAD, 1, "ghost"),
                 terminate("target_ghost", LEAD, "ghost"),
                 driver("bind_ghost", "session.bind", json!({"swarm_id": SWARM,
-                    "member_id": "ghost", "binding": {"kind": "paseo", "agent_id": "agent-g"},
+                    "member_id": "ghost", "binding": {"kind": "paseo", "handle": "agent-g"},
                     "operation_id": "op-bind-ghost",
                     "intent_id": "int_1123456789ABCDEFGHJKMNPQRS"})),
                 send("from_ghost", GHOST, 1, "bob"),

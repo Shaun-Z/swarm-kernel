@@ -218,44 +218,6 @@ pattern_text!(
     opaque_rule
 );
 
-/// The native agent ID inside a driver binding: 1–128 visible ASCII characters.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct NativeAgentId(String);
-
-impl TryFrom<String> for NativeAgentId {
-    type Error = TextError;
-    fn try_from(text: String) -> Result<Self, TextError> {
-        if text.is_empty() {
-            Err(TextError::Empty)
-        } else if text.len() > 128 {
-            Err(TextError::TooLong)
-        } else if !text.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            Err(TextError::Control)
-        } else {
-            Ok(Self(text))
-        }
-    }
-}
-
-impl From<NativeAgentId> for String {
-    fn from(value: NativeAgentId) -> String {
-        value.0
-    }
-}
-
-impl NativeAgentId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for NativeAgentId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NativeAgentId({:?})", self.0)
-    }
-}
-
 /// An integer in 0..=2^53−1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u64", into = "u64")]

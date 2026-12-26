@@ -92,7 +92,7 @@ fn fixture() -> Value {
 fn attach(name: &str, conn: &str, caller: &str, generation: u64) -> Value {
     json!({"name": name, "connection": conn, "caller": caller, "method": "driver.attach",
         "params": {"swarm_id": SWARM, "worker_generation": generation,
-                   "expected_mode_revision": 1, "operation_id": format!("op-{name}")}})
+                   "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")}})
 }
 
 /// A 0.4 attach (`binding_kinds`, no mode revision).
@@ -295,7 +295,7 @@ fn bind_checks_the_declared_kind_and_the_owners_handles() {
             {"name": "intents", "connection": "w", "caller": "driver_a",
                 "method": "driver.intents", "params": {"swarm_id": SWARM}},
             bind("undeclared", json!({"kind": "acme.chat", "handle": "h-1"})),
-            bind("lead_handle", json!({"kind": "paseo", "agent_id": "fixture-agent-lead"})),
+            bind("lead_handle", json!({"kind": "paseo", "handle": "fixture-agent-lead"})),
             // Bob's handle belongs to driver B's namespace.
             bind("bobs_handle", json!({"kind": "paseo", "handle": "fixture-agent-bob"}))
         ]}),
@@ -692,7 +692,7 @@ fn archive_fixture(rebound: bool) -> Value {
     if rebound && let Some(sessions) = f.get_mut("sessions").and_then(Value::as_array_mut) {
         sessions.push(json!({"session_id": S_ALICE_2, "member_id": "alice",
             "driver_id": DRV_A, "epoch": 2,
-            "binding": {"kind": "paseo", "agent_id": "alice-2"}}));
+            "binding": {"kind": "paseo", "handle": "alice-2"}}));
     }
     f
 }
@@ -772,7 +772,7 @@ fn an_archive_done_after_a_rebind_ends_nothing() {
 #[test]
 fn the_binding_invariant_catches_a_shared_current_handle() {
     let mut f = fixture();
-    f["sessions"][0]["binding"] = json!({"kind": "paseo", "agent_id": "shared"});
+    f["sessions"][0]["binding"] = json!({"kind": "paseo", "handle": "shared"});
     f["sessions"][1]["binding"] = json!({"kind": "paseo", "handle": "shared"});
     let v = Vector {
         path: "inline.json".into(),

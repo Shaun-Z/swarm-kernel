@@ -58,7 +58,7 @@ mod tests {
                 "capabilities": ["ack", "lifecycle"]})
         };
         let generated = |id: &str| {
-            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+            json!({"member_id": id, "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "team.message", "scope": "*"}]})
         };
@@ -336,7 +336,7 @@ mod tests {
                 json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
             let session = |id: &str, member: &str, swarm: &str, agent: &str| {
                 json!({"session_id": id, "member_id": member, "swarm_id": swarm, "driver_id": DRV_A,
-                    "epoch": 1, "binding": {"kind": "paseo", "agent_id": agent}})
+                    "epoch": 1, "binding": {"kind": "paseo", "handle": agent}})
             };
             let mut h = authority_harness::<SqliteStore>(&json!({
                 "clock": {"now_utc_ms": NOW},
@@ -349,7 +349,7 @@ mod tests {
                     "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM, SWARM2],
                         "operator": OP, "capabilities": ["lifecycle"]}},
                 "authority": {SWARM: authority, SWARM2: authority},
-                "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+                "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                     "depth": 1, "state": "active", "activated_epoch": 1}],
                 "sessions": [session(LEAD, "lead", SWARM, "agent-lead"),
                     session(KID, "kid", SWARM, "agent-kid"),
@@ -539,13 +539,13 @@ mod tests {
     /// `kid` and another member work with the native object `shared`: `pal` of the same Swarm
     /// or `zoe` of `ELSEWHERE`. `theirs` is the object of that other one.
     fn sharing(swarm: &str, theirs: &str) -> H {
-        let agent = |id: &str| json!({"kind": "paseo", "agent_id": id});
+        let agent = |id: &str| json!({"kind": "paseo", "handle": id});
         let mut generated = vec!["kid"];
         generated.extend((swarm == SWARM).then_some("pal"));
         let lineage: Vec<Value> = generated
             .iter()
             .map(|id| {
-                json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+                json!({"member_id": id, "parent_member_id": "lead", "pool": "codex",
                     "depth": 1, "state": "active", "activated_epoch": 1, "grants": []})
             })
             .collect();
@@ -675,7 +675,7 @@ mod tests {
                 let mut h = sharing(ELSEWHERE, "other");
                 let p = json!({"swarm_id": SWARM, "operation_id": "new", "member_id": "new",
                     "parent": {"session_id": LEAD, "epoch": 1}, "grants": [],
-                    "provider": "codex", "replay_key": "new",
+                    "binding_kind": "paseo", "pool": "codex", "replay_key": "new",
                     "request_digest": format!("sha256:{}", "aa".repeat(32)),
                     "launch_digest": format!("sha256:{}", "bb".repeat(32)),
                     "prompt_digest": format!("sha256:{}", "cc".repeat(32))});
@@ -693,7 +693,7 @@ mod tests {
                 lose(|| raw(&h), &index, "intents", row);
                 met += i32::from(lost(&h));
                 let p = json!({"swarm_id": SWARM, "operation_id": "bind", "member_id": "new",
-                    "intent_id": create, "binding": {"kind": "paseo", "agent_id": "shared"}});
+                    "intent_id": create, "binding": {"kind": "paseo", "handle": "shared"}});
                 if call(&mut h, "driver_a", "session.bind", &p).is_err() {
                     // Nobody uses the object then.
                     continue;

@@ -41,7 +41,7 @@ mod tests {
     }
 
     fn agent(name: &str) -> Value {
-        json!({"kind": "paseo", "agent_id": name})
+        json!({"kind": "paseo", "handle": name})
     }
 
     fn policy(members: &[&str], providers: &[&str]) -> Value {
@@ -167,6 +167,7 @@ mod tests {
                 if *action == "create" {
                     e["launch_digest"] = json!(digest("bb"));
                     e["prompt_digest"] = json!(digest("cc"));
+                    e["binding_kind"] = json!("paseo");
                 } else {
                     e["expected_session"] = self.session(member).unwrap();
                 }
@@ -191,7 +192,7 @@ mod tests {
         fn spawn_params(&mut self, name: &str) -> Value {
             let op = self.op();
             json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
-                "member_id": name, "provider": "codex",
+                "member_id": name, "binding_kind": "paseo", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("ee"),
                 "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op})

@@ -40,7 +40,7 @@ pub(crate) struct Members {
     pub entries: BTreeMap<MemberId, LineageEntry>,
     /// Pools of terminated lineage members whose session still occupies its
     /// pool (filled by the lease view only; see [`Members::pool_of`]).
-    pub retired: BTreeMap<MemberId, PoolId>,
+    pub retired: BTreeMap<MemberId, Option<PoolId>>,
 }
 
 impl Members {
@@ -73,8 +73,8 @@ impl Members {
         self.policy
             .member(member)
             .map(|m| m.pool.clone())
-            .or_else(|| self.latest.get(member).map(|m| Some(m.pool.clone())))
-            .or_else(|| self.retired.get(member).map(|p| Some(p.clone())))
+            .or_else(|| self.latest.get(member).map(|m| m.pool.clone()))
+            .or_else(|| self.retired.get(member).cloned())
     }
 }
 

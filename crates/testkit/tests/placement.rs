@@ -250,13 +250,14 @@ mod tests {
                 let mut w = World::<S>::new(Some(("p", "w")));
                 match work {
                     "publish" => {
-                        let p = w.plan(&json!({"publication": {"binding_kind": "paseo",
-                            "publication_digest": digest("ee"), "replay_key": "rk-x"}}));
+                        let p = w.plan(&json!({"publication": {
+                            "binding_kind": "paseo", "publication_digest": digest("ee"), "replay_key": "rk-x"}}));
                         w.done("operator", true, "policy.commit", &p);
                     }
                     "workspace" => {
-                        let p = w.plan(&json!({"workspace": {"binding_kind": "paseo",
-                            "project_ref": "p", "replay_key": "rk-x"}}));
+                        let p = w.plan(
+                            &json!({"workspace": {"binding_kind": "paseo", "project_ref": "p", "replay_key": "rk-x"}}),
+                        );
                         w.done("operator", true, "policy.commit", &p);
                     }
                     _ => w.move_to("q", "w", &["bob"]),
@@ -278,8 +279,8 @@ mod tests {
     /// do it.
     fn it_stays_with_its_driver<S: FixtureStore>() {
         let mut w = World::<S>::new(None);
-        let p = w.plan(&json!({"publication": {"binding_kind": "paseo",
-            "publication_digest": digest("ee"), "replay_key": "rk-x"}}));
+        let p = w.plan(&json!({"publication": {
+            "binding_kind": "paseo", "publication_digest": digest("ee"), "replay_key": "rk-x"}}));
         w.done("operator", true, "policy.commit", &p);
         w.attach("driver", true, &json!(["paseo"]));
         w.attach("driver2", true, &json!(["paseo"]));
@@ -387,7 +388,7 @@ mod tests {
         w.done("operator", true, "member.reset", &p);
         let p = w.plan(&json!({
             "workspace": {"binding_kind": "paseo", "project_ref": "q", "replay_key": "rk-x"},
-            "publication": {"binding_kind": "paseo", "publication_digest": digest("ee"),
+            "publication": { "binding_kind": "paseo", "publication_digest": digest("ee"),
                 "replay_key": "rk-y"}}));
         w.done("operator", true, "policy.commit", &p);
         let work = w.of(true, "workspace")["intent_id"].clone();

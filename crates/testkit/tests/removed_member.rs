@@ -152,7 +152,7 @@ mod tests {
 
     fn spawn_params(parent: &str, member: &str) -> Value {
         json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-            "member_id": member, "provider": "codex",
+            "member_id": member, "binding_kind": "paseo", "pool": "codex",
             "grants": [{"capability": "swarm.spawn"},
                 {"capability": "team.message", "scope": "*"}],
             "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -177,7 +177,7 @@ mod tests {
             .expect("create");
         let p = json!({"swarm_id": SWARM, "member_id": member,
             "operation_id": format!("bind-{member}"), "intent_id": create["intent_id"],
-            "binding": {"kind": "paseo", "agent_id": format!("again-{member}")}});
+            "binding": {"kind": "paseo", "handle": format!("again-{member}")}});
         ok(&call(h, "driver", "session.bind", &p));
     }
 
@@ -436,7 +436,7 @@ mod tests {
             assert_eq!(session_of(&h, "alice"), None);
             assert_eq!(end(&h, &old), Some(SessionEndReason::Terminated));
             let p = json!({"swarm_id": SWARM, "member_id": "alice", "operation_id": "again",
-                "binding": {"kind": "paseo", "agent_id": "alice-2"}});
+                "binding": {"kind": "paseo", "handle": "alice-2"}});
             // The host decides who runs her. The kernel takes no session of her there.
             assert_eq!(
                 call(&mut h, "driver", "session.bind", &p).code(),
@@ -557,7 +557,7 @@ mod tests {
             let begun = ok(&approved(&mut h, "paseo.swarm.mode.begin", &p, 8));
             let p = json!({"operation_id": "end", "transition_id": begun["transition_id"],
                 "bindings": [{"member_id": "lead", "driver_id": DRV,
-                    "binding": {"kind": "paseo", "agent_id": "lead"}}]});
+                    "binding": {"kind": "paseo", "handle": "lead"}}]});
             let done = ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
             let over = ["expired", "uncertain"];
             let states = states(&mut h);

@@ -19,8 +19,7 @@ use swarm_kernel_core::policy::{
 };
 
 use crate::text::{
-    Body, Cursor, Digest, Locator, NativeAgentId, Positive, Reason, Str, Summary, ThreadTitle,
-    Uint53, present,
+    Body, Cursor, Digest, Locator, Positive, Reason, Str, Summary, ThreadTitle, Uint53, present,
 };
 
 // ---------------------------------------------------------------- shared records
@@ -64,98 +63,27 @@ impl SessionRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DriverKind {
-    Paseo,
-}
-
-/// A session's driver binding, the only place native IDs may appear (SPEC §2,
-/// §15.4). Input takes both shapes (Lead #119 Q1): the 0.3 `driver_binding`
-/// `{kind: "paseo", agent_id}`, read as kind `paseo` with the agent ID as handle, and
-/// the 0.4 `driver_binding_v0_4` `{kind, handle}`. Until H1-7 the output keeps the
-/// 0.3 shape wherever it can express the binding (kind `paseo`, a handle of at most
-/// 128 bytes); every other binding is written in the 0.4 shape.
+/// A session's driver binding, the only place native IDs may appear (SPEC §2, §15.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "BindingShape", into = "BindingShape")]
+#[serde(deny_unknown_fields)]
 pub struct DriverBinding {
-    pub kind: BindingKind,
-    pub handle: Handle,
+    pub kind: Str<BindingKind>,
+    pub handle: Str<Handle>,
 }
 
 impl DriverBinding {
     pub fn to_core(&self) -> Binding {
         Binding {
-            kind: self.kind.clone(),
-            handle: self.handle.clone(),
+            kind: self.kind.0.clone(),
+            handle: self.handle.0.clone(),
         }
     }
 
     pub fn from_core(binding: &Binding) -> Self {
         Self {
-            kind: binding.kind.clone(),
-            handle: binding.handle.clone(),
+            kind: Str(binding.kind.clone()),
+            handle: Str(binding.handle.clone()),
         }
-    }
-}
-
-/// The 0.3 `driver_binding`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BindingV03 {
-    kind: DriverKind,
-    agent_id: NativeAgentId,
-}
-
-/// The 0.4 `driver_binding_v0_4`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BindingV04 {
-    kind: Str<BindingKind>,
-    handle: Str<Handle>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum BindingShape {
-    V03(BindingV03),
-    V04(BindingV04),
-}
-
-impl TryFrom<BindingShape> for DriverBinding {
-    type Error = String;
-    fn try_from(shape: BindingShape) -> Result<Self, String> {
-        match shape {
-            BindingShape::V03(b) => {
-                let DriverKind::Paseo = b.kind;
-                let handle = Handle::parse(b.agent_id.as_str()).map_err(|e| e.to_string())?;
-                Ok(Self {
-                    kind: BindingKind::paseo(),
-                    handle,
-                })
-            }
-            BindingShape::V04(b) => Ok(Self {
-                kind: b.kind.0,
-                handle: b.handle.0,
-            }),
-        }
-    }
-}
-
-impl From<DriverBinding> for BindingShape {
-    fn from(b: DriverBinding) -> Self {
-        if b.kind == BindingKind::paseo()
-            && let Ok(agent_id) = NativeAgentId::try_from(b.handle.as_str().to_owned())
-        {
-            return BindingShape::V03(BindingV03 {
-                kind: DriverKind::Paseo,
-                agent_id,
-            });
-        }
-        BindingShape::V04(BindingV04 {
-            kind: Str(b.kind),
-            handle: Str(b.handle),
-        })
     }
 }
 
@@ -1287,7 +1215,10 @@ mod tests {
             pull_only_binding_bytes(&id)
         );
         for b in [
-            DriverBinding::from_core(&Binding::paseo("agent-1").unwrap()),
+            DriverBinding {
+                kind: Str("paseo".parse().unwrap()),
+                handle: Str("agent-1".parse().unwrap()),
+            },
             serde_json::from_str::<DriverBinding>(r#"{"kind":"com.example.x","handle":"h"}"#)
                 .unwrap(),
         ] {
@@ -1632,31 +1563,19 @@ mod tests {
         assert!(DriverLeaseParams { max: None }.within_limits());
     }
 
-    /// Both binding shapes are read (Lead #119 Q1); the output keeps the 0.3 shape
-    /// where it can express the binding, until H1-7.
+    /// A binding is `{kind, handle}` (SPEC §15.4). The shape of 0.3 is refused.
     #[test]
-    fn bindings_read_both_shapes_and_write_the_0_3_shape_where_possible() {
+    fn a_binding_has_a_kind_and_a_handle() {
         let read = |v: serde_json::Value| serde_json::from_value::<DriverBinding>(v);
-        let write = |b: &DriverBinding| serde_json::to_value(b).unwrap();
-        let v03 = serde_json::json!({"kind": "paseo", "agent_id": "agent-1"});
-        let b = read(v03.clone()).unwrap();
-        assert_eq!((b.kind.as_str(), b.handle.as_str()), ("paseo", "agent-1"));
-        assert_eq!(write(&b), v03);
-        // The same binding in the 0.4 shape is the same binding.
-        let v04 = read(serde_json::json!({"kind": "paseo", "handle": "agent-1"})).unwrap();
-        assert_eq!(v04, b);
-        assert_eq!(write(&v04), v03);
-        // A handle the 0.3 shape cannot hold, and another kind: the 0.4 shape.
-        let long = "h".repeat(200);
-        let b = read(serde_json::json!({"kind": "paseo", "handle": long})).unwrap();
-        assert_eq!(
-            write(&b),
-            serde_json::json!({"kind": "paseo", "handle": long})
-        );
-        let other = serde_json::json!({"kind": "acme.chat", "handle": "h-1"});
-        assert_eq!(write(&read(other.clone()).unwrap()), other);
+        for good in [
+            serde_json::json!({"kind": "acme.chat", "handle": "h-1"}),
+            serde_json::json!({"kind": "paseo", "handle": "h".repeat(256)}),
+        ] {
+            let b = read(good.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&b).unwrap(), good);
+        }
         for bad in [
-            serde_json::json!({"kind": "acme.chat", "agent_id": "a"}),
+            serde_json::json!({"kind": "paseo", "agent_id": "a"}),
             serde_json::json!({"kind": "paseo", "agent_id": "a", "handle": "a"}),
             serde_json::json!({"kind": "paseo", "handle": ""}),
             serde_json::json!({"kind": "paseo", "handle": "h".repeat(257)}),

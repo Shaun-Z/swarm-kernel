@@ -11,7 +11,7 @@ use swarm_kernel_core::asked;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::ids::{
-    BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
+    BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, ProposalId, ReplayKey,
     SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
@@ -23,7 +23,10 @@ use swarm_kernel_core::lineage::{
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
 
-use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, some, sql_err, uint};
+use crate::codec::{
+    Flag, corrupt, int, kind_from, list_from, list_text, parse, pool_from, pool_text, some,
+    sql_err, uint,
+};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::ext_paseo::intents::{
@@ -65,7 +68,7 @@ fn split<T: std::str::FromStr>(text: &str) -> Result<Vec<T>, StoreError> {
 
 // ---------------------------------------------------------------- lineage rows
 
-pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
+pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, pool, \
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
@@ -124,7 +127,7 @@ pub(crate) fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
 }
 
 pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
-    let (swarm, member, generation, parent, provider, grants, depth, state, node, admitted) = (
+    let (swarm, member, generation, parent, pool, grants, depth, state, node, admitted) = (
         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
     );
     let generation = uint(generation)?;
@@ -156,7 +159,7 @@ pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError>
         member_id: parse::<MemberId>(&member)?,
         generation,
         parent: parse::<MemberId>(&parent)?,
-        pool: parse::<PoolId>(&provider)?,
+        pool: pool_from(&pool)?,
         grants_json: list_from(grants),
         depth: u32::try_from(uint(depth)?).map_err(|_| corrupt())?,
         state,
@@ -213,7 +216,7 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
             m.member_id.as_str(),
             int(m.generation)?,
             m.parent.as_str(),
-            m.pool.as_str(),
+            pool_text(m.pool.as_ref()),
             list_text(m.grants_json.as_deref()),
             i64::from(m.depth),
             m.state.as_str(),
@@ -260,7 +263,8 @@ pub(crate) fn launch_from(r: &Row<'_>) -> rusqlite::Result<Result<ApprovedLaunch
 
 // ---------------------------------------------------------------- proposals
 
-pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
+pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, pool, \
+    binding_kind, \
     grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, \
     proposal_digest, state, created_at, expires_at, decided_at, decided_by, decision_auth, \
     decision_grant, asked_by";
@@ -272,24 +276,25 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
         r.get::<_, String>(2)?,
         r.get::<_, String>(3)?,
         r.get::<_, String>(4)?,
-        r.get::<_, Vec<u8>>(5)?,
-        r.get::<_, i64>(6)?,
-        r.get::<_, Vec<u8>>(7)?,
+        r.get::<_, String>(5)?,
+        r.get::<_, Vec<u8>>(6)?,
+        r.get::<_, i64>(7)?,
         r.get::<_, Vec<u8>>(8)?,
         r.get::<_, Vec<u8>>(9)?,
+        r.get::<_, Vec<u8>>(10)?,
     );
     let rest = (
-        r.get::<_, String>(10)?,
         r.get::<_, String>(11)?,
-        r.get::<_, Vec<u8>>(12)?,
-        r.get::<_, String>(13)?,
-        r.get::<_, i64>(14)?,
+        r.get::<_, String>(12)?,
+        r.get::<_, Vec<u8>>(13)?,
+        r.get::<_, String>(14)?,
         r.get::<_, i64>(15)?,
-        r.get::<_, Option<i64>>(16)?,
-        r.get::<_, Option<String>>(17)?,
+        r.get::<_, i64>(16)?,
+        r.get::<_, Option<i64>>(17)?,
         r.get::<_, Option<String>>(18)?,
         r.get::<_, Option<String>>(19)?,
-        r.get::<_, String>(20)?,
+        r.get::<_, Option<String>>(20)?,
+        r.get::<_, String>(21)?,
     );
     Ok((|| {
         let reasons: Vec<SpawnReason> = rest
@@ -314,13 +319,14 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
             swarm: parse::<SwarmId>(&raw.1)?,
             parent: parse::<MemberId>(&raw.2)?,
             member_id: parse::<MemberId>(&raw.3)?,
-            pool: parse::<PoolId>(&raw.4)?,
-            grants_json: raw.5,
-            depth: u32::try_from(uint(raw.6)?).map_err(|_| corrupt())?,
-            request_digest: bytes32(raw.7)?,
+            pool: pool_from(&raw.4)?,
+            binding_kind: kind_from(&raw.5)?,
+            grants_json: raw.6,
+            depth: u32::try_from(uint(raw.7)?).map_err(|_| corrupt())?,
+            request_digest: bytes32(raw.8)?,
             launch: LaunchDigests {
-                launch: bytes32(raw.8)?,
-                prompt: bytes32(raw.9)?,
+                launch: bytes32(raw.9)?,
+                prompt: bytes32(raw.10)?,
             },
             replay_key: parse::<ReplayKey>(&rest.0)?,
             reasons,
@@ -350,7 +356,7 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
         &format!(
             "INSERT INTO proposals ({PROPOSAL_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21)
+                     ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT (proposal_id) DO UPDATE SET state = excluded.state,
                decided_at = excluded.decided_at, decided_by = excluded.decided_by,
                decision_auth = excluded.decision_auth, decision_grant = excluded.decision_grant,
@@ -361,7 +367,8 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
             p.swarm.to_string(),
             p.parent.as_str(),
             p.member_id.as_str(),
-            p.pool.as_str(),
+            pool_text(p.pool.as_ref()),
+            p.binding_kind.as_str(),
             p.grants_json,
             i64::from(p.depth),
             p.request_digest.to_vec(),
@@ -904,7 +911,7 @@ impl SqliteStore {
                         m.member_id.as_str(),
                         int(m.generation)?,
                         m.parent.as_str(),
-                        m.pool.as_str(),
+                        pool_text(m.pool.as_ref()),
                         list_text(m.grants_json.as_deref()),
                         i64::from(m.depth),
                         m.state.as_str(),

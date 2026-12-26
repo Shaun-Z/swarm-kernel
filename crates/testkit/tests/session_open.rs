@@ -73,7 +73,7 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "admitted_at_ms": NOW,
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
             "grants": []
@@ -276,7 +276,7 @@ mod tests {
                 member_id: format!("m{n}").parse().expect("member"),
                 generation: 1,
                 parent: "lead".parse().expect("member"),
-                pool: "codex".parse().expect("pool"),
+                pool: Some("codex".parse().expect("pool")),
                 grants_json: None,
                 depth: 1,
                 state: LineageState::Active,
@@ -855,19 +855,24 @@ mod tests {
                 json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
                     "policy": policy(members), "plan": plan, "operation_id": format!("c-{n}")})
             };
-            for (n, members, plan) in [
-                (11, &all[..], json!([entry("reset")])),
-                (12, &all[..], json!([entry("archive")])),
+            let invalid = Some("plan_invalid");
+            for (n, members, plan, reason) in [
+                // A reset names the kind of the new session.
+                (11, &all[..], json!([entry("reset")]), None),
+                (12, &all[..], json!([entry("archive")]), invalid),
                 (
                     13,
                     &["lead", "alice", "carol"][..],
                     json!([entry("archive")]),
+                    invalid,
                 ),
             ] {
                 let p = commit(n, members, plan);
                 approve(&mut h, "operator", "policy.commit", &p, n);
                 let r = call(&mut h, "operator", "policy.commit", &p);
-                assert_eq!(error(&r).1.as_deref(), Some("plan_invalid"), "{n}: {r:?}");
+                let (code, why) = error(&r);
+                assert_eq!(code, "invalid_params", "{n}: {r:?}");
+                assert_eq!(why.as_deref(), reason, "{n}: {r:?}");
             }
             let p = commit(14, &["lead", "alice", "carol"], json!([]));
             approve(&mut h, "operator", "policy.commit", &p, 14);

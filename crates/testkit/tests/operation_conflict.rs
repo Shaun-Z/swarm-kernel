@@ -53,7 +53,7 @@ mod tests {
         let bind = |agent: &str| {
             json!({"swarm_id": SWARM, "operation_id": "same", "member_id": "lead",
                 "intent_id": INTENT,
-                "binding": {"kind": "paseo", "agent_id": agent}})
+                "binding": {"kind": "paseo", "handle": agent}})
         };
         for (who, method, first, other) in [
             (

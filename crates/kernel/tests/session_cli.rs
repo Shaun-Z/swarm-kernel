@@ -589,7 +589,7 @@ mod tests {
         let digest = |b: &str| format!("sha256:{}", b.repeat(32));
         let mut parent = json!({"session_id": LEAD, "epoch": 1});
         for (n, name) in [(1, "kid"), (2, "grandkid")] {
-            let p = json!({"swarm_id": SWARM, "parent": parent, "member_id": name, "provider": "p",
+            let p = json!({"swarm_id": SWARM, "parent": parent, "member_id": name, "binding_kind": "paseo", "pool": "p",
                 "grants": [{"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": name, "operation_id": name});
@@ -597,7 +597,7 @@ mod tests {
             let work = call(2, "driver.intents", &json!({"swarm_id": SWARM}));
             let p = json!({"swarm_id": SWARM, "member_id": name,
                 "intent_id": work["intents"][0]["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": name}, "operation_id": name});
+                "binding": {"kind": "paseo", "handle": name}, "operation_id": name});
             parent = call(2, "session.bind", &p)["session"].clone();
         }
         let mut typed = Human {
@@ -622,7 +622,7 @@ mod tests {
                 "capabilities": ["lifecycle"]})
         };
         let row = |name: &str, parent: &str, depth: u32, state: &str| {
-            let mut m = json!({"member_id": name, "parent_member_id": parent, "provider": "p",
+            let mut m = json!({"member_id": name, "parent_member_id": parent, "pool": "p",
                 "depth": depth, "state": state, "grants": []});
             if state == "active" {
                 m["activated_epoch"] = json!(1);

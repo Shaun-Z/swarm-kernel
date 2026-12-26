@@ -61,7 +61,7 @@ mod tests {
     fn asked_by(parent: &str) -> Harness<SqliteStore> {
         let spawned = |id: &str, parent: &str, state: &str, depth: u8| {
             json!({"member_id": id, "parent_member_id": parent, "state": state, "depth": depth,
-                "provider": "fast", "grants": [{"capability": "web.search"}, {"capability": "shell"}],
+                "pool": "fast", "grants": [{"capability": "web.search"}, {"capability": "shell"}],
                 "generation": 1,
                 "activated_epoch": if state == "admitted" {Value::Null} else {json!(1)}})
         };
@@ -94,10 +94,10 @@ mod tests {
             "lineage": [spawned("kid", "lead", "active", 1), spawned("wait", "lead", "admitted", 1),
                 spawned("grandkid", "kid", "active", 2), spawned("old", "lead", "terminated", 1)],
             "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": parent,
-                "member_id": "asked", "provider": "slow", "replay_key": "rk-asked",
+                "member_id": "asked", "binding_kind": "paseo", "pool": "slow", "replay_key": "rk-asked",
                 "grants": [{"capability": "files.read", "scope": ["src/**"]}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "reasons": ["disabled", "provider"]}],
+                "prompt_digest": digest("cc"), "reasons": ["disabled", "pool"]}],
             "messages": [message(1, "bob"), message(2, "old"), message(3, "old")],
             "deliveries": [delivery(DELIVERY, 1, "uncertain"),
                 delivery("dlv_1123456789ABCDEFGHJKMNPQRS", 2, "uncertain"),
@@ -136,7 +136,7 @@ mod tests {
         json!([
             {"action": "create", "member_id": "new", "launch_digest": digest("11"),
                 "prompt_digest": digest("12"), "binding_kind": "acme.chat", "replay_key": "rk-1"},
-            {"action": "reset", "member_id": "bob", "launch_digest": digest("13"),
+            {"action": "reset", "binding_kind": "paseo", "member_id": "bob", "launch_digest": digest("13"),
                 "prompt_digest": digest("14"), "replay_key": "rk-2",
                 "expected_session": {"session_id": LEAD, "epoch": 7}},
             {"action": "archive", "member_id": "lead", "replay_key": "rk-3",
@@ -474,7 +474,7 @@ mod tests {
             let r = h.call(&c, "driver.attach", &p);
             assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
         }
-        let entry = |action: &str, member: &str, session: Value| {
+        let entry = |action: &str, member: &str, session: Value, kind: Option<&str>| {
             let mut e = json!({"action": action, "member_id": member, "replay_key": "rk"});
             if action != "archive" {
                 e["launch_digest"] = digest("11").into();
@@ -482,6 +482,9 @@ mod tests {
             }
             if !session.is_null() {
                 e["expected_session"] = session;
+            }
+            if let Some(k) = kind {
+                e["binding_kind"] = k.into();
             }
             e
         };
@@ -496,49 +499,31 @@ mod tests {
         ];
         let mut done = 0;
         for attached in drivers {
-            for (action, who, session, shown) in [
-                (
-                    "create",
-                    "carol",
-                    Value::Null,
-                    Some("paseo\" (absent: default)"),
-                ),
-                (
-                    "reset",
-                    "lead",
-                    pin(LEAD, 1),
-                    Some("paseo\" (absent: that of the session)"),
-                ),
-                (
-                    "reset",
-                    "bob",
-                    pin(KID, 4),
-                    Some("acme.chat\" (absent: that of the session)"),
-                ),
-                ("reset", "bob", pin(KID, 3), None),
-                ("reset", "bob", pin(LEAD, 4), None),
-                ("reset", "carol", pin(KID, 4), None),
-                ("archive", "bob", pin(KID, 4), None),
+            for (action, who, session, kind, issued) in [
+                ("create", "carol", Value::Null, Some("paseo"), true),
+                ("reset", "lead", pin(LEAD, 1), Some("paseo"), true),
+                ("reset", "bob", pin(KID, 4), Some("acme.chat"), true),
+                ("reset", "bob", pin(KID, 4), Some("paseo"), true),
+                ("reset", "bob", pin(KID, 3), Some("acme.chat"), false),
+                ("reset", "bob", pin(LEAD, 4), Some("acme.chat"), false),
+                ("reset", "carol", pin(KID, 4), Some("acme.chat"), false),
+                ("archive", "bob", pin(KID, 4), None, true),
             ] {
                 // The drivers that serve the Swarm may change after the approval.
                 for later in [false, true] {
                     let mut h = world(attached);
                     let p = json!({"swarm_id": SWARM, "expected_revision": 1,
                         "digest": digest("dd"), "operation_id": "o", "policy": policy,
-                        "plan": [entry(action, who, session.clone())]});
+                        "plan": [entry(action, who, session.clone(), kind)]});
                     let told = text(&h, "policy.commit", &p).unwrap();
                     let line = told
                         .lines()
                         .find(|l| l.contains("replay_key \"rk\""))
                         .unwrap();
-                    match shown {
-                        Some(k) => assert!(line.contains(&format!("binding_kind \"{k}")), "{line}"),
-                        None if action == "reset" => assert!(
-                            line.contains(
-                                "binding_kind (absent, and the session is not the current one)"
-                            ),
-                            "{line}"
-                        ),
+                    match kind {
+                        Some(k) => {
+                            assert!(line.contains(&format!("binding_kind \"{k}\" ")), "{line}");
+                        }
                         None => assert!(!line.contains("binding_kind"), "{line}"),
                     }
                     h.approve("operator", "policy.commit", &p).unwrap();
@@ -556,25 +541,28 @@ mod tests {
                         .unwrap()
                         .map(Result::unwrap)
                         .collect();
-                    if let Some(k) = shown {
-                        assert!(r.ok().is_some(), "{action} {who}: {raw}");
-                        let kind = kinds[0].as_deref().unwrap();
-                        assert!(k.starts_with(&format!("{kind}\"")), "{k}: {kinds:?}");
-                        done += 1;
-                    } else if action == "reset" {
-                        assert!(r.ok().is_none(), "{action} {who}: {raw}");
+                    assert_eq!(r.ok().is_some(), issued, "{action} {who}: {raw}");
+                    if !issued {
                         assert!(kinds.is_empty(), "{kinds:?}");
-                    } else {
-                        assert!(r.ok().is_some(), "{action} {who}: {raw}");
+                    } else if kind.is_some() {
+                        assert_eq!(kinds[0].as_deref(), kind);
+                        done += 1;
                     }
                 }
             }
         }
-        assert_eq!(done, 30);
+        assert_eq!(done, 40);
+        // Without a kind there is nothing to approve.
+        let h = world(none);
+        for (action, session) in [("create", Value::Null), ("reset", pin(KID, 4))] {
+            let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+                "operation_id": "o", "policy": policy, "plan": [entry(action, "bob", session, None)]});
+            assert!(text(&h, "policy.commit", &p).is_err(), "{action}");
+        }
         // Another session after the approval: the commit refuses.
         let mut h = world(&[("one", &["paseo", "acme.chat"])]);
         let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
-            "operation_id": "o", "policy": policy, "plan": [entry("reset", "bob", pin(KID, 4))]});
+            "operation_id": "o", "policy": policy, "plan": [entry("reset", "bob", pin(KID, 4), Some("acme.chat"))]});
         h.approve("operator", "policy.commit", &p).unwrap();
         let open = json!({"swarm_id": SWARM, "member_id": "bob",
             "expected_session": pin(KID, 4), "operation_id": "o-2"});
@@ -584,11 +572,6 @@ mod tests {
         assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
         let r = h.call(&c, "policy.commit", &p);
         assert!(r.ok().is_none(), "{}", String::from_utf8_lossy(&r.raw));
-        let told = text(&h, "policy.commit", &p).unwrap();
-        assert!(
-            told.contains("the session is not the current one"),
-            "{told}"
-        );
     }
 
     /// The whole text of a commit in which every part changes.

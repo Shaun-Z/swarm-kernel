@@ -185,7 +185,7 @@ fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, Unreadable> {
         member_id: Str(m.member_id.clone()),
         generation: stored_positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
-        provider: Str(m.pool.clone()),
+        pool: m.pool.clone().map(Str),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),

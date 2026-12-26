@@ -12,7 +12,7 @@
           "const": "paseo"
         },
         "handle": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4/properties/handle"
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding/properties/handle"
         }
       },
       "required": [
@@ -878,48 +878,6 @@
         "recorded",
         "duplicates",
         "total"
-      ],
-      "additionalProperties": false
-    },
-    "paseo.swarm.mode.commit.params_v0_3": {
-      "description": "The 0.3 form, with the binding {kind, agent_id}; served until H1-7.",
-      "type": "object",
-      "properties": {
-        "transition_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        },
-        "bindings": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-              },
-              "driver_id": {
-                "description": "One of the begin's drivers; owns the imported session (SPEC §14.9).",
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
-              },
-              "binding": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
-              }
-            },
-            "required": [
-              "member_id",
-              "driver_id",
-              "binding"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 512
-        }
-      },
-      "required": [
-        "transition_id",
-        "operation_id"
       ],
       "additionalProperties": false
     },

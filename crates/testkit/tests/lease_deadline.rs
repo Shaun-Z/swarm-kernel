@@ -98,7 +98,7 @@ fn fixture(denied: bool) -> Value {
 fn attach() -> Value {
     json!({"name": "attach", "connection": "w", "caller": "driver",
         "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-            "expected_mode_revision": 1, "operation_id": "op-attach"}})
+            "binding_kinds": ["paseo"], "operation_id": "op-attach"}})
 }
 
 fn lease(advance_ms: u64) -> Value {

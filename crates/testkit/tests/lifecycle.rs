@@ -136,13 +136,13 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
     fn spawn_params(parent: &str, member: &str, replay: &str, op: &str) -> Value {
         json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1}, "member_id": member,
-            "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+            "binding_kind": "paseo", "pool": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
             "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
             "replay_key": replay, "operation_id": op})
     }
@@ -160,7 +160,7 @@ mod tests {
     fn bind_from(name: &str, member: &str, spawn_step: &str) -> Value {
         json!({"name": name, "connection": "w", "caller": "driver_a", "method": "session.bind",
             "params": {"swarm_id": SWARM, "member_id": member,
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{member}")},
+                "binding": {"kind": "paseo", "handle": format!("agent-{member}")},
                 "operation_id": format!("op-{name}"),
                 "use_results": {"intent_id": format!("{spawn_step}.intent_id")}}})
     }
@@ -175,10 +175,10 @@ mod tests {
             .push(json!({"session_id": KID, "member_id": "kid",
                 "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1}));
         f["lineage"] = json!([
-            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "depth": 1,
+            {"member_id": "kid", "parent_member_id": "lead", "pool": "codex", "depth": 1,
                 "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
-            {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex", "depth": 2,
+            {"member_id": "grandkid", "parent_member_id": "kid", "pool": "codex", "depth": 2,
                 "state": "admitted", "grants": [{"capability": "team.message", "scope": "*"}]}
         ]);
         f["intents"] = json!([
@@ -193,9 +193,9 @@ mod tests {
 
     fn proposal_json(state: &str) -> Value {
         json!({"proposal_id": PROP, "parent_member_id": "kid", "member_id": "p1",
-            "provider": "claude", "grants": [], "depth": 2,
+            "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2,
             "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-            "replay_key": "rk-p1", "reasons": ["provider"], "state": state, "created_at_ms": NOW})
+            "replay_key": "rk-p1", "reasons": ["pool"], "state": state, "created_at_ms": NOW})
     }
 
     /// The digest the kernel computes for `proposal_json`.
@@ -205,13 +205,24 @@ mod tests {
 
     /// The digest of `proposal_json` with another parent and depth.
     fn digest_of(parent: &str, depth: u32) -> String {
+        shown_digest(&proposal(parent, depth))
+    }
+
+    fn shown_digest(p: &Proposal) -> String {
+        let digest =
+            swarm_kernel_proto::lifecycle::proposal_digest(SWARM.parse().unwrap(), p).unwrap();
+        Digest::sha256(&digest).as_str().to_owned()
+    }
+
+    fn proposal(parent: &str, depth: u32) -> Proposal {
         let bytes = |b: u8| [b; 32];
-        let p = Proposal {
+        Proposal {
             proposal_id: PROP.parse().unwrap(),
             swarm: SWARM.parse().unwrap(),
             parent: parent.parse().unwrap(),
             member_id: "p1".parse().unwrap(),
-            pool: "claude".parse().unwrap(),
+            pool: Some("claude".parse().unwrap()),
+            binding_kind: "paseo".parse().unwrap(),
             grants_json: b"[]".to_vec(),
             depth,
             request_digest: bytes(0xaa),
@@ -230,10 +241,7 @@ mod tests {
             decision_auth: None,
             decision_grant: None,
             asked_by: None,
-        };
-        let digest =
-            swarm_kernel_proto::lifecycle::proposal_digest(SWARM.parse().unwrap(), &p).unwrap();
-        Digest::sha256(&digest).as_str().to_owned()
+        }
     }
 
     #[test]
@@ -249,10 +257,10 @@ mod tests {
                         "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k0"}},
                 {"name": "plain_bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "kid",
-                        "binding": {"kind": "paseo", "agent_id": "agent-kid"}, "operation_id": "op-plain"}},
+                        "binding": {"kind": "paseo", "handle": "agent-kid"}, "operation_id": "op-plain"}},
                 {"name": "unleased_bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "kid",
-                        "binding": {"kind": "paseo", "agent_id": "agent-kid"}, "operation_id": "op-unleased",
+                        "binding": {"kind": "paseo", "handle": "agent-kid"}, "operation_id": "op-unleased",
                         "use_results": {"intent_id": "s.intent_id"}}},
                 {"name": "no_capability", "caller": "driver_plain", "method": "driver.intents",
                     "params": {"swarm_id": SWARM}},
@@ -346,6 +354,283 @@ mod tests {
         );
     }
 
+    /// `spawn_params` with other values; `null` leaves a field out.
+    fn spawn_with(name: &str, member: &str, other: &Value) -> Value {
+        let mut step = spawn(name, LEAD, member);
+        let params = step["params"].as_object_mut().unwrap();
+        for (k, v) in other.as_object().unwrap() {
+            if v.is_null() {
+                params.remove(k);
+            } else {
+                params.insert(k.clone(), v.clone());
+            }
+        }
+        step
+    }
+
+    fn proposal_exists(name: &str) -> Value {
+        json!({"name": name, "error_code": "conflict", "error_reason": "proposal_exists"})
+    }
+
+    /// SPEC §15.6: a spawn that names no pool is outside `allowed_pools`, whatever the list
+    /// holds. The operator can approve it, and its member then has no limit.
+    #[test]
+    fn a_member_without_a_pool_needs_an_approval_and_has_no_limit() {
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                spawn_with("s", "kid", &json!({"pool": null})),
+            ]}),
+            json!({"step_expectations": [refused("s", &["pool"])],
+                "lineage": {"kid": {"absent": true}}}),
+        );
+
+        // Two messages for two new members: one at a time in a pool with one place, both
+        // when they have none.
+        let mut f = proposing(auto_approve(fixture(), false));
+        f["messages"] = json!([]);
+        f["deliveries"] = json!([]);
+        f["policy"]["concurrency"]["pools"]["codex"] = json!(1);
+        for (pool, leases) in [(json!("codex"), 1), (Value::Null, 2)] {
+            let mut steps = vec![attach()];
+            for who in ["k1", "k2"] {
+                steps.push(spawn_with(who, who, &json!({"pool": pool})));
+                steps.push(json!({"name": format!("a-{who}"), "caller": "operator",
+                    "approve": "operator", "method": "member.approve",
+                    "params": {"swarm_id": SWARM, "operation_id": format!("op-a-{who}"),
+                        "use_results": {"proposal_id": format!("{who}.proposal.proposal_id"),
+                            "proposal_digest": format!("{who}.proposal.proposal_digest")}}}));
+            }
+            steps.push(lease("open"));
+            for who in ["k1", "k2"] {
+                steps.push(bind_from(&format!("b-{who}"), who, &format!("a-{who}")));
+                steps.push(json!({"name": format!("idle-{who}"), "connection": "w",
+                    "caller": "driver_a", "method": "driver.occupancy",
+                    "params": {"sessions": [{"state": "idle",
+                        "use_results": {"session": format!("b-{who}.session")}}]}}));
+                steps.push(json!({"name": format!("send-{who}"), "connection": "w",
+                    "caller": "driver_a", "method": "message.send",
+                    "params": {"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                        "to": who, "thread_id": "t2", "summary": "s", "body": "b",
+                        "idempotency_key": format!("k-{who}")}}));
+            }
+            steps.push(
+                json!({"name": "lease", "connection": "w", "caller": "driver_a",
+                "method": "driver.lease", "params": {}}),
+            );
+            let shown = if pool.is_null() {
+                json!({"name": "a-k1", "result_absent": ["member.pool"]})
+            } else {
+                json!({"name": "a-k1", "result_fields": {"member.pool": "codex"}})
+            };
+            let last = format!("leases.{}", leases - 1);
+            run(
+                json!({"fixture": f, "steps": steps}),
+                json!({"step_expectations": [
+                    shown,
+                    {"name": "send-k1", "result_has": ["message_id"]},
+                    {"name": "send-k2", "result_has": ["message_id"]},
+                    {"name": "lease", "result_has": [last],
+                        "result_absent": [format!("leases.{leases}")]},
+                ]}),
+            );
+        }
+    }
+
+    /// A child names its own pool: that its parent has none allows it nothing (SPEC §15.6).
+    #[test]
+    fn a_child_does_not_go_without_a_pool_because_its_parent_does() {
+        for propose in [false, true] {
+            let mut f = with_lineage(fixture());
+            f["lineage"][0].as_object_mut().unwrap().remove("pool");
+            f["proposals"] = json!([]);
+            if propose {
+                f = proposing(f);
+            }
+            let s = spawn_with(
+                "s",
+                "child",
+                &json!({"pool": null, "parent": {"session_id": KID, "epoch": 1}}),
+            );
+            let want = if propose {
+                json!({"name": "s", "result_absent": ["proposal.pool"], "result_fields":
+                    {"outcome": "pending", "proposal.reasons.0": "pool"}})
+            } else {
+                refused("s", &["pool"])
+            };
+            run(
+                json!({"fixture": f, "steps": [attach(), s]}),
+                json!({"step_expectations": [want], "lineage": {"child": {"absent": true}}}),
+            );
+        }
+    }
+
+    /// SPEC §15.8 "Identity": the kind and the pool are part of what a pending proposal is,
+    /// the pool also in its absence.
+    #[test]
+    fn a_proposal_is_the_same_only_with_its_kind_and_its_pool() {
+        let f = proposing(auto_approve(fixture(), false));
+        let again = |name: &str, other: &Value| spawn_with(name, "kid", other);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                again("p", &json!({"pool": null})),
+                again("same", &json!({"pool": null})),
+                again("pool", &json!({})),
+                again("kind", &json!({"pool": null, "binding_kind": "acme.chat"})),
+            ]}),
+            json!({"step_expectations": [
+                {"name": "p", "result_absent": ["proposal.pool"],
+                    "result_fields": {"outcome": "pending", "proposal.binding_kind": "paseo"}},
+                {"name": "same", "result_fields": {"outcome": "pending"}},
+                proposal_exists("pool"),
+                proposal_exists("kind"),
+            ], "proposals_by_member": {"kid": ["pending"]}}),
+        );
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                again("p", &json!({})),
+                again("none", &json!({"pool": null})),
+            ]}),
+            json!({"step_expectations": [
+                {"name": "p", "result_fields": {"proposal.pool": "codex"}},
+                proposal_exists("none"),
+            ]}),
+        );
+    }
+
+    /// SPEC §15.8 "Approval": an approval holds for the kind and the pool it was given for.
+    #[test]
+    fn an_approval_for_another_kind_or_pool_does_not_hold() {
+        let stated = proposal_digest();
+        for (kind, pool) in [
+            ("acme.chat", json!("claude")),
+            ("paseo", json!("codex")),
+            ("paseo", Value::Null),
+        ] {
+            let mut f = with_lineage(fixture());
+            f["proposals"][0]["binding_kind"] = json!(kind);
+            if pool.is_null() {
+                let p = f["proposals"][0].as_object_mut().unwrap();
+                p.remove("pool");
+            } else {
+                f["proposals"][0]["pool"] = pool;
+            }
+            let params = json!({"swarm_id": SWARM, "proposal_id": PROP,
+                "proposal_digest": stated, "operation_id": "op-a"});
+            f["passphrases"] = json!(["operator"]);
+            f["grants"] = json!([{"operator": "operator", "kind": "operation",
+                "method": "member.approve", "swarm_id": SWARM, "operation_id": "op-a",
+                "request": {"method": "member.approve", "params": params}}]);
+            run(
+                json!({"fixture": f, "steps": [{"name": "approve", "caller": "operator",
+                    "method": "member.approve", "params": params}]}),
+                json!({"step_expectations": [{"name": "approve", "error_code": "conflict",
+                    "error_reason": "digest_differs"}],
+                    "proposals_by_member": {"p1": ["pending"]},
+                    "lineage": {"p1": {"absent": true}}}),
+            );
+        }
+    }
+
+    /// SPEC §15.8: the new session gets the kind that the spawn or its proposal names, so its
+    /// `create` goes to the driver that declared this kind, whoever made the request.
+    #[test]
+    fn a_spawn_and_an_approval_reach_the_driver_of_their_kind() {
+        const OTHER: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
+        let mut f = with_lineage(fixture());
+        f["principals"]["driver_b"] = json!({"kind": "driver", "id": OTHER, "scopes": [SWARM],
+            "capabilities": ["ack", "lifecycle"]});
+        f["intents"] = json!([]);
+        f["lineage"].as_array_mut().unwrap().truncate(1);
+        f["proposals"][0]["binding_kind"] = json!("acme.chat");
+        // The digest of this proposal, as `member.proposals` shows it.
+        let digest = {
+            let mut p = proposal("kid", 2);
+            p.binding_kind = "acme.chat".parse().unwrap();
+            shown_digest(&p)
+        };
+        let params = json!({"swarm_id": SWARM, "proposal_id": PROP, "proposal_digest": digest,
+            "operation_id": "op-a"});
+        f["passphrases"] = json!(["operator"]);
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "member.approve", "swarm_id": SWARM, "operation_id": "op-a",
+            "request": {"method": "member.approve", "params": params}}]);
+        let attach_b = json!({"name": "attach_b", "connection": "x", "caller": "driver_b",
+            "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["acme.chat"], "operation_id": "op-attach-b"}});
+        let intents = |name: &str, conn: &str, who: &str| {
+            json!({"name": name, "connection": conn, "caller": who, "method": "driver.intents",
+                "params": {"swarm_id": SWARM}})
+        };
+        let bind = |name: &str, conn: &str, who: &str, kind: &str| {
+            json!({"name": name, "connection": conn, "caller": who, "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "new", "operation_id": format!("op-{name}"),
+                    "binding": {"kind": kind, "handle": "h-1"},
+                    "use_results": {"intent_id": "s.intent_id"}}})
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                attach_b,
+                spawn_with("s", "new", &json!({"binding_kind": "acme.chat"})),
+                {"name": "approve", "caller": "operator", "method": "member.approve",
+                    "params": params},
+                intents("a", "w", "driver_a"),
+                intents("b", "x", "driver_b"),
+                bind("wrong_driver", "w", "driver_a", "paseo"),
+                bind("wrong_kind", "x", "driver_b", "paseo"),
+                bind("bound", "x", "driver_b", "acme.chat"),
+            ]}),
+            json!({"step_expectations": [
+                {"name": "s", "result_fields": {"outcome": "admitted"}},
+                {"name": "approve", "result_has": ["intent_id"]},
+                {"name": "a", "result_absent": ["intents.0"]},
+                {"name": "b", "result_has": ["intents.0", "intents.1"], "result_absent": ["intents.2"]},
+                {"name": "wrong_driver", "error_code": "conflict", "error_reason": "intent_stale"},
+                {"name": "wrong_kind", "error_code": "forbidden",
+                    "error_reason": "binding_kind_undeclared"},
+                {"name": "bound", "result_has": ["session"]},
+            ], "lineage": {"new": {"state": "active"}, "p1": {"state": "admitted"}},
+            "intents_of": {"p1": [{"kind": "create", "state": "dispatching", "origin": "approve",
+                "binding_kind": "acme.chat"}]}}),
+        );
+    }
+
+    /// SPEC §15.4 and §15.8: nothing guesses a kind. A spawn names it and never `none`, and a
+    /// binding is `{kind, handle}`.
+    #[test]
+    fn a_kind_is_always_named() {
+        let bind = |name: &str, binding: &Value| {
+            json!({"name": name, "connection": "w", "caller": "driver_a", "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "kid", "operation_id": format!("op-{name}"),
+                    "binding": binding, "use_results": {"intent_id": "s.intent_id"}}})
+        };
+        let bad = |name: &str| json!({"name": name, "error_code": "invalid_params"});
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                spawn_with("absent", "kid", &json!({"binding_kind": null})),
+                spawn_with("none", "kid", &json!({"binding_kind": "none"})),
+                spawn_with("provider", "kid", &json!({"pool": null, "provider": "codex"})),
+                spawn("s", LEAD, "kid"),
+                lease("open"),
+                bind("no_kind", &json!({"handle": "h"})),
+                bind("no_handle", &json!({"kind": "paseo"})),
+                bind("old", &json!({"kind": "paseo", "agent_id": "h"})),
+                bind("both", &json!({"kind": "paseo", "handle": "h", "agent_id": "h"})),
+                bind("right", &json!({"kind": "paseo", "handle": "h"})),
+            ]}),
+            json!({"step_expectations": [
+                bad("absent"), bad("none"), bad("provider"),
+                {"name": "s", "result_fields": {"outcome": "admitted"}},
+                bad("no_kind"), bad("no_handle"), bad("old"), bad("both"),
+                {"name": "right", "result_has": ["session"]},
+            ]}),
+        );
+    }
+
     /// Without `out_of_policy` a spawn outside the policy is refused with every reason
     /// in order, and only its audit event is stored (SPEC §14.6, P3-21).
     #[test]
@@ -366,11 +651,11 @@ mod tests {
             (
                 limited,
                 KID,
-                &["disabled", "count", "depth", "provider", "rate"][..],
+                &["disabled", "count", "depth", "pool", "rate"][..],
                 1,
             ),
-            (absent, LEAD, &["disabled", "provider"][..], 0),
-            (explicit, LEAD, &["provider"][..], 0),
+            (absent, LEAD, &["disabled", "pool"][..], 0),
+            (explicit, LEAD, &["pool"][..], 0),
         ] {
             run(
                 json!({"fixture": f, "steps": [
@@ -708,7 +993,7 @@ mod tests {
     fn whoever_stands_below_a_member_that_never_bound_ends_with_it() {
         let mut f = without_session(with_lineage(fixture()), "kid");
         let row = |name: &str, parent: &str, depth: u32, bound: bool| {
-            let mut m = json!({"member_id": name, "parent_member_id": parent, "provider": "codex",
+            let mut m = json!({"member_id": name, "parent_member_id": parent, "pool": "codex",
                 "depth": depth, "state": if bound { "active" } else { "admitted" },
                 "grants": [{"capability": "team.message", "scope": "*"}]});
             if bound {
@@ -802,7 +1087,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"member_id": "ak",
-            "parent_member_id": "alice", "provider": "codex", "depth": 1, "state": "active",
+            "parent_member_id": "alice", "pool": "codex", "depth": 1, "state": "active",
             "grants": [{"capability": "team.message", "scope": "*"}]}));
         // An `active` member has bound a session.
         f["sessions"].as_array_mut().unwrap().push(
@@ -900,7 +1185,7 @@ mod tests {
             .unwrap()
             .push(json!({"session_id": deep,
             "member_id": "deep", "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1}));
-        f["lineage"] = json!([{"member_id": "deep", "parent_member_id": "lead", "provider": "codex",
+        f["lineage"] = json!([{"member_id": "deep", "parent_member_id": "lead", "pool": "codex",
             "depth": 16, "state": "active",
             "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]}]);
         run(
@@ -931,7 +1216,7 @@ mod tests {
                 attach(),
                 {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-alice"},
+                        "binding": {"kind": "paseo", "handle": "agent-alice"},
                         "operation_id": "op-bind", "intent_id": INTENT}}
             ]}),
             json!({
@@ -1017,7 +1302,7 @@ mod tests {
                 member_id: "gone".parse().unwrap(),
                 generation: 1,
                 parent: "lead".parse().unwrap(),
-                pool: "codex".parse().unwrap(),
+                pool: Some("codex".parse().unwrap()),
                 grants_json: Some(b"[]".to_vec()),
                 depth: 1,
                 state: LineageState::Terminated,
@@ -1122,7 +1407,7 @@ mod tests {
                 .unwrap()
                 .push(json!({"session_id": deep,
                 "member_id": "deep", "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1}));
-            f["lineage"] = json!([{"member_id": "deep", "parent_member_id": "lead", "provider": "codex",
+            f["lineage"] = json!([{"member_id": "deep", "parent_member_id": "lead", "pool": "codex",
                 "depth": parent_depth, "state": "active",
                 "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]}]);
             let mut proposal = proposal_json("pending");
@@ -1204,7 +1489,7 @@ mod tests {
         members.retain(|m| m["member_id"] != "bob");
         members.push(json!({"member_id": "carol", "role_id": "worker", "pool": "codex"}));
         let create = |m: &str| {
-            json!({"action": "create", "member_id": m,
+            json!({"action": "create", "binding_kind": "paseo", "member_id": m,
             "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": format!("rk-c-{m}")})
         };
         let archive_bob = |epoch: u64| {
@@ -1212,7 +1497,7 @@ mod tests {
             "expected_session": {"session_id": BOB, "epoch": epoch}, "replay_key": "rk-a-bob"})
         };
         let reset_alice_again = || {
-            json!({"action": "reset", "member_id": "alice",
+            json!({"action": "reset", "binding_kind": "paseo", "member_id": "alice",
             "expected_session": {"session_id": ALICE, "epoch": 1},
             "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": "rk-r-alice"})
         };
@@ -1280,7 +1565,7 @@ mod tests {
             report("create_done", json!("l2.intents.0.intent_id"), 1, json!({"kind": "done"})),
             json!({"name": "carol_bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "carol",
-                    "binding": {"kind": "paseo", "agent_id": "agent-carol"}, "operation_id": "op-bind-carol",
+                    "binding": {"kind": "paseo", "handle": "agent-carol"}, "operation_id": "op-bind-carol",
                     "use_results": {"intent_id": "l2.intents.0.intent_id"}}}),
             report("reset_refused", json!("l2.intents.1.intent_id"), 1,
                 json!({"kind": "refused", "retryable": false, "reason": "launch failed"})),
@@ -1357,7 +1642,7 @@ mod tests {
                 attach(),
                 {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-alice"},
+                        "binding": {"kind": "paseo", "handle": "agent-alice"},
                         "operation_id": "op-bind", "intent_id": INTENT}},
                 reset("no_launch", "bob", "rk-x", Some(json!({"session_id": BOB, "epoch": 1}))),
                 reset("old_epoch", "alice", "rk-y", Some(json!({"session_id": ALICE, "epoch": 1}))),
@@ -1368,7 +1653,7 @@ mod tests {
                 lease("l"),
                 {"name": "rebound", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-alice-2"},
+                        "binding": {"kind": "paseo", "handle": "agent-alice-2"},
                         "operation_id": "op-rebound", "use_results": {"intent_id": "reset.intent_id"}}},
                 {"name": "pc_stale", "caller": "operator", "method": "paseo.placement.change",
                     "params": placement("op-pc-stale", 5)},
@@ -1615,7 +1900,7 @@ mod tests {
                 {"name": "approve", "caller": "operator", "method": "member.approve", "params": approve},
                 {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-alice"},
+                        "binding": {"kind": "paseo", "handle": "agent-alice"},
                         "operation_id": "op-bind", "intent_id": I1}},
                 {"name": "reset", "caller": "operator", "method": "member.reset",
                     "params": {"swarm_id": SWARM, "member_id": "alice", "replay_key": "rk-reset",
@@ -1884,7 +2169,7 @@ mod tests {
                 "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-a-alice"}]});
         let readd = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": d("de"),
             "policy": full, "operation_id": "op-readd",
-            "plan": [{"action": "create", "member_id": "alice", "launch_digest": d("bb"),
+            "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "alice", "launch_digest": d("bb"),
                 "prompt_digest": d("cc"), "replay_key": "rk-c-alice"}],
             "publication": {"publication_digest": d("ee"), "binding_kind": "paseo", "replay_key": "rk-pub"}});
         let mut readd_busy = readd.clone();
@@ -1907,7 +2192,7 @@ mod tests {
                 lease("l3"),
                 {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
                     "params": {"swarm_id": SWARM, "member_id": "alice",
-                        "binding": {"kind": "paseo", "agent_id": "agent-alice-2"},
+                        "binding": {"kind": "paseo", "handle": "agent-alice-2"},
                         "operation_id": "op-bind-alice",
                         "use_results": {"intent_id": "l3.intents.0.intent_id"}}},
                 {"name": "new_epoch", "connection": "w", "caller": "driver_a", "method": "message.send",

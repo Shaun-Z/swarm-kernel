@@ -84,7 +84,7 @@ mod tests {
         fn spawn(&mut self, name: &str) -> Result<Value, String> {
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
-                "member_id": name, "provider": "codex", "grants": [],
+                "member_id": name, "binding_kind": "paseo", "pool": "codex", "grants": [],
                 "request_digest": digest("aa"), "launch_digest": digest("ee"),
                 "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op});
             self.call("driver", "member.spawn", &p)
@@ -593,13 +593,14 @@ mod tests {
             let mut w = World::with(json!({
                 "sessions": [session(LEAD, "lead"), session(KID, "kid")],
                 "lineage": [{"member_id": "kid", "parent_member_id": "lead", "generation": 1,
-                    "state": "active", "depth": 1, "provider": "codex", "grants": [],
+                    "state": "active", "depth": 1, "pool": "codex", "grants": [],
                     "activated_epoch": 1}]}));
             let mut entry = json!({"action": action, "member_id": "kid", "replay_key": "rk",
                 "expected_session": {"session_id": KID, "epoch": 1}});
             if action == "reset" {
                 entry["launch_digest"] = json!(digest("11"));
                 entry["prompt_digest"] = json!(digest("22"));
+                entry["binding_kind"] = json!("paseo");
             }
             let members = ["lead", "bob", "kid"];
             for (n, plan, want) in [

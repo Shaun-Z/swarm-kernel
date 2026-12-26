@@ -138,14 +138,13 @@ wire_enum!(
 
 wire_enum!(
     /// Why a spawn is outside `spawn_policy` (§14.5), in wire order. `Pool`: the
-    /// child's pool is not in `allowed_pools`; its 0.3 wire name is `provider`, which
-    /// 0.4 renames `pool` (SPEC §15.11) with the 0.4 wire (H1-6).
+    /// child's pool is not in `allowed_pools`, or it has none.
     /// These words are also stored and part of `proposal_digest`: there they stay.
     SpawnReason {
         Disabled => "disabled",
         Count => "count",
         Depth => "depth",
-        Pool => "provider",
+        Pool => "pool",
         Rate => "rate",
     }
 );
@@ -302,7 +301,8 @@ pub struct LineageMember {
     pub member_id: MemberId,
     pub generation: u64,
     pub parent: MemberId,
-    pub pool: PoolId,
+    /// Absent is uncapped (SPEC §15.6).
+    pub pool: Option<PoolId>,
     /// Canonical JSON array of the wire grants (policy grant format). `None` means
     /// the default rules (a member imported from a Role without `grants`); spawned
     /// members always carry an explicit list.
@@ -347,7 +347,10 @@ pub struct Proposal {
     pub swarm: SwarmId,
     pub parent: MemberId,
     pub member_id: MemberId,
-    pub pool: PoolId,
+    /// Absent is uncapped (SPEC §15.6).
+    pub pool: Option<PoolId>,
+    /// The kind that its `create` gets (SPEC §15.8).
+    pub binding_kind: BindingKind,
     pub grants_json: Vec<u8>,
     pub depth: u32,
     pub request_digest: [u8; 32],
@@ -372,14 +375,15 @@ impl Proposal {
     pub fn same_request(
         &self,
         parent: &MemberId,
-        pool: &PoolId,
+        (pool, binding_kind): (Option<&PoolId>, &BindingKind),
         grants_json: &[u8],
         request_digest: &[u8; 32],
         launch: &LaunchDigests,
         replay_key: &ReplayKey,
     ) -> bool {
         &self.parent == parent
-            && &self.pool == pool
+            && self.pool.as_ref() == pool
+            && &self.binding_kind == binding_kind
             && self.grants_json == grants_json
             && &self.request_digest == request_digest
             && &self.launch == launch
@@ -423,9 +427,7 @@ pub struct Intent {
     pub lease_epoch: u64,
     pub outcome_unknown: bool,
     pub lease: Option<IntentLease>,
-    /// The kind it may be leased to (SPEC §15.8). Intents issued before store
-    /// version 14 were all 0.3 intents and were given kind `paseo` by the version 15
-    /// migration.
+    /// The kind it may be leased to (SPEC §15.8).
     pub binding_kind: BindingKind,
     /// The effect domain while it may have run (SPEC §15.8). An intent that may have
     /// run without a recorded pin (issued before store version 14) is pinned to an

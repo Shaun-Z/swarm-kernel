@@ -269,7 +269,7 @@ mod tests {
                 "epoch": 1}),
         );
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
-            "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
+            "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
             "grants": [{"capability": "team.message", "scope": "*"}]}]);
         f["messages"][0]["to_member_id"] = json!("kid");
         let mut h = authority_harness::<SqliteStore>(&f).expect("harness");

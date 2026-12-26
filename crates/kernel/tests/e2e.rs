@@ -426,7 +426,7 @@ mod tests {
             let member = text(&i["member_id"]);
             let bind = json!({"swarm_id": swarm, "member_id": member,
                 "intent_id": i["intent_id"], "operation_id": format!("b-{member}"),
-                "binding": {"kind": "paseo", "agent_id": format!("ag-{member}")}});
+                "binding": {"kind": "paseo", "handle": format!("ag-{member}")}});
             let bound = drv.call("session.bind", bind).unwrap();
             if member == "alice" {
                 alice = bound["session"].clone();
@@ -1454,7 +1454,7 @@ mod tests {
             .call(
                 "driver.attach",
                 json!({"swarm_id": SWARM, "worker_generation": 1,
-                    "expected_mode_revision": 1, "operation_id": "op-attach"}),
+                    "binding_kinds": ["paseo"], "operation_id": "op-attach"}),
             )
             .unwrap();
         assert_eq!(attached["driver_epoch"], json!(5), "{attached:?}");
@@ -1909,7 +1909,7 @@ mod tests {
             assert!(!shown.contains("NOT SHOWN"), "{shown}");
             let bound = |m: &str| {
                 json!({"member_id": m, "driver_id": driver_id,
-                    "binding": {"kind": "paseo", "agent_id": format!("ag-{m}")}})
+                    "binding": {"kind": "paseo", "handle": format!("ag-{m}")}})
             };
             let done = self.commit(&begun, &json!([bound("alice"), bound("bob")]));
             done["sessions"][0]["session"].clone()
@@ -2281,7 +2281,7 @@ mod tests {
             .unwrap();
         let spawn = |thief: &mut Client, name: &str, pool: &str| {
             let p = json!({"swarm_id": swarm, "parent": known["lead"], "member_id": name,
-                "provider": pool, "grants": [], "request_digest": digest("a"),
+                "binding_kind": "paseo", "pool": pool, "grants": [], "request_digest": digest("a"),
                 "launch_digest": digest("e"), "prompt_digest": digest("d"),
                 "replay_key": name, "operation_id": name});
             thief.call("member.spawn", p).unwrap()

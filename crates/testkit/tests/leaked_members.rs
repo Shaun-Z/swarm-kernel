@@ -189,7 +189,7 @@ mod tests {
             with: &str,
         ) -> Value {
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": epoch},
-                "member_id": name, "provider": with,
+                "member_id": name, "binding_kind": "paseo", "pool": with,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -209,7 +209,7 @@ mod tests {
             let work = self.work(runs);
             let i = work.iter().find(|i| i["member_id"] == name).expect("work");
             let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": i["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("h-{name}-{}", self.ops)},
+                "binding": {"kind": "paseo", "handle": format!("h-{name}-{}", self.ops)},
                 "operation_id": self.op()});
             id(&self.done(runs, "session.bind", &p)["session"]["session_id"])
         }
@@ -447,7 +447,7 @@ mod tests {
                 .chain(theirs)
                 .map(|(m, d)| {
                     json!({"member_id": m, "driver_id": d,
-                        "binding": {"kind": "paseo", "agent_id": format!("back-{m}")}})
+                        "binding": {"kind": "paseo", "handle": format!("back-{m}")}})
                 })
                 .collect();
             self.switch(p, &json!({"bindings": bindings}));
@@ -507,7 +507,7 @@ mod tests {
             let p = send(&at, "bob", self.op());
             let sends = self.ask("b", "message.send", &p).is_ok();
             let p = json!({"swarm_id": SWARM, "parent": at, "member_id": format!("n{}", self.ops),
-                "provider": "codex", "grants": [], "request_digest": digest("aa"),
+                "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": self.op(), "operation_id": self.op()});
             let spawns = self.ask("b", "member.spawn", &p).is_ok();
@@ -580,7 +580,7 @@ mod tests {
 
     /// An operator starts a new agent for `member`.
     fn create(member: &str) -> Value {
-        json!([{"action": "create", "member_id": member, "replay_key": format!("new-{member}"),
+        json!([{"action": "create", "binding_kind": "paseo", "member_id": member, "replay_key": format!("new-{member}"),
             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}])
     }
 
@@ -659,7 +659,7 @@ mod tests {
                     let work = w.work("b");
                     let p = json!({"swarm_id": SWARM, "member_id": "kid",
                         "intent_id": work[0]["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "bind"});
+                        "binding": {"kind": "paseo", "handle": "new"}, "operation_id": "bind"});
                     w.done("b", "session.bind", &p);
                 }
                 "end" => {
@@ -1051,7 +1051,7 @@ mod tests {
             let binding = if ["lead", "bob", "carol"].contains(&m) {
                 json!({"kind": "acme.chat", "handle": agent})
             } else {
-                json!({"kind": "paseo", "agent_id": agent})
+                json!({"kind": "paseo", "handle": agent})
             };
             let p = json!({"swarm_id": sw, "member_id": m, "intent_id": i["intent_id"],
                 "binding": binding,
@@ -1060,7 +1060,7 @@ mod tests {
         };
         let spawn = |w: &mut World<S>, who: &str, parent: &str, m: &str, pool: &str| {
             let p = json!({"swarm_id": sw, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": m, "provider": pool, "grants": grants,
+                "member_id": m, "binding_kind": "paseo", "pool": pool, "grants": grants,
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": format!("rk-{m}"),
                 "operation_id": w.op()});
@@ -1667,7 +1667,7 @@ mod tests {
         let mut w = World::<S>::new();
         let kid = w.member("a", LEAD, "kid", "b");
         w.commit(&["kid"], &json!([]));
-        let plan = json!([{"action": "reset", "member_id": "kid", "replay_key": "again",
+        let plan = json!([{"action": "reset", "binding_kind": "paseo", "member_id": "kid", "replay_key": "again",
             "expected_session": {"session_id": kid, "epoch": 1},
             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         w.commit(&["kid"], &plan);
@@ -1684,7 +1684,7 @@ mod tests {
             store.forget_askers(&swarm(), &name("own")).expect("forget");
             let own = w.bind("own", "b");
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": own, "epoch": 1},
-                "member_id": "below", "provider": with,
+                "member_id": "below", "binding_kind": "paseo", "pool": with,
                 "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": "rk-below",

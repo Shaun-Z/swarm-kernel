@@ -50,7 +50,7 @@ mod tests {
                 "capabilities": ["ack", "lifecycle", "ext.paseo"]})
         };
         let generated = |id: &str| {
-            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+            json!({"member_id": id, "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "team.message", "scope": "*"}]})
         };
@@ -390,7 +390,7 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
                 "member_id": name, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": name, "provider": "codex", "operation_id": "s"});
+                "replay_key": name, "binding_kind": "paseo", "pool": "codex", "operation_id": "s"});
             call(h, "driver_a", "member.spawn", &p)
         };
         let lost = || {
@@ -778,7 +778,7 @@ mod tests {
             .execute_batch(&format!(
                 "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
                  SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver, 'open', 0,
-                     CAST('{{\"kind\":\"paseo\",\"agent_id\":\"far\"}}' AS BLOB)
+                     CAST('{{\"kind\":\"paseo\",\"handle\":\"far\"}}' AS BLOB)
                  FROM sessions WHERE session_id = '{KID}'"
             ))
             .unwrap();

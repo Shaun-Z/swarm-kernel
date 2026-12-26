@@ -6,7 +6,7 @@ use rusqlite::ErrorCode;
 use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
-use swarm_kernel_core::ids::{BindingKind, DriverId, Handle, MessageId, Seq};
+use swarm_kernel_core::ids::{BindingKind, DriverId, Handle, MessageId, PoolId, Seq};
 use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
 
 pub fn corrupt() -> StoreError {
@@ -67,6 +67,32 @@ pub fn list_text(list: Option<&[u8]>) -> &[u8] {
 
 pub fn list_from(stored: Vec<u8>) -> Option<Vec<u8>> {
     (stored != NO_LIST).then_some(stored)
+}
+
+/// What the column `pool` holds for a member without one. It is no pool ID, and an empty or
+/// missing value is damage: without a pool a member has no limit, so a lost one may not read so.
+pub const NO_POOL: &str = "(none)";
+
+pub fn pool_text(pool: Option<&PoolId>) -> &str {
+    pool.map_or(NO_POOL, PoolId::as_str)
+}
+
+pub fn pool_from(stored: &str) -> Result<Option<PoolId>, StoreError> {
+    if stored == NO_POOL {
+        return Ok(None);
+    }
+    PoolId::parse(stored)
+        .map(Some)
+        .map_err(|_| StoreError::corrupt())
+}
+
+/// The kind that a new session is to get. It is never `none`, which only a session without a
+/// driver has.
+pub fn kind_from(stored: &str) -> Result<BindingKind, StoreError> {
+    match BindingKind::parse(stored) {
+        Ok(kind) if !kind.is_none() => Ok(kind),
+        _ => Err(StoreError::corrupt()),
+    }
 }
 
 /// A stored integer as `u64`; negative values are corruption.
@@ -229,6 +255,33 @@ impl Row {
             Ok(record)
         } else {
             Err(StoreError::corrupt())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_without_a_pool_says_so() {
+        let pool: PoolId = "codex".parse().unwrap();
+        for some in [None, Some(&pool)] {
+            assert_eq!(pool_from(pool_text(some)).unwrap().as_ref(), some);
+        }
+        // Without a pool there is no limit, so a lost value is never read as none.
+        for lost in ["", " ", "null", "none", "(None)", "(none) "] {
+            let read = pool_from(lost);
+            assert!(!matches!(read, Ok(None)), "{lost:?}");
+        }
+        assert!(pool_from("").is_err());
+    }
+
+    #[test]
+    fn a_new_session_has_a_kind() {
+        assert_eq!(kind_from("acme.chat").unwrap().as_str(), "acme.chat");
+        for bad in ["", "none", "Paseo", "(none)"] {
+            assert!(kind_from(bad).is_err(), "{bad:?}");
         }
     }
 }

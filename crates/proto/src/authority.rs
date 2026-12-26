@@ -232,24 +232,11 @@ pub enum OperationLookupResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// `driver.attach` in both shapes until H1-7 (Lead #119 Q1): 0.3 with
-/// `expected_mode_revision`, 0.4 (`driver.attach.params_v0_4`) with `binding_kinds`.
-/// One of the two must be present; a 0.3 attach declares kind `paseo` only.
+/// `driver.attach` (SPEC §15.4): the kinds are those that the driver can serve.
 pub struct DriverAttachParams {
     pub swarm_id: Str<SwarmId>,
     pub worker_generation: Uint53,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub expected_mode_revision: Option<Uint53>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub binding_kinds: Option<Vec<Str<BindingKind>>>,
+    pub binding_kinds: Vec<Str<BindingKind>>,
     pub operation_id: Str<OperationId>,
 }
 
@@ -666,7 +653,7 @@ mod tests {
             serde_json::from_value::<DriverAttachParams>(json!({
                 "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                 "worker_generation": 9_007_199_254_740_992_u64,
-                "expected_mode_revision": 1,
+                "binding_kinds": ["paseo"],
                 "operation_id": "op-1"
             }))
             .is_err()

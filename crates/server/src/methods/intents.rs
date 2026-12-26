@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord};
 use swarm_kernel_core::binding::{
-    EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
+    EffectDomain, intent_may_have_run, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::plan::IntentPart;
@@ -408,6 +408,7 @@ impl<S: Store> Service<S> {
                     serde_json::from_slice::<DriverBinding>(b)
                         .map_err(|_| KernelError::Internal)?
                         .kind
+                        .0
                 }
                 // Every caller names the kind; none is ever guessed (Lead #201).
                 None => return Err(KernelError::Internal),
@@ -1582,10 +1583,7 @@ impl<S: Store> Service<S> {
             }
             PlanAction::Archive => spec.binding = session.map(|s| s.binding.clone()),
         }
-        spec.binding_kind = planned_kind(e, session)
-            .transpose()
-            .map(|k| self.decoded(&swarm, "session", k))
-            .transpose()?;
+        spec.binding_kind = e.binding_kind.as_ref().map(|k| k.0.clone());
         if e.action != PlanAction::Create {
             spec.expected_session = session.map(pin);
         }
@@ -1698,27 +1696,12 @@ pub(crate) fn effect_domain(i: &Intent) -> Option<EffectDomain> {
     })
 }
 
-/// The kind of the session that a plan entry asks for (SPEC §15.8, Lead #201), where `session`
-/// is the current one of its member: the kind of the entry. Without it a `reset` keeps that of
-/// the session, and a `create` is 0.3 input. A `reset` that names another kind is the gated
-/// kind change. An `archive` starts nothing.
-pub(crate) fn planned_kind(
-    e: &PlanEntryWire,
-    session: Option<&SessionRecord>,
-) -> Result<Option<BindingKind>, Unreadable> {
-    match (e.action, &e.binding_kind) {
-        (PlanAction::Archive, _) => Ok(None),
-        (_, Some(k)) => Ok(Some(k.0.clone())),
-        (PlanAction::Create, None) => Ok(Some(kind_from_0_3_input())),
-        (PlanAction::Reset, None) => session.map(session_kind).transpose(),
-    }
-}
-
 /// The kind of a stored session's binding.
 pub(crate) fn session_kind(s: &SessionRecord) -> Result<BindingKind, Unreadable> {
     Ok(serde_json::from_slice::<DriverBinding>(&s.binding)
         .map_err(unreadable)?
-        .kind)
+        .kind
+        .0)
 }
 
 fn outcome_name(o: &IntentOutcomeWire) -> &'static str {
@@ -1754,7 +1737,7 @@ mod tests {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            binding_kind: BindingKind::paseo(),
+            binding_kind: "acme.chat".parse().unwrap(),
             pin: None,
             issued_at: WallMs(0),
             expires_at: WallMs(1),

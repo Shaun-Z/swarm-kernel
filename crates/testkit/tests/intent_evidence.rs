@@ -124,7 +124,7 @@ mod tests {
     /// The `generation`-th attach; a repeated generation is the same worker's reconnect.
     fn attach(name: &str, conn: &str, who: &str, generation: u64) -> Value {
         let params = json!({"swarm_id": SWARM, "worker_generation": generation,
-            "expected_mode_revision": 1, "operation_id": format!("op-{name}")});
+            "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")});
         step(name, conn, who, "driver.attach", params)
     }
 
@@ -447,7 +447,7 @@ mod tests {
     fn a_report_or_bind_after_a_reconnect_is_too_late() {
         let report = json!({"intent_id": I1, "lease_epoch": 1, "outcome": {"kind": "done"}});
         let bind = json!({"swarm_id": SWARM, "member_id": "bob", "intent_id": I2,
-            "binding": {"kind": "paseo", "agent_id": "agent-bob"},
+            "binding": {"kind": "paseo", "handle": "agent-bob"},
             "operation_id": "op-bind"});
         run(
             "late report and bind",
@@ -750,7 +750,7 @@ mod tests {
             )
         ]));
         let bind = json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I1,
-            "binding": {"kind": "paseo", "agent_id": "agent-late"}, "operation_id": "op-late"});
+            "binding": {"kind": "paseo", "handle": "agent-late"}, "operation_id": "op-late"});
         let cleaned = json!({"lease_epoch": 1, "outcome": {"kind": "done"},
             "use_results": {"intent_id": "cleanup.intents.0.intent_id"}});
         run(
@@ -922,7 +922,7 @@ mod tests {
             json!({"member_id": "kid", "generation": 1, "origin": "spawn"})
         )]));
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
-            "provider": "codex", "state": "admitted"}]);
+            "pool": "codex", "state": "admitted"}]);
         run(
             "never bound",
             &f,

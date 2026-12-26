@@ -17,7 +17,7 @@ use crate::ids::{BindingKind, DriverId, Handle, IdError, OperatorId, SessionId};
 use crate::lineage::IntentState;
 use crate::traits::WallMs;
 
-/// A session's binding `{kind, handle}` (`driver_binding_v0_4`).
+/// A session's binding `{kind, handle}` (`driver_binding`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Binding {
     pub kind: BindingKind,
@@ -31,15 +31,6 @@ impl Binding {
         Ok(Self {
             kind: BindingKind::none(),
             handle: Handle::parse(&session.to_string())?,
-        })
-    }
-
-    /// A 0.3 binding `{kind: "paseo", agent_id}` read as kind `paseo` with the agent ID
-    /// as handle (Lead #119 Q1).
-    pub fn paseo(agent_id: &str) -> Result<Self, IdError> {
-        Ok(Self {
-            kind: BindingKind::paseo(),
-            handle: Handle::parse(agent_id)?,
         })
     }
 
@@ -69,17 +60,6 @@ pub fn owner_fits_bytes(owner: &SessionOwner, session: &SessionId, binding: &[u8
 /// canonical JSON with `kind` first.
 pub fn binding_bytes_pull_only(bytes: &[u8]) -> bool {
     bytes.starts_with(br#"{"kind":"none","#)
-}
-
-/// The `binding_kind` of a `create` or `reset` built from 0.3 input that names no
-/// kind: a 0.3 `member.spawn` or `member.approve`, a plan `create` entry without
-/// `binding_kind`, and a 0.3 `driver.attach`. 0.3 has only
-/// Paseo bindings (`{kind: "paseo", agent_id}`, Lead #119 Q1), so this is a fact
-/// about 0.3 input, not a default: no other place in the kernel names `paseo` as a
-/// kind. H1-7 removes it with the rest of the 0.3 input; a 0.4 create entry and a
-/// 0.4 `member.spawn` without a kind get `invalid_params` (SPEC §15.8, Lead #201).
-pub fn kind_from_0_3_input() -> BindingKind {
-    BindingKind::paseo()
 }
 
 /// Why a session ended without a new bind (SPEC §15.4 "A session ends").
@@ -446,13 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn a_0_3_binding_reads_as_kind_paseo() {
-        let b = Binding::paseo("agent-42").unwrap();
-        assert_eq!(b.kind.as_str(), "paseo");
-        assert_eq!(b.handle.as_str(), "agent-42");
-    }
-
-    #[test]
     fn bound_means_may_have_been_handed_off() {
         assert!(delivery_bound(st(S::Dispatching, false)));
         assert!(delivery_bound(st(S::Uncertain, true)));
@@ -713,7 +686,7 @@ mod tests {
 
     #[test]
     fn a_pinned_intent_stays_with_its_principal_and_kind() {
-        let paseo = BindingKind::paseo();
+        let paseo = BindingKind::parse("paseo").unwrap();
         let codex = BindingKind::parse("codex-app-server").unwrap();
         let pin = EffectDomain {
             principal: driver(1),

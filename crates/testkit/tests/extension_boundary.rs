@@ -94,7 +94,7 @@ mod tests {
         ("lanes", "swarm recipient sender position"),
         (
             "lineage",
-            "swarm_id member_id generation parent_member_id provider grants \
+            "swarm_id member_id generation parent_member_id pool grants \
              depth state origin_node admitted_at activated_at activated_epoch \
              terminated_at terminated_reason terminated_by counted",
         ),
@@ -131,7 +131,7 @@ mod tests {
         ),
         (
             "proposals",
-            "proposal_id swarm_id parent_member_id member_id provider grants \
+            "proposal_id swarm_id parent_member_id member_id pool binding_kind grants \
              depth request_digest launch_digest prompt_digest replay_key \
              reasons proposal_digest state created_at expires_at decided_at \
              decided_by decision_auth decision_grant asked_by",
@@ -202,11 +202,6 @@ mod tests {
     const EXCEPTIONS: &[Exception] = &[
         (
             "core/src/authority.rs",
-            "H1-7: the 0.3 form of `driver.attach` names it",
-            &[("mode_revision", 2)],
-        ),
-        (
-            "core/src/authority.rs",
             "stays: `placement` of `swarm.create` is one opaque text",
             &[("placement", 6)],
         ),
@@ -217,9 +212,9 @@ mod tests {
                 ("Placement", 2),
                 ("Registration", 2),
                 ("SwitchState", 5),
-                ("TransitionPhase", 4),
+                ("TransitionPhase", 3),
                 ("is_sound", 1),
-                ("open_phase", 5),
+                ("open_phase", 4),
                 ("paseo", 4),
                 ("placed_by", 1),
                 ("registration", 2),
@@ -232,13 +227,11 @@ mod tests {
             "stays: the revision of the core `placement`",
             &[("placement_revision", 6)],
         ),
-        ("core/src/binding.rs", "H1-7", &[("paseo", 3)]),
         (
             "core/src/delivery.rs",
             "stays: the state machine of a delivery has a function of this name",
             &[("transition", 1)],
         ),
-        ("core/src/ids.rs", "H1-7", &[("paseo", 4)]),
         (
             "core/src/ids.rs",
             "stays: the types of all IDs are made in one place",
@@ -534,7 +527,6 @@ mod tests {
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[("paseo", 1), ("serves_extension", 2)],
         ),
-        ("proto/src/wire.rs", "H1-7", &[("paseo", 7)]),
         (
             "proto/src/wire.rs",
             "stays: `placement` of `swarm.create` is one opaque text",
@@ -548,7 +540,7 @@ mod tests {
         (
             "proto/src/wire.rs",
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
-            &[("PublicationWire", 1), ("WorkspaceWire", 1)],
+            &[("PublicationWire", 1), ("WorkspaceWire", 1), ("paseo", 2)],
         ),
         (
             "server/src/caller.rs",
@@ -802,8 +794,8 @@ mod tests {
         ),
         (
             "store/src/lib.rs",
-            "H1-7, and test fixtures that write or print the tables of the extension",
-            &[("paseo", 18)],
+            "stays: test fixtures that write or print the tables of the extension",
+            &[("paseo", 17)],
         ),
         (
             "store/src/lib.rs",

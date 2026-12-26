@@ -1860,12 +1860,6 @@ macro_rules! binding_parts {
              CASE WHEN json_valid(CAST(",
             $column,
             " AS TEXT))
-                THEN json_extract(CAST(",
-            $column,
-            " AS TEXT), '$.agent_id') END,
-             CASE WHEN json_valid(CAST(",
-            $column,
-            " AS TEXT))
                 THEN (SELECT COUNT(*) FROM json_each(CAST(",
             $column,
             " AS TEXT))) END"
@@ -1877,7 +1871,7 @@ pub(crate) use binding_parts;
 /// The columns [`session_record`] reads, from `sessions AS s`. The ninth says that the row
 /// contradicts itself: its member's latest session, not ended, yet marked as replaced, or a
 /// word that does not fit the time of the end.
-/// The last four are the parts of the binding.
+/// The last but one are the parts of the binding.
 const SESSION_COLUMNS: &str = concat!(
     "s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.binding, s.ended_at, s.end_reason,
      s.state IS NOT iif(s.ended_at IS NULL, 'open', 'ended')
@@ -1888,23 +1882,17 @@ const SESSION_COLUMNS: &str = concat!(
     ", s.suspended"
 );
 
-/// Whether the parts of a stored binding, from the column `first` on, are one of its two
-/// shapes: `{kind, handle}`, or
-/// `{kind: "paseo", agent_id}` as 0.3 wrote it.
+/// How many columns [`SESSION_COLUMNS`] has. `suspended` is the last one.
+const SESSION_WIDTH: usize = 13;
+
+/// Whether the parts of a stored binding, from the column `first` on, are `{kind, handle}`.
 pub(crate) fn binding_reads(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<bool> {
     let kind: Option<String> = r.get(first)?;
     let handle: Option<String> = r.get(first.saturating_add(1))?;
-    let agent: Option<String> = r.get(first.saturating_add(2))?;
-    let fields: Option<i64> = r.get(first.saturating_add(3))?;
-    let Some(kind) = kind.and_then(|k| BindingKind::parse(&k).ok()) else {
-        return Ok(false);
-    };
-    let handle = match (handle, agent) {
-        (Some(h), None) => h,
-        (None, Some(a)) if kind == BindingKind::paseo() => a,
-        _ => return Ok(false),
-    };
-    Ok(fields == Some(2) && Handle::parse(&handle).is_ok())
+    let fields: Option<i64> = r.get(first.saturating_add(2))?;
+    Ok(fields == Some(2)
+        && kind.is_some_and(|k| BindingKind::parse(&k).is_ok())
+        && handle.is_some_and(|h| Handle::parse(&h).is_ok()))
 }
 
 fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecord, StoreError>> {
@@ -1925,7 +1913,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
     );
     let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
     let sound = !r.get::<_, bool>(8)? && binding_reads(r, 9)?;
-    let suspended: i64 = r.get(13)?;
+    let suspended: i64 = r.get(SESSION_WIDTH - 1)?;
     Ok((|| {
         if !sound {
             return Err(corrupt());
@@ -2076,7 +2064,9 @@ fn damaged_open_sessions(
             continue;
         }
         let sound = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
-            Ok(_) => r.get::<_, bool>(15).map_err(|e| sql_err(&e))?,
+            Ok(_) => r
+                .get::<_, bool>(SESSION_WIDTH + 1)
+                .map_err(|e| sql_err(&e))?,
             Err(StoreError::Corrupt(_)) => false,
             Err(e) => return Err(e),
         };
@@ -2088,7 +2078,7 @@ fn damaged_open_sessions(
         damaged.push(DamagedRow {
             swarm: text(1).and_then(|s| s.parse().ok()),
             session: DamagedSession {
-                row: r.get(14).map_err(|e| sql_err(&e))?,
+                row: r.get(SESSION_WIDTH).map_err(|e| sql_err(&e))?,
                 session_id: text(0).and_then(|s| s.parse().ok()),
                 member: text(2).and_then(|s| s.parse().ok()),
                 epoch: r

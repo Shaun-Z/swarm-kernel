@@ -46,7 +46,12 @@ pub struct LineageMemberWire {
     pub member_id: Str<MemberId>,
     pub generation: Positive,
     pub parent_member_id: Str<MemberId>,
-    pub provider: Str<PoolId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pool: Option<Str<PoolId>>,
     /// Absent means the default rules (an imported member whose Role has no
     /// `grants`); spawned members always carry an explicit list.
     #[serde(
@@ -74,7 +79,13 @@ pub struct ProposalWire {
     pub proposal_id: Str<ProposalId>,
     pub parent_member_id: Str<MemberId>,
     pub member_id: Str<MemberId>,
-    pub provider: Str<PoolId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pool: Option<Str<PoolId>>,
+    pub binding_kind: Str<BindingKind>,
     pub grants: Vec<GrantWire>,
     pub depth: u32,
     pub request_digest: Digest,
@@ -114,7 +125,10 @@ pub struct ProposalDigestInput<'a> {
     pub proposal_id: Str<ProposalId>,
     pub parent_member_id: &'a Str<MemberId>,
     pub member_id: &'a Str<MemberId>,
-    pub provider: &'a Str<PoolId>,
+    /// Left out when the proposal has none, so that "no pool" has a digest of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<&'a Str<PoolId>>,
+    pub binding_kind: &'a Str<BindingKind>,
     pub grants: &'a [GrantWire],
     pub depth: u32,
     pub request_digest: &'a Digest,
@@ -223,7 +237,13 @@ pub struct MemberSpawnParams {
     pub swarm_id: Str<SwarmId>,
     pub parent: SessionRef,
     pub member_id: Str<MemberId>,
-    pub provider: Str<PoolId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pool: Option<Str<PoolId>>,
+    pub binding_kind: Str<BindingKind>,
     pub grants: Vec<GrantWire>,
     pub request_digest: Digest,
     pub launch_digest: Digest,
@@ -234,7 +254,9 @@ pub struct MemberSpawnParams {
 
 impl Limits for MemberSpawnParams {
     fn within_limits(&self) -> bool {
-        self.grants.len() <= swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS
+        // No driver creates a pull-only session (SPEC §15.4).
+        !self.binding_kind.0.is_none()
+            && self.grants.len() <= swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS
             && grants_within_bytes(&self.grants)
     }
 }
@@ -610,11 +632,7 @@ pub struct PlanEntryWire {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_digest: Option<Digest>,
-    /// 0.4 `plan_entry_v0_4` (SPEC §15.8): the kind of the new session of a `create`
-    /// or `reset`. Accepted on every version until H1-7, as `driver.attach`'s two
-    /// shapes are (Lead #201). Absent on a `reset`: the expected session's kind; on a
-    /// `create`: [`kind_from_0_3_input`](swarm_kernel_core::binding::kind_from_0_3_input)
-    /// until H1-7 makes it required.
+    /// The kind of the new session of a `create` or `reset` (SPEC §15.8).
     #[serde(
         default,
         deserialize_with = "present",
@@ -627,11 +645,11 @@ pub struct PlanEntryWire {
 impl PlanEntryWire {
     /// The schema's `allOf`: `create` and `reset` need both digests, `archive` takes
     /// none; `reset` and `archive` need `expected_session`, `create` takes none. A
-    /// `binding_kind` names the kind of a new session: `create` and `reset` only, and
+    /// `binding_kind` names the kind of a new session: `create` and `reset` need it, and it is
     /// never the pull-only `none` (no attachment declares it, SPEC §15.4).
     pub fn is_well_formed(&self) -> bool {
         let kind = match &self.binding_kind {
-            None => true,
+            None => self.action == PlanAction::Archive,
             Some(k) => self.action != PlanAction::Archive && !k.0.is_none(),
         };
         if !kind {
@@ -689,7 +707,8 @@ pub fn proposal_digest(
     use sha2::Digest as _;
     let parent = Str(p.parent.clone());
     let member = Str(p.member_id.clone());
-    let provider = Str(p.pool.clone());
+    let pool = p.pool.clone().map(Str);
+    let kind = Str(p.binding_kind.clone());
     let grants: Vec<GrantWire> = serde_json::from_slice(&p.grants_json).ok()?;
     let request = Digest::sha256(&p.request_digest);
     let launch = Digest::sha256(&p.launch.launch);
@@ -701,7 +720,8 @@ pub fn proposal_digest(
         proposal_id: Str(p.proposal_id),
         parent_member_id: &parent,
         member_id: &member,
-        provider: &provider,
+        pool: pool.as_ref(),
+        binding_kind: &kind,
         grants: &grants,
         depth: p.depth,
         request_digest: &request,
@@ -758,17 +778,19 @@ mod tests {
 
     /// The digest of a stored proposal never changes: the kernel compares it at every start
     /// (SPEC §15.11). The reasons keep the names they had when it was made, whatever a later
-    /// wire calls them. The value was calculated apart from this code.
+    /// wire calls them. The values were calculated apart from
+    /// this code.
     #[test]
     fn a_proposal_digest_is_the_same_for_good() {
         use swarm_kernel_core::lineage::{LaunchDigests, Proposal, ProposalState};
         use swarm_kernel_core::traits::WallMs;
-        let p = Proposal {
+        let mut p = Proposal {
             proposal_id: "prop_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
             swarm: SWARM.parse().unwrap(),
             parent: "alice".parse().unwrap(),
             member_id: "kid".parse().unwrap(),
-            pool: "codex".parse().unwrap(),
+            pool: Some("codex".parse().unwrap()),
+            binding_kind: "acme.chat".parse().unwrap(),
             grants_json:
                 br#"[{"capability":"team.message","scope":"*"},{"capability":"swarm.spawn"}]"#
                     .to_vec(),
@@ -790,10 +812,19 @@ mod tests {
             decision_grant: None,
             asked_by: None,
         };
-        let digest = proposal_digest(p.swarm, &p).unwrap();
+        let digest = |p: &Proposal| {
+            let made = proposal_digest(p.swarm, p).unwrap();
+            Digest::sha256(&made).as_str().to_owned()
+        };
         assert_eq!(
-            Digest::sha256(&digest).as_str(),
-            "sha256:d78ca9f3737f0261f109def8d0434536bebc8e845a0376dab2a0568eef2bd1b9"
+            digest(&p),
+            "sha256:78f38bcb2078cfcf6046c4eb4dda10aca09219bd91c1cde045e3b65cf1625e76"
+        );
+        // "No pool" has a digest of its own (SPEC §15.8).
+        p.pool = None;
+        assert_eq!(
+            digest(&p),
+            "sha256:c45dc1f37d12984dcccda10e3a5c362b691140eaeb1e962dda4137f1cf736262"
         );
     }
 

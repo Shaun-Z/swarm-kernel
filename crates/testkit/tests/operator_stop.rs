@@ -55,7 +55,7 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1}],
             "grants": []
         })
@@ -280,7 +280,7 @@ mod tests {
             k.ok(
                 "driver",
                 "driver.attach",
-                &json!({"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+                &json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                     "operation_id": "op-attach"}),
             );
             let begun = k.ok("operator", "paseo.swarm.mode.begin", &begin);

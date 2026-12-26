@@ -67,7 +67,7 @@ mod tests {
                 "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
-            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": ["lead"]}],
                 "state": "active", "admitted_at_ms": NOW}],
             "principals": {
@@ -102,7 +102,7 @@ mod tests {
     fn attach(conn: &str) -> Value {
         json!({"name": format!("attach_{conn}"), "connection": conn, "caller": "driver_a",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": format!("op-attach-{conn}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{conn}")}})
     }
 
     fn check_step(name: &str, actor: &str, capability: &str, scope: Option<&str>) -> Value {
@@ -232,7 +232,7 @@ mod tests {
         f["config"] = json!({"capability_check_burst": 2, "capability_check_per_minute": 1});
         let b_attach = json!({"name": "attach_b", "connection": "v", "caller": "driver_b",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 2,
-                "expected_mode_revision": 1, "operation_id": "op-attach-b"}});
+                "binding_kinds": ["paseo"], "operation_id": "op-attach-b"}});
         let b_check = json!({"name": "b_check", "connection": "v", "caller": "driver_b",
             "method": "capability.check", "params": {"swarm_id": SWARM,
                 "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
@@ -432,7 +432,7 @@ mod tests {
         let lineage: Vec<Value> = (0..300)
             .map(|i| {
                 json!({"member_id": format!("g{i:03}"), "parent_member_id": "lead",
-                "provider": "codex", "grants": [], "state": "active", "admitted_at_ms": NOW})
+                "pool": "codex", "grants": [], "state": "active", "admitted_at_ms": NOW})
             })
             .collect();
         f["lineage"] = json!(lineage);
@@ -507,7 +507,7 @@ mod tests {
             ]);
             let proposal = |id: &str, member: &str| {
                 json!({"proposal_id": id, "parent_member_id": "lead", "member_id": member,
-                    "provider": "codex", "request_digest": d("aa"), "launch_digest": d("bb"),
+                    "binding_kind": "paseo", "pool": "codex", "request_digest": d("aa"), "launch_digest": d("bb"),
                     "prompt_digest": d("cc"), "replay_key": format!("rk-{member}"),
                     "reasons": ["disabled"], "created_at_ms": NOW})
             };
@@ -732,7 +732,7 @@ mod tests {
         let mut f = fixture();
         if let Some(l) = f["lineage"].as_array_mut() {
             l.push(json!({"member_id": "gone", "parent_member_id": "alice",
-                "provider": "codex", "state": "terminated", "admitted_at_ms": NOW,
+                "pool": "codex", "state": "terminated", "admitted_at_ms": NOW,
                 "terminated_at_ms": NOW}));
         }
         if let Some(ss) = f["sessions"].as_array_mut() {
@@ -769,7 +769,7 @@ mod tests {
                 Some(json!({"member_id": "bob"}))
             ),
             feed(
-                "agent_id",
+                "handle",
                 "driver_a",
                 "message.list",
                 Some(json!("paseo-agent-1234"))
@@ -805,7 +805,7 @@ mod tests {
                     all.push(json!({"name": "attach_b", "connection": "v",
                         "caller": "driver_b", "method": "driver.attach",
                         "params": {"swarm_id": SWARM, "worker_generation": 2,
-                            "expected_mode_revision": 1, "operation_id": "op-attach-b"}}));
+                            "binding_kinds": ["paseo"], "operation_id": "op-attach-b"}}));
                     step["connection"] = json!("v");
                 }
                 _ => {}
@@ -826,7 +826,7 @@ mod tests {
                 {"name": "other_driver", "error_code": "not_found"},
                 {"name": "no_viewer", "error_code": "invalid_params"},
                 {"name": "member_id", "error_code": "invalid_params"},
-                {"name": "agent_id", "error_code": "invalid_params"},
+                {"name": "handle", "error_code": "invalid_params"},
                 {"name": "plugin_field", "error_code": "invalid_params"},
                 // An operator must not send `viewer` (SPEC §7.1). Only a driver's read
                 // with one needs an attachment.
@@ -850,7 +850,7 @@ mod tests {
         // the topology exception does not apply to it.
         if let Some(l) = f["lineage"].as_array_mut() {
             l.push(json!({"member_id": "mute", "parent_member_id": "alice",
-                "provider": "codex",
+                "pool": "codex",
                 "grants": [{"capability": "files.read", "scope": ["/repo/a.md"]}],
                 "state": "active", "admitted_at_ms": NOW}));
         }

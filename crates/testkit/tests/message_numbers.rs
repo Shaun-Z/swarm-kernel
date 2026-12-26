@@ -142,7 +142,7 @@ mod tests {
         if bind {
             let bound = |m: &str| {
                 json!({"member_id": m, "driver_id": DRV,
-                "binding": {"kind": "paseo", "agent_id": m}})
+                "binding": {"kind": "paseo", "handle": m}})
             };
             p["bindings"] = json!([bound("lead"), bound("alice")]);
         }
@@ -152,7 +152,7 @@ mod tests {
     fn attach(mode: u64) -> Value {
         json!({"name": format!("attach-{mode}"), "caller": "driver", "connection": "w",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": mode,
-                "expected_mode_revision": mode, "operation_id": format!("op-attach-{mode}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{mode}")}})
     }
 
     /// `lead` writes to `alice` from the session commit step `of` made.

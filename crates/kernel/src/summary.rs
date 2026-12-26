@@ -20,7 +20,7 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ext_paseo::READ_METHODS;
 use swarm_kernel_core::ext_paseo::shadow::{WindowRecord, WindowState};
 use swarm_kernel_core::ext_paseo::switch::ConfirmedDifference;
-use swarm_kernel_core::ids::{MemberId, OperatorId, SwarmId, WindowId};
+use swarm_kernel_core::ids::{MemberId, OperatorId, PoolId, SwarmId, WindowId};
 use swarm_kernel_core::lineage::{
     Intent, IntentKind, IntentState, LaunchDigests, Proposal, ProposalState, SpawnPolicy,
 };
@@ -50,7 +50,7 @@ use swarm_kernel_proto::wire::{
     self, CreateRegistrationWire, DeliveryResolveParams, GrantWire, PolicyCommitParams, SessionRef,
     SwarmCreateParams, grant_to_core,
 };
-use swarm_kernel_server::approval::{Adopted, Facts, RightsBefore, planned_kind};
+use swarm_kernel_server::approval::{Adopted, Facts, RightsBefore};
 use swarm_kernel_server::{Imported, OpenNow, Openable, Service, Store};
 
 use crate::operator::Request;
@@ -461,9 +461,8 @@ fn credential_lines(
 
 const ACTS: &str = "  Whoever holds the credential acts as this member.";
 
-/// One plan entry, whatever the rules of its action say: the call checks them. `session` is the
-/// current one of its member.
-fn plan_line(e: &PlanEntryWire, session: Option<&SessionRecord>) -> Result<String, String> {
+/// One plan entry, whatever the rules of its action say: the call checks them.
+fn plan_line(e: &PlanEntryWire) -> String {
     let PlanEntryWire {
         action,
         member_id,
@@ -478,28 +477,14 @@ fn plan_line(e: &PlanEntryWire, session: Option<&SessionRecord>) -> Result<Strin
         PlanAction::Reset => "reset",
         PlanAction::Archive => "archive",
     };
-    let same = action == "reset"
-        && session
-            .zip(expected_session.as_ref())
-            .is_some_and(|(s, e)| s.session_id == e.session_id.0 && s.epoch.get() == e.epoch.get());
     let mut text = format!("    {action} {}", quoted(member_id.0.as_str()));
     if let Some(s) = expected_session {
         text += &format!(" session {}", session_ref(s));
     }
     if let Some(k) = binding_kind {
         text += &format!(" binding_kind {}", quoted(k.0.as_str()));
-    } else if action == "create" || same {
-        // The commit takes the same one, and only while this session is the current one.
-        if let Some(k) = planned_kind(e, session).map_err(unreadable)? {
-            text += &format!(" binding_kind {} (absent: ", quoted(k.as_str()));
-            text += if same {
-                "that of the session)"
-            } else {
-                "default)"
-            };
-        }
-    } else if action == "reset" {
-        text += " binding_kind (absent, and the session is not the current one)";
+    } else if action != "archive" {
+        text += " binding_kind (absent: the call refuses it)";
     }
     for (name, digest) in [
         ("launch_digest", launch_digest),
@@ -510,7 +495,7 @@ fn plan_line(e: &PlanEntryWire, session: Option<&SessionRecord>) -> Result<Strin
         }
     }
     text += &format!(" replay_key {}", quoted(replay_key.0.as_str()));
-    Ok(text)
+    text
 }
 
 // ------------------------------------------------------------------ policies
@@ -540,10 +525,7 @@ impl<'a> Seat<'a> {
     }
 
     fn pool(&self) -> String {
-        match &self.member.pool {
-            Some(p) => quoted(p.as_str()),
-            None => "(none: uncapped)".to_owned(),
-        }
+        pool_text(self.member.pool.as_ref())
     }
 
     /// Only the policy of a `native` Swarm names generated members.
@@ -745,7 +727,7 @@ fn create_lines(p: SwarmCreateParams) -> Result<Lines, String> {
                 "request file: every plan entry must be a create with a binding_kind".into(),
             );
         }
-        lines.push(plan_line(e, None)?);
+        lines.push(plan_line(e));
     }
     Ok(lines)
 }
@@ -888,15 +870,7 @@ fn commit_lines<S: Store>(
     };
     let added = next.members().filter(|m| !known(&m.id));
     let added: Lines = added.map(|m| Seat::of(&next, m).line()).collect();
-    let plan = plan
-        .map(|p| {
-            let line = |e: &PlanEntryWire| {
-                let session = store.current_session(&swarm, &e.member_id.0);
-                plan_line(e, session.map_err(unreadable)?.as_ref())
-            };
-            p.iter().map(line).collect::<Result<Lines, String>>()
-        })
-        .transpose()?;
+    let plan = plan.map(|p| p.iter().map(plan_line).collect::<Lines>());
 
     let numbers = [
         ("removed", removed.len()),
@@ -1048,7 +1022,7 @@ fn adopted_text<S: Store>(
         ),
         format!(
             "      until now: pool {} grants: {}",
-            quoted(before.pool.as_str()),
+            pool_text(before.pool.as_ref()),
             grants_text(before.grants.as_deref())
         ),
     ];
@@ -1137,6 +1111,7 @@ fn approve_lines<S: Store>(service: &Service<S>, p: MemberApproveParams) -> Resu
         parent,
         member_id,
         pool,
+        binding_kind,
         grants_json,
         depth,
         request_digest,
@@ -1168,7 +1143,8 @@ fn approve_lines<S: Store>(service: &Service<S>, p: MemberApproveParams) -> Resu
                 quoted(parent.as_str())
             ),
         ),
-        field("pool", quoted(pool.as_str())),
+        field("pool", pool_text(pool.as_ref())),
+        field("binding kind", quoted(binding_kind.as_str())),
         field("grants", grants_text(Some(&grants))),
         field("launch", launch_text(&launch)),
         field("spawn request", format!("sha256:{}", hex(&request_digest))),
@@ -1796,6 +1772,13 @@ fn open_text(open: &OpenNow) -> String {
     )
 }
 
+fn pool_text(pool: Option<&PoolId>) -> String {
+    match pool {
+        Some(p) => quoted(p.as_str()),
+        None => "(none: uncapped)".to_owned(),
+    }
+}
+
 /// A generated member of the native path, as it goes on under the kernel.
 fn import_text<S: Store>(store: &S, swarm: &SwarmId, i: &Imported) -> Result<String, String> {
     let Imported {
@@ -1808,7 +1791,7 @@ fn import_text<S: Store>(store: &S, swarm: &SwarmId, i: &Imported) -> Result<Str
         quoted(member.member_id.as_str()),
         quoted(member.parent.as_str()),
         member.depth,
-        quoted(member.pool.as_str()),
+        pool_text(member.pool.as_ref()),
         grants_text(grants.as_deref())
     )];
     if let Some(b) = before {
@@ -1817,8 +1800,13 @@ fn import_text<S: Store>(store: &S, swarm: &SwarmId, i: &Imported) -> Result<Str
             None if b.is_terminated() => "ended".to_owned(),
             _ => "not ended; the commit ends it".to_owned(),
         };
+        // Another pool has another limit, and without one there is none.
+        let pool = match &b.pool {
+            Some(p) if b.pool != member.pool => format!(", last pool {}", quoted(p.as_str())),
+            _ => String::new(),
+        };
         lines.push(format!(
-            "      had this name before under the kernel, last as generation {} ({end})",
+            "      had this name before under the kernel, last as generation {} ({end}){pool}",
             b.generation
         ));
     }

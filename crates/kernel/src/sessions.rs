@@ -38,8 +38,7 @@ fn binding(s: &ShownSession) -> (Option<String>, Option<String>) {
         return (None, None);
     };
     let text = |name: &str| parts.get(name).and_then(Value::as_str).map(str::to_owned);
-    // A binding that 0.3 wrote names its handle otherwise.
-    (text("kind"), text("handle").or_else(|| text("agent_id")))
+    (text("kind"), text("handle"))
 }
 
 fn unreadable(e: &StoreError) -> String {

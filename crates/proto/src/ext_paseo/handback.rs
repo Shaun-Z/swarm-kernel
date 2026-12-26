@@ -169,7 +169,12 @@ pub struct LineageRecordWire {
     pub member_id: Str<MemberId>,
     pub generation: Positive,
     pub parent_member_id: Str<MemberId>,
-    pub provider: Str<PoolId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pool: Option<Str<PoolId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -505,11 +510,11 @@ mod tests {
                 "concurrency": {"pools": {"claude": 1}, "expiry_minutes": 30}},
             "lineage": [
                 {"member_id": "kid", "generation": 1, "parent_member_id": "lead",
-                    "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+                    "pool": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
                     "depth": 1, "state": "active", "origin_node": NODE,
                     "admitted_at_ms": 1, "activated_at_ms": 2},
                 {"member_id": "kid2", "generation": 1, "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted", "origin_node": NODE,
+                    "pool": "codex", "depth": 1, "state": "admitted", "origin_node": NODE,
                     "admitted_at_ms": 3}
             ],
             "intents": [
@@ -616,7 +621,7 @@ mod tests {
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let item: LineageRecordWire = serde_json::from_value(json!({
             "member_id": name('m'), "generation": max, "parent_member_id": name('p'),
-            "provider": name('v'), "grants": grants, "depth": 16, "state": "terminated",
+            "pool": name('v'), "grants": grants, "depth": 16, "state": "terminated",
             "origin_node": NODE, "admitted_at_ms": max, "activated_at_ms": max,
             "terminated_at_ms": max, "terminated_reason": "ancestor_terminated"
         }))
@@ -647,7 +652,7 @@ mod tests {
         let c = |v: serde_json::Value| crate::canonical::to_vec(&v).unwrap().len();
         let lineage = c(
             json!({"member_id": member, "generation": max, "parent_member_id": member,
-            "provider": "p".repeat(64), "grants": [], "depth": max, "state":
+            "pool": "p".repeat(64), "grants": [], "depth": max, "state":
             longest(LineageState::ALL, LineageState::as_str), "origin_node": NODE,
             "admitted_at_ms": max, "activated_at_ms": max, "terminated_at_ms": max,
             "terminated_reason": longest(TerminationReason::ALL, TerminationReason::as_str)}),
@@ -659,7 +664,7 @@ mod tests {
             "kind": longest(IntentKind::ALL, IntentKind::as_str), "member_id": member,
             "generation": max, "expected_session": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                 "epoch": max},
-            "binding": {"kind": "paseo", "agent_id": escaped}, "replay_key": escaped,
+            "binding": {"kind": "paseo", "handle": escaped}, "replay_key": escaped,
             "state": {"before": intent_state, "after": intent_state},
             "reason": longest(SettlementReason::ALL, SettlementReason::as_str),
             "outcome_unknown": false}));

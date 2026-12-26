@@ -521,7 +521,7 @@ mod tests {
         let mut h = harness::<S>(&f);
         assert_eq!(lease(&mut h), [dlv(1)]);
         let p = json!({"swarm_id": SWARM, "member_id": "bob", "intent_id": intent,
-            "binding": {"kind": "paseo", "agent_id": "next"}, "operation_id": "bind"});
+            "binding": {"kind": "paseo", "handle": "next"}, "operation_id": "bind"});
         let bound = call(&mut h, "driver", "session.bind", &p);
         let next = ok(&bound)["session"].clone();
         let p = json!({"swarm_id": SWARM, "session": next});

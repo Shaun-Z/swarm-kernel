@@ -41,7 +41,7 @@ mod tests {
     }
 
     fn agent(name: &str) -> Value {
-        json!({"kind": "paseo", "agent_id": name})
+        json!({"kind": "paseo", "handle": name})
     }
 
     /// The error code and reason of a refused request.
@@ -293,7 +293,7 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "operation_id": op, "parent": self.latest("lead"),
                 "member_id": name, "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": op, "provider": "p"});
+                "prompt_digest": digest("cc"), "replay_key": op, "binding_kind": "paseo", "pool": "p"});
             assert_eq!(self.done(who, "member.spawn", &p)["outcome"], "admitted");
         }
 
@@ -588,6 +588,7 @@ mod tests {
             if action != "archive" {
                 e["launch_digest"] = json!(digest("bb"));
                 e["prompt_digest"] = json!(digest("cc"));
+                e["binding_kind"] = json!("paseo");
             }
             if let Some(s) = session {
                 e["expected_session"] = s.clone();
@@ -842,7 +843,7 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "operation_id": "sp", "parent": w.latest("lead"),
                 "member_id": "z", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "sp", "provider": "p"});
+                "replay_key": "sp", "binding_kind": "paseo", "pool": "p"});
             let r = w.call("a", "member.spawn", &p);
             assert!(r.is_err(), "{how:?}: {r:?}");
         }

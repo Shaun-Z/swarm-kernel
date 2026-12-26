@@ -22,7 +22,7 @@ mod tests {
     fn harness() -> Harness<SqliteStore> {
         let session = |id: &str, epoch: u64| {
             json!({"session_id": id, "member_id": "alice", "driver_id": DRV, "epoch": epoch,
-            "binding": {"kind": "paseo", "agent_id": id}})
+            "binding": {"kind": "paseo", "handle": id}})
         };
         authority_harness(&json!({
             "clock": {"now_utc_ms": 1_700_000_000_000_u64},

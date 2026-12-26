@@ -1158,7 +1158,7 @@ mod tests {
                 json!({"parent_member_id": "g0", "depth": 1}),
                 "depth",
             ),
-            (json!({}), json!({"provider": "claude"}), "provider"),
+            (json!({}), json!({"provider": "claude"}), "pool"),
             (
                 json!({"rate": {"window_minutes": 10, "max_spawns": 1}}),
                 json!({"spawned_in_window": 1}),

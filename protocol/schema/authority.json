@@ -289,6 +289,7 @@
       ]
     },
     "driver.attach.params": {
+      "description": "One attachment per (Swarm, driver principal); up to 16 per Swarm (SPEC §15.4).",
       "type": "object",
       "properties": {
         "swarm_id": {
@@ -297,8 +298,18 @@
         "worker_generation": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
         },
-        "expected_mode_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        "binding_kinds": {
+          "description": "none is reserved for pull-only sessions and refused here (SPEC §15.4).",
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
+            "not": {
+              "const": "none"
+            }
+          },
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true
         },
         "operation_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
@@ -307,7 +318,7 @@
       "required": [
         "swarm_id",
         "worker_generation",
-        "expected_mode_revision",
+        "binding_kinds",
         "operation_id"
       ],
       "additionalProperties": false

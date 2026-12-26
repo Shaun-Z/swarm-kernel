@@ -95,7 +95,7 @@ macro_rules! service_tests {
         let work = h.call(&d, "driver.intents", &json!({"swarm_id": SWARM}));
         assert_eq!(work.result.unwrap()["intents"][0]["intent_id"], json!(intent));
         json!({"swarm_id": SWARM, "member_id": member, "intent_id": intent,
-            "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "bind"})
+            "binding": {"kind": "paseo", "handle": "new"}, "operation_id": "bind"})
     }
 
     /// The host of this Swarm still has it, so a policy needs no approval.
@@ -195,7 +195,7 @@ macro_rules! service_tests {
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
                 "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
-                "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
+                "binding": {"kind": "paseo", "handle": "a"}, "operation_id": "b1"}),
             )
         });
         // One lease call moves two deliveries in one transaction.

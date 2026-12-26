@@ -97,7 +97,7 @@ mod tests {
                     "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: kernel, OTHER: kernel},
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1, "grants": grants}],
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER],
@@ -143,7 +143,7 @@ mod tests {
     fn attach_on(conn: &str, caller: &str, swarm: &str) -> Value {
         json!({"name": format!("attach_{conn}"), "connection": conn, "caller": caller,
             "method": "driver.attach", "params": {"swarm_id": swarm, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": format!("op-attach-{conn}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{conn}")}})
     }
 
     fn attach() -> Value {
@@ -355,7 +355,7 @@ mod tests {
                 {"name": "restart", "restart": true},
                 json!({"name": "again", "connection": "w", "caller": "driver_a",
                     "method": "driver.attach", "params": {"swarm_id": SWARM,
-                        "worker_generation": 1, "expected_mode_revision": 1,
+                        "worker_generation": 1, "binding_kinds": ["paseo"],
                         "operation_id": "op-attach-2"}}),
                 out("repeat_after_restart", ALICE, "turn-1", Some(5 * MINUTE)),
                 out("newer", ALICE, "turn-2", None),
@@ -418,7 +418,7 @@ mod tests {
             in_other("other_swarm", "x"),
             json!({"name": "bind", "connection": "w", "caller": "driver_a",
                 "method": "session.bind", "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-2"},
+                    "binding": {"kind": "paseo", "handle": "agent-2"},
                     "operation_id": "op-bind", "intent_id": INTENT}}),
             json!({"name": "new_session", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -427,7 +427,7 @@ mod tests {
             json!({"name": "lost", "close": "w"}),
             json!({"name": "attach_again", "connection": "w", "caller": "driver_a",
                 "method": "driver.attach", "params": {"swarm_id": SWARM,
-                    "worker_generation": 1, "expected_mode_revision": 1,
+                    "worker_generation": 1, "binding_kinds": ["paseo"],
                     "operation_id": "op-attach-2"}}),
             json!({"name": "new_connection", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -445,7 +445,7 @@ mod tests {
             json!({"name": "restart", "restart": true}),
             json!({"name": "attach_third", "connection": "w", "caller": "driver_a",
                 "method": "driver.attach", "params": {"swarm_id": SWARM,
-                    "worker_generation": 1, "expected_mode_revision": 1,
+                    "worker_generation": 1, "binding_kinds": ["paseo"],
                     "operation_id": "op-attach-3"}}),
             json!({"name": "full_after_restart", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -629,7 +629,7 @@ mod tests {
                     {"name": "bind", "connection": "w", "caller": "driver_a",
                         "method": "session.bind", "params": {"swarm_id": SWARM,
                             "member_id": "alice",
-                            "binding": {"kind": "paseo", "agent_id": "agent-2"},
+                            "binding": {"kind": "paseo", "handle": "agent-2"},
                             "operation_id": "op-bind", "intent_id": INTENT}},
                     out("late", ALICE, "turn-9", None),
                     back("late_good", ALICE)
@@ -657,7 +657,7 @@ mod tests {
         let f = resetting(fixture());
         let bind = |name: &str, extra: Value| {
             let mut p = json!({"swarm_id": SWARM, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")},
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")},
                 "operation_id": format!("op-{name}")});
             for (k, v) in extra.as_object().unwrap() {
                 p[k] = v.clone();
@@ -1087,7 +1087,7 @@ mod tests {
                 {"name": "restart", "restart": true},
                 {"name": "again", "connection": "w", "caller": "driver_a",
                     "method": "driver.attach", "params": {"swarm_id": SWARM,
-                        "worker_generation": 1, "expected_mode_revision": 1,
+                        "worker_generation": 1, "binding_kinds": ["paseo"],
                         "operation_id": "op-attach-2"}},
                 lease("after_restart"),
                 occupancy("idle", ALICE, "idle"),
@@ -1226,7 +1226,7 @@ mod tests {
                 lease("another"),
                 {"name": "bind", "connection": "w", "caller": "driver_a",
                     "method": "session.bind", "params": {"swarm_id": SWARM,
-                        "member_id": "alice", "binding": {"kind": "paseo", "agent_id": "a-2"},
+                        "member_id": "alice", "binding": {"kind": "paseo", "handle": "a-2"},
                         "operation_id": "op-bind", "intent_id": INTENT}},
                 lease("new_session")
             ]}),
@@ -1722,7 +1722,7 @@ mod tests {
         f["policy"]["members"][1]["member_id"] = json!(member);
         f["sessions"][0]["member_id"] = json!(member);
         f["sessions"].as_array_mut().unwrap().pop();
-        f["lineage"][0]["provider"] = json!(long("p", 1));
+        f["lineage"][0]["pool"] = json!(long("p", 1));
         f["messages"] = json!([]);
         f["deliveries"] = json!([]);
         f["availability"] = json!({member.clone(): {"state": "unavailable",

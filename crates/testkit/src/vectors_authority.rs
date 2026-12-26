@@ -103,7 +103,7 @@
 //!   exact; P3-21), `error_data_absent`, `result` (exact),
 //!   `result_fields` (subset; a dotted key walks into the result and a numeric
 //!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
-//!   `result_absent` (keys), `same_result_as` (another step's result), `same_error_as` (another step's
+//!   `result_absent` (keys, dotted as above), `same_result_as` (another step's result), `same_error_as` (another step's
 //!   `error` object, field for field), `writes_nothing: true` (the store, audit
 //!   included, is unchanged by the step), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
@@ -157,7 +157,7 @@ use swarm_kernel_core::ext_paseo::switch::{
     TransitionRecord,
 };
 use swarm_kernel_core::ids::{
-    BindingKind, CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
+    CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
 };
 use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::AuthorityRecordWire;
@@ -341,11 +341,12 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 store.corrupt_authority(&swarm)?;
             } else {
                 let r = record(swarm, v)?;
+                let paseo = parse("paseo")?;
                 let seeded = (r.authority == Authority::Kernel && r.driver_epoch > 0).then(|| {
                     AttachmentRecord {
                         attach_epoch: r.driver_epoch,
                         worker_generation: r.worker_generation,
-                        kinds: vec![BindingKind::paseo()],
+                        kinds: vec![paseo],
                     }
                 });
                 store.seed_authority(r)?;
@@ -717,6 +718,20 @@ fn error_body(r: &Response) -> Option<Value> {
         .map(Value::take)
 }
 
+/// What `got` holds under `key`. A dotted key walks into objects, a numeric segment into
+/// arrays (`handback.header.offline`).
+fn at<'a>(got: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if let Some(v) = got.get(key) {
+        return Some(v);
+    }
+    let mut parts = key.split('.');
+    let first = got.get(parts.next()?)?;
+    parts.try_fold(first, |at, part| match (at, part.parse::<usize>()) {
+        (Value::Array(items), Ok(n)) => items.get(n),
+        _ => at.get(part),
+    })
+}
+
 fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
     let e = Expect::new(w)?;
     e.ignore(&[
@@ -759,21 +774,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
     }
     if let Some(want) = e.get("result_fields").and_then(Value::as_object) {
         for (k, v) in want {
-            // A dotted key walks into objects, a numeric segment into arrays
-            // (`handback.header.offline`).
-            let mut at = got.get(k);
-            if at.is_none() && k.contains('.') {
-                let mut parts = k.split('.');
-                at = parts.next().and_then(|first| got.get(first));
-                for part in parts {
-                    at = match (at, part.parse::<usize>()) {
-                        (Some(Value::Array(items)), Ok(n)) => items.get(n),
-                        (Some(value), _) => value.get(part),
-                        (None, _) => None,
-                    };
-                }
-            }
-            check(&format!("result.{k}"), at, Some(v))?;
+            check(&format!("result.{k}"), at(got, k), Some(v))?;
         }
     }
     for k in e
@@ -783,7 +784,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
         .flatten()
     {
         let k = k.as_str().ok_or("result_has")?;
-        check(&format!("result has {k}"), got.contains_key(k), true)?;
+        check(&format!("result has {k}"), at(got, k).is_some(), true)?;
     }
     for k in e
         .get("result_absent")
@@ -792,7 +793,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
         .flatten()
     {
         let k = k.as_str().ok_or("result_absent")?;
-        check(&format!("result lacks {k}"), got.contains_key(k), false)?;
+        check(&format!("result lacks {k}"), at(got, k).is_some(), false)?;
     }
     if let Some(other) = e.str("same_result_as") {
         let earlier = results

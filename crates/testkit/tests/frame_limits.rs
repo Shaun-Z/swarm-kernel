@@ -130,10 +130,10 @@ mod tests {
 
     fn proposal(i: u32, grants: &Value) -> Value {
         json!({"proposal_id": ProposalId::from_u128(u128::from(i)).to_string(),
-            "parent_member_id": "lead", "member_id": format!("p{i}"), "provider": "codex",
+            "parent_member_id": "lead", "member_id": format!("p{i}"), "binding_kind": "paseo", "pool": "codex",
             "grants": grants, "depth": 1, "request_digest": digest("aa"),
             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-            "replay_key": format!("rk-p{i}"), "reasons": ["provider"], "state": "rejected",
+            "replay_key": format!("rk-p{i}"), "reasons": ["pool"], "state": "rejected",
             "created_at_ms": NOW.saturating_sub(u64::from(i))})
     }
 
@@ -320,7 +320,7 @@ mod tests {
                 (0..members)
                     .map(
                         |i| json!({"member_id": format!("k{i:03}"), "parent_member_id": "lead",
-                        "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                        "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                     )
                     .collect::<Vec<_>>()
             );
@@ -356,7 +356,7 @@ mod tests {
             (0..3)
                 .map(
                     |i| json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                    "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                 )
                 .collect::<Vec<_>>()
         );
@@ -395,7 +395,7 @@ mod tests {
         for i in 0..256_u32 {
             let member = format!("g{i:03}");
             lineage.push(json!({"member_id": member, "parent_member_id": parent,
-                "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
+                "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
             sessions.push(
                 json!({"session_id": SessionId::from_u128(u128::from(i)).to_string(),
                 "member_id": member, "driver_id": DRV, "epoch": 1}),

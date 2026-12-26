@@ -34,7 +34,7 @@ use swarm_kernel_core::asked::AskedBy;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::{EffectDomain, intent_may_have_run};
 use swarm_kernel_core::ext_paseo::plan::IntentPart;
-use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState,
     IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS,
@@ -78,6 +78,23 @@ fn grants_json(v: &Value) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("lifecycle fixture grants: {e}"))?;
     let value = serde_json::to_value(&grants).map_err(|e| e.to_string())?;
     swarm_kernel_proto::canonical::to_vec(&value).map_err(|e| e.to_string())
+}
+
+/// Without `pool` a member has none.
+fn pool_of(v: &Value) -> Result<Option<PoolId>, String> {
+    let pool = v.get("pool").map(|_| text(v, "pool")).transpose()?;
+    if v.get("provider").is_some() {
+        return Err("`provider` is `pool` now".into());
+    }
+    pool.map(parse).transpose()
+}
+
+/// `binding_kind`, or `paseo` when the fixture names none.
+fn kind_of(v: &Value) -> Result<BindingKind, String> {
+    match v.get("binding_kind").and_then(Value::as_str) {
+        Some(k) => BindingKind::parse(k).map_err(|e| format!("binding_kind: {e}")),
+        None => parse("paseo"),
+    }
 }
 
 fn swarm_of(v: &Value, default: SwarmId) -> Result<SwarmId, String> {
@@ -170,7 +187,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             member_id: parse(text(m, "member_id")?)?,
             generation: opt_u64(m, "generation").unwrap_or(1),
             parent: parse(text(m, "parent_member_id")?)?,
-            pool: parse(text(m, "provider")?)?,
+            pool: pool_of(m)?,
             // `"grants": null` is a member on the default rules (an imported Role
             // without grants); an absent key stays the explicit empty list.
             grants_json: if m.get("grants").is_some_and(Value::is_null) {
@@ -228,7 +245,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             swarm,
             parent: parse(text(p, "parent_member_id")?)?,
             member_id: parse(text(p, "member_id")?)?,
-            pool: parse(text(p, "provider")?)?,
+            pool: pool_of(p)?,
+            binding_kind: kind_of(p)?,
             grants_json: grants_json(p)?,
             depth: opt_u64(p, "depth")
                 .unwrap_or(1)
@@ -300,7 +318,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 let session = store.session(&pin.session_id).map_err(|e| e.to_string())?;
                 Some(match session {
                     Some(s) => s.binding,
-                    None => br#"{"kind":"paseo","agent_id":"fixture-agent-gone"}"#.to_vec(),
+                    None => br#"{"kind":"paseo","handle":"fixture-agent-gone"}"#.to_vec(),
                 })
             }
             _ => None,
@@ -314,10 +332,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
         // `pin: {driver_id?, kind?}` or `null`; by default an intent that may have run,
         // and every `cleanup`, is pinned to its lease principal and kind, as the kernel
         // pins it.
-        let binding_kind = match i.get("binding_kind").and_then(Value::as_str) {
-            Some(k) => BindingKind::parse(k).map_err(|e| format!("binding_kind: {e}"))?,
-            None => BindingKind::paseo(),
-        };
+        let binding_kind = kind_of(i)?;
         let outcome_unknown = i
             .get("outcome_unknown")
             .and_then(Value::as_bool)

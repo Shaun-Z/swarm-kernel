@@ -158,14 +158,14 @@ fn fixture_domain(
             let binding: DriverBinding = match s.get("binding") {
                 Some(b) => serde_json::from_value(b.clone()),
                 None => serde_json::from_value(
-                    json!({"kind": "paseo", "agent_id": format!("fixture-agent-{recipient}")}),
+                    json!({"kind": "paseo", "handle": format!("fixture-agent-{recipient}")}),
                 ),
             }
             .map_err(|e| format!("fixture session binding: {e}"))?;
             Some(DedupDomain {
                 principal,
-                kind: binding.kind,
-                handle: binding.handle,
+                kind: binding.kind.0,
+                handle: binding.handle.0,
             })
         }
     };
@@ -555,7 +555,7 @@ impl<S: FixtureStore> Harness<S> {
                 // §15.4): by default each member gets its own handle.
                 binding: match s.get("binding") {
                     Some(b) => serde_json::to_vec(b).map_err(|e| e.to_string())?,
-                    None => format!(r#"{{"kind":"paseo","agent_id":"fixture-agent-{member}"}}"#)
+                    None => format!(r#"{{"kind":"paseo","handle":"fixture-agent-{member}"}}"#)
                         .into_bytes(),
                 },
                 suspended: None,

@@ -224,7 +224,7 @@ name_id!(
 );
 name_id!(
     /// A native session handle (SPEC §15.4): 1–256 printable ASCII bytes
-    /// (0x21–0x7E), opaque. It replaces the 0.3 `agent_id`.
+    /// (0x21–0x7E), opaque.
     Handle,
     is_valid_handle
 );
@@ -233,15 +233,8 @@ impl BindingKind {
     /// The reserved kind of a pull-only session (SPEC §15.4).
     pub const NONE: &'static str = "none";
 
-    /// The kind of every 0.3 binding (`{kind: "paseo", agent_id}`).
-    pub const PASEO: &'static str = "paseo";
-
     pub fn none() -> Self {
         Self(Self::NONE.to_owned())
-    }
-
-    pub fn paseo() -> Self {
-        Self(Self::PASEO.to_owned())
     }
 
     pub fn is_none(&self) -> bool {
@@ -439,7 +432,7 @@ mod tests {
             assert!(BindingKind::parse(bad).is_err(), "{bad:?}");
         }
         assert!(BindingKind::none().is_none());
-        assert!(!BindingKind::paseo().is_none());
+        assert!(!BindingKind::parse("acme.chat").unwrap().is_none());
     }
 
     #[test]

@@ -46,7 +46,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
         },
         "binding": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4"
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
         },
         "launch_digest": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
@@ -139,64 +139,6 @@
         "cleanup"
       ]
     },
-    "member.spawn.params_v0_4": {
-      "x-since": "0.4",
-      "description": "member.spawn with pool in place of provider and the child's binding_kind (SPEC §15.8).",
-      "type": "object",
-      "properties": {
-        "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
-        },
-        "parent": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
-        },
-        "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-        },
-        "pool": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
-        },
-        "binding_kind": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
-        },
-        "grants": {
-          "type": "array",
-          "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
-          },
-          "maxItems": 32
-        },
-        "request_digest": {
-          "description": "SHA-256 of the spawner's full spawn request; opaque.",
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "launch_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        }
-      },
-      "required": [
-        "swarm_id",
-        "parent",
-        "member_id",
-        "binding_kind",
-        "grants",
-        "request_digest",
-        "launch_digest",
-        "prompt_digest",
-        "replay_key",
-        "operation_id"
-      ],
-      "additionalProperties": false
-    },
     "intent_kind": {
       "enum": [
         "create",
@@ -233,8 +175,8 @@
         "parent_member_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
         },
         "grants": {
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
@@ -280,7 +222,6 @@
         "member_id",
         "generation",
         "parent_member_id",
-        "provider",
         "depth",
         "state",
         "origin_node",
@@ -302,8 +243,8 @@
         "parent_member_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
         },
         "grants": {
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
@@ -335,7 +276,6 @@
         "member_id",
         "generation",
         "parent_member_id",
-        "provider",
         "depth",
         "state",
         "origin_node",
@@ -355,8 +295,11 @@
         "member_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+        },
+        "binding_kind": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
         },
         "grants": {
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
@@ -390,7 +333,7 @@
               "disabled",
               "count",
               "depth",
-              "provider",
+              "pool",
               "rate"
             ]
           },
@@ -430,7 +373,7 @@
         "proposal_id",
         "parent_member_id",
         "member_id",
-        "provider",
+        "binding_kind",
         "grants",
         "depth",
         "request_digest",
@@ -543,6 +486,7 @@
       "additionalProperties": false
     },
     "member.spawn.params": {
+      "description": "A member without pool is uncapped (SPEC §15.6). binding_kind is never none (SPEC §15.8).",
       "type": "object",
       "properties": {
         "swarm_id": {
@@ -554,8 +498,11 @@
         "member_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+        },
+        "binding_kind": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
         },
         "grants": {
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
@@ -566,6 +513,7 @@
           "maxItems": 32
         },
         "request_digest": {
+          "description": "SHA-256 of the spawner's full spawn request; opaque.",
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
         "launch_digest": {
@@ -585,7 +533,7 @@
         "swarm_id",
         "parent",
         "member_id",
-        "provider",
+        "binding_kind",
         "grants",
         "request_digest",
         "launch_digest",
