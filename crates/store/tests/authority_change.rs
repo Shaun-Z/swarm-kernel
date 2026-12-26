@@ -1054,6 +1054,10 @@ mod tests {
             }
         }
         w.last();
+        // Every start reads the ledger that an honest history leaves as a sound one.
+        let w = w.restart();
+        let served = w.h.service.is_served(&SWARM.parse().unwrap());
+        assert!(served, "{}: marked", w.what);
         true
     }
 
