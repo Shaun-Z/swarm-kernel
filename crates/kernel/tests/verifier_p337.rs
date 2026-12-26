@@ -346,18 +346,24 @@ mod tests {
 
         let h = harness(&fixture());
         let home = Home::crashed(&h);
-        {
-            let s = SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap();
-            s.back_to_v11().unwrap();
-        }
+        let sql = |sql: &str| {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+        };
+        // The number of an older schema on the tables of this one.
+        sql("PRAGMA user_version = 11");
         let before_v11 = home.bytes();
         let req_v11 = home.root.join("v11.json");
         let r_v11 = home.prepare(OTHER, "off", "op-v11", &req_v11);
         assert!(!r_v11.status.success());
-        assert!(String::from_utf8_lossy(&r_v11.stderr).contains("principal list"));
+        assert!(String::from_utf8_lossy(&r_v11.stderr).contains("corrupt_store"));
         assert_eq!(home.bytes(), before_v11);
         assert!(!req_v11.exists());
-        assert!(home.run(&["principal", "list"]).status.success());
+        assert!(!home.run(&["principal", "list"]).status.success());
+        sql(&format!(
+            "PRAGMA user_version = {}",
+            swarm_kernel_store::SCHEMA_VERSION
+        ));
         let req_ok = home.root.join("ok.json");
         assert!(
             home.prepare(SWARM, "off", "op-v11", &req_ok)

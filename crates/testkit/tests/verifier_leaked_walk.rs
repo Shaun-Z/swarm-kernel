@@ -1823,52 +1823,6 @@ mod tests {
         assert_eq!(w.lineage("y").as_deref(), Some("active"));
     }
 
-    /// A member of one Swarm says nothing of the one with its name in another Swarm.
-    #[test]
-    fn an_upgrade_keeps_the_swarms_apart() {
-        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
-        let mut w = World::<SqliteStore>::new(1, true);
-        w.spawn_below("lead", "kid", "codex");
-        let db = w.db();
-        let list = |sql: &str| -> Vec<String> {
-            let mut s = db.prepare(sql).expect("sql");
-            let rows = s.query_map([], |r| r.get(0)).expect("rows");
-            rows.map(|r| r.expect("text")).collect()
-        };
-        for table in ["swarms", "policies"] {
-            let sql = format!("SELECT name FROM pragma_table_info('{table}')");
-            let columns = list(&sql).join(", ");
-            let other = columns
-                .replace("swarm_id", &format!("'{OTHER}'"))
-                .replace("team_id", "team_id || 'x'");
-            let sql = format!("INSERT INTO {table} ({columns}) SELECT {other} FROM {table}");
-            assert_eq!(db.execute(&sql, []), Ok(1), "{table}");
-        }
-        let there = ["lead", "kid"].map(str::to_owned).into();
-        let there = policy(&there, &BTreeMap::new()).to_string().into_bytes();
-        let sql = "UPDATE policies SET policy = ?1 WHERE swarm_id = ?2";
-        assert_eq!(db.execute(sql, rusqlite::params![there, OTHER]), Ok(1));
-        db.execute_batch(&format!(
-            "INSERT INTO used_members (swarm_id, member_id)
-                 VALUES ('{OTHER}', 'lead'), ('{OTHER}', 'kid');
-             ALTER TABLE used_members DROP COLUMN asked_by;
-             ALTER TABLE used_members DROP COLUMN restored;
-             ALTER TABLE proposals DROP COLUMN asked_by;
-             ALTER TABLE swarm_authority DROP COLUMN placed_by;
-             ALTER TABLE intents DROP COLUMN placed_by;
-             ALTER TABLE sessions DROP COLUMN suspended;
-             DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21"
-        ))
-        .expect("as before schema 22");
-        let dir = w.store().dir().expect("a directory").to_owned();
-        let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
-        drop(SqliteStore::open(&dir, faults));
-        assert_eq!(w.stored(SWARM, "kid"), None);
-        for (swarm, m) in [(SWARM, "lead"), (OTHER, "lead"), (OTHER, "kid")] {
-            assert_eq!(w.stored(swarm, m).as_deref(), Some("[]"), "{swarm} {m}");
-        }
-    }
-
     /// Two rows of one ID contradict each other, and a running kernel has read none of them:
     /// nobody can say who asked for a member that is spawned below it, and the host cannot
     /// bring one there with a policy.

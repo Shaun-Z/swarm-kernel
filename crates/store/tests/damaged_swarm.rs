@@ -6682,45 +6682,6 @@ mod tests {
             }
         }
 
-        /// A policy that the first schema version stored hashes to the digest it was stored
-        /// with. The ledger comes from a kernel of that time.
-        #[cfg(unix)]
-        #[test]
-        fn a_policy_of_the_first_schema_version_is_as_hashed() {
-            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-            use swarm_kernel_core::traits::ControlStore as _;
-            use swarm_kernel_testkit::backend::DirGuard;
-
-            for (n, damaged) in [false, true].into_iter().enumerate() {
-                let name = format!("sk-v1-{}-{n}", std::process::id());
-                let dir = DirGuard(std::env::temp_dir().join(name));
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&dir.0)
-                    .unwrap();
-                let file = dir.0.join("ledger.sqlite3");
-                let mut create = std::fs::OpenOptions::new();
-                create.write(true).create_new(true).mode(0o600);
-                create.open(&file).unwrap();
-                let db = Connection::open(&file).unwrap();
-                db.execute_batch(include_str!("fixtures/ledger-v1.sql"))
-                    .unwrap();
-                if damaged {
-                    let sql = "UPDATE policies SET policy =
-                                   CAST(replace(CAST(policy AS TEXT), 'bob', 'bab') AS BLOB)";
-                    assert_eq!(db.execute(sql, []).unwrap(), 1);
-                }
-                drop(db);
-                let mut store = SqliteStore::open_to_serve(&dir.0, Arc::new(NoFaults)).unwrap();
-                assert_eq!(store.take_start_notes(), Vec::<String>::new());
-                assert_eq!(store.take_damage().len(), usize::from(damaged));
-                let policy = store.policy(&BAD.parse().unwrap()).unwrap().unwrap();
-                let wire: PolicyWire = serde_json::from_slice(&policy.policy).unwrap();
-                let same = wire.digest().unwrap().as_str() == policy.policy_digest;
-                assert_eq!(same, !damaged);
-            }
-        }
-
         /// A credential never lasts longer than the protocol allows: the start marks its
         /// Swarm, and a running kernel refuses the credential.
         #[test]

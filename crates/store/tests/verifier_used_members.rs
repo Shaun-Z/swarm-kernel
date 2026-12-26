@@ -21,8 +21,8 @@ mod tests {
     const A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
-    const V18: &str = include_str!("fixtures/ledger-v18-second-holder.sql");
-    const TWO: &str = include_str!("fixtures/ledger-v18-two-launches.sql");
+    const SECOND: &str = include_str!("fixtures/ledger-second-holder.sql");
+    const TWO: &str = include_str!("fixtures/ledger-two-launches.sql");
     const KID1: &str = "swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS' AND member_id = 'kid'";
 
     /// The error code and reason of a refused request.
@@ -49,7 +49,7 @@ mod tests {
     impl World {
         /// The ledger of schema 18 with `change`, before any kernel of today has opened it.
         fn old(change: &str) -> Self {
-            Self::of(V18, change)
+            Self::of(SECOND, change)
         }
 
         /// The ledger `written` of schema 18 with `change`.
@@ -73,17 +73,17 @@ mod tests {
             };
             let db = w.db();
             db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-            for kind in ["trigger", "table"] {
-                let of = format!(
-                    "SELECT 'DROP {kind} \"' || name || '\"' FROM sqlite_schema
+            let of = |what: &str, kind: &str| {
+                w.rows(&format!(
+                    "SELECT {what} FROM sqlite_schema
                      WHERE type = '{kind}' AND name NOT LIKE 'sqlite%'"
-                );
-                for sql in w.rows(&of) {
-                    db.execute_batch(&sql).unwrap();
-                }
-            }
+                ))
+            };
+            let triggers = of("sql", "trigger").join(";");
+            let drop = of("'DROP TRIGGER ' || name", "trigger").join(";");
+            let empty = of("'DELETE FROM ' || name", "table").join(";");
             db.execute_batch(&format!(
-                "BEGIN; {written} PRAGMA user_version = 18; COMMIT;
+                "BEGIN; {drop}; {empty}; {written} {triggers}; COMMIT;
                  PRAGMA ignore_check_constraints = ON; {change}"
             ))
             .unwrap_or_else(|e| panic!("{change}: {e}"));
@@ -552,29 +552,6 @@ mod tests {
         ]
     }
 
-    /// Each place that can still name a member is enough for the upgrade, also a record of a
-    /// spawn that the upgrade deletes. A name that was only proposed is free.
-    #[test]
-    fn each_place_alone_tells_the_upgrade_of_a_member() {
-        for (place, change) in alone() {
-            let mut w = World::new(&change);
-            assert!(w.served(SWARM) && w.served(OTHER), "{place}");
-            let used = w.used(SWARM);
-            assert!(used.contains(&"solo".to_owned()), "{place}: {used:?}");
-            assert_eq!(
-                used.len(),
-                if place == "lineage parent" { 6 } else { 5 },
-                "{place}: {used:?}"
-            );
-            assert_eq!(w.used(OTHER), ["bob", "lead"], "{place}");
-            w.is_taken(SWARM, "solo");
-            // This one was only proposed.
-            w.spawn(SWARM, "gone").unwrap();
-            w.spawn(OTHER, "solo").unwrap();
-            w.name(SWARM, "solo").unwrap();
-        }
-    }
-
     /// The columns that name somebody else in a row where something still waits.
     fn waiting() -> [(&'static str, &'static str, String); 5] {
         let open = "state = 'queued' AND sender = 'lead'";
@@ -607,63 +584,6 @@ mod tests {
                 "UPDATE proposals SET parent_member_id = $ WHERE state = 'pending'".to_owned(),
             ),
         ]
-    }
-
-    /// The upgrade could not collect a name that it cannot read, and after its repair that name
-    /// would look like one that nobody ever had. So a ledger where something waits for such a
-    /// name is not upgraded: nothing changes, the refusal says which row it is, and after the
-    /// repair the upgrade goes through.
-    #[test]
-    fn no_upgrade_beside_an_unreadable_name_in_a_waiting_row() {
-        for (table, column, change) in waiting() {
-            // A settled word alone does not say that the row is over: it has no time.
-            let word = match table {
-                "deliveries" => "expired",
-                "lineage" => "terminated",
-                _ => "rejected",
-            };
-            for (value, word) in [
-                ("''", None),
-                ("'a b'", None),
-                ("'é'", None),
-                ("'-x'", None),
-                ("''", Some(word)),
-            ] {
-                let case = format!("{table}.{column} = {value}, state {word:?}");
-                let w = World::old("");
-                let of = change.split_once(" WHERE ").unwrap().1;
-                let was = &w.rows(&format!("SELECT {column} FROM {table} WHERE {of}"))[0];
-                let row = &w.rows(&format!("SELECT rowid || '' FROM {table} WHERE {of}"))[0];
-                let state = &w.rows(&format!("SELECT state FROM {table} WHERE {of}"))[0];
-                w.one(&change.replace('$', value));
-                let set = |word: &str| {
-                    w.one(&format!(
-                        "UPDATE {table} SET state = '{word}' WHERE rowid = {row}"
-                    ));
-                };
-                if let Some(word) = word {
-                    set(word);
-                }
-                let before = w.dump();
-                let e = w.opened().expect_err(&case);
-                for part in [table, SWARM, &format!("rowid {row},"), "version 18"] {
-                    assert!(e.contains(part), "{case}: {part} is not in {e:?}");
-                }
-                assert!(w.dump() == before, "{case}: the refusal changed the ledger");
-                assert_eq!(
-                    w.rows("SELECT user_version || '' FROM pragma_user_version"),
-                    ["18"],
-                    "{case}"
-                );
-                w.one(&format!(
-                    "UPDATE {table} SET {column} = '{was}' WHERE rowid = {row}"
-                ));
-                set(state);
-                let w = w.restart();
-                assert!(w.served(SWARM) && w.served(OTHER), "{case}");
-                assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
-            }
-        }
     }
 
     /// An unreadable name in a row that is over stops no upgrade. The start after its repair
@@ -1059,159 +979,6 @@ mod tests {
 
     // ------------------------------------------------------------ the launch of a member
 
-    /// An older kernel kept a launch for each generation of a member and for its time in the
-    /// policy. After the upgrade `member.reset` takes the one of the last bind (SPEC §14.8), at
-    /// once and when the retention has removed the intents. When no intent said at the upgrade
-    /// which it was, an adopted member has none until the operator plans one.
-    #[test]
-    fn an_upgrade_keeps_the_launch_of_the_last_bind() {
-        let bound = "state = 'done' AND kind IN ('create', 'reset')";
-        let last = format!(
-            "DELETE FROM intents WHERE {bound} AND seq NOT IN (SELECT max(seq) FROM intents
-                 WHERE {bound} GROUP BY swarm_id, member_id)"
-        );
-        let none = "DELETE FROM intents WHERE state = 'done'".to_owned();
-        let mut wrong = Vec::new();
-        for (said, change) in [("all", String::new()), ("the last", last), ("none", none)] {
-            for late in [false, true] {
-                let mut w = World::of(TWO, &change).restart();
-                assert!(w.served(SWARM), "{said}");
-                if late {
-                    w.long_after();
-                    w = w.restart();
-                    assert!(w.served(SWARM), "{said}, late");
-                }
-                for (name, launch) in [
-                    ("own", "11"),
-                    ("plan", "13"),
-                    ("twice", "15"),
-                    ("back", "17"),
-                ] {
-                    let known = said != "none" || !["own", "plan"].contains(&name);
-                    let want = if known {
-                        Ok(launch.to_owned())
-                    } else {
-                        Err(("conflict".to_owned(), "launch_unknown".to_owned()))
-                    };
-                    let got = w.reset(name);
-                    if got != want {
-                        wrong.push(format!("{name}, {said} known, late {late}: {got:?}"));
-                        continue;
-                    }
-                    if !known {
-                        w.launch(name, "reset", "18", |_| {});
-                    }
-                    let launch = if known { launch } else { "18" };
-                    assert_eq!(w.reset(name), Ok(launch.to_owned()), "{name} again");
-                }
-                w.long_after();
-                w = w.restart();
-                assert!(w.served(SWARM), "{said}, {late}: after the resets");
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    /// A row that cannot be read at the upgrade does not cost a member its launch: whether the
-    /// upgrade is refused or marks the Swarm, after the repair `member.reset` takes the launch of
-    /// the last bind (SPEC §14.8, §15.11). Every column of every intent that bound a launch and of
-    /// every stored launch. A value that a start can read is another matter.
-    #[test]
-    fn an_upgrade_beside_damage_loses_no_launch() {
-        let first = World::of(TWO, "");
-        let mut cases = Vec::new();
-        for (table, of) in [
-            ("intents", "state = 'done' AND kind IN ('create', 'reset')"),
-            ("member_launch", "1"),
-        ] {
-            let columns = first.rows(&format!(
-                "SELECT name || ' ' || type FROM pragma_table_info('{table}')"
-            ));
-            for row in first.rows(&format!(
-                "SELECT rowid || ' ' || member_id FROM {table} WHERE {of}"
-            )) {
-                let (row, name) = row.split_once(' ').unwrap();
-                for c in &columns {
-                    let (column, kind) = c.split_once(' ').unwrap();
-                    let values = match kind {
-                        "INTEGER" => ["-1", "9223372036854775807", "NULL"],
-                        "BLOB" => ["x''", "x'00'", "NULL"],
-                        _ => ["''", "'x y'", "NULL"],
-                    };
-                    for value in values {
-                        cases.push([table, row, name, column, value].map(str::to_owned));
-                    }
-                }
-            }
-        }
-        // What went wrong in a case, and whether the damage was found at all.
-        let one = |[table, row, name, column, value]: &[String; 5]| -> (bool, Option<String>) {
-            let mut w = World::of(TWO, "");
-            let at = format!("WHERE rowid = {row}");
-            let was = &w.rows(&format!("SELECT quote({column}) FROM {table} {at}"))[0];
-            let set = |v: &str| format!("UPDATE {table} SET {column} = {v} {at}");
-            let db = w.db();
-            db.execute_batch("PRAGMA ignore_check_constraints = ON")
-                .unwrap();
-            // Only what the table takes.
-            if was == value || db.execute(&set(value), []).is_err() {
-                return (false, None);
-            }
-            drop(db);
-            if w.opened().is_ok() {
-                w = w.restart();
-                if w.served(SWARM) {
-                    return (false, None);
-                }
-            }
-            let db = w.db();
-            if db.execute(&set(was), []) != Ok(1) {
-                return (true, Some("the damaged row is gone".to_owned()));
-            }
-            drop(db);
-            w = w.restart();
-            if !w.served(SWARM) {
-                return (true, Some("not served after the repair".to_owned()));
-            }
-            let want = match name.as_str() {
-                "own" => "11",
-                "plan" => "13",
-                "twice" => "15",
-                _ => "17",
-            };
-            let got = w.reset(name);
-            (
-                true,
-                (got != Ok(want.to_owned())).then(|| format!("{got:?}, not {want}")),
-            )
-        };
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let (found, wrong) = (Mutex::new(0_u32), Mutex::new(Vec::new()));
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    while let Some(case) =
-                        cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        let (seen, bad) = one(case);
-                        let mut found = found.lock().unwrap();
-                        *found = found.saturating_add(u32::from(seen));
-                        if let Some(bad) = bad {
-                            wrong
-                                .lock()
-                                .unwrap()
-                                .push(format!("{}: {bad}", case.join(" ")));
-                        }
-                    }
-                });
-            }
-        });
-        let (found, wrong) = (found.into_inner().unwrap(), wrong.into_inner().unwrap());
-        assert!(wrong.is_empty(), "{} of {found}: {wrong:#?}", wrong.len());
-        // Damage that nothing finds proves nothing here.
-        assert!(found > 100, "{found} of {}", cases.len());
-    }
-
     /// The row of a used ID or a proposal without who asked, and who that is.
     fn asked(row: &str) -> Option<(String, Option<String>)> {
         let at = if row.starts_with("used_members ") {
@@ -1269,12 +1036,11 @@ mod tests {
     #[test]
     fn no_replaced_launch_starts_for_one_that_cannot_be_read() {
         let mut wrong = Vec::new();
-        // The rows of the last binds: see `an_upgrade_beside_damage_loses_no_launch`.
         for (row, name, right) in [
-            (1, "own", "11"),
-            (3, "plan", "13"),
-            (5, "twice", "15"),
-            (7, "back", "17"),
+            (0, "own", "11"),
+            (1, "plan", "13"),
+            (2, "twice", "15"),
+            (3, "back", "17"),
         ] {
             for (column, value) in [
                 ("member_id", "''"),
@@ -1339,7 +1105,7 @@ mod tests {
         let (n, of) = part.split_once('/').unwrap();
         let (n, of): (usize, usize) = (n.parse().unwrap(), of.parse().unwrap());
         let mut cases = Vec::new();
-        for written in [TWO, V18] {
+        for written in [TWO, SECOND] {
             let w = World::of(written, "");
             for table in TABLES {
                 let columns = w.rows(&format!(
@@ -1373,7 +1139,7 @@ mod tests {
             }
         }
         let cases: Vec<_> = cases.into_iter().skip(n).step_by(of).collect();
-        let sound = [TWO, V18].map(|written| {
+        let sound = [TWO, SECOND].map(|written| {
             let w = World::of(written, "").started();
             assert!(w.all_served());
             let first = w.sorted();
@@ -1408,7 +1174,7 @@ mod tests {
             if !w.all_served() {
                 return (true, Some("not served after the repair".to_owned()));
             }
-            let then = &sound[usize::from(*written == V18)];
+            let then = &sound[usize::from(*written == SECOND)];
             let mut now = w.sorted();
             for row in &mut now {
                 // Without its list the row is the one of the sound ledger without its list.
