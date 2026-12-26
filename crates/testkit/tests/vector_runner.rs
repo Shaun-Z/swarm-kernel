@@ -1,0 +1,182 @@
+//! The vector runner checks everything that a vector expects: a member that it does not know
+//! fails the vector, at any depth, and so does a changed value (SPEC §10).
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, json};
+    use swarm_kernel_testkit::vectors::{Vector, Verdict, load_all, run, vectors_dir};
+
+    /// These say that a check is made. The runner makes it for `true` only, so `false` would
+    /// look like an expectation and check nothing.
+    const FLAGS: [&str; 28] = [
+        "all_accepted",
+        "all_cases_match",
+        "all_close_connection",
+        "all_rejected",
+        "audit_event_written",
+        "client_fails_locally_before_send",
+        "closes_attempt",
+        "data_has_non_negative_retry_after_ms",
+        "data_must_be_absent",
+        "error_data_absent",
+        "failed_sends_consume_zero_seq",
+        "internal_error_if_kernel_attempted",
+        "m2_held_while_m1_dispatching",
+        "must_not_auto_requeue",
+        "must_not_become_queued",
+        "must_not_contain_secret",
+        "must_not_contain_sensitive_substrings",
+        "must_not_leak_existence",
+        "next_cursor_absent",
+        "next_cursor_present",
+        "operation_refused",
+        "ordered_ascending",
+        "origin_seq_preserved",
+        "reject_before_alloc",
+        "policy_unchanged",
+        "revoked_absent",
+        "unauthorized_and_nonexistent_indistinguishable",
+        "writes_nothing",
+    ];
+    /// What no runner can compare with an answer, and why.
+    const NOT_COMPARED: [(&str, &str); 7] = [
+        ("message", "the text of an error is not normative"),
+        ("name", "the label of a scenario"),
+        ("after_ms", "when the case looks, not what it sees"),
+        ("comparator_version", "bound to the version of this kernel"),
+        ("client_local_error_code", "of the client alone"),
+        ("forbidden_fields_in_error", "what must not be there"),
+        ("forbidden_substrings", "what must not be there"),
+    ];
+
+    /// The pointers of all objects in `v`, or of everything else that is not a list.
+    fn parts(v: &Value, objects: bool, at: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if objects {
+                    out.push(at.to_owned());
+                }
+                for (k, v) in m {
+                    let k = k.replace('~', "~0").replace('/', "~1");
+                    parts(v, objects, &format!("{at}/{k}"), out);
+                }
+            }
+            Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    parts(v, objects, &format!("{at}/{i}"), out);
+                }
+            }
+            // `null` says that something is absent.
+            Value::Null => {}
+            _ if objects => {}
+            _ => out.push(at.to_owned()),
+        }
+    }
+
+    /// The places in which `v` says what it expects: `expected`, and what a case of the input
+    /// expects. `true` is the side of `expected`.
+    fn places(v: &Vector, objects: bool) -> Vec<(bool, String)> {
+        let mut out = Vec::new();
+        for (expected, side) in [(true, &v.expected), (false, &v.input)] {
+            let mut all = Vec::new();
+            parts(side, objects, "", &mut all);
+            let has = |p: &String, name: &str| p.split('/').any(|k| k == name);
+            all.retain(|p| {
+                let says = expected || has(p, "expected") || has(p, "step_expectations");
+                // Notes for the reader: no runner compares them.
+                says && !has(p, "input_notes")
+            });
+            out.extend(all.into_iter().map(|p| (expected, p)));
+        }
+        out
+    }
+
+    fn side(v: &mut Vector, expected: bool) -> &mut Value {
+        if expected {
+            &mut v.expected
+        } else {
+            &mut v.input
+        }
+    }
+
+    /// The changes that no runner notices, each as the vector and the pointer, with the value.
+    fn unnoticed(objects: bool, change: fn(&mut Value)) -> BTreeSet<(String, String, String)> {
+        let mut ran = load_all(&vectors_dir()).unwrap();
+        ran.retain(|v| run(v) == Verdict::Passed);
+        assert!(ran.len() > 100);
+        let work = |part: &[Vector]| {
+            let mut found = Vec::new();
+            for v in part {
+                for (expected, at) in places(v, objects) {
+                    let mut v = v.clone();
+                    let value = side(&mut v, expected).pointer_mut(&at).unwrap();
+                    let before = value.to_string();
+                    change(value);
+                    if run(&v) == Verdict::Passed {
+                        found.push((v.id, at, before));
+                    }
+                }
+            }
+            found
+        };
+        std::thread::scope(|s| {
+            let parts = ran.chunks(ran.len().div_ceil(8));
+            let running: Vec<_> = parts.map(|p| s.spawn(move || work(p))).collect();
+            let done = running.into_iter().flat_map(|r| r.join().unwrap());
+            done.collect()
+        })
+    }
+
+    #[test]
+    fn an_unknown_member_of_an_expectation_fails_the_vector() {
+        let found = unnoticed(true, |v| v["zz_unknown"] = json!("zz"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn a_changed_value_of_an_expectation_fails_the_vector() {
+        let mut found = unnoticed(false, |v| {
+            *v = match &*v {
+                Value::Bool(b) => json!(!b),
+                Value::Number(n) => json!(n.as_u64().unwrap_or(0).saturating_add(1)),
+                _ => json!("zz"),
+            };
+        });
+        found.retain(|(_, at, before)| {
+            let names = || at.split('/').rev().filter(|k| k.parse::<usize>().is_err());
+            let name = names().next().unwrap();
+            let flag = FLAGS.contains(&name);
+            let not_compared = NOT_COMPARED.iter().any(|(k, _)| *k == name);
+            !not_compared && !(flag && before == "true")
+        });
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// A name that no answer can have is absent from every answer.
+    #[test]
+    fn a_misspelled_absent_name_fails_the_vector() {
+        let absent = |v: &Vector| -> Option<String> {
+            let mut all = Vec::new();
+            parts(&v.expected, false, "", &mut all);
+            all.into_iter().find(|p| p.contains("/result_absent/"))
+        };
+        let all = load_all(&vectors_dir()).unwrap();
+        let mut tried = 0;
+        for v in &all {
+            let Some(at) = absent(v).filter(|_| run(v) == Verdict::Passed) else {
+                continue;
+            };
+            for (name, passes) in [("next_cursor", true), ("next_curser", false)] {
+                let mut v = v.clone();
+                *v.expected.pointer_mut(&at).unwrap() = json!(name);
+                let said = run(&v);
+                let misspelled = matches!(&said, Verdict::Failed(e) if e.contains("no schema"));
+                assert_eq!(misspelled, !passes, "{} {name}: {said:?}", v.id);
+            }
+            tried += 1;
+        }
+        assert!(tried > 5, "{tried}");
+    }
+}

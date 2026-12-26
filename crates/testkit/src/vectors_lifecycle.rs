@@ -499,6 +499,7 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                 .filter(|m| m.member_id.as_str() == id)
                 .max_by_key(|m| m.generation);
             if w.get("absent").and_then(Value::as_bool) == Some(true) {
+                crate::vectors::only(&format!("lineage {id}"), w, &["absent"])?;
                 check(&format!("lineage {id} absent"), latest.is_none(), true)?;
                 continue;
             }

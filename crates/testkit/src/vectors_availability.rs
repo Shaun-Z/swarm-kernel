@@ -112,6 +112,9 @@ pub(crate) fn check_records<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R 
             .availability(&swarm, &member)
             .map_err(|e| format!("availability {key}: {e}"))?;
         let Some(w) = w.as_object() else {
+            if !w.is_null() {
+                return Err(format!("availability {key}: neither a record nor null"));
+            }
             check(&format!("availability {key}"), got.as_ref(), None)?;
             continue;
         };

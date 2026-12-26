@@ -434,16 +434,22 @@ fn check_step(
             Some(want),
         )?;
     }
-    if e.get("project_id_matches").is_some() {
+    let matches = |id: &str, pattern: &Value| {
+        let schema = json!({"type": "string", "pattern": pattern});
+        crate::schema::Registry::get().holds("", false, &schema, &json!(id))
+    };
+    if let Some(pattern) = e.get("project_id_matches") {
         let id = at("project_id").and_then(Value::as_str).unwrap_or("");
+        check("project_id_matches", matches(id, pattern), true)?;
         check(
             "project_id canonical",
             swarm_kernel_core::ids::ProjectId::parse(id).is_ok(),
             true,
         )?;
     }
-    if e.get("swarm_id_matches").is_some() {
+    if let Some(pattern) = e.get("swarm_id_matches") {
         let id = at("swarm_id").and_then(Value::as_str).unwrap_or("");
+        check("swarm_id_matches", matches(id, pattern), true)?;
         check("swarm_id canonical", SwarmId::parse(id).is_ok(), true)?;
     }
     for (key, f, same) in [

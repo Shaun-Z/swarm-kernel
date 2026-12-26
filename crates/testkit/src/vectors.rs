@@ -322,6 +322,18 @@ impl<'a> Expect<'a> {
     }
 }
 
+/// An expectation whose members are read by name: one that is none of `keys` is never
+/// passed unchecked.
+pub(crate) fn only(what: &str, value: &Value, keys: &[&str]) -> R {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what}: not an object"))?;
+    match map.keys().find(|k| !keys.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => Err(format!("{what}: runner does not check {k:?}")),
+    }
+}
+
 pub(crate) fn check<T: PartialEq + fmt::Debug>(what: &str, got: T, want: T) -> R {
     if got == want {
         Ok(())
@@ -628,6 +640,16 @@ fn run_handshake(v: &Vector) -> R {
         let want_auth = exp.bool("authenticated");
         let want_close = exp.bool("close_connection");
         for case in cases {
+            // What the vector says of all its cases, no case contradicts.
+            for (key, all) in [
+                ("authenticated", want_auth),
+                ("close_connection", want_close),
+            ] {
+                let own = case.get("expected").and_then(|e| e.get(key)?.as_bool());
+                if own.is_some() && all.is_some() {
+                    check(key, own, all)?;
+                }
+            }
             let name = case
                 .get("name")
                 .and_then(Value::as_str)
@@ -708,6 +730,10 @@ fn run_handshake(v: &Vector) -> R {
     if let Some(want) = exp.get("kernel_response") {
         let reply = replies.last().ok_or("no kernel response")?;
         let got: Value = serde_json::from_slice(reply).map_err(|e| e.to_string())?;
+        only("kernel_response", want, &["id", "error"])?;
+        if let Some(error) = want.get("error") {
+            only("kernel_response.error", error, &["code", "message", "data"])?;
+        }
         // `message` text is not normative; compare id, code and data.
         check("response id", got.get("id"), want.get("id"))?;
         let (g, w) = (got.get("error"), want.get("error"));
@@ -1296,6 +1322,17 @@ fn run_sequence(seq: &Value, exp: &Expect<'_>, inherited_caps: Option<&Value>) -
         all_ok &= result.is_ok();
         let n = i.saturating_add(1);
         if let Some(want) = exp.get(&format!("intermediate_after_op_{n}")) {
+            let known = [
+                "delivery_id",
+                "state",
+                "outcome_unknown",
+                "lease_epoch",
+                "lease_open",
+            ];
+            only(&format!("after op {n}"), want, &known)?;
+            if let Some(id) = want.get("delivery_id") {
+                check("delivery_id", init.get("delivery_id"), Some(id))?;
+            }
             check_snapshot(&sim, want).map_err(|e| format!("after op {n}: {e}"))?;
         }
         if let Some(name) = op.get("name").and_then(Value::as_str)

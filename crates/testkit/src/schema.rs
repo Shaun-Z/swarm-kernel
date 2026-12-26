@@ -536,6 +536,30 @@ fn event_faults(r: &Registry, name: &str, frame: &Value, echo: bool) -> Vec<Stri
     faults.iter().map(|f| format!("{name}{f}")).collect()
 }
 
+/// Whether a schema has a member called `name`, so that an expectation can name it.
+pub(crate) fn names_a_member(name: &str) -> bool {
+    fn collect(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(p)) = m.get("properties") {
+                    out.extend(p.keys().cloned());
+                }
+                m.values().for_each(|v| collect(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut out = BTreeSet::new();
+        let docs = &Registry::get().docs;
+        docs.values().for_each(|d| collect(d, &mut out));
+        out
+    });
+    names.contains(name)
+}
+
 /// Every test that makes a call compares the answer with the schemas.
 pub(crate) fn hold(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Event]) {
     let faults = answer_faults(caller, payload, raw, events);

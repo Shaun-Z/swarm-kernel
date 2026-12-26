@@ -16,7 +16,7 @@ use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_proto::wire::{GrantWire, PolicyWire, grant_to_core};
 
 use crate::backend::FixtureStore;
-use crate::vectors::{R, Vector};
+use crate::vectors::{R, Vector, only};
 
 /// Runs the adapter for `v`, or `None` if there is none (reported as deferred).
 pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
@@ -31,7 +31,8 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "policy-v04-pool-allowlist-omitted-core" => spawn_pool_cases,
         _ => return None,
     };
-    Some(f(v))
+    // The cases say what they expect.
+    Some(only("expected", &v.expected, &["all_cases_match"]).and_then(|()| f(v)))
 }
 
 /// Members with a bound session; `None` means every member.

@@ -21,7 +21,7 @@ use swarm_kernel_server::conn::{Connection, Step};
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, parse};
-use crate::vectors::{R, Vector};
+use crate::vectors::{R, Vector, only};
 
 /// `Ok(None)`: executed and passed. `Ok(Some(reason))`: everything executable passed,
 /// but a part needs a layer this adapter does not drive, so the vector is deferred.
@@ -790,8 +790,23 @@ fn first_window(v: &Vector) -> Result<String, String> {
         .and_then(|w| text(w, "window_id").map(str::to_owned))
 }
 
+/// What a stage-flow case can expect.
+const FLOW_KEYS: [&str; 10] = [
+    "error_code",
+    "status",
+    "statuses",
+    "reason",
+    "after_ms",
+    "classification",
+    "code",
+    "missing",
+    "missing_contains",
+    "closes_attempt",
+];
+
 fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
     let window = first_window(v)?;
+    only("expected", &v.expected, &["all_cases_match", "input_notes"])?;
     let mut diffs = Vec::new();
     for case in v
         .input
@@ -813,6 +828,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             &json!({"window_id": window, "observations": observations}),
         );
         let e = field(case, "expected")?;
+        only(name, e, &FLOW_KEYS)?;
         if let Some(code) = e.get("error_code") {
             if r.code() != code.as_str() {
                 diffs.push(format!("{name}: code {:?}, want {code}", r.code()));
@@ -832,6 +848,17 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             && last.get("status") != Some(s)
         {
             diffs.push(format!("{name}: status {}, want {s}", at(&last, "status")));
+        }
+        if let Some(want) = e.get("statuses") {
+            let results = result.get("results").and_then(Value::as_array);
+            let each = results
+                .into_iter()
+                .flatten()
+                .map(|r| at(r, "status").clone());
+            let got = Value::Array(each.collect());
+            if &got != want {
+                diffs.push(format!("{name}: statuses {got}, want {want}"));
+            }
         }
         if let Some(reason) = e.get("reason")
             && last.get("reason") != Some(reason)
@@ -870,6 +897,11 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             && class.get("kind") != Some(k)
         {
             diffs.push(format!("{name}: classification {class}, want kind {k}"));
+        }
+        if let Some(code) = e.get("code")
+            && class.get("code") != Some(code)
+        {
+            diffs.push(format!("{name}: classification {class}, want code {code}"));
         }
         if let Some(m) = e.get("missing_contains") {
             let has = at(&class, "missing")
@@ -986,6 +1018,15 @@ fn call_at<S: FixtureStore>(
 }
 
 fn check_case(name: &str, e: &Value, reply: Option<&Value>, closed: bool, diffs: &mut Vec<String>) {
+    let known = [
+        "error_code",
+        "close_connection",
+        "accepted",
+        "result_fields_only",
+    ];
+    if let Err(e) = only(name, e, &known) {
+        diffs.push(e);
+    }
     let code = reply.and_then(|r| r.get("error")?.get("code")?.as_str());
     if let Some(want) = e.get("error_code").and_then(Value::as_str)
         && code != Some(want)

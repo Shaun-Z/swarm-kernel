@@ -173,7 +173,7 @@ use swarm_kernel_store::points::INTEGRITY;
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, merge, parse};
-use crate::vectors::{Expect, R, Vector, check};
+use crate::vectors::{Expect, R, Vector, check, only};
 
 /// Runs a `version/` or `authority/` vector.
 pub(crate) fn run<S: FixtureStore>(v: &Vector) -> R {
@@ -792,6 +792,15 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
         .flatten()
     {
         let k = k.as_str().ok_or("result_absent")?;
+        // A misspelled name is absent from every answer.
+        if let Some(part) = k
+            .split('.')
+            .find(|p| p.parse::<usize>().is_err() && !crate::schema::names_a_member(p))
+        {
+            return Err(format!(
+                "result_absent {k}: no schema has a member {part:?}"
+            ));
+        }
         check(&format!("result lacks {k}"), at(got, k).is_some(), false)?;
     }
     if let Some(other) = e.str("same_result_as") {
@@ -991,6 +1000,8 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     if let Some(want) = e.get("audit_details").and_then(Value::as_object) {
         let rows = h.service.store().audit_details();
         for (kind, w) in want {
+            let known = ["count", "includes", "excludes", "max_detail_bytes"];
+            only(&format!("audit_details {kind}"), w, &known)?;
             let details: Vec<&String> = rows
                 .iter()
                 .filter(|(k, _)| k == kind)
@@ -1041,6 +1052,7 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     if let Some(want) = e.get("grants").and_then(Value::as_object) {
         let all = h.service.store().all_grants()?;
         for (id, w) in want {
+            only(&format!("grant {id}"), w, &["exists", "consumed"])?;
             let g = all.iter().find(|g| g.grant_id.to_string() == *id);
             if let Some(exists) = w.get("exists").and_then(Value::as_bool) {
                 check(
@@ -1064,6 +1076,14 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     // may be `swarm.downgrade` for an offline downgrade.
     if let Some(want) = e.get("operation_auth").and_then(Value::as_array) {
         for w in want {
+            let known = [
+                "caller",
+                "method",
+                "operation_id",
+                "auth_method",
+                "grant_id",
+            ];
+            only("operation_auth", w, &known)?;
             // `swarm.downgrade` is the offline downgrade's key (not a wire method).
             let method = match text(w, "method")? {
                 DOWNGRADE_METHOD => DOWNGRADE_METHOD,
