@@ -2,7 +2,7 @@
   "id": "state-machine-illegal-from-queued",
   "spec_section": "8",
   "applies_to": "kernel",
-  "description": "All 5 unconditionally illegal transitions from queued ({admitted,queued,handed_off,failed,consumed}) plus both outcome_unknown guard violations MUST be refused. [V1-SEC-10, ATK-008, ATK-016]",
+  "description": "All 5 unconditionally illegal transitions from queued ({admitted,queued,handed_off,failed,consumed}) plus both outcome_unknown guard violations MUST be refused. An operator's `cancel` is not among them: it ends a queued delivery as `expired` (SPEC 7.1). [V1-SEC-10, ATK-008, ATK-016]",
   "input": {
     "transitions": [
       {
