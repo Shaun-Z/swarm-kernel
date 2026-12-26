@@ -7,9 +7,18 @@
   "properties": {
     "code": {
       "enum": [
-        "protocol_error", "unsupported_version", "unauthenticated", "unsupported_credential",
-        "forbidden", "not_found", "invalid_params", "conflict", "busy", "stale_lease",
-        "corrupt_store", "internal"
+        "protocol_error",
+        "unsupported_version",
+        "unauthenticated",
+        "unsupported_credential",
+        "forbidden",
+        "not_found",
+        "invalid_params",
+        "conflict",
+        "busy",
+        "stale_lease",
+        "corrupt_store",
+        "internal"
       ]
     },
     "message": {
@@ -19,22 +28,72 @@
       "x-maxUtf8Bytes": 1024,
       "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
     },
-    "data": { "type": "object" }
+    "data": {
+      "type": "object"
+    }
   },
-  "required": ["code", "message"],
+  "required": [
+    "code",
+    "message"
+  ],
   "additionalProperties": false,
   "allOf": [
     {
-      "if": { "properties": { "code": { "const": "unsupported_version" } } },
-      "then": { "properties": { "data": { "$ref": "#/$defs/unsupported_version_data" } }, "required": ["data"] }
+      "if": {
+        "properties": {
+          "code": {
+            "const": "unsupported_version"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/unsupported_version_data"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      }
     },
     {
-      "if": { "properties": { "code": { "const": "busy" } } },
-      "then": { "properties": { "data": { "$ref": "#/$defs/busy_data" } }, "required": ["data"] }
+      "if": {
+        "properties": {
+          "code": {
+            "const": "busy"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/busy_data"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      }
     },
     {
-      "if": { "properties": { "code": { "enum": ["unsupported_version", "busy"] } } },
-      "else": { "not": { "required": ["data"] } }
+      "if": {
+        "properties": {
+          "code": {
+            "enum": [
+              "unsupported_version",
+              "busy"
+            ]
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "data"
+          ]
+        }
+      }
     }
   ],
   "$defs": {
@@ -59,36 +118,129 @@
       "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below, and spawn_refused also its reasons; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
       "type": "object",
       "properties": {
-        "code": { "$ref": "#/properties/code" },
-        "message": { "$ref": "#/properties/message" },
-        "data": { "type": "object" }
+        "code": {
+          "$ref": "#/properties/code"
+        },
+        "message": {
+          "$ref": "#/properties/message"
+        },
+        "data": {
+          "type": "object"
+        }
       },
-      "required": ["code", "message"],
+      "required": [
+        "code",
+        "message"
+      ],
       "additionalProperties": false,
       "allOf": [
         {
-          "if": { "properties": { "code": { "const": "unsupported_version" } } },
-          "then": { "properties": { "data": { "$ref": "#/$defs/unsupported_version_data" } }, "required": ["data"] }
+          "if": {
+            "properties": {
+              "code": {
+                "const": "unsupported_version"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/unsupported_version_data"
+              }
+            },
+            "required": [
+              "data"
+            ]
+          }
         },
         {
-          "if": { "properties": { "code": { "const": "busy" } } },
-          "then": { "properties": { "data": { "$ref": "#/$defs/busy_data" } }, "required": ["data"] }
+          "if": {
+            "properties": {
+              "code": {
+                "const": "busy"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/busy_data"
+              }
+            },
+            "required": [
+              "data"
+            ]
+          }
         },
         {
-          "if": { "properties": { "code": { "const": "forbidden" } } },
-          "then": { "properties": { "data": { "$ref": "#/$defs/forbidden_data" } } }
+          "if": {
+            "properties": {
+              "code": {
+                "const": "forbidden"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/forbidden_data"
+              }
+            }
+          }
         },
         {
-          "if": { "properties": { "code": { "const": "conflict" } } },
-          "then": { "properties": { "data": { "$ref": "#/$defs/conflict_data" } } }
+          "if": {
+            "properties": {
+              "code": {
+                "const": "conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/conflict_data"
+              }
+            }
+          }
         },
         {
-          "if": { "properties": { "code": { "const": "invalid_params" } } },
-          "then": { "properties": { "data": { "$ref": "#/$defs/invalid_params_data" } } }
+          "if": {
+            "properties": {
+              "code": {
+                "const": "invalid_params"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/invalid_params_data"
+              }
+            }
+          }
         },
         {
-          "if": { "properties": { "code": { "enum": ["unsupported_version", "busy", "forbidden", "conflict", "invalid_params"] } } },
-          "else": { "not": { "required": ["data"] } }
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "unsupported_version",
+                  "busy",
+                  "forbidden",
+                  "conflict",
+                  "invalid_params"
+                ]
+              }
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "data"
+              ]
+            }
+          }
         }
       ]
     },
@@ -100,15 +252,24 @@
           "properties": {
             "reason": {
               "enum": [
-                "approval_required", "not_live", "not_granted", "delegation_exceeds", "invalid_chain",
-                "not_ancestor", "configured_target"
+                "approval_required",
+                "not_live",
+                "not_granted",
+                "delegation_exceeds",
+                "invalid_chain",
+                "not_ancestor",
+                "configured_target"
               ]
             }
           },
-          "required": ["reason"],
+          "required": [
+            "reason"
+          ],
           "additionalProperties": false
         },
-        { "$ref": "#/$defs/spawn_refused_data" }
+        {
+          "$ref": "#/$defs/spawn_refused_data"
+        }
       ]
     },
     "spawn_refused_data": {
@@ -116,17 +277,32 @@
       "description": "member.spawn outside spawn_policy with out_of_policy refuse (SPEC §14.6). `reasons` holds every reason, in the order of the enum. `next_available_at_ms` is present only with the reason rate and max_spawns above 0.",
       "type": "object",
       "properties": {
-        "reason": { "const": "spawn_refused" },
+        "reason": {
+          "const": "spawn_refused"
+        },
         "reasons": {
           "type": "array",
-          "items": { "enum": ["disabled", "count", "depth", "pool", "rate"] },
+          "items": {
+            "enum": [
+              "disabled",
+              "count",
+              "depth",
+              "pool",
+              "rate"
+            ]
+          },
           "minItems": 1,
           "maxItems": 5,
           "uniqueItems": true
         },
-        "next_available_at_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms" }
+        "next_available_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
       },
-      "required": ["reason", "reasons"],
+      "required": [
+        "reason",
+        "reasons"
+      ],
       "additionalProperties": false
     },
     "conflict_data": {
@@ -135,18 +311,42 @@
       "properties": {
         "reason": {
           "enum": [
-            "not_kernel_primary", "not_native", "transition_in_progress", "transition_closed",
-            "already_in_mode", "revision_mismatch", "not_attached", "attachment_revoked", "stale_worker",
-            "epoch_advanced", "launch_unknown", "already_consumed",
-            "member_exists", "member_busy", "proposal_exists", "proposal_closed", "digest_differs",
-            "import_mismatch", "parentless_member", "settlement_incomplete", "drain_pending",
-            "intent_required", "intent_stale", "intent_closed", "bind_required",
-            "replay_key_in_use", "operation_conflict", "depth_exceeded",
-            "accept_duplicate_required", "operator_live"
+            "not_kernel_primary",
+            "not_native",
+            "transition_in_progress",
+            "transition_closed",
+            "already_in_mode",
+            "revision_mismatch",
+            "not_attached",
+            "attachment_revoked",
+            "stale_worker",
+            "epoch_advanced",
+            "launch_unknown",
+            "already_consumed",
+            "member_exists",
+            "member_busy",
+            "proposal_exists",
+            "proposal_closed",
+            "digest_differs",
+            "import_mismatch",
+            "parentless_member",
+            "settlement_incomplete",
+            "drain_pending",
+            "intent_required",
+            "intent_stale",
+            "intent_closed",
+            "bind_required",
+            "replay_key_in_use",
+            "operation_conflict",
+            "depth_exceeded",
+            "accept_duplicate_required",
+            "operator_live"
           ]
         }
       },
-      "required": ["reason"],
+      "required": [
+        "reason"
+      ],
       "additionalProperties": false
     },
     "invalid_params_data": {
@@ -154,10 +354,18 @@
       "type": "object",
       "properties": {
         "reason": {
-          "enum": ["self_target", "generated_member_in_policy", "plan_incomplete", "plan_invalid", "binding_unknown"]
+          "enum": [
+            "self_target",
+            "generated_member_in_policy",
+            "plan_incomplete",
+            "plan_invalid",
+            "binding_unknown"
+          ]
         }
       },
-      "required": ["reason"],
+      "required": [
+        "reason"
+      ],
       "additionalProperties": false
     },
     "unsupported_version_data": {
@@ -165,21 +373,29 @@
       "properties": {
         "supported": {
           "type": "array",
-          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/version"
+          },
           "minItems": 1,
           "maxItems": 16,
           "uniqueItems": true
         }
       },
-      "required": ["supported"],
+      "required": [
+        "supported"
+      ],
       "additionalProperties": false
     },
     "busy_data": {
       "type": "object",
       "properties": {
-        "retry_after_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms" }
+        "retry_after_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms"
+        }
       },
-      "required": ["retry_after_ms"],
+      "required": [
+        "retry_after_ms"
+      ],
       "additionalProperties": false
     }
   }

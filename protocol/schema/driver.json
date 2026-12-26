@@ -129,27 +129,48 @@
       "oneOf": [
         {
           "type": "object",
-          "properties": { "kind": { "const": "handed_off" } },
-          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "handed_off"
+            }
+          },
+          "required": [
+            "kind"
+          ],
           "additionalProperties": false
         },
         {
           "type": "object",
           "properties": {
-            "kind": { "const": "refused" },
-            "retryable": { "type": "boolean" },
-            "reason": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason" }
+            "kind": {
+              "const": "refused"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "reason": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+            }
           },
-          "required": ["kind", "retryable"],
+          "required": [
+            "kind",
+            "retryable"
+          ],
           "additionalProperties": false
         },
         {
           "type": "object",
           "properties": {
-            "kind": { "const": "uncertain" },
-            "reason": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason" }
+            "kind": {
+              "const": "uncertain"
+            },
+            "reason": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+            }
           },
-          "required": ["kind"],
+          "required": [
+            "kind"
+          ],
           "additionalProperties": false
         }
       ]
@@ -157,38 +178,74 @@
     "session_occupancy": {
       "type": "object",
       "properties": {
-        "session": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
-        "state": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state" }
+        "session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "state": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+        }
       },
-      "required": ["session", "state"],
+      "required": [
+        "session",
+        "state"
+      ],
       "additionalProperties": false
     },
     "lease": {
       "type": "object",
       "properties": {
-        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
-        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-        "lease_ttl_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms" },
-        "message": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
+        "delivery_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+        },
+        "lease_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "lease_ttl_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms"
+        },
+        "message": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record"
+        },
         "recipient": {
           "type": "object",
           "properties": {
-            "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
-            "session": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
-            "binding": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding" }
+            "member_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+            },
+            "session": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+            },
+            "binding": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+            }
           },
-          "required": ["member_id", "session", "binding"],
+          "required": [
+            "member_id",
+            "session",
+            "binding"
+          ],
           "additionalProperties": false
         }
       },
-      "required": ["delivery_id", "lease_epoch", "lease_ttl_ms", "message", "recipient"],
+      "required": [
+        "delivery_id",
+        "lease_epoch",
+        "lease_ttl_ms",
+        "message",
+        "recipient"
+      ],
       "additionalProperties": false
     },
-
     "driver.lease.params": {
       "type": "object",
       "properties": {
-        "max": { "type": "integer", "minimum": 1, "maximum": 64 }
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        }
       },
       "additionalProperties": false
     },
@@ -197,39 +254,59 @@
       "properties": {
         "leases": {
           "type": "array",
-          "items": { "$ref": "#/$defs/lease" },
+          "items": {
+            "$ref": "#/$defs/lease"
+          },
           "maxItems": 64
         }
       },
-      "required": ["leases"],
+      "required": [
+        "leases"
+      ],
       "additionalProperties": false
     },
-
     "driver.report.params": {
       "type": "object",
       "properties": {
-        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
-        "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-        "outcome": { "$ref": "#/$defs/outcome" }
+        "delivery_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+        },
+        "lease_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        }
       },
-      "required": ["delivery_id", "lease_epoch", "outcome"],
+      "required": [
+        "delivery_id",
+        "lease_epoch",
+        "outcome"
+      ],
       "additionalProperties": false
     },
     "driver.report.result": {
       "type": "object",
       "properties": {
-        "state": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state" }
+        "state": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+        }
       },
-      "required": ["state"],
+      "required": [
+        "state"
+      ],
       "additionalProperties": false
     },
-
     "driver.reconcile.params": {
       "type": "object",
       "properties": {
         "sessions": {
           "type": "array",
-          "items": { "$ref": "#/$defs/session_occupancy" },
+          "items": {
+            "$ref": "#/$defs/session_occupancy"
+          },
           "maxItems": 1024
         },
         "deliveries": {
@@ -237,14 +314,29 @@
           "items": {
             "type": "object",
             "properties": {
-              "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
-              "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "delivery_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+              },
+              "lease_epoch": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
               "evidence": {
                 "description": "handed_off: the harness holds or received this delivery_id. refused: the driver's durable record shows the harness definitely and non-retryably refused this lease's handoff. not_attempted: the driver's durable pre-handoff record shows it never called the harness for this lease. unknown: anything else, including the harness not holding it (inconclusive after a handoff).",
-                "enum": ["handed_off", "refused", "not_attempted", "unknown"]
+                "enum": [
+                  "handed_off",
+                  "refused",
+                  "not_attempted",
+                  "unknown"
+                ]
               }
             },
-            "required": ["delivery_id", "lease_epoch", "evidence"],
+            "required": [
+              "delivery_id",
+              "lease_epoch",
+              "evidence"
+            ],
             "additionalProperties": false
           },
           "maxItems": 1024
@@ -256,17 +348,37 @@
           "items": {
             "type": "object",
             "properties": {
-              "intent_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id" },
-              "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-              "evidence": { "enum": ["done", "refused", "not_attempted", "unknown"] }
+              "intent_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+              },
+              "lease_epoch": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "evidence": {
+                "enum": [
+                  "done",
+                  "refused",
+                  "not_attempted",
+                  "unknown"
+                ]
+              }
             },
-            "required": ["intent_id", "lease_epoch", "evidence"],
+            "required": [
+              "intent_id",
+              "lease_epoch",
+              "evidence"
+            ],
             "additionalProperties": false
           },
           "maxItems": 1024
         }
       },
-      "required": ["sessions", "deliveries"],
+      "required": [
+        "sessions",
+        "deliveries"
+      ],
       "additionalProperties": false
     },
     "driver.reconcile.result": {
@@ -277,10 +389,17 @@
           "items": {
             "type": "object",
             "properties": {
-              "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
-              "state": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state" }
+              "delivery_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+              },
+              "state": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+              }
             },
-            "required": ["delivery_id", "state"],
+            "required": [
+              "delivery_id",
+              "state"
+            ],
             "additionalProperties": false
           },
           "maxItems": 1024
@@ -288,28 +407,38 @@
         "stale_sessions": {
           "description": "Reported sessions whose epoch is no longer current; the driver must stop delivering to them.",
           "type": "array",
-          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          },
           "maxItems": 1024
         }
       },
-      "required": ["resolved", "stale_sessions"],
+      "required": [
+        "resolved",
+        "stale_sessions"
+      ],
       "additionalProperties": false
     },
-
     "driver.occupancy.params": {
       "type": "object",
       "properties": {
         "sessions": {
           "type": "array",
-          "items": { "$ref": "#/$defs/session_occupancy" },
+          "items": {
+            "$ref": "#/$defs/session_occupancy"
+          },
           "minItems": 1,
           "maxItems": 1024
         }
       },
-      "required": ["sessions"],
+      "required": [
+        "sessions"
+      ],
       "additionalProperties": false
     },
-    "driver.occupancy.result": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty" }
+    "driver.occupancy.result": {
+      "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
+    }
   },
   "x-methods": {
     "driver.attach": {

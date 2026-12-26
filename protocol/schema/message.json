@@ -248,29 +248,61 @@
     "message.send.params": {
       "type": "object",
       "properties": {
-        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
         "from": {
           "description": "The attested sender session. The kernel derives the sender member from the binding and refuses a revoked epoch.",
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
         },
-        "to": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
-        "thread_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id" },
-        "thread_title": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title" },
-        "reply_to": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
-        "summary": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/summary" },
-        "tag": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/tag" },
-        "body": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/body" },
-        "idempotency_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key" }
+        "to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "thread_title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        },
+        "reply_to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "summary": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/summary"
+        },
+        "tag": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/tag"
+        },
+        "body": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/body"
+        },
+        "idempotency_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        }
       },
-      "required": ["swarm_id", "from", "to", "thread_id", "summary", "body", "idempotency_key"],
+      "required": [
+        "swarm_id",
+        "from",
+        "to",
+        "thread_id",
+        "summary",
+        "body",
+        "idempotency_key"
+      ],
       "additionalProperties": false
     },
     "message.send.result": {
       "type": "object",
       "properties": {
-        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
-        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
-        "state": { "const": "admitted" },
+        "message_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "delivery_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+        },
+        "state": {
+          "const": "admitted"
+        },
         "duplicate": {
           "description": "true when this is the original result returned for a retried idempotency key.",
           "type": "boolean"
@@ -280,42 +312,71 @@
           "$ref": "urn:swarm-kernel:0.3:availability#/$defs/recipient_availability"
         }
       },
-      "required": ["message_id", "delivery_id", "state", "duplicate"],
+      "required": [
+        "message_id",
+        "delivery_id",
+        "state",
+        "duplicate"
+      ],
       "additionalProperties": false
     },
-
     "message.get.params": {
       "type": "object",
       "properties": {
-        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "message_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
         "viewer": {
           "description": "Required when the caller is a driver: the attested session whose view is read (ADR 034151 §7). MUST be absent for an operator.",
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
         }
       },
-      "required": ["message_id"],
+      "required": [
+        "message_id"
+      ],
       "additionalProperties": false
     },
     "message.get.result": {
       "type": "object",
       "properties": {
-        "message": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
-        "as_of": { "x-since": "0.3", "description": "0.3 sessions only (SPEC §14.11).", "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of" }
+        "message": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record"
+        },
+        "as_of": {
+          "x-since": "0.3",
+          "description": "0.3 sessions only (SPEC §14.11).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
       },
-      "required": ["message"],
+      "required": [
+        "message"
+      ],
       "additionalProperties": false
     },
-
     "message.list.params": {
       "type": "object",
       "properties": {
-        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
-        "viewer": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
-        "thread_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id" },
-        "cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "viewer": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
       },
-      "required": ["swarm_id"],
+      "required": [
+        "swarm_id"
+      ],
       "additionalProperties": false
     },
     "message.list.result": {
@@ -323,13 +384,23 @@
       "properties": {
         "messages": {
           "type": "array",
-          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record"
+          },
           "maxItems": 200
         },
-        "next_cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" },
-        "as_of": { "x-since": "0.3", "description": "0.3 sessions only (SPEC §14.11).", "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of" }
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "as_of": {
+          "x-since": "0.3",
+          "description": "0.3 sessions only (SPEC §14.11).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
       },
-      "required": ["messages"],
+      "required": [
+        "messages"
+      ],
       "additionalProperties": false
     }
   },

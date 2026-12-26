@@ -116,38 +116,115 @@
       "maxLength": 64,
       "pattern": "^[A-Za-z0-9._:/+-]+$"
     },
-    "uint53": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-    "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-    "epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "uint53": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
     "timestamp_ms": {
       "description": "UTC wall-clock milliseconds since the Unix epoch.",
       "$ref": "#/$defs/uint53"
     },
-    "duration_ms": { "$ref": "#/$defs/uint53" },
-
-    "node_id": { "type": "string", "pattern": "^node_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "project_id": { "type": "string", "pattern": "^proj_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "swarm_id": { "type": "string", "pattern": "^swarm_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "operator_id": { "type": "string", "pattern": "^op_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "driver_id": { "type": "string", "pattern": "^drv_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "observer_id": { "description": "0.2 (SPEC §13.2)", "type": "string", "pattern": "^obs_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "session_id": { "type": "string", "pattern": "^sess_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "delivery_id": { "type": "string", "pattern": "^dlv_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "kernel_instance_id": { "type": "string", "pattern": "^inst_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-
-    "member_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-    "role_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-    "team_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-    "thread_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-    "provider": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
-    "tag": { "enum": ["task", "question", "update", "report", "blocker", "decision"] },
-    "idempotency_key": { "type": "string", "pattern": "^[\\x20-\\x7E]{1,128}$" },
-    "operation_id": { "$ref": "#/$defs/idempotency_key" },
-    "version": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$" },
-    "capability": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+    "duration_ms": {
+      "$ref": "#/$defs/uint53"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^node_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^proj_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "swarm_id": {
+      "type": "string",
+      "pattern": "^swarm_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "operator_id": {
+      "type": "string",
+      "pattern": "^op_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "driver_id": {
+      "type": "string",
+      "pattern": "^drv_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "observer_id": {
+      "description": "0.2 (SPEC §13.2)",
+      "type": "string",
+      "pattern": "^obs_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^sess_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "delivery_id": {
+      "type": "string",
+      "pattern": "^dlv_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "kernel_instance_id": {
+      "type": "string",
+      "pattern": "^inst_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "member_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "role_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "team_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "thread_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "tag": {
+      "enum": [
+        "task",
+        "question",
+        "update",
+        "report",
+        "blocker",
+        "decision"
+      ]
+    },
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[\\x20-\\x7E]{1,128}$"
+    },
+    "operation_id": {
+      "$ref": "#/$defs/idempotency_key"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$"
+    },
+    "capability": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{0,63}$"
+    },
     "capabilities": {
       "type": "array",
-      "items": { "$ref": "#/$defs/capability" },
+      "items": {
+        "$ref": "#/$defs/capability"
+      },
       "maxItems": 32,
       "uniqueItems": true
     },
@@ -156,9 +233,14 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
     },
-    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-    "cursor": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,256}$" },
-
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "cursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,256}$"
+    },
     "summary": {
       "type": "string",
       "minLength": 1,
@@ -195,25 +277,41 @@
       "x-maxUtf8Bytes": 4096,
       "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
     },
-
     "message_id": {
       "type": "object",
       "properties": {
-        "swarm_id": { "$ref": "#/$defs/swarm_id" },
-        "origin_node": { "$ref": "#/$defs/node_id" },
-        "origin_seq": { "$ref": "#/$defs/seq" }
+        "swarm_id": {
+          "$ref": "#/$defs/swarm_id"
+        },
+        "origin_node": {
+          "$ref": "#/$defs/node_id"
+        },
+        "origin_seq": {
+          "$ref": "#/$defs/seq"
+        }
       },
-      "required": ["swarm_id", "origin_node", "origin_seq"],
+      "required": [
+        "swarm_id",
+        "origin_node",
+        "origin_seq"
+      ],
       "additionalProperties": false
     },
     "session_ref": {
       "description": "A bound member session at a specific epoch.",
       "type": "object",
       "properties": {
-        "session_id": { "$ref": "#/$defs/session_id" },
-        "epoch": { "$ref": "#/$defs/epoch" }
+        "session_id": {
+          "$ref": "#/$defs/session_id"
+        },
+        "epoch": {
+          "$ref": "#/$defs/epoch"
+        }
       },
-      "required": ["session_id", "epoch"],
+      "required": [
+        "session_id",
+        "epoch"
+      ],
       "additionalProperties": false
     },
     "driver_binding": {
@@ -240,42 +338,112 @@
     },
     "delivery_state": {
       "description": "`consumed` is reserved and not part of 0.1 (SPEC §8).",
-      "enum": ["admitted", "queued", "dispatching", "handed_off", "uncertain", "failed", "expired"]
+      "enum": [
+        "admitted",
+        "queued",
+        "dispatching",
+        "handed_off",
+        "uncertain",
+        "failed",
+        "expired"
+      ]
     },
-    "occupancy_state": { "enum": ["running", "awaiting_permission", "initializing", "idle"] },
-
+    "occupancy_state": {
+      "enum": [
+        "running",
+        "awaiting_permission",
+        "initializing",
+        "idle"
+      ]
+    },
     "delivery_view": {
       "type": "object",
       "properties": {
-        "delivery_id": { "$ref": "#/$defs/delivery_id" },
-        "state": { "$ref": "#/$defs/delivery_state" },
-        "outcome_unknown": { "type": "boolean" },
-        "expires_at_ms": { "$ref": "#/$defs/timestamp_ms" }
+        "delivery_id": {
+          "$ref": "#/$defs/delivery_id"
+        },
+        "state": {
+          "$ref": "#/$defs/delivery_state"
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        }
       },
-      "required": ["delivery_id", "state", "outcome_unknown", "expires_at_ms"],
+      "required": [
+        "delivery_id",
+        "state",
+        "outcome_unknown",
+        "expires_at_ms"
+      ],
       "additionalProperties": false
     },
     "message_record": {
       "type": "object",
       "properties": {
-        "message_id": { "$ref": "#/$defs/message_id" },
-        "from_member_id": { "$ref": "#/$defs/member_id" },
-        "to_member_id": { "$ref": "#/$defs/member_id" },
-        "thread_id": { "$ref": "#/$defs/thread_id" },
-        "thread_title": { "$ref": "#/$defs/thread_title" },
-        "reply_to": { "$ref": "#/$defs/message_id" },
-        "summary": { "$ref": "#/$defs/summary" },
-        "tag": { "$ref": "#/$defs/tag" },
-        "body": { "$ref": "#/$defs/body" },
-        "admitted_at_ms": { "$ref": "#/$defs/timestamp_ms" },
-        "delivery": { "$ref": "#/$defs/delivery_view" }
+        "message_id": {
+          "$ref": "#/$defs/message_id"
+        },
+        "from_member_id": {
+          "$ref": "#/$defs/member_id"
+        },
+        "to_member_id": {
+          "$ref": "#/$defs/member_id"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/thread_id"
+        },
+        "thread_title": {
+          "$ref": "#/$defs/thread_title"
+        },
+        "reply_to": {
+          "$ref": "#/$defs/message_id"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "tag": {
+          "$ref": "#/$defs/tag"
+        },
+        "body": {
+          "$ref": "#/$defs/body"
+        },
+        "admitted_at_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        },
+        "delivery": {
+          "$ref": "#/$defs/delivery_view"
+        }
       },
-      "required": ["message_id", "from_member_id", "to_member_id", "thread_id", "summary", "body", "admitted_at_ms", "delivery"],
+      "required": [
+        "message_id",
+        "from_member_id",
+        "to_member_id",
+        "thread_id",
+        "summary",
+        "body",
+        "admitted_at_ms",
+        "delivery"
+      ],
       "additionalProperties": false
     },
-    "proposal_id": { "x-since": "0.3", "type": "string", "pattern": "^prop_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "intent_id": { "x-since": "0.3", "type": "string", "pattern": "^int_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "transition_id": { "x-since": "0.3", "type": "string", "pattern": "^trn_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "proposal_id": {
+      "x-since": "0.3",
+      "type": "string",
+      "pattern": "^prop_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "intent_id": {
+      "x-since": "0.3",
+      "type": "string",
+      "pattern": "^int_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "transition_id": {
+      "x-since": "0.3",
+      "type": "string",
+      "pattern": "^trn_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
     "replay_key": {
       "x-since": "0.3",
       "description": "Stable native-effect key of a lifecycle intent (SPEC §14.7).",
@@ -293,20 +461,62 @@
       "x-since": "0.3",
       "type": "object",
       "properties": {
-        "project_ref": { "$ref": "#/$defs/opaque_ref" },
-        "workspace_ref": { "$ref": "#/$defs/opaque_ref" }
+        "project_ref": {
+          "$ref": "#/$defs/opaque_ref"
+        },
+        "workspace_ref": {
+          "$ref": "#/$defs/opaque_ref"
+        }
       },
-      "required": ["project_ref", "workspace_ref"],
+      "required": [
+        "project_ref",
+        "workspace_ref"
+      ],
       "additionalProperties": false
     },
-    "authority": { "x-since": "0.3", "enum": ["native", "kernel"] },
-    "native_mode": { "x-since": "0.3", "enum": ["off", "shadow"] },
-    "auth_method": { "x-since": "0.3", "enum": ["token", "token+passphrase"] },
-    "lineage_state": { "x-since": "0.3", "enum": ["admitted", "active", "terminated"] },
+    "authority": {
+      "x-since": "0.3",
+      "enum": [
+        "native",
+        "kernel"
+      ]
+    },
+    "native_mode": {
+      "x-since": "0.3",
+      "enum": [
+        "off",
+        "shadow"
+      ]
+    },
+    "auth_method": {
+      "x-since": "0.3",
+      "enum": [
+        "token",
+        "token+passphrase"
+      ]
+    },
+    "lineage_state": {
+      "x-since": "0.3",
+      "enum": [
+        "admitted",
+        "active",
+        "terminated"
+      ]
+    },
     "settlement_reason": {
       "x-since": "0.3",
       "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are added in 0.4; a 0.3 kernel never sends them.",
-      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed", "abandoned", "owner_changed"]
+      "enum": [
+        "member_terminated",
+        "switch_abandoned",
+        "downgraded",
+        "superseded",
+        "expired",
+        "never_bound",
+        "dependency_failed",
+        "abandoned",
+        "owner_changed"
+      ]
     },
     "handback_id": {
       "x-since": "0.3",
@@ -318,8 +528,12 @@
       "x-since": "0.3",
       "description": "Provenance of a 0.3 read result (SPEC §14.11). With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
       "oneOf": [
-        { "$ref": "#/$defs/as_of_core" },
-        { "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_as_of" }
+        {
+          "$ref": "#/$defs/as_of_core"
+        },
+        {
+          "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_as_of"
+        }
       ]
     },
     "as_of_core": {
@@ -327,15 +541,35 @@
       "description": "Provenance of a 0.3 read result, read in the same transaction (SPEC §14.11).",
       "type": "object",
       "properties": {
-        "policy_revision": { "$ref": "#/$defs/uint53" },
-        "lineage_revision": { "$ref": "#/$defs/uint53" },
-        "placement_revision": { "$ref": "#/$defs/uint53" },
-        "driver_epoch": { "$ref": "#/$defs/uint53" },
-        "read_at_ms": { "$ref": "#/$defs/timestamp_ms" }
+        "policy_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "placement_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "#/$defs/uint53"
+        },
+        "read_at_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        }
       },
-      "required": ["policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
+      "required": [
+        "policy_revision",
+        "lineage_revision",
+        "placement_revision",
+        "driver_epoch",
+        "read_at_ms"
+      ],
       "additionalProperties": false
     },
-    "empty": { "type": "object", "properties": {}, "additionalProperties": false }
+    "empty": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
   }
 }
