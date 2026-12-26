@@ -387,6 +387,7 @@ mod tests {
             "adopted_ended",
             "open_archives",
             "placement_to_check",
+            "native_suspended",
             "spawn_again",
         ] {
             assert!(fields[list].is_array(), "{list}");
@@ -397,6 +398,7 @@ mod tests {
             json!([{"swarm_id": SWARM, "count": 22}, {"swarm_id": null, "count": 1}])
         );
         assert_eq!(fields["placement_to_check"], json!([SWARM]));
+        assert_eq!(fields["native_suspended"], json!([SWARM]));
         assert_eq!(
             fields["spawn_again"],
             json!([{"swarm_id": SWARM, "member_id": "lost"}])

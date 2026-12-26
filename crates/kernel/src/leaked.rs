@@ -90,6 +90,9 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         out.insert("open_archives".into(), json!(archives));
         let placed: Vec<_> = done.placements.iter().map(ToString::to_string).collect();
         out.insert("placement_to_check".into(), json!(placed));
+        let native = done.native_suspended.iter();
+        let native: Vec<_> = native.map(ToString::to_string).collect();
+        out.insert("native_suspended".into(), json!(native));
     }
     if let PrincipalRef::Operator(_) = id {
         let others: Vec<Value> = done
@@ -342,7 +345,7 @@ fn for_driver(done: &Leaked, revoked: bool, out: &mut Vec<String>) {
         let swarms = done.native_suspended.iter().take(20);
         let swarms: Vec<String> = swarms.map(ToString::to_string).collect();
         out.push(format!(
-            "4. {} of the Swarms with a suspended session are native: {}. A sound ledger has no \
+            "4. {} of the Swarms with a suspended session are native (\"native_suspended\"): {}. A sound ledger has no \
              open session there. Either somebody changed the ledger, or a session row was \
              repaired after the Swarm went back to its host. Accept none of these sessions \
              before somebody has looked at the ledger. The next switch of the Swarm to the \

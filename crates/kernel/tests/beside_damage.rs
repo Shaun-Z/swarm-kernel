@@ -1062,6 +1062,7 @@ mod tests {
             ] {
                 assert!(out.get(name).is_some(), "{name}: {out}");
             }
+            assert_eq!(out["native_suspended"], json!([]), "{out}");
             assert!(out.get("token").is_none(), "{out}");
             assert!(err.contains("gets no new token"), "{err}");
             assert!(
