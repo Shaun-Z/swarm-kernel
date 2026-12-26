@@ -543,7 +543,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The intent named by a driver or operator request: unknown or outside the
-    /// caller's scopes is `not_found`; a non-`kernel` Swarm `not_kernel_primary`.
+    /// caller's scopes is `not_found`; a non-`kernel` Swarm `not_kernel_authority`.
     fn named_intent(
         &self,
         caller: &Caller,
@@ -701,7 +701,7 @@ impl<S: Store> Service<S> {
         // authority, state or epoch answer (Lead #195 item 3, #228 N4, #256 option B,
         // #275 D3): the report names no Swarm, so any other answer would tell a known
         // ID from an unknown one. Callers in the domain meet the fencing below.
-        // Unpinned intents keep `not_kernel_primary` and `not_attached` (their
+        // Unpinned intents keep `not_kernel_authority` and `not_attached` (their
         // existence is listed by `intent.list`, §14.7).
         if let Some(pin) = &i.pin {
             let record = self.authority_of(&i.swarm)?;

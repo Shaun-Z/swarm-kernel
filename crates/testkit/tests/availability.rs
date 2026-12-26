@@ -282,8 +282,8 @@ mod tests {
                     call("old", "o", "driver_old", p)
                 ]}),
                 json!({"step_expectations": [
-                    refused("r", "conflict", "not_kernel_primary"),
-                    refused("old", "conflict", "not_kernel_primary")
+                    refused("r", "conflict", "not_kernel_authority"),
+                    refused("old", "conflict", "not_kernel_authority")
                 ]}),
             );
         }
@@ -1591,7 +1591,7 @@ mod tests {
             ]}),
             json!({"step_expectations": [
                 failed("capability", "forbidden"),
-                refused("authority", "conflict", "not_kernel_primary")
+                refused("authority", "conflict", "not_kernel_authority")
             ]}),
         );
     }

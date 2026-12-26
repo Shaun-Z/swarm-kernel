@@ -302,7 +302,7 @@ fn attach_worker_generations_epochs_and_audit() {
 fn attach_gates_native_managed_and_transitions() {
     let cases = json!([
         {"name": "native", "fixture": {}, "steps": [attach("a", "w", 1, 0)],
-         "expected": {"step_expectations": [{"name": "a", "error_code": "conflict", "error_reason": "not_kernel_primary"}]}},
+         "expected": {"step_expectations": [{"name": "a", "error_code": "conflict", "error_reason": "not_kernel_authority"}]}},
         {"name": "fencing_in", "fixture": {"authority": {SWARM: {"mode_revision": 1, "authority": "native",
             "transition": transition("fencing_in", "native", "kernel")}}},
          "steps": [attach("a", "w", 1, 1)],
@@ -584,11 +584,11 @@ fn managed_native_refuses_driver_work() {
             attach("attach", "w", 1, 2)
         ]}),
         json!({"step_expectations": [
-            {"name": "high", "error_code": "conflict", "error_reason": "not_kernel_primary"},
+            {"name": "high", "error_code": "conflict", "error_reason": "not_kernel_authority"},
             {"name": "lease", "result": {"leases": []}},
             {"name": "op_read", "result_has": ["messages"]},
             {"name": "op_policy", "result_fields": {"revision": 1}},
-            {"name": "attach", "error_code": "conflict", "error_reason": "not_kernel_primary"}
+            {"name": "attach", "error_code": "conflict", "error_reason": "not_kernel_authority"}
         ]}),
     );
 }

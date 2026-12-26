@@ -274,8 +274,8 @@ mod tests {
                     "params": {"swarm_id": SWARM}}
             ]}),
             json!({"step_expectations": [
-                refused("check", "conflict", "not_kernel_primary"),
-                refused("status", "conflict", "not_kernel_primary")
+                refused("check", "conflict", "not_kernel_authority"),
+                refused("status", "conflict", "not_kernel_authority")
             ], "audit_counts": {"capability.checked": 0}}),
         );
     }
@@ -721,8 +721,8 @@ mod tests {
                 feed("list", "driver_a", "message.list", Some(at(BOB, 1)))
             ]}),
             json!({"step_expectations": [
-                refused("get", "conflict", "not_kernel_primary"),
-                refused("list", "conflict", "not_kernel_primary")
+                refused("get", "conflict", "not_kernel_authority"),
+                refused("list", "conflict", "not_kernel_authority")
             ]}),
         );
         let mut f = fixture();

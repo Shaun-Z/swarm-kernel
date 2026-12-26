@@ -1079,7 +1079,7 @@ mod tests {
         let (mut k, _) = after_a_downgrade::<S>(false);
         for (id, kind, _, key) in OLD {
             k.grant_now("intent.resolve", &retry(id));
-            k.resolve_is_refused(id, "not_kernel_primary");
+            k.resolve_is_refused(id, "not_kernel_authority");
             assert_eq!(k.state(key, kind), UNCERTAIN, "{key}");
         }
     }

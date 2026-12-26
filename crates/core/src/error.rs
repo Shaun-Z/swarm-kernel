@@ -89,7 +89,8 @@ pub enum Reason {
     ConfiguredTarget,
     /// Only with its reasons: [`KernelError::SpawnRefused`], never `Refused`.
     SpawnRefused,
-    NotKernelPrimary,
+    /// The Swarm is `native`, and this needs `kernel` (SPEC §14.2, §15.12).
+    NotKernelAuthority,
     NotNative,
     TransitionInProgress,
     TransitionClosed,
@@ -140,9 +141,6 @@ pub enum Reason {
     /// 0.4 (SPEC §15.5, §15.12): an extension method on a Swarm made by
     /// `swarm.create`.
     NotExtensionSwarm,
-    /// 0.4 (SPEC §15.12): `policy.commit` or `policy.get` on a `native` Swarm from a
-    /// connection that did not ask for the extension.
-    NotKernelAuthority,
     /// 0.4 (SPEC §15.5): `swarm.create` with the natural key of a Swarm in the
     /// caller's scopes; the error carries that Swarm ([`KernelError::SwarmExists`]).
     SwarmExists,
@@ -158,7 +156,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 53] = [
+    pub const ALL: [Reason; 52] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -167,7 +165,7 @@ impl Reason {
         Reason::NotAncestor,
         Reason::ConfiguredTarget,
         Reason::SpawnRefused,
-        Reason::NotKernelPrimary,
+        Reason::NotKernelAuthority,
         Reason::NotNative,
         Reason::TransitionInProgress,
         Reason::TransitionClosed,
@@ -207,7 +205,6 @@ impl Reason {
         Reason::KindChangeGated,
         Reason::OwnerChanged,
         Reason::NotExtensionSwarm,
-        Reason::NotKernelAuthority,
         Reason::SwarmExists,
         Reason::OpenDeliveries,
         Reason::CeilingExceeds,
@@ -224,7 +221,7 @@ impl Reason {
             Reason::NotAncestor => "not_ancestor",
             Reason::ConfiguredTarget => "configured_target",
             Reason::SpawnRefused => "spawn_refused",
-            Reason::NotKernelPrimary => "not_kernel_primary",
+            Reason::NotKernelAuthority => "not_kernel_authority",
             Reason::NotNative => "not_native",
             Reason::TransitionInProgress => "transition_in_progress",
             Reason::TransitionClosed => "transition_closed",
@@ -264,7 +261,6 @@ impl Reason {
             Reason::KindChangeGated => "kind_change_gated",
             Reason::OwnerChanged => "owner_changed",
             Reason::NotExtensionSwarm => "not_extension_swarm",
-            Reason::NotKernelAuthority => "not_kernel_authority",
             Reason::SwarmExists => "swarm_exists",
             Reason::OpenDeliveries => "open_deliveries",
             Reason::CeilingExceeds => "ceiling_exceeds",

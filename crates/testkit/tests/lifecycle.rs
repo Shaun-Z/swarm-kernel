@@ -779,10 +779,10 @@ mod tests {
                 {"name": "intents", "caller": "driver_a", "method": "driver.intents", "params": {"swarm_id": SWARM}}
             ]}),
             json!({"step_expectations": [
-                {"name": "spawn", "error_code": "conflict", "error_reason": "not_kernel_primary"},
-                {"name": "get", "error_code": "conflict", "error_reason": "not_kernel_primary"},
-                {"name": "reject", "error_code": "conflict", "error_reason": "not_kernel_primary"},
-                {"name": "intents", "error_code": "conflict", "error_reason": "not_kernel_primary"}
+                {"name": "spawn", "error_code": "conflict", "error_reason": "not_kernel_authority"},
+                {"name": "get", "error_code": "conflict", "error_reason": "not_kernel_authority"},
+                {"name": "reject", "error_code": "conflict", "error_reason": "not_kernel_authority"},
+                {"name": "intents", "error_code": "conflict", "error_reason": "not_kernel_authority"}
             ]}),
         );
     }
@@ -1551,8 +1551,8 @@ mod tests {
             ]}),
             json!({"step_expectations": [
                 {"name": "plan", "error_code": "invalid_params"},
-                {"name": "list", "error_code": "conflict", "error_reason": "not_kernel_primary"},
-                {"name": "reset", "error_code": "conflict", "error_reason": "not_kernel_primary"},
+                {"name": "list", "error_code": "conflict", "error_reason": "not_kernel_authority"},
+                {"name": "reset", "error_code": "conflict", "error_reason": "not_kernel_authority"},
                 {"name": "report", "error_code": "not_found"}
             ]}),
         );

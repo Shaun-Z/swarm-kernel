@@ -4,7 +4,7 @@
 //! `kernel` Swarm, the `policy.commit` lineage rules and the lifecycle tick.
 //!
 //! Every method here runs only on a `kernel`-authority Swarm; the authority gate
-//! refuses the others with `conflict` / `not_kernel_primary` first.
+//! refuses the others with `conflict` / `not_kernel_authority` first.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -337,7 +337,7 @@ impl<S: Store> Service<S> {
         if record.is_kernel() {
             Ok(record)
         } else {
-            Err(refused(Reason::NotKernelPrimary))
+            Err(refused(Reason::NotKernelAuthority))
         }
     }
 
@@ -1490,7 +1490,7 @@ impl<S: Store> Service<S> {
             // Format 2 on a `native` Swarm needs the `ext.paseo` echo (SPEC §15.10,
             // §15.12).
             if next.format() == PolicyFormat::V2 && !caller.extension {
-                return Err(refused(Reason::NotKernelPrimary));
+                return Err(refused(Reason::NotKernelAuthority));
             }
             // The plan exists only on `kernel` Swarms (§14.8).
             if p.has_plan_fields() {

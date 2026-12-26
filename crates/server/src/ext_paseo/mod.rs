@@ -41,7 +41,7 @@ pub(crate) fn admits(method: ExtMethod) -> bool {
     method == ExtMethod::PlacementChange
 }
 
-/// `conflict` / `not_kernel_primary` unless the Swarm's authority is `kernel` (SPEC §14.2).
+/// `conflict` / `not_kernel_authority` unless the Swarm's authority is `kernel` (SPEC §14.2).
 pub(crate) fn kernel_only(method: ExtMethod) -> bool {
     method == ExtMethod::PlacementChange
 }

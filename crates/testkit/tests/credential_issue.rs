@@ -358,7 +358,7 @@ mod tests {
             let r = h.call("operator", ISSUE, &p);
             assert_eq!(
                 (code(&r).as_deref(), reason(&r).as_deref()),
-                (Some("conflict"), Some("not_kernel_primary")),
+                (Some("conflict"), Some("not_kernel_authority")),
                 "{name}: {r:?}"
             );
             assert_eq!(h.consumed(), 1, "{name}");

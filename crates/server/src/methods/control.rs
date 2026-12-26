@@ -266,7 +266,7 @@ impl<S: Store> Service<S> {
         // completing a lifecycle intent (SPEC §14.3).
         let authority = self.authority_of(&swarm)?;
         if !authority.is_kernel() {
-            return Err(refused(Reason::NotKernelPrimary));
+            return Err(refused(Reason::NotKernelAuthority));
         }
         self.kernel_session_bind(caller, p, authority, key, digest)
     }

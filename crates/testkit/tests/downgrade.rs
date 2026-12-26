@@ -1980,7 +1980,7 @@ mod tests {
                     {"name": "d_retry", "same_result_as": "d"},
                     {"name": "show", "same_result_as": "d"},
                     {"name": "lease_old", "result_fields": {"leases": []}},
-                    {"name": "reattach", "error_code": "conflict", "error_reason": "not_kernel_primary"}
+                    {"name": "reattach", "error_code": "conflict", "error_reason": "not_kernel_authority"}
                 ],
                 "authority": {SWARM: {"authority": "native", "native_mode": "off",
                     "mode_revision": 2}},

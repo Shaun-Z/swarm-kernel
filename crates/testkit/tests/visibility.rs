@@ -2578,7 +2578,7 @@ mod tests {
         let back = json!({"operation_id": "op-back", "transition_id": id});
         w.ext("paseo.swarm.mode.commit", &back);
         let r = w.call("operator", "session.open", &p);
-        assert_eq!(reason(&r), "not_kernel_primary", "{r}");
+        assert_eq!(reason(&r), "not_kernel_authority", "{r}");
     }
 
     /// `session.open` takes a member from its driver, so no switch that drains lets it in. A
@@ -2644,7 +2644,7 @@ mod tests {
         let mut p = p;
         p["operation_id"] = json!("op-native");
         let r = w.call("operator", "session.open", &p);
-        assert_eq!(reason(&r), "not_kernel_primary", "{r}");
+        assert_eq!(reason(&r), "not_kernel_authority", "{r}");
     }
 
     /// A pull-only session has no native object, and no driver could do the work. One entry

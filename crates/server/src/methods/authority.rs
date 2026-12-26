@@ -121,7 +121,7 @@ fn is_admission(method: Method) -> bool {
 }
 
 /// The member and lifecycle methods (SPEC §14.6, §14.7): `conflict` /
-/// `not_kernel_primary` unless the Swarm's authority is `kernel` (§14.2 admission
+/// `not_kernel_authority` unless the Swarm's authority is `kernel` (§14.2 admission
 /// gate; design ruling 3: one authority per Swarm).
 fn is_kernel_only(method: Method) -> bool {
     matches!(
@@ -252,7 +252,7 @@ impl<S: Store> Service<S> {
             Err(e) => return DriverAccess::Refused(DriverRefusal::Unread(e)),
         };
         if !record.is_kernel() {
-            return DriverAccess::Refused(DriverRefusal::Error(Reason::NotKernelPrimary));
+            return DriverAccess::Refused(DriverRefusal::Error(Reason::NotKernelAuthority));
         }
         match self.check_attached(caller, &record) {
             Ok(epoch) => DriverAccess::Attached(epoch),
@@ -449,7 +449,7 @@ impl<S: Store> Service<S> {
                 || is_driver_write(method)
                 || is_driver_feed_read(caller, params))
         {
-            return Err(refused(Reason::NotKernelPrimary));
+            return Err(refused(Reason::NotKernelAuthority));
         }
         if let Method::Extension(m) = method
             && ext_paseo::native_only(m)

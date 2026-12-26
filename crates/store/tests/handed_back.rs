@@ -1118,7 +1118,7 @@ mod tests {
                     w.call("a", "session.end", &p)
                 }),
             ] {
-                let e = Some(refused("conflict", "not_kernel_primary"));
+                let e = Some(refused("conflict", "not_kernel_authority"));
                 assert_eq!(r.err(), e, "{how:?} {what}");
             }
             assert!(w.lease("a").is_empty());
@@ -2305,7 +2305,7 @@ mod tests {
             }
         };
         let old = w.latest("lead");
-        nothing(&mut w, &old, &["conflict not_kernel_primary"]);
+        nothing(&mut w, &old, &["conflict not_kernel_authority"]);
         assert!(w.lease("a").is_empty());
         w.take_over(&[], &[LEAD_BACK]).unwrap();
         assert_eq!(w.power().0, ["lead 0"]);

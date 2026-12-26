@@ -278,14 +278,14 @@ impl AuthorityRecord {
 }
 
 /// The admission gate of SPEC §14.2 for the §14.6–§14.8 admissions on a Swarm, given its
-/// record: `not_kernel_primary` while `native`, `transition_in_progress` while a switch is
+/// record: `not_kernel_authority` while `native`, `transition_in_progress` while a switch is
 /// open.
 pub fn admission(record: &AuthorityRecord) -> Result<(), Reason> {
     if record.open_phase().is_some() {
         return Err(Reason::TransitionInProgress);
     }
     if !record.is_kernel() {
-        return Err(Reason::NotKernelPrimary);
+        return Err(Reason::NotKernelAuthority);
     }
     Ok(())
 }
@@ -311,7 +311,7 @@ pub enum AttachRefusal {
 }
 
 /// The `driver.attach` rules of SPEC §14.2, in check order: a `fencing_in` switch
-/// (`transition_in_progress`), a `native` Swarm (`not_kernel_primary`), the mode
+/// (`transition_in_progress`), a `native` Swarm (`not_kernel_authority`), the mode
 /// revision (`revision_mismatch`), then the worker generation (`stale_worker` when
 /// lower; equal reattaches; higher supersedes). A `draining_out` switch does not
 /// refuse: the frozen manifest stays with the transition.
@@ -325,7 +325,7 @@ pub fn decide_attach(
         return Err(Conflict(Reason::TransitionInProgress));
     }
     if !record.is_kernel() {
-        return Err(Conflict(Reason::NotKernelPrimary));
+        return Err(Conflict(Reason::NotKernelAuthority));
     }
     if record.ext.mode_revision != expected_mode_revision {
         return Err(Conflict(Reason::RevisionMismatch));
@@ -437,7 +437,7 @@ pub fn decide_driver_attach(
         return Err(Conflict(Reason::TransitionInProgress));
     }
     if !record.is_kernel() {
-        return Err(Conflict(Reason::NotKernelPrimary));
+        return Err(Conflict(Reason::NotKernelAuthority));
     }
     if expected_mode_revision.is_some_and(|r| r != record.ext.mode_revision) {
         return Err(Conflict(Reason::RevisionMismatch));
@@ -538,7 +538,7 @@ mod tests {
             (Authority::Native, NativeMode::Off, 0, 0)
         );
         assert!(!r.is_managed_native() && r.is_consistent());
-        assert_eq!(admission(&r), Err(Reason::NotKernelPrimary));
+        assert_eq!(admission(&r), Err(Reason::NotKernelAuthority));
     }
 
     fn kinds(names: &[&str]) -> Vec<BindingKind> {
@@ -641,7 +641,7 @@ mod tests {
         r.authority = Authority::Native;
         assert_eq!(
             decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(1)),
-            Err(DriverAttachRefusal::Conflict(Reason::NotKernelPrimary))
+            Err(DriverAttachRefusal::Conflict(Reason::NotKernelAuthority))
         );
         // The 0.4 attach has no mode revision to compare.
         assert!(
@@ -706,7 +706,7 @@ mod tests {
         assert!(native.is_managed_native());
         assert_eq!(
             decide_attach(&native, 0, 2),
-            Err(AttachRefusal::Conflict(Reason::NotKernelPrimary))
+            Err(AttachRefusal::Conflict(Reason::NotKernelAuthority))
         );
         native.ext.transition = Some(transition(TransitionPhase::FencingIn));
         assert_eq!(
