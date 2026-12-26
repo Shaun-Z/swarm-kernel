@@ -550,6 +550,19 @@ pub(crate) fn intent_row(r: &Row<'_>) -> rusqlite::Result<Result<(Intent, bool),
                 .transpose()?,
             exempt: c.8.0,
         };
+        // The rules of the table: these values say none only where there is none.
+        let replaces = matches!(
+            intent.kind,
+            IntentKind::Archive | IntentKind::Reset | IntentKind::Rebind
+        );
+        let may_have_run = intent.outcome_unknown || intent.kind == IntentKind::Cleanup;
+        let generated = matches!(intent.origin, IntentOrigin::Spawn | IntentOrigin::Approve);
+        if (replaces && intent.expected_session.is_none())
+            || (may_have_run && intent.pin.is_none())
+            || (generated && intent.generation.is_none())
+        {
+            return Err(corrupt());
+        }
         Ok((intent, has))
     })())
 }

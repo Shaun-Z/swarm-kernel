@@ -355,6 +355,48 @@ mod tests {
         }
     }
 
+    /// The repairs of a lost record that SPEC §15.11 gives, word for word.
+    #[test]
+    fn the_written_repair_of_a_lost_record_works() {
+        let spec = include_str!("../../../protocol/SPEC.md");
+        let sql: Vec<String> = spec
+            .split("```sql")
+            .skip(1)
+            .map(|b| b.split_once("```").unwrap().0.replace("<swarm_id>", SWARM))
+            .filter(|b| b.contains("used_members"))
+            .collect();
+        let [record, below] = &sql[..] else {
+            panic!("{sql:?}");
+        };
+        let served = |h: &H| h.service.is_served(&SWARM.parse().unwrap());
+        // `kid` was asked for by one of the two drivers, `lead` by none.
+        for (lost, again) in [("kid", false), ("lead", true)] {
+            let h = harness();
+            let one_driver = format!(
+                "UPDATE used_members SET asked_by = '[\"{DRV_A}\"]' WHERE member_id = 'kid'"
+            );
+            assert_eq!(raw(&h).execute(&one_driver, []).unwrap(), 1);
+            let h = h.restart().unwrap();
+            assert!(served(&h), "{lost}");
+            let sql = "DELETE FROM used_members WHERE member_id = ?1";
+            assert_eq!(raw(&h).execute(sql, [lost]).unwrap(), 1);
+            let h = h.restart().unwrap();
+            assert!(!served(&h), "{lost}");
+            let sql = record.replace("<member_id>", lost);
+            raw(&h).execute_batch(&sql).unwrap();
+            let mut h = h.restart().unwrap();
+            assert_eq!(served(&h), !again, "{lost}");
+            if again {
+                raw(&h).execute_batch(below).unwrap();
+                h = h.restart().unwrap();
+                assert!(served(&h), "{lost}");
+            }
+            let every = format!("[\"{DRV_A}\",\"{DRV_B}\"]");
+            let list = format!("SELECT asked_by FROM used_members WHERE member_id = '{lost}'");
+            assert_eq!(one(&h, &list), Some(every), "{lost}");
+        }
+    }
+
     /// The record of a member of the policy that is lost while the kernel runs is not written
     /// again: the new one would say that no driver asked for the member. Nobody comes in below
     /// such a member.
