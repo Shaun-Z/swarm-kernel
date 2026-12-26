@@ -686,7 +686,6 @@ mod tests {
         for step in plan.steps {
             let key = match step.change {
                 Change::Suspend(k)
-                | Change::EndSession(k)
                 | Change::Expire(k, _)
                 | Change::Withdraw(k)
                 | Change::SettleIntent(k, _, _)
@@ -699,7 +698,6 @@ mod tests {
                     assert_eq!(again, None, "{} twice", i.replay_key);
                     continue;
                 }
-                Change::Strand(_) => continue,
             };
             let n = out.rows.entry(key).or_default();
             *n = n.saturating_add(1);

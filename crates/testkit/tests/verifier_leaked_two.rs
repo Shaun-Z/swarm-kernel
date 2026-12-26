@@ -58,7 +58,7 @@ mod tests {
         a_rebind_does_not_free_a_suspended_member => rebound;
         every_credential_for_a_session_of_the_driver_ends => credentials;
         members_that_the_driver_asked_for_end => spawned;
-        a_native_session_ends_as_at_a_revocation => native;
+        a_native_session_leaves_its_messages_as_at_a_revocation => native;
         accepted_or_replaced_a_member_gets_its_mail_in_order => ways_out;
         mail_from_a_member_that_the_driver_asked_for_ends => below;
         an_old_member_counts_for_whoever_asked_for_it => long_ago;
@@ -581,7 +581,9 @@ mod tests {
         let _ = a.operation();
     }
 
-    /// The state of the honest mail of driver B to a member of A, by what A had done with it.
+    /// The state of the honest mail of driver B to a member of A, by what A had done with it. The
+    /// rotation suspends the session and does not end it, so what was bound to it has no mark of
+    /// SPEC §15.9 yet. The next switch sets it.
     fn native<S: FixtureStore>() {
         let mut seen = Vec::new();
         for revoke in [true, false] {
@@ -610,12 +612,8 @@ mod tests {
                 let mut h = h.restart().expect("restart");
                 h.tick().expect("tick");
                 let r = h.record(&honest.parse().expect("id")).expect("record");
-                states.push((
-                    step,
-                    r.status.state,
-                    r.status.outcome_unknown,
-                    r.domain.stranded,
-                ));
+                states.push((step, r.status.state, r.status.outcome_unknown));
+                assert_eq!(r.domain.stranded, revoke && step != "queued", "{step}");
                 let _ = a.operation();
             }
             seen.push(states);
