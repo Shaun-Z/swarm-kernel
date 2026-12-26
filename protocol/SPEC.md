@@ -1920,7 +1920,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   - a stored launch that was moved to another member;
   - an `attach_epoch`, `driver_epoch` or worker generation that was lowered;
   - an ID that was changed into the ID of another Swarm of the ledger, except where the list above names it. An intent, or a message whose delivery is terminal, can then stand in the wrong Swarm;
-  - an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long.
+  - an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long. An open delivery that is missing from the index of open deliveries is then handed to nobody and not counted by `swarm.status`, and no error says so. `REINDEX` on the stopped ledger repairs an index whose table is sound.
 
   Nothing that takes power away relies on an index: a revocation, `session.end`, `driver.detach`, `member.terminate`, and a commit of a policy or a switch look for the sessions, credentials, members, principals, scopes and leases that they end in the tables. Beside an index that lost a row, such a request ends the same as in a sound ledger, or it fails with an error and has ended nothing. An answer that something ended is never given while its row is still alive. The leases of an attachment that ended lapse in a later write; when that one fails, they are held by nobody and the timer tries again.
 
