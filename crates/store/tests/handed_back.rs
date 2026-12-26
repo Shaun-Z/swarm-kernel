@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::event::Event;
     use swarm_kernel_server::{OfflineRequest, Service};
     use swarm_kernel_store::{OpenError, SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
@@ -1239,6 +1240,115 @@ mod tests {
         assert!(w.lease("a").is_empty());
     }
 
+    /// The statements of the SPEC that begin with `first`, for this Swarm. The text of the
+    /// repair is what a human runs, so it is what the tests run.
+    fn repair_of_the_spec(first: &str) -> String {
+        let spec = include_str!("../../../protocol/SPEC.md");
+        let mut blocks = spec.split("```sql").skip(1).map(|b| b.split("```").next());
+        let block = blocks.find_map(|b| b.filter(|b| b.trim_start().starts_with(first)));
+        block.unwrap().replace("<swarm_id>", SWARM)
+    }
+
+    /// A message whose Swarm cannot be read gets past the hand-back, and it stops the next
+    /// switch, in the same run of the kernel: before it begins, and before its commit. It marks
+    /// no Swarm. After the repair it is one of before the hand-back, which nobody gets any more.
+    /// (The probe of `verifier-critical`, F1.)
+    #[test]
+    fn a_message_without_a_swarm_stops_the_switch() {
+        const PHASES: &str = "SELECT phase FROM paseo_swarm_transitions ORDER BY started_at, 1";
+        for leased in [false, true] {
+            for more in ["", ", state = '?'", ", terminal_at = 1"] {
+                let case = format!("leased {leased}{more}");
+                let mut w = World::empty(&json!({"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}));
+                w.attach("a");
+                w.send("a", "lead", "bob").unwrap();
+                let state = if leased { "'dispatching'" } else { "'queued'" };
+                if leased {
+                    assert_eq!(w.lease("a").len(), 1);
+                }
+                let set = |w: &World, to: &str| {
+                    let db = w.loose();
+                    db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                    let sql = format!("UPDATE deliveries SET {to}");
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1, "{case} {to}");
+                };
+                let hidden = format!("swarm = 'x'{more}");
+                set(&w, &hidden);
+                w.hand_back(Back::Online);
+                let served = |w: &World| w.h.service.is_served(&SWARM.parse().unwrap());
+                let p = w.take_over_request(&[]);
+                let r = w.call("operator", "paseo.swarm.mode.begin", &p);
+                assert_eq!(r, Err(refused("corrupt_store", "")), "{case}");
+                assert_eq!(w.rows(PHASES), ["committed"], "{case}");
+                assert!(served(&w), "{case}");
+                // One that is over stops nothing.
+                set(&w, "swarm = 'x', state = 'expired', terminal_at = 1");
+                let p = w.before_take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")]);
+                set(&w, &format!("state = {state}, terminal_at = NULL"));
+                set(&w, &hidden);
+                let before = w.h.service.store().snapshot().unwrap();
+                let r = w.finish(Change::Kernel, &p);
+                assert_eq!(r.unwrap_err(), "corrupt_store", "{case}");
+                assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
+                assert!(served(&w), "{case}");
+                set(&w, &format!("state = {state}, terminal_at = NULL"));
+                let repair = repair_of_the_spec("UPDATE deliveries SET swarm =");
+                w.db().execute_batch(&repair).unwrap();
+                assert_eq!(w.rows("SELECT swarm FROM deliveries"), [SWARM], "{case}");
+                w = w.restarted();
+                assert!(served(&w), "{case}");
+                assert_eq!(
+                    w.finish(Change::Kernel, &p).unwrap_err(),
+                    "conflict",
+                    "{case}"
+                );
+                w.h.clock.advance(3_600_000);
+                w.h.tick().unwrap();
+                w.finish(Change::Kernel, &p).unwrap();
+                w.attach("a");
+                assert!(w.lease("a").is_empty(), "{case}");
+                let (delivery, state) = w.uncertain("bob");
+                let ended = if leased {
+                    "uncertain stranded"
+                } else {
+                    "expired"
+                };
+                assert_eq!(state, ended, "{case}");
+                assert!(w.requeue(&delivery).is_err(), "{case}");
+            }
+        }
+    }
+
+    /// A member that has open messages and no session, as after a hand-back that passed over
+    /// them, takes them with it when it is removed on `native`: the switch waits for none, and
+    /// whoever listens hears of each. (The probe of `verifier-critical`, F3.)
+    #[test]
+    fn a_removal_on_native_ends_messages_without_a_session() {
+        const STATES: &str = "SELECT recipient || ' ' || state FROM deliveries ORDER BY 1";
+        let mut w = World::native_with_messages();
+        // No session any more, as this kernel leaves it.
+        let over = "UPDATE sessions SET state = 'ended', ended_at = 1,
+            end_reason = 'authority_changed'";
+        assert_eq!(w.db().execute(over, []).unwrap(), 2);
+        w = w.restarted();
+        assert_eq!(w.rows(STATES), ["bob dispatching", "lead queued"]);
+        let (mut policy, revision) = w.policy();
+        let members = policy["members"].as_array_mut().unwrap();
+        members.retain(|m| m["member_id"] != "bob");
+        let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+            "digest": digest("dd"), "policy": policy, "operation_id": w.op()});
+        w.approve("policy.commit", &p);
+        let c = w.h.caller("operator").unwrap().on(ConnectionId(3));
+        let r = w.h.call(&c, "policy.commit", &p);
+        assert!(r.ok().is_some(), "{:?}", r.code());
+        assert_eq!(w.rows(STATES), ["bob uncertain", "lead expired"]);
+        let heard = r.events.iter();
+        let heard = heard.filter(|e| matches!(e, Event::MessageState { .. }));
+        assert_eq!(heard.count(), 2, "{:?}", r.events);
+        w.take_over(&[], &[LEAD_BACK]).unwrap();
+    }
+
     /// What a hand-back left uncertain ends at its deadline in the `native` Swarm. The timer
     /// does not say that it was not delivered, and nothing makes it wait again.
     #[test]
@@ -2040,7 +2150,8 @@ mod tests {
 
     /// A Swarm that was never under the kernel has no row of it and no number above 0. Each one
     /// alone stops the switch, before it begins and before the commit, and marks the Swarm
-    /// at the next start, with the name of the table.
+    /// at the next start, with the name of the table. The repair of SPEC §15.11 helps against
+    /// each, and the open switch goes on after it.
     #[test]
     fn a_swarm_that_was_never_under_the_kernel_has_nothing_of_it() {
         type Plant = Box<dyn Fn(&World)>;
@@ -2100,8 +2211,15 @@ mod tests {
             );
             assert_eq!(w.rows(BEGUN), ["fencing_in"], "{table}");
             // At the start, for this Swarm.
-            let served = w.restarted().h.service.is_served(&SWARM.parse().unwrap());
-            assert!(!served, "{table}");
+            w = w.restarted();
+            assert!(!w.h.service.is_served(&SWARM.parse().unwrap()), "{table}");
+            // The written repair, whichever it is.
+            let repair = repair_of_the_spec("DELETE FROM idempotency");
+            w.db().execute_batch(&repair).unwrap();
+            w = w.restarted();
+            assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{table}");
+            w.finish(Change::Kernel, &p)
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
         }
     }
 

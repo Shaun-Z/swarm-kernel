@@ -1321,6 +1321,7 @@ Only the operator that began a transition may settle, commit or abort it: any ot
 **What stops a switch to `kernel`.** `begin` asks this, so that the host does not stop its Driver for a commit that will refuse. The commit asks again in its transaction, and then the transition stays open. Either answer changes nothing:
 
 - `corrupt_store`: the Swarm was never under the kernel by its authority record, and has rows or numbers that only a kernel with the authority writes (§15.11).
+- `corrupt_store`: a message that is not over names no Swarm of the ledger, whichever Swarm is to be switched. Nobody can say that it is of another one. A hand-back passes over it, and a repair after the switch would bring it back in the new period. It marks no Swarm. §15.11 names the repair.
 - `conflict` / `open_deliveries`: messages from before a hand-back are still `queued` or `dispatching`. `data.count` is their number and `data.expires_at_ms` the latest time at which one of them ends. A hand-back settles every message that it can read, so these are ones that it passed over and that were repaired since. The timer ends them at their deadline in a `native` Swarm too, and the switch works after that. §15.11 names the way for an operator who does not want to wait.
 
 An open session does not stop the switch: the commit ends it ("The earlier period ends"). A session gives power and has no deadline, while a message gives no power and ends by itself.
@@ -1881,6 +1882,19 @@ New `data.reason` values (`error.json` `error_v0_4`, which carries every 0.3 rea
 | `conflict` | `not_kernel_authority`, `not_extension_swarm`, `swarm_exists`, `binding_in_use`, `kind_change_gated`, `owner_changed` (`delivery.resolve requeue` of a stranded delivery or outside its domain, §15.9), `open_deliveries` (`paseo.swarm.mode.begin` and `.commit` with `to: kernel`, §14.9; `data` has `count` and `expires_at_ms`) |
 | `busy` | `credential_limit` (0.4 lets `busy` carry `data.reason` for this one case) |
 
+**A message without a Swarm stops every switch to `kernel`** (`corrupt_store`, §14.9). It is a row of `deliveries` that is not over and whose `swarm` is no Swarm of the ledger. The log names the kind of the row, `delivery`. The kernel that runs goes on, but no kernel starts with such a ledger. To repair it, stop the kernel and give the row the Swarm of the message that has no delivery:
+
+```sql
+UPDATE deliveries SET swarm =
+    (SELECT m.swarm FROM messages AS m
+     WHERE m.node = deliveries.node AND m.seq = deliveries.seq AND NOT EXISTS
+        (SELECT 1 FROM deliveries AS d
+         WHERE d.swarm = m.swarm AND d.node = m.node AND d.seq = m.seq))
+WHERE swarm NOT IN (SELECT swarm_id FROM swarms);
+```
+
+After it the message is one from before the hand-back, as in the next paragraph. When the statement fails, the message is lost too: take both rows from a copy of the ledger.
+
 **Messages that stop a switch to `kernel`** (`open_deliveries`, §14.9). They are `queued` or `dispatching` rows of `deliveries` in a `native` Swarm, from before a hand-back that passed over them. They end by themselves at their deadline, `data.expires_at_ms` at the latest. For an operator who does not want to wait: with the kernel stopped, set `expires_at` of these rows to a time that has passed, and `hard_end` to the same value where it is not NULL. The next timer pass ends them by the normal rule (§8): `queued` becomes `expired`, or `uncertain` where `outcome_unknown` is set. None is sent.
 
 Renamed in 0.4 (the complete list): the error reason `not_kernel_primary` → `not_kernel_authority`; the spawn reason `provider` → `pool` (§14.5, in `spawn_refused` `reasons` and in proposals); the `swarm.status` per-provider rows → per-pool rows (`provider` → `pool`); in the extension's shadow data, `provider_counts` → `pool_counts`, with the same values keyed by pool. Two settlement reasons are new: `owner_changed` (§15.9 "Deduplication domain", with the stranded mark) and `abandoned` (an intent ended by `intent.resolve abandon`, §15.8). No other delivery, intent or settlement reason changes.
@@ -1948,7 +1962,31 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
     ```
   - The index of the open deliveries, `deliveries_open`, does not have exactly the open rows of its table. The kernel finds open deliveries by it, so a missing one would wait for ever and count for no limit. The start compares both directions, because a stale entry can stand in for a missing one. The log names the index. `REINDEX deliveries_open` on the stopped ledger repairs it. A stale entry that names no Swarm of the ledger refuses the start.
   - The list of who asked for a generated member that has not ended, in a Swarm with authority `kernel`, or for a pending proposal (§12.2), lacks a driver that is in the list of its parent. This holds for a member that a switch brought too. Or the list of any generated member that no switch brought lacks a driver of its approved proposal, or names nobody; or a used ID has two records. After a `create` of the parent (§12.2), the list of the parent is not compared. A list of which nobody can say anything fits every member. A list that names another driver than the one that asked is not found. The list of a member that has ended, or of one in a `native` Swarm, is not compared with that of its parent, because a parent can get a longer list while the Swarm is `native`. So the shortened list of a member that has ended is not found, and it costs this: when the token of the missing driver leaks, a message that this member had handed over stays in the inbox of its recipient.
-  - A registered Swarm that is `native` with `mode_revision` 0, so one that was never under the kernel, has a row in `sessions`, `credentials`, `availability`, `lanes`, `seqs`, `messages`, `deliveries`, `idempotency`, `lineage`, `member_launch`, `spawn_history`, `proposals`, `intents`, `paseo_intents` or `paseo_handbacks`, whatever its state; or its `driver_epoch`, `worker_generation`, `lineage_revision` or `placement_revision` is not 0, it has a placement, or a grant for it has an `attach_epoch` other than 0. No kernel writes any of these, so the ledger was changed, or the record of a switch was lost. The log names the tables. Put the ledger back from a copy. Without a copy, only a human who is sure that the Swarm was never under the kernel deletes the rows of the Swarm in these tables and sets the numbers to 0, with the kernel stopped. First revoke the principals that the rows name, or rotate them with `--leaked`: both work beside the mark. A rotation without `--leaked` ends no session.
+  - A registered Swarm that is `native` with `mode_revision` 0, so one that was never under the kernel, has a row in `sessions`, `credentials`, `availability`, `lanes`, `seqs`, `messages`, `deliveries`, `idempotency`, `lineage`, `member_launch`, `spawn_history`, `proposals`, `intents`, `paseo_intents` or `paseo_handbacks`, whatever its state; or its `driver_epoch`, `worker_generation`, `lineage_revision` or `placement_revision` is not 0, it has a placement, or a grant for it has an `attach_epoch` other than 0. No kernel writes any of these, so the ledger was changed, or the record of a switch was lost. The log names the tables. Put the ledger back from a copy. Without a copy, only a human who is sure that the Swarm was never under the kernel removes them. First revoke the principals that the rows name, or rotate them with `--leaked`: both work beside the mark. A rotation without `--leaked` ends no session. Then, with the kernel stopped:
+
+    ```sql
+    DELETE FROM idempotency WHERE swarm = '<swarm_id>';
+    DELETE FROM deliveries WHERE swarm = '<swarm_id>';
+    DELETE FROM messages WHERE swarm = '<swarm_id>';
+    DELETE FROM lanes WHERE swarm = '<swarm_id>';
+    DELETE FROM seqs WHERE swarm = '<swarm_id>';
+    DELETE FROM availability WHERE swarm_id = '<swarm_id>';
+    DELETE FROM credentials WHERE swarm_id = '<swarm_id>';
+    DELETE FROM sessions WHERE swarm_id = '<swarm_id>';
+    DELETE FROM member_launch WHERE swarm_id = '<swarm_id>';
+    DELETE FROM spawn_history WHERE swarm_id = '<swarm_id>';
+    DELETE FROM lineage WHERE swarm_id = '<swarm_id>';
+    DELETE FROM proposals WHERE swarm_id = '<swarm_id>';
+    DELETE FROM paseo_intents WHERE swarm_id = '<swarm_id>';
+    DELETE FROM intents WHERE swarm_id = '<swarm_id>';
+    DELETE FROM paseo_handbacks WHERE swarm_id = '<swarm_id>';
+    UPDATE swarm_authority SET driver_epoch = 0, worker_generation = 0, lineage_revision = 0,
+        placement_revision = 0 WHERE swarm_id = '<swarm_id>';
+    UPDATE paseo_swarms SET placement_project = '', placement_workspace = '', placed_by = ''
+        WHERE swarm_id = '<swarm_id>';
+    UPDATE grants SET attach_epoch = 0, worker_generation = 0, kinds = ''
+        WHERE swarm_id = '<swarm_id>';
+    ```
   - An open `reset` or `rebind` names a stored session of its Swarm with another epoch than that session has. The timer pass compares it too.
   - A `pending` intent whose outcome is known, other than a `cleanup`, names a driver that it is pinned to (§15.8): it was leased before and may have run.
   - The `create` intent of a member that `member.approve` admitted has another launch or prompt digest than the approved proposal, for as long as both are stored.

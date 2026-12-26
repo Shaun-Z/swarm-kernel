@@ -20,7 +20,7 @@ use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 use crate::authority::{ranged, read};
 use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
-use crate::ext_paseo::native::may_leave;
+use crate::ext_paseo::native::{may_leave, no_open_delivery_without_swarm};
 use crate::ext_paseo::swarms::set_mode;
 use crate::{AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation};
 
@@ -882,6 +882,8 @@ fn settlement_rows(
 
 impl SwitchStore for SqliteStore {
     fn may_leave_native(&self, swarm: &SwarmId) -> Result<(), StoreError> {
+        // First and on its own: a message that names no Swarm marks none.
+        self.read(Of::Nobody("delivery"), no_open_delivery_without_swarm)?;
         self.read_for(swarm, "authority", |c| may_leave(c, swarm))
     }
 

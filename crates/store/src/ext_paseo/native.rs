@@ -8,6 +8,7 @@ use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, sql_err, uint};
+use crate::start::terminal_states;
 
 /// The tables that only a kernel with the authority writes, with the column of the Swarm.
 const OF_THE_KERNEL: [(&str, &str); 15] = [
@@ -89,7 +90,24 @@ pub(crate) fn traces(
     Ok(found)
 }
 
-/// Whether `swarm` can go to the kernel: [`StoreError::Corrupt`] with [`traces`], and
+/// [`StoreError::Corrupt`] when a delivery that is not over names no stored Swarm. Nothing says
+/// that it is not of the Swarm that goes to the kernel: a hand-back passed over it, and a repair
+/// would bring it back in the new period.
+pub(crate) fn no_open_delivery_without_swarm(c: &Connection) -> Result<(), StoreError> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM deliveries AS d NOT INDEXED
+         WHERE (d.state NOT IN ({}) OR coalesce(d.terminal_at, -1) < 0)
+           AND NOT EXISTS (SELECT 1 FROM swarms AS w NOT INDEXED WHERE w.swarm_id = d.swarm))",
+        terminal_states()
+    );
+    let found: bool = c
+        .query_row(&sql, [], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?;
+    if found { Err(corrupt()) } else { Ok(()) }
+}
+
+/// Whether `swarm` can go to the kernel: [`StoreError::Corrupt`] with [`traces`] or beside a
+/// message that names no Swarm ([`no_open_delivery_without_swarm`]), and
 /// [`StoreError::OpenDeliveries`] while messages from before the hand-back wait or are leased.
 /// A hand-back settles them all, but it passes over rows that are damaged, and a repair can
 /// bring those back.
@@ -98,6 +116,7 @@ pub(crate) fn may_leave(c: &Connection, swarm: &SwarmId) -> Result<(), StoreErro
     if found.contains_key(swarm) {
         return Err(corrupt());
     }
+    no_open_delivery_without_swarm(c)?;
     let (count, until): (i64, Option<i64>) = c
         .query_row(
             "SELECT count(*), max(expires_at) FROM deliveries NOT INDEXED
