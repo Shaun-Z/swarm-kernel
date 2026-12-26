@@ -8,7 +8,7 @@ The [Paseo Agent Swarm](https://github.com/Shaun-Z/paseo-agent-swarm) plugin is 
 
 Under development; not stable. A Swarm in the plugin uses Paseo's native messaging path unless the operator switches it to the kernel. Today the kernel serves a single device. The protocol reserves identifiers for several devices, but no network transport exists yet.
 
-- Protocol: versions 0.1, 0.2 (shadow comparison) and 0.3 (kernel-primary), all drafts. See `protocol/SPEC.md`.
+- Protocol: version 0.4, a draft. The kernel offers no earlier version and refuses a ledger of an earlier kernel. See `protocol/SPEC.md`.
 - Platforms: `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` are tested. Other targets are at most checked; `AGENTS.md` ("Platform claims") defines the levels.
 
 ## Layout
@@ -39,6 +39,8 @@ cargo build --release --locked -p swarm-kernel      # target/release/swarm-kerne
 `.cargo/config.toml` limits builds to 2 parallel jobs for a small shared host. Set `CARGO_BUILD_JOBS` to use more on a larger machine. SQLite is compiled from source, so a C compiler is needed.
 
 `swarm-kernel version` prints the version and the protocol versions it speaks; `swarm-kernel serve` runs the kernel on its home directory (`--home` or `SWARM_KERNEL_HOME`). A newer binary migrates the ledger for good; read `docs/phase3-activation.md` §8 before pointing a new binary at a home that is in use.
+
+The `principal` commands also run while `serve` holds the home: they write to the same ledger in their own transactions. The running kernel notices a revocation at its next timer pass and ends the revoked principal's connections, attachments and leases. A known limitation until H2: when `principal revoke` ends a driver's sessions while `serve` runs, the running kernel sends no `message.state` events for the deliveries that the revocation stranded. Subscribers see those states on their next read (`message.get`, `message.list`). Once a write of a request has committed, the request keeps that write: a request refused later, for example because its principal was revoked or rotated while it ran (SPEC §12.2), still sends the events of its committed writes, and a store read that fails while an event is built costs only that event, never the reply. A missing event is named in the operator's log; the state is in the ledger, and readers see it on their next `message.get`, `message.list` or `swarm.status` (events are best-effort, SPEC §9).
 
 ## Contributing
 

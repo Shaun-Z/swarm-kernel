@@ -10,13 +10,15 @@
         "name": "bind_first_epoch",
         "caller_role": "driver",
         "method": "session.bind",
+        "intent": "create",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-1"
+            "handle": "ag-alice-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
         }
       },
@@ -29,8 +31,9 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-1"
+            "handle": "ag-alice-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
         }
       },
@@ -38,13 +41,15 @@
         "name": "bind_re_bind_revokes_epoch_1",
         "caller_role": "driver",
         "method": "session.bind",
+        "intent": "reset",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-2"
+            "handle": "ag-alice-2"
           },
+          "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-2"
         }
       },
@@ -57,8 +62,9 @@
           "member_id": "ghost",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-ghost"
+            "handle": "ag-ghost"
           },
+          "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-3"
         }
       },
@@ -71,15 +77,17 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-op"
+            "handle": "ag-op"
           },
+          "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-4"
         }
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -99,16 +107,16 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -132,7 +140,8 @@
           ],
           "capabilities": [
             "ack",
-            "idempotent_deliver"
+            "idempotent_deliver",
+            "lifecycle"
           ]
         }
       },

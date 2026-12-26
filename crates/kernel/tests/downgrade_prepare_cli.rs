@@ -88,20 +88,20 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "bob", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "bob", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}
             },
             "policy_revision": 4,
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 3, "lineage_revision": 5, "placement_revision": 7,
                 "driver_epoch": 11,
                 "registration": {"project_ref": "p", "workspace_ref": "w",
-                    "team_title": "Core \u{1b}[31mteam"}}},
+                    "team_title": "Core \u{1b}[31mteam\u{9b}\u{202e}"}}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "next": {"kind": "operator", "id": NEXT, "scopes": []},
@@ -116,7 +116,7 @@ mod tests {
                 "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                 "state": "queued", "outcome_unknown": false, "lease_epoch": 0,
                 "lease_open": false, "expires_at_utc_ms": NOW + 1_800_000}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "grants": []}],
             "intents": [{"intent_id": "int_0123456789ABCDEFGHJKMNPQRS", "kind": "create",
                 "member_id": "kid", "generation": 1, "origin": "spawn", "replay_key": "rk",
@@ -176,6 +176,17 @@ mod tests {
             let mut dir = std::fs::DirBuilder::new();
             dir.mode(0o700).recursive(true).create(&path).unwrap();
             Self { root, path }
+        }
+
+        /// A home with a ledger of schema 23, from before protocol 0.4.
+        fn old() -> Self {
+            let home = Self::empty();
+            let sql = include_str!("../../store/tests/fixtures/ledger-v23.sql");
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+            drop(c);
+            mode(&home.ledger(), 0o600);
+            home
         }
 
         /// The ledger of `h` as a killed kernel leaves it: with what is only in `-wal`.
@@ -288,7 +299,7 @@ mod tests {
                 &mut t,
                 &request,
                 &self.file("receipt.json"),
-                WallMs(NOW),
+                &|| WallMs(NOW),
                 &mut |path, body| home::write_receipt_file(path, body).map(drop),
             );
             (done, t.1)
@@ -423,9 +434,9 @@ mod tests {
             assert!(!all.contains(secret), "{secret}: {all}");
         }
         // The title is free text: its escape sequence stays text.
-        assert!(!all.contains('\u{1b}'));
+        assert!(!all.contains(['\u{1b}', '\u{9b}', '\u{202e}']));
         assert!(
-            out.stderr.contains("Core \\u001b[31mteam"),
+            out.stderr.contains("Core \\u001b[31mteam\\u{9b}\\u{202e}"),
             "{}",
             out.stderr
         );
@@ -612,17 +623,43 @@ mod tests {
         home.refused("corrupt_store");
     }
 
+    /// SPEC §15.12 (H1-3): a Swarm made by `swarm.create` never had a Paseo host.
+    /// `prepare` refuses it before writing a file, and `swarm downgrade` refuses it
+    /// right after reading the request file, before the replay lookup and the
+    /// passphrase, with `not_extension_swarm` and no change to the ledger.
+    #[test]
+    fn a_created_swarm_is_never_downgraded() {
+        let home = Home::new();
+        assert!(home.prepare("op-d", "request.json").ok);
+        let mut store = home.store();
+        change(&mut store, |r| {
+            let at = r.registered_at;
+            *r = AuthorityRecord::created(
+                r.swarm,
+                at,
+                swarm_kernel_core::authority::CreatedRegistration::default(),
+            );
+        });
+        drop(store);
+        home.refused("conflict: not_extension_swarm");
+        let before = home.bytes();
+        let (done, shown) = home.downgrade("request.json");
+        let error = done.err().unwrap();
+        assert!(error.contains("not_extension_swarm"), "{error}");
+        assert!(
+            shown.is_empty(),
+            "the downgrade asked for a passphrase before refusing: {shown}"
+        );
+        assert!(!home.file("receipt.json").exists(), "a receipt was written");
+        assert!(home.bytes() == before, "the ledger changed");
+    }
+
     /// Another schema, a damaged ledger, and files or a home that cannot be written.
     #[test]
     fn a_ledger_that_cannot_be_used_is_refused() {
-        let home = Home::new();
-        home.store().back_to_v11().unwrap();
-        let error = home.refused("store: the ledger has the older schema version 11");
-        let upgrade = format!("swarm-kernel --home {} principal list", home.path.display());
-        assert!(error.contains(&upgrade), "{error}");
-        // The named command is the way on.
-        assert!(home.run(&["principal", "list"]).ok);
-        assert!(home.prepare("op-d", "request.json").ok);
+        let home = Home::old();
+        let error = home.refused("ledger_incompatible");
+        assert!(error.contains("Use a new kernel home"), "{error}");
 
         let home = Home::new();
         let mut ledger = home.bytes()[0].clone();
@@ -771,7 +808,7 @@ mod tests {
     fn a_stale_request_is_refused_and_the_way_on_is_named() {
         type Change = fn(&mut AuthorityRecord);
         let changes: [Option<Change>; 5] = [
-            Some(|a| a.mode_revision += 1),
+            Some(|a| a.ext.mode_revision += 1),
             Some(|a| a.lineage_revision += 1),
             Some(|a| a.placement_revision += 1),
             Some(|a| a.driver_epoch += 1),
@@ -809,7 +846,14 @@ mod tests {
                 home.path.display()
             );
             assert!(lines[1].contains(&hint), "{}", lines[1]);
-            assert_eq!(home.store().attempts().unwrap().failures, 0);
+            assert_eq!(
+                home.store()
+                    .attempts(&OP.parse().unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .failures,
+                0
+            );
             // The old file is not replaced; the same operation ID may be used again.
             assert!(!home.prepare("op-d", "old.json").ok);
             assert!(home.prepare("op-d", "new.json").ok);

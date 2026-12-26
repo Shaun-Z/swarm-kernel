@@ -1,6 +1,6 @@
 //! The availability records (SPEC §14.15) in SQLite, schema V13.
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline, ReportRef,
 };
@@ -8,12 +8,15 @@ use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
+use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
-const COLUMNS: &str = "swarm_id, member_id, epoch, state, reason, report_id, report_digest,
+pub(crate) const COLUMNS: &str =
+    "swarm_id, member_id, epoch, state, reason, report_id, report_digest,
     since, reported_at, retry_after, wait_end, probe";
 
-fn record(r: &Row<'_>) -> Result<AvailabilityRecord, StoreError> {
+pub(crate) fn record(r: &Row<'_>) -> Result<AvailabilityRecord, StoreError> {
     let g = |e: rusqlite::Error| sql_err(&e);
     let text = |i: usize| r.get::<_, String>(i).map_err(g);
     let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
@@ -84,7 +87,7 @@ fn list(
 
 /// Stores the deadline of one delivery.
 pub(crate) fn set_deadline(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     delivery: &DeliveryId,
     d: &Deadline,
 ) -> Result<(), StoreError> {
@@ -93,13 +96,14 @@ pub(crate) fn set_deadline(
     }
     let remaining = d.hold.and_then(|h| h.remaining_ms);
     tx.execute(
-        "UPDATE deliveries SET expires_at = ?2, held_remaining = ?3, hard_end = ?4
+        "UPDATE deliveries SET expires_at = ?2, held_remaining = ?3, hard_end = ?4, hold = ?5
          WHERE delivery_id = ?1",
         params![
             delivery.to_string(),
             int(d.expires_at.0)?,
             remaining.map(int).transpose()?,
             d.hold.map(|h| int(h.hard_end.0)).transpose()?,
+            crate::codec::hold_word(d.hold),
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -108,10 +112,7 @@ pub(crate) fn set_deadline(
 
 /// Applies `writes` inside a caller's transaction, each as a compare-and-set on the
 /// whole record and on the deadlines it changes, with their audit events.
-pub(crate) fn write_in(
-    tx: &Transaction<'_>,
-    writes: &[AvailabilityWrite],
-) -> Result<(), StoreError> {
+pub(crate) fn write_in(tx: &Connection, writes: &[AvailabilityWrite]) -> Result<(), StoreError> {
     for w in writes {
         if read(tx, &w.swarm, &w.member)? != w.expected {
             return Err(StoreError::Conflict);
@@ -173,11 +174,11 @@ impl AvailabilityStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<AvailabilityRecord>, StoreError> {
-        self.read(|c| read(c, swarm, member))
+        self.read_for(swarm, "availability", |c| read(c, swarm, member))
     }
 
     fn availabilities(&self, swarm: &SwarmId) -> Result<Vec<AvailabilityRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "availability", |c| {
             list(
                 c,
                 "WHERE swarm_id = ?1 ORDER BY member_id",
@@ -188,13 +189,21 @@ impl AvailabilityStore for SqliteStore {
 
     fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError> {
         let due = due.map_or(Ok(i64::MAX), |t| int(t.0))?;
-        self.read(|c| {
-            list(
-                c,
-                "WHERE wait_end IS NOT NULL AND wait_end <= ?1
-                 ORDER BY wait_end, swarm_id, member_id",
-                [due],
-            )
+        self.read(Of::All("availability"), |c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM availability
+                     WHERE wait_end IS NOT NULL AND wait_end <= ?1 AND {}
+                     ORDER BY wait_end, swarm_id, member_id",
+                    served!("swarm_id", "?2")
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(params![due, self.left_out], |r| {
+                    Ok((r.get(0).ok(), record(r)))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("availability", rows, usize::MAX)
         })
     }
 
@@ -202,6 +211,7 @@ impl AvailabilityStore for SqliteStore {
         self.write(
             points::AVAILABILITY,
             points::AVAILABILITY_COMMIT,
+            Of::Swarm(&write.swarm, "availability"),
             |tx, faults| {
                 write_in(tx, std::slice::from_ref(&write))?;
                 faults.check(points::AVAILABILITY_AFTER_ROW)?;

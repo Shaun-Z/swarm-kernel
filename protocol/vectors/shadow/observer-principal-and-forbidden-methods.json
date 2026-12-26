@@ -2,9 +2,9 @@
   "id": "shadow-observer-principal-and-forbidden-methods",
   "spec_section": "13.1, 13.2",
   "applies_to": "kernel",
-  "description": "SPEC \u00a713.2 \u2014 the 0.2 observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, a fifth authenticated connection is busy, and the observer role stays reserved in a 0.1 session. [V1-SEC-03, ATK-002]",
+  "description": "SPEC §13.2 — the observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, and a fifth authenticated connection is busy. [V1-SEC-03, ATK-002]",
   "input": {
-    "notes": "Semantic cases for the future 0.2 shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
+    "notes": "Semantic cases for the future shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
     "fixture": {
       "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
       "now_utc_ms": 1100000,
@@ -14,6 +14,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -29,6 +32,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -62,7 +68,7 @@
         }
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -76,21 +82,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -101,9 +107,8 @@
     },
     "cases": [
       {
-        "name": "observer_auth_0_2",
+        "name": "observer_auth_0_3",
         "role": "observer",
-        "version": "0.2",
         "requires": "preauth",
         "auth_result": {
           "principal": {
@@ -122,9 +127,8 @@
       {
         "name": "observer_calls_shadow_window_open",
         "role": "observer",
-        "version": "0.2",
         "requires": "service",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "expected": {
           "error_code": "forbidden"
         }
@@ -132,9 +136,8 @@
       {
         "name": "observer_calls_shadow_report",
         "role": "observer",
-        "version": "0.2",
         "requires": "service",
-        "method": "shadow.report",
+        "method": "paseo.shadow.report",
         "expected": {
           "error_code": "forbidden"
         }
@@ -142,7 +145,6 @@
       {
         "name": "observer_calls_message_send",
         "role": "observer",
-        "version": "0.2",
         "requires": "service",
         "method": "message.send",
         "expected": {
@@ -152,7 +154,6 @@
       {
         "name": "observer_calls_driver_report",
         "role": "observer",
-        "version": "0.2",
         "requires": "service",
         "method": "driver.report",
         "expected": {
@@ -162,7 +163,6 @@
       {
         "name": "fifth_observer_connection_closed_busy",
         "role": "observer",
-        "version": "0.2",
         "requires": "transport",
         "authenticated_connections": 4,
         "expected": {
@@ -171,21 +171,10 @@
         }
       },
       {
-        "name": "observer_role_reserved_in_0_1_session",
-        "role": "observer",
-        "version": "0.1",
-        "requires": "preauth",
-        "expected": {
-          "error_code": "unauthenticated",
-          "close_connection": true
-        }
-      },
-      {
         "name": "observer_never_sees_classification",
         "role": "observer",
-        "version": "0.2",
         "requires": "service",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "expected": {
           "result_fields_only": [
             "observation_id",

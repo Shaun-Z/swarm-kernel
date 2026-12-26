@@ -79,7 +79,7 @@ mod tests {
         json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -87,21 +87,21 @@ mod tests {
                     {"role_id": "worker", "grants": grants}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "carol", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "carol", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: kernel, OTHER: kernel},
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1, "grants": grants}],
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER],
-                    "capabilities": ["availability"]},
+                    "capabilities": ["availability", "ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM, OTHER],
                     "capabilities": ["ack", "lifecycle", "availability"]},
                 "driver_old": {"kind": "driver", "id": DRV, "scopes": [SWARM, OTHER],
@@ -143,7 +143,7 @@ mod tests {
     fn attach_on(conn: &str, caller: &str, swarm: &str) -> Value {
         json!({"name": format!("attach_{conn}"), "connection": conn, "caller": caller,
             "method": "driver.attach", "params": {"swarm_id": swarm, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": format!("op-attach-{conn}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{conn}")}})
     }
 
     fn attach() -> Value {
@@ -264,23 +264,6 @@ mod tests {
         );
     }
 
-    /// Protocol 0.2 does not know the method: the connection ends.
-    #[test]
-    fn a_lower_version_does_not_know_the_method() {
-        let mut step = call(
-            "r",
-            "w",
-            "driver_a",
-            params(SWARM, ALICE, 1, "r", json!({"state": "available"})),
-        );
-        step["version"] = json!("0.2");
-        run(
-            json!({"fixture": fixture(), "steps": [step]}),
-            json!({"step_expectations": [
-                {"name": "r", "error_code": "protocol_error", "closed": true}]}),
-        );
-    }
-
     /// A `native` Swarm refuses the method, also without the capability, and a
     /// never-switched one too.
     #[test]
@@ -299,8 +282,8 @@ mod tests {
                     call("old", "o", "driver_old", p)
                 ]}),
                 json!({"step_expectations": [
-                    refused("r", "conflict", "not_kernel_primary"),
-                    refused("old", "conflict", "not_kernel_primary")
+                    refused("r", "conflict", "not_kernel_authority"),
+                    refused("old", "conflict", "not_kernel_authority")
                 ]}),
             );
         }
@@ -372,7 +355,7 @@ mod tests {
                 {"name": "restart", "restart": true},
                 json!({"name": "again", "connection": "w", "caller": "driver_a",
                     "method": "driver.attach", "params": {"swarm_id": SWARM,
-                        "worker_generation": 1, "expected_mode_revision": 1,
+                        "worker_generation": 1, "binding_kinds": ["paseo"],
                         "operation_id": "op-attach-2"}}),
                 out("repeat_after_restart", ALICE, "turn-1", Some(5 * MINUTE)),
                 out("newer", ALICE, "turn-2", None),
@@ -403,7 +386,7 @@ mod tests {
     /// session or the Driver. A repeat and a good turn pass with an empty bucket.
     #[test]
     fn the_budget_belongs_to_the_member() {
-        let f = creating(fixture());
+        let f = resetting(fixture());
         let mut steps = vec![attach()];
         let mut expected = Vec::new();
         for i in 1..=20 {
@@ -435,7 +418,7 @@ mod tests {
             in_other("other_swarm", "x"),
             json!({"name": "bind", "connection": "w", "caller": "driver_a",
                 "method": "session.bind", "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-2"},
+                    "binding": {"kind": "paseo", "handle": "agent-2"},
                     "operation_id": "op-bind", "intent_id": INTENT}}),
             json!({"name": "new_session", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -444,7 +427,7 @@ mod tests {
             json!({"name": "lost", "close": "w"}),
             json!({"name": "attach_again", "connection": "w", "caller": "driver_a",
                 "method": "driver.attach", "params": {"swarm_id": SWARM,
-                    "worker_generation": 1, "expected_mode_revision": 1,
+                    "worker_generation": 1, "binding_kinds": ["paseo"],
                     "operation_id": "op-attach-2"}}),
             json!({"name": "new_connection", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -462,7 +445,7 @@ mod tests {
             json!({"name": "restart", "restart": true}),
             json!({"name": "attach_third", "connection": "w", "caller": "driver_a",
                 "method": "driver.attach", "params": {"swarm_id": SWARM,
-                    "worker_generation": 1, "expected_mode_revision": 1,
+                    "worker_generation": 1, "binding_kinds": ["paseo"],
                     "operation_id": "op-attach-3"}}),
             json!({"name": "full_after_restart", "connection": "w", "caller": "driver_a",
                 "method": "driver.availability", "params": {"swarm_id": SWARM,
@@ -620,12 +603,15 @@ mod tests {
 
     // ------------------------------------------------------------ other causes
 
-    /// An approved launch of `alice` whose create intent the driver holds.
-    fn creating(mut f: Value) -> Value {
-        f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+    /// An approved launch of `alice` whose reset intent the driver holds. A reset,
+    /// not a create: `alice` has a session, and a create binds only into absence
+    /// (SPEC §15.8).
+    fn resetting(mut f: Value) -> Value {
+        f["intents"] = json!([{"intent_id": INTENT, "kind": "reset", "member_id": "alice",
             "origin": "apply", "replay_key": "rk-alice", "state": "dispatching",
             "lease_epoch": 1, "driver_epoch": 1, "launch_digest": d("bb"),
-            "prompt_digest": d("cc")}]);
+            "prompt_digest": d("cc"),
+            "expected_session": {"session_id": ALICE, "epoch": 1}}]);
         f
     }
 
@@ -634,7 +620,7 @@ mod tests {
     #[test]
     fn a_new_session_starts_by_probing() {
         for state in ["unavailable", "probing"] {
-            let mut f = creating(fixture());
+            let mut f = resetting(fixture());
             f["availability"] = json!({"alice": {"state": state, "reason": "signed_out",
                 "report_id": "turn-1", "since_ms": NOW - MINUTE}});
             run(
@@ -643,7 +629,7 @@ mod tests {
                     {"name": "bind", "connection": "w", "caller": "driver_a",
                         "method": "session.bind", "params": {"swarm_id": SWARM,
                             "member_id": "alice",
-                            "binding": {"kind": "paseo", "agent_id": "agent-2"},
+                            "binding": {"kind": "paseo", "handle": "agent-2"},
                             "operation_id": "op-bind", "intent_id": INTENT}},
                     out("late", ALICE, "turn-9", None),
                     back("late_good", ALICE)
@@ -668,10 +654,10 @@ mod tests {
     /// bound.
     #[test]
     fn a_reset_changes_the_record_only_with_its_bind() {
-        let f = creating(fixture());
+        let f = resetting(fixture());
         let bind = |name: &str, extra: Value| {
             let mut p = json!({"swarm_id": SWARM, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")},
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")},
                 "operation_id": format!("op-{name}")});
             for (k, v) in extra.as_object().unwrap() {
                 p[k] = v.clone();
@@ -836,8 +822,7 @@ mod tests {
     fn begin() -> Value {
         json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native", "native_mode": "off",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 1, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 600_000,
+            "drain_timeout_ms": 600_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }
@@ -847,16 +832,16 @@ mod tests {
     #[test]
     fn a_switch_to_native_ends_every_record() {
         for commits in [true, false] {
-            let mut f = granted(fixture(), "swarm.mode.begin", &begin());
+            let mut f = granted(fixture(), "paseo.swarm.mode.begin", &begin());
             f["principals"]["driver_a"]["operator"] = json!(OP);
             let end = if commits {
-                "swarm.mode.commit"
+                "paseo.swarm.mode.commit"
             } else {
-                "swarm.mode.abort"
+                "paseo.swarm.mode.abort"
             };
             let mut steps = vec![
                 attach(),
-                json!({"name": "b", "caller": "operator", "method": "swarm.mode.begin",
+                json!({"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin",
                     "params": begin()}),
                 out("draining", ALICE, "turn-1", None),
                 out("second", BOB, "turn-1", Some(0)),
@@ -1102,7 +1087,7 @@ mod tests {
                 {"name": "restart", "restart": true},
                 {"name": "again", "connection": "w", "caller": "driver_a",
                     "method": "driver.attach", "params": {"swarm_id": SWARM,
-                        "worker_generation": 1, "expected_mode_revision": 1,
+                        "worker_generation": 1, "binding_kinds": ["paseo"],
                         "operation_id": "op-attach-2"}},
                 lease("after_restart"),
                 occupancy("idle", ALICE, "idle"),
@@ -1166,7 +1151,7 @@ mod tests {
             "op-r",
             json!({"action": "requeue", "accept_duplicate": true}),
         );
-        let f = granted(probing(), "delivery.resolve", &requeue);
+        let f = probing();
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -1176,7 +1161,7 @@ mod tests {
                 occupancy("idle", ALICE, "idle"),
                 lease("second"),
                 // Late evidence for the first one, and an Operator.
-                {"name": "requeue", "caller": "operator", "method": "delivery.resolve",
+                {"name": "requeue", "caller": "operator", "approve": "operator", "method": "delivery.resolve",
                     "params": requeue},
                 lease("second_still_open"),
                 handed_off("handoff", D4),
@@ -1234,14 +1219,14 @@ mod tests {
     #[test]
     fn a_report_or_a_new_session_ends_the_probe() {
         run(
-            json!({"fixture": creating(probing()), "steps": [
+            json!({"fixture": resetting(probing()), "steps": [
                 attach(),
                 lease("first"),
                 out("failed", ALICE, "turn-1", Some(0)),
                 lease("another"),
                 {"name": "bind", "connection": "w", "caller": "driver_a",
                     "method": "session.bind", "params": {"swarm_id": SWARM,
-                        "member_id": "alice", "binding": {"kind": "paseo", "agent_id": "a-2"},
+                        "member_id": "alice", "binding": {"kind": "paseo", "handle": "a-2"},
                         "operation_id": "op-bind", "intent_id": INTENT}},
                 lease("new_session")
             ]}),
@@ -1283,6 +1268,8 @@ mod tests {
 
     /// `delivery.available` announces work that can be leased: not for a member that is
     /// out or whose probe is open, but when the wait, the probe or the record ends.
+    /// `inbox.available` is sent all the same: a member may read its inbox while pushes
+    /// to it are held back.
     #[test]
     fn delivery_available_is_sent_only_for_messages_that_can_be_leased() {
         let send = |name: &str, key: &str| {
@@ -1316,7 +1303,7 @@ mod tests {
             json!({"step_expectations": [
                 leased("flush", &[D1]),
                 {"name": "out", "events": []},
-                {"name": "sent_while_out", "events": ["message.state"]},
+                {"name": "sent_while_out", "events": ["message.state", "inbox.available"]},
                 {"name": "idle_while_out", "events": []},
                 // D1 still runs, so its pair has no eligible message; the hint is
                 // only a hint and says that the member may be served again.
@@ -1563,7 +1550,7 @@ mod tests {
     fn a_release_is_checked_in_order() {
         let mut f = with(fixture(), "availability", waiting());
         f["principals"]["viewer"] = json!({"kind": "operator",
-            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         f["authority"][FOREIGN] = json!({"authority": "kernel", "native_mode": "off",
             "mode_revision": 1});
         let elsewhere = |name: &str, caller: &str, swarm: &str, op: &str| {
@@ -1604,7 +1591,7 @@ mod tests {
             ]}),
             json!({"step_expectations": [
                 failed("capability", "forbidden"),
-                refused("authority", "conflict", "not_kernel_primary")
+                refused("authority", "conflict", "not_kernel_authority")
             ]}),
         );
     }
@@ -1649,7 +1636,7 @@ mod tests {
     fn the_status_shows_who_is_out() {
         let mut f = fixture();
         f["principals"]["viewer"] = json!({"kind": "operator",
-            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -1727,15 +1714,15 @@ mod tests {
         f["config"] = json!({"max_frame": 16_384});
         let caps: serde_json::Map<String, Value> =
             (0..64).map(|i| (long("p", i), json!(1))).collect();
-        f["policy"]["concurrency"]["per_provider"] = Value::Object(caps);
+        f["policy"]["concurrency"]["pools"] = Value::Object(caps);
         for m in f["policy"]["members"].as_array_mut().unwrap() {
-            m["provider"] = json!(long("p", 0));
+            m["pool"] = json!(long("p", 0));
         }
         let member = long("a", 0);
         f["policy"]["members"][1]["member_id"] = json!(member);
         f["sessions"][0]["member_id"] = json!(member);
         f["sessions"].as_array_mut().unwrap().pop();
-        f["lineage"][0]["provider"] = json!(long("p", 1));
+        f["lineage"][0]["pool"] = json!(long("p", 1));
         f["messages"] = json!([]);
         f["deliveries"] = json!([]);
         f["availability"] = json!({member.clone(): {"state": "unavailable",
@@ -1812,7 +1799,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut f = granted(fixture(), "swarm.mode.begin", &begin());
+            let mut f = granted(fixture(), "paseo.swarm.mode.begin", &begin());
             f["principals"]["driver_a"]["operator"] = json!(OP);
             f["availability"] = json!({"alice": {"state": alice}});
             if !bob.is_empty() {
@@ -1842,9 +1829,9 @@ mod tests {
             run(
                 json!({"fixture": f, "steps": [
                     attach(),
-                    {"name": "b", "caller": "operator", "method": "swarm.mode.begin",
+                    {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin",
                         "params": begin()},
-                    {"name": "end", "caller": "operator", "method": "swarm.mode.commit",
+                    {"name": "end", "caller": "operator", "method": "paseo.swarm.mode.commit",
                         "params": {"operation_id": "op-end",
                             "use_results": {"transition_id": "b.transition_id"}}}
                 ]}),

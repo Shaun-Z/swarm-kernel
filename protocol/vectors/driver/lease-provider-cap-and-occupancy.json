@@ -5,8 +5,9 @@
   "description": "SPEC e2f9a6e §7.1 — concurrency follows provider-queue.ts: a provider absent from per_provider is uncapped; an occupied recipient session needs no extra slot; an idle recipient needs occupied < cap. Cases override only the fixture keys they need; cross-recipient order is covered by `driver-lease-cross-recipient-oldest-admission`. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,31 +27,31 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "dave",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "carol",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 1
           },
           "expiry_minutes": 30
@@ -184,6 +185,7 @@
       {
         "name": "uncapped_claude_leases_two",
         "fixture": {
+          "attached": true,
           "occupancy": [],
           "deliveries": [
             {
@@ -242,6 +244,7 @@
       {
         "name": "occupied_codex_needs_no_slot",
         "fixture": {
+          "attached": true,
           "occupancy": [
             {
               "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
@@ -290,6 +293,7 @@
       {
         "name": "idle_codex_blocked_at_cap",
         "fixture": {
+          "attached": true,
           "occupancy": [
             {
               "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",

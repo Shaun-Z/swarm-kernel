@@ -6,8 +6,8 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::SettlementKind;
-    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::store::MemoryStore;
@@ -41,7 +41,7 @@ mod tests {
 
     fn policy() -> Value {
         json!({
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator", "grants": [
@@ -49,12 +49,12 @@ mod tests {
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "kid", "role_id": "worker", "provider": "codex",
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "kid", "role_id": "worker", "pool": "codex",
                     "parent_member_id": "lead"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         })
     }
 
@@ -103,8 +103,8 @@ mod tests {
             "policy": policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "shadow", "mode_revision": 0}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
                 "driver_b": {"kind": "driver", "id": DRV_OTHER, "scopes": [SWARM], "operator": OP2,
@@ -129,11 +129,11 @@ mod tests {
             "drivers": [DRV], "last_native_seq": 0})
     }
 
-    /// Adds a single-use `swarm.mode.begin` grant for `params` to `f`.
+    /// Adds a single-use `paseo.swarm.mode.begin` grant for `params` to `f`.
     fn grant(f: &mut Value, caller: &str, params: &Value) {
-        let g = json!({"operator": caller, "kind": "operation", "method": "swarm.mode.begin",
+        let g = json!({"operator": caller, "kind": "operation", "method": "paseo.swarm.mode.begin",
             "operation_id": params["operation_id"].clone(), "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": params}});
+            "request": {"method": "paseo.swarm.mode.begin", "params": params}});
         match f.get_mut("grants").and_then(Value::as_array_mut) {
             Some(list) => list.push(g),
             None => f["grants"] = json!([g]),
@@ -145,7 +145,7 @@ mod tests {
     }
 
     fn settle(name: &str, op: &str, items: Value) -> Value {
-        json!({"name": name, "caller": "operator", "method": "swarm.mode.settle",
+        json!({"name": name, "caller": "operator", "method": "paseo.swarm.mode.settle",
             "params": {"operation_id": op, "items": items,
                 "use_results": {"transition_id": "b.transition_id"}}})
     }
@@ -158,7 +158,7 @@ mod tests {
                 p.insert(k.clone(), v.clone());
             }
         }
-        json!({"name": name, "caller": "operator", "method": "swarm.mode.commit", "params": params})
+        json!({"name": name, "caller": "operator", "method": "paseo.swarm.mode.commit", "params": params})
     }
 
     /// Begin is gated for every operator, in both directions (§12.4); its checks run
@@ -197,8 +197,7 @@ mod tests {
         digest["resulting_policy_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
         let mut native = json!({"swarm_id": SWARM, "operation_id": "op-native", "to": "native",
             "native_mode": "off", "expected_mode_revision": 0, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 0, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": 1, "workers_quiesced": true}}});
         let mut f = fixture();
@@ -221,23 +220,23 @@ mod tests {
         dup["confirmed_differences"] = json!(["round_robin_order", "round_robin_order"]);
         run(
             json!({"fixture": f, "steps": [
-                step("no_grant", "other", "swarm.mode.begin", {
+                step("no_grant", "other", "paseo.swarm.mode.begin", {
                     let mut p = ok.clone();
                     p["operation_id"] = json!("op-other");
                     p
                 }),
-                step("dup", "operator", "swarm.mode.begin", dup),
-                step("no_drv", "operator", "swarm.mode.begin", no_drv),
-                step("dup_drv", "operator", "swarm.mode.begin", dup_drv),
-                step("stale", "operator", "swarm.mode.begin", stale),
-                step("native", "operator", "swarm.mode.begin", native),
-                step("foreign_drv", "operator", "swarm.mode.begin", foreign_drv),
-                step("unknown_drv", "operator", "swarm.mode.begin", unknown_drv),
-                step("missing", "operator", "swarm.mode.begin", missing),
-                step("parentless", "operator", "swarm.mode.begin", parentless),
-                step("digest", "operator", "swarm.mode.begin", digest),
-                step("b", "operator", "swarm.mode.begin", ok.clone()),
-                step("b_again", "operator", "swarm.mode.begin", ok),
+                step("dup", "operator", "paseo.swarm.mode.begin", dup),
+                step("no_drv", "operator", "paseo.swarm.mode.begin", no_drv),
+                step("dup_drv", "operator", "paseo.swarm.mode.begin", dup_drv),
+                step("stale", "operator", "paseo.swarm.mode.begin", stale),
+                step("native", "operator", "paseo.swarm.mode.begin", native),
+                step("foreign_drv", "operator", "paseo.swarm.mode.begin", foreign_drv),
+                step("unknown_drv", "operator", "paseo.swarm.mode.begin", unknown_drv),
+                step("missing", "operator", "paseo.swarm.mode.begin", missing),
+                step("parentless", "operator", "paseo.swarm.mode.begin", parentless),
+                step("digest", "operator", "paseo.swarm.mode.begin", digest),
+                step("b", "operator", "paseo.swarm.mode.begin", ok.clone()),
+                step("b_again", "operator", "paseo.swarm.mode.begin", ok),
             ]}),
             json!({
                 "step_expectations": [
@@ -257,10 +256,36 @@ mod tests {
                     {"name": "b_again", "result_fields": {"phase": "fencing_in"}}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 0}},
-                "operation_auth": [{"caller": "operator", "method": "swarm.mode.begin",
+                "operation_auth": [{"caller": "operator", "method": "paseo.swarm.mode.begin",
                     "operation_id": "op-b", "auth_method": "token+passphrase"}],
                 "audit_counts": {"swarm.mode.begin": 1}
             }),
+        );
+    }
+
+    /// A generated member without a pool goes on without one (SPEC §15.6).
+    #[test]
+    fn an_import_without_a_pool_has_none_under_the_kernel() {
+        let mut f = fixture();
+        f["policy"]["members"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("pool")
+            .unwrap();
+        let items = manifest();
+        let p = begin_params("op-b", json!(["kid"]), &manifest_of(&items), 2);
+        grant(&mut f, "operator", &p);
+        let bindings = json!({"bindings": [binding("kid", DRV, "agent-kid")]});
+        run(
+            json!({"fixture": f, "steps": [
+                step("b", "operator", "paseo.swarm.mode.begin", p),
+                settle("s", "op-s", items),
+                commit("c", "op-c", bindings),
+                step("lineage", "operator", "lineage.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({"step_expectations": [
+                {"name": "lineage", "result_fields": {"members.0.member_id": "kid"},
+                    "result_absent": ["members.0.pool"]}]}),
         );
     }
 
@@ -281,9 +306,9 @@ mod tests {
             json!([{"item_ref": "m1", "kind": "message", "disposition": "abandoned"}]);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
-                step("b2", "operator", "swarm.mode.begin", b2),
-                {"name": "foreign", "caller": "other", "method": "swarm.mode.settle",
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("b2", "operator", "paseo.swarm.mode.begin", b2),
+                {"name": "foreign", "caller": "other", "method": "paseo.swarm.mode.settle",
                     "params": {"operation_id": "op-f", "items": items.clone(),
                         "use_results": {"transition_id": "b.transition_id"}}},
                 commit("early", "op-c0", json!({})),
@@ -291,14 +316,14 @@ mod tests {
                 settle("s2", "op-s2", items.clone()),
                 settle("s2_retry", "op-s2", items.clone()),
                 settle("s3", "op-s3", conflicting),
-                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a", "reason": "human cancelled",
                         "use_results": {"transition_id": "b.transition_id"}}},
-                {"name": "abort_again", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort_again", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a2", "reason": "again",
                         "use_results": {"transition_id": "b.transition_id"}}},
                 commit("late", "op-c1", json!({})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -324,7 +349,7 @@ mod tests {
 
     fn binding(member: &str, driver: &str, agent: &str) -> Value {
         json!({"member_id": member, "driver_id": driver,
-            "binding": {"kind": "paseo", "agent_id": agent}})
+            "binding": {"kind": "paseo", "handle": agent}})
     }
 
     /// Commit toward `kernel`: one transaction imports `kid` as lineage generation
@@ -344,7 +369,7 @@ mod tests {
             binding("alice", DRV, "agent-alice")]});
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 settle("s", "op-s", items),
                 commit("c_unlisted", "op-c1", json!({"bindings": [binding("kid", DRV_OTHER, "agent-kid")]})),
                 commit("c_unknown", "op-c2", json!({"bindings": [binding("ghost", DRV, "agent-x")]})),
@@ -353,7 +378,7 @@ mod tests {
                 commit("c", "op-c", good.clone()),
                 commit("c_retry", "op-c", good),
                 step("policy", "operator", "policy.get", json!({"swarm_id": SWARM})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -369,7 +394,8 @@ mod tests {
                 ],
                 "authority": {SWARM: {"authority": "kernel", "native_mode": "shadow",
                     "mode_revision": 1, "driver_epoch": 1, "placement_revision": 1,
-                    "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
+                    "placement": "sha256:e2a478ef6149d322aab3ed9a14b0a1f6a71b9a11d631a177d7e8a054f6240b15",
+                    "paseo_placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                     "lineage_revision": 1}},
                 "lineage": {"kid": {"state": "active", "generation": 1, "depth": 1,
                     "parent_member_id": "lead"}},
@@ -390,11 +416,11 @@ mod tests {
         grant(&mut f, "operator", &b);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 settle("s", "op-s", items),
                 {"name": "revoke", "revoke": "driver_a"},
                 commit("c_revoked", "op-c1", json!({"bindings": [binding("kid", DRV, "agent-kid")]})),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                 commit("c", "op-c2", json!({}))
             ]}),
             json!({
@@ -425,15 +451,15 @@ mod tests {
         f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "off",
             "mode_revision": 2, "driver_epoch": 4}});
         f["lineage"] = json!([
-            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "state": "active",
+            {"member_id": "kid", "parent_member_id": "lead", "pool": "codex", "state": "active",
                 "grants": [{"capability": "team.message", "scope": "*"}]},
-            {"member_id": "orphan", "parent_member_id": "lead", "provider": "codex",
+            {"member_id": "orphan", "parent_member_id": "lead", "pool": "codex",
                 "state": "active", "grants": []}
         ]);
         grant(&mut f, "operator", &b);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 commit("c", "op-c", json!({}))
             ]}),
             json!({
@@ -476,10 +502,10 @@ mod tests {
             faulty["fail_point"] = json!(point);
             run(
                 json!({"fixture": f, "steps": [
-                    step("b", "operator", "swarm.mode.begin", b),
+                    step("b", "operator", "paseo.swarm.mode.begin", b),
                     settle("s", "op-s", items),
                     faulty,
-                    step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                    step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                     commit("c", "op-c", json!({}))
                 ]}),
                 json!({
@@ -521,26 +547,281 @@ mod tests {
     fn old_exempt_intents_never_refuse_the_import() {
         let items = manifest();
         let m = manifest_of(&items);
-        let open = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut open = begin_params("op-b", json!(["kid"]), &m, 2);
+        open["expected_mode_revision"] = json!(2);
         let mut f = fixture();
+        f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "off",
+            "mode_revision": 2}});
         f["intents"] = exempt_intents(600);
         grant(&mut f, "operator", &open);
         run(
             json!({"fixture": f, "steps": [
-                step("b", "operator", "swarm.mode.begin", open),
+                step("b", "operator", "paseo.swarm.mode.begin", open),
                 settle("s", "op-s", items),
                 commit("c", "op-c", json!({"bindings": [binding("kid", DRV, "agent-kid")]}))
             ]}),
             json!({
                 "step_expectations": [
                     {"name": "b", "result_has": ["transition_id"]},
-                    {"name": "c", "result_fields": {"mode_revision": 1, "settled": [
+                    {"name": "c", "result_fields": {"mode_revision": 3, "settled": [
                         {"kind": "intent", "state": "failed", "reason": "switch_abandoned",
                             "count": 600}]}}
                 ],
-                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 3}},
                 "lineage": {"kid": {"state": "active", "generation": 1}}
             }),
+        );
+    }
+
+    /// The placement that a switch brings is stored as the import's, not as an operator's
+    /// (SPEC §14.8), and reads back from the ledger as that.
+    #[test]
+    fn a_switch_stores_that_it_brought_the_placement() {
+        use swarm_kernel_core::authority::PlacementOrigin;
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_testkit::backend::FixtureStore;
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        fn placed<S: FixtureStore>() -> Option<PlacementOrigin> {
+            let items = manifest();
+            let b = begin_params("op-b", json!(["kid"]), &manifest_of(&items), 2);
+            let mut f = fixture();
+            grant(&mut f, "operator", &b);
+            let mut h = authority_harness::<S>(&f).unwrap();
+            let op = h.caller("operator").unwrap().on(ConnectionId(1));
+            let mut ask = |method: &str, p: &Value| {
+                let r = h.call(&op, method, p);
+                r.ok().unwrap_or_else(|| panic!("{method}: {r:?}")).clone()
+            };
+            let transition = ask("paseo.swarm.mode.begin", &b)["transition_id"].clone();
+            let settle = json!({"operation_id": "op-s", "items": items,
+                "transition_id": transition});
+            ask("paseo.swarm.mode.settle", &settle);
+            let commit = json!({"operation_id": "op-c", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"),
+                    binding("alice", DRV, "agent-alice")]});
+            ask("paseo.swarm.mode.commit", &commit);
+            let record = h.service.store().authority(&SWARM.parse().unwrap());
+            record.unwrap().unwrap().ext.placed_by
+        }
+        assert_eq!(placed::<SqliteStore>(), Some(PlacementOrigin::Import));
+        assert_eq!(placed::<MemoryStore>(), Some(PlacementOrigin::Import));
+    }
+
+    /// Lead #224 B3: a revocation that another connection (the `principal revoke`
+    /// CLI) commits after the commit's checks and before its write refuses the
+    /// import: the binding principal is checked again inside the switch's own
+    /// transaction, the refusal is the pre-write check's `invalid_params` (Lead #238:
+    /// the caller is the operator, not the revoked Driver), and nothing is
+    /// written: the Swarm stays `native`, the transition stays open, and the revoked
+    /// driver owns no session. SQLite only (two connections); hooks, no sleeps.
+    #[test]
+    fn a_revocation_before_the_import_write_refuses_it() {
+        use std::sync::{Arc, Mutex};
+        use swarm_kernel_core::ids::NodeId;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, NoFaults, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_server::{Config, Service};
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        let items = manifest();
+        let m = manifest_of(&items);
+        let b = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        grant(&mut f, "operator", &b);
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        let op = h.caller("operator").unwrap().on(ConnectionId(1));
+        let begun = h.call(&op, "paseo.swarm.mode.begin", &b);
+        let transition = begun.ok().unwrap()["transition_id"].clone();
+        let settled = h.call(
+            &op,
+            "paseo.swarm.mode.settle",
+            &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
+        );
+        assert!(settled.ok().is_some(), "{settled:?}");
+
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let drv: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        let slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        h.faults.hook(points::SWITCH, move || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            let mut other = Service::new(
+                store,
+                Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
+                Arc::new(SeededRandom::new(9)),
+                Arc::new(NoFaults),
+                Config::new(NodeId::from_u128(0)),
+            )
+            .unwrap();
+            let r = other
+                .revoke_principal(&PrincipalRef::Driver(drv))
+                .map(drop)
+                .map_err(|e| e.to_string());
+            *out.lock().unwrap() = Some(r);
+        });
+        let committed = h.call(&op, "paseo.swarm.mode.commit",
+            &json!({"operation_id": "op-c", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
+        assert_eq!(slot.lock().unwrap().take(), Some(Ok(())));
+        // Lead #238: the same answer as for a Driver revoked before the commit.
+        assert_eq!(committed.code(), Some("invalid_params"), "{committed:?}");
+        let store = h.service.store();
+        assert_eq!(store.open_sessions_of(&drv).unwrap(), Vec::new());
+        let swarm = SWARM.parse().unwrap();
+        let record = store.authority(&swarm).unwrap().unwrap();
+        assert_eq!(record.ext.mode_revision, 0);
+        let get = h.call(&op, "paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let get = get.ok().unwrap();
+        assert!(get.get("last_transition").is_none());
+        // The transition stays open, so the operator can commit again without it.
+        assert_eq!(get["record"]["transition"]["transition_id"], transition);
+        assert_eq!(get["record"]["transition"]["phase"], "fencing_in");
+        // Field for field the refusal a commit gets once the revocation is stored.
+        let again = h.call(&op, "paseo.swarm.mode.commit",
+            &json!({"operation_id": "op-c2", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
+        let error = |r: &swarm_kernel_testkit::harness::Response| {
+            serde_json::from_slice::<serde_json::Value>(&r.raw).unwrap()["error"].clone()
+        };
+        assert_eq!(again.code(), Some("invalid_params"));
+        assert_eq!(error(&again), error(&committed));
+    }
+
+    /// Lead #275/#276 D1, Lead #299: an operator caller revoked on a second
+    /// connection while its switch-commit write waits gets `unauthenticated`, the
+    /// connection closes, and nothing of the commit lands (authority stays native
+    /// at mode_revision 0 with the transition open, no operation or audit row).
+    fn wire_call_closing(
+        h: &mut swarm_kernel_testkit::harness::Harness<SqliteStore>,
+        c: &swarm_kernel_server::caller::Caller,
+        method: &str,
+        params: &Value,
+    ) -> (bool, bool) {
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::harness::NoTokens;
+        let payload = json!({"id": 1, "method": method, "params": params}).to_string();
+        let mut conn = Connection::authenticated(c.clone());
+        let Step::Execute { id, method, params } =
+            conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
+        else {
+            panic!("{method} was not executed");
+        };
+        let digest = conn.request_digest(id);
+        let reply = h.service.handle_request(c, method, params, digest);
+        let unauthenticated = matches!(
+            reply.result,
+            Err(swarm_kernel_core::KernelError::Unauthenticated)
+        );
+        let closes = reply.closes();
+        let _ = conn.complete(id, &reply).unwrap();
+        assert_eq!(
+            conn.is_closed(),
+            closes,
+            "connection phase matches Reply::closes"
+        );
+        (unauthenticated, conn.is_closed())
+    }
+
+    #[test]
+    fn an_operator_revoked_while_the_commit_write_waits_is_refused() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use swarm_kernel_core::ids::NodeId;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, FaultInjector, OperationKey, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_server::{Config, Service};
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        let items = manifest();
+        let m = manifest_of(&items);
+        let b = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        grant(&mut f, "operator", &b);
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        let op = h.caller("operator").unwrap().on(ConnectionId(1));
+        let begun = h.call(&op, "paseo.swarm.mode.begin", &b);
+        let transition = begun.ok().unwrap()["transition_id"].clone();
+        let settled = h.call(
+            &op,
+            "paseo.swarm.mode.settle",
+            &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
+        );
+        assert!(settled.ok().is_some(), "{settled:?}");
+
+        let swarm_id: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let before_authority = h.service.store().authority(&swarm_id).unwrap();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        type RevocationDone = Arc<Mutex<Option<std::thread::JoinHandle<Result<(), String>>>>>;
+        let slot: RevocationDone = Arc::new(Mutex::new(None));
+        let slot2 = slot.clone();
+        h.faults.hook(points::SWITCH, move || {
+            let (locked, held) = mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                let faults = Arc::new(Failpoints::new());
+                faults.hook(points::REVOKE_AFTER_ATTACHMENTS, move || {
+                    let _ = locked.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                let injector: Arc<dyn FaultInjector> = faults;
+                let store = SqliteStore::open(&dir, injector.clone()).map_err(|e| e.to_string())?;
+                let mut other = Service::new(
+                    store,
+                    Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
+                    Arc::new(SeededRandom::new(9)),
+                    injector,
+                    Config::new(NodeId::from_u128(0)),
+                )
+                .map_err(|e| e.to_string())?;
+                other
+                    .revoke_principal(&PrincipalRef::Operator(OP.parse().expect("operator id")))
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+            held.recv_timeout(Duration::from_secs(10))
+                .expect("the other connection holds the lock");
+            *slot2.lock().unwrap() = Some(handle);
+        });
+        let (unauthenticated, closed) = wire_call_closing(
+            &mut h,
+            &op.clone(),
+            "paseo.swarm.mode.commit",
+            &json!({"operation_id": "op-c", "transition_id": transition, "bindings": []}),
+        );
+        let outcome = {
+            let handle = slot.lock().unwrap().take().expect("revocation ran");
+            handle.join().expect("revocation thread")
+        };
+        assert_eq!(outcome, Ok(()));
+        assert!(unauthenticated, "expected unauthenticated");
+        assert!(closed, "unauthenticated must close the connection");
+        let store = h.service.store();
+        let record = store.authority(&swarm_id).unwrap().unwrap();
+        assert_eq!(record.ext.mode_revision, 0);
+        assert_eq!(
+            store.authority(&swarm_id).unwrap(),
+            before_authority,
+            "the refused commit changed the authority record"
+        );
+        let key = OperationKey {
+            principal: PrincipalRef::Operator(OP.parse().expect("operator id")),
+            method: "paseo.swarm.mode.commit",
+            operation_id: "op-c".parse().expect("operation id"),
+        };
+        assert!(store.operation(&key).unwrap().is_none(), "operation landed");
+        let audits = store.audit_details().unwrap();
+        assert!(
+            !audits.iter().any(|(kind, _)| kind == "swarm.mode.commit"),
+            "audit landed: {audits:?}"
         );
     }
 }

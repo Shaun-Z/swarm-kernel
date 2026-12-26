@@ -22,4 +22,5 @@ workspace = true
 [dev-dependencies]
 swarm-kernel-testkit = { path = "../testkit" }
 swarm-kernel-server = { path = "../server" }
+swarm-kernel-proto.workspace = true
 serde_json.workspace = true

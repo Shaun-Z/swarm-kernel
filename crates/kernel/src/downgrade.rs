@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::OperatorId;
 use swarm_kernel_core::traits::WallMs;
-use swarm_kernel_proto::handback::{
+use swarm_kernel_proto::ext_paseo::handback::{
     DOWNGRADE_METHOD, DowngradeReceipt, DowngradeRequest, HandbackRecordOutput,
 };
 use swarm_kernel_proto::text::Str;
@@ -56,7 +56,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
     };
     const MEMBERS: [&str; 6] = ["format", "operator", "kind", "method", "params", "receipt"];
     if let Some(k) = top.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
-        return Err(format!("request file: unknown member `{k}`"));
+        return Err(format!(
+            "request file: unknown member {}",
+            operator::shown(&[operator::quoted(k)])
+        ));
     }
     if top.get("format") != Some(&json!(1)) {
         return Err("request file: format must be 1".into());
@@ -124,7 +127,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn summary(r: &Request) -> String {
     let p = &r.offline.params;
     let quoted = |s: &str| Value::String(s.to_owned()).to_string();
-    [
+    operator::shown(&[
         "Downgrade this Swarm offline (the kernel is stopped)?".to_owned(),
         format!("  operator:                    {}", r.offline.operator),
         format!("  method:                      {DOWNGRADE_METHOD}"),
@@ -168,8 +171,7 @@ pub fn summary(r: &Request) -> String {
          is settled without replay; the plugin must have stopped its own Driver path."
             .to_owned(),
         String::new(),
-    ]
-    .join("\n")
+    ])
 }
 
 /// Writes the receipt file; a failure leaves the committed downgrade standing.
@@ -206,7 +208,7 @@ pub fn downgrade<S: Store, T: Terminal>(
     t: &mut T,
     request: &Request,
     receipt: &Path,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
     write_receipt: &mut WriteReceipt<'_>,
 ) -> Result<Outcome, String> {
     let check = service
@@ -217,7 +219,7 @@ pub fn downgrade<S: Store, T: Terminal>(
         OfflineCheck::Proceed { operator_epoch } => {
             t.show(&summary(request))
                 .map_err(|e: TerminalError| e.to_string())?;
-            operator::verify(
+            let by = operator::verify(
                 service.store_mut(),
                 t,
                 &request.offline.operator,
@@ -226,7 +228,7 @@ pub fn downgrade<S: Store, T: Terminal>(
                 now,
             )?;
             let record = service
-                .offline_downgrade(&request.offline, operator_epoch)
+                .offline_downgrade(&request.offline, operator_epoch, by)
                 .map_err(|e| kernel_err(&e))?;
             (record, false)
         }

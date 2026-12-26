@@ -7,7 +7,7 @@
     "steps": [
       {
         "name": "register_initial",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-handle-A",
           "team_id": "core-swarm",
@@ -16,7 +16,7 @@
       },
       {
         "name": "register_same_natural_key_new_op",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-handle-A",
           "team_id": "core-swarm",
@@ -25,7 +25,7 @@
       },
       {
         "name": "register_same_op_id_different_params",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-handle-B",
           "team_id": "core-swarm",
@@ -34,7 +34,7 @@
       },
       {
         "name": "register_different_team_same_locator_reuses_project",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-handle-A",
           "team_id": "second-swarm",
@@ -51,6 +51,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },

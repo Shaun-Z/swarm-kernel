@@ -12,7 +12,6 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::traits::RandomSource;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
-use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::preauth::{PreAuth, PreAuthStep, TokenVerifier};
 
 use crate::caller::{Caller, ConnectionId};
@@ -43,8 +42,7 @@ enum Phase {
 #[derive(Debug)]
 pub struct Connection {
     phase: Phase,
-    /// The negotiated protocol version; methods defined later are unknown (SPEC §13.1).
-    version: Version,
+    /// The requests that wait for their answer.
     in_flight: BTreeSet<u64>,
     max_in_flight: usize,
     retry_after_ms: u64,
@@ -68,7 +66,6 @@ impl Connection {
     pub fn new(handshake: PreAuth) -> Self {
         Self {
             phase: Phase::Handshake(handshake),
-            version: Version::V0_1,
             in_flight: BTreeSet::new(),
             max_in_flight: MAX_IN_FLIGHT,
             retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
@@ -91,18 +88,11 @@ impl Connection {
         self.digests.get(&id).copied()
     }
 
-    /// A connection that is already authenticated as `caller` at the newest version
-    /// (tests and in-process use).
+    /// A connection that is already authenticated as `caller` (tests and in-process use).
     pub fn authenticated(caller: Caller) -> Self {
-        Self::authenticated_at(caller, Version::V0_2)
-    }
-
-    /// A connection already authenticated as `caller` at `version`.
-    pub fn authenticated_at(caller: Caller, version: Version) -> Self {
         let connection = caller.connection;
         Self {
-            phase: Phase::Ready(caller.at(version)),
-            version,
+            phase: Phase::Ready(caller),
             in_flight: BTreeSet::new(),
             max_in_flight: MAX_IN_FLIGHT,
             retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
@@ -119,16 +109,13 @@ impl Connection {
     }
 
     /// Records the authenticated principal's credential epoch, so every request is
-    /// re-validated against it (SPEC §12.2).
-    pub fn set_credential_epoch(&mut self, epoch: Option<u64>) {
+    /// re-validated against it (SPEC §12.2). It takes an epoch, never `None`: a
+    /// connection authenticated by the transport always carries one, so only
+    /// in-process callers go without (Lead #292; see `WriteFence::admits`).
+    pub fn set_credential_epoch(&mut self, epoch: u64) {
         if let Phase::Ready(caller) = &mut self.phase {
-            caller.credential_epoch = epoch;
+            caller.credential_epoch = Some(epoch);
         }
-    }
-
-    /// The negotiated protocol version (0.1 until authenticated).
-    pub fn version(&self) -> Version {
-        self.version
     }
 
     pub fn caller(&self) -> Option<&Caller> {
@@ -155,7 +142,7 @@ impl Connection {
     }
 
     fn encode_error(&self, id: u64, error: &KernelError) -> Option<Vec<u8>> {
-        envelope::encode_error_at(id, error, self.version).ok()
+        envelope::encode_error(id, error).ok()
     }
 
     /// Handles one frame payload.
@@ -178,7 +165,6 @@ impl Connection {
                         Some(mut caller) => {
                             caller.connection = self.connection;
                             self.phase = Phase::Ready(caller);
-                            self.version = session.version;
                             Step::Authenticated {
                                 reply,
                                 max_frame: session.max_frame,
@@ -191,6 +177,7 @@ impl Connection {
             },
             Phase::Ready(caller) => {
                 let role = caller.role();
+                let extension = caller.extension;
                 match envelope::decode(payload) {
                     // No valid id: close without a response (SPEC §3 rule 6).
                     Err(e) => self.close_with(e.id, &e.error),
@@ -209,12 +196,6 @@ impl Connection {
                                 &KernelError::Protocol("request id is already in flight"),
                             );
                         }
-                        // A method of a later version is unknown here: the same
-                        // `protocol_error` and close as an undefined name (SPEC §4, §13.1).
-                        if method.since() > self.version {
-                            return self
-                                .close_with(Some(id), &KernelError::Protocol("unknown method"));
-                        }
                         if matches!(method, Method::Hello | Method::Auth) {
                             return self.close_with(
                                 Some(id),
@@ -229,20 +210,14 @@ impl Connection {
                             return respond(self.encode_error(id, &busy), false);
                         }
                         // A defined method the role may not call: forbidden, stay open.
-                        if !method.allowed(role) {
+                        // The same answer without the extension, and before the params are
+                        // read, so that they do not change it (SPEC §15.12).
+                        if !method.allowed(role) || method.is_extension() && !extension {
                             let reply = self.encode_error(id, &KernelError::Forbidden);
                             return respond(reply, false);
                         }
                         let digest = canonical::request_digest_bytes(method.as_str(), &params);
-                        match envelope::parse_params(method, params) {
-                            // A field of a later version is outside this session's
-                            // schema for the method.
-                            Ok(params) if params.min_version() > self.version => {
-                                let error = KernelError::InvalidParams(
-                                    "params do not match the method schema".into(),
-                                );
-                                respond(self.encode_error(id, &error), false)
-                            }
+                        match envelope::parse_params_as(role, method, params) {
                             Ok(params) => {
                                 self.in_flight.insert(id);
                                 if let Ok(digest) = digest {
@@ -272,7 +247,7 @@ impl Connection {
         }
         match &reply.result {
             Ok(result) => envelope::encode_response(id, result),
-            Err(error) => envelope::encode_error_at(id, error, self.version),
+            Err(error) => envelope::encode_error(id, error),
         }
     }
 

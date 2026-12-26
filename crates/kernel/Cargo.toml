@@ -20,15 +20,22 @@ swarm-kernel-transport.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "sync", "time", "signal", "macros"] }
 argon2.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+# `serve` is Unix-only so far.
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "signal", "macros"] }
 
 [dev-dependencies]
 swarm-kernel-testkit = { path = "../testkit" }
+# The tests damage a stored ledger, as no kernel would.
+rusqlite.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# A pseudo-terminal for the tests of secret input; not in the shipped binary.
+rustix = { workspace = true, features = ["fs", "pty"] }
 
 [lints]
 workspace = true

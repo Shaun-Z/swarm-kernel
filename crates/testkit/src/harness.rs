@@ -7,24 +7,33 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::availability::Hold;
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession, SessionOwner};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
-    DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
-    SessionId, SwarmId,
+    BindingKind, DeliveryId, DriverId, Epoch, Handle, MessageId, NodeId, ObserverId, OperatorId,
+    ProjectId, Seq, SessionId, SwarmId,
 };
-use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord};
+use swarm_kernel_core::operator::{
+    Acceptance, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Secret, SeenSession,
+    StoredHash, Verified,
+};
 use swarm_kernel_core::traits::{
     DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
-    PrincipalStore, SessionRecord, SwarmRecord, WallMs,
+    PrincipalStore, SessionRecord, StoreError, SwarmRecord, WallMs,
 };
+use swarm_kernel_proto::adopt::AdoptRecord;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
+use swarm_kernel_proto::ext_paseo::handback::HandbackRecordOutput;
 use swarm_kernel_proto::handshake::AuthResult;
 use swarm_kernel_proto::preauth::TokenVerifier;
-use swarm_kernel_proto::wire::PolicyWire;
+use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
+use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
-use swarm_kernel_server::{Caller, Config, Event, Service};
+use swarm_kernel_server::{AdoptView, Caller, Config, Event, OfflineRequest, Service};
 
 use crate::backend::FixtureStore;
 use crate::fakes::{Failpoints, ManualClock, SeededRandom};
@@ -111,6 +120,90 @@ pub fn parse<T: std::str::FromStr>(t: &str) -> Result<T, String> {
     t.parse().map_err(|_| format!("bad identifier `{t}`"))
 }
 
+/// The deduplication domain of a fixture delivery (SPEC §15.9). `domain`:
+/// `{driver_id, kind, handle}` or `null` sets it; without it a leased delivery
+/// (a `lease_holder`, or `lease_epoch` above 0) records the binding of its
+/// recipient's fixture session of the highest epoch and its `lease_holder`, or else
+/// that session's owner, as a lease to that session would have recorded it.
+/// `lease_session`: `{session_id, epoch}` or `null` sets the session the lease was
+/// issued for (Lead #224 B1); without it a delivery with a domain records that
+/// fixture session when its domain is the one that session's lease would record.
+/// `stranded` (default false) sets the mark.
+fn fixture_domain(
+    fixture: &Value,
+    d: &Value,
+    swarm: SwarmId,
+    recipient: &str,
+    holder: Option<DriverId>,
+) -> Result<DeliveryDomain, String> {
+    let stranded = d.get("stranded").and_then(Value::as_bool).unwrap_or(false);
+    let latest = list(fixture, "sessions")
+        .iter()
+        .filter(|s| s.get("member_id").and_then(Value::as_str) == Some(recipient))
+        .filter(|s| {
+            s.get("swarm_id")
+                .and_then(Value::as_str)
+                .map_or(Ok(true), |id| parse::<SwarmId>(id).map(|id| id == swarm))
+                .unwrap_or(false)
+        })
+        .max_by_key(|s| s.get("epoch").and_then(Value::as_u64));
+    // The domain a lease to the latest fixture session would record.
+    let derived = match latest {
+        None => None,
+        Some(s) => {
+            let principal = match holder {
+                Some(h) => h,
+                None => parse(text(s, "driver_id")?)?,
+            };
+            let binding: DriverBinding = match s.get("binding") {
+                Some(b) => serde_json::from_value(b.clone()),
+                None => serde_json::from_value(
+                    json!({"kind": "paseo", "handle": format!("fixture-agent-{recipient}")}),
+                ),
+            }
+            .map_err(|e| format!("fixture session binding: {e}"))?;
+            Some(DedupDomain {
+                principal,
+                kind: binding.kind.0,
+                handle: binding.handle.0,
+            })
+        }
+    };
+    let domain = match d.get("domain") {
+        Some(Value::Null) => None,
+        Some(x) => Some(DedupDomain {
+            principal: parse(text(x, "driver_id")?)?,
+            kind: BindingKind::parse(text(x, "kind")?).map_err(|e| format!("domain kind: {e}"))?,
+            handle: Handle::parse(text(x, "handle")?).map_err(|e| format!("domain handle: {e}"))?,
+        }),
+        None if holder.is_none()
+            && d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0) == 0 =>
+        {
+            None
+        }
+        None => derived.clone(),
+    };
+    let session = match d.get("lease_session") {
+        Some(Value::Null) => None,
+        Some(x) => Some(LeaseSession {
+            session_id: parse(text(x, "session_id")?)?,
+            epoch: uint(x, "epoch")?,
+        }),
+        None => match latest {
+            Some(s) if domain.is_some() && domain == derived => Some(LeaseSession {
+                session_id: parse(text(s, "session_id")?)?,
+                epoch: uint(s, "epoch")?,
+            }),
+            _ => None,
+        },
+    };
+    Ok(DeliveryDomain {
+        domain,
+        session,
+        stranded,
+    })
+}
+
 /// `hard_end_ms` and `held_remaining_ms` of a fixture delivery (SPEC §14.15).
 fn hold(d: &Value) -> Result<Option<Hold>, String> {
     let get = |key: &str| d.get(key).map(|_| uint(d, key)).transpose();
@@ -176,7 +269,7 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
             .any(|c| c.as_str() == Some(name))
     };
     let idempotent = has("idempotent_deliver");
-    match text(p, "kind")? {
+    let caller = match text(p, "kind")? {
         "operator" => Ok(
             Caller::operator(parse::<OperatorId>(text(p, "id")?)?, scopes)
                 .with_availability(has("availability")),
@@ -191,13 +284,16 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
             scopes,
         )),
         other => Err(format!("principal {label}: unknown kind `{other}`")),
-    }
+    }?;
+    Ok(caller.with_extension(has("ext.paseo")))
 }
 
 impl<S: FixtureStore> Harness<S> {
     /// Builds the service from `fixture`. `dispatching` deliveries are live leases
-    /// issued at `clock.monotonic_ms` (TTL applies); with `restarted: true` they get
-    /// the restart grace period instead (SPEC §8). Occupancy is reported through
+    /// issued at `clock.monotonic_ms` (TTL applies); with `attached: true` the kernel has
+    /// the Swarms, and each driver is attached to its own on a connection of its own, before
+    /// its leases were issued; with `restarted: true` the kernel
+    /// started again since then, and its timers have not run yet. Occupancy is reported through
     /// `driver.occupancy` by the driver that bound each session.
     pub fn from_fixture(fixture: &Value) -> Result<Self, String> {
         Self::from_fixture_with(fixture, |_| {})
@@ -207,15 +303,38 @@ impl<S: FixtureStore> Harness<S> {
         fixture: &Value,
         adjust: impl FnOnce(&mut Config),
     ) -> Result<Self, String> {
+        let mut h = Self::without_grants(fixture, adjust)?;
+        h.seed_grants(fixture)?;
+        Ok(h)
+    }
+
+    /// [`Self::from_fixture_with`] for a caller that seeds more before
+    /// [`Self::seed_grants`]: a grant is bound to what the ledger has.
+    pub(crate) fn without_grants(
+        fixture: &Value,
+        adjust: impl FnOnce(&mut Config),
+    ) -> Result<Self, String> {
         let faults = Arc::new(Failpoints::new());
         let store = S::create(faults.clone())?;
         let dir = store.temp_dir().map(crate::backend::DirGuard);
-        Self::from_fixture_in(fixture, adjust, store, faults, dir)
+        Self::build(fixture, adjust, store, faults, dir)
     }
 
     /// Builds the service from `fixture` on an already opened `store` whose fault
     /// injector is `faults`; `dir` is removed when the harness is dropped.
     pub fn from_fixture_in(
+        fixture: &Value,
+        adjust: impl FnOnce(&mut Config),
+        store: S,
+        faults: Arc<Failpoints>,
+        dir: Option<crate::backend::DirGuard>,
+    ) -> Result<Self, String> {
+        let mut h = Self::build(fixture, adjust, store, faults, dir)?;
+        h.seed_grants(fixture)?;
+        Ok(h)
+    }
+
+    fn build(
         fixture: &Value,
         adjust: impl FnOnce(&mut Config),
         mut store: S,
@@ -224,6 +343,8 @@ impl<S: FixtureStore> Harness<S> {
     ) -> Result<Self, String> {
         let swarm: SwarmId = parse(SWARM)?;
         let node: NodeId = parse(NODE)?;
+        // As every kernel does before it takes its first Swarm.
+        PrincipalStore::node_id(&mut store, node).map_err(|e| format!("node identity: {e}"))?;
         let clock_fx = fixture.get("clock").cloned().unwrap_or(json!({}));
         let now = clock_fx
             .get("now_utc_ms")
@@ -237,7 +358,7 @@ impl<S: FixtureStore> Harness<S> {
                 .unwrap_or(0),
         );
 
-        let mut principals = BTreeMap::new();
+        let mut principals: BTreeMap<String, Caller> = BTreeMap::new();
         if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
             for (label, p) in map {
                 principals.insert(label.clone(), principal(label, p)?);
@@ -261,10 +382,10 @@ impl<S: FixtureStore> Harness<S> {
         }
 
         // Every operator lives in the store, as an authenticated one always does:
-        // `swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
+        // `paseo.swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
         // window binds one, SPEC §13.3), created under their operator, and so does a
-        // driver that names its `operator` (a switch Driver, SPEC §14.9); other drivers
-        // stay caller-only. Each gets a placeholder token hash.
+        // driver that names its `operator` (a switch Driver, SPEC §14.9); the others
+        // follow below. Each gets a placeholder token hash.
         for c in principals.values() {
             if let PrincipalRef::Operator(op) = c.principal {
                 ensure_operator(&mut store, op, now)?;
@@ -310,7 +431,6 @@ impl<S: FixtureStore> Harness<S> {
             let ms = |k: &str, d: u64| c.get(k).and_then(Value::as_u64).unwrap_or(d);
             config.busy_retry_after_ms = ms("retry_after_ms", config.busy_retry_after_ms);
             config.lease_ttl_ms = ms("lease_ttl_ms", config.lease_ttl_ms);
-            config.restart_grace_ms = ms("restart_grace_ms", config.restart_grace_ms);
             if let Some(m) = c.get("max_frame").and_then(Value::as_u64) {
                 config.max_frame = usize::try_from(m).map_err(|_| "max_frame")?;
             }
@@ -325,14 +445,39 @@ impl<S: FixtureStore> Harness<S> {
             Some(v) => Some(parse(v.as_str().ok_or("config.kernel_instance")?)?),
         };
         adjust(&mut config);
-        seed_operator_fixtures(&mut store, fixture, &principals, &config, now)?;
-        // An operator holds its fixture scopes in the store too, as after
-        // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes.
+        seed_passphrases(&mut store, fixture, &principals, now)?;
+        store_callers(&mut store, &principals)?;
+        // A stored principal holds its fixture scopes in the store too, as after
+        // `paseo.swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes. As in a
+        // real ledger (SPEC §12.2) one operator has each Swarm, the one with a driver or an
+        // observer there before others, and an operator has the Swarms of both.
+        let mut holders: BTreeMap<SwarmId, PrincipalRef> = BTreeMap::new();
+        let mut children = Vec::new();
+        for c in principals.values() {
+            let stored = PrincipalStore::principal(&store, &c.principal);
+            let stored = stored.map_err(|e| format!("fixture principal: {e}"))?;
+            if let Some(op) = stored.and_then(|p| p.operator) {
+                children.push((PrincipalRef::Operator(op), c));
+            }
+        }
+        for (op, c) in &children {
+            for s in &c.scopes {
+                holders.entry(*s).or_insert(*op);
+            }
+        }
         for c in principals.values() {
             if let PrincipalRef::Operator(_) = c.principal {
                 for s in &c.scopes {
-                    store.seed_scope(c.principal, *s)?;
+                    holders.entry(*s).or_insert(c.principal);
                 }
+            }
+        }
+        for (s, op) in &holders {
+            store.seed_scope(*op, *s)?;
+        }
+        for (op, c) in children {
+            for s in c.scopes.iter().filter(|s| holders.get(s) == Some(&op)) {
+                store.seed_scope(c.principal, *s)?;
             }
         }
 
@@ -370,7 +515,8 @@ impl<S: FixtureStore> Harness<S> {
                 .ok_or("fixture operation params")?;
             let request_digest =
                 swarm_kernel_proto::canonical::request_digest_bytes(method.as_str(), &params).ok();
-            let typed = envelope::parse_params(method, params).map_err(|e| e.to_string())?;
+            let typed =
+                envelope::parse_params_as(by.role(), method, params).map_err(|e| e.to_string())?;
             let digest = operation_digest(&typed).ok_or("method takes no operation_id")?;
             store.seed_operation(OperationRecord {
                 key: OperationKey {
@@ -404,121 +550,47 @@ impl<S: FixtureStore> Harness<S> {
                 },
                 member: parse(member)?,
                 epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
-                driver,
-                binding: br#"{"kind":"paseo","agent_id":"fixture-agent"}"#.to_vec(),
+                owner: SessionOwner::Driver(driver),
+                // A `(kind, handle)` is one current session's binding per owner (SPEC
+                // §15.4): by default each member gets its own handle.
+                binding: match s.get("binding") {
+                    Some(b) => serde_json::to_vec(b).map_err(|e| e.to_string())?,
+                    None => format!(r#"{{"kind":"paseo","handle":"fixture-agent-{member}"}}"#)
+                        .into_bytes(),
+                },
+                suspended: None,
+                // `end_reason`: the session has ended.
+                ended: match s.get("end_reason").and_then(Value::as_str) {
+                    Some(r) => Some(swarm_kernel_core::traits::SessionEnded {
+                        at: WallMs(now),
+                        reason: swarm_kernel_core::binding::SessionEndReason::parse(r)
+                            .ok_or("session end_reason")?,
+                    }),
+                    None => None,
+                },
             })?;
         }
 
-        let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
-            .iter()
-            .map(|d| Ok((message_id(field(d, "message_id")?)?, d)))
-            .collect::<Result<_, String>>()?;
-        let any_driver = principals.values().find_map(Caller::driver_id);
-        // Local admission order is the `deliveries` array order (REPORT.md); messages
-        // without a fixture delivery follow, in their own order.
-        let delivery_rank: BTreeMap<MessageId, usize> = list(fixture, "deliveries")
-            .iter()
-            .enumerate()
-            .map(|(i, d)| Ok((message_id(field(d, "message_id")?)?, i)))
-            .collect::<Result<_, String>>()?;
-        let mut messages: Vec<(usize, &Value)> = Vec::new();
-        for m in list(fixture, "messages") {
-            let id = message_id(field(m, "message_id")?)?;
-            messages.push((delivery_rank.get(&id).copied().unwrap_or(usize::MAX), m));
-        }
-        messages.sort_by_key(|(rank, _)| *rank); // stable: ties keep message order
-        for (_, m) in messages {
-            let id = message_id(field(m, "message_id")?)?;
-            let from = text(m, "from_member_id")?;
-            let attested_by = session_driver
-                .get(from)
-                .copied()
-                .or(any_driver)
-                .ok_or("fixture: no driver to attest messages")?;
-            let mut content = json!({
-                "thread_id": field(m, "thread_id")?,
-                "summary": field(m, "summary")?,
-                "body": field(m, "body")?,
-                "attested_by": attested_by.to_string(),
-            });
-            if let Some(obj) = content.as_object_mut() {
-                for k in ["thread_title", "reply_to", "tag"] {
-                    if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
-                        obj.insert(k.into(), v.clone());
-                    }
-                }
+        let attached = fixture.get("attached") == Some(&json!(true));
+        let restarted = fixture.get("restarted") == Some(&json!(true));
+        if attached {
+            for s in &swarms {
+                store.seed_authority(crate::vectors_authority::record(
+                    *s,
+                    &json!({"authority": "kernel", "mode_revision": 1}),
+                )?)?;
             }
-            let admitted_at = WallMs(uint(m, "admitted_at_utc_ms")?);
-            // A message without a fixture delivery is delivered (terminal, so it
-            // occupies no queue capacity).
-            let record = match deliveries.get(&id) {
-                Some(d) => {
-                    let holder = match d.get("lease_holder").and_then(Value::as_str) {
-                        Some(label) => {
-                            let c = principals
-                                .get(label)
-                                .ok_or(format!("fixture: unknown lease_holder {label}"))?;
-                            Some(DriverRef {
-                                driver: c.driver_id().ok_or("lease_holder is not a driver")?,
-                                idempotent_deliver: c.idempotent_deliver,
-                                // A lease of a `kernel` Swarm records its attachment
-                                // epoch (0.3 fixtures).
-                                driver_epoch: d.get("driver_epoch").and_then(Value::as_u64),
-                            })
-                        }
-                        None => None,
-                    };
-                    let state = DeliveryState::parse(text(d, "state")?).ok_or("fixture state")?;
-                    DeliveryRecord {
-                        delivery_id: parse(text(d, "delivery_id")?)?,
-                        message_id: id,
-                        sender: parse(from)?,
-                        recipient: parse(text(m, "to_member_id")?)?,
-                        status: DeliveryStatus::new(
-                            state,
-                            d.get("outcome_unknown")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        ),
-                        lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
-                        lease_open: d
-                            .get("lease_open")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        lease_holder: holder,
-                        admission_order: 0, // assigned by seed_message
-                        expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
-                        hold: hold(d)?,
-                    }
-                }
-                None => DeliveryRecord {
-                    delivery_id: DeliveryId::from_u128(
-                        u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
-                    ),
-                    message_id: id,
-                    sender: parse(from)?,
-                    recipient: parse(text(m, "to_member_id")?)?,
-                    status: DeliveryStatus::new(DeliveryState::HandedOff, false),
-                    lease_epoch: 1,
-                    lease_open: true,
-                    lease_holder: any_driver.map(|driver| DriverRef {
-                        driver,
-                        idempotent_deliver: false,
-                        driver_epoch: None,
-                    }),
-                    admission_order: 0, // assigned by seed_message
-                    expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
-                    hold: None,
-                },
-            };
-            let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
-            store.seed_message(record, admitted_at, bytes)?;
-        }
-        if deliveries.len() > list(fixture, "messages").len() {
-            return Err("fixture: a delivery has no message".into());
+        } else {
+            seed_messages(
+                &mut store,
+                fixture,
+                &principals,
+                &session_driver,
+                &BTreeMap::new(),
+            )?;
         }
 
-        let service = Service::new(
+        let service = Service::to_serve(
             store,
             clock.clone(),
             Arc::new(SeededRandom::new(next_seed())),
@@ -527,9 +599,14 @@ impl<S: FixtureStore> Harness<S> {
         )
         .map_err(|e| format!("service start: {e}"))?;
         let mut service = service;
+        if attached {
+            let epochs = attach_drivers(&mut service, &mut principals, "fixture-attach")?;
+            let store = service.store_mut();
+            seed_messages(store, fixture, &principals, &session_driver, &epochs)?;
+        }
         // Fixture `dispatching` deliveries are live leases issued at the fixture clock;
-        // only `restarted: true` models a restart with its grace period (REPORT.md).
-        if fixture.get("restarted").and_then(Value::as_bool) != Some(true) {
+        // only `restarted: true` models a restart (REPORT.md).
+        if !restarted {
             let issued = clock_fx
                 .get("monotonic_ms")
                 .and_then(Value::as_u64)
@@ -555,7 +632,7 @@ impl<S: FixtureStore> Harness<S> {
             let caller = h
                 .principals
                 .values()
-                .find(|c| c.driver_id() == Some(s.driver))
+                .find(|c| c.driver_id().is_some() && c.driver_id() == s.owner.driver())
                 .cloned()
                 .ok_or("fixture occupancy: no driver")?;
             let params = json!({"sessions": [{"session": {"session_id": id.to_string(),
@@ -563,7 +640,7 @@ impl<S: FixtureStore> Harness<S> {
             let r = h.call(&caller, "driver.occupancy", &params);
             r.ok().ok_or("fixture occupancy was refused")?;
         }
-        Ok(h)
+        if restarted { h.restart() } else { Ok(h) }
     }
 
     /// The principal labelled `label`.
@@ -605,7 +682,7 @@ impl<S: FixtureStore> Harness<S> {
         .ok_or(format!("{member} has no session"))?;
         self.principals
             .values()
-            .find(|c| c.driver_id() == Some(s.driver))
+            .find(|c| c.driver_id().is_some() && c.driver_id() == s.owner.driver())
             .cloned()
             .ok_or_else(|| format!("no principal bound {member}"))
     }
@@ -638,7 +715,7 @@ impl<S: FixtureStore> Harness<S> {
 
     // ------------------------------------------------------------ requests
 
-    /// Sends `method` with `params` as `caller` through a [`Connection`].
+    /// Sends `method` with `params` as `caller` through a [`Connection`] of its own.
     pub fn call(&mut self, caller: &Caller, method: &str, params: &Value) -> Response {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -648,7 +725,10 @@ impl<S: FixtureStore> Harness<S> {
 
     /// Sends a raw payload as `caller` on a fresh authenticated connection.
     pub fn send(&mut self, caller: &Caller, payload: &[u8]) -> Response {
-        let mut conn = Connection::authenticated(caller.clone());
+        self.send_on(caller, Connection::authenticated(caller.clone()), payload)
+    }
+
+    fn send_on(&mut self, caller: &Caller, mut conn: Connection, payload: &[u8]) -> Response {
         match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
                 let reply = self.service.handle(caller, method, params);
@@ -676,8 +756,50 @@ impl<S: FixtureStore> Harness<S> {
             .flatten()
     }
 
-    /// Restarts the service over the same store and clock: volatile state is lost and
-    /// `dispatching` deliveries get the grace period.
+    /// The kernel has the Swarm from here on, until [`Self::to_host`] takes what this answers.
+    ///
+    /// So a test makes the messages, leases and sessions of a `native` Swarm. No kernel
+    /// writes them there (SPEC §14.2): what the tests show with them holds beside a
+    /// ledger that somebody changed.
+    pub fn to_kernel(&mut self) -> Result<AuthorityRecord, String> {
+        let kernel = json!({"authority": "kernel", "mode_revision": 1});
+        let kernel = crate::vectors_authority::record(self.swarm, &kernel)?;
+        let native = self.authority()?;
+        let mut now = native.clone();
+        (now.authority, now.ext) = (kernel.authority, kernel.ext);
+        self.service.store_mut().seed_authority(now)?;
+        Ok(native)
+    }
+
+    /// The host has the Swarm again, after a switch and a hand-back that settled and ended
+    /// nothing. Such a ledger is what a repair leaves of rows that a hand-back passed over
+    /// (SPEC §14.9). The numbers of the attachments stay as far as they came.
+    pub fn to_host(&mut self, mut native: AuthorityRecord) -> Result<(), String> {
+        let now = self.authority()?;
+        native.driver_epoch = now.driver_epoch;
+        native.worker_generation = now.worker_generation;
+        native.ext.mode_revision = now.ext.mode_revision.saturating_add(1);
+        self.service.store_mut().seed_authority(native)
+    }
+
+    fn authority(&self) -> Result<AuthorityRecord, String> {
+        let store = self.service.store();
+        let record = swarm_kernel_core::traits::AuthorityStore::authority(store, &self.swarm);
+        record
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no authority".into())
+    }
+
+    /// Attaches every driver again, as a driver does after a restart of the kernel. That
+    /// lapses what was leased before.
+    pub fn attach(&mut self) -> Result<(), String> {
+        self.next_id = self.next_id.saturating_add(1);
+        let op = format!("attach-{}", self.next_id);
+        attach_drivers(&mut self.service, &mut self.principals, &op).map(drop)
+    }
+
+    /// Restarts the service over the same store and clock: volatile state is lost, and
+    /// every lease with its attachment, at the latest with the next [`Self::tick`].
     pub fn restart(self) -> Result<Self, String> {
         self.restart_with(|_| {})
     }
@@ -710,7 +832,7 @@ impl<S: FixtureStore> Harness<S> {
             )
             .map_err(|e| format!("purge grants: {e}"))?;
         }
-        let service = Service::new(
+        let mut service = Service::to_serve(
             store,
             clock.clone(),
             Arc::new(SeededRandom::new(next_seed())),
@@ -718,6 +840,8 @@ impl<S: FixtureStore> Harness<S> {
             config,
         )
         .map_err(|e| format!("service restart: {e}"))?;
+        // As the transport does before it reads the first frame.
+        service.start().map_err(|e| format!("service start: {e}"))?;
         Ok(Self {
             service,
             clock,
@@ -728,6 +852,118 @@ impl<S: FixtureStore> Harness<S> {
             next_id,
             _dir,
         })
+    }
+
+    /// Seeds `fixture.grants` (SPEC §12.4 rows, any of them unusable on purpose):
+    /// `{grant_id?, operator, kind, method, swarm_id?, operation_id?, request?:
+    /// {method, params} | request_digest?, issued_at_ms?, expires_at_ms?,
+    /// consumed_at_ms?, node_id?, kernel_instance_id?}`. Defaults: issued now, expiring
+    /// 300 s later, on the fixture node and instance, bound to what the ledger has;
+    /// `grant_id` `grt_` + 64 hex of byte `index + 1`.
+    pub(crate) fn seed_grants(&mut self, fixture: &Value) -> Result<(), String> {
+        let now = swarm_kernel_core::traits::Clock::wall(&*self.clock).0;
+        let mut seeded = Vec::new();
+        for (i, g) in list(fixture, "grants").iter().enumerate() {
+            let grant_id = match g.get("grant_id").and_then(Value::as_str) {
+                Some(t) => GrantId::parse(t).ok_or("fixture grant_id")?,
+                None => GrantId::from_bytes(
+                    [u8::try_from(i.saturating_add(1)).map_err(|_| "too many grants")?; 32],
+                ),
+            };
+            let kind = GrantKind::parse(text(g, "kind")?).ok_or("fixture grant kind")?;
+            let request_digest = match (g.get("request"), g.get("request_digest")) {
+                (Some(r), None) => {
+                    let method = text(r, "method")?;
+                    let params = field(r, "params")?
+                        .as_object()
+                        .ok_or("fixture grant request params")?;
+                    Some(
+                        swarm_kernel_proto::canonical::request_digest_bytes(method, params)
+                            .map_err(|e| format!("fixture grant request: {e:?}"))?,
+                    )
+                }
+                (None, Some(d)) => {
+                    let hex = d
+                        .as_str()
+                        .and_then(|t| t.strip_prefix("sha256:"))
+                        .ok_or("fixture request_digest")?;
+                    let id =
+                        GrantId::parse(&format!("grt_{hex}")).ok_or("fixture request_digest")?;
+                    Some(*id.as_bytes())
+                }
+                (None, None) => None,
+                (Some(_), Some(_)) => return Err("fixture grant: request or request_digest".into()),
+            };
+            let facts_digest = (kind == GrantKind::Operation).then(|| match g.get("request") {
+                Some(r) => {
+                    self.facts_digest(r["method"].as_str().unwrap_or_default(), &r["params"])
+                }
+                None => self.facts_digest(g["method"].as_str().unwrap_or_default(), &Value::Null),
+            });
+            let issued = g.get("issued_at_ms").and_then(Value::as_u64).unwrap_or(now);
+            seeded.push(Grant {
+                grant_id,
+                principal: operator(&self.principals, text(g, "operator")?)?,
+                node: match g.get("node_id").and_then(Value::as_str) {
+                    Some(n) => parse(n)?,
+                    None => self.node,
+                },
+                instance: match g.get("kernel_instance_id").and_then(Value::as_str) {
+                    Some(n) => parse(n)?,
+                    None => parse(INSTANCE)?,
+                },
+                kind,
+                method: text(g, "method")?.to_owned(),
+                swarm: g
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(parse)
+                    .transpose()?,
+                operation_id: g
+                    .get("operation_id")
+                    .and_then(Value::as_str)
+                    .map(parse)
+                    .transpose()?,
+                request_digest,
+                facts_digest,
+                issued_at: WallMs(issued),
+                expires_at: WallMs(
+                    g.get("expires_at_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(issued.saturating_add(300_000)),
+                ),
+                consumed_at: g.get("consumed_at_ms").and_then(Value::as_u64).map(WallMs),
+            });
+        }
+        for g in seeded {
+            self.service.store_mut().seed_grant(&g)?;
+        }
+        Ok(())
+    }
+
+    /// Approves `method` with `params` for the operator `label` now, as `operator approve`
+    /// does.
+    pub fn approve(&mut self, label: &str, method: &str, params: &Value) -> Result<(), String> {
+        let nth = self.service.store().all_grants()?.len();
+        // A restart gives the kernel another instance ID.
+        let instance = self.service.config().kernel_instance;
+        let instance = instance.ok_or("no kernel instance")?.to_string();
+        let grant = json!({"kernel_instance_id": instance, "grant_id": format!("grt_{:0>64x}", nth.saturating_add(0xA00)),
+            "operator": label, "kind": "operation", "method": method,
+            "swarm_id": params.get("swarm_id"), "operation_id": params.get("operation_id").or_else(|| params.get("consumer_operation_id")),
+            "request": {"method": method, "params": params}});
+        self.seed_grants(&json!({"grants": [grant]}))
+    }
+
+    /// Stores the `intents` of `fixture` now, as an operation of the kernel would.
+    pub fn seed_intents(&mut self, fixture: &Value) -> Result<(), String> {
+        crate::vectors_lifecycle::seed(self, fixture)
+    }
+
+    /// What the grant of a request is bound to in the ledger now (SPEC §12.4), as
+    /// `operator approve` stores it.
+    pub fn facts_digest(&self, method: &str, params: &Value) -> [u8; 32] {
+        facts_digest(&self.service, method, params)
     }
 
     pub fn principal_ref(&self, label: &str) -> Result<PrincipalRef, String> {
@@ -751,6 +987,224 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
     }
 }
 
+/// `(Swarm, driver)` to the number of the attachment.
+type Attached = BTreeMap<(SwarmId, DriverId), u64>;
+
+/// Attaches every driver of a fixture to its Swarms, on a connection of its own.
+fn attach_drivers<S: FixtureStore>(
+    service: &mut Service<S>,
+    principals: &mut BTreeMap<String, Caller>,
+    op: &str,
+) -> Result<Attached, String> {
+    let mut out = Attached::new();
+    let drivers = principals.values_mut().filter(|c| c.driver_id().is_some());
+    for (n, c) in drivers.enumerate() {
+        let n = u64::try_from(n).map_err(|e| e.to_string())?;
+        *c = c.clone().on(ConnectionId(n.saturating_add(1_000_000)));
+        let driver = c.driver_id().ok_or("fixture driver")?;
+        for swarm in c.scopes.clone() {
+            let params = json!({"swarm_id": swarm.to_string(), "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": op});
+            let params = params.as_object().cloned().ok_or("params")?;
+            let method = Method::DriverAttach;
+            let params =
+                envelope::parse_params_as(c.role(), method, params).map_err(|e| e.to_string())?;
+            let r = service.handle(c, method, params).result;
+            let r = r.map_err(|e| format!("fixture attach: {e}"))?;
+            let r = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+            out.insert((swarm, driver), uint(&r, "driver_epoch")?);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores the `messages` of `fixture` with their `deliveries`.
+fn seed_messages<S: FixtureStore>(
+    store: &mut S,
+    fixture: &Value,
+    principals: &BTreeMap<String, Caller>,
+    session_driver: &BTreeMap<String, DriverId>,
+    epochs: &Attached,
+) -> Result<(), String> {
+    let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
+        .iter()
+        .map(|d| Ok((message_id(field(d, "message_id")?)?, d)))
+        .collect::<Result<_, String>>()?;
+    let any_driver = principals.values().find_map(Caller::driver_id);
+    // Local admission order is the `deliveries` array order (REPORT.md); messages
+    // without a fixture delivery follow, in their own order.
+    let delivery_rank: BTreeMap<MessageId, usize> = list(fixture, "deliveries")
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Ok((message_id(field(d, "message_id")?)?, i)))
+        .collect::<Result<_, String>>()?;
+    let mut messages: Vec<(usize, &Value)> = Vec::new();
+    for m in list(fixture, "messages") {
+        let id = message_id(field(m, "message_id")?)?;
+        messages.push((delivery_rank.get(&id).copied().unwrap_or(usize::MAX), m));
+    }
+    messages.sort_by_key(|(rank, _)| *rank); // stable: ties keep message order
+    for (_, m) in messages {
+        let id = message_id(field(m, "message_id")?)?;
+        let from = text(m, "from_member_id")?;
+        let attested_by = session_driver
+            .get(from)
+            .copied()
+            .or(any_driver)
+            .ok_or("fixture: no driver to attest messages")?;
+        let mut content = json!({
+            "thread_id": field(m, "thread_id")?,
+            "summary": field(m, "summary")?,
+            "body": field(m, "body")?,
+            "sender_auth": "driver",
+            "attested_by": attested_by.to_string(),
+        });
+        if let Some(obj) = content.as_object_mut() {
+            for k in ["thread_title", "reply_to", "tag"] {
+                if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                    obj.insert(k.into(), v.clone());
+                }
+            }
+        }
+        let admitted_at = WallMs(uint(m, "admitted_at_utc_ms")?);
+        // A message without a fixture delivery is delivered (terminal, so it
+        // occupies no queue capacity).
+        let record = match deliveries.get(&id) {
+            Some(d) => {
+                let open = d
+                    .get("lease_open")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let holder = match d.get("lease_holder").and_then(Value::as_str) {
+                    Some(label) => Some(
+                        principals
+                            .get(label)
+                            .ok_or(format!("fixture: unknown lease_holder {label}"))?,
+                    ),
+                    // An open lease has a holder: the first driver when none is named.
+                    None if open => principals.values().find(|c| c.driver_id().is_some()),
+                    None => None,
+                };
+                let holder = match holder {
+                    Some(c) => {
+                        let driver = c.driver_id().ok_or("lease_holder is not a driver")?;
+                        // With one driver, `attach_epoch` equals `driver_epoch`.
+                        let given = |k: &str| d.get(k).and_then(Value::as_u64);
+                        let now = epochs.get(&(id.swarm, driver)).copied();
+                        let driver_epoch = given("driver_epoch").or(now).unwrap_or(1);
+                        Some(DriverRef {
+                            driver,
+                            idempotent_deliver: c.idempotent_deliver,
+                            driver_epoch,
+                            attach_epoch: given("attach_epoch").unwrap_or(driver_epoch),
+                        })
+                    }
+                    None => None,
+                };
+                let state = DeliveryState::parse(text(d, "state")?).ok_or("fixture state")?;
+                DeliveryRecord {
+                    delivery_id: parse(text(d, "delivery_id")?)?,
+                    message_id: id,
+                    sender: parse(from)?,
+                    recipient: parse(text(m, "to_member_id")?)?,
+                    status: DeliveryStatus::new(
+                        state,
+                        d.get("outcome_unknown")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                    withdrawn: false,
+                    exposed: d
+                        .get("exposed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(state == DeliveryState::Consumed)
+                        || d.get("lease_epoch")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|e| e > 0),
+                    lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
+                    lease_open: open,
+                    lease_holder: holder,
+                    admission_order: 0, // assigned by seed_message
+                    expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
+                    hold: hold(d)?,
+                    domain: fixture_domain(
+                        fixture,
+                        d,
+                        id.swarm,
+                        text(m, "to_member_id")?,
+                        holder.map(|h| h.driver),
+                    )?,
+                }
+            }
+            None => {
+                let recipient = text(m, "to_member_id")?;
+                let domain = fixture_domain(fixture, &json!({}), id.swarm, recipient, any_driver)?;
+                DeliveryRecord {
+                    delivery_id: DeliveryId::from_u128(
+                        u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
+                    ),
+                    message_id: id,
+                    sender: parse(from)?,
+                    recipient: parse(recipient)?,
+                    status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                    withdrawn: false,
+                    exposed: true,
+                    lease_epoch: 1,
+                    // An open lease has a holder and a domain.
+                    lease_open: any_driver.is_some() && domain.domain.is_some(),
+                    lease_holder: any_driver.map(|driver| DriverRef {
+                        driver,
+                        idempotent_deliver: false,
+                        driver_epoch: epochs.get(&(id.swarm, driver)).copied().unwrap_or(1),
+                        attach_epoch: epochs.get(&(id.swarm, driver)).copied().unwrap_or(1),
+                    }),
+                    admission_order: 0, // assigned by seed_message
+                    expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
+                    hold: None,
+                    domain,
+                }
+            }
+        };
+        let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
+        store.seed_message(record, admitted_at, bytes)?;
+    }
+    if deliveries.len() > list(fixture, "messages").len() {
+        return Err("fixture: a delivery has no message".into());
+    }
+    Ok(())
+}
+
+/// Stores every fixture driver that names no operator: in a real ledger only a stored driver
+/// ever attaches, and a start compares the two (SPEC §15.11). It belongs to the fixture
+/// operator with its Swarms, otherwise to one of its own.
+fn store_callers<S: FixtureStore>(
+    store: &mut S,
+    principals: &BTreeMap<String, Caller>,
+) -> Result<(), String> {
+    const NOBODY: OperatorId = OperatorId::from_u128(0x5afe);
+    let operators = || {
+        principals.values().filter_map(|c| match c.principal {
+            PrincipalRef::Operator(op) => Some((op, &c.scopes)),
+            _ => None,
+        })
+    };
+    for driver in principals.values().filter(|c| c.driver_id().is_some()) {
+        let stored = PrincipalStore::principal(store, &driver.principal);
+        // A damaged row stays as the test left it.
+        if !matches!(stored, Ok(None)) {
+            continue;
+        }
+        let of = operators().find(|(_, scopes)| driver.scopes.is_subset(scopes));
+        let operator = of.map_or(NOBODY, |(op, _)| op);
+        ensure_operator(store, operator, 0)?;
+        let id = driver.principal;
+        let hash = sha_placeholder(&id);
+        PrincipalStore::create_principal(store, id, Some(operator), hash, WallMs(0))
+            .map_err(|e| format!("fixture driver: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Writes the store row of a fixture operator unless it has one.
 fn ensure_operator<S: FixtureStore>(store: &mut S, op: OperatorId, now: u64) -> Result<(), String> {
     let id = PrincipalRef::Operator(op);
@@ -764,107 +1218,104 @@ fn ensure_operator<S: FixtureStore>(store: &mut S, op: OperatorId, now: u64) -> 
     Ok(())
 }
 
-/// Seeds `fixture.passphrases` (operator labels that have a passphrase) and
-/// `fixture.grants` (SPEC §12.4 rows, any of them unusable on purpose):
-/// `{grant_id?, operator, kind, method, swarm_id?, operation_id?, request?:
-/// {method, params} | request_digest?, issued_at_ms?, expires_at_ms?,
-/// consumed_at_ms?, node_id?, kernel_instance_id?}`. Defaults: issued now, expiring
-/// 300 s later, on the fixture node and instance; `grant_id` `grt_` + 64 hex of byte
-/// `index + 1`. Every label (in `passphrases` and each grant's `operator`) must name
-/// a fixture principal of kind `operator`, which is stored already.
-fn seed_operator_fixtures<S: FixtureStore>(
+/// The operator principal `label` of the fixture, which is stored already.
+fn operator(principals: &BTreeMap<String, Caller>, label: &str) -> Result<OperatorId, String> {
+    match principals.get(label).map(|c| c.principal) {
+        Some(PrincipalRef::Operator(op)) => Ok(op),
+        _ => Err(format!("fixture: `{label}` is not an operator principal")),
+    }
+}
+
+/// Seeds `fixture.passphrases`: labels of operators that have a passphrase.
+fn seed_passphrases<S: FixtureStore>(
     store: &mut S,
     fixture: &Value,
     principals: &BTreeMap<String, Caller>,
-    config: &Config,
     now: u64,
 ) -> Result<(), String> {
-    let operator = |label: &str| -> Result<OperatorId, String> {
-        match principals.get(label).map(|c| c.principal) {
-            Some(PrincipalRef::Operator(op)) => Ok(op),
-            _ => Err(format!("fixture: `{label}` is not an operator principal")),
-        }
-    };
-    for label in fixture
-        .get("passphrases")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let op = operator(label.as_str().ok_or("fixture passphrases: labels")?)?;
-        store.seed_passphrase(&PassphraseRecord {
-            principal: op,
-            // Never verified by the service: only its presence gates.
-            phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture".into(),
-            recovery_phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery".into(),
-            format: swarm_kernel_core::operator::PASSPHRASE_FORMAT,
-            set_at: WallMs(now),
-            changed_at: WallMs(now),
-        })?;
-    }
-    for (i, g) in list(fixture, "grants").iter().enumerate() {
-        let grant_id = match g.get("grant_id").and_then(Value::as_str) {
-            Some(t) => GrantId::parse(t).ok_or("fixture grant_id")?,
-            None => GrantId::from_bytes(
-                [u8::try_from(i.saturating_add(1)).map_err(|_| "too many grants")?; 32],
-            ),
-        };
-        let kind = GrantKind::parse(text(g, "kind")?).ok_or("fixture grant kind")?;
-        let request_digest = match (g.get("request"), g.get("request_digest")) {
-            (Some(r), None) => {
-                let method = text(r, "method")?;
-                let params = field(r, "params")?
-                    .as_object()
-                    .ok_or("fixture grant request params")?;
-                Some(
-                    swarm_kernel_proto::canonical::request_digest_bytes(method, params)
-                        .map_err(|e| format!("fixture grant request: {e:?}"))?,
-                )
-            }
-            (None, Some(d)) => {
-                let hex = d
-                    .as_str()
-                    .and_then(|t| t.strip_prefix("sha256:"))
-                    .ok_or("fixture request_digest")?;
-                let id = GrantId::parse(&format!("grt_{hex}")).ok_or("fixture request_digest")?;
-                Some(*id.as_bytes())
-            }
-            (None, None) => None,
-            (Some(_), Some(_)) => return Err("fixture grant: request or request_digest".into()),
-        };
-        let issued = g.get("issued_at_ms").and_then(Value::as_u64).unwrap_or(now);
-        store.seed_grant(&Grant {
-            grant_id,
-            principal: operator(text(g, "operator")?)?,
-            node: match g.get("node_id").and_then(Value::as_str) {
-                Some(n) => parse(n)?,
-                None => config.node_id,
-            },
-            instance: match g.get("kernel_instance_id").and_then(Value::as_str) {
-                Some(n) => parse(n)?,
-                None => parse(INSTANCE)?,
-            },
-            kind,
-            method: text(g, "method")?.to_owned(),
-            swarm: g
-                .get("swarm_id")
-                .and_then(Value::as_str)
-                .map(parse)
-                .transpose()?,
-            operation_id: g
-                .get("operation_id")
-                .and_then(Value::as_str)
-                .map(parse)
-                .transpose()?,
-            request_digest,
-            issued_at: WallMs(issued),
-            expires_at: WallMs(
-                g.get("expires_at_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(issued.saturating_add(300_000)),
-            ),
-            consumed_at: g.get("consumed_at_ms").and_then(Value::as_u64).map(WallMs),
-        })?;
+    for label in list(fixture, "passphrases") {
+        let label = label.as_str().ok_or("fixture passphrases: labels")?;
+        store.seed_passphrase(&passphrase_of(operator(principals, label)?, WallMs(now)))?;
     }
     Ok(())
+}
+
+/// A stored passphrase that no secret matches; the service only looks whether there is one.
+fn passphrase_of(principal: OperatorId, at: WallMs) -> PassphraseRecord {
+    PassphraseRecord {
+        principal,
+        phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture".into(),
+        recovery_phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery".into(),
+        format: swarm_kernel_core::operator::PASSPHRASE_FORMAT,
+        set_at: at,
+        changed_at: at,
+    }
+}
+
+/// The approval of `operator` in a test that acts without a prompt: what comparing the right
+/// passphrase gives. A live operator without a passphrase gets one first, because nobody can
+/// approve anything without it. For any other one it is an approval that every act refuses.
+pub fn approval<S: FixtureStore>(store: &mut S, operator: &OperatorId) -> Verified {
+    let live = matches!(
+        store.live_principal(&PrincipalRef::Operator(*operator)),
+        Ok(Some(_))
+    );
+    if live && matches!(store.has_passphrase(operator), Ok(false)) {
+        let record = passphrase_of(*operator, WallMs(0));
+        // When that fails, the act is refused, and the test sees it.
+        store.seed_passphrase(&record).ok();
+    }
+    let hash = store.passphrase(operator).ok().flatten().map(|r| r.phc);
+    Verified {
+        operator: *operator,
+        secret: Secret::Passphrase,
+        hash: StoredHash(hash.unwrap_or_default()),
+    }
+}
+
+/// [`OperatorStore::accept_sessions`] with the [`approval`] of `operator`.
+pub fn accept_sessions<S: FixtureStore>(
+    store: &mut S,
+    operator: &OperatorId,
+    epoch: u64,
+    swarm: &SwarmId,
+    seen: &[SeenSession],
+    at: WallMs,
+) -> Result<Acceptance, StoreError> {
+    let by = approval(store, operator);
+    store.accept_sessions(operator, epoch, by, swarm, seen, at)
+}
+
+/// [`Service::offline_downgrade`] with the [`approval`] of its operator.
+pub fn offline_downgrade<S: FixtureStore>(
+    service: &mut Service<S>,
+    request: &OfflineRequest,
+    epoch: u64,
+) -> Result<HandbackRecordOutput, KernelError> {
+    let by = approval(service.store_mut(), &request.operator);
+    service.offline_downgrade(request, epoch, by)
+}
+
+/// [`Service::adopt`] with the [`approval`] of its operator.
+pub fn adopt<S: FixtureStore>(
+    service: &mut Service<S>,
+    shown: &AdoptView,
+) -> Result<AdoptRecord, KernelError> {
+    let by = approval(service.store_mut(), &shown.operator);
+    service.adopt(shown, by)
+}
+
+/// [`Harness::facts_digest`]. `operator approve` refuses a request that it cannot read or
+/// that is about nothing; for these it is the digest of no facts. A method that nobody
+/// knows gets one that fits nothing.
+fn facts_digest<S: FixtureStore>(service: &Service<S>, method: &str, params: &Value) -> [u8; 32] {
+    let Some(method) = Method::parse(method) else {
+        return [0; 32];
+    };
+    let facts = params
+        .as_object()
+        .and_then(|p| envelope::parse_params(method, p.clone()).ok())
+        .and_then(|p| service.approval_facts(&p).ok().flatten())
+        .unwrap_or_default();
+    facts.digest(method).unwrap_or_default()
 }

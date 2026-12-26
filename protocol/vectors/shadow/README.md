@@ -1,4 +1,4 @@
-# Shadow conformance vectors — runner conventions (protocol 0.2, SPEC §13)
+# Shadow conformance vectors — runner conventions (SPEC §13, served in 0.3 sessions until H1-7)
 
 These vectors are the kernel contract for `vectors/shadow/` (P2-3). They are written
 before the Rust adapter and stay deferred until the adapter executes them; the runner
@@ -48,7 +48,7 @@ drain stage.
 ## Clock
 
 A vector may carry `input.requires` to document the feature it exercises (for example
-`p2-7` for the feed/status evaluators and the new `shadow.stages` filters). Once that
+`p2-7` for the feed/status evaluators and the new `paseo.shadow.stages` filters). Once that
 feature is in the adapter executes the vector; the field is informational, not a skip.
 
 A step may carry `at_utc_ms` (integer, UTC ms). The adapter sets the kernel wall clock to
@@ -81,7 +81,7 @@ identity. A later step that needs the previous page uses `use_cursor_from: "<ste
 ## Cases
 
 `input.cases` are connection-level cases for the adapter: each may carry `role`, `version`
-(0.1/0.2), `auth_result`, `method`, `expected` (`authenticated`, `error_code`,
+(0.1 to 0.3), `auth_result`, `method`, `expected` (`authenticated`, `error_code`,
 `close_connection`, `result_fields_only`, …). `expected.all_cases_match` means every case
 must match its own expectation. `all_error_code` applies to every case without a local one.
 A verified `auth_result` and the observer's `operator` link are schema-checked separately.
@@ -95,12 +95,12 @@ Do not silently skip a case.
 
 A case with `observation`/`observations` submits the listed observation(s) in one call.
 Its `expected` may carry `status` (one item), `statuses` (one per item), `reason`,
-`classification`/`code`/`missing`/`missing_contains` (checked in `shadow.stages`), and for a
+`classification`/`code`/`missing`/`missing_contains` (checked in `paseo.shadow.stages`), and for a
 step, `stage_classification_any`/`stage_missing_contains_any` (find the stage by the
 observation id and accept any listed class; if incomplete, accept any listed missing name),
 `stage_code_any` (the classification code is one of the listed values),
 `stage_missing_contains` (the incomplete missing list contains every listed name),
-`stage_count`/`stage_attempts`/`stage_observation_ids` (the filtered `shadow.stages`
+`stage_count`/`stage_attempts`/`stage_observation_ids` (the filtered `paseo.shadow.stages`
 result has exactly that many rows and only those attempts/observation ids),
 `after_ms` (advance the wall clock to that UTC ms and tick the service before checking
 `missing`), and `closes_attempt`. A case with `method` but no observation is a
@@ -111,12 +111,12 @@ connection-level case.
 `input.steps` carry `name`, `caller` (a fixture principal label), `method`, `params`, and
 optionally `at_utc_ms`. `expected.step_expectations` is positional (index matches the
 step): `result` (the exact result after identity/cursor/version binding) or `error_code`.
-A result must satisfy `schema/shadow.json`. Steps run in order; a failed step stops the
+A result must satisfy `schema/ext-paseo.json`. Steps run in order; a failed step stops the
 vector.
 
-`shadow.report.rows` is the **full** §13.8 table (the 32 possible
+`paseo.shadow.report.rows` is the **full** §13.8 table (the 32 possible
 `(operation, stage)` pairs) in the kernel's order; every pair appears, with `no_evidence`
-and zero counts where nothing was classified (Lead ruling `818ccb7`). `shadow.stages` is a
+and zero counts where nothing was classified (Lead ruling `818ccb7`). `paseo.shadow.stages` is a
 **row subset**: each listed row is matched by `(window_id, observation_id)` and must match
 exactly after identity binding; unlisted returned rows are left to the Rust tests. The
 window record, gaps and truncation flags are exact.
@@ -151,5 +151,5 @@ expected differences (including `manual_approval_pending`), distinct-ordinal cap
 with `ordinal_duplicates`, whole-call `invalid_params` for unknown data members, and the
 full 32-row report table. The vectors now carry `recorded_only` counts, `ordinal_duplicates`
 and the full table; the unknown-member and `manual_approval_pending` cases are included.
-The schema is the current `shadow.json`; if a field is missing, the vector is invalid, not
+The schema is the current `ext-paseo.json`; if a field is missing, the vector is invalid, not
 a pass.

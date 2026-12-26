@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -28,6 +31,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -83,7 +89,7 @@
         }
       ],
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -97,21 +103,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -124,7 +130,7 @@
       {
         "name": "submit_ordinal_two_before_one",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -208,7 +214,7 @@
       {
         "name": "submit_late_submit_after_terminal",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -275,7 +281,7 @@
       {
         "name": "submit_cross_run_earlier_observed_at",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -319,7 +325,7 @@
       {
         "name": "stages_show_capture_provenance",
         "caller": "operator",
-        "method": "shadow.stages",
+        "method": "paseo.shadow.stages",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",

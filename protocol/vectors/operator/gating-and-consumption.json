@@ -2,14 +2,14 @@
   "id": "operator-gating-and-consumption",
   "spec_section": "12.4",
   "applies_to": "kernel",
-  "description": "SPEC \u00a712.4 \u2014 a passphrase operator needs a grant on a never-switched native Swarm; 0.2 gets bare forbidden; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
+  "description": "SPEC §12.4 — a passphrase operator needs a grant on a never-switched native Swarm; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
   "input": {
     "fixture": {
       "clock": {
         "now_utc_ms": 1700000000000
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -29,21 +29,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -64,6 +64,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver": {
@@ -139,18 +142,6 @@
         }
       },
       {
-        "name": "low",
-        "version": "0.2",
-        "caller": "operator",
-        "method": "delivery.resolve",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-          "action": "abandon",
-          "operation_id": "res-0"
-        }
-      },
-      {
         "name": "with",
         "caller": "operator",
         "method": "delivery.resolve",
@@ -188,11 +179,6 @@
         "name": "without",
         "error_code": "forbidden",
         "error_reason": "approval_required"
-      },
-      {
-        "name": "low",
-        "error_code": "forbidden",
-        "error_data_absent": true
       },
       {
         "name": "with",

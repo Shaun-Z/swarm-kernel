@@ -60,6 +60,10 @@ pub struct Secret {
 pub trait Terminal {
     /// Shows text on the terminal (never on stdout).
     fn show(&mut self, text: &str) -> Result<(), TerminalError>;
+    /// How many columns a row has, or `None` when the terminal does not say.
+    fn columns(&self) -> Option<u16> {
+        None
+    }
     /// Prompts and reads one line without echo.
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError>;
 }
@@ -164,13 +168,22 @@ impl Drop for Restore<'_> {
 }
 
 #[cfg(unix)]
+fn write_text(mut file: &std::fs::File, text: &str) -> Result<(), TerminalError> {
+    use std::io::Write;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|_| TerminalError::Io)
+}
+
+#[cfg(unix)]
 impl Terminal for Tty {
     fn show(&mut self, text: &str) -> Result<(), TerminalError> {
-        use std::io::Write;
-        self.file
-            .write_all(text.as_bytes())
-            .and_then(|()| self.file.flush())
-            .map_err(|_| TerminalError::Io)
+        write_text(&self.file, text)
+    }
+
+    fn columns(&self) -> Option<u16> {
+        let size = rustix::termios::tcgetwinsize(&self.file).ok()?;
+        (size.ws_col > 0).then_some(size.ws_col)
     }
 
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
@@ -178,7 +191,6 @@ impl Terminal for Tty {
             LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr,
         };
         use std::io::Read;
-        self.show(prompt)?;
         let saved = tcgetattr(&self.file).map_err(|_| TerminalError::Io)?;
         let mut raw = saved.clone();
         // No echo; bytes one at a time; Ctrl-C and Ctrl-D arrive as input, so the
@@ -192,6 +204,9 @@ impl Terminal for Tty {
             saved,
         };
         tcsetattr(&self.file, OptionalActions::Flush, &raw).map_err(|_| TerminalError::Io)?;
+        // Only now the prompt: what is typed in answer to it, by a person or a
+        // program, is neither echoed nor thrown away by the change of mode.
+        write_text(&self.file, prompt)?;
         let mut file = &self.file;
         let result = read_line(|| {
             let mut b = Zeroizing::new([0u8; 1]);
@@ -248,6 +263,10 @@ impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> OnDemand<T, F> {
 impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> Terminal for OnDemand<T, F> {
     fn show(&mut self, text: &str) -> Result<(), TerminalError> {
         self.get()?.show(text)
+    }
+
+    fn columns(&self) -> Option<u16> {
+        self.term.as_ref()?.columns()
     }
 
     fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
@@ -313,5 +332,94 @@ mod tests {
         let s = feed(&exact).unwrap();
         assert!(!s.too_long);
         assert_eq!(s.bytes.len(), MAX_SECRET);
+    }
+
+    /// The two ends of a new pseudo-terminal: the side of the person typing, and
+    /// the path of the side the kernel reads.
+    #[cfg(unix)]
+    fn pty() -> (std::fs::File, std::path::PathBuf) {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::os::unix::ffi::OsStringExt;
+        let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&person).unwrap();
+        unlockpt(&person).unwrap();
+        let name = ptsname(&person, Vec::new()).unwrap().into_bytes();
+        (
+            std::fs::File::from(person),
+            std::ffi::OsString::from_vec(name).into(),
+        )
+    }
+
+    /// Opens the kernel's side; `write` false makes every prompt fail.
+    #[cfg(unix)]
+    fn kernel_side(path: &std::path::Path, write: bool) -> std::fs::File {
+        use rustix::fs::{Mode, OFlags};
+        let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
+        let fd = rustix::fs::open(path, access | OFlags::NOCTTY, Mode::empty()).unwrap();
+        std::fs::File::from(fd)
+    }
+
+    #[cfg(unix)]
+    fn local_modes(file: &std::fs::File) -> rustix::termios::LocalModes {
+        rustix::termios::tcgetattr(file).unwrap().local_modes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_echo_is_off_before_the_prompt_is_shown() {
+        use rustix::termios::{Action, LocalModes, tcflow};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let (mut person, path) = pty();
+        let kernel = kernel_side(&path, true);
+        let watch = kernel_side(&path, true);
+        let before = local_modes(&watch);
+        assert!(before.contains(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG));
+
+        // While the output is stopped no prompt gets out, so the echo can only go
+        // off here if that comes first.
+        tcflow(&watch, Action::OOff).unwrap();
+        let reader = std::thread::spawn(move || Tty { file: kernel }.secret("Passphrase: "));
+        let limit = Instant::now() + Duration::from_secs(20);
+        let mut off = false;
+        while !off && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(2));
+            off = !local_modes(&watch).contains(LocalModes::ECHO);
+        }
+        tcflow(&watch, Action::OOn).unwrap();
+        assert!(off, "the prompt was written while the echo was still on");
+
+        // Answer in the moment the prompt arrives, as a program would.
+        let mut seen = Vec::new();
+        let mut buffer = [0u8; 64];
+        while !seen.ends_with(b"Passphrase: ") {
+            let n = person.read(&mut buffer).unwrap();
+            seen.extend_from_slice(&buffer[..n]);
+        }
+        person.write_all(b"hunter2\n").unwrap();
+        let secret = reader.join().unwrap().unwrap();
+        assert_eq!(&*secret.bytes, b"hunter2");
+        while !seen.ends_with(b"\n") {
+            let n = person.read(&mut buffer).unwrap();
+            seen.extend_from_slice(&buffer[..n]);
+        }
+        assert_eq!(
+            String::from_utf8(seen).unwrap().replace('\r', ""),
+            "Passphrase: \n"
+        );
+        assert_eq!(local_modes(&watch), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_that_cannot_be_shown_leaves_the_terminal_as_it_was() {
+        let (_person, path) = pty();
+        let watch = kernel_side(&path, true);
+        let before = local_modes(&watch);
+        let mut tty = Tty {
+            file: kernel_side(&path, false),
+        };
+        assert_eq!(tty.secret("Passphrase: ").unwrap_err(), TerminalError::Io);
+        assert_eq!(local_modes(&watch), before);
     }
 }

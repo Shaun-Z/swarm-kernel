@@ -16,18 +16,29 @@
 //! - `intents`, in issue order: `{intent_id, kind, member_id?, generation?, origin,
 //!   replay_key, state = "pending", lease_epoch = 0, outcome_unknown = false,
 //!   launch_digest?, prompt_digest?, expected_session?: {session_id, epoch},
-//!   issued_at_ms, expires_at_ms = issued + 15 min, driver_epoch?, idempotent?,
-//!   exempt = false}`.
+//!   binding? (an `archive`: by default the handle of its session),
+//!   issued_at_ms, expires_at_ms = issued + 15 min, project_ref?, driver_epoch?, idempotent?,
+//!   exempt = false}`. A lease (`driver_epoch`) is recorded as issued to the driver
+//!   principal labelled `leased_by`, by default the first fixture driver with the
+//!   `lifecycle` capability (else the first driver), at `attach_epoch` (default:
+//!   `driver_epoch`, as for one 0.3 driver; SPEC §15.4).
+//! - `launches`: `{member_id, generation = 0, launch_digest, prompt_digest,
+//!   binding_kind}`, the approved launch of a member generation (SPEC §14.8, §15.8),
+//!   each stored in a transaction of its own after the others. The kind has no
+//!   default.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use swarm_kernel_core::asked::AskedBy;
 use swarm_kernel_core::authority::AuthMethod;
-use swarm_kernel_core::ids::SwarmId;
+use swarm_kernel_core::binding::{EffectDomain, intent_may_have_run};
+use swarm_kernel_core::ext_paseo::plan::IntentPart;
+use swarm_kernel_core::ids::{BindingKind, DriverId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{
-    INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
-    LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS, Proposal,
-    ProposalState, SessionPin, SpawnReason, TerminationReason,
+    ApprovedLaunch, INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState,
+    IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS,
+    Proposal, ProposalState, SessionPin, SpawnReason, TerminationReason,
 };
 use swarm_kernel_core::traits::WallMs;
 use swarm_kernel_proto::text::Digest;
@@ -36,6 +47,7 @@ use swarm_kernel_proto::wire::GrantWire;
 use crate::backend::FixtureStore;
 use crate::harness::{Harness, parse};
 use crate::vectors::R;
+use crate::vectors_authority::fixture_drivers;
 
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
@@ -66,6 +78,23 @@ fn grants_json(v: &Value) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("lifecycle fixture grants: {e}"))?;
     let value = serde_json::to_value(&grants).map_err(|e| e.to_string())?;
     swarm_kernel_proto::canonical::to_vec(&value).map_err(|e| e.to_string())
+}
+
+/// Without `pool` a member has none.
+fn pool_of(v: &Value) -> Result<Option<PoolId>, String> {
+    let pool = v.get("pool").map(|_| text(v, "pool")).transpose()?;
+    if v.get("provider").is_some() {
+        return Err("`provider` is `pool` now".into());
+    }
+    pool.map(parse).transpose()
+}
+
+/// `binding_kind`, or `paseo` when the fixture names none.
+fn kind_of(v: &Value) -> Result<BindingKind, String> {
+    match v.get("binding_kind").and_then(Value::as_str) {
+        Some(k) => BindingKind::parse(k).map_err(|e| format!("binding_kind: {e}")),
+        None => parse("paseo"),
+    }
 }
 
 fn swarm_of(v: &Value, default: SwarmId) -> Result<SwarmId, String> {
@@ -103,6 +132,34 @@ fn ensure<S: FixtureStore>(
 }
 
 /// Seeds `fixture.lineage`, `fixture.proposals` and `fixture.intents`.
+/// The driver principal an intent lease of the fixture was issued to.
+fn lease_principal(fixture: &Value, intent: &Value) -> Result<Option<DriverId>, String> {
+    let principals = fixture.get("principals").and_then(Value::as_object);
+    let id_of = |p: &Value| -> Result<Option<DriverId>, String> {
+        p.get("id").and_then(Value::as_str).map(parse).transpose()
+    };
+    if let Some(label) = intent.get("leased_by").and_then(Value::as_str) {
+        let p = principals
+            .and_then(|m| m.get(label))
+            .ok_or(format!("fixture: unknown leased_by {label}"))?;
+        return id_of(p);
+    }
+    let drivers: Vec<&Value> = principals
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter(|p| p.get("kind").and_then(Value::as_str) == Some("driver"))
+        .collect();
+    let lifecycle = drivers.iter().find(|p| {
+        p.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.iter().any(|x| x == "lifecycle"))
+    });
+    match lifecycle.or(drivers.first()) {
+        Some(p) => id_of(p),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     let now = fixture
         .get("clock")
@@ -114,6 +171,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     let node = h.node;
     let default = h.swarm;
     let store = h.service.store_mut();
+    // A fixture does not say who asked for a member: any of its drivers.
+    let every_driver: AskedBy = Some(fixture_drivers(fixture)?.into_iter().collect());
     for m in items(fixture, "lineage") {
         let swarm = swarm_of(m, default)?;
         ensure(&mut writes, store, swarm, now)?;
@@ -128,7 +187,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             member_id: parse(text(m, "member_id")?)?,
             generation: opt_u64(m, "generation").unwrap_or(1),
             parent: parse(text(m, "parent_member_id")?)?,
-            provider: parse(text(m, "provider")?)?,
+            pool: pool_of(m)?,
             // `"grants": null` is a member on the default rules (an imported Role
             // without grants); an absent key stays the explicit empty list.
             grants_json: if m.get("grants").is_some_and(Value::is_null) {
@@ -158,6 +217,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             terminated_by: (state == LineageState::Terminated).then(|| "fixture".to_owned()),
         };
         let w = writes.get_mut(&swarm).ok_or("lineage write")?;
+        w.asked
+            .insert(member.member_id.clone(), every_driver.clone());
         w.lineage.push(member);
     }
     for p in items(fixture, "proposals") {
@@ -184,7 +245,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             swarm,
             parent: parse(text(p, "parent_member_id")?)?,
             member_id: parse(text(p, "member_id")?)?,
-            provider: parse(text(p, "provider")?)?,
+            pool: pool_of(p)?,
+            binding_kind: kind_of(p)?,
             grants_json: grants_json(p)?,
             depth: opt_u64(p, "depth")
                 .unwrap_or(1)
@@ -210,6 +272,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .and_then(Value::as_str)
                 .and_then(AuthMethod::parse),
             decision_grant: None,
+            asked_by: every_driver.clone(),
         };
         proposal.proposal_digest = swarm_kernel_proto::lifecycle::proposal_digest(swarm, &proposal)
             .ok_or("proposal digest")?;
@@ -222,6 +285,9 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     for i in items(fixture, "intents") {
         let swarm = swarm_of(i, default)?;
         ensure(&mut writes, store, swarm, now)?;
+        if let Some(member) = i.get("member_id").and_then(Value::as_str) {
+            store.seed_used(&swarm, &parse(member)?)?;
+        }
         let next = {
             let existing = store.all_intents(&swarm)?;
             let base = existing.iter().map(|x| x.seq).max().unwrap_or(0);
@@ -245,9 +311,54 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             }),
             _ => None,
         };
+        // As in the kernel, an `archive` names the native handle of its session.
+        let binding = match (i.get("binding"), &expected_session) {
+            (Some(b), _) if !b.is_null() => Some(serde_json::to_vec(b).map_err(|e| e.to_string())?),
+            (_, Some(pin)) if i.get("kind").and_then(Value::as_str) == Some("archive") => {
+                let session = store.session(&pin.session_id).map_err(|e| e.to_string())?;
+                Some(match session {
+                    Some(s) => s.binding,
+                    None => br#"{"kind":"paseo","handle":"fixture-agent-gone"}"#.to_vec(),
+                })
+            }
+            _ => None,
+        };
         let state = match i.get("state").and_then(Value::as_str) {
             Some(s) => IntentState::parse(s).ok_or("intent state")?,
             None => IntentState::Pending,
+        };
+        let principal = lease_principal(fixture, i)?;
+        // `binding_kind` (default `paseo`) and the effect-domain pin (SPEC §15.8):
+        // `pin: {driver_id?, kind?}` or `null`; by default an intent that may have run,
+        // and every `cleanup`, is pinned to its lease principal and kind, as the kernel
+        // pins it.
+        let binding_kind = kind_of(i)?;
+        let outcome_unknown = i
+            .get("outcome_unknown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pin = match i.get("pin") {
+            Some(Value::Null) => None,
+            Some(p) => Some(EffectDomain {
+                principal: match p.get("driver_id").and_then(Value::as_str) {
+                    Some(d) => parse(d)?,
+                    None => principal.ok_or("pin: no driver to pin to")?,
+                },
+                kind: match p.get("kind").and_then(Value::as_str) {
+                    Some(k) => BindingKind::parse(k).map_err(|e| format!("pin kind: {e}"))?,
+                    None => binding_kind.clone(),
+                },
+            }),
+            None => principal
+                .filter(|_| {
+                    intent_may_have_run(state, outcome_unknown)
+                        || outcome_unknown
+                        || i.get("kind").and_then(Value::as_str) == Some("cleanup")
+                })
+                .map(|principal| EffectDomain {
+                    principal,
+                    kind: binding_kind.clone(),
+                }),
         };
         let intent = Intent {
             intent_id: parse(text(i, "intent_id")?)?,
@@ -262,15 +373,16 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             generation: opt_u64(i, "generation"),
             origin: IntentOrigin::parse(text(i, "origin")?).ok_or("intent origin")?,
             expected_session,
-            binding: i
-                .get("binding")
-                .filter(|b| !b.is_null())
-                .map(|b| serde_json::to_vec(b).map_err(|e| e.to_string()))
-                .transpose()?,
+            binding,
             launch,
             placement: None,
-            project_ref: None,
-            publication_digest: opt_digest(i, "publication_digest")?,
+            ext: IntentPart {
+                project_ref: i
+                    .get("project_ref")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                publication_digest: opt_digest(i, "publication_digest")?,
+            },
             depends_on: i
                 .get("depends_on")
                 .and_then(Value::as_array)
@@ -290,13 +402,21 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .get("outcome_unknown")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            lease: opt_u64(i, "driver_epoch").map(|driver_epoch| IntentLease {
-                driver_epoch,
-                idempotent: i
-                    .get("idempotent")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            }),
+            lease: match opt_u64(i, "driver_epoch") {
+                None => None,
+                // An `attach_epoch` is at least 1; `driver_epoch` is 0 before any attach.
+                Some(driver_epoch) => Some(IntentLease {
+                    driver_epoch,
+                    idempotent: i
+                        .get("idempotent")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    principal: principal.ok_or("lease: no driver that leased it")?,
+                    attach_epoch: opt_u64(i, "attach_epoch").unwrap_or(driver_epoch).max(1),
+                }),
+            },
+            binding_kind: binding_kind.clone(),
+            pin,
             issued_at: WallMs(issued),
             expires_at: WallMs(
                 opt_u64(i, "expires_at_ms").unwrap_or(issued.saturating_add(INTENT_TTL_MS)),
@@ -323,6 +443,31 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             }
             None => {}
         }
+        let (ended, rest) = std::mem::take(&mut w.lineage)
+            .into_iter()
+            .partition(|m| m.state == LineageState::Terminated);
+        w.lineage = rest;
+        store.seed_ended_lineage(ended)?;
+        store.commit_lifecycle(w).map_err(|e| e.to_string())?;
+    }
+    for l in items(fixture, "launches") {
+        let swarm = swarm_of(l, default)?;
+        let record = store
+            .authority(&swarm)
+            .map_err(|e| e.to_string())?
+            .ok_or("launch fixture: Swarm without an authority record")?;
+        let mut w = LifecycleWrite::new(swarm, WallMs(now), record.lineage_revision);
+        w.launch = Some(ApprovedLaunch {
+            swarm,
+            member_id: parse(text(l, "member_id")?)?,
+            generation: opt_u64(l, "generation").unwrap_or(0),
+            launch: LaunchDigests {
+                launch: digest(l, "launch_digest")?,
+                prompt: digest(l, "prompt_digest")?,
+            },
+            binding_kind: BindingKind::parse(text(l, "binding_kind")?)
+                .map_err(|e| format!("launch binding_kind: {e}"))?,
+        });
         store.commit_lifecycle(w).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -334,12 +479,14 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
 ///   terminated_reason?}}` against the member's latest generation; `{"absent": true}`
 ///   for a member with no record;
 /// - `intents_of: {member_id: [{kind, state?, reason?, origin?, lease_epoch?,
-///   outcome_unknown?}]}`: every intent of the member in issue order;
+///   outcome_unknown?, binding_kind?, pin?: {driver_id, kind} | null}]}`: every intent
+///   of the member in issue order;
 /// - `intent_counts: {state: n}` over the harness Swarm;
 /// - `proposals_by_member: {member_id: [state, …]}` in creation order;
 /// - `spawn_history: n` automatic admissions recorded for the harness Swarm;
-/// - `approved_launch: {member_id: {generation, launch_digest, prompt_digest}}`
-///   (generation 0 for configured members; `null` for none).
+/// - `approved_launch: {member_id: {generation, launch_digest, prompt_digest,
+///   binding_kind?}}` (generation 0 for configured members; `null` for none; the kind
+///   is compared when named).
 pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::Expect<'_>) -> R {
     use crate::vectors::check;
     let store = h.service.store();
@@ -405,6 +552,11 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                         "origin": i.origin.as_str(),
                         "lease_epoch": i.lease_epoch,
                         "outcome_unknown": i.outcome_unknown,
+                        "binding_kind": i.binding_kind.as_str(),
+                        "pin": i.pin.as_ref().map(|p| serde_json::json!({
+                            "driver_id": p.principal.to_string(),
+                            "kind": p.kind.as_str(),
+                        })),
                     })
                 })
                 .collect();
@@ -445,7 +597,8 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
             check(&format!("proposals of {id}"), got, w)?;
         }
     }
-    // `approved_launch: {member_id: {generation, launch_digest, prompt_digest} | null}`.
+    // `approved_launch: {member_id: {generation, launch_digest, prompt_digest,
+    // binding_kind?} | null}`; the kind is compared when the vector names it.
     if let Some(want) = e.get("approved_launch").and_then(Value::as_object) {
         for (id, w) in want {
             let generation = w.get("generation").and_then(Value::as_u64).unwrap_or(0);
@@ -453,11 +606,17 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                 .approved_launch(&swarm, &parse(id)?, generation)
                 .map_err(|e| e.to_string())?
                 .map(|l| {
-                    serde_json::json!({
+                    let mut got = serde_json::json!({
                         "generation": generation,
-                        "launch_digest": Digest::sha256(&l.launch).as_str(),
-                        "prompt_digest": Digest::sha256(&l.prompt).as_str(),
-                    })
+                        "launch_digest": Digest::sha256(&l.launch.launch).as_str(),
+                        "prompt_digest": Digest::sha256(&l.launch.prompt).as_str(),
+                    });
+                    if w.get("binding_kind").is_some()
+                        && let Some(o) = got.as_object_mut()
+                    {
+                        o.insert("binding_kind".into(), l.binding_kind.as_str().into());
+                    }
+                    got
                 });
             let want = (!w.is_null()).then(|| w.clone());
             check(&format!("approved launch of {id}"), got, want)?;

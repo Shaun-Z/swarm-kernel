@@ -203,15 +203,26 @@ impl AvailabilityRecord {
 
     /// What the types cannot say. A store refuses a row that breaks it as corrupt.
     pub fn is_consistent(&self) -> bool {
-        let waits = self.wait_end.is_some();
+        let ends = self.wait_end.is_some();
         self.epoch > 0
-            && (!waits || self.state == OutageState::Unavailable && self.retry_after_ms.is_some())
-            && (self.probe.is_none() || self.state == OutageState::Probing)
+            && match self.state {
+                // A wait that was asked for has an end, and no other has one.
+                OutageState::Unavailable => {
+                    ends == self.retry_after_ms.is_some() && self.probe.is_none()
+                }
+                OutageState::Probing => !ends,
+            }
     }
 }
 
 /// How long a held message may wait at least: 24 hours from its admission.
 pub const HOLD_MS: u64 = 86_400_000;
+
+/// The longest `expiry_minutes` of a policy: 7 days.
+pub const EXPIRY_MAX_MINUTES: u32 = 10_080;
+
+/// No deadline and no hard end is later than this after the admission.
+pub const EXPIRY_MAX_MS: u64 = 604_800_000;
 
 /// What holding a message has fixed. A message that was never held has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +375,26 @@ mod tests {
         assert!(!open.wait_over(WallMs(u64::MAX)));
         for r in [&timed, &now, &open] {
             assert!(r.is_consistent(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_without_its_end_and_a_probe_with_one_are_not_consistent() {
+        let timed = record(None, report(Some(500), 1_000, "a"));
+        let open = record(None, report(None, 1_000, "a"));
+        let now = record(None, report(Some(0), 1_000, "a"));
+        let probe = Some(DeliveryId::from_u128(9));
+        for (r, end, probe) in [
+            // Nobody would ever try this member again.
+            (&timed, None, None),
+            (&open, timed.wait_end, None),
+            (&now, timed.wait_end, None),
+            (&timed, timed.wait_end, probe),
+            (&open, None, probe),
+        ] {
+            let mut r = r.clone();
+            (r.wait_end, r.probe) = (end, probe);
+            assert!(!r.is_consistent(), "{r:?}");
         }
     }
 

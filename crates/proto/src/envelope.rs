@@ -14,25 +14,28 @@ use swarm_kernel_core::lineage::SpawnReason;
 
 use crate::authority;
 use crate::availability;
-use crate::handback;
-use crate::handshake::{ClientRole, Version};
+use crate::credential;
+use crate::ext_paseo::{ExtMethod, ExtParams};
+use crate::handshake::ClientRole;
+use crate::inbox;
 use crate::lifecycle;
-use crate::shadow;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
 use crate::wire::{self, Limits};
 
 pub type Object = Map<String, Value>;
 
-/// The 0.1 methods, the 0.2 shadow methods (SPEC §13) and the 0.3 authority
-/// methods implemented so far (SPEC §14.2).
+/// Every method of the protocol: those of the kernel, and in one variant those of the
+/// migration extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
+    /// A method of the migration extension (SPEC §15.12).
+    Extension(ExtMethod),
     Hello,
     Auth,
     PolicyCommit,
     PolicyGet,
-    SwarmRegister,
+    SwarmCreate,
     SessionBind,
     MessageSend,
     MessageGet,
@@ -43,15 +46,6 @@ pub enum Method {
     DriverOccupancy,
     DriverAvailability,
     DeliveryResolve,
-    ShadowWindowOpen,
-    ShadowWindowClose,
-    ShadowWindowDiscard,
-    ShadowSubmit,
-    ShadowGap,
-    ShadowReport,
-    ShadowWindows,
-    ShadowStages,
-    SwarmModeGet,
     SwarmList,
     OperationLookup,
     DriverAttach,
@@ -67,25 +61,25 @@ pub enum Method {
     IntentList,
     MemberReset,
     MemberRelease,
-    PlacementChange,
-    SwarmModeBegin,
-    SwarmModeSettle,
-    SwarmModeCommit,
-    SwarmModeAbort,
-    SwarmHandbackGet,
-    SwarmHandbackConsume,
     CapabilityCheck,
     SwarmStatus,
-    SwarmModeManifest,
+    DriverDetach,
+    SessionEnd,
+    SessionOpen,
+    SessionCredentialIssue,
+    SessionCredentialRevoke,
+    SessionInfo,
+    MessageAck,
+    MessageInbox,
 }
 
 impl Method {
-    pub const ALL: [Method; 49] = [
+    const CORE: [Method; 40] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
         Method::PolicyGet,
-        Method::SwarmRegister,
+        Method::SwarmCreate,
         Method::SessionBind,
         Method::MessageSend,
         Method::MessageGet,
@@ -96,15 +90,6 @@ impl Method {
         Method::DriverOccupancy,
         Method::DriverAvailability,
         Method::DeliveryResolve,
-        Method::ShadowWindowOpen,
-        Method::ShadowWindowClose,
-        Method::ShadowWindowDiscard,
-        Method::ShadowSubmit,
-        Method::ShadowGap,
-        Method::ShadowReport,
-        Method::ShadowWindows,
-        Method::ShadowStages,
-        Method::SwarmModeGet,
         Method::SwarmList,
         Method::OperationLookup,
         Method::DriverAttach,
@@ -120,25 +105,39 @@ impl Method {
         Method::IntentList,
         Method::MemberReset,
         Method::MemberRelease,
-        Method::PlacementChange,
-        Method::SwarmModeBegin,
-        Method::SwarmModeSettle,
-        Method::SwarmModeCommit,
-        Method::SwarmModeAbort,
-        Method::SwarmHandbackGet,
-        Method::SwarmHandbackConsume,
         Method::CapabilityCheck,
         Method::SwarmStatus,
-        Method::SwarmModeManifest,
+        Method::DriverDetach,
+        Method::SessionEnd,
+        Method::SessionOpen,
+        Method::SessionCredentialIssue,
+        Method::SessionCredentialRevoke,
+        Method::SessionInfo,
+        Method::MessageAck,
+        Method::MessageInbox,
     ];
+
+    /// Every method, those of the extension last.
+    pub const ALL: [Method; 58] = {
+        let mut all = [Method::Hello; 58];
+        let (core, mut slots) = all.split_at_mut(Self::CORE.len());
+        core.copy_from_slice(&Self::CORE);
+        let mut left: &[ExtMethod] = &ExtMethod::ALL;
+        while let ([m, more @ ..], [slot, rest @ ..]) = (left, slots) {
+            *slot = Method::Extension(*m);
+            (left, slots) = (more, rest);
+        }
+        all
+    };
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Method::Extension(m) => m.as_str(),
             Method::Hello => "hello",
             Method::Auth => "auth",
             Method::PolicyCommit => "policy.commit",
             Method::PolicyGet => "policy.get",
-            Method::SwarmRegister => "swarm.register",
+            Method::SwarmCreate => "swarm.create",
             Method::SessionBind => "session.bind",
             Method::MessageSend => "message.send",
             Method::MessageGet => "message.get",
@@ -149,15 +148,6 @@ impl Method {
             Method::DriverOccupancy => "driver.occupancy",
             Method::DriverAvailability => "driver.availability",
             Method::DeliveryResolve => "delivery.resolve",
-            Method::ShadowWindowOpen => "shadow.window.open",
-            Method::ShadowWindowClose => "shadow.window.close",
-            Method::ShadowWindowDiscard => "shadow.window.discard",
-            Method::ShadowSubmit => "shadow.submit",
-            Method::ShadowGap => "shadow.gap",
-            Method::ShadowReport => "shadow.report",
-            Method::ShadowWindows => "shadow.windows",
-            Method::ShadowStages => "shadow.stages",
-            Method::SwarmModeGet => "swarm.mode.get",
             Method::SwarmList => "swarm.list",
             Method::OperationLookup => "operation.lookup",
             Method::DriverAttach => "driver.attach",
@@ -173,66 +163,29 @@ impl Method {
             Method::IntentList => "intent.list",
             Method::MemberReset => "member.reset",
             Method::MemberRelease => "member.release",
-            Method::PlacementChange => "placement.change",
-            Method::SwarmModeBegin => "swarm.mode.begin",
-            Method::SwarmModeSettle => "swarm.mode.settle",
-            Method::SwarmModeCommit => "swarm.mode.commit",
-            Method::SwarmModeAbort => "swarm.mode.abort",
-            Method::SwarmHandbackGet => "swarm.handback.get",
-            Method::SwarmHandbackConsume => "swarm.handback.consume",
+            Method::DriverDetach => "driver.detach",
+            Method::SessionEnd => "session.end",
+            Method::SessionOpen => "session.open",
+            Method::SessionCredentialIssue => "session.credential.issue",
+            Method::SessionCredentialRevoke => "session.credential.revoke",
+            Method::SessionInfo => "session.info",
+            Method::MessageAck => "message.ack",
+            Method::MessageInbox => "message.inbox",
             Method::CapabilityCheck => "capability.check",
-            Method::SwarmModeManifest => "swarm.mode.manifest",
             Method::SwarmStatus => "swarm.status",
         }
     }
 
-    /// The first protocol version that defines the method. In a session negotiated
-    /// at an earlier version it is an unknown method (SPEC §13.1).
-    pub const fn since(self) -> Version {
-        match self {
-            Method::ShadowWindowOpen
-            | Method::ShadowWindowClose
-            | Method::ShadowWindowDiscard
-            | Method::ShadowSubmit
-            | Method::ShadowGap
-            | Method::ShadowReport
-            | Method::ShadowWindows
-            | Method::ShadowStages => Version::V0_2,
-            Method::SwarmModeGet
-            | Method::SwarmList
-            | Method::OperationLookup
-            | Method::DriverAttach
-            | Method::MemberSpawn
-            | Method::MemberApprove
-            | Method::MemberReject
-            | Method::MemberTerminate
-            | Method::LineageGet
-            | Method::MemberProposals
-            | Method::DriverIntents
-            | Method::DriverIntentReport
-            | Method::IntentResolve
-            | Method::IntentList
-            | Method::MemberReset
-            | Method::PlacementChange
-            | Method::SwarmModeBegin
-            | Method::SwarmModeSettle
-            | Method::SwarmModeCommit
-            | Method::SwarmModeAbort
-            | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume
-            | Method::CapabilityCheck
-            | Method::SwarmStatus
-            | Method::SwarmModeManifest
-            | Method::DriverAvailability
-            | Method::MemberRelease => Version::V0_3,
-            _ => Version::V0_1,
-        }
+    /// Whether the method belongs to the migration extension, which only a connection
+    /// that asked for it may use (SPEC §15.12).
+    pub const fn is_extension(self) -> bool {
+        matches!(self, Method::Extension(_))
     }
 
     /// Whether the method is answered from the shadow share of the request queue
     /// (SPEC §13.7): the observer methods.
-    pub const fn is_shadow_submission(self) -> bool {
-        matches!(self, Method::ShadowSubmit | Method::ShadowGap)
+    pub const fn is_submission(self) -> bool {
+        matches!(self, Method::Extension(m) if m.is_submission())
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -244,29 +197,32 @@ impl Method {
     pub fn allowed(self, role: ClientRole) -> bool {
         match self {
             Method::Hello | Method::Auth => false,
+            Method::Extension(m) => m.allowed(role),
             Method::PolicyCommit
             | Method::PolicyGet
-            | Method::SwarmRegister
+            | Method::SwarmCreate
             | Method::DeliveryResolve => role == ClientRole::Operator,
+            // A session's own calls: `message.json`, `credential.json` `x-methods`
+            // (SPEC §15.3). Everything else is `forbidden` for it.
+            Method::MessageSend | Method::CapabilityCheck => {
+                matches!(role, ClientRole::Driver | ClientRole::Session)
+            }
+            Method::SessionInfo | Method::MessageAck | Method::MessageInbox => {
+                role == ClientRole::Session
+            }
             Method::SessionBind
-            | Method::MessageSend
             | Method::DriverLease
             | Method::DriverReport
             | Method::DriverReconcile
             | Method::DriverOccupancy => role == ClientRole::Driver,
             Method::MessageGet | Method::MessageList => {
-                matches!(role, ClientRole::Operator | ClientRole::Driver)
+                matches!(
+                    role,
+                    ClientRole::Operator | ClientRole::Driver | ClientRole::Session
+                )
             }
-            Method::ShadowWindowOpen
-            | Method::ShadowWindowClose
-            | Method::ShadowWindowDiscard
-            | Method::ShadowReport
-            | Method::ShadowWindows
-            | Method::ShadowStages => role == ClientRole::Operator,
-            // An observer may call only these (SPEC §13.2).
-            Method::ShadowSubmit | Method::ShadowGap => role == ClientRole::Observer,
             // SPEC §14.2, `authority.json` `x-methods`; observers get none (§14.12).
-            Method::SwarmModeGet | Method::OperationLookup => {
+            Method::OperationLookup => {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
             }
             Method::SwarmList => role == ClientRole::Operator,
@@ -274,6 +230,14 @@ impl Method {
             // SPEC §14.15, `availability.json` `x-methods`.
             Method::DriverAvailability => role == ClientRole::Driver,
             Method::MemberRelease => role == ClientRole::Operator,
+            // SPEC §15.4, `driver.json` and `session.json` `x-methods`.
+            Method::DriverDetach => role == ClientRole::Driver,
+            Method::SessionEnd => matches!(role, ClientRole::Operator | ClientRole::Driver),
+            Method::SessionOpen => role == ClientRole::Operator,
+            // SPEC §15.3, `credential.json` `x-methods`.
+            Method::SessionCredentialIssue | Method::SessionCredentialRevoke => {
+                matches!(role, ClientRole::Operator | ClientRole::Driver)
+            }
             // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
             Method::MemberSpawn | Method::DriverIntents | Method::DriverIntentReport => {
                 role == ClientRole::Driver
@@ -281,18 +245,8 @@ impl Method {
             Method::MemberApprove
             | Method::MemberReject
             | Method::IntentResolve
-            | Method::MemberReset
-            | Method::PlacementChange => role == ClientRole::Operator,
-            // SPEC §14.9, `authority.json` `x-methods`.
-            Method::SwarmModeBegin
-            | Method::SwarmModeSettle
-            | Method::SwarmModeCommit
-            | Method::SwarmModeAbort
-            | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume
-            | Method::SwarmModeManifest => role == ClientRole::Operator,
+            | Method::MemberReset => role == ClientRole::Operator,
             // SPEC §14.11, `authority.json` `x-methods`.
-            Method::CapabilityCheck => role == ClientRole::Driver,
             Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
             Method::MemberTerminate
             | Method::LineageGet
@@ -308,6 +262,8 @@ pub enum EventName {
     MessageState,
     /// 0.3: `driver.intents` has work (SPEC §14.7).
     LifecycleAvailable,
+    /// 0.4: `message.inbox` may have more (SPEC §15.9).
+    InboxAvailable,
 }
 
 impl EventName {
@@ -316,6 +272,7 @@ impl EventName {
             EventName::DeliveryAvailable => "delivery.available",
             EventName::MessageState => "message.state",
             EventName::LifecycleAvailable => "lifecycle.available",
+            EventName::InboxAvailable => "inbox.available",
         }
     }
 
@@ -324,6 +281,7 @@ impl EventName {
             EventName::DeliveryAvailable,
             EventName::MessageState,
             EventName::LifecycleAvailable,
+            EventName::InboxAvailable,
         ]
         .into_iter()
         .find(|e| e.as_str() == text)
@@ -363,18 +321,11 @@ pub struct ErrorWire {
 }
 
 impl ErrorWire {
-    /// The wire form of a kernel error in a 0.1/0.2 session. `message` is the error's
-    /// `Display`, which never contains secrets or message content.
+    /// The wire form of a kernel error; a refusal carries `data: {"reason"}` (SPEC §14.1).
+    /// `message` is the error's `Display`, which never contains secrets or message content.
     pub fn from_error(error: &KernelError) -> Self {
-        Self::from_error_at(error, Version::V0_2)
-    }
-
-    /// The wire form of a kernel error in a session negotiated at `version`: a 0.3
-    /// refusal carries `data: {"reason"}`; lower sessions never receive `data` on
-    /// `forbidden`, `conflict` or `invalid_params` (SPEC §14.1).
-    pub fn from_error_at(error: &KernelError, version: Version) -> Self {
         let data = match error {
-            KernelError::Refused(reason) if version >= Version::V0_3 => {
+            KernelError::Refused(reason) => {
                 let mut data = Object::new();
                 data.insert("reason".into(), Value::from(reason.as_str()));
                 Some(data)
@@ -382,7 +333,7 @@ impl ErrorWire {
             KernelError::SpawnRefused {
                 reasons,
                 next_available_at,
-            } if version >= Version::V0_3 => {
+            } => {
                 let mut data = Object::new();
                 data.insert("reason".into(), Value::from(Reason::SpawnRefused.as_str()));
                 data.insert(
@@ -395,6 +346,23 @@ impl ErrorWire {
                         Value::from(at.0.min(MAX_SAFE_INTEGER)),
                     );
                 }
+                Some(data)
+            }
+            KernelError::SwarmExists { swarm } => {
+                let mut data = Object::new();
+                data.insert("reason".into(), Value::from(Reason::SwarmExists.as_str()));
+                data.insert("swarm_id".into(), Value::from(swarm.to_string()));
+                Some(data)
+            }
+            KernelError::OpenDeliveries { count, until } => {
+                let mut data = Object::new();
+                let number = |n: u64| Value::from(n.min(MAX_SAFE_INTEGER));
+                data.insert(
+                    "reason".into(),
+                    Value::from(Reason::OpenDeliveries.as_str()),
+                );
+                data.insert("count".into(), number(*count));
+                data.insert("expires_at_ms".into(), number(until.0));
                 Some(data)
             }
             KernelError::UnsupportedVersion { supported } => {
@@ -426,23 +394,16 @@ impl ErrorWire {
         }
     }
 
-    /// `data` is present exactly for `unsupported_version` and `busy`, with their shapes
-    /// (the root of `error.json`, sessions below 0.3).
+    /// `unsupported_version` and `busy` have `data` with their shapes. `forbidden`,
+    /// `conflict` and `invalid_params` may carry `{"reason"}` from their closed enum, and
+    /// `spawn_refused` its reasons (`error.json#/$defs/error_v0_3`). No other code has any.
     pub fn data_valid(&self) -> bool {
-        self.data_valid_at(Version::V0_2)
-    }
-
-    /// [`Self::data_valid`] for a session negotiated at `version`: from 0.3,
-    /// `forbidden`, `conflict` and `invalid_params` may also carry `{"reason"}` from
-    /// their closed enum, and `spawn_refused` its reasons
-    /// (`error.json#/$defs/error_v0_3`).
-    pub fn data_valid_at(&self, version: Version) -> bool {
         let data = self.data.as_ref();
         let reasoned = matches!(
             self.code.0,
             ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
         );
-        if version >= Version::V0_3 && reasoned {
+        if reasoned {
             return data.is_none_or(|d| {
                 d.get("reason")
                     .and_then(Value::as_str)
@@ -451,6 +412,25 @@ impl ErrorWire {
                         r.code() == self.code.0
                             && match r {
                                 Reason::SpawnRefused => spawn_refused_valid(d),
+                                // SPEC §15.5: the existing Swarm in `data.swarm_id`.
+                                Reason::SwarmExists => {
+                                    d.len() == 2
+                                        && d.get("swarm_id").and_then(Value::as_str).is_some_and(
+                                            |id| {
+                                                id.parse::<swarm_kernel_core::ids::SwarmId>()
+                                                    .is_ok()
+                                            },
+                                        )
+                                }
+                                // SPEC §14.9: how many, and when the last one ends.
+                                Reason::OpenDeliveries => {
+                                    d.len() == 3
+                                        && ["count", "expires_at_ms"].iter().all(|k| {
+                                            d.get(*k)
+                                                .and_then(Value::as_u64)
+                                                .is_some_and(|n| n <= MAX_SAFE_INTEGER)
+                                        })
+                                }
                                 _ => d.len() == 1,
                             }
                     })
@@ -472,9 +452,14 @@ impl ErrorWire {
             }),
             ErrorCode::Busy => data.is_some_and(|d| {
                 d.len() == 1
-                    && d.get("retry_after_ms")
+                    && (d
+                        .get("retry_after_ms")
                         .and_then(Value::as_u64)
                         .is_some_and(|v| v <= MAX_SAFE_INTEGER)
+                        // SPEC §15.11: `credential_limit` is the one `busy` with a
+                        // reason, and it has no `retry_after_ms`.
+                        || (d.get("reason").and_then(Value::as_str)
+                                == Some(Reason::CredentialLimit.as_str())))
             }),
             _ => data.is_none(),
         }
@@ -574,23 +559,17 @@ impl DecodeError {
     }
 }
 
-/// Decodes one frame payload into an envelope, with the error rules of 0.1/0.2.
+/// Decodes one frame payload.
 pub fn decode(payload: &[u8]) -> Result<Envelope, DecodeError> {
-    decode_at(payload, Version::V0_2)
-}
-
-/// Decodes one frame payload of a session negotiated at `version` (error `data`
-/// rules differ from 0.3, SPEC §14.1).
-pub fn decode_at(payload: &[u8], version: Version) -> Result<Envelope, DecodeError> {
     let no_id = |error| DecodeError { id: None, error };
     strict::check(payload).map_err(|e| no_id(protocol(strict_reason(e))))?;
     let mut map: Object =
         serde_json::from_slice(payload).map_err(|_| no_id(protocol("invalid JSON or UTF-8")))?;
     let id = request_id(map.get("id")).ok();
-    classify(&mut map, version).map_err(|error| DecodeError { id, error })
+    classify(&mut map).map_err(|error| DecodeError { id, error })
 }
 
-fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError> {
+fn classify(map: &mut Object) -> Result<Envelope, KernelError> {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable();
     match keys.as_slice() {
@@ -615,7 +594,7 @@ fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError>
                 .remove("error")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .ok_or(protocol("malformed error object"))?;
-            if !error.data_valid_at(version) {
+            if !error.data_valid() {
                 return Err(protocol("malformed error data"));
             }
             Ok(Envelope::Error { id, error })
@@ -636,13 +615,59 @@ fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError>
 /// Parses `params` (or a `result`) into a typed value. Failures are `invalid_params`
 /// with a fixed message, so client content is never echoed back.
 pub fn typed<T: DeserializeOwned>(object: Object) -> Result<T, KernelError> {
-    serde_json::from_value(Value::Object(object))
-        .map_err(|_| KernelError::InvalidParams("params do not match the method schema".into()))
+    typed_or(object, &mut None)
+}
+
+/// [`typed`], which leaves in `unknown` the field that the type does not have, when that is
+/// why it refuses. The error does not name it: a message on the wire holds nothing of the
+/// request.
+pub(crate) fn typed_or<T: DeserializeOwned>(
+    object: Object,
+    unknown: &mut Option<String>,
+) -> Result<T, KernelError> {
+    let value = Value::Object(object);
+    T::deserialize(&value).map_err(|e| {
+        *unknown = unknown_field(&value, &e.to_string());
+        KernelError::InvalidParams("params do not match the method schema".into())
+    })
+}
+
+/// The name in serde's message about a field that a type does not have. The name can hold any
+/// character, so it is looked for among those of `value`.
+fn unknown_field(value: &Value, message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    fn longest<'a>(value: &'a Value, rest: &str, found: &mut Option<&'a String>) {
+        match value {
+            Value::Object(o) => {
+                for (k, v) in o {
+                    let after = rest.strip_prefix(k.as_str());
+                    if after.is_some_and(|r| r.starts_with("`, "))
+                        && found.is_none_or(|f| f.len() < k.len())
+                    {
+                        *found = Some(k);
+                    }
+                    longest(v, rest, found);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| longest(v, rest, found)),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    longest(value, rest, &mut found);
+    found.cloned()
 }
 
 /// [`typed`] plus the list-size rules the schema states with min/max/unique items.
 pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, KernelError> {
-    let value: T = typed(object)?;
+    checked_or(object, &mut None)
+}
+
+pub(crate) fn checked_or<T: DeserializeOwned + Limits>(
+    object: Object,
+    unknown: &mut Option<String>,
+) -> Result<T, KernelError> {
+    let value: T = typed_or(object, unknown)?;
     if value.within_limits() {
         Ok(value)
     } else {
@@ -657,7 +682,9 @@ pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Params {
-    SwarmRegister(wire::SwarmRegisterParams),
+    /// Of a method of the migration extension (SPEC §15.12).
+    Extension(ExtParams),
+    SwarmCreate(Box<wire::SwarmCreateParams>),
     PolicyCommit(Box<wire::PolicyCommitParams>),
     PolicyGet(wire::PolicyGetParams),
     SessionBind(wire::SessionBindParams),
@@ -670,15 +697,6 @@ pub enum Params {
     DriverOccupancy(wire::DriverOccupancyParams),
     DriverAvailability(availability::DriverAvailabilityParams),
     DeliveryResolve(wire::DeliveryResolveParams),
-    ShadowWindowOpen(shadow::ShadowWindowOpenParams),
-    ShadowWindowClose(shadow::ShadowWindowCloseParams),
-    ShadowWindowDiscard(shadow::ShadowWindowDiscardParams),
-    ShadowSubmit(shadow::ShadowSubmitParams),
-    ShadowGap(shadow::ShadowGapParams),
-    ShadowReport(shadow::ShadowReportParams),
-    ShadowWindows(shadow::ShadowWindowsParams),
-    ShadowStages(shadow::ShadowStagesParams),
-    SwarmModeGet(authority::SwarmModeGetParams),
     SwarmList(authority::SwarmListParams),
     OperationLookup(authority::OperationLookupParams),
     DriverAttach(authority::DriverAttachParams),
@@ -694,15 +712,19 @@ pub enum Params {
     IntentList(lifecycle::IntentListParams),
     MemberReset(lifecycle::MemberResetParams),
     MemberRelease(availability::MemberReleaseParams),
-    PlacementChange(Box<lifecycle::PlacementChangeParams>),
-    SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
-    SwarmModeSettle(authority::SwarmModeSettleParams),
-    SwarmModeCommit(authority::SwarmModeCommitParams),
-    SwarmModeAbort(authority::SwarmModeAbortParams),
-    SwarmHandbackGet(handback::SwarmHandbackGetParams),
-    SwarmHandbackConsume(handback::SwarmHandbackConsumeParams),
+    DriverDetach(authority::DriverDetachParams),
+    SessionEnd(authority::SessionEndParams),
+    SessionOpen(Box<credential::SessionOpenParams>),
+    SessionCredentialIssue(Box<credential::SessionCredentialIssueParams>),
+    SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
+    SessionInfo(wire::Empty),
+    MessageAck(inbox::MessageAckParams),
+    MessageInbox(inbox::MessageInboxParams),
+    /// `message.send` from a session principal (SPEC §15.3).
+    SessionMessageSend(Box<credential::SessionMessageSendParams>),
+    /// `capability.check` from a session principal (SPEC §15.3).
+    SessionCapabilityCheck(credential::SessionCapabilityCheckParams),
     CapabilityCheck(authority::CapabilityCheckParams),
-    SwarmModeManifest(authority::SwarmModeManifestParams),
     SwarmStatus(authority::SwarmStatusParams),
 }
 
@@ -727,11 +749,6 @@ impl Params {
             Params::MessageGet(p) => Named::Swarm(p.message_id.swarm_id.0),
             Params::MessageList(p) => Named::Swarm(p.swarm_id.0),
             Params::DeliveryResolve(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindowOpen(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowReport(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindows(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowStages(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeGet(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAttach(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAvailability(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberSpawn(p) => Named::Swarm(p.swarm_id.0),
@@ -744,18 +761,16 @@ impl Params {
             Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
-            Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmHandbackConsume(p) => Named::Swarm(p.swarm_id.0),
+            Params::DriverDetach(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionEnd(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionOpen(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionCredentialIssue(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionCredentialRevoke(p) => Named::Swarm(p.swarm_id.0),
             Params::CapabilityCheck(p) => Named::Swarm(p.swarm_id.0),
-            Params::SwarmModeManifest(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmStatus(p) => Named::Swarm(p.swarm_id.0),
-            Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
-            Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
-            Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
-            Params::ShadowGap(p) => Named::Window(p.window_id.0),
-            Params::SwarmRegister(_)
+            Params::Extension(p) => p.named(),
+            // A pre-creation request: its Swarm does not exist yet (SPEC §15.5).
+            Params::SwarmCreate(_)
             | Params::DriverLease(_)
             | Params::DriverReport(_)
             | Params::DriverReconcile(_)
@@ -764,95 +779,98 @@ impl Params {
             | Params::OperationLookup(_)
             | Params::DriverIntentReport(_)
             | Params::IntentResolve(_)
-            // Name their Swarm through the transition.
-            | Params::SwarmModeSettle(_)
-            | Params::SwarmModeCommit(_)
-            | Params::SwarmModeAbort(_) => Named::None,
+            // Name no Swarm: it is the credential's (SPEC §15.3).
+            | Params::SessionInfo(_)
+            | Params::MessageAck(_)
+            | Params::MessageInbox(_)
+            | Params::SessionMessageSend(_)
+            | Params::SessionCapabilityCheck(_) => Named::None,
         }
     }
+}
 
-    /// The lowest protocol version whose schema admits these params: a field added
-    /// in a later version is not part of the method's schema in an earlier session
-    /// (`invalid_params`).
-    pub fn min_version(&self) -> Version {
-        match self {
-            Params::SwarmRegister(p) if p.registration.is_some() => Version::V0_3,
-            Params::SessionBind(p) if p.intent_id.is_some() => Version::V0_3,
-            Params::PolicyCommit(p) if p.has_plan_fields() => Version::V0_3,
-            Params::DriverReconcile(p) if p.intents.is_some() => Version::V0_3,
-            _ => Version::V0_1,
+/// [`parse_params`] for a caller of `role`: `message.send` and `capability.check` have
+/// their own params from a session principal, without `swarm_id`, `from` or `actor`,
+/// which all come from the credential (SPEC §15.3).
+pub fn parse_params_as(
+    role: ClientRole,
+    method: Method,
+    params: Object,
+) -> Result<Params, KernelError> {
+    Ok(match (role, method) {
+        (ClientRole::Session, Method::MessageSend) => {
+            Params::SessionMessageSend(Box::new(typed(params)?))
         }
-    }
+        (ClientRole::Session, Method::CapabilityCheck) => {
+            Params::SessionCapabilityCheck(typed_checked(params)?)
+        }
+        _ => return parse_params(method, params),
+    })
 }
 
 /// Parses the `params` of a post-authentication request: `invalid_params` when they
 /// do not match the method schema. `hello` and `auth` belong to [`crate::preauth`] and
 /// are a protocol error here.
 pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelError> {
+    parse_params_or(method, params, &mut None)
+}
+
+/// [`parse_params`] for whoever wrote the params: `unknown` gets the name of a field that the
+/// method does not have, when that is why they are refused. It is as long as it was written,
+/// with every character.
+pub fn parse_params_or(
+    method: Method,
+    params: Object,
+    unknown: &mut Option<String>,
+) -> Result<Params, KernelError> {
     Ok(match method {
         Method::Hello | Method::Auth => {
             return Err(protocol("handshake method after authentication"));
         }
-        Method::SwarmRegister => Params::SwarmRegister(typed(params)?),
-        Method::PolicyCommit => Params::PolicyCommit(Box::new(typed_checked(params)?)),
-        Method::PolicyGet => Params::PolicyGet(typed(params)?),
-        Method::SessionBind => Params::SessionBind(typed(params)?),
-        Method::MessageSend => Params::MessageSend(Box::new(typed(params)?)),
-        Method::MessageGet => Params::MessageGet(typed(params)?),
-        Method::MessageList => Params::MessageList(typed_checked(params)?),
-        Method::DriverLease => Params::DriverLease(typed_checked(params)?),
-        Method::DriverReport => Params::DriverReport(typed(params)?),
-        Method::DriverReconcile => Params::DriverReconcile(typed_checked(params)?),
-        Method::DriverOccupancy => Params::DriverOccupancy(typed_checked(params)?),
-        Method::DriverAvailability => Params::DriverAvailability(typed_checked(params)?),
-        Method::DeliveryResolve => Params::DeliveryResolve(typed_checked(params)?),
-        Method::ShadowWindowOpen => Params::ShadowWindowOpen(bounded(params)?),
-        Method::ShadowWindowClose => Params::ShadowWindowClose(bounded(params)?),
-        Method::ShadowWindowDiscard => Params::ShadowWindowDiscard(bounded(params)?),
-        Method::ShadowSubmit => Params::ShadowSubmit(typed(params)?),
-        Method::ShadowGap => Params::ShadowGap(bounded(params)?),
-        Method::ShadowReport => Params::ShadowReport(bounded(params)?),
-        Method::ShadowWindows => Params::ShadowWindows(bounded(params)?),
-        Method::ShadowStages => Params::ShadowStages(bounded(params)?),
-        Method::SwarmModeGet => Params::SwarmModeGet(typed(params)?),
-        Method::SwarmList => Params::SwarmList(typed_checked(params)?),
-        Method::OperationLookup => Params::OperationLookup(typed(params)?),
-        Method::DriverAttach => Params::DriverAttach(typed(params)?),
-        Method::MemberSpawn => Params::MemberSpawn(Box::new(typed_checked(params)?)),
-        Method::MemberApprove => Params::MemberApprove(typed(params)?),
-        Method::MemberReject => Params::MemberReject(typed(params)?),
-        Method::MemberTerminate => Params::MemberTerminate(typed_checked(params)?),
-        Method::LineageGet => Params::LineageGet(typed(params)?),
-        Method::MemberProposals => Params::MemberProposals(typed_checked(params)?),
-        Method::DriverIntents => Params::DriverIntents(typed_checked(params)?),
-        Method::DriverIntentReport => Params::DriverIntentReport(typed(params)?),
-        Method::IntentResolve => Params::IntentResolve(typed(params)?),
-        Method::IntentList => Params::IntentList(typed_checked(params)?),
-        Method::MemberReset => Params::MemberReset(typed(params)?),
-        Method::MemberRelease => Params::MemberRelease(typed(params)?),
-        Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
-        Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
-        Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
-        Method::SwarmModeCommit => Params::SwarmModeCommit(typed_checked(params)?),
-        Method::SwarmModeAbort => Params::SwarmModeAbort(typed(params)?),
-        Method::SwarmHandbackGet => Params::SwarmHandbackGet(typed(params)?),
-        Method::SwarmHandbackConsume => Params::SwarmHandbackConsume(typed(params)?),
-        Method::CapabilityCheck => Params::CapabilityCheck(typed(params)?),
-        Method::SwarmModeManifest => Params::SwarmModeManifest(typed(params)?),
-        Method::SwarmStatus => Params::SwarmStatus(typed(params)?),
+        Method::Extension(m) => Params::Extension(ExtParams::parse(m, params, unknown)?),
+        Method::SwarmCreate => Params::SwarmCreate(Box::new(checked_or(params, unknown)?)),
+        Method::PolicyCommit => Params::PolicyCommit(Box::new(checked_or(params, unknown)?)),
+        Method::PolicyGet => Params::PolicyGet(typed_or(params, unknown)?),
+        Method::SessionBind => Params::SessionBind(typed_or(params, unknown)?),
+        Method::MessageSend => Params::MessageSend(Box::new(typed_or(params, unknown)?)),
+        Method::MessageGet => Params::MessageGet(typed_or(params, unknown)?),
+        Method::MessageList => Params::MessageList(checked_or(params, unknown)?),
+        Method::DriverLease => Params::DriverLease(checked_or(params, unknown)?),
+        Method::DriverReport => Params::DriverReport(typed_or(params, unknown)?),
+        Method::DriverReconcile => Params::DriverReconcile(checked_or(params, unknown)?),
+        Method::DriverOccupancy => Params::DriverOccupancy(checked_or(params, unknown)?),
+        Method::DriverAvailability => Params::DriverAvailability(checked_or(params, unknown)?),
+        Method::DeliveryResolve => Params::DeliveryResolve(checked_or(params, unknown)?),
+        Method::SwarmList => Params::SwarmList(checked_or(params, unknown)?),
+        Method::OperationLookup => Params::OperationLookup(typed_or(params, unknown)?),
+        Method::DriverAttach => Params::DriverAttach(typed_or(params, unknown)?),
+        Method::MemberSpawn => Params::MemberSpawn(Box::new(checked_or(params, unknown)?)),
+        Method::MemberApprove => Params::MemberApprove(typed_or(params, unknown)?),
+        Method::MemberReject => Params::MemberReject(typed_or(params, unknown)?),
+        Method::MemberTerminate => Params::MemberTerminate(checked_or(params, unknown)?),
+        Method::LineageGet => Params::LineageGet(typed_or(params, unknown)?),
+        Method::MemberProposals => Params::MemberProposals(checked_or(params, unknown)?),
+        Method::DriverIntents => Params::DriverIntents(checked_or(params, unknown)?),
+        Method::DriverIntentReport => Params::DriverIntentReport(typed_or(params, unknown)?),
+        Method::IntentResolve => Params::IntentResolve(typed_or(params, unknown)?),
+        Method::IntentList => Params::IntentList(checked_or(params, unknown)?),
+        Method::MemberReset => Params::MemberReset(typed_or(params, unknown)?),
+        Method::MemberRelease => Params::MemberRelease(typed_or(params, unknown)?),
+        Method::DriverDetach => Params::DriverDetach(typed_or(params, unknown)?),
+        Method::SessionEnd => Params::SessionEnd(typed_or(params, unknown)?),
+        Method::SessionOpen => Params::SessionOpen(Box::new(checked_or(params, unknown)?)),
+        Method::SessionCredentialIssue => {
+            Params::SessionCredentialIssue(Box::new(checked_or(params, unknown)?))
+        }
+        Method::SessionCredentialRevoke => {
+            Params::SessionCredentialRevoke(checked_or(params, unknown)?)
+        }
+        Method::SessionInfo => Params::SessionInfo(typed_or(params, unknown)?),
+        Method::MessageAck => Params::MessageAck(checked_or(params, unknown)?),
+        Method::MessageInbox => Params::MessageInbox(checked_or(params, unknown)?),
+        Method::CapabilityCheck => Params::CapabilityCheck(typed_or(params, unknown)?),
+        Method::SwarmStatus => Params::SwarmStatus(typed_or(params, unknown)?),
     })
-}
-
-/// [`typed`] plus the shadow schema's list and range rules.
-fn bounded<T: DeserializeOwned + shadow::Bounded>(object: Object) -> Result<T, KernelError> {
-    let value: T = typed(object)?;
-    if value.within_limits() {
-        Ok(value)
-    } else {
-        Err(KernelError::InvalidParams(
-            "params are outside the schema limits".into(),
-        ))
-    }
 }
 
 fn to_object<T: Serialize>(value: &T) -> Result<Object, KernelError> {
@@ -886,21 +904,11 @@ pub fn encode_response<T: Serialize>(id: u64, result: &T) -> Result<Vec<u8>, Ker
 }
 
 pub fn encode_error(id: u64, error: &KernelError) -> Result<Vec<u8>, KernelError> {
-    encode_error_at(id, error, Version::V0_2)
-}
-
-/// An error response in a session negotiated at `version` ([`ErrorWire::from_error_at`]).
-pub fn encode_error_at(
-    id: u64,
-    error: &KernelError,
-    version: Version,
-) -> Result<Vec<u8>, KernelError> {
     let mut map = Object::new();
     map.insert("id".into(), Value::from(id));
     map.insert(
         "error".into(),
-        serde_json::to_value(ErrorWire::from_error_at(error, version))
-            .map_err(|_| KernelError::Internal)?,
+        serde_json::to_value(ErrorWire::from_error(error)).map_err(|_| KernelError::Internal)?,
     );
     encode_value(&Value::Object(map))
 }
@@ -1023,39 +1031,27 @@ mod tests {
     }
 
     #[test]
-    fn reason_data_only_in_0_3_sessions() {
+    fn a_refusal_carries_its_reason() {
         let refused = KernelError::Refused(Reason::NotAttached);
-        let low = ErrorWire::from_error_at(&refused, Version::V0_2);
-        assert_eq!((low.code.0, low.data.as_ref()), (ErrorCode::Conflict, None));
-        let high = ErrorWire::from_error_at(&refused, Version::V0_3);
+        let wire = ErrorWire::from_error(&refused);
         assert_eq!(
-            high.data.as_ref().and_then(|d| d.get("reason")),
+            wire.data.as_ref().and_then(|d| d.get("reason")),
             Some(&Value::from("not_attached"))
         );
-        assert!(high.data_valid_at(Version::V0_3) && !high.data_valid_at(Version::V0_2));
-        let frame = encode_error_at(4, &refused, Version::V0_3).unwrap();
-        assert!(matches!(
-            decode_at(&frame, Version::V0_3),
-            Ok(Envelope::Error { id: 4, .. })
-        ));
-        assert_eq!(decode(&frame).unwrap_err().code(), ErrorCode::ProtocolError);
-        // A reason of another code, or outside the enum, is malformed even in 0.3.
+        assert!(wire.data_valid());
+        let frame = encode_error(4, &refused).unwrap();
+        assert!(matches!(decode(&frame), Ok(Envelope::Error { id: 4, .. })));
+        // A reason of another code, or outside the enum, is malformed.
         for bad in [
             br#"{"id":1,"error":{"code":"forbidden","message":"m","data":{"reason":"not_attached"}}}"#.as_slice(),
             br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"grant_missing"}}}"#,
             br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"not_attached","x":1}}}"#,
             br#"{"id":1,"error":{"code":"not_found","message":"m","data":{"reason":"not_attached"}}}"#,
         ] {
-            assert_eq!(decode_at(bad, Version::V0_3).unwrap_err().code(), ErrorCode::ProtocolError);
+            assert_eq!(decode(bad).unwrap_err().code(), ErrorCode::ProtocolError);
         }
-        // 0.3 errors from 0.1/0.2 rules may omit data.
-        assert!(
-            decode_at(
-                br#"{"id":1,"error":{"code":"forbidden","message":"m"}}"#,
-                Version::V0_3
-            )
-            .is_ok()
-        );
+        // Not every refusal has a reason.
+        assert!(decode(br#"{"id":1,"error":{"code":"forbidden","message":"m"}}"#).is_ok());
     }
 
     #[test]
@@ -1065,7 +1061,7 @@ mod tests {
             reasons: vec![SpawnReason::Count, SpawnReason::Rate],
             next_available_at: Some(WallMs(7)),
         };
-        let wire = ErrorWire::from_error_at(&refused, Version::V0_3);
+        let wire = ErrorWire::from_error(&refused);
         assert_eq!(wire.code.0, ErrorCode::Forbidden);
         assert_eq!(
             wire.data.clone().map(Value::Object),
@@ -1074,20 +1070,15 @@ mod tests {
                 "next_available_at_ms": 7})
             )
         );
-        assert!(wire.data_valid_at(Version::V0_3));
-        assert!(
-            ErrorWire::from_error_at(&refused, Version::V0_2)
-                .data
-                .is_none()
-        );
+        assert!(wire.data_valid());
         let valid = |data: Value| {
             let frame = serde_json::json!({"id": 1, "error": {"code": "forbidden", "message": "m",
                 "data": data}});
-            decode_at(frame.to_string().as_bytes(), Version::V0_3).is_ok()
+            decode(frame.to_string().as_bytes()).is_ok()
         };
         assert!(valid(
             serde_json::json!({"reason": "spawn_refused", "reasons": ["disabled", "count",
-                "depth", "provider", "rate"]})
+                "depth", "pool", "rate"]})
         ));
         for bad in [
             serde_json::json!({"reason": "spawn_refused"}),
@@ -1105,14 +1096,12 @@ mod tests {
     }
 
     #[test]
-    fn authority_methods_are_0_3_with_their_roles() {
+    fn authority_methods_have_their_roles() {
         for m in [
-            Method::SwarmModeGet,
             Method::SwarmList,
             Method::OperationLookup,
             Method::DriverAttach,
         ] {
-            assert_eq!(m.since(), Version::V0_3);
             assert_eq!(Method::parse(m.as_str()), Some(m));
             assert!(!m.allowed(ClientRole::Observer));
         }
@@ -1124,12 +1113,6 @@ mod tests {
             Method::DriverAttach.allowed(ClientRole::Driver)
                 && !Method::DriverAttach.allowed(ClientRole::Operator)
         );
-        let with_refs = parse_params(
-            Method::SwarmRegister,
-            serde_json::from_str(r#"{"locator":"l","team_id":"t","operation_id":"o","registration":{"project_ref":"p","workspace_ref":"w","team_title":"T"}}"#).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(with_refs.min_version(), Version::V0_3);
     }
 
     #[test]
@@ -1163,29 +1146,27 @@ mod tests {
                 && Method::MessageList.allowed(ClientRole::Driver)
         );
         for m in Method::ALL {
-            assert!(!m.allowed(ClientRole::Session), "{m:?}");
-            // An observer may call only the two shadow submissions (SPEC §13.2).
+            // Exactly the methods of a session principal served so far (SPEC §15.3).
             assert_eq!(
-                m.allowed(ClientRole::Observer),
-                m.is_shadow_submission(),
+                m.allowed(ClientRole::Session),
+                matches!(
+                    m,
+                    Method::MessageSend
+                        | Method::MessageGet
+                        | Method::MessageList
+                        | Method::CapabilityCheck
+                        | Method::SessionInfo
+                        | Method::MessageAck
+                        | Method::MessageInbox
+                ),
                 "{m:?}"
             );
-            if m.is_shadow_submission() {
+            // An observer may call only the two submissions (SPEC §13.2).
+            assert_eq!(m.allowed(ClientRole::Observer), m.is_submission(), "{m:?}");
+            if m.is_submission() {
                 assert!(!m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
             }
         }
-        for m in [
-            Method::ShadowWindowOpen,
-            Method::ShadowWindowClose,
-            Method::ShadowWindowDiscard,
-            Method::ShadowReport,
-            Method::ShadowWindows,
-            Method::ShadowStages,
-        ] {
-            assert!(m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
-            assert_eq!(m.since(), Version::V0_2);
-        }
-        assert_eq!(Method::PolicyCommit.since(), Version::V0_1);
         assert!(!Method::Hello.allowed(ClientRole::Operator));
     }
 }

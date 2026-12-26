@@ -3,20 +3,19 @@
 //! `message` and `intent`) and opens `draining_out`; the attached Driver drains
 //! manifest items only; commit waits for the drain until the deadline, then settles
 //! what remains (`switch_abandoned`) and writes the hand-back record;
-//! `swarm.handback.get` reads it and `swarm.handback.consume` consumes it once.
+//! `paseo.swarm.handback.get` reads it and `paseo.swarm.handback.consume` consumes it once.
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::{HandbackPart, SettlementKind};
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
+    use swarm_kernel_core::ext_paseo::switch::{HandbackPart, SettlementKind};
     use swarm_kernel_core::ids::DeliveryId;
-    use swarm_kernel_core::traits::AuthorityStore;
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::canonical;
-    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -84,7 +83,7 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -92,19 +91,19 @@ mod tests {
                     {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM]},
-                "stranger": {"kind": "operator", "id": OP3, "scopes": [OTHER_SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "stranger": {"kind": "operator", "id": OP3, "scopes": [OTHER_SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -130,10 +129,10 @@ mod tests {
             .unwrap()
             .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
         f["lineage"] = json!([
-            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "depth": 1,
+            {"member_id": "kid", "parent_member_id": "lead", "pool": "codex", "depth": 1,
                 "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
-            {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex", "depth": 2,
+            {"member_id": "grandkid", "parent_member_id": "kid", "pool": "codex", "depth": 2,
                 "state": "admitted", "grants": [{"capability": "team.message", "scope": "*"}]}
         ]);
         f["intents"] = json!([
@@ -144,9 +143,9 @@ mod tests {
         ]);
         f["proposals"] = json!([
             {"proposal_id": PROP, "parent_member_id": "kid", "member_id": "p1",
-                "provider": "claude", "grants": [], "depth": 2,
+                "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                "replay_key": "rk-p1", "reasons": ["provider"], "state": "pending",
+                "replay_key": "rk-p1", "reasons": ["pool"], "state": "pending",
                 "created_at_ms": NOW}
         ]);
         f
@@ -159,21 +158,20 @@ mod tests {
             .to_owned()
     }
 
-    /// `swarm.mode.begin` toward `native` at driver epoch 1 (after `attach`).
-    fn begin_params(op: &str, lineage_revision: u64) -> Value {
+    /// `paseo.swarm.mode.begin` toward `native`.
+    fn begin_params(op: &str) -> Value {
         json!({"swarm_id": SWARM, "operation_id": op, "to": "native", "native_mode": "off",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": lineage_revision, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": DRAIN_MS,
+            "drain_timeout_ms": DRAIN_MS,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }
 
-    /// Adds a single-use `swarm.mode.begin` grant for `params` to `f`.
+    /// Adds a single-use `paseo.swarm.mode.begin` grant for `params` to `f`.
     fn grant(f: &mut Value, params: &Value) {
-        let g = json!({"operator": "operator", "kind": "operation", "method": "swarm.mode.begin",
+        let g = json!({"operator": "operator", "kind": "operation", "method": "paseo.swarm.mode.begin",
             "operation_id": params["operation_id"].clone(), "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": params}});
+            "request": {"method": "paseo.swarm.mode.begin", "params": params}});
         match f.get_mut("grants").and_then(Value::as_array_mut) {
             Some(list) => list.push(g),
             None => f["grants"] = json!([g]),
@@ -186,7 +184,7 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
@@ -196,7 +194,7 @@ mod tests {
     }
 
     fn commit(name: &str, op: &str) -> Value {
-        json!({"name": name, "caller": "operator", "method": "swarm.mode.commit",
+        json!({"name": name, "caller": "operator", "method": "paseo.swarm.mode.commit",
             "params": {"operation_id": op, "use_results": {"transition_id": "b.transition_id"}}})
     }
 
@@ -205,13 +203,13 @@ mod tests {
     }
 
     fn get(name: &str, caller: &str, part: &str) -> Value {
-        json!({"name": name, "caller": caller, "method": "swarm.handback.get",
+        json!({"name": name, "caller": caller, "method": "paseo.swarm.handback.get",
             "params": {"swarm_id": SWARM, "part": part,
                 "use_results": {"handback_id": "c.handback_id"}}})
     }
 
     fn consume(name: &str, caller: &str, consumer_op: &str) -> Value {
-        json!({"name": name, "caller": caller, "method": "swarm.handback.consume",
+        json!({"name": name, "caller": caller, "method": "paseo.swarm.handback.consume",
             "params": {"swarm_id": SWARM, "consumer_operation_id": consumer_op,
                 "use_results": {"handback_id": "c.handback_id",
                     "handback_digest": "c.handback_digest"}}})
@@ -226,7 +224,7 @@ mod tests {
     /// #1424 Q6).
     #[test]
     fn begin_freezes_and_commit_after_deadline_settles() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let digest = manifest_of(&[
@@ -236,18 +234,18 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b.clone()),
-                step("b_again", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b.clone()),
+                step("b_again", "operator", "paseo.swarm.mode.begin", b),
                 commit("early", "op-c0"),
                 driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
                     "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "late",
-                    "provider": "codex", "grants": [], "request_digest": d("aa"),
+                    "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": d("aa"),
                     "launch_digest": d("bb"), "prompt_digest": d("cc"),
                     "replay_key": "rk-late", "operation_id": "op-spawn"})),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 commit("c_retry", "op-c"),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -287,13 +285,13 @@ mod tests {
     /// frozen state as `before`.
     #[test]
     fn drained_manifest_commits_before_the_deadline() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 driver("lease", "driver.lease", json!({})),
                 driver("report", "driver.report", json!({"delivery_id": DLV, "lease_epoch": 1,
                     "outcome": {"kind": "handed_off"}})),
@@ -321,13 +319,13 @@ mod tests {
     /// for a non-manifest intent is `transition_in_progress`.
     #[test]
     fn terminate_during_the_drain_is_settled_at_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 driver("t", "member.terminate", json!({"swarm_id": SWARM, "scope": "one",
                     "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
                     "operation_id": "op-t"})),
@@ -361,7 +359,7 @@ mod tests {
     /// (ruling #1434).
     #[test]
     fn stop_all_during_the_drain_then_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"});
@@ -375,7 +373,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 step("stop", "operator", "member.terminate", stop),
                 tick_past_deadline(),
                 commit("c", "op-c")
@@ -398,17 +396,17 @@ mod tests {
     /// open (ruling #1434).
     #[test]
     fn a_changed_policy_digest_refuses_the_commit() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 {"name": "tamper", "policy_tamper": true},
                 commit("c", "op-c"),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -429,7 +427,7 @@ mod tests {
     /// `already_consumed`, and a wrong digest is `digest_differs`.
     #[test]
     fn handback_reads_and_single_use_consume() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["messages"]
             .as_array_mut()
@@ -451,7 +449,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 get("header", "operator", "header"),
@@ -497,7 +495,7 @@ mod tests {
     /// frozen items are untouched.
     #[test]
     fn abort_reopens_admission() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         grant(&mut f, &b);
         let send = |name: &str, key: &str| {
@@ -512,13 +510,13 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 send("closed", "k1"),
-                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a", "reason": "human cancelled",
                         "use_results": {"transition_id": "b.transition_id"}}},
                 send("open", "k2"),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -544,7 +542,7 @@ mod tests {
             "store.switch.after_rows",
             "store.switch.commit",
         ] {
-            let b = begin_params("op-b", 0);
+            let b = begin_params("op-b");
             let mut f = fixture();
             grant(&mut f, &b);
             let mut faulty = commit("c_fault", "op-c");
@@ -552,10 +550,10 @@ mod tests {
             run(
                 json!({"fixture": f, "steps": [
                     attach(),
-                    step("b", "operator", "swarm.mode.begin", b),
+                    step("b", "operator", "paseo.swarm.mode.begin", b),
                     tick_past_deadline(),
                     faulty,
-                    step("mid", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                    step("mid", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                     commit("c", "op-c")
                 ]}),
                 json!({
@@ -597,7 +595,7 @@ mod tests {
                 "member.spawn",
                 json!({"swarm_id": SWARM,
                 "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
-                "provider": "codex", "grants": grants(entries), "request_digest": d("aa"),
+                "binding_kind": "paseo", "pool": "codex", "grants": grants(entries), "request_digest": d("aa"),
                 "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{member}"), "operation_id": format!("op-{member}")}),
             )
@@ -624,6 +622,9 @@ mod tests {
         // under it the begin succeeds (control).
         for (entries, refused) in [(80, true), (77, false)] {
             let mut f = fixture();
+            for of_the_kernel in ["sessions", "messages", "deliveries"] {
+                f[of_the_kernel] = json!([]);
+            }
             f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
             "mode_revision": 0}});
             f["policy"]["roles"]
@@ -636,7 +637,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"member_id": "kid",
-            "role_id": "wide", "provider": "codex", "parent_member_id": "lead"}));
+            "role_id": "wide", "pool": "codex", "parent_member_id": "lead"}));
             let mut resulting = f["policy"].clone();
             resulting["members"]
                 .as_array_mut()
@@ -658,7 +659,7 @@ mod tests {
             "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0});
             grant(&mut f, &b);
             run(
-                json!({"fixture": f, "steps": [step("b", "operator", "swarm.mode.begin", b)]}),
+                json!({"fixture": f, "steps": [step("b", "operator", "paseo.swarm.mode.begin", b)]}),
                 json!({
                     "step_expectations": [if refused {
                         json!({"name": "b", "error_code": "invalid_params"})
@@ -676,15 +677,15 @@ mod tests {
     /// toward `native` with `invalid_params`; nothing is frozen (Lead ruling #1438).
     #[test]
     fn begin_to_native_refuses_an_over_cap_lineage_row() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["lineage"][1]["grants"] = grants(80);
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -715,13 +716,13 @@ mod tests {
             Some("cancelled"),
         ] {
             let refused = reference == Some("pending");
-            let b = begin_params("op-b", 1);
+            let b = begin_params("op-b");
             let mut f = with_lineage(fixture());
             f["lineage"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"member_id": "gone",
-                "parent_member_id": "lead", "provider": "codex", "state": "terminated",
+                "parent_member_id": "lead", "pool": "codex", "state": "terminated",
                 "grants": grants(80)}));
             if let Some(state) = reference {
                 f["intents"].as_array_mut().unwrap().push(json!({
@@ -740,7 +741,7 @@ mod tests {
             run(
                 json!({"fixture": f, "steps": [
                     attach(),
-                    step("b", "operator", "swarm.mode.begin", b)
+                    step("b", "operator", "paseo.swarm.mode.begin", b)
                 ]}),
                 json!({
                     "step_expectations": [begin],
@@ -756,17 +757,17 @@ mod tests {
     /// from another part is `invalid_params`.
     #[test]
     fn handback_lineage_pages_within_the_minimum_frame() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["config"] = json!({"max_frame": 16_384});
         let member = |id: &str| {
-            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+            json!({"member_id": id, "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "grants": grants(77)})
         };
         f["lineage"] = json!([member("k1"), member("k2"), member("k3")]);
         // P3-11b (Lead ruling #1693 D1): a second operator with the same scope.
         f["principals"]["operator2"] = json!({"kind": "operator",
-            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         grant(&mut f, &b);
         let page_as = |name: &str, caller: &str, part: &str, from: Option<&str>| {
             let mut s = get(name, caller, part);
@@ -785,7 +786,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 page("p1", "lineage", None),
@@ -817,7 +818,7 @@ mod tests {
     /// the other parts stay readable.
     #[test]
     fn a_policy_above_a_lowered_frame_answers_internal() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["policy"]["roles"]
             .as_array_mut()
@@ -828,7 +829,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 get("policy_before", "operator", "policy"),
@@ -853,7 +854,7 @@ mod tests {
     /// BUG_REPORT #1463). A queued one beside it is still abandoned.
     #[test]
     fn an_uncertain_delivery_stays_uncertain_at_commit() {
-        let b = begin_params("op-b", 0);
+        let b = begin_params("op-b");
         let mut f = fixture();
         f["deliveries"][0]["state"] = json!("uncertain");
         f["deliveries"][0]["outcome_unknown"] = json!(true);
@@ -872,7 +873,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 commit("c_retry", "op-c"),
@@ -900,13 +901,13 @@ mod tests {
     /// (SPEC §14.9; verifier REPORT #1465 coverage gap).
     #[test]
     fn session_bind_of_a_non_manifest_intent_is_refused_during_the_drain() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 driver("t", "member.terminate", json!({"swarm_id": SWARM, "scope": "one",
                     "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
                     "operation_id": "op-t"})),
@@ -914,7 +915,7 @@ mod tests {
                 step("list", "operator", "intent.list",
                     json!({"swarm_id": SWARM, "member_id": "kid", "state": "pending"})),
                 driver("bind", "session.bind", json!({"swarm_id": SWARM, "member_id": "lead",
-                    "binding": {"kind": "paseo", "agent_id": "agent-lead"},
+                    "binding": {"kind": "paseo", "handle": "agent-lead"},
                     "operation_id": "op-bind",
                     "use_results": {"intent_id": "list.intents.0.intent_id"}}))
             ]}),
@@ -937,7 +938,7 @@ mod tests {
     /// that fails (Lead audit request #1474).
     #[test]
     fn an_uncertain_intent_stays_uncertain_at_commit() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         f["intents"][0]["state"] = json!("uncertain");
         f["intents"][0]["outcome_unknown"] = json!(true);
@@ -952,7 +953,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 commit("c_retry", "op-c")
@@ -1016,14 +1017,14 @@ mod tests {
     /// dispatching exempt `rebind` of a live member, which the termination converts
     /// too: 2,816.
     fn seeded_at_the_intents_cap(beyond: bool) -> (Value, Value) {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = fixture();
         let mut lineage = Vec::new();
         let mut intents = Vec::new();
         for i in 0..256 {
             let member = format!("g{i:03}");
             lineage.push(json!({"member_id": member, "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
+                "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
             f["sessions"]
                 .as_array_mut()
                 .unwrap()
@@ -1072,7 +1073,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 step("stop", "operator", "member.terminate", stop),
                 tick_past_deadline(),
                 commit("c", "op-c")
@@ -1101,11 +1102,11 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 step("stop", "operator", "member.terminate", stop),
                 tick_past_deadline(),
                 commit("c", "op-c"),
-                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                {"name": "abort", "caller": "operator", "method": "paseo.swarm.mode.abort",
                     "params": {"operation_id": "op-a", "reason": "over the cap",
                         "use_results": {"transition_id": "b.transition_id"}}}
             ]}),
@@ -1154,7 +1155,7 @@ mod tests {
                 "member.spawn",
                 json!({"swarm_id": SWARM,
                 "parent": {"session_id": LEAD, "epoch": 1}, "member_id": m,
-                "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+                "binding_kind": "paseo", "pool": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{m}"), "operation_id": format!("op-s{i}")}),
             ));
@@ -1173,7 +1174,7 @@ mod tests {
                 &format!("bind{i}"),
                 "session.bind",
                 json!({"swarm_id": SWARM,
-                "member_id": m, "binding": {"kind": "paseo", "agent_id": format!("agent-{m}")},
+                "member_id": m, "binding": {"kind": "paseo", "handle": format!("agent-{m}")},
                 "operation_id": format!("op-bind{i}"),
                 "use_results": {"intent_id": format!("s{i}.intent_id")}}),
             ));
@@ -1196,11 +1197,11 @@ mod tests {
             ));
         }
         // 256 spawns and 256 binds each raise the lineage revision.
-        let b = begin_params("op-b", 512);
+        let b = begin_params("op-b");
         grant(&mut f, &b);
         let stop = stop_all_grant(&mut f);
         steps.extend([
-            step("b", "operator", "swarm.mode.begin", b),
+            step("b", "operator", "paseo.swarm.mode.begin", b),
             step("stop", "operator", "member.terminate", stop),
             tick_past_deadline(),
             commit("c", "op-c"),
@@ -1229,19 +1230,19 @@ mod tests {
     #[test]
     fn handback_lineage_reaches_its_bound_and_begin_refuses_beyond() {
         let fixture_with = |open: usize| {
-            let b = begin_params("op-b", 1);
+            let b = begin_params("op-b");
             let mut f = fixture();
             let mut lineage = Vec::new();
             let mut intents = Vec::new();
             for i in 0..256 {
                 lineage.push(
                     json!({"member_id": format!("l{i:03}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}),
+                    "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}),
                 );
             }
             for g in 1..=open {
                 lineage.push(json!({"member_id": "old", "generation": g,
-                    "parent_member_id": "lead", "provider": "codex", "depth": 1,
+                    "parent_member_id": "lead", "pool": "codex", "depth": 1,
                     "state": "terminated", "terminated_reason": "terminated"}));
                 intents.push(if g <= 1_024 {
                     json!({"intent_id": iid(g), "kind": "cleanup", "member_id": "old",
@@ -1260,7 +1261,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c")
             ]}),
@@ -1276,8 +1277,8 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -1296,7 +1297,7 @@ mod tests {
     #[test]
     fn the_native_manifest_reaches_its_bound_and_begin_refuses_beyond() {
         let fixture_with = |deliveries: u64| {
-            let b = begin_params("op-b", 0);
+            let b = begin_params("op-b");
             let mut f = fixture();
             let mut messages = Vec::new();
             let mut list = Vec::new();
@@ -1322,15 +1323,15 @@ mod tests {
         };
         let (f, b) = fixture_with(4_096);
         run(
-            json!({"fixture": f, "steps": [attach(), step("b", "operator", "swarm.mode.begin", b)]}),
+            json!({"fixture": f, "steps": [attach(), step("b", "operator", "paseo.swarm.mode.begin", b)]}),
             json!({"step_expectations": [{"name": "b", "result_fields": {"manifest_count": 5_887}}]}),
         );
         let (f, b) = fixture_with(4_097);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
-                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("get", "operator", "paseo.swarm.mode.get", json!({"swarm_id": SWARM}))
             ]}),
             json!({
                 "step_expectations": [
@@ -1346,12 +1347,12 @@ mod tests {
     /// the two cannot drift (verifier plan `handback-bound-schema`).
     #[test]
     fn handback_schema_caps_match_the_constants() {
-        use swarm_kernel_proto::handback::{
+        use swarm_kernel_proto::ext_paseo::handback::{
             MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
         };
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../protocol/schema/authority.json"
+            "/../../protocol/schema/ext-paseo.json"
         );
         let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let mut found = std::collections::BTreeMap::new();
@@ -1407,43 +1408,64 @@ mod tests {
     /// 50,000 terminated generations (49,000 members and 1,000 generations of
     /// `ghost`), 1,000 old sessions of terminated members, 300 decided proposals
     /// and 300 done intents. Each step reads a bounded number of lineage, proposal,
-    /// intent and session rows (a row counter, not timing): a spawn, both history
+    /// intent and session rows (a row counter, not timing): a spawn (also a
+    /// refused one of a used ID), both history
     /// pages, `driver.intents`, delivery scheduling (`driver.lease`), the begin
-    /// toward `native` and its commit. Behaviour is unchanged: the re-spawned
-    /// `ghost` is generation 1,001 and the hand-back carries the live rows only.
+    /// toward `native` and its commit. The hand-back carries the live rows only.
     #[test]
     fn reads_stay_bounded_with_retained_history() {
-        let b = begin_params("op-b", 2);
+        reads_stay_bounded(false);
+    }
+
+    /// The same where the 1,000 sessions are still open. The kernel ends a session with its
+    /// member, so only an old ledger looks like this. The commit reads each one that it ends
+    /// (SPEC §14.9), once.
+    #[test]
+    fn a_commit_reads_the_sessions_it_ends_once() {
+        reads_stay_bounded(true);
+    }
+
+    fn reads_stay_bounded(open: bool) {
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let lineage = f["lineage"].as_array_mut().unwrap();
         for i in 0..49_000u32 {
             lineage.push(
                 json!({"member_id": format!("x{i}"), "parent_member_id": "lead",
-                "provider": "codex", "state": "terminated"}),
+                "pool": "codex", "state": "terminated"}),
             );
         }
         for g in 1..=1_000u32 {
             lineage.push(json!({"member_id": "ghost", "generation": g,
-                "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+                "parent_member_id": "lead", "pool": "codex", "state": "terminated"}));
         }
         let sessions = f["sessions"].as_array_mut().unwrap();
         for i in 0..1_000u32 {
             sessions.push(
                 json!({"session_id": rid("sess_", i), "member_id": format!("x{i}"),
-                "driver_id": DRV, "epoch": 1}),
+                "driver_id": DRV, "epoch": 1,
+                "end_reason": if open { Value::Null } else { json!("terminated") }}),
             );
         }
         let proposals = f["proposals"].as_array_mut().unwrap();
         for i in 0..300u32 {
             proposals.push(
                 json!({"proposal_id": rid("prop_", i), "parent_member_id": "kid",
-                "member_id": format!("p{i}"), "provider": "claude", "grants": [], "depth": 2,
+                "member_id": format!("p{i}"), "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 2,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                "replay_key": format!("rk-old-p{i}"), "reasons": ["provider"],
+                "replay_key": format!("rk-old-p{i}"), "reasons": ["pool"],
                 "state": "rejected", "created_at_ms": NOW - 1_000}),
             );
         }
+        let spawn = |name: &str, member: &str| {
+            let p = json!({"swarm_id": SWARM,
+                "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
+                "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": d("aa"),
+                "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": format!("rk-{member}"), "operation_id": format!("op-{name}")});
+            driver(name, "member.spawn", p)
+        };
         let intents = f["intents"].as_array_mut().unwrap();
         for i in 0..300u32 {
             intents.push(json!({"intent_id": rid("int_", i), "kind": "create",
@@ -1455,28 +1477,28 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                // Two retired members' sessions still occupy codex (2 of 4 slots).
+                // While they are open, two retired members' sessions still occupy codex (2 of
+                // 4 slots). An ended one occupies nothing, whatever is reported.
                 driver("occ", "driver.occupancy", json!({"sessions": [
                     {"session": {"session_id": rid("sess_", 0), "epoch": 1}, "state": "running"},
                     {"session": {"session_id": rid("sess_", 1), "epoch": 1}, "state": "running"}]})),
-                driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
-                    "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "ghost",
-                    "provider": "codex", "grants": [], "request_digest": d("aa"),
-                    "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                    "replay_key": "rk-ghost", "operation_id": "op-spawn"})),
+                spawn("used", "ghost"),
+                spawn("spawn", "fresh"),
                 step("intent_page", "operator", "intent.list",
                     json!({"swarm_id": SWARM, "limit": 5})),
                 step("proposal_page", "operator", "member.proposals",
                     json!({"swarm_id": SWARM, "limit": 5})),
                 driver("intents", "driver.intents", json!({"swarm_id": SWARM})),
                 driver("lease", "driver.lease", json!({})),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c")
             ]}),
             json!({
                 "step_expectations": [
                     {"name": "occ", "rows_read_at_most": 8},
+                    {"name": "used", "rows_read_at_most": 32,
+                        "error_code": "conflict", "error_reason": "member_exists"},
                     {"name": "spawn", "rows_read_at_most": 32,
                         "result_fields": {"lineage_revision": 2},
                         "result_has": ["member", "intent_id"]},
@@ -1488,11 +1510,12 @@ mod tests {
                     {"name": "lease", "rows_read_at_most": 32, "leases": [DLV]},
                     {"name": "b", "rows_read_at_most": 32,
                         "result_fields": {"phase": "draining_out", "manifest_count": 3}},
-                    {"name": "c", "rows_read_at_most": 32,
+                    {"name": "c", "rows_read_at_most": if open { 1_040 } else { 32 },
                         "result_fields": {"mode_revision": 2}}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
-                "lineage": {"ghost": {"state": "admitted", "generation": 1_001},
+                "lineage": {"ghost": {"state": "terminated", "generation": 1_000},
+                    "fresh": {"state": "admitted", "generation": 1},
                     "kid": {"state": "active", "generation": 1},
                     "x48999": {"state": "terminated", "generation": 1}},
                 "handback_counts": {"c": {"lineage": 3, "intents": 2, "deliveries": 1}}
@@ -1514,7 +1537,7 @@ mod tests {
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"member_id": format!("old{i}"),
-                    "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+                    "parent_member_id": "lead", "pool": "codex", "state": "terminated"}));
                 f["sessions"].as_array_mut().unwrap().push(json!({
                     "session_id": rid("sess_", i), "member_id": format!("old{i}"),
                     "driver_id": DRV, "epoch": 1}));
@@ -1538,7 +1561,7 @@ mod tests {
 
     // ------------------------------------------------ hand-back paging (P3-23)
 
-    /// The parts read in pages, as `swarm.handback.get` names them.
+    /// The parts read in pages, as `paseo.swarm.handback.get` names them.
     const PAGED: [(&str, HandbackPart); 3] = [
         ("lineage", HandbackPart::Lineage),
         ("intents", HandbackPart::Intents),
@@ -1559,13 +1582,9 @@ mod tests {
         name: &str,
         params: &Value,
     ) -> Vec<u8> {
-        let caller = h
-            .caller(label)
-            .unwrap()
-            .on(ConnectionId(connection))
-            .at(Version::V0_3);
+        let caller = h.caller(label).unwrap().on(ConnectionId(connection));
         let payload = json!({"id": 1, "method": name, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(caller.clone());
         match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
                 let digest = conn.request_digest(id);
@@ -1591,18 +1610,18 @@ mod tests {
     }
 
     /// Commits a downgrade of `f` (lineage revision 1) and returns the harness, the
-    /// `swarm.handback.get` params without `part`, and `handback_digest`.
+    /// `paseo.swarm.handback.get` params without `part`, and `handback_digest`.
     fn committed<S: FixtureStore>(mut f: Value) -> (Harness<S>, Value, String) {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         grant(&mut f, &b);
         let mut h = authority_harness::<S>(&f).unwrap();
         let attach = attach();
         result_of(&mut h, "driver_a", 1, "driver.attach", &attach["params"]);
-        let begun = result_of(&mut h, "operator", 2, "swarm.mode.begin", &b);
+        let begun = result_of(&mut h, "operator", 2, "paseo.swarm.mode.begin", &b);
         h.clock.advance(DRAIN_MS + 1);
         h.tick().unwrap();
         let commit = json!({"operation_id": "op-c", "transition_id": begun["transition_id"]});
-        let done = result_of(&mut h, "operator", 3, "swarm.mode.commit", &commit);
+        let done = result_of(&mut h, "operator", 3, "paseo.swarm.mode.commit", &commit);
         (
             h,
             json!({"swarm_id": SWARM, "handback_id": done["handback_id"]}),
@@ -1616,7 +1635,7 @@ mod tests {
         PAGED
             .iter()
             .map(|(_, part)| {
-                AuthorityStore::handback_items(h.service.store(), &id, *part, 0, 10_000).unwrap()
+                SwitchStore::handback_items(h.service.store(), &id, *part, 0, 10_000).unwrap()
             })
             .collect()
     }
@@ -1647,7 +1666,7 @@ mod tests {
     ) -> Value {
         let mut params = record.clone();
         params["part"] = json!(part);
-        let page = result_of(h, "operator", 4, "swarm.handback.get", &params);
+        let page = result_of(h, "operator", 4, "paseo.swarm.handback.get", &params);
         let issued = b64::decode(page["next_cursor"].as_str().unwrap()).unwrap();
         assert_eq!(issued.len(), 16);
         let mut bytes = issued[..8].to_vec();
@@ -1676,7 +1695,7 @@ mod tests {
         }
         let mut pages = 0usize;
         loop {
-            let raw = request(h, "operator", 4, "swarm.handback.get", &params);
+            let raw = request(h, "operator", 4, "paseo.swarm.handback.get", &params);
             assert!(
                 raw.len() <= max_frame,
                 "{part} at {max_frame}: {}",
@@ -1716,7 +1735,8 @@ mod tests {
         let mut single = |part: &str| {
             let mut params = record.clone();
             params["part"] = json!(part);
-            let mut v = result_of(h, "operator", 4, "swarm.handback.get", &params)[part].clone();
+            let mut v =
+                result_of(h, "operator", 4, "paseo.swarm.handback.get", &params)[part].clone();
             v.as_object_mut().unwrap().remove("handback_digest");
             canonical::to_vec(&v).unwrap()
         };
@@ -1724,7 +1744,7 @@ mod tests {
         let [lineage, intents, deliveries] = items else {
             panic!("three paged parts");
         };
-        swarm_kernel_proto::handback::handback_digest(
+        swarm_kernel_proto::ext_paseo::handback::handback_digest(
             &header,
             &policy,
             lineage.iter().map(Vec::as_slice),
@@ -1754,7 +1774,7 @@ mod tests {
             let pad = "x".repeat(i % 7);
             lineage.push(
                 json!({"member_id": format!("k{i}{pad}"), "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "admitted"}),
+                "pool": "codex", "depth": 1, "state": "admitted"}),
             );
             let mut intent = exempt(i, "gone", i);
             intent["replay_key"] = json!(format!("rk-ex-{i}{pad}"));
@@ -1766,7 +1786,7 @@ mod tests {
         for i in 0..3 {
             lineage.push(
                 json!({"member_id": format!("z{i}"), "parent_member_id": "lead",
-                "provider": "codex", "depth": 1, "state": "admitted", "grants": grants(77)}),
+                "pool": "codex", "depth": 1, "state": "admitted", "grants": grants(77)}),
             );
         }
         f["lineage"] = json!(lineage);
@@ -1829,13 +1849,13 @@ mod tests {
     fn default_frame<S: FixtureStore>() {
         const FRAME: usize = 1_048_576;
         let mut wide = grants(76);
-        wide[0]["scope"][0] = json!("0".repeat(158));
+        wide[0]["scope"][0] = json!("0".repeat(162));
         let mut f = fixture();
         f["lineage"] = json!(
             (0..150)
                 .map(
                     |i| json!({"member_id": format!("k{i:03}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                    "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                 )
                 .collect::<Vec<_>>()
         );
@@ -1912,6 +1932,24 @@ mod tests {
     /// nothing is replayed.
     #[test]
     fn offline_downgrade_settles_every_open_item() {
+        offline_downgrade_settles(false);
+    }
+
+    /// What may have been handed over is stranded for good by the change of authority (SPEC
+    /// §15.9, Lead #850), and the deadline ends a stranded delivery: `expired`, still with
+    /// `outcome_unknown`. One that is not stranded would wait for evidence.
+    #[test]
+    fn a_delivery_that_a_downgrade_stranded_ends_at_its_deadline() {
+        offline_downgrade_settles(true);
+    }
+
+    fn offline_downgrade_settles(past_deadline: bool) {
+        let wait = if past_deadline { 3_600_000 } else { 0 };
+        let state = if past_deadline {
+            "expired"
+        } else {
+            "uncertain"
+        };
         run(
             json!({"fixture": offline_fixture(), "steps": [
                 attach(),
@@ -1921,10 +1959,10 @@ mod tests {
                     "use_results": {"handback_id": "d.handback.header.handback_id"}}}},
                 driver("lease_old", "driver.lease", json!({})),
                 {"name": "restart", "restart": true},
-                {"name": "deadline", "tick": true, "advance_ms": 3_600_000},
+                {"name": "deadline", "tick": true, "advance_ms": wait},
                 step("reattach", "driver_a", "driver.attach",
                     json!({"swarm_id": SWARM, "worker_generation": 2,
-                        "expected_mode_revision": 2, "operation_id": "op-attach-2"}))
+                        "binding_kinds": ["paseo"], "operation_id": "op-attach-2"}))
             ]}),
             json!({
                 "step_expectations": [
@@ -1942,11 +1980,11 @@ mod tests {
                     {"name": "d_retry", "same_result_as": "d"},
                     {"name": "show", "same_result_as": "d"},
                     {"name": "lease_old", "result_fields": {"leases": []}},
-                    {"name": "reattach", "error_code": "conflict", "error_reason": "not_kernel_primary"}
+                    {"name": "reattach", "error_code": "conflict", "error_reason": "not_kernel_authority"}
                 ],
                 "authority": {SWARM: {"authority": "native", "native_mode": "off",
                     "mode_revision": 2}},
-                "delivery_states": {DLV: {"state": "uncertain", "outcome_unknown": true},
+                "delivery_states": {DLV: {"state": state, "outcome_unknown": true},
                     DLV2: {"state": "expired"}},
                 "intents_of": {"grandkid": [{"kind": "create", "state": "failed",
                     "reason": "downgraded"}]},
@@ -2061,13 +2099,13 @@ mod tests {
     /// item 5).
     #[test]
     fn offline_downgrade_aborts_an_open_drain() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 offline("d", dparams("op-d", 1, 1))
             ]}),
             json!({
@@ -2143,11 +2181,11 @@ mod tests {
                 receipt_consume("c1", "d", "op-d", "c-1"),
                 receipt_consume("c1_retry", "d", "op-d", "c-1"),
                 receipt_consume("c2", "d", "op-d", "c-2"),
-                {"name": "wire", "caller": "other", "method": "swarm.handback.consume",
+                {"name": "wire", "caller": "other", "method": "paseo.swarm.handback.consume",
                     "params": {"swarm_id": SWARM, "consumer_operation_id": "c-1",
                         "use_results": {"handback_id": "d.handback.header.handback_id",
                             "handback_digest": "d.handback_digest"}}},
-                {"name": "wire_other", "caller": "operator", "method": "swarm.handback.consume",
+                {"name": "wire_other", "caller": "operator", "method": "paseo.swarm.handback.consume",
                     "params": {"swarm_id": SWARM, "consumer_operation_id": "c-3",
                         "use_results": {"handback_id": "d.handback.header.handback_id",
                             "handback_digest": "d.handback_digest"}}}
@@ -2175,7 +2213,7 @@ mod tests {
     /// returns that consumption.
     #[test]
     fn online_record_through_the_receipt_commands() {
-        let b = begin_params("op-b", 1);
+        let b = begin_params("op-b");
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
         let cli = |name: &str, op: &str, consumer: &str| {
@@ -2187,7 +2225,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                step("b", "operator", "swarm.mode.begin", b),
+                step("b", "operator", "paseo.swarm.mode.begin", b),
                 tick_past_deadline(),
                 commit("c", "op-c"),
                 {"name": "show", "receipt_show": {"params": {
@@ -2275,12 +2313,12 @@ mod tests {
     /// The offline record's `maxItems` equal the kernel's caps too.
     #[test]
     fn handback_record_schema_caps_match_the_constants() {
-        use swarm_kernel_proto::handback::{
+        use swarm_kernel_proto::ext_paseo::handback::{
             MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
         };
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../protocol/schema/authority.json"
+            "/../../protocol/schema/ext-paseo.json"
         );
         let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let parts = &schema["$defs"]["handback_record"]["properties"]["handback"]["properties"];

@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -28,6 +31,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -83,7 +89,7 @@
         }
       ],
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -97,21 +103,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -124,7 +130,7 @@
       {
         "name": "unknown_revision",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -173,7 +179,7 @@
       {
         "name": "stage_not_allowed",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -204,7 +210,7 @@
       {
         "name": "attempt_closed",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -235,7 +241,7 @@
       {
         "name": "attempt_closed_later_stage",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -267,7 +273,7 @@
       {
         "name": "too_large",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -316,7 +322,7 @@
       {
         "name": "observed_at_out_of_range",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -343,7 +349,7 @@
       {
         "name": "unknown_data_member_invalid_params",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -391,7 +397,7 @@
       {
         "name": "unknown_member_id_recorded",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -437,7 +443,7 @@
       {
         "name": "submit_257_observations",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -486,7 +492,7 @@
       {
         "name": "rate_limit_dropped",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -535,7 +541,7 @@
       {
         "name": "window_store_full_dropped",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -584,7 +590,7 @@
       {
         "name": "kernel_store_full_dropped",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -633,7 +639,7 @@
       {
         "name": "queue_share_dropped",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [

@@ -2,39 +2,33 @@
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, SwarmId};
-use swarm_kernel_proto::handshake::Version;
+use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
 use swarm_kernel_proto::wire::MessageStateParams;
 
 /// An event for connections (SPEC §9). The router decides the connections.
-///
-/// `min_version` is internal (never on the wire): the lowest negotiated version a
-/// connection needs to receive the event. The service sets it when it emits the
-/// event, from the authority of the Swarm the event is about: 0.3 for a `kernel`
-/// Swarm (SPEC §14.1: lower sessions take no part in kernel-primary Swarms), 0.1
-/// otherwise. The router compares it with the connection's negotiated version
-/// only, and reads no store (P3-11a, Lead ruling #1647 R2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// To every connection of `driver` negotiated at `min_version` or above:
-    /// `driver.lease` has work.
-    DeliveryAvailable {
-        driver: DriverId,
-        min_version: Version,
-    },
+    /// To every connection of `driver`: `driver.lease` has work.
+    DeliveryAvailable { driver: DriverId },
     /// To one attached Driver connection that declared the `lifecycle` capability:
     /// `driver.intents` has work (SPEC §14.7).
     LifecycleAvailable {
         connection: crate::caller::ConnectionId,
     },
     /// To operator connections scoped to `swarm`, and to `driver`, the driver that
-    /// attested the sender, negotiated at `min_version` or above.
+    /// attested the sender, `None` for a
+    /// message sent with a session credential: no driver attested it, and it goes to
+    /// operators only, at every later state change too (SPEC §7.1).
     MessageState {
         swarm: SwarmId,
-        driver: DriverId,
+        driver: Option<DriverId>,
         params: MessageStateParams,
-        min_version: Version,
+        /// The delivery is stranded: on the wire as a mark (SPEC §15.9).
+        stranded: bool,
     },
+    /// To the live session connections of `member` in `swarm`: `message.inbox` may have
+    /// more (SPEC §15.9).
+    InboxAvailable { swarm: SwarmId, member: MemberId },
 }
 
 /// The outcome of one request: the `result` object or the error, plus events that

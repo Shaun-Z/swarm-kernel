@@ -6,16 +6,19 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECTIONS};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
-use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
-use swarm_kernel_proto::handshake::Version;
-use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
-use swarm_kernel_proto::shadow::{
+use swarm_kernel_proto::ext_paseo::shadow::{
     ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
 };
+use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
+use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
+use swarm_kernel_proto::inbox::{InboxAvailableParams, MessageStateParamsV04};
+use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
+use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
 use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -24,7 +27,7 @@ use swarm_kernel_server::{Event, Service, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Notify, mpsc as amsc, oneshot};
+use tokio::sync::{mpsc as amsc, oneshot, watch};
 
 use crate::{Limits, Log};
 
@@ -59,7 +62,9 @@ struct Shared {
     preauth_pending: AtomicBool,
     out: amsc::UnboundedSender<Out>,
     out_bytes: AtomicUsize,
-    closed: Notify,
+    /// Set once, by whoever ends the connection: the reader then reads no further request,
+    /// and the writer gets [`Limits::close_deadline`] for what is still queued.
+    closing: watch::Sender<bool>,
     /// Set when authenticated as an observer: requests go to the shadow share of the
     /// queue (SPEC §13.7).
     observer: Mutex<Option<ObserverId>>,
@@ -123,9 +128,12 @@ enum ToService {
 /// response that cannot be framed or does not fit closes it.
 fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool {
     let limit = shared.max_frame.load(Ordering::Acquire);
+    if *shared.closing.borrow() {
+        return false;
+    }
     let Ok(bytes) = frame::encode_frame(payload, limit) else {
         if !is_event {
-            let _ = shared.out.send(Out::Close);
+            close(shared);
         }
         return false;
     };
@@ -133,7 +141,7 @@ fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool 
     let used = shared.out_bytes.load(Ordering::Acquire);
     if used.saturating_add(len) > budget {
         if !is_event {
-            let _ = shared.out.send(Out::Close);
+            close(shared);
         }
         return false;
     }
@@ -141,10 +149,17 @@ fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool 
     shared.out.send(Out::Frame(bytes)).is_ok()
 }
 
+/// Ends the connection: what is queued may still go out, and nothing is added to it.
 fn close(shared: &Shared) {
-    let _ = shared.out.send(Out::Close);
-    shared.closed.notify_waiters();
-    shared.closed.notify_one();
+    if !shared.closing.send_replace(true) {
+        let _ = shared.out.send(Out::Close);
+    }
+}
+
+/// Waits until somebody has called [`close`].
+async fn closing(shared: &Shared) {
+    // The sender is in `shared`, so this cannot fail while anybody waits here.
+    let _ = shared.closing.subscribe().wait_for(|c| *c).await;
 }
 
 /// The id of a request payload, if it is one.
@@ -215,11 +230,26 @@ impl<S: Store> Engine<S> {
             return;
         };
         let shared = state.shared.clone();
+        let now = if state.conn.caller().is_none() {
+            Some(self.service.observe_wall())
+        } else {
+            None
+        };
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
         let verifier = PrincipalVerifier::new(self.service.store());
+        let verifier = match now {
+            Some(now) => verifier.at(now),
+            None => verifier,
+        };
         let step = state
             .conn
             .on_payload(payload, self.service.random(), &verifier);
         let epoch = verifier.epoch();
+        if let (Some(id), Some(now)) = (verifier.expired(), now) {
+            self.service.record_expiry(&id, now);
+        }
         // Every state change happens before the response is written: a client may send
         // its next request (or reuse the id) as soon as it reads the response.
         let release = || {
@@ -242,7 +272,24 @@ impl<S: Store> Engine<S> {
                 }
             }
             Step::Authenticated { reply, max_frame } => {
+                // A verified token always records its principal's credential epoch.
+                // Without one the identity is uncertain: refuse as at authentication,
+                // so no transport caller ever goes without an epoch (Lead #292).
+                let Some(epoch) = epoch else {
+                    release();
+                    if let Some(id) = request_id(payload) {
+                        send(
+                            &shared,
+                            &error_frame(id, &KernelError::Unauthenticated),
+                            false,
+                            budget,
+                        );
+                    }
+                    close(&shared);
+                    return;
+                };
                 let principal = state.conn.caller().map(|c| c.principal);
+                let authenticated_caller = state.conn.caller().cloned();
                 let observer = match principal {
                     Some(PrincipalRef::Observer(id)) => Some(id),
                     _ => None,
@@ -258,10 +305,54 @@ impl<S: Store> Engine<S> {
                         .count();
                     open >= self.limits.observer_connections
                 };
+                // A session credential: at most 4 connections each, and all of
+                // them together at most the cap minus the 16 kept for operators,
+                // drivers and observers (SPEC §15.3 "Presentation").
+                let session_full = matches!(principal, Some(PrincipalRef::Session(_))) && {
+                    let (mine, sessions) = self
+                        .conns
+                        .values()
+                        .filter(|c| c.shared.authenticated.load(Ordering::Acquire))
+                        .filter_map(|c| c.conn.caller().map(|k| k.principal))
+                        .filter(|p| matches!(p, PrincipalRef::Session(_)))
+                        .fold((0usize, 0usize), |(m, s), p| {
+                            (
+                                m.saturating_add(usize::from(Some(p) == principal)),
+                                s.saturating_add(1),
+                            )
+                        });
+                    mine >= CONNECTIONS_PER_CREDENTIAL
+                        || sessions
+                            >= self
+                                .limits
+                                .authenticated
+                                .saturating_sub(RESERVED_CONNECTIONS)
+                };
+                // The member's state is the service's to read: a credential whose
+                // member ended is refused here as at every request (SPEC §15.3).
+                let session_dead = matches!(principal, Some(PrincipalRef::Session(_)))
+                    && authenticated_caller.is_none_or(|mut k| {
+                        k.credential_epoch = Some(epoch);
+                        !self.service.login_current(&k)
+                    });
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
-                if self.authenticated >= self.limits.authenticated || observer_full {
+                if session_dead {
+                    release();
+                    if let Some(id) = request_id(payload) {
+                        send(
+                            &shared,
+                            &error_frame(id, &KernelError::Unauthenticated),
+                            false,
+                            budget,
+                        );
+                    }
+                    close(&shared);
+                } else if self.authenticated >= self.limits.authenticated
+                    || observer_full
+                    || session_full
+                {
                     release();
                     // Closed right after `auth` succeeds, with `busy` (SPEC §8).
                     let busy = KernelError::Busy {
@@ -274,6 +365,8 @@ impl<S: Store> Engine<S> {
                         "conn {conn}: {} cap reached",
                         if observer_full {
                             "observer connection"
+                        } else if session_full {
+                            "session connection"
                         } else {
                             "authenticated"
                         }
@@ -332,6 +425,10 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                 }
                 self.route(&reply.events);
+                // A change this request committed may have ended session
+                // credentials: their connections close now, not at the next tick
+                // (SPEC §15.3). Other principals keep the tick's pass.
+                self.close_stale(true);
             }
         }
     }
@@ -348,9 +445,8 @@ impl<S: Store> Engine<S> {
             .values()
             .filter(|c| {
                 c.conn.caller().is_some_and(|k| {
-                    receives(c.conn.version(), k, event, |k, s| {
-                        self.service.caller_sees_swarm(k, s)
-                    }) && self.may_receive(k)
+                    receives(k, event, |k, s| self.service.caller_sees_swarm(k, s))
+                        && self.may_receive(k)
                 })
             })
             .collect()
@@ -366,15 +462,18 @@ impl<S: Store> Engine<S> {
     /// authenticated (SPEC §12.2). One with a request in flight is left to that
     /// request, which is answered `unauthenticated` and closes it. After a failed read
     /// the next tick checks again.
-    fn close_stale(&mut self) {
+    /// Closes idle connections whose credential is no longer current; with
+    /// `sessions_only`, only those of session credentials.
+    fn close_stale(&mut self, sessions_only: bool) {
         for (conn, state) in &mut self.conns {
-            let stale = state
-                .conn
-                .caller()
-                .is_some_and(|k| matches!(self.service.credential_current(k), Ok(false)));
+            let stale = state.conn.caller().is_some_and(|k| {
+                (!sessions_only || k.credential_id().is_some())
+                    && matches!(self.service.credential_current(k), Ok(false))
+            });
             if stale && lock(&state.shared.in_flight).is_empty() {
-                self.log
-                    .info(&format!("conn {conn}: principal rotated or revoked"));
+                self.log.info(&format!(
+                    "conn {conn}: principal rotated, revoked or unreadable"
+                ));
                 // Once only: the reader task may report the end after the next tick.
                 state.conn.end();
                 close(&state.shared);
@@ -404,29 +503,57 @@ impl<S: Store> Engine<S> {
                         .into_iter()
                         .collect(),
                 ),
-                Event::MessageState { params, .. } => (
-                    envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
+                Event::MessageState {
+                    params, stranded, ..
+                } => {
+                    let params = MessageStateParamsV04::new(params, *stranded);
+                    (
+                        envelope::encode_event(EventName::MessageState, &params)
+                            .unwrap_or_default(),
+                        self.audience(event),
+                    )
+                }
+                Event::InboxAvailable { swarm, .. } => (
+                    envelope::encode_event(
+                        EventName::InboxAvailable,
+                        &InboxAvailableParams {
+                            swarm_id: Str(*swarm),
+                        },
+                    )
+                    .unwrap_or_default(),
                     self.audience(event),
                 ),
             };
-            let kind = match event {
-                Event::DeliveryAvailable { .. } => "delivery.available",
-                Event::LifecycleAvailable { .. } => "lifecycle.available",
-                Event::MessageState { .. } => "message.state",
-            };
-            if payload.is_empty() {
-                self.log
-                    .warn(&format!("event {kind} could not be encoded; dropped"));
-                continue;
+            self.send_event(event, &payload, &targets, budget);
+        }
+    }
+
+    fn send_event(&self, event: &Event, payload: &[u8], targets: &[&ConnState], budget: usize) {
+        let kind = match event {
+            Event::DeliveryAvailable { .. } => "delivery.available",
+            Event::LifecycleAvailable { .. } => "lifecycle.available",
+            Event::MessageState { .. } => "message.state",
+            Event::InboxAvailable { .. } => "inbox.available",
+        };
+        if payload.is_empty() {
+            self.log
+                .warn(&format!("event {kind} could not be encoded; dropped"));
+            return;
+        }
+        for target in targets {
+            if !send(&target.shared, payload, true, budget) {
+                self.log.warn(&format!(
+                    "event {kind} ({} bytes) dropped for a connection",
+                    payload.len()
+                ));
             }
-            for target in targets {
-                if !send(&target.shared, &payload, true, budget) {
-                    self.log.warn(&format!(
-                        "event {kind} ({} bytes) dropped for a connection",
-                        payload.len()
-                    ));
-                }
-            }
+        }
+    }
+
+    /// Logs what the start of the service met.
+    fn note_start(&mut self) {
+        for note in self.service.take_notes() {
+            self.log.warn(&format!("start: {note}"));
         }
     }
 
@@ -437,7 +564,10 @@ impl<S: Store> Engine<S> {
                 .log
                 .warn(&format!("tick failed: {}", e.code().as_str())),
         }
-        self.close_stale();
+        for note in self.service.take_notes() {
+            self.log.warn(&format!("timer: {note}"));
+        }
+        self.close_stale(false);
     }
 
     /// Answers a frame still queued after the drain deadline: `internal`.
@@ -506,6 +636,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     let mut last_tick = Instant::now();
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
+    engine.note_start();
     loop {
         let wait = engine
             .limits
@@ -570,7 +701,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
 }
 
 /// Answers an observer request that does not fit in the shadow share at once (SPEC
-/// §13.7): `shadow.submit` with every item `dropped` / `queue_share`, `shadow.gap`
+/// §13.7): `paseo.shadow.submit` with every item `dropped` / `queue_share`, `paseo.shadow.gap`
 /// with `busy`, and any other method with `forbidden` (not an observer method). Returns the frame and, for a submission, the drops to count.
 fn shadow_full(
     request: u64,
@@ -579,9 +710,9 @@ fn shadow_full(
     retry_after_ms: u64,
 ) -> (Vec<u8>, Option<(WindowId, u64)>) {
     match method {
-        Method::ShadowSubmit => {}
+        Method::Extension(ExtMethod::ShadowSubmit) => {}
         // The observer's other method waits for room.
-        Method::ShadowGap => {
+        Method::Extension(ExtMethod::ShadowGap) => {
             let busy = KernelError::Busy { retry_after_ms };
             return (error_frame(request, &busy), None);
         }
@@ -590,7 +721,7 @@ fn shadow_full(
         _ => return (error_frame(request, &KernelError::Forbidden), None),
     }
     let decoded = match envelope::parse_params(method, params) {
-        Ok(Params::ShadowSubmit(p)) => p.decode(),
+        Ok(Params::Extension(ExtParams::ShadowSubmit(p))) => p.decode(),
         Ok(_) => Err(KernelError::Internal),
         Err(e) => Err(e),
     };
@@ -617,16 +748,18 @@ fn shadow_full(
 
 /// Serves `listener` until `shutdown` completes, then drains (SPEC §12.1 order: the
 /// caller removes `discovery.json` before triggering `shutdown`). Accepts only peers
-/// whose user ID is `owner_uid`.
+/// whose user ID is `owner_uid`. A caller that announces the kernel before this calls
+/// [`Service::start`] first; it runs here when it did not.
 pub async fn serve<S: Store + Send + 'static>(
     listener: UnixListener,
-    service: Service<S>,
+    mut service: Service<S>,
     hello: KernelHello,
     limits: Limits,
     owner_uid: u32,
     shutdown: impl std::future::Future<Output = ()>,
     log: Arc<dyn Log>,
 ) -> Result<Report<S>, KernelError> {
+    service.start()?;
     let global = Arc::new(Global {
         queued: AtomicUsize::new(0),
         shadow_queued: AtomicUsize::new(0),
@@ -684,14 +817,14 @@ pub async fn serve<S: Store + Send + 'static>(
                     preauth_pending: AtomicBool::new(false),
                     out: out_tx,
                     out_bytes: AtomicUsize::new(0),
-                    closed: Notify::new(),
+                    closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
                 if tx.send(ToService::Open { conn, shared: shared.clone() }).is_err() {
                     break;
                 }
                 let (read, write) = stream.into_split();
-                tokio::spawn(writer(write, out_rx, shared.clone()));
+                tokio::spawn(writer(write, out_rx, conn, shared.clone(), limits, log.clone()));
                 tokio::spawn(reader(read, conn, shared, global.clone(), tx.clone(), limits, log.clone()));
             }
         }
@@ -706,26 +839,61 @@ pub async fn serve<S: Store + Send + 'static>(
     done_rx.await.map_err(|_| KernelError::Internal)
 }
 
+/// Why [`writer`] stopped before the end of a frame.
+enum Unwritten {
+    Failed,
+    /// The peer takes nothing: [`Limits::write_stall`] passed without one more byte.
+    Stalled,
+}
+
+async fn write_frame(
+    write: &mut OwnedWriteHalf,
+    mut bytes: &[u8],
+    stall: std::time::Duration,
+) -> Result<(), Unwritten> {
+    while !bytes.is_empty() {
+        match tokio::time::timeout(stall, write.write(bytes)).await {
+            Err(_) => return Err(Unwritten::Stalled),
+            Ok(Err(_) | Ok(0)) => return Err(Unwritten::Failed),
+            Ok(Ok(n)) => bytes = bytes.get(n..).unwrap_or_default(),
+        }
+    }
+    Ok(())
+}
+
+/// Writes the queued frames. A peer that does not read cannot hold this task: it ends
+/// when one write stalls for too long, and a short time after the connection was closed.
 async fn writer(
     mut write: OwnedWriteHalf,
     mut rx: amsc::UnboundedReceiver<Out>,
+    conn: u64,
     shared: Arc<Shared>,
+    limits: Limits,
+    log: Arc<dyn Log>,
 ) {
-    while let Some(out) = rx.recv().await {
-        match out {
-            Out::Frame(bytes) => {
-                let len = bytes.len();
-                if write.write_all(&bytes).await.is_err() {
-                    break;
-                }
-                shared.out_bytes.fetch_sub(len, Ordering::AcqRel);
+    let too_late = async {
+        closing(&shared).await;
+        tokio::time::sleep(limits.close_deadline).await;
+    };
+    tokio::pin!(too_late);
+    while let Some(Out::Frame(bytes)) = rx.recv().await {
+        let written = tokio::select! {
+            w = write_frame(&mut write, &bytes, limits.write_stall) => w,
+            () = &mut too_late => break,
+        };
+        match written {
+            Ok(()) => {
+                shared.out_bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
             }
-            Out::Close => break,
+            Err(Unwritten::Stalled) => {
+                log.warn(&format!("conn {conn}: closed: the client does not read"));
+                break;
+            }
+            Err(Unwritten::Failed) => break,
         }
     }
     let _ = write.shutdown().await;
-    shared.closed.notify_waiters();
-    shared.closed.notify_one();
+    close(&shared);
 }
 
 /// Gives `decoder` the frame limit in force now and returns it. The service raises it
@@ -776,7 +944,7 @@ async fn reader(
                 log.info(&format!("conn {conn}: handshake deadline"));
                 break;
             }
-            () = shared.closed.notified() => break,
+            () = closing(&shared) => break,
             r = read.read(chunk) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
@@ -795,7 +963,7 @@ async fn reader(
                 // An oversized or empty frame: close without a response (SPEC §3).
                 Err(_) => break 'conn,
             };
-            if global.shutting_down.load(Ordering::Acquire) {
+            if global.shutting_down.load(Ordering::Acquire) || *shared.closing.borrow() {
                 break 'conn;
             }
             // One decoder: the strict envelope decoder of proto. Anything that is not a
@@ -901,43 +1069,36 @@ async fn reader(
         }
     }
     global.release_unauthenticated(&shared);
-    let _ = shared.out.send(Out::Close);
+    close(&shared);
     let _ = tx.send(ToService::Closed { conn });
     log.info(&format!("conn {conn}: closed"));
 }
 
-/// Whether a connection negotiated at `version`, authenticated as `caller`,
-/// receives `event` (SPEC §7.1, §9, §14.1). A connection below the event's
-/// `min_version` (0.3 for an event about a `kernel` Swarm, set by the service)
-/// never does. Otherwise `delivery.available` goes to the driver's connections,
-/// and `message.state` to the driver that attested the sender and to operators
+/// Whether a connection authenticated as `caller` receives `event` (SPEC §7.1, §9,
+/// §14.1). `delivery.available` goes to the driver's connections,
+/// and `message.state` to the driver that attested the sender, if one did, and to operators
 /// that see the Swarm (`sees_swarm`); observers receive no events (SPEC §13.2).
 /// `lifecycle.available` names its one connection and is routed by the caller.
 fn receives(
-    version: Version,
     caller: &Caller,
     event: &Event,
     sees_swarm: impl FnOnce(&Caller, &SwarmId) -> bool,
 ) -> bool {
     match event {
-        Event::DeliveryAvailable {
-            driver,
-            min_version,
-        } => version >= *min_version && caller.principal == PrincipalRef::Driver(*driver),
-        Event::MessageState {
-            swarm,
-            driver,
-            min_version,
-            ..
-        } => {
-            version >= *min_version
-                && match caller.principal {
-                    PrincipalRef::Driver(d) => d == *driver,
-                    PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
-                    PrincipalRef::Observer(_) => false,
-                }
-        }
+        Event::DeliveryAvailable { driver } => caller.principal == PrincipalRef::Driver(*driver),
+        Event::MessageState { swarm, driver, .. } => match caller.principal {
+            PrincipalRef::Driver(d) => Some(d) == *driver,
+            PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
+            // A session reads states with message.get and message.list; its
+            // own event is `inbox.available`.
+            PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
+        },
         Event::LifecycleAvailable { .. } => false,
+        Event::InboxAvailable { swarm, member } => {
+            matches!(caller.principal, PrincipalRef::Session(_))
+                && caller.scopes.contains(swarm)
+                && caller.member.as_ref() == Some(member)
+        }
     }
 }
 
@@ -953,6 +1114,135 @@ mod tests {
             unauthenticated: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
+    }
+
+    /// An authenticated connection without a service, and what is queued for its client.
+    fn open() -> (Arc<Shared>, amsc::UnboundedReceiver<Out>) {
+        let (out, queued) = amsc::unbounded_channel();
+        let shared = Shared {
+            authenticated: AtomicBool::new(true),
+            counts_unauthenticated: AtomicBool::new(false),
+            max_frame: AtomicU32::new(MAX_FRAME),
+            in_flight: Mutex::new(BTreeSet::new()),
+            preauth_pending: AtomicBool::new(false),
+            out,
+            out_bytes: AtomicUsize::new(0),
+            closing: watch::Sender::new(false),
+            observer: Mutex::new(None),
+        };
+        (Arc::new(shared), queued)
+    }
+
+    fn block_on(test: impl Future<Output = ()>) {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let test = async {
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, test).await.expect("it hangs");
+        };
+        runtime.enable_all().build().unwrap().block_on(test);
+    }
+
+    /// No request goes to the service once the connection is closed, also when it has
+    /// arrived already (SPEC §8).
+    #[test]
+    fn a_closed_connection_hands_over_no_request() {
+        block_on(async {
+            for round in 0..40 {
+                let (shared, _queued) = open();
+                let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                let request = br#"{"id":1,"method":"swarm.list","params":{}}"#;
+                let bytes = frame::encode_frame(request, MAX_FRAME).unwrap();
+                client.write_all(&bytes).await.unwrap();
+                // The reader now finds the request and the close at the same time.
+                ours.readable().await.unwrap();
+                if round > 0 {
+                    close(&shared);
+                }
+                let (tx, rx) = mpsc::channel();
+                let (read, _write) = ours.into_split();
+                let global = Arc::new(global());
+                drop(client);
+                let limits = Limits::default();
+                reader(read, 1, shared, global, tx, limits, Arc::new(crate::NoLog)).await;
+                let handed = rx.iter().filter(|m| matches!(m, ToService::Frame { .. }));
+                assert_eq!(handed.count(), usize::from(round == 0), "round {round}");
+            }
+        });
+    }
+
+    /// The stall limit starts again whenever the socket takes more bytes (SPEC §8): one frame
+    /// may take much longer than the limit. The client is slow for a time, not for a number of
+    /// reads: how much one read returns differs, about 8 KiB on macOS and more on Linux.
+    /// After each pause it takes what is there, up to 128 KiB: Linux wakes the writer only
+    /// when most of the socket's buffer is empty again.
+    #[test]
+    fn a_frame_may_take_longer_than_the_stall_limit() {
+        block_on(async {
+            let stall = std::time::Duration::from_millis(500);
+            let slow = std::time::Duration::from_millis(1_200);
+            let bytes = &vec![7u8; 4 * 1_024 * 1_024][..];
+            for most in [8 * 1_024, 128 * 1_024] {
+                let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                let (read, mut write) = ours.into_split();
+                drop(read);
+                let start = std::time::Instant::now();
+                let client = async {
+                    let (mut all, mut buf) = (0, vec![0u8; most]);
+                    loop {
+                        if start.elapsed() < slow {
+                            tokio::time::sleep(stall / 10).await;
+                        }
+                        let mut taken = client.read(&mut buf).await.unwrap();
+                        if taken == 0 {
+                            break all;
+                        }
+                        while taken < 128 * 1_024 {
+                            match client.try_read(&mut buf) {
+                                Ok(n) if n > 0 => taken += n,
+                                _ => break,
+                            }
+                        }
+                        all += taken;
+                    }
+                };
+                // Ends with its half of the stream closed, so the client ends too.
+                let writer = async move {
+                    let written = write_frame(&mut write, bytes, stall).await;
+                    (written, start.elapsed())
+                };
+                let ((written, took), all) = tokio::join!(writer, client);
+                assert!(written.is_ok(), "reads of {most} bytes, {took:?}");
+                assert_eq!(all, bytes.len(), "reads of {most} bytes");
+                assert!(
+                    took.as_millis() > 1_000,
+                    "too fast to say anything: {took:?}, reads of {most} bytes"
+                );
+            }
+        });
+    }
+
+    /// What the client has taken no longer counts for the outbound queue.
+    #[test]
+    fn a_written_frame_frees_its_place_in_the_queue() {
+        block_on(async {
+            let (shared, queued) = open();
+            let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+            let (_read, write) = ours.into_split();
+            let limits = Limits::default();
+            let log = Arc::new(crate::NoLog);
+            tokio::spawn(writer(write, queued, 1, shared.clone(), limits, log));
+            let mut buf = [0u8; 104];
+            for n in 0..10 {
+                assert!(send(&shared, &[b' '; 100], false, 150), "frame {n}");
+                client.read_exact(&mut buf).await.unwrap();
+                while shared.out_bytes.load(Ordering::Acquire) > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // After the close nothing is added.
+            close(&shared);
+            assert!(!send(&shared, b" ", false, 150));
+        });
     }
 
     fn push_shadow(g: &Global, tx: &mpsc::Sender<ToService>, conn: u64) {
@@ -1016,12 +1306,8 @@ mod tests {
     mod audience {
         use super::super::receives;
         use swarm_kernel_core::ids::{DriverId, OperatorId, SwarmId};
-        use swarm_kernel_proto::handshake::Version;
         use swarm_kernel_server::Event;
         use swarm_kernel_server::caller::Caller;
-
-        const KERNEL: Version = Version::V0_3;
-        const NATIVE: Version = Version::V0_1;
 
         fn swarm() -> SwarmId {
             SwarmId::from_u128(1)
@@ -1031,24 +1317,21 @@ mod tests {
             DriverId::from_u128(2)
         }
 
-        fn available(min_version: Version) -> Event {
-            Event::DeliveryAvailable {
-                driver: driver(),
-                min_version,
-            }
+        fn available() -> Event {
+            Event::DeliveryAvailable { driver: driver() }
         }
 
-        fn state(min_version: Version) -> Event {
+        fn state() -> Event {
             Event::MessageState {
                 swarm: swarm(),
-                driver: driver(),
+                driver: Some(driver()),
                 params: serde_json::from_value(serde_json::json!({
                     "message_id": {"swarm_id": swarm().to_string(),
                         "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
                     "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap(),
-                min_version,
+                stranded: false,
             }
         }
 
@@ -1060,68 +1343,73 @@ mod tests {
             Caller::driver(driver(), [swarm()], false)
         }
 
-        /// SPEC §14.1 (Lead ruling #1647 R2): an event about a `kernel` Swarm
-        /// (`min_version` 0.3) reaches 0.3 operators and drivers and never a 0.1 or
-        /// 0.2 one; an event about a `native` Swarm reaches every version as before.
+        /// SPEC §9: work goes to its driver, a state to the attesting driver and to operators.
         #[test]
-        fn kernel_swarm_events_skip_lower_sessions() {
+        fn an_event_reaches_its_driver_and_a_state_the_operators() {
             let sees = |_: &Caller, _: &SwarmId| true;
-            for (event, operator_receives) in [
-                (available(KERNEL), false),
-                (available(NATIVE), false),
-                (state(KERNEL), true),
-                (state(NATIVE), true),
-            ] {
-                let kernel = matches!(
-                    event,
-                    Event::DeliveryAvailable { min_version, .. }
-                        | Event::MessageState { min_version, .. } if min_version == KERNEL
+            for (event, operator_receives) in [(available(), false), (state(), true)] {
+                assert!(receives(&own_driver(), &event, sees), "{event:?}");
+                assert_eq!(
+                    receives(&operator(), &event, sees),
+                    operator_receives,
+                    "{event:?}"
                 );
-                for version in [Version::V0_1, Version::V0_2, Version::V0_3] {
-                    let allowed = !kernel || version >= Version::V0_3;
-                    assert_eq!(
-                        receives(version, &own_driver(), &event, sees),
-                        allowed,
-                        "driver {version:?} {event:?}"
-                    );
-                    assert_eq!(
-                        receives(version, &operator(), &event, sees),
-                        allowed && operator_receives,
-                        "operator {version:?} {event:?}"
-                    );
-                }
             }
         }
 
-        /// The version tag narrows, never widens, the 0.2 audience: another driver,
-        /// an operator that does not see the Swarm and observers receive nothing at
-        /// any version; `lifecycle.available` is routed by connection, not here.
+        /// Another driver, an operator that does not see the Swarm and observers receive
+        /// nothing; `lifecycle.available` is routed by connection, not here.
         #[test]
-        fn the_tag_never_widens_the_audience() {
+        fn nobody_else_receives_an_event() {
             let other = Caller::driver(DriverId::from_u128(9), [swarm()], false);
             let observer =
                 Caller::observer(swarm_kernel_core::ids::ObserverId::from_u128(4), [swarm()]);
-            for event in [
-                available(NATIVE),
-                available(KERNEL),
-                state(NATIVE),
-                state(KERNEL),
-            ] {
-                for version in [Version::V0_2, Version::V0_3] {
-                    assert!(!receives(version, &other, &event, |_, _| true));
-                    assert!(!receives(version, &observer, &event, |_, _| true));
-                    assert!(!receives(version, &operator(), &event, |_, _| false));
-                }
+            for event in [available(), state()] {
+                assert!(!receives(&other, &event, |_, _| true));
+                assert!(!receives(&observer, &event, |_, _| true));
+                assert!(!receives(&operator(), &event, |_, _| false));
             }
             let lifecycle = Event::LifecycleAvailable {
                 connection: swarm_kernel_server::caller::ConnectionId(1),
             };
-            assert!(!receives(
-                Version::V0_3,
-                &own_driver(),
-                &lifecycle,
-                |_, _| true
-            ));
+            assert!(!receives(&own_driver(), &lifecycle, |_, _| true));
+        }
+    }
+
+    /// SPEC §15.9: `inbox.available` goes to the member's own session connections.
+    #[test]
+    fn an_inbox_hint_reaches_only_its_member() {
+        use swarm_kernel_core::ids::{CredentialId, DriverId, OperatorId};
+        let swarm = SwarmId::from_u128(1);
+        let bob: swarm_kernel_core::ids::MemberId = "bob".parse().unwrap();
+        let event = Event::InboxAvailable {
+            swarm,
+            member: bob.clone(),
+        };
+        let session = |member: Option<&str>, swarm| Caller {
+            member: member.map(|m| m.parse().unwrap()),
+            ..Caller::session(CredentialId::from_u128(5), swarm)
+        };
+        let named = |c: Caller| Caller {
+            member: Some(bob.clone()),
+            ..c
+        };
+        for (caller, want) in [
+            (session(Some("bob"), swarm), true),
+            (session(Some("alice"), swarm), false),
+            (session(Some("bob"), SwarmId::from_u128(2)), false),
+            (session(None, swarm), false),
+            (
+                named(Caller::operator(OperatorId::from_u128(3), [swarm])),
+                false,
+            ),
+            (
+                named(Caller::driver(DriverId::from_u128(2), [swarm], false)),
+                false,
+            ),
+        ] {
+            let got = receives(&caller, &event, |_, _| true);
+            assert_eq!(got, want, "{caller:?}");
         }
     }
 
@@ -1133,7 +1421,7 @@ mod tests {
         use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
         use swarm_kernel_core::traits::WallMs;
         use swarm_kernel_server::auth::{revoke_principal, rotate_principal};
-        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
         use swarm_kernel_testkit::harness::{Harness, SWARM};
         use swarm_kernel_testkit::store::MemoryStore;
 
@@ -1167,7 +1455,7 @@ mod tests {
                     engine: Engine {
                         service: h.service,
                         hello: KernelHello {
-                            versions: vec![Version::V0_3],
+                            versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
                             instance: KernelInstanceId::from_u128(2),
                             node: NodeId::from_u128(1),
                             max_frame: MAX_FRAME,
@@ -1199,13 +1487,12 @@ mod tests {
                     preauth_pending: AtomicBool::new(false),
                     out,
                     out_bytes: AtomicUsize::new(0),
-                    closed: Notify::new(),
+                    closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
-                let mut connection =
-                    Connection::authenticated_at(self.principals[&who].clone(), Version::V0_3)
-                        .with_id(ConnectionId(conn));
-                connection.set_credential_epoch(Some(epoch));
+                let mut connection = Connection::authenticated(self.principals[&who].clone())
+                    .with_id(ConnectionId(conn));
+                connection.set_credential_epoch(epoch);
                 let state = ConnState {
                     conn: connection,
                     shared,
@@ -1228,6 +1515,10 @@ mod tests {
 
             /// Routes one event of each kind, the lifecycle hint to connection `hinted`.
             fn route_all(&mut self, hinted: u64) {
+                self.route_marked(hinted, false);
+            }
+
+            fn route_marked(&mut self, hinted: u64, stranded: bool) {
                 let driver = self.principals[&DRIVER].driver_id().unwrap();
                 let params = serde_json::from_value(serde_json::json!({
                     "message_id": {"swarm_id": SWARM,
@@ -1236,18 +1527,15 @@ mod tests {
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap();
                 self.engine.route(&[
-                    Event::DeliveryAvailable {
-                        driver,
-                        min_version: Version::V0_3,
-                    },
+                    Event::DeliveryAvailable { driver },
                     Event::LifecycleAvailable {
                         connection: ConnectionId(hinted),
                     },
                     Event::MessageState {
                         swarm: SWARM.parse().unwrap(),
-                        driver,
+                        driver: Some(driver),
                         params,
-                        min_version: Version::V0_3,
+                        stranded,
                     },
                 ]);
             }
@@ -1278,6 +1566,156 @@ mod tests {
                 DRIVER => &["delivery.available", "lifecycle.available", "message.state"],
                 _ => &[],
             }
+        }
+
+        #[derive(Default)]
+        struct Lines(std::sync::Mutex<Vec<String>>);
+
+        impl Log for Lines {
+            fn info(&self, _: &str) {}
+            fn warn(&self, line: &str) {
+                self.0.lock().unwrap().push(line.to_owned());
+            }
+        }
+
+        /// SPEC §15.9: a stranded message is marked, and nobody gets the mark as `false`.
+        #[test]
+        fn the_stranded_mark_is_sent_only_when_it_is_set() {
+            for stranded in [false, true] {
+                let mut kit = Kit::new();
+                kit.route_marked(DRIVER, stranded);
+                for conn in [OPERATOR, DRIVER] {
+                    let mut states = Vec::new();
+                    while let Ok(Out::Frame(bytes)) =
+                        kit.received.get_mut(&conn).unwrap().try_recv()
+                    {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                        if v["event"] == "message.state" {
+                            states.push(v["params"].clone());
+                        }
+                    }
+                    assert_eq!(states.len(), 1, "{conn}");
+                    let mark = states[0].get("stranded");
+                    let want = stranded.then_some(&serde_json::Value::Bool(true));
+                    assert_eq!(mark, want, "{conn} {stranded}");
+                    assert_eq!(states[0]["state"], "queued");
+                }
+            }
+        }
+
+        /// SPEC §15.11 "A damaged Swarm": the tick that marks a Swarm logs it, once, and
+        /// does not leave the line to the next request.
+        #[test]
+        fn the_timer_logs_a_mark_at_once() {
+            use swarm_kernel_core::traits::{AuthorityStore, PolicyRecord, WallMs};
+            use swarm_kernel_testkit::backend::FixtureStore;
+            let mut kit = Kit::new();
+            let lines = Arc::new(Lines::default());
+            kit.engine.log = lines.clone();
+            let swarm: SwarmId = SWARM.parse().unwrap();
+            let store = kit.engine.service.store_mut();
+            let mut record = store.authority(&swarm).unwrap().unwrap();
+            record.authority = swarm_kernel_core::authority::Authority::Kernel;
+            record.ext.mode_revision = 1;
+            store.seed_authority(record);
+            let policy = PolicyRecord {
+                swarm,
+                revision: 1,
+                digest: String::new(),
+                policy_digest: String::new(),
+                policy: b"secret{".to_vec(),
+                committed_at: WallMs(1),
+            };
+            FixtureStore::seed_policy(store, policy).unwrap();
+            for _ in 0..3 {
+                kit.engine.tick();
+            }
+            let lines = lines.0.lock().unwrap().clone();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let start = format!("timer: swarm {SWARM}: a stored policy row is damaged");
+            assert!(lines.iter().all(|l| l.starts_with(&start)), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("secret")), "{lines:?}");
+        }
+
+        /// A service whose start fails takes no connection (SPEC §15.11).
+        #[test]
+        fn a_service_that_cannot_start_serves_nobody() {
+            let faults = Arc::new(Failpoints::new());
+            let store = MemoryStore::new(faults.clone());
+            let kit = Kit::new();
+            let service = Service::new(
+                store,
+                Arc::new(ManualClock::new(swarm_kernel_core::traits::WallMs(1))),
+                Arc::new(SeededRandom::new(1)),
+                faults.clone(),
+                *kit.engine.service.config(),
+            )
+            .unwrap();
+            faults.arm("store.read", 1);
+            let path = std::env::temp_dir().join(format!("skt-start-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let served = runtime.block_on(async {
+                let listener = UnixListener::bind(&path).unwrap();
+                // Without the start it would serve, stop at once and report no error.
+                let stopped = std::future::ready(());
+                let log = Arc::new(crate::NoLog);
+                let limits = Limits::default();
+                serve(listener, service, kit.engine.hello, limits, 0, stopped, log).await
+            });
+            let _ = std::fs::remove_file(&path);
+            assert!(served.is_err());
+        }
+
+        /// The service thread corrects a wait that the clock stretched before it takes
+        /// the first message: here it ends at once, with no request and no timer pass.
+        #[test]
+        fn the_service_thread_starts_with_the_kernels_own_work() {
+            use swarm_kernel_core::availability::{
+                AvailabilityRecord, AvailabilityStore, AvailabilityWrite, OutageReason, OutageState,
+            };
+            use swarm_kernel_core::traits::WallMs;
+            let mut kit = Kit::new();
+            let now = WallMs(1_000_000);
+            let record = AvailabilityRecord {
+                swarm: SWARM.parse().unwrap(),
+                member: "alice".parse().unwrap(),
+                epoch: 1,
+                state: OutageState::Unavailable,
+                reason: OutageReason::Unknown,
+                report: None,
+                since: now,
+                reported_at: now,
+                retry_after_ms: Some(60_000),
+                wait_end: Some(WallMs(u64::MAX >> 12)),
+                probe: None,
+            };
+            let store = kit.engine.service.store_mut();
+            store
+                .write_availability(AvailabilityWrite {
+                    swarm: record.swarm,
+                    member: record.member.clone(),
+                    expected: None,
+                    next: Some(record.clone()),
+                    deadlines: Vec::new(),
+                    audit: Vec::new(),
+                    at: now,
+                })
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            drop(tx);
+            kit.engine.service.start().unwrap();
+            let report = run_engine(kit.engine, rx);
+            let store = report.service.store();
+            let stored = store
+                .availability(&record.swarm, &record.member)
+                .unwrap()
+                .unwrap();
+            assert!(stored.wait_end < record.wait_end, "{stored:?}");
         }
 
         /// SPEC §12.2: after a rotation or a revocation, an idle connection of that
@@ -1337,6 +1775,92 @@ mod tests {
             }
         }
 
+        /// Lead #292: every caller the handshake authenticates carries its
+        /// principal's current credential epoch (here 2, after a rotation), for each
+        /// role, so the write fence's epoch-less cases are in-process callers only.
+        /// The connection then answers a request after the next rotation with
+        /// `unauthenticated` and closes.
+        #[test]
+        fn a_handshake_always_records_the_credential_epoch() {
+            use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
+            use swarm_kernel_proto::b64;
+            use swarm_kernel_proto::handshake::PrincipalKind;
+            use swarm_kernel_server::auth::create_principal;
+            let mut kit = Kit::new();
+            let rng = SeededRandom::new(11);
+            let store = kit.engine.service.store_mut();
+            let op = create_principal(store, &rng, None, PrincipalKind::Operator, AT).unwrap();
+            let PrincipalRef::Operator(op_id) = op.principal else {
+                panic!("operator expected")
+            };
+            let drv =
+                create_principal(store, &rng, Some(op_id), PrincipalKind::Driver, AT).unwrap();
+            let obs =
+                create_principal(store, &rng, Some(op_id), PrincipalKind::Observer, AT).unwrap();
+            for (conn, role, version, issued) in [
+                (20, "operator", "0.4", &op),
+                (21, "driver", "0.4", &drv),
+                (22, "observer", "0.4", &obs),
+            ] {
+                let token =
+                    rotate_principal(kit.engine.service.store_mut(), &rng, &issued.principal, AT)
+                        .unwrap()
+                        .token;
+                let epoch = kit
+                    .engine
+                    .service
+                    .store()
+                    .principal(&issued.principal)
+                    .unwrap()
+                    .unwrap()
+                    .epoch;
+                assert_eq!(epoch, 2, "{role}");
+                let (out, received) = amsc::unbounded_channel();
+                let shared = Arc::new(Shared {
+                    authenticated: AtomicBool::new(false),
+                    counts_unauthenticated: AtomicBool::new(false),
+                    max_frame: AtomicU32::new(MAX_FRAME),
+                    in_flight: Mutex::new(BTreeSet::new()),
+                    preauth_pending: AtomicBool::new(false),
+                    out,
+                    out_bytes: AtomicUsize::new(0),
+                    closing: watch::Sender::new(false),
+                    observer: Mutex::new(None),
+                });
+                kit.received.insert(conn, received);
+                kit.engine.open(conn, shared);
+                let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
+                    "versions": [version], "role": role,
+                    "capabilities": if role == "observer" { &["ext.paseo"][..] } else { &[] },
+                    "client_nonce": b64::encode(&[1; 32])}});
+                kit.engine
+                    .frame(conn, hello.to_string().as_bytes(), Some(1));
+                let auth = serde_json::json!({"id": 2, "method": "auth",
+                    "params": {"token": token}});
+                kit.engine.frame(conn, auth.to_string().as_bytes(), Some(2));
+                let caller = kit.engine.conns[&conn].conn.caller().cloned();
+                assert_eq!(
+                    caller.map(|c| (c.principal, c.credential_epoch)),
+                    Some((issued.principal, Some(2))),
+                    "{role}"
+                );
+                // The hello and auth replies (results, which `take` does not read).
+                let received = kit.received.get_mut(&conn).unwrap();
+                let mut replies = 0;
+                while let Ok(item) = received.try_recv() {
+                    assert!(matches!(item, Out::Frame(_)), "{role}: closed");
+                    replies += 1;
+                }
+                assert_eq!(replies, 2, "{role}");
+            }
+            // The epoch is checked: after one more rotation the operator's next
+            // request is refused and its connection closes.
+            rotate_principal(kit.engine.service.store_mut(), &rng, &op.principal, AT).unwrap();
+            let request = br#"{"id":3,"method":"swarm.list","params":{}}"#;
+            kit.engine.frame(20, request, Some(3));
+            assert_eq!(kit.take(20), ["unauthenticated", "closed"]);
+        }
+
         /// The new token's connection works while the old one ends.
         #[test]
         fn a_connection_with_the_new_token_goes_on() {
@@ -1364,22 +1888,19 @@ mod tests {
             assert_eq!(kit.take(DRIVER), ["unauthenticated", "closed"]);
         }
 
-        /// While credentials cannot be read, no event is sent and no connection is
-        /// closed; afterwards both go on as before.
+        /// A principal whose record cannot be read gets no event, and its idle connection
+        /// closes with the next timer pass (SPEC §15.11).
         #[test]
-        fn an_unreadable_credential_gets_no_events_and_stays_open() {
+        fn an_unreadable_credential_gets_no_events_and_closes() {
             let mut kit = Kit::new();
             kit.engine.service.store_mut().set_corrupt(true);
             kit.route_all(DRIVER);
-            kit.engine.tick();
             for conn in [OPERATOR, DRIVER, OBSERVER] {
-                assert!(kit.take(conn).is_empty(), "{conn}");
+                assert!(kit.take(conn).is_empty(), "{conn} events");
             }
-            kit.engine.service.store_mut().set_corrupt(false);
-            kit.route_all(DRIVER);
             kit.engine.tick();
             for conn in [OPERATOR, DRIVER, OBSERVER] {
-                assert_eq!(kit.take(conn), events_of(conn), "{conn}");
+                assert_eq!(kit.take(conn), ["closed"], "{conn} tick");
             }
         }
     }

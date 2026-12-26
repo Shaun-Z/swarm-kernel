@@ -1,5 +1,7 @@
 # Phase 3 plugin contracts
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 Design for the Paseo plugin as the kernel-primary Driver. The accepted ADR
 selects one passphrase approval per manual spawn approval, gated rollback
 including offline, detection-only for native bypass, and drain-before-cutover.
@@ -7,7 +9,7 @@ New kernel-primary work is refused during outages. There is no local admission
 queue. Off and Shadow keep the phase-2 path outside an explicit transition.
 Shadow comparisons never supply authoritative state. The examples below name
 local states and records, rather than prescribing wire enum names.
-[Accepted ADR](../../.forge/adr/261209-140000-kernel-phase3-kernel-primary.md) ·
+[Accepted ADR](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261209-140000-kernel-phase3-kernel-primary.md) ·
 [Switch inventory](phase3-switch-inventory.md) ·
 [Member lifecycle](phase3-member-lifecycle.md)
 
@@ -266,7 +268,7 @@ without a valid attachment while the kernel is stopped. Neither the home
 lock nor loss of attachment settles an already-submitted Paseo effect. The CLI releases the
 lock only after its durable result exists, and a restarted kernel honors
 the committed mode.
-[Offline contract](../../.forge/adr/261209-140000-kernel-phase3-kernel-primary.md#L185) ·
+[Offline contract](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261209-140000-kernel-phase3-kernel-primary.md#L185) ·
 [Kernel-home lock](../crates/kernel/src/home.rs#L212)
 
 **Durable records.** The approval plan includes the exact operation ID,

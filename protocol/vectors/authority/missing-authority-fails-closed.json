@@ -2,11 +2,11 @@
   "id": "authority-missing-authority-fails-closed",
   "spec_section": "14.2",
   "applies_to": "kernel",
-  "description": "SPEC \u00a714.2 \u2014 a missing or unreadable authority row fails closed with corrupt_store; driver.lease skips the Swarm. [ATK-008]",
+  "description": "SPEC §14.2 — a missing or unreadable authority row fails closed with corrupt_store; driver.lease skips the Swarm. [ATK-008]",
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,21 +26,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -53,6 +53,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -140,16 +143,8 @@
             }
           },
           {
-            "name": "low",
-            "version": "0.2",
-            "method": "policy.get",
-            "params": {
-              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
-            }
-          },
-          {
             "name": "mode",
-            "method": "swarm.mode.get",
+            "method": "paseo.swarm.mode.get",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
             }
@@ -170,10 +165,6 @@
           "step_expectations": [
             {
               "name": "get",
-              "error_code": "corrupt_store"
-            },
-            {
-              "name": "low",
               "error_code": "corrupt_store"
             },
             {
@@ -211,16 +202,8 @@
             }
           },
           {
-            "name": "low",
-            "version": "0.2",
-            "method": "policy.get",
-            "params": {
-              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
-            }
-          },
-          {
             "name": "mode",
-            "method": "swarm.mode.get",
+            "method": "paseo.swarm.mode.get",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
             }
@@ -241,10 +224,6 @@
           "step_expectations": [
             {
               "name": "get",
-              "error_code": "corrupt_store"
-            },
-            {
-              "name": "low",
               "error_code": "corrupt_store"
             },
             {

@@ -80,13 +80,13 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "bob", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "bob", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}
             },
             "policy_revision": 4,
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -270,7 +270,7 @@ mod tests {
             &mut term,
             &parsed,
             &rcpt,
-            WallMs(NOW + 1000),
+            &|| WallMs(NOW + 1000),
             &mut |p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()),
         )
         .unwrap();
@@ -384,16 +384,18 @@ mod tests {
         }
         assert!(stdout_s.len() <= 1_114_112);
 
-        // Broken stdout -> exit 1 with output_failed on stderr.
-        let mut child = Command::new(BIN)
+        // Broken stdout -> exit 1 with output_failed on stderr. The read end is closed
+        // before the child starts, so no write can reach the pipe first.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = Command::new(BIN)
             .arg("--home")
             .arg(&home.path)
             .args(["swarm", "show", "--swarm", SWARM])
-            .stdout(Stdio::piped())
+            .stdout(writer)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        drop(child.stdout.take());
         let broken = child.wait_with_output().unwrap();
         assert_eq!(broken.status.code(), Some(1));
         let b_err = String::from_utf8_lossy(&broken.stderr);

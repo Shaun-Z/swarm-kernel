@@ -3,6 +3,152 @@
   "$id": "urn:swarm-kernel:0.1:session",
   "title": "Swarm Kernel Protocol 0.1 — session binding (SPEC §7; ADR 034149 §1)",
   "$defs": {
+    "session.open.params": {
+      "x-since": "0.4",
+      "description": "Pull-only session owned by the operator, binding kind none (SPEC §15.4). Gated as session.credential.issue.",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "expected_session": {
+          "description": "Compare-and-set on the member's current session, absence included: null means the member has no current session (SPEC §15.4, R2 item 3).",
+          "oneOf": [
+            { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+            { "type": "null" }
+          ]
+        },
+        "credential": {
+          "type": "object",
+          "properties": {
+            "ceiling": {
+              "$ref": "urn:swarm-kernel:0.4:credential#/$defs/ceiling"
+            },
+            "ttl_ms": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 604800000
+            }
+          },
+          "additionalProperties": false
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "member_id",
+        "expected_session",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "session.open.result": {
+      "x-since": "0.4",
+      "description": "credential_id, token and expires_at_ms only on the first execution; a replay returns credential_withheld: true and never the token.",
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "revoked": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "credential_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/credential_id"
+        },
+        "token": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+        },
+        "expires_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "credential_withheld": {
+          "const": true
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "session.bind.params_v0_4": {
+      "x-since": "0.4",
+      "description": "binding.kind must be declared at the caller's attachment and equal the intent's binding_kind (SPEC §15.4, §15.8).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "binding": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "member_id",
+        "binding",
+        "operation_id",
+        "intent_id"
+      ],
+      "additionalProperties": false
+    },
+    "session.end.params": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "reason": {
+          "enum": [
+            "archived",
+            "exited",
+            "lost"
+          ]
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "session",
+        "reason",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "session.end.result": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "ended": {
+          "type": "boolean",
+          "description": "false when the session had already ended"
+        }
+      },
+      "required": [
+        "ended"
+      ],
+      "additionalProperties": false
+    },
     "session.bind.params": {
       "type": "object",
       "properties": {
@@ -30,6 +176,27 @@
       },
       "required": ["session"],
       "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "session.bind": {
+      "since": "0.1",
+      "roles": [
+        "driver"
+      ]
+    },
+    "session.end": {
+      "since": "0.4",
+      "roles": [
+        "driver",
+        "operator"
+      ]
+    },
+    "session.open": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ]
     }
   }
 }

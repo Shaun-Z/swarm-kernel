@@ -1,0 +1,346 @@
+{
+  "id": "authority-attach-cycle-without-echo",
+  "spec_section": "15.12",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a714.2, \u00a715.12 \u2014 a whole attach cycle on a connection without the ext.paseo echo: equal, lower and higher worker_generation, a failed write that leaves the old attachment, and an intent that lapses. No result has mode_revision. [ATK-016, ATK-027]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "pool": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "pool": "codex"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "intents": [
+        {
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
+          "kind": "create",
+          "member_id": "alice",
+          "origin": "apply",
+          "replay_key": "rk-alice",
+          "state": "pending",
+          "lease_epoch": 0,
+          "launch_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "prompt_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "first",
+        "connection": "w1",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 5,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-first"
+        }
+      },
+      {
+        "name": "lease",
+        "connection": "w1",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "equal",
+        "connection": "w2",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 5,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-equal"
+        }
+      },
+      {
+        "name": "superseded",
+        "connection": "w1",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "lower",
+        "connection": "w3",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 4,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-lower"
+        }
+      },
+      {
+        "name": "failed",
+        "fail_point": "store.attach",
+        "connection": "w3",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 6,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-failed"
+        }
+      },
+      {
+        "name": "still",
+        "connection": "w2",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "higher",
+        "connection": "w3",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 6,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-higher"
+        }
+      },
+      {
+        "name": "replaced",
+        "connection": "w2",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "gone",
+        "close": "w3"
+      },
+      {
+        "name": "back",
+        "connection": "w4",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 6,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-back"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "first",
+        "result": {
+          "driver_epoch": 1
+        }
+      },
+      {
+        "name": "lease",
+        "result_fields": {
+          "intents.0.intent_id": "int_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "equal",
+        "result": {
+          "driver_epoch": 2
+        }
+      },
+      {
+        "name": "superseded",
+        "error_code": "conflict",
+        "error_reason": "attachment_revoked"
+      },
+      {
+        "name": "lower",
+        "error_code": "conflict",
+        "error_reason": "stale_worker"
+      },
+      {
+        "name": "failed",
+        "error_code": "internal"
+      },
+      {
+        "name": "still",
+        "result": {
+          "intents": []
+        }
+      },
+      {
+        "name": "higher",
+        "result": {
+          "driver_epoch": 3
+        }
+      },
+      {
+        "name": "replaced",
+        "error_code": "conflict",
+        "error_reason": "attachment_revoked"
+      },
+      {
+        "name": "back",
+        "result": {
+          "driver_epoch": 4
+        }
+      }
+    ],
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "driver_epoch": 4,
+        "worker_generation": 6
+      }
+    },
+    "intents_of": {
+      "alice": [
+        {
+          "kind": "create",
+          "state": "uncertain",
+          "outcome_unknown": true,
+          "lease_epoch": 1
+        }
+      ]
+    },
+    "audit_counts": {
+      "driver.attached": 4,
+      "driver.attach.stale_worker": 1
+    }
+  }
+}

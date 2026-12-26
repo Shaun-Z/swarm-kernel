@@ -52,12 +52,45 @@
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
-            "role_id": "orchestrator"
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "team.message"
+              },
+              {
+                "capability": "shell"
+              },
+              {
+                "capability": "web.search"
+              },
+              {
+                "capability": "web.fetch"
+              },
+              {
+                "capability": "files.read"
+              },
+              {
+                "capability": "files.write"
+              },
+              {
+                "capability": "swarm.terminate"
+              },
+              {
+                "capability": "paseo:read"
+              },
+              {
+                "capability": "paseo:swarm.propose"
+              }
+            ]
           },
           {
             "role_id": "parent-role",
@@ -97,38 +130,38 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "parent",
             "role_id": "parent-role",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "peer-a",
             "role_id": "peer-role",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "peer-b",
             "role_id": "peer-role",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "child",
             "role_id": "child-role",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "parent"
           },
           {
             "member_id": "child-no-msg",
             "role_id": "child-empty",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "parent"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },

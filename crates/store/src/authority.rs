@@ -4,30 +4,27 @@
 //! half-present optional group or a missing row of a registered Swarm is
 //! [`StoreError::Corrupt`], so every caller refuses (fail closed).
 
-use std::collections::BTreeSet;
-
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AuthMethod, Authority, AuthorityRecord,
-    Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord,
-    ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Placement,
-    Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
+    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
+    validate_binding_kinds,
 };
-use swarm_kernel_core::ids::{
-    HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
-};
-use swarm_kernel_core::operator::GrantId;
+use swarm_kernel_core::ext_paseo::switch::{SwitchState, TransitionRecord};
+use swarm_kernel_core::ids::{BindingKind, DriverId, MAX_SAFE_INTEGER, SwarmId};
 use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
 };
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
-use crate::{
-    AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
-};
+use crate::codec::{corrupt, int, missing, some, sql_err, uint};
+use crate::damage::Of;
+use crate::ext_paseo::swarms;
+#[cfg(feature = "test-fixtures")]
+use crate::ext_paseo::switch::insert_transition;
+use crate::ext_paseo::switch::open_transition;
+use crate::{AuditCtx, SqliteStore, points, push_audit, upsert_operation};
 
-fn ranged(value: i64) -> Result<u64, StoreError> {
+pub(crate) fn ranged(value: i64) -> Result<u64, StoreError> {
     let v = uint(value)?;
     if v <= MAX_SAFE_INTEGER {
         Ok(v)
@@ -36,227 +33,132 @@ fn ranged(value: i64) -> Result<u64, StoreError> {
     }
 }
 
-fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>, StoreError> {
-    match (a, b) {
-        (Some(a), Some(b)) => Ok(Some((a, b))),
-        (None, None) => Ok(None),
-        _ => Err(corrupt()),
-    }
-}
-
 /// Inserts the record of a newly registered Swarm (inside the registration
 /// transaction).
-pub(crate) fn insert(tx: &Transaction<'_>, r: &AuthorityRecord) -> Result<(), StoreError> {
-    let (rp, rw, rt) = match &r.registration {
-        Some(g) => (
-            Some(g.project_ref.as_str()),
-            Some(g.workspace_ref.as_str()),
-            Some(g.team_title.as_str()),
-        ),
-        None => (None, None, None),
-    };
-    let (pp, pw) = match &r.placement {
-        Some(p) => (Some(p.project_ref.as_str()), Some(p.workspace_ref.as_str())),
-        None => (None, None),
+pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreError> {
+    let (title, placement) = match &r.origin {
+        SwarmOrigin::Created(c) => (c.title.as_deref(), c.placement.as_deref()),
+        SwarmOrigin::Registered => (None, None),
     };
     tx.execute(
-        "INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
-            driver_epoch, worker_generation, placement_revision, placement_project,
-            placement_workspace, registration_project, registration_workspace,
-            registration_title, registration_revision, registered_at, lineage_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        &format!(
+            "INSERT INTO swarm_authority ({CORE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
         params![
-            r.swarm.to_string(),
             r.authority.as_str(),
-            r.native_mode.as_str(),
-            int(r.mode_revision)?,
             int(r.driver_epoch)?,
             int(r.worker_generation)?,
             int(r.placement_revision)?,
-            pp,
-            pw,
-            rp,
-            rw,
-            rt,
-            int(r.registration_revision)?,
             int(r.registered_at.0)?,
             int(r.lineage_revision)?,
+            r.origin.as_str(),
+            title.unwrap_or_default(),
+            placement.unwrap_or_default(),
+            r.swarm.to_string(),
         ],
     )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
-}
-
-type TransitionRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    Option<i64>,
-    Option<String>,
-);
-
-const TRANSITION_COLUMNS: &str = "transition_id, operation_id, from_authority, to_authority,
-    phase, started_at, drain_deadline, committed_at, auth_method";
-
-fn transition_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionRow> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-        r.get(8)?,
-    ))
-}
-
-fn transition(row: TransitionRow) -> Result<TransitionRecord, StoreError> {
-    let (id, op, from, to, phase, started, deadline, committed, auth) = row;
-    Ok(TransitionRecord {
-        transition_id: parse::<TransitionId>(&id)?,
-        operation_id: OperationId::parse(&op).map_err(|_| corrupt())?,
-        from: Authority::parse(&from).ok_or_else(corrupt)?,
-        to: Authority::parse(&to).ok_or_else(corrupt)?,
-        phase: TransitionPhase::parse(&phase).ok_or_else(corrupt)?,
-        started_at: WallMs(ranged(started)?),
-        drain_deadline: WallMs(ranged(deadline)?),
-        committed_at: committed.map(ranged).transpose()?.map(WallMs),
-        auth_method: auth
-            .map(|a| AuthMethod::parse(&a).ok_or_else(corrupt))
-            .transpose()?,
-    })
-}
-
-fn open_transition(
-    c: &Connection,
-    swarm: &SwarmId,
-) -> Result<Option<TransitionRecord>, StoreError> {
-    let mut stmt = c
-        .prepare(&format!(
-            "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
-             WHERE swarm_id = ?1 AND phase IN ('fencing_in', 'draining_out')"
-        ))
-        .map_err(|e| sql_err(&e))?;
-    let rows = stmt
-        .query_map([swarm.to_string()], transition_row)
-        .map_err(|e| sql_err(&e))?;
-    let mut open = Vec::new();
-    for row in rows {
-        open.push(transition(row.map_err(|e| sql_err(&e))?)?);
+    .map_err(|e| sql_err(&e))?;
+    // A created Swarm has the default, and no row.
+    if matches!(r.origin, SwarmOrigin::Registered) || r.ext != SwitchState::default() {
+        swarms::insert(tx, &r.swarm, &r.ext)?;
     }
-    // The unique index allows one; anything else is not a state we can act on.
-    match open.len() {
-        0 => Ok(None),
-        1 => Ok(open.pop()),
-        _ => Err(corrupt()),
-    }
+    Ok(())
 }
 
-type AuthorityRow = (
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    i64,
-    [Option<String>; 5],
-    i64,
-    i64,
-    i64,
-);
+/// The columns of `swarm_authority` itself; the Swarm is the last one.
+const CORE_COLUMNS: &str = "authority, driver_epoch, worker_generation, placement_revision, \
+    registered_at, lineage_revision, origin, created_title, created_placement, swarm_id";
+
+/// Where the Swarm is in [`authority_columns`].
+pub(crate) const AUTHORITY_SWARM: usize = 9;
+
+/// What [`authority_from`] reads, of the two tables joined.
+pub(crate) fn authority_columns() -> String {
+    format!("{CORE_COLUMNS}, {}", swarms::STATE_COLUMNS)
+}
+
+/// Whether a stored row reads, without the open switch of its Swarm.
+pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
+    let swarm = r.get::<_, String>(AUTHORITY_SWARM);
+    let swarm = swarm.ok().and_then(|s| s.parse().ok());
+    swarm.is_some_and(|swarm| matches!(authority_from(&swarm, r, None), Ok(Ok(_))))
+}
 
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
 /// registered without a valid record.
 pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
-    let registered: Option<String> = c
-        .query_row(
-            "SELECT swarm_id FROM swarms WHERE swarm_id = ?1",
-            [swarm.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    if registered.is_none() {
-        return Ok(None);
-    }
-    let row: Option<AuthorityRow> = c
-        .query_row(
-            "SELECT authority, native_mode, mode_revision, driver_epoch, worker_generation,
-                placement_revision, placement_project, placement_workspace,
-                registration_project, registration_workspace, registration_title,
-                registration_revision, registered_at, lineage_revision
-             FROM swarm_authority WHERE swarm_id = ?1",
-            [swarm.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
-                    r.get(11)?,
-                    r.get(12)?,
-                    r.get(13)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    let (authority, mode, revision, epoch, generation, placement_revision, refs, reg_rev, at, lin) =
-        row.ok_or_else(corrupt)?;
-    let [pp, pw, rp, rw, rt] = refs;
-    let placement = pair(pp, pw)?.map(|(project_ref, workspace_ref)| Placement {
-        project_ref,
-        workspace_ref,
-    });
-    let registration = match (rp, rw, rt) {
-        (Some(project_ref), Some(workspace_ref), Some(team_title)) => Some(Registration {
-            project_ref,
-            workspace_ref,
-            team_title,
-        }),
-        (None, None, None) => None,
-        _ => return Err(corrupt()),
-    };
-    let record = AuthorityRecord {
-        swarm: *swarm,
-        authority: Authority::parse(&authority).ok_or_else(corrupt)?,
-        native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
-        mode_revision: ranged(revision)?,
-        driver_epoch: ranged(epoch)?,
-        worker_generation: ranged(generation)?,
-        placement_revision: ranged(placement_revision)?,
-        placement,
-        transition: open_transition(c, swarm)?,
-        registration,
-        registration_revision: ranged(reg_rev)?,
-        registered_at: WallMs(ranged(at)?),
-        lineage_revision: ranged(lin)?,
-    };
-    if record.is_consistent() {
-        Ok(Some(record))
-    } else {
-        Err(corrupt())
-    }
+    let sql = format!(
+        "SELECT {} FROM swarms LEFT JOIN swarm_authority USING (swarm_id)
+           LEFT JOIN paseo_swarms USING (swarm_id)
+         WHERE swarms.swarm_id = ?1",
+        authority_columns()
+    );
+    c.query_row(&sql, [swarm.to_string()], |r| {
+        if r.get_ref(0)? == ValueRef::Null {
+            return Ok(Err(missing()));
+        }
+        match open_transition(c, swarm) {
+            Ok(transition) => authority_from(swarm, r, transition),
+            Err(e) => Ok(Err(e)),
+        }
+    })
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .transpose()
+}
+
+fn authority_from(
+    swarm: &SwarmId,
+    r: &rusqlite::Row<'_>,
+    transition: Option<TransitionRecord>,
+) -> rusqlite::Result<Result<AuthorityRecord, StoreError>> {
+    let authority: String = r.get(0)?;
+    let numbers: [i64; 5] = [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?];
+    let origin: String = r.get(6)?;
+    let (title, placement) = (some(r.get(7)?), some(r.get(8)?));
+    let ext = swarms::state_from(r, AUTHORITY_SWARM.saturating_add(1))?;
+    Ok((|| {
+        let (origin, ext) = match (origin.as_str(), ext?) {
+            ("registered", Some(ext)) if title.is_none() && placement.is_none() => {
+                (SwarmOrigin::Registered, ext)
+            }
+            ("created", None) => {
+                let created = CreatedRegistration { title, placement };
+                (SwarmOrigin::Created(created), SwitchState::default())
+            }
+            _ => return Err(corrupt()),
+        };
+        let [epoch, generation, placement_revision, at, lineage] = numbers;
+        let record = AuthorityRecord {
+            swarm: *swarm,
+            origin,
+            authority: Authority::parse(&authority).ok_or_else(corrupt)?,
+            driver_epoch: ranged(epoch)?,
+            worker_generation: ranged(generation)?,
+            placement_revision: ranged(placement_revision)?,
+            registered_at: WallMs(ranged(at)?),
+            lineage_revision: ranged(lineage)?,
+            ext: SwitchState { transition, ..ext },
+        };
+        if record.is_consistent() {
+            Ok(record)
+        } else {
+            Err(corrupt())
+        }
+    })())
 }
 
 fn attach_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &AttachWrite,
 ) -> Result<(), StoreError> {
+    crate::fence_driver(tx, &w.driver)?;
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let unchanged = current.driver_epoch == w.expected_driver_epoch
         && current.worker_generation == w.expected_worker_generation
-        && current.mode_revision == w.expected_mode_revision;
+        && current.ext.mode_revision == w.expected_mode_revision;
     if !unchanged || w.driver_epoch <= current.driver_epoch {
         return Err(StoreError::Conflict);
     }
@@ -270,6 +172,17 @@ fn attach_in(
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    // The principal's own attachment (SPEC §15.4): a compare-and-set on its stored
+    // `attach_epoch`, which only ever rises.
+    let stored = attachment_in(tx, &w.swarm, &w.driver)?;
+    let own_unchanged = stored.as_ref().map(|a| a.attach_epoch) == w.expected_attach_epoch;
+    let rises = w.attachment.attach_epoch > w.expected_attach_epoch.unwrap_or(0);
+    if !own_unchanged || !rises || w.attachment.kinds.is_empty() {
+        return Err(StoreError::Conflict);
+    }
+    if store_attachment(tx, &w.swarm, &w.driver, &w.attachment)? != 1 {
+        return Err(StoreError::Conflict);
+    }
     faults.check(points::ATTACH_AFTER_CAS)?;
     let ctx = AuditCtx {
         at: w.operation.at,
@@ -282,37 +195,142 @@ fn attach_in(
     upsert_operation(tx, &w.operation)
 }
 
+/// The attachment is part of the row that gives the driver the Swarm. Returns the number of
+/// rows: without a grant there is nothing to attach to.
+fn store_attachment(
+    c: &Connection,
+    swarm: &SwarmId,
+    driver: &DriverId,
+    a: &AttachmentRecord,
+) -> Result<usize, StoreError> {
+    c.execute(
+        "UPDATE grants SET attach_epoch = ?3, worker_generation = ?4, kinds = ?5
+         WHERE principal = ?2 AND swarm_id = ?1",
+        params![
+            swarm.to_string(),
+            driver.to_string(),
+            int(a.attach_epoch)?,
+            int(a.worker_generation)?,
+            join_kinds(&a.kinds),
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+}
+
+/// Kinds are stored comma-separated: the kind pattern has no comma (SPEC §15.4).
+fn join_kinds(kinds: &[BindingKind]) -> String {
+    kinds
+        .iter()
+        .map(BindingKind::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Decodes the attachment in a grant; `None` is a driver that never attached. A row no kernel
+/// writes (epoch 0 beside anything else, kinds that an attach refuses: none, empty, `none`,
+/// duplicates, more than 8) is corrupt.
+fn attachment_row(
+    epoch: i64,
+    generation: i64,
+    kinds: &str,
+) -> Result<Option<AttachmentRecord>, StoreError> {
+    if (epoch, generation, kinds) == (0, 0, "") {
+        return Ok(None);
+    }
+    let kinds = kinds
+        .split(',')
+        .map(|k| BindingKind::parse(k).map_err(|_| corrupt()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let epoch = ranged(epoch)?;
+    if epoch == 0 || validate_binding_kinds(&kinds).is_err() {
+        return Err(corrupt());
+    }
+    Ok(Some(AttachmentRecord {
+        attach_epoch: epoch,
+        worker_generation: ranged(generation)?,
+        kinds,
+    }))
+}
+
+pub(crate) fn attachment_in(
+    c: &Connection,
+    swarm: &SwarmId,
+    driver: &DriverId,
+) -> Result<Option<AttachmentRecord>, StoreError> {
+    let row: Option<(i64, i64, String)> = c
+        .query_row(
+            "SELECT attach_epoch, worker_generation, kinds FROM grants
+             WHERE swarm_id = ?1 AND principal = ?2",
+            params![swarm.to_string(), driver.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    row.map(|(epoch, generation, kinds)| attachment_row(epoch, generation, &kinds))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn attachments_in(
+    c: &Connection,
+    swarm: &SwarmId,
+) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT principal, attach_epoch, worker_generation, kinds FROM grants
+             WHERE swarm_id = ?1 AND (attach_epoch <> 0 OR worker_generation <> 0 OR kinds <> '')
+             ORDER BY principal",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map([swarm.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| sql_err(&e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (driver, epoch, generation, kinds) = row.map_err(|e| sql_err(&e))?;
+        let driver = DriverId::parse(&driver).map_err(|_| corrupt())?;
+        // The condition left out those that never attached.
+        let record = attachment_row(epoch, generation, &kinds)?.ok_or_else(corrupt)?;
+        out.push((driver, record));
+    }
+    Ok(out)
+}
+
 impl AuthorityStore for SqliteStore {
     fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
-        self.read(|c| read(c, swarm))
-    }
-
-    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
-        self.read(|c| {
-            // `mode_revision` is the one at begin, which every commit raises: it orders
-            // the switches whatever the wall clock did. NULL (a row from before schema
-            // V9) sorts below every number.
-            c.query_row(
-                &format!(
-                    "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
-                     WHERE swarm_id = ?1 AND phase = 'committed'
-                     ORDER BY mode_revision DESC, committed_at DESC, transition_id DESC
-                     LIMIT 1"
-                ),
-                [swarm.to_string()],
-                transition_row,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .map(transition)
-            .transpose()
-        })
+        let row = "SELECT swarm_id FROM swarm_authority WHERE swarm_id = ?1";
+        self.read_by_id("authority", row, &swarm.to_string(), |c| read(c, swarm))
     }
 
     fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError> {
-        self.write(points::ATTACH, points::ATTACH_COMMIT, |tx, faults| {
-            attach_in(tx, faults, &write)
-        })
+        self.write(
+            points::ATTACH,
+            points::ATTACH_COMMIT,
+            Of::Swarm(&write.swarm, "authority or attachment"),
+            |tx, faults| attach_in(tx, faults, &write),
+        )
+    }
+
+    fn attachment(
+        &self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+    ) -> Result<Option<AttachmentRecord>, StoreError> {
+        self.read_for(swarm, "attachment", |c| attachment_in(c, swarm, driver))
+    }
+
+    fn attachments(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+        self.read_for(swarm, "attachment", |c| attachments_in(c, swarm))
     }
 
     fn authority_audit(
@@ -324,6 +342,7 @@ impl AuthorityStore for SqliteStore {
         self.write(
             points::AUTHORITY_AUDIT,
             points::AUTHORITY_AUDIT_COMMIT,
+            Of::Swarm(swarm, "authority"),
             |tx, _| {
                 read(tx, swarm)?.ok_or(StoreError::Conflict)?;
                 let ctx = AuditCtx {
@@ -335,767 +354,6 @@ impl AuthorityStore for SqliteStore {
             },
         )
     }
-
-    fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
-        let row = self.read(|c| detail(c, id))?;
-        self.count_rows(usize::from(row.is_some()));
-        Ok(row)
-    }
-
-    fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
-        self.read(|c| settlement_rows(c, id, "", i64::MAX))
-    }
-
-    fn settlements_page(
-        &self,
-        id: &TransitionId,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<SettlementRecord>, StoreError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = self.read(|c| settlement_rows(c, id, after.unwrap_or(""), limit))?;
-        self.count_rows(rows.len());
-        Ok(rows)
-    }
-
-    fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError> {
-        self.read(|c| {
-            let n: i64 = c
-                .query_row(
-                    "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            u64::try_from(n).map_err(|_| corrupt())
-        })
-    }
-
-    fn manifest_page(
-        &self,
-        id: &TransitionId,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<ManifestItem>, StoreError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = self.read(|c| manifest_rows(c, id, after.unwrap_or(""), limit))?;
-        self.count_rows(rows.len());
-        Ok(rows)
-    }
-
-    fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
-        self.write(points::SWITCH, points::SWITCH_COMMIT, |tx, faults| {
-            switch_in(tx, faults, &write)
-        })
-    }
-
-    fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
-        self.read(|c| {
-            let adopted: Option<String> = c
-                .query_row(
-                    "SELECT detail FROM audit WHERE swarm = ?1 AND kind = ?2
-                     ORDER BY id DESC LIMIT 1",
-                    params![swarm.to_string(), ADOPTED_EVENT],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            if let Some(detail) = adopted {
-                return Ok(adopter_in(&detail));
-            }
-            // The kernel is stopped when this runs: a scan of the registrations is fine.
-            let registered: Option<String> = c
-                .query_row(
-                    "SELECT principal FROM operations
-                     WHERE method = 'swarm.register' AND instr(CAST(result AS TEXT), ?1) > 0
-                     ORDER BY at, rowid LIMIT 1",
-                    [swarm.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            Ok(registered.and_then(|p| p.parse().ok()))
-        })
-    }
-
-    fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
-        self.read(|c| manifest_rows(c, id, "", i64::MAX))
-    }
-
-    fn handback(
-        &self,
-        swarm: &SwarmId,
-        id: &HandbackId,
-    ) -> Result<Option<HandbackMeta>, StoreError> {
-        self.read(|c| handback_in(c, swarm, id))
-    }
-
-    fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT handback_id FROM handbacks WHERE swarm_id = ?1 ORDER BY rowid DESC",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([swarm.to_string()], |r| r.get::<_, String>(0))
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| parse(&r.map_err(|e| sql_err(&e))?)).collect()
-        })
-    }
-
-    fn handback_items(
-        &self,
-        id: &HandbackId,
-        part: HandbackPart,
-        from: u64,
-        limit: usize,
-    ) -> Result<Vec<Vec<u8>>, StoreError> {
-        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT canonical FROM handback_items
-                     WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
-                     ORDER BY seq LIMIT ?4",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map(
-                    params![id.to_string(), part.as_str(), int(from)?, limit],
-                    |r| r.get::<_, Vec<u8>>(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
-        })
-    }
-
-    fn consume_handback(&mut self, w: HandbackConsume) -> Result<(), StoreError> {
-        self.write(
-            points::HANDBACK_CONSUME,
-            points::HANDBACK_CONSUME_COMMIT,
-            |tx, _| {
-                let changed = tx
-                    .execute(
-                        "UPDATE handbacks SET consumed_at = ?4, consumer_operation_id = ?5,
-                           consumer = ?6
-                         WHERE handback_id = ?1 AND swarm_id = ?2 AND digest = ?3
-                           AND consumed_at IS NULL",
-                        params![
-                            w.handback_id.to_string(),
-                            w.swarm.to_string(),
-                            w.digest,
-                            int(w.consumption.at.0)?,
-                            w.consumption.consumer_operation_id,
-                            w.consumption.principal
-                        ],
-                    )
-                    .map_err(|e| sql_err(&e))?;
-                if changed != 1 {
-                    return Err(StoreError::Conflict);
-                }
-                for event in &w.audit {
-                    let ctx = AuditCtx {
-                        at: w.consumption.at,
-                        swarm: Some(&w.swarm),
-                        delivery: None,
-                    };
-                    push_audit(tx, ctx, event)?;
-                }
-                Ok(())
-            },
-        )
-    }
-}
-
-type HandbackRow = (
-    String,
-    Option<String>,
-    String,
-    i64,
-    [i64; 3],
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-);
-
-fn handback_in(
-    c: &Connection,
-    swarm: &SwarmId,
-    id: &HandbackId,
-) -> Result<Option<HandbackMeta>, StoreError> {
-    let row: Option<HandbackRow> = c
-        .query_row(
-            "SELECT swarm_id, transition_id, digest, created_at, lineage_count, intents_count,
-               deliveries_count, consumed_at, consumer_operation_id, consumer
-             FROM handbacks WHERE handback_id = ?1",
-            [id.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    [r.get(4)?, r.get(5)?, r.get(6)?],
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    let Some((owner, transition, digest, created, counts, at, op, consumer)) = row else {
-        return Ok(None);
-    };
-    if parse::<SwarmId>(&owner)? != *swarm {
-        return Ok(None);
-    }
-    let consumed = match (at, op, consumer) {
-        (None, None, None) => None,
-        (Some(at), Some(consumer_operation_id), Some(principal)) => Some(HandbackConsumption {
-            at: WallMs(ranged(at)?),
-            consumer_operation_id,
-            principal,
-        }),
-        _ => return Err(corrupt()),
-    };
-    let [lineage, intents, deliveries] = counts;
-    Ok(Some(HandbackMeta {
-        handback_id: *id,
-        swarm: *swarm,
-        transition: transition
-            .as_deref()
-            .map(parse::<TransitionId>)
-            .transpose()?,
-        digest,
-        created_at: WallMs(ranged(created)?),
-        consumed,
-        lineage: ranged(lineage)?,
-        intents: ranged(intents)?,
-        deliveries: ranged(deliveries)?,
-    }))
-}
-
-/// Writes a hand-back record, one row per item, inside the commit transaction.
-fn insert_handback(tx: &Transaction<'_>, h: &HandbackRecord) -> Result<(), StoreError> {
-    let m = &h.meta;
-    let count = |items: &[Vec<u8>]| u64::try_from(items.len()).map_err(|_| corrupt());
-    if m.consumed.is_some()
-        || m.lineage != count(&h.lineage)?
-        || m.intents != count(&h.intents)?
-        || m.deliveries != count(&h.deliveries)?
-    {
-        return Err(StoreError::Conflict);
-    }
-    tx.execute(
-        "INSERT INTO handbacks (handback_id, swarm_id, transition_id, digest, created_at,
-           lineage_count, intents_count, deliveries_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            m.handback_id.to_string(),
-            m.swarm.to_string(),
-            m.transition.map(|t| t.to_string()),
-            m.digest,
-            int(m.created_at.0)?,
-            int(m.lineage)?,
-            int(m.intents)?,
-            int(m.deliveries)?
-        ],
-    )
-    .map_err(|e| sql_err(&e))?;
-    let mut stmt = tx
-        .prepare(
-            "INSERT INTO handback_items (handback_id, part, seq, canonical)
-             VALUES (?1, ?2, ?3, ?4)",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let id = m.handback_id.to_string();
-    let single = [
-        (HandbackPart::Header, &h.header),
-        (HandbackPart::Policy, &h.policy),
-    ];
-    for (part, item) in single {
-        stmt.execute(params![id, part.as_str(), 0_i64, item])
-            .map_err(|e| sql_err(&e))?;
-    }
-    for (part, items) in [
-        (HandbackPart::Lineage, &h.lineage),
-        (HandbackPart::Intents, &h.intents),
-        (HandbackPart::Deliveries, &h.deliveries),
-    ] {
-        for (seq, item) in items.iter().enumerate() {
-            let seq = i64::try_from(seq).map_err(|_| corrupt())?;
-            stmt.execute(params![id, part.as_str(), seq, item])
-                .map_err(|e| sql_err(&e))?;
-        }
-    }
-    Ok(())
-}
-
-/// The detail of a switch; `None` if unknown, corrupt if it lacks the V9 columns.
-fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
-    type DetailRow = (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<Vec<u8>>,
-        [Option<i64>; 4],
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-    );
-    let row: Option<(TransitionRow, DetailRow)> = c
-        .query_row(
-            &format!(
-                "SELECT {TRANSITION_COLUMNS}, swarm_id, principal, grant_id, begin_params,
-                    mode_revision, policy_revision, lineage_revision, placement_revision,
-                    closed_at, abort_reason, begin_policy_digest
-                 FROM swarm_transitions WHERE transition_id = ?1"
-            ),
-            [id.to_string()],
-            |r| {
-                Ok((
-                    transition_row(r)?,
-                    (
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                        r.get(12)?,
-                        [r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?],
-                        r.get(17)?,
-                        r.get(18)?,
-                        r.get(19)?,
-                    ),
-                ))
-            },
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    let Some((t, (swarm, principal, grant, params, revisions, closed, reason, policy_digest))) =
-        row
-    else {
-        return Ok(None);
-    };
-    let [mode, policy, lineage, placement] = revisions;
-    let rev = |v: Option<i64>| v.ok_or_else(corrupt).and_then(ranged);
-    Ok(Some(TransitionDetail {
-        swarm: parse::<SwarmId>(&swarm)?,
-        record: transition(t)?,
-        principal: OperatorId::parse(&principal.ok_or_else(corrupt)?).map_err(|_| corrupt())?,
-        grant: grant
-            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
-            .transpose()?,
-        begin_params: params.ok_or_else(corrupt)?,
-        revisions: Revisions {
-            mode: rev(mode)?,
-            policy: rev(policy)?,
-            lineage: rev(lineage)?,
-            placement: rev(placement)?,
-        },
-        policy_digest,
-        closed_at: closed.map(ranged).transpose()?.map(WallMs),
-        abort_reason: reason,
-    }))
-}
-
-/// The Swarm's current revisions, `policy` from its committed policy (0 if none).
-fn revisions_of(tx: &Connection, record: &AuthorityRecord) -> Result<Revisions, StoreError> {
-    let policy: Option<i64> = tx
-        .query_row(
-            "SELECT revision FROM policies WHERE swarm_id = ?1",
-            [record.swarm.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    Ok(Revisions {
-        mode: record.mode_revision,
-        policy: policy.map(uint).transpose()?.unwrap_or(0),
-        lineage: record.lineage_revision,
-        placement: record.placement_revision,
-    })
-}
-
-/// The open switch `id` of `swarm`, or `Conflict`.
-fn open_detail(
-    tx: &Connection,
-    swarm: &SwarmId,
-    id: &TransitionId,
-) -> Result<TransitionDetail, StoreError> {
-    match detail(tx, id)? {
-        Some(d) if d.swarm == *swarm && d.record.phase.is_open() => Ok(d),
-        _ => Err(StoreError::Conflict),
-    }
-}
-
-fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), StoreError> {
-    let t = &d.record;
-    tx.execute(
-        &format!(
-            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal, grant_id,
-               begin_params, mode_revision, policy_revision, lineage_revision,
-               placement_revision, begin_policy_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-               ?18)"
-        ),
-        params![
-            d.swarm.to_string(),
-            t.transition_id.to_string(),
-            t.operation_id.as_str(),
-            t.from.as_str(),
-            t.to.as_str(),
-            t.phase.as_str(),
-            int(t.started_at.0)?,
-            int(t.drain_deadline.0)?,
-            t.committed_at.map(|c| int(c.0)).transpose()?,
-            t.auth_method.map(AuthMethod::as_str),
-            d.principal.to_string(),
-            d.grant.map(|g| g.to_string()),
-            d.begin_params,
-            int(d.revisions.mode)?,
-            int(d.revisions.policy)?,
-            int(d.revisions.lineage)?,
-            int(d.revisions.placement)?,
-            d.policy_digest,
-        ],
-    )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
-}
-
-fn close_transition(
-    tx: &Transaction<'_>,
-    id: &TransitionId,
-    phase: TransitionPhase,
-    at: WallMs,
-    reason: Option<&str>,
-) -> Result<(), StoreError> {
-    let committed = (phase == TransitionPhase::Committed).then_some(at);
-    let changed = tx
-        .execute(
-            "UPDATE swarm_transitions SET phase = ?2, committed_at = ?3, closed_at = ?4,
-               abort_reason = ?5
-             WHERE transition_id = ?1 AND phase IN ('fencing_in', 'draining_out')",
-            params![
-                id.to_string(),
-                phase.as_str(),
-                committed.map(|c| int(c.0)).transpose()?,
-                int(at.0)?,
-                reason
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StoreError::Conflict)
-    }
-}
-
-/// Checks and raises the own node's message counter (SPEC §14.9), see [`OwnCounter`].
-fn counter_in(tx: &Transaction<'_>, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
-    let last: Option<i64> = tx
-        .query_row(
-            "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
-            params![swarm.to_string(), c.node.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    if last.map(uint).transpose()?.unwrap_or(0) != c.before || c.after < c.before {
-        return Err(StoreError::Conflict);
-    }
-    if c.after > c.before {
-        tx.execute(
-            "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
-             ON CONFLICT (swarm, node) DO UPDATE SET last = excluded.last",
-            params![swarm.to_string(), c.node.to_string(), int(c.after)?],
-        )
-        .map_err(|e| sql_err(&e))?;
-    }
-    Ok(())
-}
-
-fn commit_in(
-    tx: &Transaction<'_>,
-    faults: &dyn FaultInjector,
-    w: &SwitchWrite,
-    c: &SwitchCommit,
-) -> Result<(), StoreError> {
-    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
-    open_detail(tx, &w.swarm, &c.transition)?;
-    if revisions_of(tx, &current)? != c.expected
-        || c.change.mode_revision != current.mode_revision.saturating_add(1)
-        || c.change.driver_epoch <= current.driver_epoch
-    {
-        return Err(StoreError::Conflict);
-    }
-    faults.check(points::SWITCH_AFTER_CAS)?;
-    // Policy, lineage, deliveries, placement, audit and the operation record.
-    crate::lifecycle::commit_in(tx, faults, &c.lifecycle)?;
-    for session in &c.sessions {
-        if session.swarm != w.swarm {
-            return Err(StoreError::Conflict);
-        }
-        bind_session_in(tx, faults, session, w.at)?;
-    }
-    counter_in(tx, &w.swarm, &c.counter)?;
-    tx.execute(
-        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
-           driver_epoch = ?5 WHERE swarm_id = ?1",
-        params![
-            w.swarm.to_string(),
-            c.change.authority.as_str(),
-            c.change.native_mode.as_str(),
-            int(c.change.mode_revision)?,
-            int(c.change.driver_epoch)?
-        ],
-    )
-    .map_err(|e| sql_err(&e))?;
-    if let Some(operation_id) = &c.close_window {
-        tx.execute(
-            "UPDATE shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
-             WHERE swarm_id = ?1 AND state = 'open'",
-            params![w.swarm.to_string(), int(w.at.0)?, operation_id],
-        )
-        .map_err(|e| sql_err(&e))?;
-    }
-    if let Some(h) = &c.handback {
-        if h.meta.swarm != w.swarm || h.meta.transition != Some(c.transition) {
-            return Err(StoreError::Conflict);
-        }
-        insert_handback(tx, h)?;
-    }
-    close_transition(tx, &c.transition, TransitionPhase::Committed, w.at, None)?;
-    // The stored record must still be one the kernel can act on.
-    if read(tx, &w.swarm)?.is_none() {
-        return Err(StoreError::Conflict);
-    }
-    Ok(())
-}
-
-/// The offline downgrade (SPEC §12.5): the compare-and-set on the authority record,
-/// the open transition and the operator, then every write in this transaction.
-fn offline_in(
-    tx: &Transaction<'_>,
-    faults: &dyn FaultInjector,
-    w: &SwitchWrite,
-    o: &OfflineDowngrade,
-) -> Result<(), StoreError> {
-    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
-    let open = current
-        .transition
-        .as_ref()
-        .map(|t| (t.transition_id, t.phase));
-    let expected_open = o.abort.map(|id| (id, TransitionPhase::DrainingOut));
-    if current.authority != Authority::Kernel
-        || o.change.authority != Authority::Native
-        || revisions_of(tx, &current)? != o.expected
-        || current.driver_epoch != o.expected_driver_epoch
-        || open != expected_open
-        || Some(o.change.mode_revision) != current.mode_revision.checked_add(1)
-        || o.change.driver_epoch <= current.driver_epoch
-        || o.lifecycle.swarm != w.swarm
-    {
-        return Err(StoreError::Conflict);
-    }
-    crate::operator::check_operator(tx, &o.operator, o.operator_epoch)?;
-    faults.check(points::SWITCH_AFTER_CAS)?;
-    if let Some(id) = &o.abort {
-        open_detail(tx, &w.swarm, id)?;
-        close_transition(
-            tx,
-            id,
-            TransitionPhase::Aborted,
-            w.at,
-            Some(OFFLINE_ABORT_REASON),
-        )?;
-    }
-    // The passphrase was verified: the attempt counter resets, as for a grant.
-    crate::operator::reset_attempts(tx)?;
-    crate::lifecycle::commit_in(tx, faults, &o.lifecycle)?;
-    counter_in(tx, &w.swarm, &o.counter)?;
-    tx.execute(
-        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
-           driver_epoch = ?5 WHERE swarm_id = ?1",
-        params![
-            w.swarm.to_string(),
-            o.change.authority.as_str(),
-            o.change.native_mode.as_str(),
-            int(o.change.mode_revision)?,
-            int(o.change.driver_epoch)?
-        ],
-    )
-    .map_err(|e| sql_err(&e))?;
-    let h = &o.handback;
-    if h.meta.swarm != w.swarm || h.meta.transition.is_some() {
-        return Err(StoreError::Conflict);
-    }
-    insert_handback(tx, h)?;
-    if read(tx, &w.swarm)?.is_none_or(|r| r.transition.is_some()) {
-        return Err(StoreError::Conflict);
-    }
-    Ok(())
-}
-
-/// The offline adoption (SPEC §12.6): the compare-and-set, then the scopes, the
-/// transition and the attempt counter. No authority, revision or epoch changes.
-fn adopt_in(
-    tx: &Transaction<'_>,
-    faults: &dyn FaultInjector,
-    w: &SwitchWrite,
-    a: &Adoption,
-) -> Result<(), StoreError> {
-    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
-    let open = current
-        .transition
-        .as_ref()
-        .map(|t| (t.transition_id, t.phase));
-    if current.authority != a.authority
-        || revisions_of(tx, &current)? != a.expected
-        || current.driver_epoch != a.expected_driver_epoch
-        || open != a.open
-    {
-        return Err(StoreError::Conflict);
-    }
-    crate::operator::check_operator(tx, &a.operator, a.operator_epoch)?;
-    let swarm = w.swarm.to_string();
-    let held: bool = tx
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM principals p CROSS JOIN grants g
-                 ON g.principal = p.principal_id AND g.swarm_id = ?1
-               WHERE p.kind = 'operator' AND p.revoked = 0)",
-            [&swarm],
-            |r| r.get(0),
-        )
-        .map_err(|e| sql_err(&e))?;
-    let operator = a.operator.to_string();
-    let live: BTreeSet<String> = tx
-        .prepare("SELECT principal_id FROM principals WHERE operator = ?1 AND revoked = 0")
-        .map_err(|e| sql_err(&e))?
-        .query_map([&operator], |r| r.get(0))
-        .map_err(|e| sql_err(&e))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| sql_err(&e))?;
-    let granted: BTreeSet<String> = a.granted.iter().map(ToString::to_string).collect();
-    if held || live != granted {
-        return Err(StoreError::Conflict);
-    }
-    faults.check(points::SWITCH_AFTER_CAS)?;
-    for who in std::iter::once(&operator).chain(&granted) {
-        tx.execute(
-            "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)",
-            params![who, swarm],
-        )
-        .map_err(|e| sql_err(&e))?;
-    }
-    if let Some((id, _)) = &a.open {
-        open_detail(tx, &w.swarm, id)?;
-        close_transition(
-            tx,
-            id,
-            TransitionPhase::Aborted,
-            w.at,
-            Some(ADOPTED_ABORT_REASON),
-        )?;
-    }
-    // The passphrase was verified: the attempt counter resets, as for a grant.
-    crate::operator::reset_attempts(tx)
-}
-
-fn switch_in(
-    tx: &Transaction<'_>,
-    faults: &dyn FaultInjector,
-    w: &SwitchWrite,
-) -> Result<(), StoreError> {
-    match &w.step {
-        SwitchStep::Begin {
-            detail: d,
-            expected_driver_epoch,
-            manifest,
-            lifecycle,
-        } => {
-            let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
-            if d.swarm != w.swarm
-                || current.transition.is_some()
-                || current.authority != d.record.from
-                || current.driver_epoch != *expected_driver_epoch
-                || revisions_of(tx, &current)? != d.revisions
-                || d.record.phase != TransitionPhase::FencingIn
-                    && d.record.phase != TransitionPhase::DrainingOut
-            {
-                return Err(StoreError::Conflict);
-            }
-            faults.check(points::SWITCH_AFTER_CAS)?;
-            insert_detail(tx, d)?;
-            for item in manifest {
-                tx.execute(
-                    "INSERT INTO switch_manifest (transition_id, item_ref, kind, state,
-                       outcome_unknown) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        d.record.transition_id.to_string(),
-                        item.item_ref,
-                        item.kind.as_str(),
-                        item.state,
-                        i64::from(item.outcome_unknown)
-                    ],
-                )
-                .map_err(|e| sql_err(&e))?;
-            }
-            if let Some(lw) = lifecycle {
-                crate::lifecycle::commit_in(tx, faults, lw)?;
-            }
-        }
-        SwitchStep::Settle { transition, items } => {
-            let d = open_detail(tx, &w.swarm, transition)?;
-            if d.record.phase != TransitionPhase::FencingIn {
-                return Err(StoreError::Conflict);
-            }
-            faults.check(points::SWITCH_AFTER_CAS)?;
-            for item in items {
-                tx.execute(
-                    "INSERT INTO switch_settlements (transition_id, item_ref, kind, disposition,
-                       recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        transition.to_string(),
-                        item.item_ref,
-                        item.kind.as_str(),
-                        item.disposition.as_str(),
-                        int(item.recorded_at.0)?
-                    ],
-                )
-                .map_err(|e| sql_err(&e))?;
-            }
-        }
-        SwitchStep::Abort { transition, reason } => {
-            open_detail(tx, &w.swarm, transition)?;
-            faults.check(points::SWITCH_AFTER_CAS)?;
-            close_transition(
-                tx,
-                transition,
-                TransitionPhase::Aborted,
-                w.at,
-                Some(reason.as_str()),
-            )?;
-        }
-        SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
-        SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
-        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
-    }
-    faults.check(points::SWITCH_AFTER_ROWS)?;
-    for event in &w.audit {
-        let ctx = AuditCtx {
-            at: w.at,
-            swarm: Some(&w.swarm),
-            delivery: None,
-        };
-        push_audit(tx, ctx, event)?;
-    }
-    if let Some(op) = &w.operation {
-        record_operation(tx, op)?;
-    }
-    Ok(())
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -1104,67 +362,39 @@ impl SqliteStore {
     /// (test-only: the only way a fixture gets a `kernel` Swarm before P3-10).
     pub fn seed_authority(&mut self, r: &AuthorityRecord) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        for table in ["paseo_swarms", "swarm_authority"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE swarm_id = ?1"),
+                [r.swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
         tx.execute(
-            "DELETE FROM swarm_authority WHERE swarm_id = ?1",
-            [r.swarm.to_string()],
-        )
-        .map_err(|e| sql_err(&e))?;
-        tx.execute(
-            "DELETE FROM swarm_transitions WHERE swarm_id = ?1
+            "DELETE FROM paseo_swarm_transitions WHERE swarm_id = ?1
                AND phase IN ('fencing_in', 'draining_out')",
             [r.swarm.to_string()],
         )
         .map_err(|e| sql_err(&e))?;
+        self.seeded.insert(r.swarm);
         insert(&tx, r)?;
-        if let Some(t) = &r.transition {
+        if let Some(t) = &r.ext.transition {
             insert_transition(&tx, &r.swarm, t)?;
         }
         tx.commit().map_err(|e| sql_err(&e))
     }
 
-    /// Inserts a switch record exactly as given (test-only).
-    pub fn seed_transition(
+    /// Stores a driver principal's attachment record exactly as given (test-only).
+    pub fn seed_attachment(
         &mut self,
         swarm: &SwarmId,
-        t: &TransitionRecord,
+        driver: &DriverId,
+        a: &AttachmentRecord,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
-        insert_transition(&tx, swarm, t)?;
-        tx.commit().map_err(|e| sql_err(&e))
-    }
-
-    /// Replaces the stored begin params of a switch (test-only: a transition begun by
-    /// an earlier kernel).
-    pub fn set_begin_params(&mut self, id: &TransitionId, params: &[u8]) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "UPDATE swarm_transitions SET begin_params = ?2 WHERE transition_id = ?1",
-                params![id.to_string(), params],
-            )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
-    }
-
-    /// Replaces the stored header of a hand-back record and its digest (test-only: a
-    /// record written by an earlier kernel).
-    pub fn set_handback_header(
-        &mut self,
-        id: &HandbackId,
-        header: &[u8],
-        digest: &str,
-    ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
-        tx.execute(
-            "UPDATE handback_items SET canonical = ?2 WHERE handback_id = ?1 AND part = 'header'",
-            params![id.to_string(), header],
-        )
-        .map_err(|e| sql_err(&e))?;
-        tx.execute(
-            "UPDATE handbacks SET digest = ?2 WHERE handback_id = ?1",
-            params![id.to_string(), digest],
-        )
-        .map_err(|e| sql_err(&e))?;
-        tx.commit().map_err(|e| sql_err(&e))
+        self.seed_scope(
+            &swarm_kernel_core::traits::PrincipalRef::Driver(*driver),
+            swarm,
+        )?;
+        store_attachment(&self.conn, swarm, driver, a).map(drop)
     }
 
     /// Deletes the Swarm's authority record, leaving the Swarm registered
@@ -1174,6 +404,21 @@ impl SqliteStore {
             .execute(
                 "DELETE FROM swarm_authority WHERE swarm_id = ?1",
                 [swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Deletes a principal's row, which nothing in the kernel does (test-only: the
+    /// missing-issuer fail-closed case).
+    pub fn remove_principal(
+        &mut self,
+        who: &swarm_kernel_core::traits::PrincipalRef,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM principals WHERE principal_id = ?1",
+                [who.to_string()],
             )
             .map_err(|e| sql_err(&e))
             .map(drop)
@@ -1190,109 +435,4 @@ impl SqliteStore {
             .map_err(|e| sql_err(&e))
             .map(drop)
     }
-}
-
-#[cfg(feature = "test-fixtures")]
-fn insert_transition(
-    tx: &Transaction<'_>,
-    swarm: &SwarmId,
-    t: &TransitionRecord,
-) -> Result<(), StoreError> {
-    tx.execute(
-        &format!(
-            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        ),
-        params![
-            swarm.to_string(),
-            t.transition_id.to_string(),
-            t.operation_id.as_str(),
-            t.from.as_str(),
-            t.to.as_str(),
-            t.phase.as_str(),
-            int(t.started_at.0)?,
-            int(t.drain_deadline.0)?,
-            t.committed_at.map(|c| int(c.0)).transpose()?,
-            t.auth_method.map(AuthMethod::as_str),
-        ],
-    )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
-}
-
-/// Manifest rows of `id` after `after` (bytewise; `""` from the start), by
-/// `item_ref`, at most `limit`: a range on the primary key.
-fn manifest_rows(
-    c: &rusqlite::Connection,
-    id: &TransitionId,
-    after: &str,
-    limit: i64,
-) -> Result<Vec<ManifestItem>, StoreError> {
-    let mut stmt = c
-        .prepare(
-            "SELECT item_ref, kind, state, outcome_unknown FROM switch_manifest
-             WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let rows = stmt
-        .query_map(rusqlite::params![id.to_string(), after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| sql_err(&e))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (item_ref, kind, state, unknown) = row.map_err(|e| sql_err(&e))?;
-        out.push(ManifestItem {
-            item_ref,
-            kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
-            state,
-            outcome_unknown: match unknown {
-                0 => false,
-                1 => true,
-                _ => return Err(corrupt()),
-            },
-        });
-    }
-    Ok(out)
-}
-
-/// Settlement rows of `id` after `after`, by `item_ref`, at most `limit`.
-fn settlement_rows(
-    c: &rusqlite::Connection,
-    id: &TransitionId,
-    after: &str,
-    limit: i64,
-) -> Result<Vec<SettlementRecord>, StoreError> {
-    let mut stmt = c
-        .prepare(
-            "SELECT item_ref, kind, disposition, recorded_at FROM switch_settlements
-             WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let rows = stmt
-        .query_map(rusqlite::params![id.to_string(), after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| sql_err(&e))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (item_ref, kind, disposition, at) = row.map_err(|e| sql_err(&e))?;
-        out.push(SettlementRecord {
-            item_ref,
-            kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
-            disposition: Disposition::parse(&disposition).ok_or_else(corrupt)?,
-            recorded_at: WallMs(ranged(at)?),
-        });
-    }
-    Ok(out)
 }

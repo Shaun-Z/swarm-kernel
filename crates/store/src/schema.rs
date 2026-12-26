@@ -1,19 +1,272 @@
-//! Schema and forward-only migrations, versioned by `PRAGMA user_version`.
+//! The schema of the ledger, versioned by `PRAGMA user_version`.
+//!
+//! Version 24 is the first one of protocol 0.4 and makes all tables at once. A ledger of an
+//! older kernel is refused (SPEC §15.13). A later version adds a step to [`STEPS`].
 //!
 //! The `audit` table is append-only: triggers refuse updates and deletes (SPEC §8:
 //! retention never deletes audit events).
 
-/// The schema version this build writes. A database with a higher version was
-/// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 13;
+use rusqlite::Connection;
 
-/// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 13] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
+/// SQL for whether a row of `deliveries` is **not readably settled**: whatever does not have one
+/// of the words of a settled state and the time of its end is open. It never gives NULL. A
+/// part of the schema, so it must not change once a kernel is released; a test compares the words with
+/// `DeliveryState::is_terminal`. SQLite uses the index `deliveries_open` for a statement that has these
+/// words as they are.
+macro_rules! not_settled {
+    () => {
+        "(typeof(state) <> 'text' OR typeof(terminal_at) <> 'integer' \
+         OR state NOT IN ('handed_off', 'consumed', 'expired', 'failed'))"
+    };
+}
+pub(crate) use not_settled;
 
-const V1: &str = r"
+/// The first version of this line of ledgers.
+pub const FIRST: u32 = 24;
+/// The version this build writes.
+pub const VERSION: u32 = 24;
+
+/// Step `i` makes version `FIRST + i` from the one before; the first one from an empty file.
+const STEPS: [&[&str]; 1] = [&[CORE, crate::ext_paseo::schema::EXT_SCHEMA]];
+
+/// The SQL of the steps after `version`, each with the version that it makes. 0 is an empty
+/// file.
+pub(crate) fn steps_after(version: u32) -> impl Iterator<Item = (u32, &'static [&'static str])> {
+    (FIRST..).zip(STEPS).filter(move |(v, _)| *v > version)
+}
+
+/// Makes the tables of `version` in the empty database `c`.
+pub(crate) fn make(c: &Connection, version: u32) -> rusqlite::Result<()> {
+    for (_, sql) in steps_after(0).take_while(|(v, _)| *v <= version) {
+        for part in sql {
+            c.execute_batch(part)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a missing value would hide has a stored value of its own: `used`, `state`, 0 or an
+/// empty value. A missing value or row is then damage (SPEC §15.11).
+///
+/// The tables of the kernel itself. Those of the extension follow them.
+const CORE: &str = concat!(
+    r"
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
+) STRICT;
+INSERT INTO counters (name, value)
+    VALUES ('admission_order', 0), ('lease_order', 0), ('suspension', 0);
+
+CREATE TABLE principals (
+    principal_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('operator', 'driver', 'observer')),
+    operator TEXT REFERENCES principals (principal_id),
+    epoch INTEGER NOT NULL,
+    token_hash BLOB,
+    revoked INTEGER NOT NULL,
+    has_passphrase INTEGER NOT NULL CHECK (has_passphrase IN (0, 1)),
+    CHECK ((kind = 'operator') = (operator IS NULL)),
+    CHECK (has_passphrase = 0 OR kind = 'operator')
+) STRICT;
+CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
+    WHERE token_hash IS NOT NULL;
+CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS NOT NULL;
+
+CREATE TABLE grants (
+    principal TEXT NOT NULL,
+    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
+    attach_epoch INTEGER NOT NULL CHECK (attach_epoch >= 0),
+    worker_generation INTEGER NOT NULL CHECK (worker_generation >= 0),
+    kinds TEXT NOT NULL,
+    PRIMARY KEY (principal, swarm_id),
+    CHECK ((attach_epoch = 0) = (kinds = '')),
+    CHECK (attach_epoch > 0 OR worker_generation = 0),
+    CHECK (attach_epoch = 0 OR substr(principal, 1, 4) = 'drv_')
+) STRICT;
+
+CREATE TABLE operator_passphrase (
+    principal_id TEXT PRIMARY KEY REFERENCES principals (principal_id),
+    phc TEXT NOT NULL,
+    recovery_phc TEXT NOT NULL,
+    format INTEGER NOT NULL,
+    set_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL,
+    failures INTEGER NOT NULL,
+    booked INTEGER NOT NULL,
+    last_attempt_at INTEGER,
+    CHECK (failures BETWEEN 0 AND booked),
+    CHECK (failures <= 4294967295),
+    CHECK (last_attempt_at >= 0),
+    CHECK ((booked = 0) = (last_attempt_at IS NULL))
+) STRICT;
+
+CREATE TABLE operator_grants (
+    grant_id BLOB PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    method TEXT NOT NULL,
+    swarm_id TEXT,
+    operation_id TEXT,
+    request_digest BLOB,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL CHECK (used IN (0, 1)),
+    consumed_at INTEGER,
+    facts_digest BLOB CHECK (facts_digest IS NULL OR length(facts_digest) = 32),
+    CHECK ((used = 1) = (consumed_at IS NOT NULL)),
+    CHECK ((kind = 'operation') = (facts_digest IS NOT NULL))
+) STRICT;
+CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
+    WHERE used = 0;
+
+CREATE TABLE operations (
+    principal TEXT NOT NULL,
+    method TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    params_digest BLOB NOT NULL,
+    result BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    request_digest BLOB NOT NULL CHECK (length(request_digest) IN (0, 32)),
+    auth_method TEXT NOT NULL,
+    grant_id TEXT NOT NULL CHECK (grant_id = '' OR auth_method <> 'none'),
+    PRIMARY KEY (principal, method, operation_id)
+) STRICT;
+
+CREATE TABLE audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    swarm TEXT,
+    delivery_id TEXT,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL
+) STRICT;
+CREATE INDEX audit_by_swarm ON audit (swarm, id) WHERE swarm IS NOT NULL;
+CREATE INDEX audit_by_delivery ON audit (delivery_id) WHERE delivery_id IS NOT NULL;
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+BEGIN
+    SELECT RAISE(ABORT, 'audit is append-only');
+END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+BEGIN
+    SELECT RAISE(ABORT, 'audit is append-only');
+END;
+
+CREATE TABLE swarms (
+    swarm_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    locator TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    UNIQUE (locator, team_id)
+) STRICT;
+
+CREATE TABLE swarm_authority (
+    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
+    authority TEXT NOT NULL,
+    driver_epoch INTEGER NOT NULL,
+    worker_generation INTEGER NOT NULL,
+    placement_revision INTEGER NOT NULL,
+    registered_at INTEGER NOT NULL,
+    lineage_revision INTEGER NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('registered', 'created')),
+    created_title TEXT NOT NULL,
+    created_placement TEXT NOT NULL,
+    CHECK (origin = 'created' OR (created_title = '' AND created_placement = '')),
+    CHECK (origin = 'registered' OR (placement_revision = 0) = (created_placement = ''))
+) STRICT;
+
+CREATE TABLE policies (
+    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
+    revision INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    policy BLOB NOT NULL,
+    committed_at INTEGER NOT NULL,
+    committed_by TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE used_members (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    asked_by TEXT NOT NULL,
+    restored INTEGER CHECK (restored >= 0)
+) STRICT;
+
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    driver TEXT NOT NULL,
+    binding BLOB NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'ended')),
+    ended_at INTEGER,
+    end_reason TEXT CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited',
+        'lost', 'detached', 'revoked', 'terminated', 'authority_changed')),
+    replaced_at INTEGER,
+    suspended INTEGER NOT NULL CHECK (suspended >= 0),
+    UNIQUE (swarm_id, member, epoch),
+    CHECK ((state = 'ended') = (ended_at IS NOT NULL)),
+    CHECK ((state = 'ended') = (end_reason IS NOT NULL))
+) STRICT;
+CREATE INDEX sessions_open_by_driver ON sessions (driver)
+    WHERE state = 'open' AND replaced_at IS NULL;
+
+CREATE TABLE credentials (
+    credential_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    ceiling BLOB NOT NULL,
+    issued_by TEXT NOT NULL,
+    issued_at INTEGER NOT NULL CHECK (issued_at >= 0),
+    expires_at INTEGER NOT NULL CHECK (expires_at > issued_at),
+    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+    state TEXT NOT NULL CHECK (state IN ('live', 'revoked', 'expired')),
+    state_at INTEGER CHECK (state_at IS NULL OR state_at >= 0),
+    end_cause TEXT CHECK (end_cause IS NULL OR end_cause IN ('revoked', 'authority_left',
+        'issuer_revoked', 'member_ended', 'session_ended')),
+    CHECK ((state = 'live') = (state_at IS NULL)),
+    CHECK ((state = 'revoked') = (end_cause IS NOT NULL))
+) STRICT;
+CREATE INDEX credentials_live_by_session ON credentials (session_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_swarm ON credentials (swarm_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_issuer ON credentials (issued_by) WHERE state = 'live';
+CREATE INDEX credentials_live_expiry ON credentials (expires_at) WHERE state = 'live';
+CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <> 'live';
+
+CREATE TABLE availability (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    report_id TEXT,
+    report_digest BLOB,
+    since INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL,
+    retry_after INTEGER,
+    wait_end INTEGER,
+    probe TEXT,
+    PRIMARY KEY (swarm_id, member_id)
+) STRICT;
+CREATE INDEX availability_waiting ON availability (wait_end)
+    WHERE wait_end IS NOT NULL;
+
+CREATE TABLE lanes (
+    swarm TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (swarm, recipient, sender)
 ) STRICT;
 
 CREATE TABLE seqs (
@@ -49,15 +302,41 @@ CREATE TABLE deliveries (
     expires_at INTEGER NOT NULL,
     admission_order INTEGER NOT NULL UNIQUE,
     terminal_at INTEGER,
+    holder_driver_epoch INTEGER,
+    held_remaining INTEGER,
+    hard_end INTEGER,
+    holder_attach_epoch INTEGER,
+    domain_driver TEXT,
+    domain_kind TEXT,
+    domain_handle TEXT,
+    stranded INTEGER NOT NULL DEFAULT 0 CHECK (stranded IN (0, 1)),
+    lease_session_id TEXT,
+    lease_session_epoch INTEGER,
+    exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1)),
+    withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0, 1)),
+    hold TEXT NOT NULL DEFAULT 'never',
     UNIQUE (swarm, node, seq),
+    CHECK ((holder IS NULL) = (holder_driver_epoch IS NULL)
+        AND (holder IS NULL) = (holder_attach_epoch IS NULL)),
+    CHECK (lease_open = 0 OR (holder IS NOT NULL AND domain_driver IS NOT NULL)),
+    CHECK (state <> 'dispatching' OR lease_open = 1),
+    CHECK (CASE hold
+        WHEN 'never' THEN hard_end IS NULL AND held_remaining IS NULL
+        WHEN 'held' THEN hard_end IS NOT NULL AND held_remaining IS NOT NULL
+        WHEN 'released' THEN hard_end IS NOT NULL AND held_remaining IS NULL
+        ELSE 0 END),
     FOREIGN KEY (swarm, node, seq) REFERENCES messages (swarm, node, seq)
 ) STRICT;
-
 CREATE INDEX deliveries_by_state ON deliveries (swarm, state, admission_order);
 CREATE INDEX deliveries_due ON deliveries (expires_at)
     WHERE state IN ('queued', 'dispatching');
 CREATE INDEX deliveries_terminal ON deliveries (terminal_at)
     WHERE terminal_at IS NOT NULL;
+CREATE INDEX deliveries_inbox ON deliveries (swarm, recipient, admission_order)
+    WHERE state IN ('queued', 'dispatching', 'handed_off', 'uncertain');
+CREATE INDEX deliveries_open ON deliveries (swarm, admission_order) WHERE ",
+    not_settled!(),
+    r";
 
 CREATE TABLE idempotency (
     swarm TEXT NOT NULL,
@@ -71,402 +350,12 @@ CREATE TABLE idempotency (
     PRIMARY KEY (swarm, sender, key)
 ) STRICT;
 
--- Audit rows reference swarms and deliveries by ID value, not by foreign key: they
--- outlive pruned messages. `at` is the kernel clock's wall time in UTC ms.
-CREATE TABLE audit (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    at INTEGER NOT NULL,
-    swarm TEXT,
-    delivery_id TEXT,
-    kind TEXT NOT NULL,
-    detail TEXT NOT NULL
-) STRICT;
-
-CREATE INDEX audit_by_swarm ON audit (swarm, id) WHERE swarm IS NOT NULL;
-CREATE INDEX audit_by_delivery ON audit (delivery_id) WHERE delivery_id IS NOT NULL;
-
-CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
-BEGIN
-    SELECT RAISE(ABORT, 'audit is append-only');
-END;
-
-CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
-BEGIN
-    SELECT RAISE(ABORT, 'audit is append-only');
-END;
-
-CREATE TABLE operations (
-    principal TEXT NOT NULL,
-    method TEXT NOT NULL,
-    operation_id TEXT NOT NULL,
-    params_digest BLOB NOT NULL,
-    result BLOB NOT NULL,
-    at INTEGER NOT NULL,
-    PRIMARY KEY (principal, method, operation_id)
-) STRICT;
-
-CREATE TABLE swarms (
-    swarm_id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    locator TEXT NOT NULL,
-    team_id TEXT NOT NULL,
-    UNIQUE (locator, team_id)
-) STRICT;
-
-CREATE TABLE grants (
-    principal TEXT NOT NULL,
-    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
-    PRIMARY KEY (principal, swarm_id)
-) STRICT;
-
-CREATE TABLE policies (
-    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
-    revision INTEGER NOT NULL,
-    digest TEXT NOT NULL,
-    policy_digest TEXT NOT NULL,
-    policy BLOB NOT NULL,
-    committed_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE sessions (
-    session_id TEXT PRIMARY KEY,
-    swarm_id TEXT NOT NULL,
-    member TEXT NOT NULL,
-    epoch INTEGER NOT NULL,
-    driver TEXT NOT NULL,
-    binding BLOB NOT NULL,
-    UNIQUE (swarm_id, member, epoch)
-) STRICT;
-
-CREATE TABLE lanes (
-    swarm TEXT NOT NULL,
-    recipient TEXT NOT NULL,
-    sender TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    PRIMARY KEY (swarm, recipient, sender)
-) STRICT;
-";
-
-/// v2 (P1-8): principals and node identity (SPEC §12). Scopes stay in `grants`.
-const V2: &str = r"
-CREATE TABLE principals (
-    principal_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('operator', 'driver')),
-    operator TEXT REFERENCES principals (principal_id),
-    epoch INTEGER NOT NULL,
-    token_hash BLOB,
-    revoked INTEGER NOT NULL
-) STRICT;
-
-CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
-    WHERE token_hash IS NOT NULL;
-CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS NOT NULL;
-
-CREATE TABLE meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-) STRICT;
-";
-
-/// v3 (P2-2, protocol 0.2): observer principals (SPEC §13.2) and the shadow tables
-/// (SPEC §13). `principals` is rebuilt because SQLite cannot alter a CHECK
-/// constraint; foreign keys stay enforced, so the new table refers to itself before
-/// the rename. Shadow rows never share a transaction with delivery state and write no
-/// audit events, except window open, close and discard (SPEC §13.3).
-const V3: &str = r"
-CREATE TABLE principals_v3 (
-    principal_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('operator', 'driver', 'observer')),
-    operator TEXT REFERENCES principals_v3 (principal_id),
-    epoch INTEGER NOT NULL,
-    token_hash BLOB,
-    revoked INTEGER NOT NULL,
-    CHECK ((kind = 'operator') = (operator IS NULL))
-) STRICT;
-
-INSERT INTO principals_v3 (principal_id, kind, operator, epoch, token_hash, revoked)
-    SELECT principal_id, kind, operator, epoch, token_hash, revoked FROM principals
-    ORDER BY operator IS NOT NULL;
-
-DROP TABLE principals;
-ALTER TABLE principals_v3 RENAME TO principals;
-
-CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
-    WHERE token_hash IS NOT NULL;
-CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS NOT NULL;
-
--- The principal that committed the current revision (NULL for commits before v3:
--- unknown, so a window over such a revision is never baseline-trusted).
-ALTER TABLE policies ADD COLUMN committed_by TEXT;
-
-CREATE TABLE shadow_windows (
-    window_id TEXT PRIMARY KEY,
-    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
-    observer TEXT NOT NULL,
-    operator TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'discarded')),
-    opened_at INTEGER NOT NULL,
-    closed_at INTEGER,
-    discarded_at INTEGER,
-    observed_from INTEGER,
-    policy_revision INTEGER NOT NULL,
-    control_revision INTEGER NOT NULL,
-    mode_revision INTEGER NOT NULL,
-    trust BLOB NOT NULL,
-    baseline_trusted INTEGER NOT NULL,
-    control_rollback INTEGER NOT NULL,
-    comparator_version TEXT NOT NULL,
-    policy BLOB NOT NULL,
-    open_operation TEXT NOT NULL,
-    close_operation TEXT,
-    discard_operation TEXT,
-    observations INTEGER NOT NULL,
-    facts INTEGER NOT NULL,
-    simulated_seq INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX shadow_windows_by_swarm ON shadow_windows (swarm_id, opened_at, window_id);
-CREATE UNIQUE INDEX shadow_windows_open ON shadow_windows (swarm_id) WHERE state = 'open';
-
-CREATE TABLE shadow_observations (
-    seq INTEGER PRIMARY KEY,
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    observation_id TEXT NOT NULL,
-    digest BLOB NOT NULL,
-    run_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    observed_at INTEGER NOT NULL,
-    recorded_at INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('fact', 'stage')),
-    -- facts: the fact kind and member; stages: operation, stage, attempt
-    fact TEXT,
-    member TEXT,
-    operation TEXT,
-    stage TEXT,
-    attempt_id TEXT,
-    classification TEXT,
-    body BLOB NOT NULL,
-    UNIQUE (window_id, observation_id)
-) STRICT;
-
-CREATE INDEX shadow_facts ON shadow_observations (window_id, fact, member, observed_at)
-    WHERE kind = 'fact';
-CREATE INDEX shadow_stage_rows ON shadow_observations (window_id, seq) WHERE kind = 'stage';
-CREATE INDEX shadow_ordinals ON shadow_observations (window_id, run_id, ordinal);
-
-CREATE TABLE shadow_attempts (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    attempt_id TEXT NOT NULL,
-    state BLOB NOT NULL,
-    next_deadline INTEGER,
-    PRIMARY KEY (window_id, attempt_id)
-) STRICT;
-
-CREATE INDEX shadow_attempts_due ON shadow_attempts (next_deadline)
-    WHERE next_deadline IS NOT NULL;
-
-CREATE TABLE shadow_aliases (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    alias INTEGER NOT NULL,
-    lineage TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    PRIMARY KEY (window_id, alias, lineage)
-) STRICT;
-
-CREATE INDEX shadow_aliases_by_run ON shadow_aliases (window_id, run_id, ordinal);
-
-CREATE TABLE shadow_aggregates (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    operation TEXT NOT NULL,
-    stage TEXT NOT NULL,
-    counter TEXT NOT NULL,
-    code TEXT NOT NULL,
-    n INTEGER NOT NULL,
-    PRIMARY KEY (window_id, operation, stage, counter, code)
-) STRICT;
-
-CREATE TABLE shadow_proposals (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    proposal_ref TEXT NOT NULL,
-    PRIMARY KEY (window_id, proposal_ref)
-) STRICT;
-
-CREATE TABLE shadow_captures (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    run_id TEXT NOT NULL,
-    count INTEGER NOT NULL,
-    min_ordinal INTEGER NOT NULL,
-    max_ordinal INTEGER NOT NULL,
-    duplicates INTEGER NOT NULL,
-    last_at INTEGER NOT NULL,
-    PRIMARY KEY (window_id, run_id)
-) STRICT;
-
--- Observer gaps are keyed by gap_id; kernel gaps by reason (gap_id = 'kernel:' || reason).
-CREATE TABLE shadow_gaps (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    gap_id TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('observer', 'kernel')),
-    digest BLOB,
-    reason TEXT NOT NULL,
-    count INTEGER NOT NULL,
-    from_ms INTEGER NOT NULL,
-    to_ms INTEGER NOT NULL,
-    PRIMARY KEY (window_id, gap_id)
-) STRICT;
-";
-
-/// v4 (P2-7): the capture point of a pending spawn proposal, so a `spawn_approval`
-/// only sees a spawn that precedes it (SPEC §13.5). Rows written by v3 keep NULLs:
-/// their order is unknown and an approval does not see them.
-///
-/// Also (P2-7): the window's operator-supplied `scope` (both columns NULL when not
-/// given),
-/// stage `codes` (`,code,…,` for the `shadow.stages` `code` filter; NULL on v3 rows,
-/// which that filter then never matches), the capture points of Workspace-scope
-/// placement changes, and an index for the `attempt_id` filter.
-const V4: &str = r"
-ALTER TABLE shadow_proposals ADD COLUMN run_id TEXT;
-ALTER TABLE shadow_proposals ADD COLUMN ordinal INTEGER;
-ALTER TABLE shadow_proposals ADD COLUMN observed_at INTEGER;
-ALTER TABLE shadow_windows ADD COLUMN scope_project TEXT;
-ALTER TABLE shadow_windows ADD COLUMN scope_workspace TEXT;
-ALTER TABLE shadow_observations ADD COLUMN codes TEXT;
-
-CREATE TABLE shadow_scope_changes (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    run_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    observed_at INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX shadow_scope_changes_by_window ON shadow_scope_changes (window_id);
-CREATE INDEX shadow_attempt_stages ON shadow_observations (window_id, attempt_id)
-    WHERE kind = 'stage';
-";
-
-/// v5 (P2-14): the window's generated-lineage overlay (SPEC §13.5): spawns,
-/// allowed members, allowed terminates and removals, with their capture points.
-/// `data` is the server's encoding; the first row per key wins.
-const V5: &str = r"
-CREATE TABLE shadow_lineage (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
-    key TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    observed_at INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (window_id, key)
-) STRICT;
-";
-
-/// v6 (P3-7, protocol 0.3): the per-Swarm authority record and switch records (SPEC
-/// §14.2, §14.9), the `driver_epoch` a lease was issued under, and the request
-/// digest of each operation (`operation.lookup`). Swarms registered before v6 get the
-/// record of a never-switched Swarm: `native`, `off`, revision 0, no registration
-/// refs, registered at their first audit event (0 if none). Values are validated on
-/// every read, so a row that does not parse is refused as corrupt (fail closed).
-const V6: &str = r"
-CREATE TABLE swarm_authority (
-    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
-    authority TEXT NOT NULL,
-    native_mode TEXT NOT NULL,
-    mode_revision INTEGER NOT NULL,
-    driver_epoch INTEGER NOT NULL,
-    worker_generation INTEGER NOT NULL,
-    placement_revision INTEGER NOT NULL,
-    placement_project TEXT,
-    placement_workspace TEXT,
-    registration_project TEXT,
-    registration_workspace TEXT,
-    registration_title TEXT,
-    registration_revision INTEGER NOT NULL,
-    registered_at INTEGER NOT NULL,
-    lineage_revision INTEGER NOT NULL
-) STRICT;
-
-INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
-    driver_epoch, worker_generation, placement_revision, registration_revision,
-    registered_at, lineage_revision)
-SELECT swarm_id, 'native', 'off', 0, 0, 0, 0, 0,
-    COALESCE((SELECT MIN(at) FROM audit WHERE audit.swarm = swarms.swarm_id), 0), 0
-FROM swarms;
-
-CREATE TABLE swarm_transitions (
-    transition_id TEXT PRIMARY KEY,
-    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
-    operation_id TEXT NOT NULL,
-    from_authority TEXT NOT NULL,
-    to_authority TEXT NOT NULL,
-    phase TEXT NOT NULL,
-    started_at INTEGER NOT NULL,
-    drain_deadline INTEGER NOT NULL,
-    committed_at INTEGER,
-    auth_method TEXT
-) STRICT;
-
--- At most one open switch per Swarm (SPEC §14.13).
-CREATE UNIQUE INDEX swarm_transitions_open ON swarm_transitions (swarm_id)
-    WHERE phase IN ('fencing_in', 'draining_out');
-CREATE INDEX swarm_transitions_committed ON swarm_transitions (swarm_id, committed_at)
-    WHERE phase = 'committed';
-
-ALTER TABLE deliveries ADD COLUMN holder_driver_epoch INTEGER;
-ALTER TABLE operations ADD COLUMN request_digest BLOB;
-";
-
-/// Version 7 (SPEC §12.4): operator passphrases, the kernel-wide attempt counter,
-/// grants, and how each gated operation was authorized.
-const V7: &str = r"
-CREATE TABLE operator_passphrase (
-    principal_id TEXT PRIMARY KEY REFERENCES principals (principal_id),
-    phc TEXT NOT NULL,
-    recovery_phc TEXT NOT NULL,
-    format INTEGER NOT NULL,
-    set_at INTEGER NOT NULL,
-    changed_at INTEGER NOT NULL
-) STRICT;
-
--- One kernel-wide row: guesses cannot be spread across operators.
-CREATE TABLE operator_attempts (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    failures INTEGER NOT NULL,
-    next_attempt_at INTEGER
-) STRICT;
-
-CREATE TABLE operator_grants (
-    grant_id BLOB PRIMARY KEY,
-    principal_id TEXT NOT NULL,
-    node_id TEXT NOT NULL,
-    instance_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    method TEXT NOT NULL,
-    swarm_id TEXT,
-    operation_id TEXT,
-    request_digest BLOB,
-    issued_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    consumed_at INTEGER
-) STRICT;
-
-CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
-    WHERE consumed_at IS NULL;
-
-ALTER TABLE operations ADD COLUMN auth_method TEXT;
-ALTER TABLE operations ADD COLUMN grant_id TEXT;
-";
-
-/// Kernel-owned member lifecycle (SPEC §14.4–§14.7): lineage generations, spawn
-/// proposals, the automatic spawn history, lifecycle intents and approved launches.
-/// `lineage_revision` stays on `swarm_authority` (this node's revision).
-const V8: &str = r"
 CREATE TABLE lineage (
     swarm_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
     generation INTEGER NOT NULL,
     parent_member_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
+    pool TEXT NOT NULL,
     grants BLOB NOT NULL,
     depth INTEGER NOT NULL,
     state TEXT NOT NULL,
@@ -477,15 +366,36 @@ CREATE TABLE lineage (
     terminated_at INTEGER,
     terminated_reason TEXT,
     terminated_by TEXT,
+    counted INTEGER NOT NULL CHECK (counted IN (0, 1)),
     PRIMARY KEY (swarm_id, member_id, generation)
 ) STRICT;
+CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
+    WHERE state != 'terminated';
+
+CREATE TABLE member_launch (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    launch_digest BLOB NOT NULL,
+    prompt_digest BLOB NOT NULL,
+    binding_kind TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, member_id)
+) STRICT;
+
+CREATE TABLE spawn_history (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX spawn_history_at ON spawn_history (swarm_id, at);
 
 CREATE TABLE proposals (
     proposal_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL,
     parent_member_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    binding_kind TEXT NOT NULL,
     grants BLOB NOT NULL,
     depth INTEGER NOT NULL,
     request_digest BLOB NOT NULL,
@@ -500,18 +410,12 @@ CREATE TABLE proposals (
     decided_at INTEGER,
     decided_by TEXT,
     decision_auth TEXT,
-    decision_grant TEXT
+    decision_grant TEXT,
+    asked_by TEXT NOT NULL
 ) STRICT;
-
 CREATE INDEX proposals_swarm ON proposals (swarm_id, created_at);
-
-CREATE TABLE spawn_history (
-    swarm_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    at INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX spawn_history_at ON spawn_history (swarm_id, at);
+CREATE INDEX proposals_pending ON proposals (swarm_id, created_at, proposal_id)
+    WHERE state = 'pending';
 
 CREATE TABLE intents (
     intent_id TEXT PRIMARY KEY,
@@ -526,10 +430,6 @@ CREATE TABLE intents (
     binding BLOB,
     launch_digest BLOB,
     prompt_digest BLOB,
-    placement_project TEXT,
-    placement_workspace TEXT,
-    project_ref TEXT,
-    publication_digest BLOB,
     depends_on TEXT NOT NULL,
     replay_key TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -541,163 +441,57 @@ CREATE TABLE intents (
     expires_at INTEGER NOT NULL,
     settled_at INTEGER,
     reason TEXT,
-    exempt INTEGER NOT NULL
+    exempt INTEGER NOT NULL,
+    binding_kind TEXT NOT NULL,
+    lease_driver TEXT,
+    lease_attach_epoch INTEGER,
+    pin_driver TEXT,
+    pin_kind TEXT,
+    placement TEXT NOT NULL,
+    has_part INTEGER NOT NULL CHECK (has_part IN (0, 1)),
+    CHECK (has_part = 0 OR placement = ''),
+    CHECK ((lease_driver_epoch IS NULL) = (lease_driver IS NULL)
+        AND (lease_driver_epoch IS NULL) = (lease_idempotent IS NULL)
+        AND (lease_driver_epoch IS NULL) = (lease_attach_epoch IS NULL)),
+    CHECK ((pin_driver IS NULL) = (pin_kind IS NULL)),
+    CHECK (pin_driver IS NOT NULL OR (outcome_unknown = 0 AND kind <> 'cleanup')),
+    CHECK ((expected_session IS NULL) = (expected_epoch IS NULL)),
+    CHECK (expected_session IS NOT NULL OR kind NOT IN ('archive', 'reset', 'rebind')),
+    CHECK (generation IS NOT NULL OR origin NOT IN ('spawn', 'approve')),
+    CHECK (binding IS NOT NULL OR kind <> 'archive'),
+    CHECK (launch_digest IS NOT NULL OR kind <> 'create' OR origin NOT IN ('spawn', 'approve'))
 ) STRICT;
-
 CREATE UNIQUE INDEX intents_seq ON intents (swarm_id, seq);
-
-CREATE TABLE member_launch (
-    swarm_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    generation INTEGER NOT NULL,
-    launch_digest BLOB NOT NULL,
-    prompt_digest BLOB NOT NULL,
-    PRIMARY KEY (swarm_id, member_id, generation)
-) STRICT;
-";
-
-/// The online switch (SPEC §14.9): who began a transition, its grant, its canonical
-/// begin params and the revisions it compares, how it closed, and the host's
-/// settlement rows. Rows written before V9 have no detail and are refused as
-/// corrupt by the switch methods (only test fixtures wrote them). The lineage table
-/// is rebuilt so `grants` may be NULL: a member imported from a Role without
-/// `grants` keeps the default rules instead of an expanded list.
-const V9: &str = r"
-CREATE TABLE lineage_v9 (
-    swarm_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    generation INTEGER NOT NULL,
-    parent_member_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    grants BLOB,
-    depth INTEGER NOT NULL,
-    state TEXT NOT NULL,
-    origin_node TEXT NOT NULL,
-    admitted_at INTEGER NOT NULL,
-    activated_at INTEGER,
-    activated_epoch INTEGER,
-    terminated_at INTEGER,
-    terminated_reason TEXT,
-    terminated_by TEXT,
-    PRIMARY KEY (swarm_id, member_id, generation)
-) STRICT;
-INSERT INTO lineage_v9 SELECT * FROM lineage;
-DROP TABLE lineage;
-ALTER TABLE lineage_v9 RENAME TO lineage;
-
-ALTER TABLE swarm_transitions ADD COLUMN principal TEXT;
-ALTER TABLE swarm_transitions ADD COLUMN grant_id TEXT;
-ALTER TABLE swarm_transitions ADD COLUMN begin_params BLOB;
-ALTER TABLE swarm_transitions ADD COLUMN mode_revision INTEGER;
-ALTER TABLE swarm_transitions ADD COLUMN policy_revision INTEGER;
-ALTER TABLE swarm_transitions ADD COLUMN lineage_revision INTEGER;
-ALTER TABLE swarm_transitions ADD COLUMN placement_revision INTEGER;
-ALTER TABLE swarm_transitions ADD COLUMN closed_at INTEGER;
-ALTER TABLE swarm_transitions ADD COLUMN abort_reason TEXT;
-
-CREATE TABLE switch_settlements (
-    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
-    item_ref TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    disposition TEXT NOT NULL,
-    recorded_at INTEGER NOT NULL,
-    PRIMARY KEY (transition_id, item_ref)
-) STRICT;
-";
-
-/// The downgrade (SPEC §14.9–§14.10): the plugin definition digest a `to: native`
-/// begin requires unchanged at commit (Lead ruling #1434), the manifest it freezes
-/// (non-terminal deliveries and intents with their state then), and the immutable
-/// hand-back records, one row per canonical item (Lead ruling #1438): no read or
-/// write needs the whole record at once. An item is at most about 9 KiB except the
-/// single policy item, which `max_frame` bounds. Consumption columns stay outside the
-/// digest.
-const V10: &str = r"
-ALTER TABLE swarm_transitions ADD COLUMN begin_policy_digest TEXT;
-
-CREATE TABLE switch_manifest (
-    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
-    item_ref TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    state TEXT NOT NULL,
-    outcome_unknown INTEGER NOT NULL,
-    PRIMARY KEY (transition_id, item_ref)
-) STRICT;
-
-CREATE TABLE handbacks (
-    handback_id TEXT PRIMARY KEY,
-    swarm_id TEXT NOT NULL,
-    transition_id TEXT,
-    digest TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    lineage_count INTEGER NOT NULL,
-    intents_count INTEGER NOT NULL,
-    deliveries_count INTEGER NOT NULL,
-    consumed_at INTEGER,
-    consumer_operation_id TEXT,
-    consumer TEXT
-) STRICT;
-
-CREATE INDEX handbacks_swarm ON handbacks (swarm_id);
-
-CREATE TABLE handback_items (
-    handback_id TEXT NOT NULL REFERENCES handbacks (handback_id),
-    part TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    canonical BLOB NOT NULL,
-    PRIMARY KEY (handback_id, part, seq)
-) STRICT, WITHOUT ROWID;
-";
-
-/// Bounded lifecycle reads (P3-10b3, Lead task #1543): terminated lineage
-/// generations, decided proposals and settled intents are retained 30 days, so the
-/// per-request reads use partial indexes over the live rows only (non-terminated
-/// lineage, pending proposals, non-terminal intents). The latest generation of one
-/// member and the intent page by sequence use the existing primary key and
-/// `intents_seq`.
-const V11: &str = r"
-CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
-    WHERE state != 'terminated';
-CREATE INDEX proposals_pending ON proposals (swarm_id, created_at, proposal_id)
-    WHERE state = 'pending';
 CREATE INDEX intents_open ON intents (swarm_id, seq)
     WHERE state NOT IN ('done', 'failed', 'cancelled');
-";
-
-/// Filtered intent pages (P3-11a, Lead ruling #1647 R3): `intent.list` filtered by
-/// state, by member, or by both walks an index whose leading columns are exactly
-/// its equality filters followed by `seq`, so a page reads at most `limit` rows
-/// past the cursor however many retained rows do not match.
-const V12: &str = r"
 CREATE INDEX intents_by_state ON intents (swarm_id, state, seq);
 CREATE INDEX intents_by_member ON intents (swarm_id, member_id, seq);
 CREATE INDEX intents_by_member_state ON intents (swarm_id, member_id, state, seq);
-";
+"
+);
 
-/// Member availability (SPEC §14.15): at most one row per member that is not
-/// `available`, and for a message held meanwhile the time it had left
-/// (`held_remaining`) and the latest time it may get (`hard_end`). Both are NULL for
-/// a message that was never held, so existing rows keep their meaning.
-const V13: &str = r"
-CREATE TABLE availability (
-    swarm_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    epoch INTEGER NOT NULL,
-    state TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    report_id TEXT,
-    report_digest BLOB,
-    since INTEGER NOT NULL,
-    reported_at INTEGER NOT NULL,
-    retry_after INTEGER,
-    wait_end INTEGER,
-    probe TEXT,
-    PRIMARY KEY (swarm_id, member_id)
-) STRICT;
+/// SQL for whether the text `$name` is a member ID as `MemberId` reads one. A `GLOB` ends at a
+/// NUL, so the bytes are counted too.
+macro_rules! is_member_id {
+    ($name:literal) => {
+        concat!(
+            "(typeof(",
+            $name,
+            ") = 'text' AND length(",
+            $name,
+            ") BETWEEN 1 AND 64
+              AND length(CAST(",
+            $name,
+            " AS BLOB)) = length(",
+            $name,
+            ")
+              AND ",
+            $name,
+            " GLOB '[A-Za-z0-9]*' AND ",
+            $name,
+            " NOT GLOB '*[^A-Za-z0-9_-]*')"
+        )
+    };
+}
 
-CREATE INDEX availability_waiting ON availability (wait_end)
-    WHERE wait_end IS NOT NULL;
-
-ALTER TABLE deliveries ADD COLUMN held_remaining INTEGER;
-ALTER TABLE deliveries ADD COLUMN hard_end INTEGER;
-";
+pub(crate) use is_member_id;

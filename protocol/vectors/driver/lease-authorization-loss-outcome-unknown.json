@@ -5,8 +5,9 @@
   "description": "db5c607 §7.1 — at lease time the kernel re-checks that the sender may still message the recipient. A denial applies authorization loss: expired when outcome_unknown is false, uncertain when it is true. A policy commit revokes alice's team.message grant before the lease call. [ATK-005, V1-SEC-10]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,26 +27,26 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "carol",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 3
           },
@@ -70,9 +71,15 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },
+      "passphrases": [
+        "operator"
+      ],
       "sessions": [
         {
           "member_id": "alice",
@@ -162,12 +169,13 @@
         "name": "revoke_alice_message",
         "caller": "operator",
         "method": "policy.commit",
+        "approved": true,
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "expected_revision": 1,
           "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
               {
@@ -182,33 +190,34 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "bob",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 3
               },
               "expiry_minutes": 30
             }
           },
-          "operation_id": "revoke-1"
+          "operation_id": "revoke-1",
+          "plan": []
         }
       },
       {

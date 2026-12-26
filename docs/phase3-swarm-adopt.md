@@ -1,5 +1,7 @@
 # P3-20 option E: `swarm adopt`
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12.
+
 Status: approved by the Lead with changes (#2624), which are included below. The code and SPEC change follow as their own patch after P3-21.
 Basis: ADR `.forge/adr/261212-104500-*.md` §2, the design in #2069 §3, SPEC §12.2 to §12.5 and §14.9 at d92b4dc.
 
@@ -57,7 +59,7 @@ Checked in the code at d92b4dc. Three statements in production code add a scope:
 >    - compares the authority, the revisions, `driver_epoch` and the open transition (or its absence) with the values it showed;
 >    - adds the Swarm to the scopes of the adopter and of every live Driver and Observer created under it, as `swarm.register` does (§12.2);
 >    - closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches;
->    - resets the passphrase attempt counter and writes the audit event `swarm.adopted`.
+>    - checks that the adopter still has the passphrase that was typed (SPEC §12.4), and writes the audit event `swarm.adopted`. The attempt counter is not part of it: a right passphrase has set it back before.
 > 5. Prints the adoption record.
 >
 > It changes no authority, revision, `driver_epoch`, policy, lineage, session, delivery, intent or registration, and no revoked principal. It writes no grant row and no operation record.
@@ -170,7 +172,7 @@ Draft for the verifier, who owns the catalogue:
 > - **Description**: An attacker uses the adoption to take a Swarm from a working operator, to gain it with a token alone, or to abort or complete a switch that another human approved.
 > - **Preconditions**: Adoption is allowed while a live operator has the Swarm; a wire method or plugin RPC can adopt; the passphrase or the state comparison is skipped; the audit omits one of the two operators.
 > - **Impact**: Unapproved change of who controls policy, switch and downgrade; a switch aborted without a trace; two live operators for one Swarm, which breaks the plugin's recovery rule.
-> - **Proposed Mitigation / Residual**: The kernel is stopped and the instance lock is held from the first read to the exit. The adopter enters the passphrase at the terminal, with the shared backoff. Adoption is refused while any live operator has the Swarm, checked again in the transaction. The transaction compares authority, revisions, `driver_epoch` and transition with what the human saw. The transition is only ever aborted, never committed or continued. The authority is unchanged. The audit names both operators when the earlier one is known. Residual (`R1`): a same-user process that can write the kernel home could already create or rotate an operator. The passphrase proves that the adopter is present, not that the earlier operator agrees. A same-user attacker can also revoke the operator first and then adopt; both steps are audited.
+> - **Proposed Mitigation / Residual**: The kernel is stopped and the instance lock is held from the first read to the exit. The adopter enters the passphrase at the terminal; the attempt counts before the passphrase is compared, in the operator's own counter, which all commands share (SPEC §12.4). Adoption is refused while any live operator has the Swarm, checked again in the transaction. The transaction compares authority, revisions, `driver_epoch` and transition with what the human saw. The transition is only ever aborted, never committed or continued. The authority is unchanged. The audit names both operators when the earlier one is known. Residual (`R1`): a same-user process that can write the kernel home could already create or rotate an operator. The passphrase proves that the adopter is present, not that the earlier operator agrees. A same-user attacker can also revoke the operator first and then adopt; both steps are audited.
 > - **Conformance Vector Testable**: **Partly** (CLI tests; on the wire, no method `swarm.adopt` exists and `operator approve` refuses it).
 > - **Closing Evidence**: Refused with a live operator, also one that adopted the Swarm before this command took the lock; refused for a wrong passphrase, without a terminal and with a running kernel; refused when the adopter is revoked or rotated, or any compared value changes, while the prompt is open; both transition phases aborted with the authority unchanged; a crash before and after the commit, each followed by a second run; a later revocation of the adopter reports the Swarm as orphaned again; at most one live operator per Swarm after any sequence of register, create, rotate, revoke and adopt.
 > - **Multi-Device Impact**: Local to the node that holds the kernel home; no remote adoption.

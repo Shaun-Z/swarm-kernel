@@ -12,10 +12,14 @@ mod tests {
     use swarm_kernel::adopt;
     use swarm_kernel::operator::{self, VERIFICATION_FAILED};
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::authority::{
+        Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
+    };
+    use swarm_kernel_core::error::{KernelError, Reason};
     use swarm_kernel_core::ids::{OperatorId, SwarmId};
     use swarm_kernel_core::operator::OperatorStore;
     use swarm_kernel_core::traits::{
-        PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
+        AuthorityStore, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
     use swarm_kernel_server::auth;
     use swarm_kernel_store::SqliteStore;
@@ -63,6 +67,49 @@ mod tests {
         }
     }
 
+    /// Types the right passphrase after four others have guessed at the same time.
+    struct Overtaken {
+        dir: std::path::PathBuf,
+    }
+
+    impl Terminal for Overtaken {
+        fn show(&mut self, _text: &str) -> Result<(), TerminalError> {
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let mut store = SqliteStore::open(&self.dir, none).unwrap();
+            for _ in 0..4 {
+                store
+                    .book_attempt(
+                        &next(),
+                        swarm_kernel_core::operator::Secret::Passphrase,
+                        "test",
+                        &|| WallMs(NOW),
+                    )
+                    .unwrap();
+            }
+            let mut typed = PASS.bytes().chain(*b"\n");
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    /// Another command replaces the passphrase of `op`.
+    fn new_hash(dir: &std::path::Path, op: OperatorId) {
+        let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        let mut store = SqliteStore::open(dir, none).unwrap();
+        let event = swarm_kernel_core::traits::AuditEvent {
+            kind: "operator.passphrase.changed",
+            detail: "test".to_owned(),
+        };
+        let phc = "another".to_owned();
+        let by = swarm_kernel_testkit::harness::approval(&mut store, &op);
+        store
+            .replace_passphrase(phc, None, 1, by, event, WallMs(NOW))
+            .unwrap();
+    }
+
     struct Seq(std::sync::atomic::AtomicU8);
 
     impl RandomSource for Seq {
@@ -90,16 +137,16 @@ mod tests {
     fn harness() -> Harness<SqliteStore> {
         let fixture = json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
-                "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+                "members": [{"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "first": {"kind": "operator", "id": FIRST, "scopes": [SWARM]},
-                "next": {"kind": "operator", "id": NEXT, "scopes": []}}
+                "first": {"kind": "operator", "id": FIRST, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "next": {"kind": "operator", "id": NEXT, "scopes": [], "capabilities": ["ext.paseo"]}}
         });
         let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
         let mut t = Script::new(&[PASS, PASS]);
@@ -110,7 +157,7 @@ mod tests {
     }
 
     fn run(h: &mut Harness<SqliteStore>, t: &mut Script, at: u64) -> Result<Value, String> {
-        adopt::adopt(&mut h.service, t, next(), &swarm(), WallMs(at))
+        adopt::adopt(&mut h.service, t, next(), &swarm(), &|| WallMs(at))
             .map(|record| serde_json::to_value(record).unwrap())
     }
 
@@ -125,7 +172,12 @@ mod tests {
     }
 
     fn failures(h: &Harness<SqliteStore>) -> u32 {
-        h.service.store().attempts().unwrap().failures
+        h.service
+            .store()
+            .attempts(&next())
+            .unwrap()
+            .unwrap()
+            .failures
     }
 
     /// The human sees what is compared and who had the Swarm, types the passphrase, and
@@ -185,6 +237,35 @@ mod tests {
         assert!(has_swarm(&h));
     }
 
+    #[test]
+    fn the_right_passphrase_adopts_nothing_during_the_wait() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let mut t = Overtaken { dir };
+        let got = adopt::adopt(&mut h.service, &mut t, next(), &swarm(), &|| WallMs(NOW));
+        assert_eq!(
+            got.unwrap_err(),
+            "backoff: try again in 2 s; other attempts at this operator were counted while the secret was typed (see swarm-kernel operator passphrase status)"
+        );
+        assert_eq!((failures(&h), has_swarm(&h)), (4, false));
+    }
+
+    /// The adopter gets a new passphrase after the old one was typed: that one gives nothing.
+    #[test]
+    fn a_passphrase_that_was_changed_meanwhile_adopts_nothing() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        h.faults.hook(swarm_kernel_store::points::SWITCH, move || {
+            new_hash(&dir, next())
+        });
+        let mut t = Script::new(&[PASS]);
+        let got = adopt::adopt(&mut h.service, &mut t, next(), &swarm(), &|| WallMs(NOW));
+        assert!(got.unwrap_err().contains("changed meanwhile"));
+        assert!(!has_swarm(&h));
+    }
+
     /// A refusal comes before the summary and the passphrase; a cancelled prompt and an
     /// operator without a passphrase adopt nothing.
     #[test]
@@ -224,5 +305,58 @@ mod tests {
             "method": "swarm.adopt",
             "params": {"swarm_id": SWARM, "operation_id": "op-a"}});
         assert!(operator::parse_request(file.to_string().as_bytes()).is_err());
+    }
+
+    /// LEAD #325, SPEC §15.12, §15.14 item 13 `created-adopt-no-switch`: adoption
+    /// of a created Swarm grants ownership only. Its kernel authority, origin and
+    /// mode_revision stay as they were, the extension methods and the offline
+    /// downgrade remain refused, and core recovery reads still work.
+    #[test]
+    fn a_created_swarm_adopts_without_enabling_a_switch() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let record = h.service.store().authority(&swarm()).unwrap().unwrap();
+        let created = AuthorityRecord::created(
+            record.swarm,
+            record.registered_at,
+            CreatedRegistration::default(),
+        );
+        h.service.store_mut().seed_authority(&created).unwrap();
+
+        let mut t = Script::new(&[PASS]);
+        let out = run(&mut h, &mut t, NOW).unwrap();
+        assert_eq!(out["adopted"], json!(true));
+        assert_eq!(out["authority"], json!("kernel"));
+        assert_eq!(out["mode_revision"], json!(0));
+        assert!(t.shown.contains("authority:             kernel"));
+        assert!(t.shown.contains("mode_revision:         0"));
+
+        let after = h.service.store().authority(&swarm()).unwrap().unwrap();
+        assert_eq!(after.authority, Authority::Kernel);
+        assert_eq!(after.ext.mode_revision, 0);
+        assert_eq!(
+            after.origin,
+            SwarmOrigin::Created(CreatedRegistration::default())
+        );
+
+        let c = h.caller("next").unwrap();
+        let mode = h.call(&c, "paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let body: Value = serde_json::from_slice(&mode.raw).unwrap();
+        assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
+        assert_eq!(
+            body["error"]["data"]["reason"],
+            json!("not_extension_swarm"),
+            "{body}"
+        );
+        let offline = h
+            .service
+            .offline_view(&swarm(), &"op-d".parse().unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(offline, KernelError::Refused(Reason::NotExtensionSwarm)),
+            "{offline:?}"
+        );
+        let policy = h.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
+        assert!(policy.ok().is_some(), "{policy:?}");
     }
 }

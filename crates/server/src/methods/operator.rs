@@ -6,8 +6,8 @@
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{OperationId, SwarmId};
-use swarm_kernel_core::operator::{Auth, GateKind, gate_kind, needs_grant};
-use swarm_kernel_core::traits::{PrincipalRef, StoreError};
+use swarm_kernel_core::operator::{Auth, GateKind, Grant, gate_kind, needs_grant};
+use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 
 use crate::Caller;
@@ -20,16 +20,14 @@ fn approval_required() -> KernelError {
 /// The `operation_id` of a gated operation's params.
 fn operation_id(params: &Params) -> Option<&OperationId> {
     match params {
-        Params::SwarmRegister(p) => Some(&p.operation_id.0),
+        Params::Extension(p) => p.operation(),
+        Params::SwarmCreate(p) => Some(&p.operation_id.0),
         Params::PolicyCommit(p) => Some(&p.operation_id.0),
         Params::DeliveryResolve(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowOpen(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowClose(p) => Some(&p.operation_id.0),
-        Params::ShadowWindowDiscard(p) => Some(&p.operation_id.0),
         Params::MemberApprove(p) => Some(&p.operation_id.0),
-        Params::PlacementChange(p) => Some(&p.operation_id.0),
         Params::IntentResolve(p) => Some(&p.operation_id.0),
-        Params::SwarmModeBegin(p) => Some(&p.operation_id.0),
+        Params::SessionOpen(p) => Some(&p.operation_id.0),
+        Params::SessionCredentialIssue(p) => p.operation_id.as_ref().map(|o| &o.0),
         _ => None,
     }
 }
@@ -43,26 +41,109 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         params: &Params,
     ) -> Result<Option<(SwarmId, AuthorityRecord)>, KernelError> {
-        let swarm = match params.named() {
-            Named::Swarm(s) => s,
-            Named::Window(w) => match self.store.shadow_window(&w)? {
-                Some(window) => window.swarm,
-                None => return Ok(None),
-            },
-            // `intent.resolve` names its Swarm through the intent (§12.4: gated on
-            // `kernel` and managed `native` Swarms).
-            Named::None => match params {
-                Params::IntentResolve(p) => match self.store.intent(&p.intent_id.0)? {
-                    Some(intent) => intent.swarm,
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            },
+        let Some(swarm) = self.swarm_named(Some(caller), params)? else {
+            return Ok(None);
         };
         match self.in_scope(caller, &swarm) {
             Ok(()) => Ok(Some((swarm, self.authority_of(&swarm)?))),
             Err(KernelError::NotFound) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// A `native` Swarm that was never switched is the only one on which `method` may need no
+    /// grant. So one that looks like that must not have a switch behind it (SPEC §15.11).
+    fn never_switched(
+        &self,
+        swarm: &SwarmId,
+        authority: &AuthorityRecord,
+        method: Method,
+        has_passphrase: bool,
+    ) -> Result<(), KernelError> {
+        let mut switched = authority.clone();
+        switched.ext.mode_revision = switched.ext.mode_revision.max(1);
+        if needs_grant(method.as_str(), Some(&switched), has_passphrase)
+            && self.store.was_switched(swarm)?
+        {
+            return Err(self.damaged(swarm, "authority"));
+        }
+        Ok(())
+    }
+
+    /// The Swarm that a gated request names, itself or through a record of the Swarm.
+    /// For `caller` an intent that it does not see is an unknown one (SPEC §15.12).
+    fn swarm_named(
+        &self,
+        caller: Option<&Caller>,
+        params: &Params,
+    ) -> Result<Option<SwarmId>, KernelError> {
+        Ok(match params.named() {
+            Named::Swarm(s) => Some(s),
+            Named::Window(w) => self.swarm_of_window(&w)?,
+            // `intent.resolve` names its Swarm through the intent (§12.4: gated on
+            // `kernel` and managed `native` Swarms).
+            Named::None => match params {
+                Params::IntentResolve(p) => {
+                    let intent = match caller {
+                        Some(caller) => self.intent_for(caller, &p.intent_id.0)?,
+                        None => self.store.intent(&p.intent_id.0)?,
+                    };
+                    intent.map(|i| i.swarm)
+                }
+                _ => None,
+            },
+        })
+    }
+
+    /// The damaged Swarm that a gated request names, for `operator approve`: a kernel
+    /// refuses the request, so it is not approved either (SPEC §12.4). It reads all that
+    /// a starting kernel reads, because each of these reads can mark a Swarm.
+    pub fn damaged_swarm_named(&mut self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
+        self.mark_damaged()?;
+        let named = self.swarm_named(None, params);
+        self.contain_damage();
+        Ok(named?.filter(|s| self.is_damaged(s)))
+    }
+
+    /// Marks every Swarm that a kernel would not serve, for a command that asks beside it.
+    ///
+    /// # Errors
+    /// The ledger cannot be read.
+    pub fn mark_damaged(&mut self) -> Result<(), KernelError> {
+        self.leased_at_start()?;
+        self.check_ledger()?;
+        self.store.waiting(None)?;
+        self.contain_damage();
+        Ok(())
+    }
+
+    /// `intent.resolve` of an intent that is hidden from `caller` is refused as one that
+    /// nobody approved, which is also the answer for an unknown intent. The grant stays as
+    /// it is, for a connection with the `ext.paseo` echo (SPEC §15.12).
+    fn names_nothing_hidden(&self, caller: &Caller, params: &Params) -> Result<(), KernelError> {
+        if let Params::IntentResolve(p) = params {
+            let named = self.store.intent(&p.intent_id.0)?;
+            if named.is_some_and(|i| !caller.sees(&i)) {
+                return Err(approval_required());
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes the grant in its own transaction. The audit event says why.
+    fn consume(&mut self, g: &Grant, outcome: &str, now: WallMs) -> Result<(), KernelError> {
+        let event = audit(
+            "operator.grant.consumed",
+            format!(
+                "grant_id {} method {} operation_id {} outcome {outcome}",
+                g.grant_id,
+                g.method,
+                g.operation_id.as_ref().map_or("-", |o| o.as_str())
+            ),
+        );
+        match self.store.consume_grant(&g.grant_id, event, now) {
+            Err(StoreError::Conflict) => Err(approval_required()),
+            other => Ok(other?),
         }
     }
 
@@ -90,13 +171,22 @@ impl<S: Store> Service<S> {
             }
             return Ok(());
         };
-        let named = self.gated_swarm(caller, params)?;
         let has_passphrase = self.store.has_passphrase(&operator)?;
+        // With a passphrase `intent.resolve` needs a grant on every Swarm. So the intent is
+        // read only for a caller that has one, and nobody else learns that it is damaged.
+        let named = if method == Method::IntentResolve && has_passphrase {
+            None
+        } else {
+            self.gated_swarm(caller, params)?
+        };
         if !needs_grant(
             method.as_str(),
             named.as_ref().map(|(_, a)| a),
             has_passphrase,
         ) {
+            if let Some((swarm, authority)) = &named {
+                self.never_switched(swarm, authority, method, has_passphrase)?;
+            }
             if kind == GateKind::Operation {
                 self.auth = token;
             }
@@ -125,13 +215,14 @@ impl<S: Store> Service<S> {
                 if let Some(op) = operation_id(params) {
                     let key = Self::op_key(caller, method, op);
                     if let Some(stored) = self.store.operation(&key)? {
+                        self.names_nothing_hidden(caller, params)?;
                         self.auth = stored.auth;
                         return Ok(());
                     }
                 }
                 let digest = self.request_digest.ok_or_else(approval_required)?;
                 // The digest covers method and params; the stored method, the Swarm
-                // the params name (none for `swarm.register` and window-addressed
+                // the params name (none for `paseo.swarm.register` and window-addressed
                 // methods, as `operator approve` records it) and operation_id must
                 // agree as well, so a grant never authorizes another method or Swarm.
                 let swarm = match params.named() {
@@ -139,32 +230,33 @@ impl<S: Store> Service<S> {
                     Named::Window(_) | Named::None => None,
                 };
                 let op = operation_id(params);
-                let grant = self
-                    .store
-                    .operation_grants(&operator, &digest)?
-                    .into_iter()
-                    .find(|g| {
-                        g.usable(now, node, instance)
-                            && g.method == method.as_str()
-                            && g.swarm == swarm
-                            && g.operation_id.as_ref() == op
-                    })
-                    .ok_or_else(approval_required)?;
-                let event = audit(
-                    "operator.grant.consumed",
-                    format!(
-                        "grant_id {} method {} operation_id {} outcome consumed",
-                        grant.grant_id,
-                        method.as_str(),
-                        operation_id(params).map_or("-", |o| o.as_str())
-                    ),
-                );
-                // Consumed before the operation runs, and whatever its outcome.
-                match self.store.consume_grant(&grant.grant_id, event, now) {
-                    Ok(()) => {}
-                    Err(StoreError::Conflict) => return Err(approval_required()),
-                    Err(e) => return Err(e.into()),
+                let mut usable = self.store.operation_grants(&operator, &digest)?;
+                usable.retain(|g| {
+                    g.usable(now, node, instance)
+                        && g.method == method.as_str()
+                        && g.swarm == swarm
+                        && g.operation_id.as_ref() == op
+                });
+                if usable.is_empty() {
+                    return Err(approval_required());
                 }
+                self.names_nothing_hidden(caller, params)?;
+                // Facts that cannot be read cannot be compared: the only refusal that
+                // leaves the grant as it is.
+                let facts = self.approval_facts(params)?;
+                let facts = facts.map(|f| f.digest(method)).transpose()?;
+                let Some(grant) = usable
+                    .iter()
+                    .find(|g| facts.is_some() && g.facts_digest == facts)
+                else {
+                    // None of them may count later either, when the facts are back.
+                    for g in &usable {
+                        self.consume(g, "facts_changed", now)?;
+                    }
+                    return Err(approval_required());
+                };
+                // Consumed before the operation runs, and whatever its outcome.
+                self.consume(grant, "consumed", now)?;
                 self.auth = Some(Auth {
                     method: AuthMethod::TokenPassphrase,
                     grant: Some(grant.grant_id),

@@ -1,10 +1,10 @@
-> **Channel notice (verifier):** `team_send_message` (and `send_agent_prompt`) remain unavailable in this harness (`antigravity-cli` without "Share Paseo tools with Antigravity"); per Lead's `#37` instructions, this dated `REPORT` is placed in `kernel/protocol/vectors/REPORT.md` and the human has been notified in the verifier conversation.
+> **Channel notice (verifier):** `team_send_message` (and `send_agent_prompt`) remain unavailable in this harness (`antigravity-cli` without "Share Paseo tools with Antigravity"); per Lead's `#37` instructions, this dated `REPORT` is placed in `protocol/vectors/REPORT.md` and the human has been notified in the verifier conversation.
 
 ## REPORT — 2026-12-08 (TASK P1-3, Complete Tranche 1 + Tranche 2, Reconciled with `1e1bd6c`, `#47`, `#49`)
 
 - **Related Task**: `P1-3` (re: `#37`, `#41`, `#47`, `#49`, commit `1e1bd6c`, thread `p1-vectors`)
 - **Owner**: `verifier` (Security Verifier)
-- **Deliverables** (`kernel/protocol/vectors/`, uncommitted on local branch `com-kernel`):
+- **Deliverables** (`protocol/vectors/`, uncommitted on local branch `com-kernel`):
   - `framing/*.json`: **22** vectors
   - `handshake/*.json`: **17** vectors (reconciled to `1e1bd6c` `SPEC §5` + `handshake.json`, incl. HMAC-SHA256 `proof` golden vector)
   - `errors/*.json`: **13** vectors (reconciled to `SPEC §4, §6` + `envelope.json` + `error.json`)
@@ -14,10 +14,10 @@
   - `driver/*.json`: **8** vectors (`driver.json`, `delivery.json`, `events.json`, `SPEC §7.1, §8, §9`, `#47`, `#49`)
   - Total: **94 conformance vector JSON files** + this `REPORT.md` (**95 files** total)
 - **Normative Sources Read**:
-  - `kernel/protocol/SPEC.md` (`0.1-draft` at `1e1bd6c`)
-  - All 10 committed JSON Schema 2020-12 files under `kernel/protocol/schema/` (`common.json`, `envelope.json`, `error.json`, `handshake.json`, `policy.json`, `session.json`, `message.json`, `driver.json`, `delivery.json`, `events.json` at `1e1bd6c`)
+  - `protocol/SPEC.md` (`0.1-draft` at `1e1bd6c`)
+  - All 10 committed JSON Schema 2020-12 files under `protocol/schema/` (`common.json`, `envelope.json`, `error.json`, `handshake.json`, `policy.json`, `session.json`, `message.json`, `driver.json`, `delivery.json`, `events.json` at `1e1bd6c`)
   - `.forge/adr/261208-034149`..`034153` (`b5db3c7` / `ac1e0c0`)
-  - `kernel/docs/threat-model.md` (committed `c8d6745` baseline for `V1-SEC-01`–`V1-SEC-18` and `ATK-001`–`ATK-019`; pre-existing uncommitted `#30` edits untouched)
+  - `docs/threat-model.md` (committed `c8d6745` baseline for `V1-SEC-01`–`V1-SEC-18` and `ATK-001`–`ATK-019`; pre-existing uncommitted `#30` edits untouched)
 
 ---
 
@@ -38,7 +38,7 @@
 
 4. **`state-machine/` (16 vectors — `SPEC.md §7.1, §8`, `ADR 034151 §3, §4, §5`, `#41`)**
    - **64 / 64** coverage of the 8 × 8 transition matrix (`11` legal + `53` unconditionally illegal), updated to `1e1bd6c` wire payloads (`driver.report`, `driver.reconcile`, `delivery.resolve`, `accept_duplicate`, `60,000 ms` restart grace):
-     - `valid-happy-path-handed-off`, `valid-retryable-refusal-then-expired`, `valid-nonretryable-refusal-failed`, `outcome-unknown-deadline-must-become-uncertain` (`#41`), `outcome-unknown-auth-loss-must-become-uncertain` (`#41` + control), `outcome-unknown-cleared-by-retryable-refusal`, `restart-grace-without-idempotent-deliver`, `uncertain-allowed-exits`, `uncertain-forbidden-exits` (missing/`false` `accept_duplicate` -> `conflict`, non-operator -> `forbidden`, `reconcile(not_attempted)` -> stays `uncertain`), `illegal-from-admitted`, `illegal-from-queued`, `illegal-from-dispatching`, `illegal-from-terminal-states` (24 cases), `illegal-consumed-unreachable` (15 cases), `stale-lease-epoch-fencing`, `clock-rollback-does-not-extend-deadline`.
+     - `valid-happy-path-handed-off`, `valid-retryable-refusal-then-expired`, `valid-nonretryable-refusal-failed`, `outcome-unknown-deadline-must-become-uncertain` (`#41`), `outcome-unknown-auth-loss-must-become-uncertain` (`#41` + control), `outcome-unknown-cleared-by-retryable-refusal`, `restart-without-idempotent-deliver`, `uncertain-allowed-exits`, `uncertain-forbidden-exits` (missing/`false` `accept_duplicate` -> `conflict`, non-operator -> `forbidden`, `reconcile(not_attempted)` -> stays `uncertain`), `illegal-from-admitted`, `illegal-from-queued`, `illegal-from-dispatching`, `illegal-from-terminal-states` (24 cases), `illegal-consumed-unreachable` (15 cases), `stale-lease-epoch-fencing`, `clock-rollback-does-not-extend-deadline`.
 
 5. **`policy/` (10 vectors — `policy.json`, `session.json`, `common.json`, `SPEC §2, §7.1`, `ADR 034149 §3`, `#49`)**
    - `swarm-register-idempotent-and-opaque-locator`, `policy-commit-valid-and-jcs-digest` (exact RFC 8785 JCS SHA-256 `policy_digest`), `policy-commit-revision-conflict-and-op-idempotency`, `policy-commit-validation-errors` (duplicate member/role, unknown role/orchestrator/parent, self-parent, cycle), `policy-commit-unknown-scope-member-kept` (`SPEC §7.1:202` + `#49`: kept initially matching nothing, then allows `alice -> future-helper` once rev 2 adds member `future-helper`), `policy-grants-omitted-vs-empty`, `policy-delegation-ancestor-chain-and-parent-exception`, `policy-out-of-scope-swarm-not-found`, `session-bind-epoch-increment-and-revocation`, `identifier-validation-and-no-trim` (Crockford `[0-7][0-9A-HJKMNP-TV-Z]{25}`, no whitespace trim, path traversal/NUL rejection, case preservation).
@@ -81,21 +81,21 @@
 
 ### Vector Runner Contract Summary
 
-Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` with 6 top-level keys (`id`, `spec_section`, `applies_to`, `description`, `input`, `expected`):
+Every file in `protocol/vectors/<area>/*.json` follows `SPEC.md §10` with 6 top-level keys (`id`, `spec_section`, `applies_to`, `description`, `input`, `expected`):
 - `framing/`: `{phase, max_frame, frame_hex, eof_after_bytes?}` -> `{accept, error_code, close_connection, reject_before_alloc?, decoded?}`. Malformed UTF-8/surrogates/duplicate keys sit strictly inside `frame_hex`.
 - `handshake/`: `{context, steps[] | cases[]}` -> `{authenticated, error_code?, close_connection?, kernel_response?, client_frames_sent_after?, transcript_hex?, proof?, principal?, scopes?}`.
 - `errors/`: `{responses | response | requests | request | next_request | probe_pair | scenarios}` -> envelope validity, `error_code`, `close_connection`, indistinguishability, zero secret/data leak.
 - `state-machine/`: `{driver_capabilities?, initial_state?, operations? | steps? | cases? | transitions?}` -> state sequence, `outcome_unknown`, `lease_epoch`, `delivery_id`, `audit_event_written`, or refused transitions.
-- `policy/`, `message/`, `driver/`: method call sequences (`method`, `params`, `caller_role`) & boundary tables matching `kernel/protocol/schema/*.json` (`1e1bd6c`).
+- `policy/`, `message/`, `driver/`: method call sequences (`method`, `params`, `caller_role`) & boundary tables matching `protocol/schema/*.json` (`1e1bd6c`).
 
 ---
 
 ### Verification Evidence (Observed After Final Edit)
 
 - **Host**: `Linux sandbox 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm aarch64` (Note: `npm` is absent from default `PATH`; Rust/TS implementation vector runners & vitest `ajv` schema validation per `#49` arrive in downstream tasks).
-- **Validator run** (`verify_p1_vectors.py` across all `kernel/protocol/vectors/*/*.json` and `kernel/protocol/schema/*.json`):
+- **Validator run** (`verify_p1_vectors.py` across all `protocol/vectors/*/*.json` and `protocol/schema/*.json`):
   - **94 / 94** JSON vectors passed strict UTF-8 & I-JSON (no duplicate keys, no lone surrogates) parsing, `SPEC.md §10` 6-key structure, unique `<area>-<stem>` IDs, and `V1-SEC` / `ATK` traceability.
-  - All 10 `kernel/protocol/schema/*.json` files parsed cleanly; Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), canonical `base64url32`, `sha256:` digests, `error.json` `data` restrictions, and `§3.5` 3-byte & 4-byte `x-maxUtf8Bytes` boundary inputs (`480/481/483/484`, `240/241/243/244`, `256/257/258/260`, `196608/196609`) verified.
+  - All 10 `protocol/schema/*.json` files parsed cleanly; Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), canonical `base64url32`, `sha256:` digests, `error.json` `data` restrictions, and `§3.5` 3-byte & 4-byte `x-maxUtf8Bytes` boundary inputs (`480/481/483/484`, `240/241/243/244`, `256/257/258/260`, `196608/196609`) verified.
   - Recomputed cryptographic vectors matched: `handshake/valid-proof-and-auth` HMAC-SHA256 `proof = D9PEAyyCuqjqRl2Y-yaY9j52RYP75i8uf1ZtEG9uYUY`; `policy/policy-commit-valid-and-jcs-digest` RFC 8785 JCS `policy_digest = sha256:8014be5bdc3a74838313611494a9fb9ada2c4dc22599aa8c856e3c780079fcef`.
   - Complete **64 / 64** 8 × 8 state-machine matrix (`11` legal + `53` unconditionally illegal), `#41` `outcome_unknown` rules, `#49` missing queue row -> `unknown` (`absent` rejected) & kept scope member activation, all 22 `framing/` byte/depth checks, and all 12 `SPEC §6` canonical error codes verified.
 
@@ -156,9 +156,9 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Host**: agent host, `Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
 - **Python strict I-JSON / structural / cryptographic validator**:
   - **99 / 99** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, golden `handshake/valid-proof-and-auth` HMAC-SHA256 `proof` verified, and `policy/policy-commit-valid-and-jcs-digest` JCS `policy_digest` verified.
-- **Node `Ajv2020` JSON Schema 2020-12 validator across all 11 `kernel/protocol/schema/*.json` files**:
+- **Node `Ajv2020` JSON Schema 2020-12 validator across all 11 `protocol/schema/*.json` files**:
   - **92 / 92** assertions passed across all revised and newly added vectors (positive payloads passed `Ajv2020` cleanly; negative schema-violation payloads — `absent` reconcile evidence, `peer_node` role, non-canonical `base64url32`, `auth.params` empty / `8193`-char `delegated` / `{token, delegated}`, `token` in `hello.params`, malformed envelope `id` / `params` / `jsonrpc` — failed `Ajv2020` as expected).
-- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+- **Protected file check**: `git diff --stat -- protocol/SPEC.md protocol/schema/` returned empty (`0` changes to SPEC or schema).
 
 ---
 
@@ -167,7 +167,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Related Task**: `P1-3b` addition (`#58`, thread `p1-vectors`, commit `c17658c` adding `SPEC §11` and `schema/discovery.json`)
 - **Owner**: `verifier` (Security Verifier)
 - **Verification Status**: **Passed**
-- **Scope**: Added `kernel/protocol/vectors/discovery/` (**9** client-side vectors, all `applies_to: "client"`), covering every requirement in `#58` (`SPEC §11`, `schema/discovery.json`, `V1-SEC-02`, `V1-SEC-12`, `V1-SEC-15`, `V1-SEC-16`, `V1-SEC-17`, `V1-SEC-18`). Updated corpus: **108 conformance vector JSON files** + `REPORT.md` (**109 files** total: `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 12, `discovery` 9).
+- **Scope**: Added `protocol/vectors/discovery/` (**9** client-side vectors, all `applies_to: "client"`), covering every requirement in `#58` (`SPEC §11`, `schema/discovery.json`, `V1-SEC-02`, `V1-SEC-12`, `V1-SEC-15`, `V1-SEC-16`, `V1-SEC-17`, `V1-SEC-18`). Updated corpus: **108 conformance vector JSON files** + `REPORT.md` (**109 files** total: `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 12, `discovery` 9).
 
 ### Summary of New `discovery/` Vectors (`9` files, all `applies_to: "client"`)
 
@@ -196,7 +196,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
   - **108 / 108** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` vectors marked `applies_to: "client"`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, both `handshake/valid-proof-and-auth` and `discovery/stale-instance-id-proof-fails` HMAC-SHA256 transcripts/proofs verified (plus old secret non-verification), 4096/4097-byte padded JSON constructibility verified, and JCS `policy_digest` verified.
 - **Node `Ajv2020` validator across `discovery.json` + `envelope.json` + `handshake.json` + `common.json`**:
   - **23 / 23** assertions passed across all 9 `discovery/` vectors: `valid-file`, `named-pipe-unsupported-on-unix`, `file-over-4096-bytes/base_valid_file`, `stale-instance-id-proof-fails` (`discovery_file` + both `hello` envelope/handshake frames), and `file-permissions-and-ownership/valid_file_content` passed cleanly; all 14 negative cases (`unknown-format` × 3, `unknown-member` × 2, `relative-unix-path` × 4, `non-canonical-base64url-secret` × 5) failed `urn:swarm-kernel:0.1:discovery` as expected.
-- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+- **Protected file check**: `git diff --stat -- protocol/SPEC.md protocol/schema/` returned empty (`0` changes to SPEC or schema).
 
 ---
 
@@ -224,9 +224,9 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Host**: agent host, `Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
 - **Python strict I-JSON / structural / cryptographic validator**:
   - **110 / 110** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` marked `applies_to: "client"`, **17 / 17** rejected framing vectors carrying `response_written: false`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, golden handshake + stale discovery HMACs, 4096/4097-byte JSON padding, and JCS `policy_digest` verified.
-- **Node `Ajv2020` validator across `kernel/protocol/schema/*.json`**:
+- **Node `Ajv2020` validator across `protocol/schema/*.json`**:
   - **52 / 52** assertions passed across the 2 new Q8/Q9 `driver/` vectors (`driver.report.params`, `driver.report.result`, `driver.reconcile.params`, `delivery.resolve.params`) and all 9 `discovery/` vectors (`schema/discovery.json`, `envelope.json`, `handshake.json`).
-- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+- **Protected file check**: `git diff --stat -- protocol/SPEC.md protocol/schema/` returned empty (`0` changes to SPEC or schema).
 
 ---
 
@@ -235,7 +235,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Related Task**: `P1-3d` (Lead follow-up in `#68`; queued after P1-4, approved in `2e34942`; SPEC §11 QUESTION-10/11 rulings in `283f15f`)
 - **Owner**: `verifier` (Security Verifier)
 - **Verification Status**: **Passed**
-- **Deliverables** (`kernel/protocol/vectors/`, uncommitted):
+- **Deliverables** (`protocol/vectors/`, uncommitted):
   - `discovery/filesystem-safety.json` — 7 cases: `0700` kernel home accepted; `0750` and `0701` refused; a symlinked `discovery.json` refused; a symlinked kernel home refused with and without a trailing separator; a non-regular (`mkdir`ed) `discovery.json` refused.
   - `discovery/endpoint-control-characters.json` — 6 cases: `U+0000`, `U+000A`, `U+001F`, `U+007F`, `U+0085`, `U+009F` inside a Unix `endpoint.path` each make the file unusable.
   - Corpus: **112 conformance vector JSON files** + `REPORT.md` (113 files): `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 14, `discovery` **11**.
@@ -246,7 +246,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
   - `cargo test -p swarm-kernel-testkit --test vectors --locked` → **112 total, 59 passed, 0 failed, 0 known-divergent, 53 deferred** (the 2 new vectors are client-only).
   - Schema/Ajv coverage comes from `tests/kernel-client/schema.test.ts`: every `cases[].file_content` is validated as **invalid** against `schema/discovery.json` (C0/C1 path variants included).
   - Mutation checks (both reverted): weakening the client's `endpoint.path` control regex to NUL-only fails `discovery-endpoint-control-characters`; deleting the kernel-home `lstat`/owner/mode check fails `discovery-filesystem-safety`.
-  - Protected file check: no changes to `kernel/protocol/SPEC.md` or `kernel/protocol/schema/` (only vectors, the test runner and this report).
+  - Protected file check: no changes to `protocol/SPEC.md` or `protocol/schema/` (only vectors, the test runner and this report).
 - **Residual gaps**: the kernel-home owner-UID check is exercised for the discovery file (existing `file-permissions-and-ownership` vector) but not separately for the home directory (same `ownerOnly` predicate; mocking `lstat` would need a runner hook); FIFO/socket special files are represented by a directory, avoiding a blocking open; Windows named-pipe ACLs remain part of the platform-crate task.
 
 ---
@@ -270,7 +270,7 @@ Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shal
 - `deliveries[]`: `{delivery_id, message_id, state, outcome_unknown, lease_epoch, lease_open, lease_holder, expires_at_utc_ms}` (plus `durable_nonretryable_refusal_record` where the vector needs it).
 - `occupancy[]`: `{session_id, state}`.
 - `clock`: `{now_utc_ms, monotonic_ms}`.
-- `config`: `{per_sender, per_recipient, per_swarm, per_kernel, retry_after_ms, lease_ttl_ms?, restart_grace_ms?, window_days?}`; cap values are the SPEC §7.1 rule 6 limits.
+- `config`: `{per_sender, per_recipient, per_swarm, per_kernel, retry_after_ms, lease_ttl_ms?, window_days?}`; cap values are the SPEC §7.1 rule 6 limits.
 - Step params may use `{"from": {"use_session_from": "<bind-step>"}}` to reference the session id returned by an earlier `session.bind` (used by the idempotency retry).
 
 ### Retrofit (31 service vectors) and key renames
@@ -295,12 +295,12 @@ Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shal
 - All 118 files parse; IDs unique.
 - `npx tsc --noEmit` → 0.
 - `npx vitest run tests/kernel-client` → **209/209**; the schema test validates every fixture policy (and the per-case override policies) against `policy.json`, and the idempotency step uses a placeholder for the `use_session_from` session.
-- `kernel/protocol/SPEC.md` and `schema/` untouched.
+- `protocol/SPEC.md` and `schema/` untouched.
 - Rust vector runner: all new/changed service vectors are deferred by area (they need `crates/server`); a `--locked` run is currently blocked by kernel-dev's P1-6 workspace lock update, so it will run at the P1-6 handoff. Expected counts then: 96 executed, 22 client-only deferred, 118 total.
 
 ### Retention (later tranche)
 
-SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whose delivery has been terminal for N days; idempotency rows kept ≥7 days; sequence counters never pruned; pruned message → `not_found` from `message.get`/`reply_to`; one audit event per pass with counts/seq ranges, no content. Checklist invariant 12 is in `kernel/docs/verification/P1-7-checklist.md`; vectors are planned after the P1-7 store.
+SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whose delivery has been terminal for N days; idempotency rows kept ≥7 days; sequence counters never pruned; pruned message → `not_found` from `message.get`/`reply_to`; one audit event per pass with counts/seq ranges, no content. Checklist invariant 12 is in `docs/verification/P1-7-checklist.md`; vectors are planned after the P1-7 store.
 
 ---
 
@@ -324,9 +324,9 @@ SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whos
 - **`driver-lease-member-level-recheck-after-rebind`** — the lease-time re-check is at member level: alice's session is rebound to epoch 2 after admission and her queued delivery still leases; after a policy commit removes alice from the members, the next delivery loses authorization and becomes `expired` (flag false).
 - **`driver-lease-cross-recipient-oldest-admission`** — cross-recipient selection: each recipient contributes its round-robin candidate and the earliest in local admission order is selected, one at a time until `max`. Dave (seq 1) is older than Bob (seq 2), so `max: 1` returns dave, then bob after dave is handed off.
 
-### Restart-grace convention (Lead #126)
+### Restart convention
 
-A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant and the restart grace does **not** apply. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false); only then does the grace rule apply. Only `driver-reconcile-missing-queue-row-is-unknown` sets it, on the case whose op is `grace_period_60000ms_elapsed`; every other service fixture is a live lease: `driver-lease-ttl-expiry-lapse-rule` starts at monotonic 0 and ticks 120,000 ms (no grace), and the pure grace path is covered by `state-machine-restart-grace-without-idempotent-deliver` through its explicit restart op.
+A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false) or with the op `kernel_restart`. A restart ends every attachment, so the lease lapses with the next pass of the timer or the next `driver.attach` (SPEC §14.2, "Revocation"); there is no grace period.
 
 ### Verification evidence
 

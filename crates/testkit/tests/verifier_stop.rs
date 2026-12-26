@@ -7,7 +7,6 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::traits::WallMs;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -30,13 +29,13 @@ mod tests {
 
     fn base_fixture(authority: Value) -> Value {
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose"}},
+                    "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose"}},
             "authority": {SWARM: authority},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
@@ -46,13 +45,13 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1}],
             "proposals": [{"proposal_id": PROP, "parent_member_id": "lead",
-                "member_id": "kid2", "provider": "codex", "grants": [], "depth": 1,
+                "member_id": "kid2", "binding_kind": "paseo", "pool": "codex", "grants": [], "depth": 1,
                 "state": "pending", "request_digest": digest("aa"), "launch_digest": digest("aa"),
                 "prompt_digest": digest("bb"), "replay_key": "rk-prop-1",
-                "reasons": ["provider"], "created_at_ms": NOW}],
+                "reasons": ["pool"], "created_at_ms": NOW}],
             "grants": []
         })
     }
@@ -82,8 +81,8 @@ mod tests {
             let mut caller = self.h.caller(who).unwrap();
             caller.credential_epoch = epoch;
             let connection = ConnectionId(if who == "driver" { 1 } else { 1_000 });
-            let caller = caller.on(connection).at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let caller = caller.on(connection);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": method, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -100,13 +99,8 @@ mod tests {
         }
 
         fn raw_step(&self, who: &str, method: &str, params: &Value) -> Step {
-            let caller = self
-                .h
-                .caller(who)
-                .unwrap()
-                .on(ConnectionId(1_000))
-                .at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller, Version::V0_3);
+            let caller = self.h.caller(who).unwrap().on(ConnectionId(1_000));
+            let mut conn = Connection::authenticated(caller);
             let payload = json!({"id": 1, "method": method, "params": params}).to_string();
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         }
@@ -162,14 +156,14 @@ mod tests {
             json!("approval_required"),
         );
 
-        // Same `operation_id`, different `member.terminate` scope: `conflict` (no reason field).
+        // Same `operation_id`, different `member.terminate` scope (SPEC §7.1, Lead #327).
         let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-x"});
         k.refused(
             "operator",
             "member.terminate",
             &stop,
             "conflict",
-            Value::Null,
+            json!("operation_conflict"),
         );
     }
 
@@ -250,7 +244,7 @@ mod tests {
             Value::Null,
         );
 
-        // `native` (off & shadow) and managed native refuse `member.terminate` as `not_kernel_primary`.
+        // `native` (off & shadow) and managed native refuse `member.terminate` as `not_kernel_authority`.
         for auth in [
             json!({"authority": "native", "native_mode": "off", "mode_revision": 0}),
             json!({"authority": "native", "native_mode": "shadow", "mode_revision": 0}),
@@ -266,7 +260,7 @@ mod tests {
                     "member.terminate",
                     &p,
                     "conflict",
-                    json!("not_kernel_primary"),
+                    json!("not_kernel_authority"),
                 );
             }
         }

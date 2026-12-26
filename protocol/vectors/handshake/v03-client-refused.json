@@ -1,0 +1,45 @@
+{
+  "id": "handshake-v03-client-refused",
+  "spec_section": "5, 15.1",
+  "applies_to": "kernel",
+  "description": "SPEC §15.1 — a client that offers every version before 0.4 gets unsupported_version with data.supported ['0.4'] and the connection closes: there is no session below 0.4. The context names no versions, so the kernel offers what this build supports. [ATK-013, ATK-036]",
+  "input": {
+    "context": {},
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1",
+              "0.2",
+              "0.3"
+            ],
+            "role": "driver",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "kernel_response": {
+      "id": 1,
+      "error": {
+        "code": "unsupported_version",
+        "message": "No common protocol version",
+        "data": {
+          "supported": [
+            "0.4"
+          ]
+        }
+      }
+    },
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

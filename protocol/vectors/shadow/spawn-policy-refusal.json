@@ -13,6 +13,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer": {
@@ -21,18 +24,27 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
             "grants": [
               {
                 "capability": "swarm.spawn"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -44,22 +56,22 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "g0",
             "role_id": "worker",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -68,7 +80,7 @@
           "auto_approve": true,
           "max_generated_members": 6,
           "max_depth": 2,
-          "allowed_providers": [
+          "allowed_pools": [
             "claude"
           ],
           "out_of_policy": "refuse"
@@ -81,7 +93,7 @@
       {
         "name": "open",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -101,7 +113,7 @@
       {
         "name": "bind",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -127,7 +139,7 @@
       {
         "name": "provider-denied",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -159,7 +171,7 @@
       {
         "name": "provider-missing",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -190,7 +202,7 @@
       {
         "name": "repeat-live",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [

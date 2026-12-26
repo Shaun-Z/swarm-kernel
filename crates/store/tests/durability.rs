@@ -10,12 +10,17 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::traits::{FaultInjector, LedgerStore, NoFaults, WallMs};
+    use swarm_kernel_core::lineage::{LifecycleStore as _, LifecycleWrite, LineageState};
+    use swarm_kernel_core::traits::{
+        AuthorityStore as _, FaultInjector, InjectedFault, LedgerStore, NoFaults, StoreError,
+        WallMs,
+    };
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
-    use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, make_private_dir, temp_store_dir};
+    use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, temp_store_dir};
     use swarm_kernel_testkit::fakes::Failpoints;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
 
@@ -27,14 +32,14 @@ mod tests {
     const D3: &str = "dlv_2123456789ABCDEFGHJKMNPQRS";
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                {"member_id": "carol", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}})
     }
 
     fn msg(seq: u64, from: &str, to: &str) -> Value {
@@ -53,10 +58,10 @@ mod tests {
 
     fn fixture() -> Value {
         json!({
-            "policy": policy(), "policy_revision": 1,
+            "attached": true, "policy": policy(), "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
-                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]}},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack", "lifecycle"]}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
                 {"member_id": "bob", "session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
@@ -68,8 +73,35 @@ mod tests {
     }
 
     fn harness() -> H {
-        H::from_fixture(&fixture()).unwrap()
+        let mut h = H::from_fixture(&fixture()).unwrap();
+        // A restart would add it, and the rows are compared across one.
+        h.service.store_mut().seed_switches().unwrap();
+        h
     }
+
+    /// The host has this Swarm, so a policy needs no approval and an observer may watch.
+    fn on_native() -> Value {
+        let mut f = fixture();
+        f["attached"] = json!(false);
+        for of_the_kernel in ["sessions", "messages", "deliveries"] {
+            f[of_the_kernel] = json!([]);
+        }
+        f
+    }
+
+    /// The driver leases the work to bind `lead`.
+    fn to_bind(h: &mut H) {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let intent = json!({"intent_id": INTENT, "kind": "create", "member_id": "lead",
+            "origin": "apply", "replay_key": "rk", "launch_digest": digest,
+            "prompt_digest": digest});
+        h.seed_intents(&json!({"intents": [intent]})).unwrap();
+        let d = h.caller("driver").unwrap();
+        let work = h.call(&d, "driver.intents", &json!({"swarm_id": SWARM}));
+        assert_eq!(work.code(), None);
+    }
+
+    const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
 
     fn send(h: &mut H, from: &str, to: &str, key: &str) -> Response {
         let params = json!({"swarm_id": SWARM, "from": h.session_of(from).unwrap(), "to": to,
@@ -136,10 +168,12 @@ mod tests {
             ),
             0
         );
-        // 8: expired never carries outcome_unknown.
+        // 8: expired never carries outcome_unknown, except a stranded delivery that
+        // its deadline settled (SPEC §15.9: `expired` with `outcome_unknown` kept).
         assert_eq!(
             scalar(
-                "SELECT COUNT(*) FROM deliveries WHERE state = 'expired' AND outcome_unknown = 1"
+                "SELECT COUNT(*) FROM deliveries WHERE state = 'expired' AND outcome_unknown = 1
+                    AND stranded = 0"
             ),
             0
         );
@@ -156,6 +190,70 @@ mod tests {
             scalar(
                 "SELECT COUNT(*) FROM idempotency i WHERE NOT EXISTS (SELECT 1 FROM audit a
                     WHERE a.delivery_id = i.delivery_id AND a.kind = 'message.admitted')"
+            ),
+            0
+        );
+        // H1-2 (Lead #224 N3): a bind marks the session it supersedes, so an open
+        // row below its member's latest epoch is marked replaced, and the latest
+        // row never is.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions s
+                    WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
+                      AND s.epoch < (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions s
+                    WHERE s.replaced_at IS NOT NULL
+                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+            ),
+            0
+        );
+        // H1-2 (Lead #168): no two current sessions of a Swarm share (owner, kind,
+        // handle). Current: the member's latest epoch, not ended, of a member whose
+        // latest lineage generation (if any) is not terminated.
+        assert_eq!(
+            scalar(
+                "WITH cur AS (
+                    SELECT s.swarm_id, s.driver,
+                        json_extract(CAST(s.binding AS TEXT), '$.kind') AS kind,
+                        json_extract(CAST(s.binding AS TEXT), '$.handle') AS handle
+                    FROM sessions s
+                    WHERE s.ended_at IS NULL
+                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+                      AND NOT EXISTS (SELECT 1 FROM lineage l
+                          WHERE l.swarm_id = s.swarm_id AND l.member_id = s.member
+                            AND l.state = 'terminated'
+                            AND l.generation = (SELECT MAX(g.generation) FROM lineage g
+                                WHERE g.swarm_id = l.swarm_id AND g.member_id = l.member_id)))
+                 SELECT COUNT(*) FROM (SELECT 1 FROM cur
+                    GROUP BY swarm_id, driver, kind, handle HAVING COUNT(*) > 1)"
+            ),
+            0,
+            "two current sessions share (owner, kind, handle)"
+        );
+        // H1-4 (Lead #330 Q4): an operator owner means a pull-only binding (kind
+        // `none`), and kind `none` means an operator owner.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions
+                    WHERE (json_extract(CAST(binding AS TEXT), '$.kind') IS 'none')
+                       <> (substr(driver, 1, 3) = 'op_')"
+            ),
+            0,
+            "a session owner does not fit its binding"
+        );
+        // H1-4 (SPEC §15.3): only an operator or a driver issues a credential.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM credentials
+                    WHERE substr(issued_by, 1, 3) <> 'op_' AND substr(issued_by, 1, 4) <> 'drv_'"
             ),
             0
         );
@@ -249,12 +347,15 @@ mod tests {
                 sender: "alice".parse().unwrap(),
                 recipient: "bob".parse().unwrap(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
                 lease_holder: None,
                 admission_order: 0,
                 expires_at: WallMs(NOW),
                 hold: None,
+                domain: swarm_kernel_core::binding::DeliveryDomain::default(),
+                withdrawn: false,
             };
             store.seed_message(d, WallMs(NOW), body.clone()).unwrap();
         }
@@ -376,207 +477,6 @@ mod tests {
         assert!(SqliteStore::open(&dir, faults()).is_ok());
     }
 
-    /// A v1 database written by the P1-7 schema opens with this build: it migrates to
-    /// v2 in place, keeps every row, and gains the principal tables.
-    #[test]
-    fn a_v1_database_migrates_to_the_current_schema_with_its_data() {
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v1_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
-             INSERT INTO grants VALUES ('op_0123456789ABCDEFGHJKMNPQRS', '{SWARM}');
-             INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);
-             INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, '{D1}', {NOW}, X'7B7D');
-             INSERT INTO deliveries VALUES ('{D1}', '{SWARM}', '{NODE}', 1, 'alice', 'bob',
-               'queued', 0, 0, 0, NULL, 0, {}, 1, NULL);
-             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
-               VALUES ({NOW}, '{SWARM}', '{D1}', 'message.admitted', '');",
-            NOW + 1_800_000
-        ))
-        .unwrap();
-        let v: u32 = c
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, 1);
-        drop(c);
-        let before: (i64, i64, i64) = {
-            let c = Connection::open(&path).unwrap();
-            c.query_row(
-                "SELECT (SELECT COUNT(*) FROM deliveries), (SELECT COUNT(*) FROM audit),
-                        (SELECT COUNT(*) FROM grants)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap()
-        };
-        // Without permission to migrate (another process holds the lock), it refuses.
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(1))
-        );
-        let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        assert_eq!(SCHEMA_VERSION, 13);
-        use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
-        assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
-        assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
-        let op: PrincipalRef =
-            PrincipalRef::Operator("op_0123456789ABCDEFGHJKMNPQRS".parse().unwrap());
-        assert_eq!(store.granted_swarms(op).unwrap().len(), 1);
-        assert!(store.principals().unwrap().is_empty());
-        store
-            .create_principal(op, None, [9; 32], WallMs(NOW))
-            .unwrap();
-        // The pre-existing grant becomes the new principal's scope.
-        assert_eq!(store.principal(&op).unwrap().unwrap().scopes.len(), 1);
-        drop(store);
-        let c = Connection::open(&path).unwrap();
-        let after: (i64, i64, i64) = c
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM deliveries), (SELECT COUNT(*) FROM audit) - 1,
-                        (SELECT COUNT(*) FROM grants)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            before, after,
-            "rows kept (one principal.created audit added)"
-        );
-        check_invariants(&path, None);
-    }
-
-    #[test]
-    fn a_v3_database_migrates_to_v4_and_old_proposals_have_no_capture_point() {
-        use swarm_kernel_core::shadow::ShadowStore;
-        const WIN: &str = "win_0123456789ABCDEFGHJKMNPQRS";
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v3_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        // A pending proposal written by v3 (no capture point); foreign keys are off,
-        // so no window row is needed.
-        c.execute_batch(&format!(
-            "PRAGMA foreign_keys=OFF;
-             INSERT INTO shadow_proposals (window_id, proposal_ref) VALUES ('{WIN}', 'p-1');"
-        ))
-        .unwrap();
-        drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(3))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        // Its order is unknown, so an approval cannot see it.
-        assert_eq!(
-            store.shadow_proposal(&WIN.parse().unwrap(), "p-1").unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn a_v2_database_migrates_to_the_current_schema_keeping_principals_and_policies() {
-        use swarm_kernel_core::shadow::ShadowStore;
-        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
-        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
-        const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
-        const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v2_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        // The driver row comes first on disk: the copy must still satisfy the
-        // self-referencing foreign key.
-        c.execute_batch(&format!(
-            "PRAGMA foreign_keys=OFF;
-             INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
-             INSERT INTO principals VALUES ('{DRV}', 'driver', '{OP}', 2, X'{h}', 0);
-             INSERT INTO principals VALUES ('{OP}', 'operator', NULL, 1, X'{k}', 0);
-             INSERT INTO grants VALUES ('{OP}', '{SWARM}');
-             INSERT INTO policies VALUES ('{SWARM}', 4, 'd', 'pd', X'7B7D', {NOW});",
-            h = "AB".repeat(32),
-            k = "CD".repeat(32)
-        ))
-        .unwrap();
-        drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(2))
-        );
-        let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let op = PrincipalRef::Operator(OP.parse().unwrap());
-        let drv = PrincipalRef::Driver(DRV.parse().unwrap());
-        let all = store.principals().unwrap();
-        assert_eq!(all.len(), 2);
-        let d = store.principal(&drv).unwrap().unwrap();
-        assert_eq!(d.operator, Some(OP.parse().unwrap()));
-        assert_eq!(
-            (d.epoch, d.token_hash, d.revoked),
-            (2, Some([0xAB; 32]), false)
-        );
-        let o = store.principal(&op).unwrap().unwrap();
-        assert_eq!(
-            (o.epoch, o.token_hash, o.revoked),
-            (1, Some([0xCD; 32]), false)
-        );
-        assert_eq!((o.operator, o.scopes.len()), (None, 1));
-        // A revision committed before v3 has no known committer: never trusted.
-        assert_eq!(
-            store.policy_committer(&SWARM.parse().unwrap()).unwrap(),
-            None
-        );
-        assert_eq!(store.shadow_total().unwrap(), 0);
-        let obs = PrincipalRef::Observer(OBS.parse().unwrap());
-        store
-            .create_principal(obs, Some(OP.parse().unwrap()), [7; 32], WallMs(NOW))
-            .unwrap();
-        assert_eq!(
-            store.principal(&obs).unwrap().unwrap().operator,
-            Some(OP.parse().unwrap())
-        );
-        drop(store);
-        let c = Connection::open(&path).unwrap();
-        // The rebuilt table enforces the observer kind and its operator link.
-        let orphan = c.execute(
-            "INSERT INTO principals VALUES ('obs_1123456789ABCDEFGHJKMNPQRS', 'observer', NULL, 1, NULL, 0)",
-            [],
-        );
-        assert!(orphan.is_err(), "an observer needs an operator");
-        let bad_kind = c.execute(
-            "INSERT INTO principals VALUES ('x_1', 'session', '{OP}', 1, NULL, 0)",
-            [],
-        );
-        assert!(bad_kind.is_err());
-        let fk: i64 = c
-            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(fk, 0);
-        let indexes: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
-                   AND name IN ('principals_by_token', 'principals_by_operator')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(indexes, 2);
-        drop(c);
-        check_invariants(&path, None);
-    }
-
     #[test]
     fn refuses_a_newer_schema_and_reports_corruption() {
         let faults = || Arc::new(NoFaults) as Arc<dyn FaultInjector>;
@@ -584,12 +484,15 @@ mod tests {
         let _guard = DirGuard(dir.clone());
         drop(SqliteStore::open(&dir, faults()).unwrap());
         let c = Connection::open(dir.join(DB_FILE)).unwrap();
-        c.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
-            .unwrap();
+        let newer = SCHEMA_VERSION + 1;
+        c.execute_batch(&format!(
+            "PRAGMA user_version={newer}; CREATE TABLE later (a)"
+        ))
+        .unwrap();
         drop(c);
         assert_eq!(
             SqliteStore::open(&dir, faults()).err(),
-            Some(OpenError::NewerVersion(SCHEMA_VERSION + 1))
+            Some(OpenError::NewerVersion(newer.into()))
         );
 
         let bad = temp_store_dir().unwrap();
@@ -655,7 +558,7 @@ mod tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "swarm.register",
+                "paseo.swarm.register",
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         }
@@ -670,7 +573,8 @@ mod tests {
                 &d,
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
-                "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
+                "intent_id": INTENT,
+                "binding": {"kind": "paseo", "handle": "a"}, "operation_id": "b1"}),
             )
         }
         match point {
@@ -695,11 +599,18 @@ mod tests {
                 continue; // covered by the retention test
             }
             let op = op_for(point);
-            let h = harness();
+            let mut h = if point.starts_with("store.commit_policy") {
+                H::from_fixture(&on_native()).unwrap()
+            } else {
+                harness()
+            };
+            let binds = point.starts_with("store.bind_session");
+            if binds {
+                to_bind(&mut h);
+            }
             let before_rows = h.service.store().snapshot_text();
             let before = states(&db(&h));
             h.faults.arm(point, 1);
-            let mut h = h;
             let r = op(&mut h);
             // The terminal-conflict audit answers `internal` too: the audit is part of
             // the refusal and must not be lost silently.
@@ -712,8 +623,14 @@ mod tests {
                 "{point}: partial state"
             );
             check_invariants(&db(&h), Some(&before));
+            // A restart ends the attachment and what was leased under it (SPEC §14.2).
+            if !point.starts_with("store.commit_policy") {
+                h.attach().unwrap();
+            }
             let again = op(&mut h);
-            let expected_ok = !point.starts_with("store.audit");
+            // The lease of the work to bind ended with the restart, and the agent may be
+            // there: the driver cannot just bind it again (§14.7).
+            let expected_ok = !point.starts_with("store.audit") && !binds;
             assert_eq!(
                 again.ok().is_some(),
                 expected_ok,
@@ -758,6 +675,10 @@ mod tests {
         };
         let grant = |h: &mut H| {
             let instance: KernelInstanceId = INSTANCE.parse().unwrap();
+            let by = swarm_kernel_testkit::harness::approval(
+                h.service.store_mut(),
+                &OP.parse().unwrap(),
+            );
             h.service.store_mut().issue_grant(
                 Grant {
                     grant_id: GrantId::from_bytes([7; 32]),
@@ -769,11 +690,13 @@ mod tests {
                     swarm: Some(SWARM.parse().unwrap()),
                     operation_id: Some("p1".parse().unwrap()),
                     request_digest: Some([9; 32]),
+                    facts_digest: Some([9; 32]),
                     issued_at: WallMs(NOW),
                     expires_at: WallMs(NOW + 300_000),
                     consumed_at: None,
                 },
                 1,
+                by,
                 AuditEvent {
                     kind: "operator.grant.issued",
                     detail: String::new(),
@@ -796,6 +719,11 @@ mod tests {
                 };
             // Passphrases and grants belong to the fixture's stored operator.
             let mut h = harness();
+            if !point.starts_with("store.passphrase") {
+                // A grant needs an operator with a passphrase.
+                let op = OP.parse().unwrap();
+                swarm_kernel_testkit::harness::approval(h.service.store_mut(), &op);
+            }
             let before_rows = h.service.store().snapshot_text();
             let before = states(&db(&h));
             h.faults.arm(point, 1);
@@ -831,11 +759,11 @@ mod tests {
         for point in [points::PRINCIPAL, points::PRINCIPAL_COMMIT] {
             let mut h = harness();
             let store = h.service.store_mut();
-            for (child, hash) in [(driver, [1; 32]), (observer, [2; 32])] {
-                store
-                    .create_principal(child, Some(OP.parse().unwrap()), hash, WallMs(NOW))
-                    .unwrap();
-            }
+            // The fixture stores its driver itself.
+            assert!(store.principal(&driver).unwrap().is_some());
+            store
+                .create_principal(observer, Some(OP.parse().unwrap()), [2; 32], WallMs(NOW))
+                .unwrap();
             store
                 .set_passphrase(
                     PassphraseRecord {
@@ -858,15 +786,17 @@ mod tests {
             // Creating the principals passed the same points.
             let hits = h.faults.hits(point);
             h.faults.arm(point, 1);
-            let failed = h.service.store_mut().revoke_principal(&op, WallMs(NOW));
+            // Through the service, as `principal revoke` does: the driver's sessions end
+            // in the same transaction (SPEC §15.4, H1-2g).
+            let failed = h.service.revoke_principal(&op);
             assert!(failed.is_err(), "{point}");
             assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
             let mut h = reopen(h);
             let reopened = h.service.store().snapshot_text();
             assert_eq!(reopened, before, "{point}: partial state");
 
+            let (done, _) = h.service.revoke_principal(&op).unwrap();
             let store = h.service.store_mut();
-            let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
             assert_eq!(done.orphaned_count, 1, "{point}");
             assert_eq!(done.orphaned, [SWARM.parse().unwrap()], "{point}");
             for id in [op, driver, observer] {
@@ -875,6 +805,108 @@ mod tests {
             }
             assert!(store.passphrase(&OP.parse().unwrap()).unwrap().is_none());
         }
+    }
+
+    /// Revoking a stored driver principal (SPEC §15.4 "Revoking a driver principal",
+    /// H1-2g) is one transaction with the ends of its sessions, the strand of a bound
+    /// delivery and the removal of its attachment record: a failure at any point
+    /// leaves every table as it was after a reopen, and the retry ends all of it.
+    #[test]
+    fn a_failed_driver_revocation_changes_nothing_and_the_retry_ends_its_sessions() {
+        use swarm_kernel_core::authority::AttachmentRecord;
+        use swarm_kernel_core::binding::SessionEndReason;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, OutboxStore, PrincipalRef, PrincipalStore,
+        };
+        let drv: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        let swarm: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let id = PrincipalRef::Driver(drv);
+        let points = [
+            points::PRINCIPAL,
+            points::REVOKE_AFTER_ATTACHMENTS,
+            points::LIFECYCLE_AFTER_CAS,
+            points::LIFECYCLE_AFTER_DELIVERIES,
+            points::PRINCIPAL_COMMIT,
+        ];
+        for point in points {
+            let mut fx = fixture();
+            // Stored, as `principal revoke` finds it (Lead #174).
+            fx["principals"]["driver"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
+            // D1 (alice → bob) is bound to bob's session by an earlier lease.
+            fx["deliveries"][0]["outcome_unknown"] = json!(true);
+            fx["deliveries"][0]["lease_epoch"] = json!(1);
+            let mut h = H::from_fixture(&fx).unwrap();
+            h.service.store_mut().seed_switches().unwrap();
+            let record = AttachmentRecord {
+                attach_epoch: 1,
+                worker_generation: 1,
+                kinds: vec!["paseo".parse().unwrap()],
+            };
+            h.service
+                .store_mut()
+                .seed_attachment(&swarm, &drv, &record)
+                .unwrap();
+            let before = h.service.store().snapshot_text();
+            let hits = h.faults.hits(point);
+            h.faults.arm(point, 1);
+            assert!(h.service.revoke_principal(&id).is_err(), "{point}");
+            assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
+            let mut h = reopen(h);
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before,
+                "{point}: partial state"
+            );
+
+            // The sessions read together are those read one by one, open and ended.
+            let ids = ["carol", "nobody", "alice", "bob"].map(|m| m.parse().unwrap());
+            let mut open = Vec::new();
+            for end in [false, true] {
+                if end {
+                    h.service.revoke_principal(&id).unwrap();
+                }
+                let store = h.service.store();
+                let together = store.current_sessions(&swarm, &ids.each_ref()).unwrap();
+                let alone = ids.each_ref();
+                let alone = alone.map(|m| store.current_session(&swarm, m).unwrap());
+                assert_eq!(together, alone);
+                open.push(together.iter().flatten().count());
+            }
+            assert_eq!(open, [3, 0]);
+            let store = h.service.store();
+            for member in ["alice", "bob", "carol"] {
+                let member = member.parse().unwrap();
+                assert!(store.current_session(&swarm, &member).unwrap().is_none());
+                let ended = store
+                    .latest_session(&swarm, &member)
+                    .unwrap()
+                    .unwrap()
+                    .ended;
+                assert_eq!(ended.map(|e| e.reason), Some(SessionEndReason::Revoked));
+            }
+            assert!(store.attachment(&swarm, &drv).unwrap().is_none(), "{point}");
+            assert!(store.principal(&id).unwrap().unwrap().revoked, "{point}");
+            let d1 = store.delivery(&D1.parse().unwrap()).unwrap().unwrap();
+            assert!(d1.domain.stranded, "{point}: D1 strands");
+        }
+    }
+
+    /// A store asked to revoke a driver that still owns an open session, with no
+    /// lifecycle writes that end it, refuses: nothing changes (H1-2g).
+    #[test]
+    fn a_driver_revocation_without_its_session_ends_is_refused() {
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore, StoreError};
+        let mut fx = fixture();
+        fx["principals"]["driver"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
+        let mut h = H::from_fixture(&fx).unwrap();
+        let before = h.service.store().snapshot_text();
+        let id = PrincipalRef::Driver(DRV.parse().unwrap());
+        let refused = h
+            .service
+            .store_mut()
+            .revoke_principal(&id, WallMs(NOW), &[]);
+        assert_eq!(refused, Err(StoreError::Conflict));
+        assert_eq!(h.service.store().snapshot_text(), before);
     }
 
     /// A stored Swarm ID that does not parse is counted but not named, and does not stop
@@ -890,13 +922,20 @@ mod tests {
         c.execute_batch(&format!(
             "INSERT INTO swarms (swarm_id, project_id, locator, team_id)
                VALUES ('broken', 'proj_0123456789ABCDEFGHJKMNPQRS', 'l', 't');
-             INSERT INTO grants (principal, swarm_id) VALUES ('{OP}', 'broken');"
+             INSERT INTO grants VALUES ('{OP}', 'broken', 0, 0, '');"
         ))
         .unwrap();
         drop(c);
         let store = h.service.store_mut();
-        assert!(store.principal(&op).is_err(), "the row is unreadable");
-        let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
+        // The operator keeps its other Swarms (Lead #461); the list of all principals,
+        // which says who holds a Swarm, stays unreadable.
+        let swarm = SWARM.parse().unwrap();
+        let kept = store.principal(&op).unwrap().unwrap().scopes;
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), [swarm]);
+        assert!(store.principals().is_err(), "the row is unreadable");
+        // Through the service, which ends the driver's sessions with it.
+        let (done, _) = h.service.revoke_principal(&op).unwrap();
+        let store = h.service.store_mut();
         assert_eq!(done.orphaned_count, 2);
         assert_eq!(done.orphaned, [SWARM.parse().unwrap()]);
         let p = store.principal(&op).unwrap().unwrap();
@@ -910,14 +949,14 @@ mod tests {
     #[test]
     fn every_shadow_crash_point_rolls_back_completely() {
         const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
-        let mut fx = fixture();
+        let mut fx = on_native();
         fx["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
-            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let open = |h: &mut H, op: &str| {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "shadow.window.open",
+                "paseo.shadow.window.open",
                 &json!({"swarm_id": SWARM, "observer": OBS,
                 "operation_id": op, "policy_revision": 1, "control_revision": 1,
                 "mode_revision": 1, "trust": {"host": "unknown",
@@ -926,7 +965,7 @@ mod tests {
         };
         let window = |h: &mut H| {
             let o = h.caller("operator").unwrap();
-            let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+            let r = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
             r.ok().unwrap()["windows"][0]["window_id"]
                 .as_str()
                 .unwrap()
@@ -937,7 +976,7 @@ mod tests {
             let obs = h.caller("observer").unwrap();
             h.call(
                 &obs,
-                "shadow.submit",
+                "paseo.shadow.submit",
                 &json!({"window_id": w, "observations": [
                 {"observation_id": "f-1", "observed_at": NOW - 1_000,
                  "capture": {"run_id": "r", "ordinal": 1}, "kind": "fact",
@@ -956,7 +995,7 @@ mod tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "shadow.window.close",
+                "paseo.shadow.window.close",
                 &json!({"window_id": w, "operation_id": "x1", "reason": "done"}),
             )
         };
@@ -1010,8 +1049,8 @@ mod tests {
         open(&mut h, "w1").ok().unwrap();
         submit(&mut h).ok().unwrap();
         close(&mut h).ok().unwrap();
-        // Unrelated tick work (the queued deliveries expire) happens first, while the
-        // closed window is still inside retention.
+        // Unrelated tick work happens first, while the closed window is still inside
+        // retention.
         h.clock.advance_monotonic(2_000_000);
         h.tick().unwrap();
         h.clock.set_wall(WallMs(NOW + 10_000));
@@ -1033,7 +1072,7 @@ mod tests {
         h.clock.advance_monotonic(10);
         h.tick().unwrap();
         let o = h.caller("operator").unwrap();
-        let listed = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let listed = h.call(&o, "paseo.shadow.windows", &json!({"swarm_id": SWARM}));
         assert_eq!(
             listed.ok().unwrap()["windows"],
             json!([]),
@@ -1050,25 +1089,26 @@ mod tests {
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(send(&mut h, "alice", "carol", "k").code(), Some("internal"));
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
         let retry = send(&mut h, "alice", "carol", "k");
         assert_eq!(retry.ok().unwrap()["duplicate"], json!(true));
         assert_eq!(retry.ok().unwrap()["message_id"]["origin_seq"], json!(4));
 
-        h.faults.arm(AFTER_COMMIT, 1);
+        let mut native = H::from_fixture(&on_native()).unwrap();
+        native.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(
-            op_for("store.commit_policy")(&mut h).code(),
+            op_for("store.commit_policy")(&mut native).code(),
             Some("internal")
         );
-        let mut h = h.restart().unwrap();
-        let again = op_for("store.commit_policy")(&mut h);
+        let mut native = native.restart().unwrap();
+        let again = op_for("store.commit_policy")(&mut native);
         assert_eq!(again.ok().unwrap()["revision"], json!(2));
 
-        // A lease committed before a crash: after the restart grace it lapses.
+        // A lease committed before a crash: the first timer pass ends it.
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(op_for("store.apply")(&mut h).code(), Some("internal"));
         let before = states(&db(&h));
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(60_000);
         h.tick().unwrap();
         let after = states(&db(&h));
         for (dlv, (state, ..)) in &before {
@@ -1087,8 +1127,76 @@ mod tests {
         h.faults.arm(points::ADMIT_AFTER_SEQ, 1);
         assert_eq!(send(&mut h, "alice", "carol", "b").code(), Some("internal"));
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
         let r = send(&mut h, "alice", "carol", "b");
         assert_eq!(r.ok().unwrap()["message_id"]["origin_seq"], json!(5));
+    }
+
+    // ------------------------------------------------------------ the ledgers of the tests
+
+    /// The tests start with a copy of an empty ledger. It is the one that the kernel makes: the
+    /// same schema, the same rows and settings, and only its owner can read it.
+    #[test]
+    fn the_copy_that_a_test_starts_with_is_an_upgraded_ledger() {
+        fn all(dir: &Path) -> Vec<String> {
+            let db = Connection::open(dir.join(DB_FILE)).unwrap();
+            let read = |sql: &str| -> Vec<String> {
+                let mut stmt = db.prepare(sql).unwrap();
+                let n = stmt.column_count();
+                let rows = stmt.query_map([], |r| {
+                    let row: Result<Vec<_>, _> = (0..n).map(|i| r.get_ref(i)).collect();
+                    row.map(|r| format!("{r:?}"))
+                });
+                rows.unwrap().map(Result::unwrap).collect()
+            };
+            let mut out = Vec::new();
+            for setting in [
+                "user_version",
+                "application_id",
+                "journal_mode",
+                "page_size",
+                "auto_vacuum",
+                "encoding",
+                "integrity_check",
+                "foreign_key_check",
+            ] {
+                out.push(format!(
+                    "{setting} {:?}",
+                    read(&format!("PRAGMA {setting}"))
+                ));
+            }
+            let schema = "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema";
+            out.extend(read(&format!("{schema} ORDER BY type, name")));
+            let mut stmt = db
+                .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            let tables = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            for table in tables.map(Result::unwrap) {
+                let rows = read(&format!("SELECT * FROM \"{table}\""));
+                out.push(format!("{table}: {rows:?}"));
+            }
+            out
+        }
+        let made = temp_store_dir().unwrap();
+        let _made = DirGuard(made.clone());
+        drop(SqliteStore::open(&made, Arc::new(NoFaults)).unwrap());
+        let copies = [(); 2].map(|()| SqliteStore::create(Arc::new(Failpoints::new())).unwrap());
+        let dirs = copies.each_ref().map(|c| c.temp_dir().unwrap());
+        let _dirs = dirs.each_ref().map(|d| DirGuard(d.clone()));
+        assert_ne!(dirs[0], dirs[1]);
+        drop(copies);
+        let want = all(&made);
+        assert!(want.len() > 40, "{want:?}");
+        for dir in &dirs {
+            assert_eq!(all(dir), want);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = |d: &Path| d.join(DB_FILE).metadata().unwrap().permissions().mode();
+                assert_eq!(mode(dir), mode(&made));
+                assert_eq!(mode(dir) & 0o777, 0o600);
+            }
+        }
     }
 
     // ------------------------------------------------------------ retention
@@ -1303,15 +1411,12 @@ mod tests {
         drop(store);
         let mut store = SqliteStore::open(&dir, faults.clone()).unwrap();
         faults.arm(points::PRUNE_COMMIT, 1);
-        assert!(
-            store
-                .prune(
-                    WallMs(u64::MAX / 2),
-                    WallMs(u64::MAX / 2),
-                    1_000,
-                    WallMs(NOW)
-                )
-                .is_err()
+        let all = WallMs((1 << 53) - 1);
+        assert_eq!(
+            store.prune(all, all, 1_000, WallMs(NOW)),
+            Err(StoreError::Injected(InjectedFault {
+                point: points::PRUNE_COMMIT
+            }))
         );
         assert_eq!(store.snapshot().unwrap(), before);
     }
@@ -1366,7 +1471,7 @@ mod tests {
         for run in 0..runs {
             let dir = temp_store_dir().unwrap();
             let _guard = DirGuard(dir.clone());
-            make_private_dir(&dir).unwrap();
+            swarm_kernel_testkit::backend::make_private_dir(&dir).unwrap();
             let mut child = Command::new(&exe)
                 .args([
                     "--exact",
@@ -1416,6 +1521,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            h.attach().unwrap();
             let r = send(&mut h, "alice", "carol", "after-crash");
             let ok = r
                 .ok()
@@ -1424,547 +1530,198 @@ mod tests {
             check_invariants(&db, None);
         }
     }
-    /// A v5 database migrates to v6: every Swarm gets the record of a never-switched
-    /// Swarm (native, off, revision 0) registered at its earliest audit time, earlier
-    /// operations carry no request digest, and earlier deliveries no driver epoch.
+    /// Rows no kernel writes decode as `Corrupt`, never as a usable record (Lead #141
+    /// item 2): an intent lease with only one of `lease_driver` / `lease_attach_epoch`,
+    /// an `attach_epoch` of 0, a principal without a lease; attachment kinds that an
+    /// attach refuses (`none`, duplicates, more than 8, empty).
     #[test]
-    fn a_v5_database_migrates_to_v6_with_native_authority_records() {
-        use swarm_kernel_core::authority::{Authority, NativeMode};
-        use swarm_kernel_core::traits::{
-            AuthorityStore, ControlStore, OperationKey, OutboxStore, PrincipalRef,
-        };
-        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
-        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v5_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "PRAGMA foreign_keys=OFF;
-             INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
-             INSERT INTO swarms VALUES ('{OTHER}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team-2');
-             INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);
-             INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, '{D1}', {NOW}, X'7B7D');
-             INSERT INTO deliveries VALUES ('{D1}', '{SWARM}', '{NODE}', 1, 'alice', 'bob',
-               'queued', 0, 0, 0, NULL, 0, {}, 1, NULL);
-             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
-               VALUES ({NOW}, '{SWARM}', '{D1}', 'message.admitted', '');
-             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
-               VALUES ({early}, '{SWARM}', NULL, 'swarm.registered', '');
-             INSERT INTO operations VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW});",
-            NOW + 1_800_000,
-            early = NOW - 5,
-            d = "AB".repeat(32)
-        ))
-        .unwrap();
-        drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(5))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        let a = store.authority(&SWARM.parse().unwrap()).unwrap().unwrap();
-        assert_eq!(
-            (a.authority, a.native_mode, a.mode_revision, a.driver_epoch),
-            (Authority::Native, NativeMode::Off, 0, 0)
-        );
-        assert_eq!(
-            (
-                a.worker_generation,
-                a.placement_revision,
-                a.registration_revision
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!((a.registered_at.0, a.lineage_revision), (NOW - 5, 0));
-        assert!(a.transition.is_none() && a.registration.is_none() && a.placement.is_none());
-        let b = store.authority(&OTHER.parse().unwrap()).unwrap().unwrap();
-        assert_eq!(b.registered_at.0, 0, "no audit row: registered at 0");
-        assert_eq!(
-            store.last_transition(&SWARM.parse().unwrap()).unwrap(),
-            None
-        );
-        let op = store
-            .operation(&OperationKey {
-                principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
-                operation_id: "r1".parse().unwrap(),
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(op.request_digest, None);
-        assert_eq!(
-            store
-                .delivery(&D1.parse().unwrap())
-                .unwrap()
-                .unwrap()
-                .lease_holder,
-            None
-        );
-        drop(store);
-        check_invariants(&path, None);
-    }
-
-    /// A v8 database migrates to v9: lineage rows keep their explicit grants, the
-    /// rebuilt table accepts NULL grants (default rules, #1393 B) and the switch
-    /// settlement table starts empty.
-    #[test]
-    fn a_v8_database_migrates_to_v9_with_nullable_lineage_grants() {
-        use swarm_kernel_core::lineage::LineageState;
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v8_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
-               grants, depth, state, origin_node, admitted_at)
-             VALUES ('{SWARM}', 'kid', 1, 'lead', 'codex', X'5B5D', 1, 'admitted', '{NODE}', {NOW});"
-        ))
-        .unwrap();
-        drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(8))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        let swarm = SWARM.parse().unwrap();
-        let lineage = store.all_lineage(&swarm).unwrap();
-        assert_eq!(lineage.len(), 1);
-        assert_eq!(lineage[0].grants_json.as_deref(), Some(&b"[]"[..]));
-        assert_eq!(lineage[0].state, LineageState::Admitted);
-        drop(store);
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
-               grants, depth, state, origin_node, admitted_at)
-             VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', NULL, 1, 'admitted', '{NODE}', {NOW});"
-        ))
-        .unwrap();
-        let settlements: i64 = c
-            .query_row("SELECT COUNT(*) FROM switch_settlements", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(settlements, 0);
-        drop(c);
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let imported = store
-            .all_lineage(&swarm)
-            .unwrap()
-            .into_iter()
-            .find(|m| m.member_id.as_str() == "imported")
-            .unwrap();
-        assert_eq!(imported.grants_json, None);
-        drop(store);
-        check_invariants(&path, None);
-    }
-
-    /// A v7 database migrates to the current schema through v8: the lifecycle
-    /// tables start empty, every Swarm keeps `lineage_revision` 0, and earlier rows
-    /// are untouched.
-    #[test]
-    fn a_v7_database_migrates_to_v8_with_empty_lifecycle_tables() {
+    fn rows_no_kernel_writes_are_corrupt() {
+        use swarm_kernel_core::ids::{DriverId, IntentId};
         use swarm_kernel_core::lineage::LifecycleStore;
-        use swarm_kernel_core::traits::{AuthorityStore, ControlStore, OperationKey, PrincipalRef};
-        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        use swarm_kernel_core::traits::{AuthorityStore, StoreError};
+        const I1: &str = "int_0123456789ABCDEFGHJKMNPQRS";
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v7_database(&dir).unwrap();
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at, request_digest)
-               VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW}, X'{d}');",
-            d = "CD".repeat(32)
-        ))
-        .unwrap();
-        drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(7))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join("ledger.sqlite3");
+        let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                     origin, launch_digest, prompt_digest, depends_on, replay_key, state,
+                     lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent,
+                     issued_at, expires_at, exempt, binding_kind, lease_driver,
+                     lease_attach_epoch, placement, has_part)
+                 VALUES ('{I1}', '{SWARM}', 1, 'create', 'alice', 1, 'apply', zeroblob(32),
+                     zeroblob(32), '', 'rk', 'dispatching', 1, 0, 1, 0, {NOW}, {expires_at}, 0,
+                     'paseo', '{DRV}', 3, '', 0);
+                 INSERT INTO grants (swarm_id, principal, attach_epoch,
+                     worker_generation, kinds)
+                 VALUES ('{SWARM}', '{DRV}', 1, 1, 'paseo');"
+            ))
+            .unwrap();
+        }
+        let intent_id: IntentId = I1.parse().unwrap();
         let swarm = SWARM.parse().unwrap();
-        assert!(store.all_lineage(&swarm).unwrap().is_empty());
-        assert!(store.all_proposals(&swarm).unwrap().is_empty());
-        assert!(store.all_intents(&swarm).unwrap().is_empty());
-        assert_eq!(
-            store
-                .spawns_since(&swarm, swarm_kernel_core::traits::WallMs(0))
-                .unwrap(),
-            0
-        );
-        assert!(store.authority(&swarm).unwrap().is_none());
-        let op = store
-            .operation(&OperationKey {
-                principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
-                operation_id: "r1".parse().unwrap(),
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(op.request_digest, Some([0xCD; 32]));
-        drop(store);
-        check_invariants(&path, None);
+        let driver: DriverId = DRV.parse().unwrap();
+        // Opened before the damage, as by a running kernel: a start refuses some of it.
+        let running = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let read_intent = || running.intent(&intent_id).map(|i| i.is_some());
+        let read_attachment = || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            store.attachment(&swarm, &driver).map(|a| a.is_some())
+        };
+        assert_eq!(read_intent(), Ok(true));
+        assert_eq!(read_attachment(), Ok(true));
+        let set = |sql: &str| {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}"))
+                .unwrap();
+        };
+        for (damage, repair) in [
+            (
+                "UPDATE intents SET lease_attach_epoch = NULL",
+                "UPDATE intents SET lease_attach_epoch = 3",
+            ),
+            (
+                "UPDATE intents SET lease_driver = NULL",
+                &format!("UPDATE intents SET lease_driver = '{DRV}'") as &str,
+            ),
+            (
+                "UPDATE intents SET lease_attach_epoch = 0",
+                "UPDATE intents SET lease_attach_epoch = 3",
+            ),
+            (
+                "UPDATE intents SET lease_driver_epoch = NULL, lease_idempotent = NULL",
+                "UPDATE intents SET lease_driver_epoch = 1, lease_idempotent = 0",
+            ),
+            // What the kind, the origin and the outcome of an intent need.
+            (
+                "UPDATE intents SET origin = 'spawn', generation = NULL",
+                "UPDATE intents SET origin = 'spawn', generation = 1",
+            ),
+            (
+                "UPDATE intents SET kind = 'archive'",
+                "UPDATE intents SET kind = 'create'",
+            ),
+            (
+                "UPDATE intents SET outcome_unknown = 1",
+                "UPDATE intents SET outcome_unknown = 0",
+            ),
+        ] {
+            set(damage);
+            assert_eq!(read_intent(), Err(StoreError::corrupt()), "{damage}");
+            set(repair);
+            assert_eq!(read_intent(), Ok(true), "{repair}");
+        }
+        for kinds in ["none", "paseo,paseo", "a,b,c,d,e,f,g,h,i", ","] {
+            set(&format!("UPDATE grants SET kinds = '{kinds}'"));
+            assert_eq!(
+                read_attachment(),
+                Err(StoreError::corrupt()),
+                "kinds {kinds:?}"
+            );
+        }
+        // Kinds without a number, or a number without kinds, cannot be written: the schema's
+        // CHECK refuses them.
+        set("UPDATE grants SET kinds = 'paseo'");
+        assert_eq!(read_attachment(), Ok(true));
     }
 
-    /// A v6 database migrates to v7: earlier operations carry no authentication
-    /// method or grant, and the operator tables start empty (no passphrase, no
-    /// failures, no grants).
+    /// The SQL form of the binding invariant (Lead #168) fails on two current
+    /// sessions of one owner with one `(kind, handle)`, across both binding shapes.
     #[test]
-    fn a_v6_database_migrates_to_v7_with_empty_operator_tables() {
-        use swarm_kernel_core::operator::OperatorStore;
-        use swarm_kernel_core::traits::{ControlStore, OperationKey, PrincipalRef};
-        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    #[should_panic(expected = "two current sessions share (owner, kind, handle)")]
+    fn the_sql_binding_invariant_catches_a_shared_current_handle() {
+        const S1: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+        const S2: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v6_database(&dir).unwrap();
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join("ledger.sqlite3");
         let c = Connection::open(&path).unwrap();
         c.execute_batch(&format!(
-            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at, request_digest)
-               VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW}, X'{d}');",
-            d = "CD".repeat(32)
+            "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}', 'open', 0,
+                 CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}', 'open', 0,
+                 CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));"
         ))
         .unwrap();
         drop(c);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(6))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        let op = store
-            .operation(&OperationKey {
-                principal: PrincipalRef::Operator(OP.parse().unwrap()),
-                method: "swarm.register",
-                operation_id: "r1".parse().unwrap(),
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(op.request_digest, Some([0xCD; 32]));
-        assert!(op.auth.is_none());
-        assert!(!store.has_passphrase(&OP.parse().unwrap()).unwrap());
-        assert_eq!(store.attempts().unwrap().failures, 0);
-        assert!(store.all_grants().unwrap().is_empty());
-        drop(store);
         check_invariants(&path, None);
     }
 
-    /// A v9 database migrates to v10: the downgrade manifest and hand-back tables
-    /// start empty and nothing earlier changes.
+    /// H1-2 N3 (Lead #224): `sessions_open_by_driver` holds only current sessions, so
+    /// the revocation read seeks it and touches one row per current session however
+    /// many epochs the driver replaced before. Without the replaced mark (control)
+    /// every replaced epoch is in the index.
     #[test]
-    fn a_v9_database_migrates_to_v10_with_empty_handback_tables() {
+    fn the_revocation_read_skips_replaced_sessions() {
+        use swarm_kernel_core::ids::DriverId;
+        use swarm_kernel_core::traits::ControlStore;
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v9_database(&dir).unwrap();
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(9))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        drop(store);
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join(DB_FILE);
         let c = Connection::open(&path).unwrap();
-        for table in ["switch_manifest", "handbacks"] {
-            let n: i64 = c
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(n, 0, "{table}");
-        }
-        drop(c);
-        check_invariants(&path, None);
-    }
-
-    /// V11 (P3-10b3) adds only partial indexes: existing rows survive and the bounded
-    /// lifecycle reads use the new indexes.
-    #[test]
-    fn a_v10_database_migrates_to_v11_with_bounded_read_indexes() {
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v10_database(&dir).unwrap();
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider, \
-                 grants, depth, state, origin_node, admitted_at) VALUES \
-                 ('s', 'm', 1, 'p', 'codex', NULL, 1, 'terminated', 'n', 1), \
-                 ('s', 'm', 2, 'p', 'codex', NULL, 1, 'active', 'n', 2);",
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(10))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        drop(store);
-        let c = Connection::open(&path).unwrap();
-        for index in ["lineage_live", "proposals_pending", "intents_open"] {
-            let n: i64 = c
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                    [index],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 1, "{index}");
-        }
-        let rows: i64 = c
-            .query_row("SELECT COUNT(*) FROM lineage", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 2);
-        // The bounded reads seek their partial index (rows scanned stay bounded,
-        // not only rows returned).
-        for (sql, index) in [
-            (
-                "SELECT generation FROM lineage WHERE swarm_id = 's' AND state != 'terminated' \
-                 ORDER BY member_id, generation",
-                "lineage_live",
-            ),
-            (
-                "SELECT proposal_id FROM proposals WHERE swarm_id = 's' AND state = 'pending' \
-                 ORDER BY created_at, proposal_id",
-                "proposals_pending",
-            ),
-            (
-                "SELECT intent_id FROM intents WHERE swarm_id = 's' \
-                 AND state NOT IN ('done', 'failed', 'cancelled') ORDER BY seq",
-                "intents_open",
-            ),
-        ] {
-            let plan: String = c
-                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
-                .unwrap();
-            assert!(plan.contains(index), "{plan}");
-        }
-        drop(c);
-        check_invariants(&path, None);
-    }
-
-    /// V12 (P3-11a, Lead ruling #1647 R3) adds only the filtered intent indexes:
-    /// existing rows survive, and a page filtered by state, by member or by both
-    /// seeks an index whose leading columns are its equality filters followed by
-    /// `seq`, with no temporary sort, so non-matching retained rows are never read.
-    #[test]
-    fn a_v11_database_migrates_to_v12_with_filtered_intent_indexes() {
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v11_database(&dir).unwrap();
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, origin, \
-                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at, \
-                 expires_at, exempt) VALUES \
-                 ('i1', 's', 1, 'create', 'm', 'spawn', '[]', 'r1', 'done', 0, 0, 1, 2, 0), \
-                 ('i2', 's', 2, 'create', 'm', 'spawn', '[]', 'r2', 'pending', 0, 0, 1, 2, 0);",
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(11))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(
-            pragmas["user_version"],
-            format!("Integer({SCHEMA_VERSION})")
-        );
-        drop(store);
-        let c = Connection::open(&path).unwrap();
-        let rows: i64 = c
-            .query_row("SELECT COUNT(*) FROM intents", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 2);
-        // The statements intents_page builds (SqliteStore::intents_page), with and
-        // without a cursor.
-        let columns = "SELECT intent_id FROM intents WHERE swarm_id = 's'";
-        for (filter, index) in [
-            ("AND state = 'done'", "intents_by_state"),
-            ("AND member_id = 'm'", "intents_by_member"),
-            (
-                "AND state = 'done' AND member_id = 'm'",
-                "intents_by_member_state",
-            ),
-        ] {
-            for cursor in ["", "AND seq < 10"] {
-                let sql = format!("{columns} {cursor} {filter} ORDER BY seq DESC LIMIT 5");
-                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-                let plan: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(3))
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
-                let plan = plan.join(" | ");
-                assert!(plan.contains(index), "{sql}: {plan}");
-                assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
-                assert!(!plan.starts_with("SCAN"), "{sql}: {plan}");
-            }
-        }
-        // Work, not only the plan: behind 2,000 retained non-matching rows, each
-        // filtered page runs no full-scan step and a small number of VM steps. The
-        // control disables the index (`+state`) and must cost per retained row, so
-        // the measure does detect a scan.
+        c.execute_batch(&format!(
+            "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');"
+        ))
+        .unwrap();
         c.execute_batch("BEGIN").unwrap();
-        for seq in 3..2003 {
+        for epoch in 1..=300_u32 {
             c.execute(
-                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, origin, \
-                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at, \
-                 expires_at, exempt) VALUES (?1, 's', ?2, 'create', 'x', 'spawn', '[]', ?1, \
-                 'done', 0, 0, 1, 2, 0)",
-                rusqlite::params![format!("r{seq}"), seq],
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding,
+                    replaced_at)
+                 VALUES (?1, ?2, 'alice', ?3, ?4, 'open', 0, CAST('{\"kind\":\"paseo\",\"handle\":\"h\"}' AS BLOB),
+                    CASE WHEN ?3 < 300 THEN 1 END)",
+                rusqlite::params![
+                    format!("sess_{epoch:026}"),
+                    SWARM,
+                    epoch,
+                    DRV
+                ],
             )
             .unwrap();
         }
         c.execute_batch("COMMIT").unwrap();
-        let steps = |filter: &str| {
-            let sql = format!("{columns} {filter} ORDER BY seq DESC LIMIT 5");
-            let mut stmt = c.prepare(&sql).unwrap();
-            let ids: Vec<String> = stmt
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            let full = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
-            let vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
-            (ids, full, vm)
+        let indexed = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sessions INDEXED BY sessions_open_by_driver
+                 WHERE driver = ?1 AND state = 'open' AND replaced_at IS NULL",
+                [DRV],
+                |r| r.get(0),
+            )
+            .unwrap()
         };
-        for filter in [
-            "AND state = 'pending'",
-            "AND member_id = 'm'",
-            "AND state = 'pending' AND member_id = 'm'",
-        ] {
-            let (ids, full, vm) = steps(filter);
-            assert!(!ids.is_empty(), "{filter}");
-            assert_eq!(full, 0, "{filter}");
-            assert!(vm < 200, "{filter}: {vm} VM steps");
-        }
-        let (ids, full, vm) = steps("AND +state = 'pending'");
-        assert_eq!(ids, ["i2"]);
-        assert!(
-            full >= 2000 || vm >= 2000,
-            "control: {full} full-scan, {vm} VM steps"
-        );
-        drop(c);
-        check_invariants(&path, None);
-    }
-
-    /// V13 (REQ-1k) adds the availability records and the two hold columns: the rows of
-    /// a v12 ledger keep every value, no delivery is held and no member is out.
-    #[test]
-    fn a_v12_database_migrates_to_v13_with_its_deliveries_untouched() {
-        use swarm_kernel_core::availability::AvailabilityStore;
-        const V12_COLUMNS: [&str; 16] = [
-            "delivery_id",
-            "swarm",
-            "node",
-            "seq",
-            "sender",
-            "recipient",
-            "state",
-            "outcome_unknown",
-            "lease_epoch",
-            "lease_open",
-            "holder",
-            "holder_idempotent",
-            "expires_at",
-            "admission_order",
-            "terminal_at",
-            "holder_driver_epoch",
-        ];
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        let path = swarm_kernel_store::create_v12_database(&dir).unwrap();
-        let rows = |extra: &str| -> Vec<String> {
-            let c = Connection::open(&path).unwrap();
-            let sql = format!(
-                "SELECT concat_ws(' ', {}) {extra} \
-                 FROM deliveries ORDER BY delivery_id",
-                V12_COLUMNS.map(|c| format!("quote({c})")).join(", ")
-            );
-            let mut stmt = c.prepare(&sql).unwrap();
-            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
-            rows.collect::<Result<_, _>>().unwrap()
-        };
-        {
-            let c = Connection::open(&path).unwrap();
-            let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
-            let columns = "delivery_id, swarm, node, seq, sender, recipient, state, \
-                outcome_unknown, lease_epoch, lease_open, holder_idempotent, expires_at, \
-                admission_order";
-            c.execute(
-                &format!("INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 3)"),
+        assert_eq!(indexed(&c), 1);
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT session_id FROM sessions AS s
+                 WHERE s.driver = 'd' AND s.state = 'open' AND s.replaced_at IS NULL",
                 [],
+                |r| r.get(3),
             )
             .unwrap();
-            for (id, seq, state, unknown, epoch) in [
-                (D1, 1, "queued", 0, 0),
-                (D2, 2, "queued", 1, 3),
-                (D3, 3, "uncertain", 1, 1),
-            ] {
-                c.execute(
-                    &format!(
-                        "INSERT INTO messages VALUES ('{SWARM}', '{NODE}', ?1, ?2, {NOW}, X'7B7D')"
-                    ),
-                    rusqlite::params![seq, id],
-                )
-                .unwrap();
-                c.execute(
-                    &format!(
-                        "INSERT INTO deliveries ({columns}) VALUES \
-                         (?1, '{SWARM}', '{NODE}', ?2, 'alice', 'bob', ?3, ?4, ?5, 0, 0, ?6, ?2)"
-                    ),
-                    rusqlite::params![id, seq, state, unknown, epoch, expires_at],
-                )
-                .unwrap();
-            }
-        }
-        let before = rows("");
-        assert_eq!(before.len(), 3);
-        assert_eq!(
-            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-            Some(OpenError::NeedsMigration(12))
-        );
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let swarm = SWARM.parse().unwrap();
-        assert!(store.availabilities(&swarm).unwrap().is_empty());
-        assert!(store.waiting(None).unwrap().is_empty());
-        drop(store);
-        assert_eq!(rows(""), before);
-        let held = rows("|| ' ' || quote(held_remaining) || quote(hard_end)");
-        assert!(held.iter().all(|r| r.ends_with(" NULLNULL")), "{held:?}");
-        let version: u32 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, 13);
+        assert!(plan.contains("sessions_open_by_driver"), "{plan}");
+        drop(c);
         check_invariants(&path, None);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let driver: DriverId = DRV.parse().unwrap();
+        let open = store.open_sessions_of(&driver).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].epoch.get(), 300);
+        drop(store);
+        // Control: without the mark the partial index holds every epoch.
+        let c = Connection::open(&path).unwrap();
+        c.execute("UPDATE sessions SET replaced_at = NULL", [])
+            .unwrap();
+        assert_eq!(indexed(&c), 300);
     }
 
     /// An availability row that no kernel writes is reported as corrupt and never
@@ -2015,7 +1772,7 @@ mod tests {
             put(&bad);
             assert_eq!(
                 store.availability(&swarm, &member).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{bad}"
             );
             assert!(store.availabilities(&swarm).is_err(), "{bad}");
@@ -2038,6 +1795,166 @@ mod tests {
         assert_eq!(store.availability(&swarm, &member).unwrap(), Some(read));
     }
 
+    /// Invariant 8 allows `expired` with `outcome_unknown` only for a stranded
+    /// delivery (SPEC §15.9 "The deadline settles a stranded delivery"); without the
+    /// mark it still fails.
+    #[test]
+    fn invariant_eight_allows_an_unknown_expiry_only_when_stranded() {
+        let h = H::from_fixture(&json!({
+            "policy": policy(), "principals": fixture()["principals"],
+            "messages": [msg(1, "alice", "bob")],
+            "deliveries": [dlv(D1, 1, "queued", 0)]}))
+        .unwrap();
+        let path = h.service.store().dir().unwrap().join(DB_FILE);
+        let set = |stranded: u8| {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE deliveries SET state = 'expired', outcome_unknown = 1, \
+                         terminal_at = {NOW}, stranded = {stranded}"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+        set(1);
+        check_invariants(&path, None);
+        // The mark is permanent in the kernel; the raw write stands for a store that
+        // lost it.
+        set(0);
+        let caught = std::panic::catch_unwind(|| check_invariants(&path, None));
+        assert!(caught.is_err(), "an unstranded unknown expiry passed");
+    }
+
+    /// Lead #275 N1: `lease_open` is stored, never inferred, so a stored value that
+    /// cannot be right is corrupt: not 0 or 1, or open without an issued lease (epoch
+    /// 0) or while `queued`. A consistent open lease reads, also one without a holder
+    /// (imported from a native Swarm).
+    #[test]
+    fn a_stored_lease_open_that_cannot_be_right_is_corrupt() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let h = H::from_fixture(&json!({
+            "policy": policy(), "principals": fixture()["principals"],
+            "messages": [msg(1, "alice", "bob")],
+            "deliveries": [dlv(D1, 1, "queued", 0)]}))
+        .unwrap();
+        let path = h.service.store().dir().unwrap().join(DB_FILE);
+        let id = D1.parse().unwrap();
+        let set = |state: &str, epoch: u64, open: i64, holder: &str| {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE deliveries SET state = '{state}', lease_epoch = {epoch},
+                     lease_open = {open}, holder = {holder}, exposed = {epoch} > 0,
+                     holder_driver_epoch = iif({holder} IS NULL, NULL, 1),
+                     holder_attach_epoch = iif({holder} IS NULL, NULL, 1),
+                     domain_driver = {holder}, domain_kind = iif({holder} IS NULL, NULL, 'paseo'),
+                     domain_handle = iif({holder} IS NULL, NULL, 'a')"
+            ))
+            .unwrap();
+        };
+        let drv = format!("'{}'", swarm_kernel_core::ids::DriverId::from_u128(7));
+        set("dispatching", 1, 1, &drv);
+        assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        set("uncertain", 1, 0, &drv);
+        assert!(!h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        set("uncertain", 1, 1, &drv);
+        assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        for (state, epoch, open, holder) in [
+            // Nothing would end it: a revocation asks for the attachment of its lease.
+            ("dispatching", 1, 0, drv.as_str()),
+            ("dispatching", 0, 0, "NULL"),
+            ("dispatching", 1, 2, drv.as_str()),
+            ("dispatching", 1, -1, drv.as_str()),
+            ("dispatching", 0, 1, drv.as_str()),
+            ("queued", 1, 1, drv.as_str()),
+            ("uncertain", 1, 1, "NULL"),
+        ] {
+            set(state, epoch, open, holder);
+            assert_eq!(
+                h.service.store().delivery(&id).err(),
+                Some(StoreError::corrupt()),
+                "{state} {epoch} {open} {holder}"
+            );
+        }
+        // The attachment of a lease is there whole, whatever became of the delivery.
+        for state in ["dispatching", "uncertain"] {
+            for lost in [
+                "holder_driver_epoch = NULL",
+                "holder_attach_epoch = NULL",
+                "holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            ] {
+                set(state, 1, 1, &drv);
+                assert!(h.service.store().delivery(&id).is_ok(), "{state}");
+                let db = Connection::open(&path).unwrap();
+                let sql = format!("UPDATE deliveries SET {lost}");
+                assert!(db.execute(&sql, []).is_err(), "the table refuses {lost}");
+                db.execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}"))
+                    .unwrap();
+                assert_eq!(
+                    h.service.store().delivery(&id).err(),
+                    Some(StoreError::corrupt()),
+                    "{state}: {lost}"
+                );
+            }
+        }
+    }
+
+    /// A start that meets a lease without its attachment does not serve the Swarm, so the
+    /// delivery does not stay `dispatching` unseen (SPEC §14.2, §15.11).
+    #[test]
+    fn a_lease_without_its_attachment_is_damage_at_the_start() {
+        for lost in [
+            "holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            "holder = NULL, holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            "lease_open = 0",
+        ] {
+            let mut h = harness();
+            let d = h.caller("driver").unwrap();
+            h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
+            let c = Connection::open(db(&h)).unwrap();
+            let off = "PRAGMA ignore_check_constraints = ON";
+            let sql = format!("{off}; UPDATE deliveries SET {lost} WHERE state = 'dispatching'");
+            c.execute_batch(&sql).unwrap();
+            let mut h = h.restart().unwrap();
+            h.tick().unwrap();
+            assert!(!h.service.is_served(&h.swarm), "{lost}");
+            assert_eq!(states(&db(&h))[D1].0, "dispatching", "{lost}");
+        }
+    }
+
+    /// Stranding takes a delivery out of `queued` and `dispatching` for good (SPEC
+    /// §15.9), so a stranded row in one of these states is corrupt.
+    #[test]
+    fn a_stranded_delivery_that_could_be_leased_is_corrupt() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let h = harness();
+        let c = Connection::open(db(&h)).unwrap();
+        c.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        for (state, reads) in [
+            ("queued", false),
+            ("dispatching", false),
+            ("uncertain", true),
+            ("expired", true),
+            ("consumed", true),
+        ] {
+            c.execute(
+                "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
+                     terminal_at = iif(?1 IN ('expired', 'consumed'), 5, NULL), exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                [state, D1],
+            )
+            .unwrap();
+            let read = h.service.store().delivery(&D1.parse().unwrap());
+            if reads {
+                assert!(read.unwrap().unwrap().domain.stranded, "{state}");
+            } else {
+                assert_eq!(read.err(), Some(StoreError::corrupt()), "{state}");
+            }
+        }
+    }
+
     /// A delivery whose hold cannot be right is corrupt, and a deadline changes only
     /// from the one that was read.
     #[test]
@@ -2054,16 +1971,18 @@ mod tests {
         let path = h.service.store().dir().unwrap().join(DB_FILE);
         let id = D1.parse().unwrap();
         let set = |expires: u64, remaining: &str, hard: &str| {
-            Connection::open(&path)
-                .unwrap()
-                .execute(
-                    &format!(
-                        "UPDATE deliveries SET expires_at = {expires}, \
-                         held_remaining = {remaining}, hard_end = {hard}"
-                    ),
-                    [],
-                )
-                .unwrap();
+            let hold = match (remaining, hard) {
+                (_, "NULL") => "never",
+                ("NULL", _) => "released",
+                _ => "held",
+            };
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE deliveries SET expires_at = {expires}, held_remaining = {remaining},
+                     hard_end = {hard}, hold = '{hold}'"
+            ))
+            .unwrap();
         };
         let end = NOW + 86_400_000;
         let hard = end.to_string();
@@ -2078,7 +1997,7 @@ mod tests {
             let read = h.service.store().delivery(&id);
             assert_eq!(
                 read.err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{expires} {remaining}"
             );
         }
@@ -2126,5 +2045,70 @@ mod tests {
         assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), held);
         store.write_availability(write(held, free)).unwrap();
         assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), free);
+    }
+
+    /// The fixture adds the records of ended members and their used IDs in one step, for
+    /// tests with a long history. The ledger is the one that the kernel's own write leaves.
+    #[test]
+    fn ended_members_seeded_in_one_step_leave_the_same_ledger() {
+        const SQL: &str = "SELECT * FROM lineage ORDER BY swarm_id, member_id, generation";
+        let world = |lineage: &[Value]| -> H {
+            let mut f = fixture();
+            f["authority"] = json!({SWARM: {"authority": "kernel", "mode_revision": 1}});
+            f["lineage"] = Value::from(lineage.to_vec());
+            authority_harness(&f).unwrap()
+        };
+        let member = |name: &str, generation: u32, state: &str| {
+            json!({"member_id": name, "generation": generation, "parent_member_id": "lead",
+                "pool": "codex", "state": state})
+        };
+        let live = member("kid", 1, "active");
+        let mut all = vec![live.clone()];
+        all.extend((0..200).map(|i| member(&format!("x{i}"), 1, "terminated")));
+        all.extend((1..=50).map(|g| member("ghost", g, "terminated")));
+        let rows = |h: &H, sql: &str| -> Vec<String> {
+            let db = Connection::open(h.service.store().dir().unwrap().join(DB_FILE)).unwrap();
+            let mut q = db.prepare(sql).unwrap();
+            let n = q.column_count();
+            let row = |r: &rusqlite::Row<'_>| {
+                (0..n)
+                    .map(|c| {
+                        r.get::<_, rusqlite::types::Value>(c)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            q.query_map([], row)
+                .unwrap()
+                .map(|r| r.unwrap().join("|"))
+                .collect()
+        };
+        let used = |h: &H| rows(h, "SELECT * FROM used_members ORDER BY swarm_id, member_id");
+
+        let one_step = world(&all);
+        let mut one_by_one = world(&[live]);
+        let swarm = SWARM.parse().unwrap();
+        let before = used(&one_by_one).len();
+        let revision = one_by_one
+            .service
+            .store()
+            .authority(&swarm)
+            .unwrap()
+            .unwrap();
+        let mut w = LifecycleWrite::new(swarm, WallMs(NOW), revision.lineage_revision);
+        w.lineage = one_step.service.store().all_lineage(&swarm).unwrap();
+        w.lineage.retain(|m| m.state == LineageState::Terminated);
+        assert_eq!(w.lineage.len(), 250);
+        let driver: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        for m in &w.lineage {
+            w.asked
+                .insert(m.member_id.clone(), Some([driver].into_iter().collect()));
+        }
+        one_by_one.service.store_mut().commit_lifecycle(w).unwrap();
+
+        assert_eq!(rows(&one_step, SQL), rows(&one_by_one, SQL));
+        assert_eq!(used(&one_step), used(&one_by_one));
+        // Each name once, however many generations it had.
+        assert_eq!(used(&one_step).len(), before + 201);
     }
 }

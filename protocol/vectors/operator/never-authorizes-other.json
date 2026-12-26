@@ -9,7 +9,7 @@
         "now_utc_ms": 1700000000000
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -29,21 +29,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -111,7 +111,7 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.register",
+          "method": "paseo.swarm.register",
           "operation_id": "res-1",
           "request": {
             "method": "delivery.resolve",

@@ -1,5 +1,7 @@
 # P3-17: reading the frozen manifest of an open transition (design note)
 
+> **Method names since H1-6.** This document uses the names of its time. The methods of the migration extension now have the prefix `paseo.` on the wire and in request files (`swarm.mode.begin` is `paseo.swarm.mode.begin`), and they need the `ext.paseo` capability: `protocol/SPEC.md` §15.12. Since H1-7 the tables of the extension have the prefix `paseo_`.
+
 Status: proposal for the Lead's ruling (TASK #1778). No code. References are to
 `protocol/SPEC.md` at 01c8899 and to the store schema (`crates/store/src/schema.rs`
 V9/V10). Statements about the code are from reading it, not from a run.

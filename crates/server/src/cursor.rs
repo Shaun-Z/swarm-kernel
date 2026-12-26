@@ -15,6 +15,7 @@ use swarm_kernel_core::ids::{MessageId, NodeId, Seq, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::authority::SwarmListParams;
 use swarm_kernel_proto::b64;
+use swarm_kernel_proto::inbox::MessageInboxParams;
 use swarm_kernel_proto::text::Cursor;
 use swarm_kernel_proto::wire::MessageListParams;
 
@@ -47,6 +48,17 @@ pub fn tag(principal: &PrincipalRef, params: &MessageListParams) -> Result<[u8; 
     bound_tag(b"swarm-kernel/list-cursor/2", principal, &unbound)
 }
 
+/// The tag binding a `message.inbox` cursor, of the same layout, to its credential and
+/// params.
+pub fn inbox_tag(
+    principal: &PrincipalRef,
+    params: &MessageInboxParams,
+) -> Result<[u8; 8], KernelError> {
+    let mut unbound = params.clone();
+    unbound.cursor = None;
+    bound_tag(b"swarm-kernel/inbox-cursor/1", principal, &unbound)
+}
+
 pub fn encode(tag: [u8; 8], last: &MessageId) -> Result<Cursor, KernelError> {
     let mut bytes = Vec::with_capacity(LEN);
     bytes.extend_from_slice(&tag);
@@ -55,7 +67,7 @@ pub fn encode(tag: [u8; 8], last: &MessageId) -> Result<Cursor, KernelError> {
     Cursor::try_from(b64::encode(&bytes)).map_err(|_| KernelError::Internal)
 }
 
-fn invalid() -> KernelError {
+pub(crate) fn invalid() -> KernelError {
     KernelError::InvalidParams("cursor is not valid for these params".into())
 }
 
@@ -145,7 +157,7 @@ pub fn params_tag<T: serde::Serialize>(
     bound_tag(label, principal, params)
 }
 
-/// The longest opaque position: `swarm.mode.manifest` stores a 4-byte count and an
+/// The longest opaque position: `paseo.swarm.mode.manifest` stores a 4-byte count and an
 /// `item_ref` of up to 128 bytes (P3-17). 8 + 132 bytes encode to 187 base64url
 /// characters, within the 256 of the wire `cursor`.
 pub const MAX_POSITION: usize = 132;

@@ -31,7 +31,8 @@ pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<usize, KernelError>
 
 /// The room left for items on one page.
 #[derive(Debug)]
-pub(super) struct PageBudget {
+pub(crate) struct PageBudget {
+    around: usize,
     used: usize,
     max_frame: usize,
     empty: bool,
@@ -41,11 +42,18 @@ impl PageBudget {
     /// `around` is the result without items, with a `next_cursor` as long as the one
     /// that may follow: everything around the items is counted first.
     pub fn new<T: Serialize>(around: &T, max_frame: usize) -> Result<Self, KernelError> {
+        let around = encoded_len(around)?.saturating_add(RESPONSE_OVERHEAD);
         Ok(Self {
-            used: encoded_len(around)?.saturating_add(RESPONSE_OVERHEAD),
+            around,
+            used: around,
             max_frame,
             empty: true,
         })
+    }
+
+    /// Whether an item of `len` encoded bytes fits on a page of its own.
+    pub fn fits_alone(&self, len: usize) -> bool {
+        self.around.saturating_add(len).saturating_add(1) <= self.max_frame
     }
 
     /// Whether an item of `len` encoded bytes goes on this page, counting it if so.
@@ -93,14 +101,14 @@ mod tests {
     /// take at their longest.
     #[test]
     fn the_reserves_cover_the_fields_around_the_items() {
+        use swarm_kernel_proto::ext_paseo::shadow::ShadowStagesResult;
         use swarm_kernel_proto::lifecycle::{AsOf, DriverIntentsResult};
-        use swarm_kernel_proto::shadow::ShadowStagesResult;
         use swarm_kernel_proto::text::{Cursor, Uint53};
         use swarm_kernel_proto::wire::{DriverLeaseResult, MessageListResult};
 
         let max = Uint53::try_from(swarm_kernel_core::ids::MAX_SAFE_INTEGER).unwrap();
         let as_of = AsOf {
-            mode_revision: max,
+            mode_revision: Some(max),
             policy_revision: max,
             lineage_revision: max,
             placement_revision: max,
@@ -143,7 +151,11 @@ mod tests {
                 }),
                 RESPONSE_OVERHEAD,
             ),
-            ("shadow.stages", encoded_len(&stages), RESPONSE_OVERHEAD),
+            (
+                "paseo.shadow.stages",
+                encoded_len(&stages),
+                RESPONSE_OVERHEAD,
+            ),
         ] {
             let longest = around.unwrap().saturating_add(ENVELOPE);
             println!("{name}: {longest} of {reserve} bytes");
@@ -151,8 +163,44 @@ mod tests {
         }
     }
 
+    /// `message.send` admits what fits a lease (SPEC §15.9). The fields that an inbox puts
+    /// around the same record are fewer.
+    #[test]
+    fn what_fits_a_lease_fits_an_inbox() {
+        use swarm_kernel_proto::inbox::MessageInboxResult;
+
+        let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+        let result: MessageInboxResult = serde_json::from_value(json!({
+            "items": [{"message": {
+                    "message_id": {"swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                        "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
+                    "from_member_id": "a", "to_member_id": "b", "thread_id": "t",
+                    "summary": "s", "body": "b", "admitted_at_ms": 1,
+                    "delivery": {"delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                        "state": "dispatching", "outcome_unknown": false,
+                        "expires_at_ms": 1},
+                    "sender_auth": "session",
+                    "credential_id": "cred_0123456789ABCDEFGHJKMNPQRS"},
+                "delivery_state": "dispatching", "expires_at_ms": max}],
+            "next_cursor": "A".repeat(43),
+            "as_of": {"mode_revision": max, "policy_revision": max, "lineage_revision": max,
+                "placement_revision": max, "driver_epoch": max, "read_at_ms": max}}))
+        .unwrap();
+        // Counted with the shortest record in it, which is more than the text around it.
+        let whole = encoded_len(&result).unwrap();
+        assert!(whole <= super::super::messages::LEASE_WRAPPER);
+
+        // The cursor and the envelope have their own reserve.
+        let mut empty = result;
+        empty.items.clear();
+        let longest = encoded_len(&empty).unwrap().saturating_add(ENVELOPE);
+        empty.next_cursor = None;
+        let counted = encoded_len(&empty).unwrap();
+        assert!(longest <= counted.saturating_add(RESPONSE_OVERHEAD));
+    }
+
     /// A window record with every field at its longest.
-    fn largest_window(captures: usize) -> swarm_kernel_proto::shadow::WindowRecord {
+    fn largest_window(captures: usize) -> swarm_kernel_proto::ext_paseo::shadow::WindowRecord {
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let id = |prefix: &str| format!("{prefix}0123456789ABCDEFGHJKMNPQRS");
         let (name, key, opaque) = ("m".repeat(64), "\\".repeat(128), "r".repeat(128));
@@ -172,14 +220,14 @@ mod tests {
         .unwrap()
     }
 
-    /// `shadow.report` has no pages. SPEC §4 gives two bounds, checked here with every
+    /// `paseo.shadow.report` has no pages. SPEC §4 gives two bounds, checked here with every
     /// other field at its longest: an empty window's report, and one full to every cap,
     /// which must fit the largest frame so that some `max_frame` lets an operator read it.
     #[test]
     fn shadow_reports_stay_under_the_documented_bounds() {
-        use swarm_kernel_proto::shadow::{Operation, ShadowReportResult};
+        use swarm_kernel_proto::ext_paseo::shadow::{Operation, ShadowReportResult};
 
-        use super::super::shadow::{REPORT_CAPTURES, REPORT_CODES, REPORT_GAPS};
+        use crate::ext_paseo::shadow::{REPORT_CAPTURES, REPORT_CODES, REPORT_GAPS};
 
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let report = |count: u64, codes: usize, gaps: usize, captures: usize| {
@@ -194,7 +242,7 @@ mod tests {
                 .iter()
                 .flat_map(|op| {
                     let counts = &counts;
-                    let stages = crate::shadow::flow::stages(*op).iter();
+                    let stages = crate::ext_paseo::comparison::flow::stages(*op).iter();
                     stages.map(move |s| json!({"operation": op, "stage": s, "counts": counts}))
                 })
                 .collect();
@@ -246,7 +294,7 @@ mod tests {
             "native_mode": "shadow", "mode_revision": max, "policy_revision": max,
             "lineage_revision": max});
         let proposal = json!({"proposal_id": id("prop_"), "parent_member_id": name,
-            "member_id": name, "provider": name, "grants": [], "depth": 16,
+            "member_id": name, "binding_kind": "paseo", "pool": name, "grants": [], "depth": 16,
             "request_digest": digest, "launch_digest": digest, "prompt_digest": digest,
             "replay_key": key, "reasons": reasons, "proposal_digest": digest,
             "state": longest(ProposalState::ALL, ProposalState::as_str), "created_at_ms": max,
@@ -256,8 +304,8 @@ mod tests {
             "kind": longest(IntentKind::ALL, IntentKind::as_str), "member_id": name,
             "generation": max, "origin": longest(IntentOrigin::ALL, IntentOrigin::as_str),
             "expected_session": {"session_id": id("sess_"), "epoch": max},
-            "binding": {"kind": "paseo", "agent_id": key}, "launch_digest": digest,
-            "prompt_digest": digest, "placement": place, "project_ref": opaque,
+            "binding": {"kind": "paseo", "handle": key}, "launch_digest": digest,
+            "prompt_digest": digest, "placement": digest, "paseo_placement": place, "project_ref": opaque,
             "publication_digest": digest, "depends_on": [id("int_"), id("int_")],
             "replay_key": key, "state": longest(IntentState::ALL, IntentState::as_str),
             "lease_epoch": max, "outcome_unknown": false, "issued_at_ms": max,
@@ -267,7 +315,7 @@ mod tests {
         let swarm: SwarmListEntry = serde_json::from_value(swarm).unwrap();
         let proposal: ProposalWire = serde_json::from_value(proposal).unwrap();
         let intent: IntentWire = serde_json::from_value(intent).unwrap();
-        let window = largest_window(super::super::shadow::REPORT_CAPTURES);
+        let window = largest_window(crate::ext_paseo::shadow::REPORT_CAPTURES);
         for (read, len) in [
             ("swarm.list", encoded_len(&swarm)),
             (
@@ -275,7 +323,7 @@ mod tests {
                 encoded_len(&proposal).map(|n| n.saturating_add(MAX_LINEAGE_GRANTS_BYTES)),
             ),
             ("intent.list", encoded_len(&intent)),
-            ("shadow.windows", encoded_len(&window)),
+            ("paseo.shadow.windows", encoded_len(&window)),
         ] {
             let len = len.unwrap();
             println!("{read}: largest item {len} bytes");

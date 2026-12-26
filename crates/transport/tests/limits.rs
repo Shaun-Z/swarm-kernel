@@ -169,11 +169,19 @@ mod tests {
         }
     }
 
+    /// The capabilities that a client of `role` asks for: the extension, where it exists.
+    fn extension(role: &str, version: &str) -> &'static [&'static str] {
+        match (role, version) {
+            ("operator" | "observer", "0.4") => &["ext.paseo"],
+            _ => &[],
+        }
+    }
+
     struct Client(UnixStream);
 
     impl Client {
         fn connect(k: &Kernel) -> Self {
-            Self::connect_at(k, "0.1")
+            Self::connect_at(k, "0.4")
         }
 
         fn connect_at(k: &Kernel, version: &str) -> Self {
@@ -185,7 +193,7 @@ mod tests {
             let mut c = Self(s);
             c.send(
                 json!({"id": 0, "method": "hello", "params": {"versions": [version],
-                "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                "role": "operator", "capabilities": extension("operator", version), "client_nonce": b64::encode(&[1; 32])}}),
             );
             assert!(c.read().unwrap().get("result").is_some());
             c.send(json!({"id": 0, "method": "auth", "params": {"token": k.token}}));
@@ -193,14 +201,14 @@ mod tests {
             c
         }
 
-        /// Connects as the observer (protocol 0.2); `None` if the kernel refused `auth`.
+        /// Connects as the observer (with the extension); `None` if the kernel refused `auth`.
         fn observer(k: &Kernel) -> Result<Self, Value> {
             let s = UnixStream::connect(&k.path).unwrap();
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let mut c = Self(s);
             c.send(
-                json!({"id": 0, "method": "hello", "params": {"versions": ["0.2"],
-                "role": "observer", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+                "role": "observer", "capabilities": ["ext.paseo"], "client_nonce": b64::encode(&[1; 32])}}),
             );
             assert!(c.read().unwrap().get("result").is_some());
             c.send(json!({"id": 0, "method": "auth", "params": {"token": k.observer_token}}));
@@ -239,7 +247,7 @@ mod tests {
         }
 
         fn register(&mut self, id: u64) {
-            self.send(json!({"id": id, "method": "swarm.register", "params": {
+            self.send(json!({"id": id, "method": "paseo.swarm.register", "params": {
                 "locator": format!("loc-{id}"), "team_id": "t", "operation_id": format!("op-{id}")}}));
         }
     }
@@ -247,7 +255,7 @@ mod tests {
     #[test]
     fn the_65th_in_flight_request_is_busy_and_the_connection_stays_open() {
         let k = start("busy");
-        let mut c = Client::connect(&k);
+        let mut c = Client::connect_at(&k, "0.4");
         k.gate.set(true);
         for id in 1..=64 {
             c.register(id);
@@ -269,36 +277,37 @@ mod tests {
         assert!(c.read().unwrap().get("result").is_some());
     }
 
-    /// A result too large for one frame is answered `internal`, and the next request on
-    /// the same connection works (SPEC §7.1, P3-24).
-    #[test]
-    fn a_response_above_max_frame_keeps_the_connection_open() {
+    /// A kernel whose `lineage.get` answers with about 24 KB.
+    fn start_long(tag: &str, limits: Limits, max_frame: u32) -> Kernel {
         let scope: Vec<String> = (0..77).map(|i| format!("{i:0>100}")).collect();
         let lineage: Vec<Value> = (0..3)
             .map(|i| {
                 json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted",
+                    "pool": "codex", "depth": 1, "state": "admitted",
                     "grants": [{"capability": "files.read", "scope": scope}]})
             })
             .collect();
         let fixture = json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "lineage": lineage
         });
+        let harness = authority_harness::<MemoryStore>(&fixture).unwrap();
+        let store = harness.service.into_store();
+        start_on(tag, limits, store, Arc::new(Gate::default()), max_frame)
+    }
+
+    /// A result too large for one frame is answered `internal`, and the next request on
+    /// the same connection works (SPEC §7.1, P3-24).
+    #[test]
+    fn a_response_above_max_frame_keeps_the_connection_open() {
         for (max_frame, served) in [(16_384, false), (1_048_576, true)] {
-            let store = authority_harness::<MemoryStore>(&fixture)
-                .unwrap()
-                .service
-                .into_store();
-            let gate = Arc::new(Gate::default());
-            let tag = format!("frame-{max_frame}");
-            let k = start_on(&tag, Limits::default(), store, gate, max_frame);
-            let mut c = Client::connect_at(&k, "0.3");
+            let k = start_long(&format!("frame-{max_frame}"), Limits::default(), max_frame);
+            let mut c = Client::connect_at(&k, "0.4");
             let params = json!({"swarm_id": SWARM});
             c.send(json!({"id": 1, "method": "lineage.get", "params": params}));
             let first = c.read().unwrap();
@@ -308,7 +317,7 @@ mod tests {
             } else {
                 assert_eq!(first["error"]["code"], json!("internal"));
             }
-            c.send(json!({"id": 2, "method": "swarm.mode.get", "params": params}));
+            c.send(json!({"id": 2, "method": "paseo.swarm.mode.get", "params": params}));
             let next = c.read().unwrap();
             assert_eq!(next["id"], json!(2));
             assert!(next.get("result").is_some(), "{next}");
@@ -330,6 +339,218 @@ mod tests {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => start.elapsed(),
             other => panic!("not closed: {other:?}"),
         }
+    }
+
+    /// One connection slot, and short limits for clients that do not read.
+    fn one_slot(write_stall: Duration, close_deadline: Duration) -> Limits {
+        Limits {
+            authenticated: 1,
+            write_stall,
+            close_deadline,
+            ..Limits::default()
+        }
+    }
+
+    fn lineage(id: u64) -> Vec<u8> {
+        let p = json!({"id": id, "method": "lineage.get", "params": {"swarm_id": SWARM}});
+        let p = p.to_string();
+        [&u32::try_from(p.len()).unwrap().to_be_bytes(), p.as_bytes()].concat()
+    }
+
+    /// How long it takes until another client can log in at `k`, which has one slot.
+    fn slot_free_after(k: &Kernel) -> Option<Duration> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let mut c = Client(raw(k));
+            c.send(
+                json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+                "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+            );
+            assert!(c.read().unwrap().get("result").is_some());
+            let auth = c.ask(json!({"id": 0, "method": "auth", "params": {"token": k.token}}));
+            if auth.is_some_and(|a| a.get("result").is_some()) {
+                return Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// Reads until the kernel's end of `s` is closed; how much came.
+    fn rest(s: &mut UnixStream) -> usize {
+        let mut all = Vec::new();
+        match s.read_to_end(&mut all) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("still open after {} bytes: {e}", all.len()),
+        }
+        all.len()
+    }
+
+    /// A client that sends without end and never reads: its answers soon exceed the
+    /// outbound queue. The connection closes at once, although the client takes nothing
+    /// (SPEC §8): no further request is read, the slot is free, and after the close
+    /// deadline nothing waits for the client any more.
+    #[test]
+    fn a_client_that_sends_and_never_reads_is_closed() {
+        let close = Duration::from_millis(500);
+        let k = start_long("flood", one_slot(Duration::from_secs(60), close), 65_536);
+        let mut c = Client::connect_at(&k, "0.4").0;
+        c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let start = Instant::now();
+        let mut sent = 0;
+        while start.elapsed() < Duration::from_secs(10) && c.write_all(&lineage(sent)).is_ok() {
+            sent += 1;
+        }
+        let ended = start.elapsed();
+        assert!(ended < Duration::from_secs(5), "{sent} requests, {ended:?}");
+        let free = slot_free_after(&k).expect("the slot stays taken");
+        assert!(free < Duration::from_secs(2), "{free:?}");
+        std::thread::sleep(close);
+        // The rest of the 128 KB that were queued is gone: only what the socket held.
+        let start = Instant::now();
+        let taken = rest(&mut c);
+        assert!(start.elapsed() < Duration::from_secs(1), "{taken} bytes");
+    }
+
+    /// The same with answers that fit in the outbound queue: the connection closes once
+    /// the client has taken nothing for the stall limit.
+    #[test]
+    fn a_client_that_takes_nothing_is_closed_after_the_stall_limit() {
+        let stall = Duration::from_millis(1_000);
+        let k = start_long("stall", one_slot(stall, stall), 1_048_576);
+        let mut c = Client::connect_at(&k, "0.4").0;
+        let start = Instant::now();
+        for id in 0..40 {
+            c.write_all(&lineage(id)).unwrap();
+        }
+        slot_free_after(&k).expect("the slot stays taken");
+        let ended = start.elapsed();
+        assert!((stall..stall * 5).contains(&ended), "{ended:?}");
+        let taken = rest(&mut c);
+        assert!((1..900_000).contains(&taken), "{taken} bytes");
+    }
+
+    /// A client that reads slowly keeps its connection for much longer than the stall
+    /// limit and gets every answer.
+    #[test]
+    fn a_slow_client_that_reads_gets_every_answer() {
+        let stall = Duration::from_millis(1_500);
+        let k = start_long("slow", one_slot(stall, stall), 1_048_576);
+        let mut c = Client::connect_at(&k, "0.4").0;
+        for id in 0..40 {
+            c.write_all(&lineage(id)).unwrap();
+        }
+        let start = Instant::now();
+        let (mut all, mut buf, mut answers) = (Vec::new(), vec![0u8; 16_384], Vec::new());
+        while answers.len() < 40 {
+            std::thread::sleep(Duration::from_millis(80));
+            let n = c.read(&mut buf).unwrap();
+            assert!(n > 0, "closed after {} answers", answers.len());
+            all.extend_from_slice(&buf[..n]);
+            while let Some(len) = all.first_chunk::<4>().map(|l| u32::from_be_bytes(*l)) {
+                let end = 4 + len as usize;
+                if all.len() < end {
+                    break;
+                }
+                let v: Value = serde_json::from_slice(&all[4..end]).unwrap();
+                answers.push(v["id"].as_u64().unwrap());
+                all.drain(..end);
+            }
+        }
+        assert_eq!(answers, (0..40).collect::<Vec<_>>());
+        let took = start.elapsed();
+        assert!(took > stall * 2, "too fast to say anything: {took:?}");
+        assert!(slot_taken(&k));
+    }
+
+    fn slot_taken(k: &Kernel) -> bool {
+        let mut c = Client(raw(k));
+        c.send(
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+        );
+        c.read().unwrap();
+        let auth = c.ask(json!({"id": 0, "method": "auth", "params": {"token": k.token}}));
+        auth.is_some_and(|a| a["error"]["code"] == json!("busy"))
+    }
+
+    /// Before the login one request at a time is served and the answers are short, so the
+    /// handshake deadline is the limit for a client that does not read.
+    #[test]
+    fn a_client_that_never_reads_the_greeting_is_closed_at_the_deadline() {
+        let deadline = Duration::from_millis(500);
+        let limits = Limits {
+            handshake_deadline: deadline,
+            unauthenticated: 1,
+            write_stall: Duration::from_secs(60),
+            close_deadline: Duration::from_secs(60),
+            ..Limits::default()
+        };
+        let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}});
+        let auth = json!({"id": 0, "method": "auth", "params": {"token": b64::encode(&[7; 32])}});
+        for (tag, sent) in [("greeting", vec![&hello]), ("refused", vec![&hello, &auth])] {
+            // A kernel of its own: the last probe of the other one may still have the place.
+            let k = start_with(tag, limits);
+            let mut c = Client(raw(&k));
+            let start = Instant::now();
+            for v in sent {
+                c.send(v.clone());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // The one place for a client without a login is free again.
+            while raw_refused(&k) {
+                assert!(start.elapsed() < Duration::from_secs(5), "still open");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(rest(&mut c.0) > 0);
+        }
+    }
+
+    /// Whether the kernel closes a new connection at once, because the places for clients
+    /// without a login are taken.
+    fn raw_refused(k: &Kernel) -> bool {
+        let mut c = Client(raw(k));
+        let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}});
+        c.ask(hello).is_none()
+    }
+
+    /// Other clients do not notice one that never reads, and an orderly shutdown does not
+    /// wait for it, whatever the two limits are.
+    #[test]
+    fn a_client_that_never_reads_holds_up_nobody() {
+        let long = Duration::from_secs(60);
+        let limits = Limits {
+            write_stall: long,
+            close_deadline: long,
+            ..Limits::default()
+        };
+        let k = start_long("others", limits, 1_048_576);
+        let mut other = Client::connect_at(&k, "0.4");
+        let mut stuck: Vec<UnixStream> = (0..3).map(|_| Client::connect_at(&k, "0.4").0).collect();
+        // One of them is over the outbound queue, the others wait below it.
+        for (n, c) in stuck.iter_mut().enumerate() {
+            let _ = c.set_write_timeout(Some(Duration::from_secs(10)));
+            for id in 0..if n == 0 { 400 } else { 40 } {
+                if c.write_all(&lineage(id)).is_err() {
+                    break;
+                }
+            }
+        }
+        for id in 1..=50 {
+            let start = Instant::now();
+            let get =
+                json!({"id": id, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}});
+            assert!(other.ask(get).unwrap().get("result").is_some());
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(2), "request {id}: {took:?}");
+        }
+        let start = Instant::now();
+        drop(k);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
     /// The handshake deadline ends with the `auth` reply (SPEC §5, P3-33), although the
@@ -378,7 +599,7 @@ mod tests {
     #[test]
     fn a_duplicate_in_flight_id_closes_with_protocol_error() {
         let k = start("dup");
-        let mut c = Client::connect(&k);
+        let mut c = Client::connect_at(&k, "0.4");
         k.gate.set(true);
         c.register(7);
         std::thread::sleep(Duration::from_millis(100));
@@ -411,7 +632,7 @@ mod tests {
     }
 
     fn submission(id: u64) -> Value {
-        json!({"id": id, "method": "shadow.submit", "params": {
+        json!({"id": id, "method": "paseo.shadow.submit", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
             "observations": [
                 {"observation_id": format!("o-{id}-1"), "observed_at": 1_700_000_000_000_u64,
@@ -444,7 +665,7 @@ mod tests {
             ..Limits::default()
         };
         let k = start_with("share", limits);
-        let mut op = Client::connect(&k);
+        let mut op = Client::connect_at(&k, "0.4");
         let mut obs = Client::observer(&k).unwrap();
         // Block the service thread inside an operator request.
         k.gate.set(true);
@@ -465,7 +686,7 @@ mod tests {
             assert_eq!(r["reason"], json!("queue_share"));
         }
         // A gap is answered `busy`; a malformed submission `invalid_params`.
-        obs.send(json!({"id": 4, "method": "shadow.gap", "params": {
+        obs.send(json!({"id": 4, "method": "paseo.shadow.gap", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "gap_id": "g", "reason": "restart",
             "count": 1, "from": 1, "to": 2}}));
         let busy = obs.read().unwrap();
@@ -474,7 +695,7 @@ mod tests {
             (json!(4), json!("busy"))
         );
         // A method that is not the observer's is `forbidden`, as from the service.
-        obs.send(json!({"id": 6, "method": "shadow.report", "params": {
+        obs.send(json!({"id": 6, "method": "paseo.shadow.report", "params": {
             "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS"}}));
         let forbidden = obs.read().unwrap();
@@ -482,7 +703,7 @@ mod tests {
             (forbidden["id"].clone(), forbidden["error"]["code"].clone()),
             (json!(6), json!("forbidden"))
         );
-        obs.send(json!({"id": 5, "method": "shadow.submit", "params": {
+        obs.send(json!({"id": 5, "method": "paseo.shadow.submit", "params": {
             "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "observations": []}}));
         let invalid = obs.read().unwrap();
         assert_eq!(invalid["error"]["code"], json!("invalid_params"));
@@ -614,7 +835,7 @@ mod tests {
         let mut c = Client(s);
         c.send(
             json!({"id": 0, "method": "hello", "params": {"versions": [version],
-            "role": role, "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+            "role": role, "capabilities": extension(role, version), "client_nonce": b64::encode(&[1; 32])}}),
         );
         assert!(
             c.read().unwrap().get("result").is_some(),
@@ -660,17 +881,17 @@ mod tests {
             65_536,
         );
         let mut ops: Vec<Client> = (0..10)
-            .map(|_| connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token))
+            .map(|_| connect_role(&rk.kernel, "operator", "0.4", &rk.kernel.token))
             .collect();
         let mut drvs: Vec<Client> = (0..10)
-            .map(|_| connect_role(&rk.kernel, "driver", "0.3", &rk.driver_token))
+            .map(|_| connect_role(&rk.kernel, "driver", "0.4", &rk.driver_token))
             .collect();
         let mut obss: Vec<Client> = (0..10)
             .map(|i| {
                 connect_role(
                     &rk.kernel,
                     "observer",
-                    "0.2",
+                    "0.4",
                     &rk.observer_tokens[i % rk.observer_tokens.len()],
                 )
             })
@@ -678,7 +899,7 @@ mod tests {
 
         // Between `hello` and `auth`, silence still closes at `handshake_deadline`.
         let mut half = raw(&rk.kernel);
-        let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+        let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
             "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[2; 32])}})
         .to_string();
         let prefix = u32::try_from(hello.len()).unwrap().to_be_bytes();
@@ -697,7 +918,7 @@ mod tests {
         // `session` role still gets `unauthenticated` and closes.
         let mut sess = Client(raw(&rk.kernel));
         sess.send(
-            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
             "role": "session", "capabilities": [], "client_nonce": b64::encode(&[3; 32])}}),
         );
         let sess_hello = sess.read().unwrap();
@@ -723,7 +944,7 @@ mod tests {
             );
         }
         for c in &mut obss {
-            let r = c.ask(json!({"id": 1, "method": "shadow.windows",
+            let r = c.ask(json!({"id": 1, "method": "paseo.shadow.windows",
                 "params": {"swarm_id": SWARM}}));
             assert!(r.is_some(), "observer closed");
         }
@@ -744,15 +965,15 @@ mod tests {
             exact,
         );
         let obs_req = padded_json(
-            &json!({"id": 1, "method": "shadow.windows", "params": {"swarm_id": SWARM}}),
+            &json!({"id": 1, "method": "paseo.shadow.windows", "params": {"swarm_id": SWARM}}),
             exact,
         );
         for (role, ver, tok, req) in [
-            ("operator", "0.3", rk.kernel.token.as_str(), &op_req),
-            ("driver", "0.3", rk.driver_token.as_str(), &op_req),
+            ("operator", "0.4", rk.kernel.token.as_str(), &op_req),
+            ("driver", "0.4", rk.driver_token.as_str(), &op_req),
             (
                 "observer",
-                "0.2",
+                "0.4",
                 rk.kernel.observer_token.as_str(),
                 &obs_req,
             ),
@@ -770,12 +991,12 @@ mod tests {
             &json!({"id": 1, "method": "swarm.list", "params": {}}),
             exact + 1,
         );
-        let mut c_over = connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token);
+        let mut c_over = connect_role(&rk.kernel, "operator", "0.4", &rk.kernel.token);
         send_raw_or_closed(&mut c_over, &over);
         assert!(c_over.read().is_none(), "max_frame + 1 must close");
 
         // Exact `max_frame` followed by `max_frame + 1` answers the first and closes the second.
-        let mut c_seq = connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token);
+        let mut c_seq = connect_role(&rk.kernel, "operator", "0.4", &rk.kernel.token);
         c_seq.send_raw(&op_req);
         assert!(c_seq.read().is_some());
         send_raw_or_closed(&mut c_seq, &over);
@@ -787,7 +1008,7 @@ mod tests {
         // Between `hello` and `auth`: exact 16_384-byte `auth` succeeds; 16_385 closes.
         let mut c_pre = Client(raw(&rk.kernel));
         c_pre.send(
-            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
             "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[4; 32])}}),
         );
         assert!(c_pre.read().unwrap().get("result").is_some());
@@ -800,7 +1021,7 @@ mod tests {
 
         let mut c_pre_over = Client(raw(&rk.kernel));
         c_pre_over.send(
-            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
             "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[5; 32])}}),
         );
         assert!(c_pre_over.read().unwrap().get("result").is_some());

@@ -7,22 +7,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{Effective, LineageEntry, LineageMember};
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::SessionRecord;
 use swarm_kernel_proto::wire::{GrantWire, grant_to_core};
 
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store};
 
 /// Grants of a lineage record, parsed with the policy grant schema.
-pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, KernelError> {
-    let wire: Vec<GrantWire> =
-        serde_json::from_slice(json).map_err(|_| KernelError::CorruptStore)?;
+pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, Unreadable> {
+    let wire: Vec<GrantWire> = serde_json::from_slice(json).map_err(unreadable)?;
     wire.iter()
         .map(grant_to_core)
         .collect::<Result<_, _>>()
-        .map_err(|_| KernelError::CorruptStore)
+        .map_err(unreadable)
 }
 
 /// One Swarm's members for a request.
@@ -38,9 +38,9 @@ pub(crate) struct Members {
     pub latest: BTreeMap<MemberId, LineageMember>,
     /// The same members as authorization sees them.
     pub entries: BTreeMap<MemberId, LineageEntry>,
-    /// Providers of terminated lineage members whose session still occupies its
-    /// provider (filled by the lease view only; see [`Members::provider`]).
-    pub retired: BTreeMap<MemberId, ProviderId>,
+    /// Pools of terminated lineage members whose session still occupies its
+    /// pool (filled by the lease view only; see [`Members::pool_of`]).
+    pub retired: BTreeMap<MemberId, Option<PoolId>>,
 }
 
 impl Members {
@@ -66,11 +66,14 @@ impl Members {
             || (self.kernel && self.effective().is_reachable(member))
     }
 
-    pub fn provider(&self, member: &MemberId) -> Option<ProviderId> {
+    /// The pool of a known member: `Some(pool)`, where `pool` is `None` for a member
+    /// without one (uncapped, SPEC §15.6); `None` for a member this view does not
+    /// know.
+    pub fn pool_of(&self, member: &MemberId) -> Option<Option<PoolId>> {
         self.policy
             .member(member)
-            .map(|m| m.provider.clone())
-            .or_else(|| self.latest.get(member).map(|m| m.provider.clone()))
+            .map(|m| m.pool.clone())
+            .or_else(|| self.latest.get(member).map(|m| m.pool.clone()))
             .or_else(|| self.retired.get(member).cloned())
     }
 }
@@ -78,13 +81,22 @@ impl Members {
 impl<S: Store> Service<S> {
     /// The members of `swarm`, or `None` without a committed policy.
     pub(crate) fn members(&mut self, swarm: &SwarmId) -> Result<Option<Members>, KernelError> {
-        let Some(policy) = self.policy(swarm)? else {
-            return Ok(None);
-        };
+        match self.policy(swarm)? {
+            Some(policy) => self.members_under(swarm, policy).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// As [`Self::members`], for the committed `policy` that the caller has read.
+    pub(crate) fn members_under(
+        &self,
+        swarm: &SwarmId,
+        policy: Arc<Policy>,
+    ) -> Result<Members, KernelError> {
         let kernel = self
             .store
             .authority(swarm)?
-            .ok_or(KernelError::CorruptStore)?
+            .ok_or_else(|| self.missing("authority"))?
             .is_kernel();
         let mut latest: BTreeMap<MemberId, LineageMember> = BTreeMap::new();
         if kernel {
@@ -110,20 +122,24 @@ impl<S: Store> Service<S> {
                 id.clone(),
                 LineageEntry {
                     parent: m.parent.clone(),
-                    grants: m.grants_json.as_deref().map(lineage_grants).transpose()?,
+                    grants: m
+                        .grants_json
+                        .as_deref()
+                        .map(|g| self.decoded(swarm, "lineage member", lineage_grants(g)))
+                        .transpose()?,
                     state: m.state,
                     depth: m.depth,
                     generation: m.generation,
                 },
             );
         }
-        Ok(Some(Members {
+        Ok(Members {
             policy,
             kernel,
             latest,
             entries,
             retired: BTreeMap::new(),
-        }))
+        })
     }
 
     /// The latest generation of one lineage member, terminated or not: one indexed

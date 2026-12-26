@@ -39,7 +39,7 @@ fn run(input: Value, expected: Value, what: &str) {
 }
 
 /// `alice` may message `bob` unless `denied`; the `lead` may message everybody.
-fn fixture(authority: &str, denied: bool) -> Value {
+fn fixture(denied: bool) -> Value {
     let rows = [
         (FIRST, "alice", "bob", "queued", MINUTE),
         (SECOND, "alice", "bob", "queued", 30 * MINUTE),
@@ -63,12 +63,10 @@ fn fixture(authority: &str, denied: bool) -> Value {
         );
     }
     let scope = if denied { json!(["lead"]) } else { json!("*") };
-    // A `native` Swarm leases only while no switch was ever started (SPEC §14.2).
-    let revision = u64::from(authority == "kernel");
     json!({
         "clock": {"now_utc_ms": NOW},
         "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator",
@@ -76,13 +74,13 @@ fn fixture(authority: &str, denied: bool) -> Value {
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": scope}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         },
-        "authority": {SWARM: {"authority": authority, "native_mode": "off", "mode_revision": revision}},
+        "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
         "principals": {"driver": {"kind": "driver", "id": DRV, "scopes": [SWARM],
             "capabilities": ["ack"]}},
         "sessions": [
@@ -96,22 +94,15 @@ fn fixture(authority: &str, denied: bool) -> Value {
     })
 }
 
-/// The lease of every kind of session: a `native` Swarm in each version, and a
-/// `kernel` Swarm, whose Driver must be attached.
-fn sessions() -> Vec<(&'static str, &'static str, Vec<Value>)> {
-    let attach = json!({"name": "attach", "connection": "w", "caller": "driver",
+/// The Driver must be attached before it leases.
+fn attach() -> Value {
+    json!({"name": "attach", "connection": "w", "caller": "driver",
         "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-            "expected_mode_revision": 1, "operation_id": "op-attach"}});
-    vec![
-        ("native", "0.1", Vec::new()),
-        ("native", "0.2", Vec::new()),
-        ("native", "0.3", Vec::new()),
-        ("kernel", "0.3", vec![attach]),
-    ]
+            "binding_kinds": ["paseo"], "operation_id": "op-attach"}})
 }
 
-fn lease(version: &str, advance_ms: u64) -> Value {
-    json!({"name": "lease", "connection": "w", "version": version, "caller": "driver",
+fn lease(advance_ms: u64) -> Value {
+    json!({"name": "lease", "connection": "w", "caller": "driver",
         "method": "driver.lease", "params": {}, "advance_ms": advance_ms})
 }
 
@@ -119,61 +110,55 @@ fn lease(version: &str, advance_ms: u64) -> Value {
 /// its pair waits behind it, and the next timer pass settles it and frees the pair.
 #[test]
 fn a_message_whose_time_is_over_goes_to_nobody() {
-    for (authority, version, first) in sessions() {
-        let what = format!("{authority} {version}");
-        let steps = |rest: Vec<Value>| [first.clone(), rest].concat();
-
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE - 1)])}),
-            json!({"step_expectations": [
+    let steps = |rest: Vec<Value>| [vec![attach()], rest].concat();
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
+                vec![lease(MINUTE - 1)])}),
+        json!({"step_expectations": [
                     {"name": "lease", "leases": [FIRST, OTHER_SENDER]}]}),
-            &format!("{what}, before"),
-        );
-        // No timer pass ran: the lease changed neither the message nor the one that
-        // was already handed to the Driver.
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE)])}),
-            json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
+        "before",
+    );
+    // No timer pass ran: the lease changed neither the message nor the one that
+    // was already handed to the Driver.
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
+                vec![lease(MINUTE)])}),
+        json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                 "delivery_states": {
                     FIRST: {"state": "queued", "lease_epoch": 0},
                     SECOND: {"state": "queued", "lease_epoch": 0},
                     RUNNING: {"state": "dispatching", "lease_epoch": 1}},
                 "audit_counts": {"delivery.deadline": 0}}),
-            &format!("{what}, at the deadline"),
-        );
-        let mut again = lease(version, 0);
-        again["name"] = json!("again");
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
-                vec![lease(version, MINUTE), json!({"name": "pass", "tick": true}), again])}),
-            json!({"step_expectations": [
+        "at the deadline",
+    );
+    let mut again = lease(0);
+    again["name"] = json!("again");
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
+                vec![lease(MINUTE), json!({"name": "pass", "tick": true}), again])}),
+        json!({"step_expectations": [
                     {"name": "lease", "leases": [OTHER_SENDER]},
                     {"name": "again", "leases": [SECOND]}],
                 "delivery_states": {
                     FIRST: {"state": "expired", "lease_epoch": 0},
                     RUNNING: {"state": "uncertain", "lease_epoch": 1}},
                 "audit_counts": {"delivery.deadline": 2}}),
-            &format!("{what}, after the pass"),
-        );
-    }
+        "after the pass",
+    );
 }
 
 /// The deadline comes before the authorization: a lease does not settle the message as
 /// one whose sender lost the permission.
 #[test]
 fn the_deadline_is_checked_before_the_authorization() {
-    for (authority, version, first) in sessions() {
-        let steps = |advance: u64| [first.clone(), vec![lease(version, advance)]].concat();
-        for (advance, state, lost) in [(MINUTE - 1, "expired", 2), (MINUTE, "queued", 0)] {
-            run(
-                json!({"fixture": fixture(authority, true), "steps": steps(advance)}),
-                json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
+    let steps = |advance: u64| vec![attach(), lease(advance)];
+    for (advance, state, lost) in [(MINUTE - 1, "expired", 2), (MINUTE, "queued", 0)] {
+        run(
+            json!({"fixture": fixture(true), "steps": steps(advance)}),
+            json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                     "delivery_states": {FIRST: {"state": state, "lease_epoch": 0}},
                     "audit_counts": {"delivery.authorization_lost": lost}}),
-                &format!("{authority} {version}, {advance} ms"),
-            );
-        }
+            &format!("{advance} ms"),
+        );
     }
 }

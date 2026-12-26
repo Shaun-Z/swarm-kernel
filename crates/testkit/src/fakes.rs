@@ -96,6 +96,15 @@ impl RandomSource for SeededRandom {
     }
 }
 
+/// What `rotate_leaked` reads stored contents with, as the program does. The IDs of the work
+/// that it issues never repeat within a test.
+pub fn forms() -> swarm_kernel_server::Forms<'static> {
+    static IDS: SeededRandom = SeededRandom {
+        state: Mutex::new(0x1EAF),
+    };
+    swarm_kernel_server::Forms(&IDS)
+}
+
 /// A randomness source that always fails.
 #[derive(Clone, Copy, Debug)]
 pub struct BrokenRandom;
@@ -111,6 +120,19 @@ impl RandomSource for BrokenRandom {
 #[derive(Debug, Default)]
 pub struct Failpoints {
     inner: Mutex<FailState>,
+    hooks: Mutex<Hooks>,
+}
+
+/// One-shot actions run at a point's next check, before its fault decision: a test
+/// runs another connection's write there to interleave two writers at an exact step
+/// (Lead #224 B3), with no sleeps.
+#[derive(Default)]
+struct Hooks(BTreeMap<&'static str, Box<dyn FnOnce() + Send>>);
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -141,6 +163,13 @@ impl Failpoints {
         g.after.retain(|_, p| *p != point);
     }
 
+    /// Runs `action` once, at the next check of `point` (before that check counts or
+    /// fails). The action runs on the checking thread, with no lock of this injector
+    /// held.
+    pub fn hook(&self, point: &'static str, action: impl FnOnce() + Send + 'static) {
+        lock(&self.hooks).0.insert(point, Box::new(action));
+    }
+
     /// How often `point` was checked.
     pub fn hits(&self, point: &'static str) -> u64 {
         lock(&self.inner).hits.get(point).copied().unwrap_or(0)
@@ -149,6 +178,10 @@ impl Failpoints {
 
 impl FaultInjector for Failpoints {
     fn check(&self, point: &'static str) -> Result<(), InjectedFault> {
+        let hook = lock(&self.hooks).0.remove(point);
+        if let Some(action) = hook {
+            action();
+        }
         let mut g = lock(&self.inner);
         let hits = g.hits.entry(point).or_insert(0);
         *hits = hits.saturating_add(1);

@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,22 +41,22 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "kid",
             "role_id": "worker",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -71,6 +77,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -113,11 +122,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-native",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-native",
@@ -125,9 +134,6 @@
               "native_mode": "off",
               "expected_mode_revision": 1,
               "expected_policy_revision": 1,
-              "expected_lineage_revision": 0,
-              "expected_placement_revision": 0,
-              "expected_driver_epoch": 1,
               "drain_timeout_ms": 60000,
               "host": {
                 "control_revision": 7,
@@ -146,7 +152,7 @@
       {
         "name": "n",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-native",
@@ -154,9 +160,6 @@
           "native_mode": "off",
           "expected_mode_revision": 1,
           "expected_policy_revision": 1,
-          "expected_lineage_revision": 0,
-          "expected_placement_revision": 0,
-          "expected_driver_epoch": 1,
           "drain_timeout_ms": 60000,
           "host": {
             "control_revision": 7,

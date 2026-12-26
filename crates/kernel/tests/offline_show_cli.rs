@@ -17,14 +17,15 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel::home::{self, Lock, LockState};
-    use swarm_kernel_core::authority::{Authority, AuthorityRecord, HandbackPart};
+    use swarm_kernel_core::authority::{Authority, AuthorityRecord, CreatedRegistration};
     use swarm_kernel_core::error::KernelError;
+    use swarm_kernel_core::ext_paseo::switch::HandbackPart;
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
     use swarm_kernel_core::operator::{OperatorStore, PassphraseRecord};
     use swarm_kernel_core::traits::{
         AuthorityStore, ControlStore, NoFaults, PrincipalRef, PrincipalStore, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::{Config, OfflineRequest, Service};
     use swarm_kernel_store::{DB_FILE, SqliteStore};
@@ -49,19 +50,18 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "bob", "role_id": "orchestrator", "provider": "claude"}],
-            "concurrency": {"per_provider": {"claude": 2}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "bob", "role_id": "orchestrator", "pool": "claude"}],
+            "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}})
     }
 
     fn to_native() -> Value {
         json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
             "native_mode": "off", "expected_mode_revision": 3, "expected_policy_revision": 4,
-            "expected_lineage_revision": 0, "expected_placement_revision": 7,
-            "expected_driver_epoch": 11, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
     }
@@ -83,13 +83,13 @@ mod tests {
                 "worker_generation": 5,
                 "placement": {"project_ref": "p", "workspace_ref": "w"}}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
             "grants": [{"operator": "operator", "kind": "operation",
-                "method": "swarm.mode.begin", "operation_id": "op-out", "swarm_id": SWARM,
-                "request": {"method": "swarm.mode.begin", "params": to_native()}}],
+                "method": "paseo.swarm.mode.begin", "operation_id": "op-out", "swarm_id": SWARM,
+                "request": {"method": "paseo.swarm.mode.begin", "params": to_native()}}],
             "messages": [{"message_id":
                     {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                 "thread_id": "t1", "summary": "CANARY-summary", "body": "CANARY-body",
@@ -128,7 +128,7 @@ mod tests {
         let request = OfflineRequest {
             operator: OP.parse().unwrap(),
             params: serde_json::from_value(json!({"swarm_id": SWARM, "operation_id": operation,
-                "native_mode": "shadow", "expected_mode_revision": now.mode_revision,
+                "native_mode": "shadow", "expected_mode_revision": now.ext.mode_revision,
                 "expected_policy_revision": policy.revision,
                 "expected_lineage_revision": now.lineage_revision,
                 "expected_placement_revision": now.placement_revision,
@@ -144,7 +144,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .epoch;
-        let record = h.service.offline_downgrade(&request, epoch).unwrap();
+        let record =
+            swarm_kernel_testkit::harness::offline_downgrade(&mut h.service, &request, epoch)
+                .unwrap();
         serde_json::to_value(record).unwrap()
     }
 
@@ -158,9 +160,9 @@ mod tests {
         method: &str,
         params: Value,
     ) -> Result<Value, KernelError> {
-        let caller = h.caller("operator").unwrap().at(Version::V0_3);
+        let caller = h.caller("operator").unwrap();
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(caller.clone());
         let step = conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { id, method, params } = step else {
             panic!("not a request of 0.3");
@@ -247,6 +249,17 @@ mod tests {
             let home = Self::crashed(h);
             drop(home.store());
             assert_eq!(home.bytes()[1], b"");
+            home
+        }
+
+        /// A home with a ledger of schema 23, from before protocol 0.4.
+        fn old() -> Self {
+            let home = Self::empty();
+            let sql = include_str!("../../store/tests/fixtures/ledger-v23.sql");
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+            drop(c);
+            mode(&home.ledger(), 0o600);
             home
         }
 
@@ -398,10 +411,10 @@ mod tests {
         idle["deliveries"] = json!([]);
         let nothing: Prepare = |_| {};
         let online: Prepare = |h| {
-            let begun = ask(h, "swarm.mode.begin", to_native()).unwrap();
+            let begun = ask(h, "paseo.swarm.mode.begin", to_native()).unwrap();
             let id = begun["transition_id"].clone();
             let params = json!({"operation_id": "op-commit", "transition_id": id});
-            ask(h, "swarm.mode.commit", params).unwrap();
+            ask(h, "paseo.swarm.mode.commit", params).unwrap();
         };
         let offline: Prepare = |h| {
             downgrade(h);
@@ -419,7 +432,7 @@ mod tests {
             let mut h = harness(fixture);
             prepare(&mut h);
             let params = json!({"swarm_id": SWARM});
-            let mode = ask(&mut h, "swarm.mode.get", params.clone()).unwrap();
+            let mode = ask(&mut h, "paseo.swarm.mode.get", params.clone()).unwrap();
             let policy = match ask(&mut h, "policy.get", params) {
                 Err(KernelError::NotFound) => Value::Null,
                 answer => answer.unwrap(),
@@ -457,17 +470,12 @@ mod tests {
         );
         assert_eq!(home.receipt(&id).json(), consumed);
 
-        // A record that an earlier kernel wrote: the Swarm can still be shown.
+        // The number in a record is lost.
         let (mut h, _, id) = downgraded();
         forget_message_number(h.service.store_mut(), &id.parse().unwrap());
         let home = Home::crashed(&h);
-        let refused = home.receipt(&id);
-        let text = refused.refused("conflict");
-        assert!(text.contains("without last_origin_seq"), "{text}");
-        assert_eq!(
-            home.show().json()["mode"]["last_handback"]["handback_id"],
-            json!(id)
-        );
+        home.receipt(&id).refused("corrupt_store");
+        home.show().refused("corrupt_store");
     }
 
     /// With two records in the ledger each ID gives its own, and `swarm show` names the
@@ -477,7 +485,7 @@ mod tests {
         let (mut h, first, _) = downgraded();
         change(h.service.store_mut(), |a| {
             a.authority = Authority::Kernel;
-            a.mode_revision += 1;
+            a.ext.mode_revision += 1;
         });
         let second = downgrade_as(&mut h, "op-e");
         let home = Home::crashed(&h);
@@ -505,7 +513,7 @@ mod tests {
             .remove("last_origin_seq")
             .unwrap();
         let header = swarm_kernel_proto::canonical::to_vec(&header).unwrap();
-        let digest = swarm_kernel_proto::handback::handback_digest(
+        let digest = swarm_kernel_proto::ext_paseo::handback::handback_digest(
             &header,
             &items(HandbackPart::Policy)[0],
             items(HandbackPart::Lineage).iter().map(Vec::as_slice),
@@ -613,7 +621,7 @@ mod tests {
             if changed {
                 change(&mut home.store(), |a| {
                     a.authority = Authority::Kernel;
-                    a.mode_revision += 1;
+                    a.ext.mode_revision += 1;
                 });
             }
             // The same consume again is harmless and does not see the change.
@@ -669,13 +677,12 @@ mod tests {
         mode(&home.ledger(), 0o600);
         home.both_refused("ledger_missing");
 
-        // The lock is taken, and the schema is older: nobody is told to upgrade now.
+        // The lock is taken, and the schema is older.
         let (h, _, id) = downgraded();
-        let home = Home::stopped(&h);
-        home.store().back_to_v11().unwrap();
+        let home = Home::old();
         let lock = home.lock();
         home.show().refused("kernel_running");
-        home.receipt(&id).refused("ledger_older");
+        home.receipt(&id).refused("ledger_incompatible");
         drop(lock);
         // A file that cannot be used, and the schema is older.
         for bad in [0o400, 0o640] {
@@ -683,9 +690,7 @@ mod tests {
             home.both_refused("ledger_unusable");
         }
         mode(&home.ledger(), 0o600);
-        // The schema is older, and the ledger is damaged.
-        damage(&home);
-        home.both_refused("ledger_older");
+        home.both_refused("ledger_incompatible");
 
         // The ledger is damaged, and the Swarm and the record are unknown.
         let home = Home::stopped(&h);
@@ -750,43 +755,43 @@ mod tests {
         }
     }
 
-    /// The command that the refusal prints, run as printed by a shell: without input, it
-    /// upgrades and prints no secret, and the same read then works.
+    /// The text says what to do with the Swarms of the old ledger, and which they are.
     #[test]
-    fn the_named_command_upgrades_an_older_ledger() {
-        let (h, record, id) = downgraded();
-        let mut home = Home::stopped(&h);
-        let path = home.root.join("it's a home");
-        std::fs::rename(&home.path, &path).unwrap();
-        home.path = path;
-        home.store().back_to_v11().unwrap();
-        for out in [home.show(), home.receipt(&id)] {
-            let text = out.refused("ledger_older");
-            assert!(text.contains("schema version 11"), "{text}");
-            let (_, command) = text.split_once("upgrade it with: ").unwrap();
-            let (command, rest) = command.split_once(". Then").unwrap();
-            assert!(rest.contains("run this command again"), "{rest}");
-            let arguments = command.strip_prefix("swarm-kernel ").unwrap();
-            assert!(arguments.ends_with(" principal list"), "{arguments}");
-            let done = Command::new("sh")
-                .arg("-c")
-                .arg(format!("'{BIN}' {arguments}"))
-                .env("XDG_RUNTIME_DIR", &home.root)
-                .stdin(Stdio::null())
-                .output()
+    fn an_older_ledger_is_named_and_left_alone() {
+        let home = Home::old();
+        for out in [home.show(), home.receipt(UNKNOWN_RECORD)] {
+            let text = out.refused("ledger_incompatible");
+            for part in [
+                "schema version 23",
+                "Use a new kernel home",
+                "swarm_0123456789ABCDEFGHJKMNPQRS (under the kernel)",
+                "swarm_1123456789ABCDEFGHJKMNPQRS (native)",
+                "swarm_2123456789ABCDEFGHJKMNPQRS (created here)",
+                "swarm_3123456789ABCDEFGHJKMNPQRS (authority unknown)",
+                "Hand every swarm that is under the kernel back",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        // A command that writes says the same and writes nothing either.
+        home.read(&["principal", "list"])
+            .refused("ledger_incompatible");
+        for (sql, text) in [
+            ("", "4 swarms without a readable ID. Hand"),
+            (
+                "DELETE FROM swarms WHERE rowid > (SELECT min(rowid) FROM swarms)",
+                "The ledger has 1 swarm without a readable ID. Hand",
+            ),
+        ] {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = 0; PRAGMA ignore_check_constraints = 1")
                 .unwrap();
-            let shown = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
-            assert!(done.status.success() && shown.contains(OP), "{shown}");
-            assert!(
-                !shown.contains("argon2") && !shown.contains("skt_"),
-                "{shown}"
-            );
-            assert_eq!(
-                home.show().json()["mode"]["last_handback"]["handback_id"],
-                json!(id)
-            );
-            assert_eq!(home.receipt(&id).json(), record);
-            home.store().back_to_v11().unwrap();
+            c.execute_batch(&format!("{sql}; UPDATE swarms SET swarm_id = 'x' || rowid"))
+                .unwrap();
+            drop(c);
+            let out = home.show();
+            let said = out.refused("ledger_incompatible");
+            assert!(said.contains(text), "{said}");
         }
     }
 
@@ -794,15 +799,22 @@ mod tests {
     fn a_newer_schema_is_refused() {
         let (h, _, _) = downgraded();
         let home = Home::stopped(&h);
-        // `user_version` is the big-endian number at byte 60 of the file.
-        let mut ledger = home.bytes()[0].clone();
-        let version = swarm_kernel_store::SCHEMA_VERSION;
-        assert_eq!(ledger[60..64], version.to_be_bytes());
-        ledger[60..64].copy_from_slice(&(version + 1).to_be_bytes());
-        std::fs::write(home.ledger(), &ledger).unwrap();
+        let newer = swarm_kernel_store::SCHEMA_VERSION + 1;
+        let number = format!("PRAGMA user_version = {newer}");
+        let sql = |sql: &str| {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+        };
+        // The number alone is a damaged one.
+        sql(&number);
+        home.both_refused("corrupt_store");
+        sql("CREATE TABLE later (a)");
         home.both_refused("ledger_newer");
         damage(&home);
         home.both_refused("ledger_newer");
+        for command in [&["serve"][..], &["principal", "list"]] {
+            home.read(command).refused("ledger_newer");
+        }
     }
 
     /// A managed native Swarm without the record that made it native: damaged rows that
@@ -810,7 +822,7 @@ mod tests {
     #[test]
     fn contradicting_rows_are_refused() {
         let (mut h, _, id) = downgraded();
-        change(h.service.store_mut(), |a| a.mode_revision += 1);
+        change(h.service.store_mut(), |a| a.ext.mode_revision += 1);
         let home = Home::crashed(&h);
         home.show().refused("corrupt_store");
         assert_eq!(home.receipt(&id).status, Some(0));
@@ -857,12 +869,11 @@ mod tests {
 
     // ------------------------------------------------------------ `receipt consume`
 
-    /// It still upgrades an older ledger and keeps its messages.
+    /// It keeps its messages.
     #[test]
     fn consuming_works_as_before() {
         let (h, record, id) = downgraded();
         let home = Home::stopped(&h);
-        home.store().back_to_v11().unwrap();
         let done = home.consume(&record, "c-1");
         assert_eq!(
             done.json()["consumed"]["consumer_operation_id"],
@@ -937,5 +948,44 @@ mod tests {
             serde_json::from_slice::<Value>(&all).unwrap();
             drop(home.lock());
         }
+    }
+
+    /// SPEC §15.12, §15.14 item 13 `created-receipt-unknown`: a created Swarm
+    /// never had a hand-back record, so `swarm receipt show` and
+    /// `swarm receipt consume` answer exactly as for an unknown receipt, and
+    /// neither command changes the ledger.
+    #[test]
+    fn a_created_swarm_answers_receipts_as_unknown() {
+        let unknown_record = json!({
+            "handback": {"header": {
+                "handback_id": UNKNOWN_RECORD, "operation_id": "op-d"
+            }},
+            "handback_digest": format!("sha256:{}", "aa".repeat(32))
+        });
+        let (h, _, _) = downgraded();
+        let regular = Home::stopped(&h);
+        let regular_show = regular
+            .receipt(UNKNOWN_RECORD)
+            .refused("not_found")
+            .to_owned();
+        let regular_consume = regular.consume(&unknown_record, "c-1");
+        let regular_consume = regular_consume.refused("not_found").to_owned();
+
+        let mut h = harness(&fixture());
+        change(h.service.store_mut(), |r| {
+            let at = r.registered_at;
+            *r = AuthorityRecord::created(r.swarm, at, CreatedRegistration::default());
+        });
+        let created = Home::stopped(&h);
+        let created_show = created
+            .receipt(UNKNOWN_RECORD)
+            .refused("not_found")
+            .to_owned();
+        assert_eq!(created_show, regular_show, "receipt show differs");
+        let before = created.bytes();
+        let created_consume = created.consume(&unknown_record, "c-1");
+        let created_consume = created_consume.refused("not_found").to_owned();
+        assert_eq!(created_consume, regular_consume, "receipt consume differs");
+        assert!(created.bytes() == before, "the ledger changed");
     }
 }

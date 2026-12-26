@@ -48,32 +48,35 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator"},
                     {"role_id": "worker", "grants": [
                         {"capability": "team.message", "scope": ["lead", "bob"]},
                         {"capability": "files.read", "scope": ["/repo/a.md"]},
-                        {"capability": "paseo.read", "scope": ["list_models"]}]},
+                        {"capability": "paseo:read", "scope": ["list_models"]},
+                        {"capability": "paseo:swarm.propose"}]},
                     {"role_id": "plain"}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "plain", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "plain", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
-            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": ["lead"]}],
                 "state": "active", "admitted_at_ms": NOW}],
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
-                "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
+                    "capabilities": ["ext.paseo"]},
+                "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM],
+                    "capabilities": ["ack", "ext.paseo"]},
                 "driver_b": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM],
-                    "capabilities": ["ack"]}
+                    "capabilities": ["ack", "ext.paseo"]}
             },
             "sessions": [
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1},
@@ -99,7 +102,7 @@ mod tests {
     fn attach(conn: &str) -> Value {
         json!({"name": format!("attach_{conn}"), "connection": conn, "caller": "driver_a",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": format!("op-attach-{conn}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{conn}")}})
     }
 
     fn check_step(name: &str, actor: &str, capability: &str, scope: Option<&str>) -> Value {
@@ -121,26 +124,27 @@ mod tests {
         json!({"name": name, "error_code": code, "error_reason": reason})
     }
 
-    /// SPEC §14.11 rules (a)–(c) (P3-11b): the guide capabilities keep the plugin's
-    /// Orchestrator/explicit-grant rules; every other question uses the grant rule
-    /// over the live actor chain, with scopes matched exactly. One audit row per
+    /// SPEC §14.11 (P3-11b): one grant rule over the live actor chain, with scopes matched
+    /// exactly. A capability of an extension has only who was given it: neither the
+    /// Orchestrator nor omitted grants have the model guide. One audit row per
     /// evaluated call, holding the scope's SHA-256 and never the scope.
     #[test]
     fn capability_check_answers_from_effective_grants() {
         let steps = json!([
             attach("w"),
-            // (a) swarm.propose: Orchestrator default yes, another default member no.
-            check_step("lead_propose", LEAD, "swarm.propose", None),
-            check_step("bob_propose", BOB, "swarm.propose", None),
-            check_step("alice_propose", ALICE, "swarm.propose", None),
-            check_step("propose_scoped", LEAD, "swarm.propose", Some("x")),
-            // (b) paseo.read without scope = guide read.
-            check_step("lead_guide_read", LEAD, "paseo.read", None),
-            check_step("bob_guide_read", BOB, "paseo.read", None),
-            check_step("alice_guide_read", ALICE, "paseo.read", None),
-            // (c) the generic rule.
-            check_step("alice_tool", ALICE, "paseo.read", Some("list_models")),
-            check_step("alice_tool_other", ALICE, "paseo.read", Some("list_providers")),
+            check_step("lead_propose", LEAD, "paseo:swarm.propose", None),
+            check_step("bob_propose", BOB, "paseo:swarm.propose", None),
+            check_step("alice_propose", ALICE, "paseo:swarm.propose", None),
+            check_step("propose_scoped", ALICE, "paseo:swarm.propose", Some("x")),
+            // The names of the removed format 1.
+            check_step("old_propose", ALICE, "swarm.propose", None),
+            check_step("old_read", ALICE, "paseo.read", None),
+            // Without a scope: may the member use it at all.
+            check_step("lead_guide_read", LEAD, "paseo:read", None),
+            check_step("bob_guide_read", BOB, "paseo:read", None),
+            check_step("alice_guide_read", ALICE, "paseo:read", None),
+            check_step("alice_tool", ALICE, "paseo:read", Some("list_models")),
+            check_step("alice_tool_other", ALICE, "paseo:read", Some("list_providers")),
             check_step("alice_file", ALICE, "files.read", Some("/repo/a.md")),
             check_step("alice_file_other", ALICE, "files.read", Some("/repo/b.md")),
             check_step("alice_file_glob", ALICE, "files.read", Some("/repo/*")),
@@ -160,21 +164,19 @@ mod tests {
             {"name": "unattached", "connection": "x", "caller": "driver_a",
                 "method": "capability.check", "params": {"swarm_id": SWARM,
                     "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
-                    "purpose": "other"}},
-            {"name": "lower", "connection": "w2", "version": "0.2", "caller": "driver_a",
-                "method": "capability.check", "params": {"swarm_id": SWARM,
-                    "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
                     "purpose": "other"}}
         ]);
         run(
             json!({"fixture": fixture(), "steps": steps}),
             json!({
                 "step_expectations": [
-                    allowed("lead_propose", true),
+                    allowed("lead_propose", false),
                     allowed("bob_propose", false),
-                    allowed("alice_propose", false),
-                    {"name": "propose_scoped", "error_code": "invalid_params"},
-                    allowed("lead_guide_read", true),
+                    allowed("alice_propose", true),
+                    allowed("propose_scoped", true),
+                    {"name": "old_propose", "error_code": "invalid_params"},
+                    {"name": "old_read", "error_code": "invalid_params"},
+                    allowed("lead_guide_read", false),
                     allowed("bob_guide_read", false),
                     allowed("alice_guide_read", true),
                     allowed("alice_tool", true),
@@ -190,12 +192,11 @@ mod tests {
                     allowed("alice_bob", true),
                     {"name": "unknown_actor", "error_code": "not_found"},
                     refused("stale_actor", "forbidden", "not_live"),
-                    refused("unattached", "conflict", "not_attached"),
-                    {"name": "lower", "error_code": "protocol_error", "closed": true}
+                    refused("unattached", "conflict", "not_attached")
                 ],
-                "audit_counts": {"capability.checked": 17},
+                "audit_counts": {"capability.checked": 18},
                 "audit_details": {"capability.checked": {
-                    "count": 17,
+                    "count": 18,
                     "includes": ["capability ", "purpose ", "scope_sha256 ", "allowed "],
                     "excludes": ["/repo/", "list_models", "list_providers", "/anything"],
                     "max_detail_bytes": 400
@@ -231,7 +232,7 @@ mod tests {
         f["config"] = json!({"capability_check_burst": 2, "capability_check_per_minute": 1});
         let b_attach = json!({"name": "attach_b", "connection": "v", "caller": "driver_b",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 2,
-                "expected_mode_revision": 1, "operation_id": "op-attach-b"}});
+                "binding_kinds": ["paseo"], "operation_id": "op-attach-b"}});
         let b_check = json!({"name": "b_check", "connection": "v", "caller": "driver_b",
             "method": "capability.check", "params": {"swarm_id": SWARM,
                 "actor": {"session_id": ALICE, "epoch": 1}, "capability": "shell",
@@ -277,22 +278,22 @@ mod tests {
                     "params": {"swarm_id": SWARM}}
             ]}),
             json!({"step_expectations": [
-                refused("check", "conflict", "not_kernel_primary"),
-                refused("status", "conflict", "not_kernel_primary")
+                refused("check", "conflict", "not_kernel_authority"),
+                refused("status", "conflict", "not_kernel_authority")
             ], "audit_counts": {"capability.checked": 0}}),
         );
     }
 
-    /// The worst-case audit detail (64-character member ID, the longest purpose,
-    /// capability and reason) stays within 360 bytes: the SPEC §14.11 growth bound
-    /// uses it (P3-11b).
+    /// The audit detail of a format-1 question (64-character member ID, the longest
+    /// capability and reason) stays within 360 bytes (P3-11b). `session_methods.rs`
+    /// measures the longest row of all, which the SPEC §14.11 growth bound uses.
     #[test]
     fn capability_check_detail_has_a_fixed_bound() {
         let long = "m".repeat(64);
         let session = "sess_4123456789ABCDEFGHJKMNPQRS";
         let mut f = fixture();
         if let Some(members) = f["policy"]["members"].as_array_mut() {
-            members.push(json!({"member_id": long, "role_id": "plain", "provider": "codex"}));
+            members.push(json!({"member_id": long, "role_id": "plain", "pool": "codex"}));
         }
         if let Some(sessions) = f["sessions"].as_array_mut() {
             sessions.push(
@@ -342,9 +343,7 @@ mod tests {
                     "params": {"sessions": [{"session": {"session_id": BOB, "epoch": 1},
                         "state": "running"}]}},
                 status("after", "operator", None),
-                status("driver", "driver_a", Some("w")),
-                {"name": "lower", "version": "0.2", "caller": "operator", "method": "swarm.status",
-                    "params": {"swarm_id": SWARM}}
+                status("driver", "driver_a", Some("w"))
             ]}),
             json!({"step_expectations": [
                 {"name": "before_attach", "result_fields": {"attached": false}},
@@ -381,8 +380,7 @@ mod tests {
                     "intents.uncertain": 0
                 }, "result_has": ["as_of", "record", "lineage_revision"],
                    "result_absent": ["members_next_cursor"]},
-                {"name": "driver", "result_fields": {"members.1.occupancy": "running"}},
-                {"name": "lower", "error_code": "protocol_error", "closed": true}
+                {"name": "driver", "result_fields": {"members.1.occupancy": "running"}}
             ]}),
         );
     }
@@ -423,10 +421,10 @@ mod tests {
         f.as_object_mut().map(|o| o.remove("deliveries"));
         f.as_object_mut().map(|o| o.remove("messages"));
         let mut members = vec![json!({"member_id": "lead", "role_id": "orchestrator",
-            "provider": "claude"})];
+            "pool": "claude"})];
         for i in 0..255 {
             members.push(json!({"member_id": format!("m{i:03}"), "role_id": "plain",
-                "provider": "codex"}));
+                "pool": "codex"}));
         }
         f["policy"]["members"] = json!(members);
         f["sessions"] = json!([{"session_id": LEAD, "member_id": "lead", "driver_id": DRV,
@@ -434,7 +432,7 @@ mod tests {
         let lineage: Vec<Value> = (0..300)
             .map(|i| {
                 json!({"member_id": format!("g{i:03}"), "parent_member_id": "lead",
-                "provider": "codex", "grants": [], "state": "active", "admitted_at_ms": NOW})
+                "pool": "codex", "grants": [], "state": "active", "admitted_at_ms": NOW})
             })
             .collect();
         f["lineage"] = json!(lineage);
@@ -509,7 +507,7 @@ mod tests {
             ]);
             let proposal = |id: &str, member: &str| {
                 json!({"proposal_id": id, "parent_member_id": "lead", "member_id": member,
-                    "provider": "codex", "request_digest": d("aa"), "launch_digest": d("bb"),
+                    "binding_kind": "paseo", "pool": "codex", "request_digest": d("aa"), "launch_digest": d("bb"),
                     "prompt_digest": d("cc"), "replay_key": format!("rk-{member}"),
                     "reasons": ["disabled"], "created_at_ms": NOW})
             };
@@ -529,18 +527,15 @@ mod tests {
         other: &str,
         method: &str,
         params: Value,
-        version: &str,
     ) -> Vec<Value> {
         let first = format!("{prefix}_first");
         let mut next = params.clone();
         next["use_cursor_from"] = json!(first);
         vec![
-            json!({"name": first, "caller": caller, "version": version, "method": method,
+            json!({"name": first, "caller": caller, "method": method,
                 "params": params}),
-            json!({"name": format!("{prefix}_owner"), "caller": caller, "version": version,
-                "method": method, "params": next.clone()}),
-            json!({"name": format!("{prefix}_foreign"), "caller": other, "version": version,
-                "method": method, "params": next}),
+            json!({"name": format!("{prefix}_owner"), "caller": caller, "method": method, "params": next.clone()}),
+            json!({"name": format!("{prefix}_foreign"), "caller": other, "method": method, "params": next}),
         ]
     }
 
@@ -555,25 +550,24 @@ mod tests {
     /// Lead ruling #1693 D1 (SPEC §7.1, every version): a cursor is valid only for
     /// the principal it was issued to and its params; another principal with the
     /// same scope gets the existing `invalid_params`. Shadow pagers and
-    /// `swarm.handback.get` are covered in the server shadow tests and the downgrade
+    /// `paseo.swarm.handback.get` are covered in the server shadow tests and the downgrade
     /// tests.
     #[test]
     fn cursors_are_bound_to_the_principal_on_every_paged_read() {
-        // 0.2 on a never-switched native Swarm: message.list.
+        // On a never-switched native Swarm: message.list.
         let mut steps = bound_pages(
             "m2",
             "operator",
             "operator2",
             "message.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.2",
         );
         let mut expect = bound_expectations("m2", "messages");
         run(
             json!({"fixture": paging_fixture("native"), "steps": steps}),
             json!({"step_expectations": expect}),
         );
-        // 0.3 on a kernel Swarm: message.list (operator and driver viewer),
+        // On a kernel Swarm: message.list (operator and driver viewer),
         // swarm.list, intent.list, member.proposals and swarm.status members.
         steps = vec![attach("w")];
         expect = Vec::new();
@@ -583,7 +577,6 @@ mod tests {
             "operator2",
             "message.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("m3", "messages"));
         steps.extend(bound_pages(
@@ -592,7 +585,6 @@ mod tests {
             "operator2",
             "swarm.list",
             json!({"limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("s3", "swarms"));
         steps.extend(bound_pages(
@@ -601,7 +593,6 @@ mod tests {
             "operator2",
             "intent.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("i3", "intents"));
         steps.extend(bound_pages(
@@ -610,7 +601,6 @@ mod tests {
             "operator2",
             "member.proposals",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("p3", "proposals"));
         steps.extend(bound_pages(
@@ -619,7 +609,6 @@ mod tests {
             "driver_b",
             "intent.list",
             json!({"swarm_id": SWARM, "limit": 1}),
-            "0.3",
         ));
         expect.extend(bound_expectations("d3", "intents"));
         // An operator's cursor is not a driver's either.
@@ -657,39 +646,29 @@ mod tests {
         );
     }
 
-    /// P3-11b: `message.get` and `message.list` carry `as_of` at 0.3 only. At 0.2
-    /// on a native Swarm the result has no `as_of` and the same message fields (a
-    /// 0.2 client is refused on a kernel Swarm before any read, SPEC §14.1).
+    /// P3-11b: `message.get` and `message.list` carry `as_of`.
     #[test]
-    fn message_reads_carry_as_of_only_at_0_3() {
+    fn message_reads_carry_as_of() {
         let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
         for authority in ["native", "kernel"] {
             let mode = if authority == "kernel" { 1 } else { 0 };
             let mut steps = Vec::new();
             let mut expect = Vec::new();
-            for version in ["0.2", "0.3"] {
-                steps.push(json!({"name": format!("get_{version}"), "version": version,
-                    "caller": "operator", "method": "message.get",
-                    "params": {"message_id": id}}));
-                steps.push(
-                    json!({"name": format!("list_{version}"), "version": version,
-                    "caller": "operator", "method": "message.list",
-                    "params": {"swarm_id": SWARM, "limit": 5}}),
-                );
-            }
+            steps.push(
+                json!({"name": "get", "caller": "operator", "method": "message.get",
+                "params": {"message_id": id}}),
+            );
+            steps.push(
+                json!({"name": "list", "caller": "operator", "method": "message.list",
+                "params": {"swarm_id": SWARM, "limit": 5}}),
+            );
             for kind in ["get", "list"] {
                 let field = if kind == "get" {
                     "message.summary"
                 } else {
                     "messages.0.summary"
                 };
-                expect.push(if authority == "kernel" {
-                    json!({"name": format!("{kind}_0.2"), "error_code": "forbidden"})
-                } else {
-                    json!({"name": format!("{kind}_0.2"),
-                        "result_fields": {field: "s"}, "result_absent": ["as_of"]})
-                });
-                expect.push(json!({"name": format!("{kind}_0.3"),
+                expect.push(json!({"name": kind,
                     "result_fields": {field: "s", "as_of.mode_revision": mode,
                         "as_of.read_at_ms": NOW}}));
             }
@@ -698,11 +677,6 @@ mod tests {
                 json!({"step_expectations": expect}),
             );
         }
-    }
-
-    fn with_version(mut step: Value) -> Value {
-        step["version"] = json!("0.2");
-        step
     }
 
     fn feed(name: &str, caller: &str, method: &str, viewer: Option<Value>) -> Value {
@@ -748,20 +722,17 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 feed("get", "driver_a", "message.get", Some(at(ALICE, 1))),
-                feed("list", "driver_a", "message.list", Some(at(BOB, 1))),
-                with_version(feed("list_0.2", "driver_a", "message.list", Some(at(BOB, 1))))
+                feed("list", "driver_a", "message.list", Some(at(BOB, 1)))
             ]}),
             json!({"step_expectations": [
-                refused("get", "conflict", "not_kernel_primary"),
-                refused("list", "conflict", "not_kernel_primary"),
-                // A lower client: `forbidden` without `data` (SPEC §14.1).
-                {"name": "list_0.2", "error_code": "forbidden"}
+                refused("get", "conflict", "not_kernel_authority"),
+                refused("list", "conflict", "not_kernel_authority")
             ]}),
         );
         let mut f = fixture();
         if let Some(l) = f["lineage"].as_array_mut() {
             l.push(json!({"member_id": "gone", "parent_member_id": "alice",
-                "provider": "codex", "state": "terminated", "admitted_at_ms": NOW,
+                "pool": "codex", "state": "terminated", "admitted_at_ms": NOW,
                 "terminated_at_ms": NOW}));
         }
         if let Some(ss) = f["sessions"].as_array_mut() {
@@ -798,7 +769,7 @@ mod tests {
                 Some(json!({"member_id": "bob"}))
             ),
             feed(
-                "agent_id",
+                "handle",
                 "driver_a",
                 "message.list",
                 Some(json!("paseo-agent-1234"))
@@ -834,7 +805,7 @@ mod tests {
                     all.push(json!({"name": "attach_b", "connection": "v",
                         "caller": "driver_b", "method": "driver.attach",
                         "params": {"swarm_id": SWARM, "worker_generation": 2,
-                            "expected_mode_revision": 1, "operation_id": "op-attach-b"}}));
+                            "binding_kinds": ["paseo"], "operation_id": "op-attach-b"}}));
                     step["connection"] = json!("v");
                 }
                 _ => {}
@@ -855,13 +826,11 @@ mod tests {
                 {"name": "other_driver", "error_code": "not_found"},
                 {"name": "no_viewer", "error_code": "invalid_params"},
                 {"name": "member_id", "error_code": "invalid_params"},
-                {"name": "agent_id", "error_code": "invalid_params"},
+                {"name": "handle", "error_code": "invalid_params"},
                 {"name": "plugin_field", "error_code": "invalid_params"},
-                // A `viewer` makes the read attached-only on a `kernel` Swarm, and
-                // the 0.3 gate runs before the method's shape check: an operator
-                // (never attached) is refused there.
-                {"name": "operator_viewer", "error_code": "conflict",
-                    "error_reason": "not_attached"},
+                // An operator must not send `viewer` (SPEC §7.1). Only a driver's read
+                // with one needs an attachment.
+                {"name": "operator_viewer", "error_code": "invalid_params"},
                 {"name": "extra_param", "error_code": "invalid_params"}
             ]}),
         );
@@ -881,7 +850,7 @@ mod tests {
         // the topology exception does not apply to it.
         if let Some(l) = f["lineage"].as_array_mut() {
             l.push(json!({"member_id": "mute", "parent_member_id": "alice",
-                "provider": "codex",
+                "pool": "codex",
                 "grants": [{"capability": "files.read", "scope": ["/repo/a.md"]}],
                 "state": "active", "admitted_at_ms": NOW}));
         }
@@ -950,7 +919,7 @@ mod tests {
                 {"capability": "web.fetch", "scope": ["https://example.com/*"]}]}));
         }
         if let Some(ms) = f["policy"]["members"].as_array_mut() {
-            ms.push(json!({"member_id": "globber", "role_id": "globber", "provider": "codex"}));
+            ms.push(json!({"member_id": "globber", "role_id": "globber", "pool": "codex"}));
         }
         const GLOB: &str = "sess_5223456789ABCDEFGHJKMNPQRS";
         if let Some(ss) = f["sessions"].as_array_mut() {

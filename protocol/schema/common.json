@@ -4,6 +4,118 @@
   "title": "Swarm Kernel Protocol 0.1 — shared definitions",
   "description": "Identifiers, bounded strings and records shared by every message family. Keywords prefixed with x- are annotations: `x-maxUtf8Bytes` is the normative limit in decoded UTF-8 bytes (SPEC §3.5); `maxLength` counts code points and is only a necessary bound.",
   "$defs": {
+    "as_of_v0_4": {
+      "x-since": "0.4",
+      "description": "0.4 provenance: as 0.3, plus the caller's own attach_epoch for a driver with an attachment to the Swarm (SPEC §15.4). mode_revision only with the ext.paseo echo (SPEC §15.12). Drivers fence on attach_epoch; driver_epoch is the Swarm-level counter for the extension.",
+      "type": "object",
+      "properties": {
+        "mode_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "placement_revision": {
+          "$ref": "#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "#/$defs/uint53"
+        },
+        "read_at_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        },
+        "attach_epoch": {
+          "$ref": "#/$defs/uint53"
+        }
+      },
+      "required": [
+        "policy_revision",
+        "lineage_revision",
+        "placement_revision",
+        "driver_epoch",
+        "read_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "binding_kind": {
+      "x-since": "0.4",
+      "description": "Namespaced, opaque routing key of a driver binding (SPEC §15.4). Undotted names are reserved: paseo, claude-code, codex-app-server, opencode, pi-rpc, acp, and none (pull-only sessions opened by an operator; never declared by a driver, never in an intent). Others use a dotted name under a domain the driver's author controls. Compared byte for byte, never interpreted.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*(\\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"
+    },
+    "pool_id": {
+      "x-since": "0.4",
+      "description": "Operator-defined concurrency pool (SPEC §15.6). Replaces provider; the kernel does not know what a pool stands for.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "extension_capability": {
+      "x-since": "0.4",
+      "description": "<namespace>:<name>; presence-checked only (SPEC §15.6).",
+      "type": "string",
+      "maxLength": 97,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9._-]{0,63}$"
+    },
+    "credential_id": {
+      "x-since": "0.4",
+      "type": "string",
+      "pattern": "^cred_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "placement_ref": {
+      "x-since": "0.3",
+      "description": "Opaque placement of a kernel-authority Swarm, recorded and passed to create/reset intents, never interpreted (SPEC §15.8). For a registered Swarm it is the digest of the pair (SPEC §15.12).",
+      "$ref": "#/$defs/opaque_ref"
+    },
+    "delivery_state_v0_4": {
+      "x-since": "0.4",
+      "description": "0.4 adds consumed, produced only by a session principal's message.ack (SPEC §15.9).",
+      "enum": [
+        "admitted",
+        "queued",
+        "dispatching",
+        "handed_off",
+        "uncertain",
+        "failed",
+        "expired",
+        "consumed"
+      ]
+    },
+    "sender_auth": {
+      "x-since": "0.4",
+      "description": "How the sender was established: attested by the owning driver, or a session credential (SPEC §15.3).",
+      "enum": [
+        "driver",
+        "session"
+      ]
+    },
+    "authority_v0_4": {
+      "x-since": "0.4",
+      "description": "native exists only for Swarms of the Paseo extension (SPEC §15.12).",
+      "enum": [
+        "native",
+        "kernel"
+      ]
+    },
+    "swarm_origin": {
+      "x-since": "0.4",
+      "enum": [
+        "created",
+        "registered"
+      ]
+    },
+    "purpose": {
+      "x-since": "0.4",
+      "description": "Opaque, recorded only (capability.check, SPEC §15.6).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._:/+-]+$"
+    },
     "uint53": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
     "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
@@ -105,19 +217,25 @@
       "additionalProperties": false
     },
     "driver_binding": {
-      "description": "Driver-specific handle for a session. The only place native IDs may appear (SPEC §2).",
+      "description": "A session as its driver names it: the kind of driver and its handle (SPEC §15.4).",
       "type": "object",
       "properties": {
-        "kind": { "const": "paseo" },
-        "agent_id": {
+        "kind": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+        },
+        "handle": {
+          "description": "Native session handle; opaque. The only place native IDs may appear (SPEC §2).",
           "type": "string",
           "minLength": 1,
-          "maxLength": 128,
-          "x-maxUtf8Bytes": 128,
+          "maxLength": 256,
+          "x-maxUtf8Bytes": 256,
           "pattern": "^[\\x21-\\x7E]+$"
         }
       },
-      "required": ["kind", "agent_id"],
+      "required": [
+        "kind",
+        "handle"
+      ],
       "additionalProperties": false
     },
     "delivery_state": {
@@ -165,7 +283,7 @@
     },
     "opaque_ref": {
       "x-since": "0.3",
-      "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label. Same pattern as shadow.json opaque_ref.",
+      "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
@@ -187,8 +305,8 @@
     "lineage_state": { "x-since": "0.3", "enum": ["admitted", "active", "terminated"] },
     "settlement_reason": {
       "x-since": "0.3",
-      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13).",
-      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed"]
+      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are added in 0.4; a 0.3 kernel never sends them.",
+      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed", "abandoned", "owner_changed"]
     },
     "handback_id": {
       "x-since": "0.3",
@@ -198,17 +316,24 @@
     },
     "as_of": {
       "x-since": "0.3",
+      "description": "Provenance of a 0.3 read result (SPEC §14.11). With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+      "oneOf": [
+        { "$ref": "#/$defs/as_of_core" },
+        { "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_as_of" }
+      ]
+    },
+    "as_of_core": {
+      "x-since": "0.3",
       "description": "Provenance of a 0.3 read result, read in the same transaction (SPEC §14.11).",
       "type": "object",
       "properties": {
-        "mode_revision": { "$ref": "#/$defs/uint53" },
         "policy_revision": { "$ref": "#/$defs/uint53" },
         "lineage_revision": { "$ref": "#/$defs/uint53" },
         "placement_revision": { "$ref": "#/$defs/uint53" },
         "driver_epoch": { "$ref": "#/$defs/uint53" },
         "read_at_ms": { "$ref": "#/$defs/timestamp_ms" }
       },
-      "required": ["mode_revision", "policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
+      "required": ["policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
       "additionalProperties": false
     },
     "empty": { "type": "object", "properties": {}, "additionalProperties": false }

@@ -393,6 +393,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "getrandom",
+ "rusqlite",
  "rustix",
  "serde_json",
  "sha2",
@@ -447,6 +448,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "swarm-kernel-core",
+ "swarm-kernel-proto",
  "swarm-kernel-server",
  "swarm-kernel-testkit",
 ]
@@ -455,6 +457,7 @@ dependencies = [
 name = "swarm-kernel-testkit"
 version = "0.1.0"
 dependencies = [
+ "rusqlite",
  "serde_json",
  "swarm-kernel-core",
  "swarm-kernel-proto",

@@ -53,7 +53,7 @@
         },
         "operations": [
           {
-            "op": "kernel_restart_and_grace_elapsed"
+            "op": "lease_ttl_elapsed"
           },
           {
             "caller": "driver_A",

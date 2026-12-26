@@ -6,7 +6,6 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::{DeliveryId, IntentId, ProposalId, SessionId, SwarmId};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::{Caller, Event};
@@ -27,7 +26,7 @@ mod tests {
     /// The bytes of a page the kernel leaves free for the response envelope.
     const RESERVE: usize = 512;
     const ITEMS: u32 = 120;
-    /// The most gaps one `shadow.report` lists.
+    /// The most gaps one `paseo.shadow.report` lists.
     const GAPS: usize = 256;
 
     struct Answer {
@@ -45,12 +44,12 @@ mod tests {
 
     fn operator<S: FixtureStore>(h: &Harness<S>) -> Caller {
         let caller = h.caller("operator").unwrap();
-        caller.on(ConnectionId(1)).at(Version::V0_3)
+        caller.on(ConnectionId(1))
     }
 
     /// One request as `operator` in a 0.3 session of its own.
     fn call<S: FixtureStore>(h: &mut Harness<S>, name: &str, params: &Value) -> Answer {
-        let mut conn = Connection::authenticated_at(operator(h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(h));
         call_on(h, &mut conn, name, params)
     }
 
@@ -107,10 +106,10 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}],
-            "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     /// A `kernel` Swarm whose operator is scoped to `ITEMS` further Swarms.
@@ -121,7 +120,7 @@ mod tests {
             "policy": policy(),
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": scopes},
+                "operator": {"kind": "operator", "id": OP, "scopes": scopes, "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -131,10 +130,10 @@ mod tests {
 
     fn proposal(i: u32, grants: &Value) -> Value {
         json!({"proposal_id": ProposalId::from_u128(u128::from(i)).to_string(),
-            "parent_member_id": "lead", "member_id": format!("p{i}"), "provider": "codex",
+            "parent_member_id": "lead", "member_id": format!("p{i}"), "binding_kind": "paseo", "pool": "codex",
             "grants": grants, "depth": 1, "request_digest": digest("aa"),
             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-            "replay_key": format!("rk-p{i}"), "reasons": ["provider"], "state": "rejected",
+            "replay_key": format!("rk-p{i}"), "reasons": ["pool"], "state": "rejected",
             "created_at_ms": NOW.saturating_sub(u64::from(i))})
     }
 
@@ -221,8 +220,7 @@ mod tests {
         let mut f = fixture();
         f.as_object_mut().unwrap().remove("authority");
         f.as_object_mut().unwrap().remove("passphrases");
-        f["principals"]["observer"] =
-            json!({"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]});
+        f["principals"]["observer"] = json!({"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let mut h = authority_harness::<S>(&f).unwrap();
         for i in 0..ITEMS {
             open_window(&mut h, i);
@@ -235,7 +233,7 @@ mod tests {
         h.clock.advance(1);
         let opened = call(
             h,
-            "shadow.window.open",
+            "paseo.shadow.window.open",
             &json!({"swarm_id": SWARM, "observer": OBS, "operation_id": format!("open-{i}"),
                 "policy_revision": 1, "control_revision": 1, "mode_revision": 1,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -244,39 +242,42 @@ mod tests {
         assert!(opened.code().is_none(), "{}", opened.body);
     }
 
-    /// `shadow.report` has no pages: an empty window's fits the minimum frame, and one
+    /// `paseo.shadow.report` has no pages: an empty window's fits the minimum frame, and one
     /// with many gaps is answered `internal` there while the same connection works on.
     fn shadow_report<S: FixtureStore>() {
         let swarm = json!({"swarm_id": SWARM});
         let mut h = at_frame(shadowed::<S>(), MIN_FRAME);
         // The restart closed the last window.
         open_window(&mut h, ITEMS);
-        let report = call(&mut h, "shadow.report", &swarm);
+        let report = call(&mut h, "paseo.shadow.report", &swarm);
         println!("shadow.report of an empty window: {} bytes", report.bytes);
         assert!(report.code().is_none(), "{}", report.body);
         assert!(report.bytes <= MIN_FRAME);
         let window = &report.body["result"]["window"]["window_id"];
         let observer = h.caller("observer").unwrap();
-        let observer = observer.on(ConnectionId(2)).at(Version::V0_3);
-        let mut conn = Connection::authenticated_at(observer.clone(), Version::V0_3);
+        let observer = observer.on(ConnectionId(2));
+        let mut conn = Connection::authenticated(observer.clone());
         for i in 0..GAPS {
             let gap = json!({"window_id": window, "gap_id": format!("gap-{i}"),
                 "reason": "baseline_missing", "count": 1, "from": NOW - 1, "to": NOW});
-            let noted = call_by(&mut h, &mut conn, &observer, 1, "shadow.gap", &gap);
+            let noted = call_by(&mut h, &mut conn, &observer, 1, "paseo.shadow.gap", &gap);
             assert!(noted.code().is_none(), "{}", noted.body);
         }
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
-        let report = call_on(&mut h, &mut conn, "shadow.report", &swarm);
+        let mut conn = Connection::authenticated(operator(&h));
+        let report = call_on(&mut h, &mut conn, "paseo.shadow.report", &swarm);
         assert_eq!(report.code(), Some("internal"));
         assert!(
-            report.notes.iter().any(|n| n.contains("shadow.report")),
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("paseo.shadow.report")),
             "{:?}",
             report.notes
         );
-        let next = call_on(&mut h, &mut conn, "swarm.mode.get", &swarm);
+        let next = call_on(&mut h, &mut conn, "paseo.swarm.mode.get", &swarm);
         assert!(next.code().is_none(), "{}", next.body);
         let mut h = at_frame(h, MAX_FRAME);
-        let report = call(&mut h, "shadow.report", &swarm);
+        let report = call(&mut h, "paseo.shadow.report", &swarm);
         println!("shadow.report with {GAPS} gaps: {} bytes", report.bytes);
         assert_eq!(
             report.body["result"]["gaps"].as_array().map(Vec::len),
@@ -319,7 +320,7 @@ mod tests {
                 (0..members)
                     .map(
                         |i| json!({"member_id": format!("k{i:03}"), "parent_member_id": "lead",
-                        "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                        "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                     )
                     .collect::<Vec<_>>()
             );
@@ -334,7 +335,11 @@ mod tests {
             } else {
                 too_large(&a, "lineage.get");
             }
-            assert!(call(&mut h, "swarm.mode.get", &swarm).code().is_none());
+            assert!(
+                call(&mut h, "paseo.swarm.mode.get", &swarm)
+                    .code()
+                    .is_none()
+            );
         }
     }
 
@@ -351,7 +356,7 @@ mod tests {
             (0..3)
                 .map(
                     |i| json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
-                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                    "pool": "codex", "depth": 1, "state": "admitted", "grants": wide})
                 )
                 .collect::<Vec<_>>()
         );
@@ -360,21 +365,21 @@ mod tests {
             call_by(h, conn, &caller, id, "lineage.get", &swarm)
         };
         let mut h = authority_harness::<S>(&f).unwrap();
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let whole = lineage(&mut h, &mut conn);
         assert!(whole.bytes > MIN_FRAME, "{} bytes", whole.bytes);
 
         let mut h = at_frame(h, whole.bytes);
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let exact = lineage(&mut h, &mut conn);
         assert!(exact.code().is_none(), "{}", exact.body);
         assert_eq!(exact.bytes, whole.bytes);
 
         let mut h = at_frame(h, whole.bytes.saturating_sub(1));
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let over = lineage(&mut h, &mut conn);
         assert_eq!(over.code(), Some("internal"), "one byte too many");
-        let next = call_on(&mut h, &mut conn, "swarm.mode.get", &swarm);
+        let next = call_on(&mut h, &mut conn, "paseo.swarm.mode.get", &swarm);
         assert!(next.code().is_none(), "{}", next.body);
     }
 
@@ -390,7 +395,7 @@ mod tests {
         for i in 0..256_u32 {
             let member = format!("g{i:03}");
             lineage.push(json!({"member_id": member, "parent_member_id": parent,
-                "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
+                "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
             sessions.push(
                 json!({"session_id": SessionId::from_u128(u128::from(i)).to_string(),
                 "member_id": member, "driver_id": DRV, "epoch": 1}),
@@ -427,7 +432,7 @@ mod tests {
             }
         };
 
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let first = call_on(&mut h, &mut conn, method, params);
         refused(&first, method);
         let expired = |e: &Event| matches!(e, Event::MessageState { .. });
@@ -488,7 +493,7 @@ mod tests {
                 "expected_session": {"session_id": boss, "epoch": 1}}]});
         let mut f = full_swarm("boss", "policy.commit", &commit);
         let members = f["policy"]["members"].as_array_mut().unwrap();
-        members.push(json!({"member_id": "boss", "role_id": "orchestrator", "provider": "claude"}));
+        members.push(json!({"member_id": "boss", "role_id": "orchestrator", "pool": "claude"}));
         f["sessions"]
             .as_array_mut()
             .unwrap()
@@ -516,7 +521,7 @@ mod tests {
                 "request": {"method": method, "params": second}}),
         );
         let mut h = authority_harness::<S>(&f).unwrap();
-        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let mut conn = Connection::authenticated(operator(&h));
         let lookup = |h: &mut Harness<S>, conn: &mut Connection, params: &Value| {
             let of = json!({"method": method, "operation_id": params["operation_id"]});
             call_on(h, conn, "operation.lookup", &of)
@@ -571,7 +576,7 @@ mod tests {
         proposal_pages_fit => |S, step| lists::<S>("member.proposals", "proposals", step);
         intent_pages_fit => |S, step| lists::<S>("intent.list", "intents", step);
         window_pages_fit =>
-            |S, step| sweep(shadowed::<S>(), "shadow.windows", "windows", step);
+            |S, step| sweep(shadowed::<S>(), "paseo.shadow.windows", "windows", step);
         near_cap_proposals_page_at_both_frame_sizes => |S, _step| near_cap_proposals::<S>();
         a_shadow_report_too_large_for_a_frame_answers_internal =>
             |S, _step| shadow_report::<S>();

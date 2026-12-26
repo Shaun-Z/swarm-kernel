@@ -6,7 +6,7 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,21 +26,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -63,7 +63,8 @@
           ],
           "capabilities": [
             "ack",
-            "lifecycle"
+            "lifecycle",
+            "ext.paseo"
           ]
         },
         "driver_b": {
@@ -73,17 +74,12 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         }
       },
       "sessions": [
-        {
-          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
-          "member_id": "alice",
-          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-          "epoch": 1
-        },
         {
           "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
           "member_id": "bob",
@@ -151,7 +147,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 5,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a5"
         }
       },
@@ -163,7 +161,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 4,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a4"
         }
       },
@@ -175,7 +175,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 5,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-again"
         }
       },
@@ -187,7 +189,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 7,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a7"
         }
       },
@@ -199,8 +203,11 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 9,
-          "expected_mode_revision": 2,
-          "operation_id": "op-rev"
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-rev",
+          "expected_mode_revision": 1
         }
       },
       {
@@ -211,7 +218,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 7,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a7"
         }
       },
@@ -223,7 +232,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 7,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a7"
         }
       },
@@ -246,7 +257,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-w2"
@@ -262,7 +273,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-w1"
@@ -276,7 +287,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 8,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a7"
         }
       },
@@ -321,8 +334,7 @@
       },
       {
         "name": "rev",
-        "error_code": "conflict",
-        "error_reason": "revision_mismatch"
+        "error_code": "invalid_params"
       },
       {
         "name": "again_w2",

@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,22 +41,22 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "kid",
             "role_id": "worker",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -70,6 +76,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -112,11 +121,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
@@ -145,7 +154,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -162,7 +171,7 @@
       {
         "name": "b",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -191,7 +200,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -204,7 +213,7 @@
       {
         "name": "s",
         "caller": "operator",
-        "method": "swarm.mode.settle",
+        "method": "paseo.swarm.mode.settle",
         "params": {
           "operation_id": "op-s",
           "items": [
@@ -227,7 +236,7 @@
       {
         "name": "c_unlisted",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c1",
           "use_results": {
@@ -239,7 +248,7 @@
               "driver_id": "drv_1123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             }
           ]
@@ -248,7 +257,7 @@
       {
         "name": "c_unknown",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c2",
           "use_results": {
@@ -260,7 +269,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-x"
+                "handle": "agent-x"
               }
             }
           ]
@@ -269,7 +278,7 @@
       {
         "name": "c_twice",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c3",
           "use_results": {
@@ -281,7 +290,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -289,7 +298,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid2"
+                "handle": "agent-kid2"
               }
             }
           ]
@@ -298,7 +307,7 @@
       {
         "name": "c",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c",
           "use_results": {
@@ -310,7 +319,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -318,7 +327,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-alice"
+                "handle": "agent-alice"
               }
             }
           ]
@@ -327,7 +336,7 @@
       {
         "name": "c_retry",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-c",
           "use_results": {
@@ -339,7 +348,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -347,7 +356,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-alice"
+                "handle": "agent-alice"
               }
             }
           ]
@@ -364,7 +373,7 @@
       {
         "name": "get",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -426,7 +435,8 @@
         "mode_revision": 1,
         "driver_epoch": 1,
         "placement_revision": 1,
-        "placement": {
+        "placement": "sha256:e2a478ef6149d322aab3ed9a14b0a1f6a71b9a11d631a177d7e8a054f6240b15",
+        "paseo_placement": {
           "project_ref": "proj-1",
           "workspace_ref": "ws-1"
         },

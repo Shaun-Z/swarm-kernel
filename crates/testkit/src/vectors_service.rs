@@ -33,6 +33,8 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "policy-policy-commit-validation-errors" => policy_validation_errors::<S>,
         "policy-policy-delegation-ancestor-chain-and-parent-exception" => delegation::<S>,
         "policy-policy-grants-omitted-vs-empty" => grants_omitted_vs_empty::<S>,
+        "policy-v04-format-2-validation-errors" => policy_validation_errors::<S>,
+        "policy-v04-contact-members-invalid" => policy_validation_errors::<S>,
         "message-send-valid-admit-and-seq" => send_valid::<S>,
         "message-send-stale-or-unknown-session-and-self-send" => send_session_checks::<S>,
         "message-send-queue-backpressure-busy" => send_busy::<S>,
@@ -212,6 +214,26 @@ pub(crate) fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
         if let Some(n) = e.get("lease_epoch").and_then(Value::as_u64) {
             check(&format!("{id}: lease_epoch"), rec.lease_epoch, n)?;
         }
+        // The persisted lease disposition (SPEC §7.1, Lead #224 N1).
+        if let Some(open) = e.bool("lease_open") {
+            check(&format!("{id}: lease_open"), rec.lease_open, open)?;
+        }
+        // SPEC §15.9: the stranded mark and the recorded deduplication domain
+        // (`{driver_id, kind, handle}` or null).
+        if let Some(m) = e.bool("stranded") {
+            check(&format!("{id}: stranded"), rec.domain.stranded, m)?;
+        }
+        if let Some(want) = e.get("domain") {
+            let got = rec.domain.domain.as_ref().map(|d| {
+                serde_json::json!({"driver_id": d.principal.to_string(),
+                    "kind": d.kind.as_str(), "handle": d.handle.as_str()})
+            });
+            check(
+                &format!("{id}: domain"),
+                got.as_ref(),
+                Some(want).filter(|v| !v.is_null()),
+            )?;
+        }
         // SPEC §14.15; a field named as null must be absent.
         let hold = [
             ("expires_at_ms", Some(rec.expires_at.0)),
@@ -253,6 +275,21 @@ struct Ctx<'a> {
 /// Runs one step. Forms: `{method, params}`; a member send `{caller: <member>, to}`;
 /// an idempotency send `{from_member, overrides}` on `base_params`. Params may use
 /// `use_cursor_from` and `from.use_session_from` to reference earlier results.
+/// Puts the session that an earlier step answered in the place of each
+/// `{"use_session_from": "<step>"}`.
+fn fill_sessions(params: &mut Value, results: &BTreeMap<String, Map<String, Value>>) -> R {
+    if let Some(name) = params.get("use_session_from").and_then(Value::as_str) {
+        let session = results.get(name).and_then(|r| r.get("session"));
+        *params = session.cloned().ok_or(format!("no session from {name}"))?;
+        return Ok(());
+    }
+    match params {
+        Value::Object(o) => o.values_mut().try_for_each(|v| fill_sessions(v, results)),
+        Value::Array(a) => a.iter_mut().try_for_each(|v| fill_sessions(v, results)),
+        _ => Ok(()),
+    }
+}
+
 fn run_step<S: FixtureStore>(
     h: &mut Harness<S>,
     step: &Value,
@@ -311,8 +348,31 @@ fn run_step<S: FixtureStore>(
             .ok_or("next_cursor")?;
         p.insert("cursor".into(), cursor);
     }
+    fill_sessions(&mut params, results)?;
     let caller = caller_of(h, step, ctx.caller)?;
-    Ok(h.call(&caller, text(step, "method")?, &params))
+    let method = text(step, "method")?;
+    // The operator approved exactly this request.
+    if step.get("approved") == Some(&json!(true)) {
+        h.approve("operator", method, &params)?;
+    }
+    // Lifecycle work of this kind, under the `intent_id` of the params, that the caller
+    // leases before it binds.
+    if let Some(kind) = step.get("intent") {
+        let member = text(&params, "member_id")?;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut intent = json!({"intent_id": field(&params, "intent_id")?, "kind": kind,
+            "member_id": member, "origin": "apply", "replay_key": format!("rk-{index}"),
+            "launch_digest": digest, "prompt_digest": digest});
+        if kind == "reset" {
+            let of = h.session_of(member)?;
+            let intent = intent.as_object_mut().ok_or("intent")?;
+            intent.insert("expected_session".into(), of);
+        }
+        h.seed_intents(&json!({"intents": [intent]}))?;
+        let work = json!({"swarm_id": h.swarm.to_string()});
+        ok(&h.call(&caller, "driver.intents", &work), "driver.intents")?;
+    }
+    Ok(h.call(&caller, method, &params))
 }
 
 /// Checks one step expectation against its response.
@@ -326,6 +386,11 @@ fn check_step(
     e.ignore(&["name"]);
     if let Some(c) = e.str("error_code") {
         want_code(r, c)?;
+        if let Some(reason) = e.str("error_reason") {
+            let data = r.result.as_ref().err().and_then(|e| e.data.as_ref());
+            let got = data.and_then(|d| d.get("reason")).and_then(Value::as_str);
+            check("error_reason", got, Some(reason))?;
+        }
         return e.finish();
     }
     let got = ok(r, name)?;
@@ -528,11 +593,11 @@ fn case_steps<S: FixtureStore>(v: &Vector) -> R {
 fn policy_with(members: &[Value]) -> Value {
     let members: Vec<Value> = members
         .iter()
-        .map(|m| json!({"member_id": m, "role_id": "worker", "provider": "codex"}))
+        .map(|m| json!({"member_id": m, "role_id": "worker", "pool": "codex"}))
         .collect();
-    json!({"format": 1, "orchestrator_member_id": members.first().and_then(|m| m.get("member_id")).cloned().unwrap_or(json!("lead")),
+    json!({"format": 2, "orchestrator_member_id": members.first().and_then(|m| m.get("member_id")).cloned().unwrap_or(json!("lead")),
         "roles": [{"role_id": "worker"}], "members": members,
-        "concurrency": {"per_provider": {"codex": 1}, "expiry_minutes": 30}})
+        "concurrency": {"pools": {"codex": 1}, "expiry_minutes": 30}})
 }
 
 fn commit_params<S: FixtureStore>(
@@ -1049,8 +1114,10 @@ fn events_scoping<S: FixtureStore>(v: &Vector) -> R {
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::MessageState { driver, .. } => Some(*driver),
-            Event::DeliveryAvailable { .. } | Event::LifecycleAvailable { .. } => None,
+            Event::MessageState { driver, .. } => *driver,
+            Event::DeliveryAvailable { .. }
+            | Event::LifecycleAvailable { .. }
+            | Event::InboxAvailable { .. } => None,
         })
         .collect();
     let scoped = targets.len() == 1 && targets.iter().all(|d| Some(*d) == sender.driver_id());
@@ -1202,23 +1269,15 @@ fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
             Some(ops) => ops.clone(),
             None => vec![case.clone()],
         };
-        let driver = h.by_role("driver")?;
         let mut last = None;
         for op in &ops {
             match op.get("op").and_then(Value::as_str) {
-                Some("grace_period_60000ms_elapsed") => {
-                    if let (Some(id), Some(s)) = (target, ce.str("during_grace_state")) {
-                        check(
-                            &format!("{name}: during grace"),
-                            h.status(&id).map(|x| x.state),
-                            Some(state(s)?),
-                        )?;
-                    }
-                    h.clock.advance_monotonic(60_000);
-                    h.tick()?;
-                }
+                Some("attach") => h.attach()?,
                 Some(other) => return Err(format!("unknown op `{other}`")),
-                None => last = Some(h.call(&driver, text(op, "method")?, field(op, "params")?)),
+                None => {
+                    let driver = h.by_role("driver")?;
+                    last = Some(h.call(&driver, text(op, "method")?, field(op, "params")?));
+                }
             }
         }
         if let Some(c) = ce.str("error_code") {
@@ -1240,7 +1299,6 @@ fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
                 )?;
             }
         }
-        ce.ignore(&["during_grace_state"]);
         ce.finish().map_err(|m| format!("{name}: {m}"))?;
     }
     check("all_cases_match", exp.bool("all_cases_match"), Some(true))?;

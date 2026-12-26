@@ -156,10 +156,34 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             None => return Verdict::Deferred("no shadow adapter for this vector id"),
         },
         // Protocol 0.3 step vectors (SPEC §14.1, §14.2; P3-5 runner extensions).
-        "version" | "authority" | "operator" | "member" | "intent" | "availability" => {
+        // `swarm`: `swarm.create` and created Swarms (SPEC §15.5, §15.12; H1-3).
+        "version" | "authority" | "operator" | "credential" | "member" | "intent"
+        | "availability" | "swarm" => crate::vectors_authority::run::<S>(vector),
+        // Protocol 0.4 policy step vectors (SPEC §15.6, §15.7; H1-1) use the 0.3 step
+        // runner: their methods (`driver.attach`, `capability.check`) need 0.3.
+        "policy" if vector.id.starts_with("policy-v04-") && vector.input.get("steps").is_some() => {
             crate::vectors_authority::run::<S>(vector)
         }
+        "policy" if vector.id.starts_with("policy-v04-") => {
+            match crate::vectors_policy::run::<S>(vector) {
+                Some(r) => r,
+                None => crate::vectors_service::run::<S>(vector).unwrap_or_else(|| {
+                    Err(format!(
+                        "{}: no adapter for this 0.4 policy vector",
+                        vector.id
+                    ))
+                }),
+            }
+        }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
+        // Pull-only sessions (SPEC §15.4, §15.14; H1-4) are step vectors of the 0.3 runner,
+        // recognised by the `authority` of their fixture.
+        "message"
+            if vector.input.get("steps").is_some()
+                && vector.input.pointer("/fixture/authority").is_some() =>
+        {
+            crate::vectors_authority::run::<S>(vector)
+        }
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
             None => return Verdict::Deferred("no service-layer adapter for this vector id"),
@@ -481,7 +505,7 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
                     .ok_or_else(|| "version".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![Version::V0_1],
+        None => swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
     };
     let instance =
         KernelInstanceId::parse(s(&["discovery_file", "kernel_instance_id"]).unwrap_or(DEFAULT_ID))
@@ -573,7 +597,7 @@ fn run_handshake(v: &Vector) -> R {
             }
             // As a `hello.client_nonce`, before authentication.
             let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
-                "versions": ["0.1"], "role": "driver", "capabilities": [], "client_nonce": text}});
+                "versions": ["0.4"], "role": "driver", "capabilities": [], "client_nonce": text}});
             let mut pre = PreAuth::new(ctx.kernel.clone()).ok_or("kernel config")?;
             let step = pre.on_payload(hello.to_string().as_bytes(), &ctx.nonce, &ctx.tokens);
             let PreAuthStep::Close { reply: Some(reply) } = step else {
@@ -598,7 +622,7 @@ fn run_handshake(v: &Vector) -> R {
     let version = ctx_value
         .get("version")
         .and_then(Value::as_str)
-        .unwrap_or("0.1");
+        .unwrap_or("0.4");
     let hello_done = ctx_value
         .get("hello_completed")
         .and_then(Value::as_bool)
@@ -1018,8 +1042,7 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
             "deadline_elapsed" => SimOp::Deadline,
             "authorization_lost" => SimOp::AuthorizationLost,
             "lease_lapsed" | "lease_ttl_elapsed" => SimOp::LeaseLapsed,
-            "kernel_restart_and_grace_elapsed" => SimOp::GraceExpired,
-            "kernel_restart_within_grace" => SimOp::RestartWithinGrace,
+            "kernel_restart" => SimOp::Restart,
             // 39b6938 implements this path as reconcile evidence `refused`.
             "reconcile_failed_per_adr_034151" => SimOp::Reconcile {
                 lease_epoch: epoch,

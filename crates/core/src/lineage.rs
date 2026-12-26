@@ -9,10 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::authority::{AuthMethod, Placement};
+use crate::asked::AskedBy;
+use crate::authority::{AuthMethod, PlacementOrigin, PlacementRecord};
 use crate::authz::{Entry, Membership};
+
+use crate::ext_paseo::switch::Placement;
 use crate::ids::{
-    IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+    BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
+    SessionId, SwarmId,
 };
 use crate::operator::GrantId;
 use crate::policy::{Grant, Policy};
@@ -52,7 +56,7 @@ pub const MAX_INTENTS_PER_SWARM: usize = 1024;
 /// non-terminal state) at which every spawn, approval and counted issuance answers
 /// `busy` (Lead rulings #1510, #1516). Terminations, binds, reports, resolutions, the
 /// drain and a switch to `kernel` stay unrefusable. The bounds this gate gives are
-/// derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::handback`.
+/// derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::ext_paseo::handback`.
 pub const EXEMPT_INTENT_GATE: usize = 512;
 
 /// Whether the open cap-exempt intents among `intents` reached [`EXEMPT_INTENT_GATE`].
@@ -133,12 +137,14 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// Why a spawn is outside `spawn_policy` (§14.5), in wire order.
+    /// Why a spawn is outside `spawn_policy` (§14.5), in wire order. `Pool`: the
+    /// child's pool is not in `allowed_pools`, or it has none.
+    /// These words are also stored and part of `proposal_digest`: there they stay.
     SpawnReason {
         Disabled => "disabled",
         Count => "count",
         Depth => "depth",
-        Provider => "provider",
+        Pool => "pool",
         Rate => "rate",
     }
 );
@@ -199,7 +205,8 @@ wire_enum!(
 
 wire_enum!(
     /// `settlement_reason` (§14.13): recorded when the kernel settles deliveries or
-    /// intents.
+    /// intents. 0.4 adds `abandoned` (a gated `abandon`, §15.8) and `owner_changed`
+    /// (a stranded delivery, §15.9).
     SettlementReason {
         MemberTerminated => "member_terminated",
         SwitchAbandoned => "switch_abandoned",
@@ -208,6 +215,8 @@ wire_enum!(
         Expired => "expired",
         NeverBound => "never_bound",
         DependencyFailed => "dependency_failed",
+        Abandoned => "abandoned",
+        OwnerChanged => "owner_changed",
     }
 );
 
@@ -230,6 +239,15 @@ impl IntentState {
 }
 
 impl IntentKind {
+    /// Work that only the migration extension gives (SPEC §15.12). The rules of the kernel
+    /// ask this and never name one of these kinds.
+    pub const fn is_extension(self) -> bool {
+        matches!(
+            self,
+            IntentKind::Rebind | IntentKind::Publish | IntentKind::Workspace
+        )
+    }
+
     /// Kinds that complete only through the `session.bind` naming them (§14.3).
     pub const fn completes_by_bind(self) -> bool {
         matches!(
@@ -283,7 +301,8 @@ pub struct LineageMember {
     pub member_id: MemberId,
     pub generation: u64,
     pub parent: MemberId,
-    pub provider: ProviderId,
+    /// Absent is uncapped (SPEC §15.6).
+    pub pool: Option<PoolId>,
     /// Canonical JSON array of the wire grants (policy grant format). `None` means
     /// the default rules (a member imported from a Role without `grants`); spawned
     /// members always carry an explicit list.
@@ -328,7 +347,10 @@ pub struct Proposal {
     pub swarm: SwarmId,
     pub parent: MemberId,
     pub member_id: MemberId,
-    pub provider: ProviderId,
+    /// Absent is uncapped (SPEC §15.6).
+    pub pool: Option<PoolId>,
+    /// The kind that its `create` gets (SPEC §15.8).
+    pub binding_kind: BindingKind,
     pub grants_json: Vec<u8>,
     pub depth: u32,
     pub request_digest: [u8; 32],
@@ -343,6 +365,9 @@ pub struct Proposal {
     pub decided_by: Option<OperatorId>,
     pub decision_auth: Option<AuthMethod>,
     pub decision_grant: Option<GrantId>,
+    /// The drivers that asked for it, or for any member above it at that time. Of a pending one
+    /// that is written, the store adds those above. Not a part of the request, so no digest has it.
+    pub asked_by: AskedBy,
 }
 
 impl Proposal {
@@ -350,14 +375,15 @@ impl Proposal {
     pub fn same_request(
         &self,
         parent: &MemberId,
-        provider: &ProviderId,
+        (pool, binding_kind): (Option<&PoolId>, &BindingKind),
         grants_json: &[u8],
         request_digest: &[u8; 32],
         launch: &LaunchDigests,
         replay_key: &ReplayKey,
     ) -> bool {
         &self.parent == parent
-            && &self.provider == provider
+            && self.pool.as_ref() == pool
+            && &self.binding_kind == binding_kind
             && self.grants_json == grants_json
             && &self.request_digest == request_digest
             && &self.launch == launch
@@ -370,6 +396,9 @@ impl Proposal {
 pub struct IntentLease {
     pub driver_epoch: u64,
     pub idempotent: bool,
+    /// The leasing principal and its `attach_epoch` (SPEC §15.4, §15.8).
+    pub principal: DriverId,
+    pub attach_epoch: u64,
 }
 
 /// A lifecycle intent (§14.7).
@@ -387,15 +416,23 @@ pub struct Intent {
     /// `archive`/`cleanup`: the native handle, canonical JSON of the driver binding.
     pub binding: Option<Vec<u8>>,
     pub launch: Option<LaunchDigests>,
-    pub placement: Option<Placement>,
-    pub project_ref: Option<String>,
-    pub publication_digest: Option<[u8; 32]>,
+    /// The Swarm's placement at issue (SPEC §15.8). `None` also for one from a ledger
+    /// that did not keep it.
+    pub placement: Option<PlacementRecord>,
+    /// The part of the extension, empty for work of the kernel.
+    pub ext: crate::ext_paseo::plan::IntentPart,
     pub depends_on: Vec<IntentId>,
     pub replay_key: ReplayKey,
     pub state: IntentState,
     pub lease_epoch: u64,
     pub outcome_unknown: bool,
     pub lease: Option<IntentLease>,
+    /// The kind it may be leased to (SPEC §15.8).
+    pub binding_kind: BindingKind,
+    /// The effect domain while it may have run (SPEC §15.8). An intent that may have
+    /// run without a recorded pin (issued before store version 14) is pinned to an
+    /// unknown domain: nothing but `abandon` or expiry ends it.
+    pub pin: Option<crate::binding::EffectDomain>,
     pub issued_at: WallMs,
     pub expires_at: WallMs,
     pub settled_at: Option<WallMs>,
@@ -404,7 +441,33 @@ pub struct Intent {
     pub exempt: bool,
 }
 
+fn is_extension_work(kind: IntentKind, origin: IntentOrigin) -> bool {
+    kind.is_extension() || origin == IntentOrigin::Placement
+}
+
+/// The origin of the `cleanup` for work with this kind and origin: `wanted`, but what follows
+/// from the extension's work carries its mark.
+pub fn cleanup_origin(
+    kind: IntentKind,
+    origin: IntentOrigin,
+    wanted: IntentOrigin,
+) -> IntentOrigin {
+    if is_extension_work(kind, origin) {
+        IntentOrigin::Placement
+    } else {
+        wanted
+    }
+}
+
 impl Intent {
+    /// Whether this is work of the extension, which only a connection with the
+    /// `ext.paseo` echo sees and leases (SPEC §15.12). The one place that decides it. The
+    /// kind alone does not tell: the `cleanup` of a `rebind` has a kind of the kernel. Its
+    /// origin `placement` marks it, which only the extension's work has.
+    pub fn is_extension(&self) -> bool {
+        is_extension_work(self.kind, self.origin)
+    }
+
     pub fn is_open(&self) -> bool {
         !self.state.is_terminal()
     }
@@ -440,7 +503,7 @@ pub struct SpawnPolicy {
     pub auto_approve: bool,
     pub max_generated_members: u32,
     pub max_depth: u32,
-    pub allowed_providers: BTreeSet<ProviderId>,
+    pub allowed_pools: BTreeSet<PoolId>,
     pub rate: Option<SpawnRate>,
     pub out_of_policy: OutOfPolicy,
 }
@@ -452,7 +515,7 @@ impl Default for SpawnPolicy {
             auto_approve: false,
             max_generated_members: 6,
             max_depth: 2,
-            allowed_providers: BTreeSet::new(),
+            allowed_pools: BTreeSet::new(),
             rate: None,
             out_of_policy: OutOfPolicy::Refuse,
         }
@@ -463,9 +526,11 @@ impl SpawnPolicy {
     /// Every reason a spawn is outside the policy (`spawnPolicyReasons` in the
     /// plugin), in the order of [`SpawnReason::ALL`]. Empty: automatic admission.
     /// [`Self::out_of_policy`] decides what a reason leads to.
+    /// `pool` is the child's pool; `None` (format 2 lets a spawn omit it, SPEC §15.6)
+    /// is never in `allowed_pools`, so an omitted pool cannot sidestep the allowlist.
     pub fn reasons(
         &self,
-        provider: &ProviderId,
+        pool: Option<&PoolId>,
         depth: u32,
         non_terminated: usize,
         recent_spawns: usize,
@@ -480,8 +545,8 @@ impl SpawnPolicy {
         if depth > self.max_depth {
             out.push(SpawnReason::Depth);
         }
-        if !self.allowed_providers.contains(provider) {
-            out.push(SpawnReason::Provider);
+        if !pool.is_some_and(|p| self.allowed_pools.contains(p)) {
+            out.push(SpawnReason::Pool);
         }
         if let Some(rate) = self.rate
             && recent_spawns >= usize::try_from(rate.max_spawns).unwrap_or(usize::MAX)
@@ -562,13 +627,24 @@ impl<'a> Effective<'a> {
     /// The non-terminated lineage descendants of `root` (excluded), deepest first,
     /// ties by member ID.
     pub fn descendants(&self, root: &MemberId) -> Vec<MemberId> {
+        self.descendants_not_through(root, |_| false)
+    }
+
+    /// As [`Self::descendants`], without the members for which `kept` holds and
+    /// without the ones reached only through them (§14.8: a member that the new policy
+    /// adopts stays, and so does everything below it).
+    pub fn descendants_not_through(
+        &self,
+        root: &MemberId,
+        kept: impl Fn(&MemberId) -> bool,
+    ) -> Vec<MemberId> {
         let mut found: Vec<(u32, MemberId)> = Vec::new();
         let mut frontier = vec![root.clone()];
         let mut seen = BTreeSet::new();
         seen.insert(root.clone());
         while let Some(current) = frontier.pop() {
             for (id, e) in &self.lineage {
-                if e.parent == current && seen.insert(id.clone()) {
+                if e.parent == current && !kept(id) && seen.insert(id.clone()) {
                     found.push((e.depth, id.clone()));
                     frontier.push(id.clone());
                 }
@@ -591,8 +667,8 @@ impl<'a> Effective<'a> {
 }
 
 impl Membership for Effective<'_> {
-    fn orchestrator(&self) -> &MemberId {
-        self.policy.orchestrator()
+    fn is_contact(&self, id: &MemberId) -> bool {
+        self.policy.contact_members().contains(id)
     }
 
     fn entry(&self, id: &MemberId) -> Option<Entry<'_>> {
@@ -626,23 +702,26 @@ pub struct IntentUpsert {
     pub expected: Option<(IntentState, u64)>,
 }
 
-/// The approved launch of a member generation (§14.8 `member.reset`): the digests of
-/// its last completed `create` or `reset`. Configured members use generation 0.
+/// The approved launch of a member generation (§14.8 `member.reset`, §15.8): the
+/// digests and the `binding_kind` of its last completed `create` or `reset`.
+/// Configured members use generation 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedLaunch {
     pub swarm: SwarmId,
     pub member_id: MemberId,
     pub generation: u64,
     pub launch: LaunchDigests,
+    pub binding_kind: BindingKind,
 }
 
 /// A placement change inside a lifecycle transaction (§14.7 `workspace` done,
-/// §14.8 `placement.change`): the stored `placement_revision` must equal `expected`;
+/// §14.8 `paseo.placement.change`): the stored `placement_revision` must equal `expected`;
 /// it becomes `expected + 1` with `placement`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacementWrite {
     pub expected: u64,
     pub placement: Placement,
+    pub by: PlacementOrigin,
 }
 
 /// One lifecycle transaction (§14.4–§14.7). Everything commits together or not at
@@ -651,20 +730,47 @@ pub struct PlacementWrite {
 pub struct LifecycleWrite {
     pub swarm: SwarmId,
     pub at: WallMs,
+    /// `swarm.create`: the Swarm this write makes, applied before everything else
+    /// (SPEC §15.5); `swarm` names it and `expected_lineage_revision` is 0.
+    pub create: Option<Box<crate::traits::NewSwarm>>,
     pub expected_lineage_revision: u64,
     /// The new revision: `expected + 1` when lineage state changes, else unchanged.
     pub lineage_revision: u64,
     /// Upserts keyed by (`member_id`, `generation`).
     pub lineage: Vec<LineageMember>,
+    /// Who asked for each member that `lineage` admits. The store adds those of its parent.
+    pub asked: BTreeMap<MemberId, AskedBy>,
+    /// Members of the policy that get a new agent here with a launch of the operator
+    /// ([`crate::asked::Used::restored`]).
+    pub restored: BTreeSet<MemberId>,
     /// Upserts keyed by `proposal_id`.
     pub proposals: Vec<Proposal>,
     pub spawn_history: Vec<SpawnHistoryRow>,
     pub intents: Vec<IntentUpsert>,
     /// Delivery settlements, with the compare-and-set rules of `apply`.
     pub deliveries: Vec<crate::traits::TransitionWrite>,
-    /// A `session.bind` completing an intent: the epoch must be the member's current
+    /// A `session.bind` completing an intent: the epoch must be the member's latest
     /// epoch + 1 (1 if none).
     pub session: Option<crate::traits::SessionRecord>,
+    /// The agent of `session` is the one of the session that it replaces (`rebind`), so it
+    /// stays suspended when that one is, with the same number. The store reads that in the
+    /// transaction: a rotation can come between this plan and its commit.
+    pub same_agent: bool,
+    /// The first credential of `session` (`session.open`, SPEC §15.4), stored right
+    /// after it under the rules of `CredentialStore::issue_credential`. Its own
+    /// `operation` is unused: the write has one.
+    pub credential: Option<Box<crate::credential::NewCredential>>,
+    /// Sessions that end without a new bind (SPEC §15.4), each a compare-and-set:
+    /// the named session is its member's latest and has not ended. Applied before
+    /// `session`.
+    pub ended_sessions: Vec<SessionEnd>,
+    /// Sessions that end although their rows cannot be read (SPEC §15.4 "Damaged
+    /// records"), each as the store returned it: it must still be unreadable and open.
+    /// The store writes their audit events.
+    pub damaged_ends: Vec<DamagedEnd>,
+    /// Members whose `active` generation an operator ends here. They have no session after the
+    /// write, whether or not one of theirs was found (SPEC §15.9).
+    pub sessionless: Vec<MemberId>,
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
     /// Keep the committer of the current revision for `policy`. Stop All runs with the
@@ -676,21 +782,72 @@ pub struct LifecycleWrite {
     pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
+    /// The Swarm's records are damaged, so nothing could be planned from them (Lead
+    /// #380). Only `ended_sessions` and `audit` apply, without the lineage
+    /// compare-and-set, and only [`PrincipalStore::revoke_principal`] accepts it.
+    ///
+    /// [`PrincipalStore::revoke_principal`]: crate::traits::PrincipalStore::revoke_principal
+    pub sessions_only: bool,
+}
+
+/// The audit event of a revocation that ended `sessions` sessions of a Swarm and could
+/// settle nothing else there (SPEC §15.4 "Damaged records").
+pub fn lifecycle_unsettled(sessions: usize) -> crate::traits::AuditEvent {
+    crate::traits::AuditEvent {
+        kind: "revocation.lifecycle_unsettled",
+        detail: format!("sessions {sessions}"),
+    }
 }
 
 impl LifecycleWrite {
+    /// Whether this write ends sessions or members, or belongs to a request that found
+    /// nothing left to end, and gives nobody anything. Damage of others does not stop it
+    /// (SPEC §15.11).
+    pub fn only_removes_power(&self) -> bool {
+        let ends =
+            self.operation.is_some() || !self.ended_sessions.is_empty() || !self.lineage.is_empty();
+        ends && self.create.is_none()
+            && self.session.is_none()
+            && self.credential.is_none()
+            && self.launch.is_none()
+            && self.placement.is_none()
+            // Only Stop All writes a policy that gives nobody anything.
+            && (self.policy.is_none() || self.keep_policy_committer)
+            && self.spawn_history.is_empty()
+            && self
+                .lineage
+                .iter()
+                .all(|m| m.state == LineageState::Terminated)
+            && self
+                .proposals
+                .iter()
+                .all(|p| !matches!(p.state, ProposalState::Pending | ProposalState::Approved))
+            && self.intents.iter().all(|i| {
+                !i.intent.is_open()
+                    || matches!(i.intent.kind, IntentKind::Archive | IntentKind::Cleanup)
+            })
+    }
+
     pub fn new(swarm: SwarmId, at: WallMs, lineage_revision: u64) -> Self {
         Self {
             swarm,
             at,
+            create: None,
             expected_lineage_revision: lineage_revision,
             lineage_revision,
             lineage: Vec::new(),
+            asked: BTreeMap::new(),
+            restored: BTreeSet::new(),
             proposals: Vec::new(),
             spawn_history: Vec::new(),
             intents: Vec::new(),
             deliveries: Vec::new(),
             session: None,
+            same_agent: false,
+            credential: None,
+            ended_sessions: Vec::new(),
+            damaged_ends: Vec::new(),
+            sessionless: Vec::new(),
             policy: None,
             keep_policy_committer: false,
             launch: None,
@@ -698,7 +855,22 @@ impl LifecycleWrite {
             availability: Vec::new(),
             audit: Vec::new(),
             operation: None,
+            sessions_only: false,
         }
+    }
+
+    /// What is left of this write in a Swarm whose damaged records stop the rest
+    /// (Lead #380, #399): the session ends with their audit events, and one more event
+    /// that says so.
+    pub fn sessions_alone(&self) -> Self {
+        let mut bare = Self::new(self.swarm, self.at, 0);
+        bare.sessions_only = true;
+        bare.ended_sessions.clone_from(&self.ended_sessions);
+        let ended = self.audit.iter().filter(|e| e.kind == "session.ended");
+        bare.audit = ended.cloned().collect();
+        bare.audit
+            .push(lifecycle_unsettled(self.ended_sessions.len()));
+        bare
     }
 
     /// Raises `lineage_revision` once (idempotent within one write).
@@ -719,6 +891,8 @@ impl LifecycleWrite {
             && self.intents.is_empty()
             && self.deliveries.is_empty()
             && self.session.is_none()
+            && self.ended_sessions.is_empty()
+            && self.damaged_ends.is_empty()
             && self.policy.is_none()
             && self.launch.is_none()
             && self.placement.is_none()
@@ -727,11 +901,30 @@ impl LifecycleWrite {
     }
 }
 
+/// One session with an unreadable row ending in a [`LifecycleWrite`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedEnd {
+    pub session: crate::traits::DamagedSession,
+    pub reason: crate::binding::SessionEndReason,
+}
+
+/// One session ending in a [`LifecycleWrite`] (SPEC §15.4 "A session ends").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub session_id: crate::ids::SessionId,
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    pub epoch: crate::ids::Epoch,
+    pub reason: crate::binding::SessionEndReason,
+}
+
 /// The `intent.list` filter of [`LifecycleStore::intents_page`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntentFilter {
     pub state: Option<IntentState>,
     pub member: Option<MemberId>,
+    /// Leaves out the intents of the migration extension (SPEC §15.12).
+    pub kernel_only: bool,
     /// Only intents with a lower sequence number (the page cursor).
     pub before: Option<u64>,
 }
@@ -749,12 +942,37 @@ pub trait LifecycleStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
+    /// Whether `swarm` has ever had `member`, as a policy member or a generated one. Every
+    /// write of a policy or a lineage row records it, and nothing deletes the record.
+    fn used_id(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<crate::traits::UsedId, crate::traits::StoreError>;
+    /// Whether a start would accept what waits in `swarm`: its unsettled rows, by the checks
+    /// of the start itself. It marks nothing. A store without unreadable rows has none.
+    fn open_rows(
+        &self,
+        _swarm: &SwarmId,
+    ) -> Result<crate::traits::OpenRows, crate::traits::StoreError> {
+        Ok(crate::traits::OpenRows::Sound)
+    }
     /// The latest generation of `member`, terminated or not.
     fn latest_lineage(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<LineageMember>, crate::traits::StoreError>;
+    /// The current sessions of the Swarm whose owner is revoked, or whose own generation, the
+    /// last one that was activated at their epoch or before, was terminated, other than by a
+    /// switch or before one. An end leaves one only when it could not read the row, so there
+    /// are none in a sound ledger. Only the start of a kernel may call it (SPEC §15.11 "After
+    /// the repair"): it is an exception to the no-whole-Swarm-session-read rule (P3-10b3,
+    /// Lead #1546; approved in Lead #784). It reads the table, so that no index can hide one.
+    fn sessions_left_over(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<crate::traits::SessionRecord>, crate::traits::StoreError>;
     /// The lineage records of exactly these (member, generation) pairs that exist.
     fn lineage_generations(
         &self,
@@ -766,6 +984,9 @@ pub trait LifecycleStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    /// Every pending proposal of every Swarm, for the check of a start; a row that does not
+    /// decode is recorded as damage and passed over (SPEC §15.11). It reads no index.
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, crate::traits::StoreError>;
     /// At most `limit` proposals of the Swarm, newest first (`created_at`, then
     /// proposal ID text, both descending), strictly after `before` in that order
     /// when given, filtered by state when given (`member.proposals`).
@@ -810,7 +1031,7 @@ pub trait LifecycleStore {
         swarm: &SwarmId,
         member: &MemberId,
         generation: u64,
-    ) -> Result<Option<LaunchDigests>, crate::traits::StoreError>;
+    ) -> Result<Option<ApprovedLaunch>, crate::traits::StoreError>;
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), crate::traits::StoreError>;
     /// Removes, in one bounded pass of at most `max` rows, terminated lineage
     /// records and decided proposals older than `before`, settled intents older
@@ -828,7 +1049,7 @@ pub trait LifecycleStore {
 mod tests {
     use super::*;
 
-    fn provider(s: &str) -> ProviderId {
+    fn pool(s: &str) -> PoolId {
         s.parse().unwrap()
     }
 
@@ -837,8 +1058,8 @@ mod tests {
         let p = SpawnPolicy::default();
         assert_eq!(p.out_of_policy, OutOfPolicy::Refuse);
         assert_eq!(
-            p.reasons(&provider("claude"), 1, 0, 0),
-            vec![SpawnReason::Disabled, SpawnReason::Provider]
+            p.reasons(Some(&pool("claude")), 1, 0, 0),
+            vec![SpawnReason::Disabled, SpawnReason::Pool]
         );
     }
 
@@ -848,20 +1069,20 @@ mod tests {
             auto_approve: true,
             max_generated_members: 2,
             max_depth: 1,
-            allowed_providers: [provider("codex")].into_iter().collect(),
+            allowed_pools: [pool("codex")].into_iter().collect(),
             rate: Some(SpawnRate {
                 window_minutes: 10,
                 max_spawns: 1,
             }),
             out_of_policy: OutOfPolicy::Refuse,
         };
-        assert!(p.reasons(&provider("codex"), 1, 1, 0).is_empty());
+        assert!(p.reasons(Some(&pool("codex")), 1, 1, 0).is_empty());
         assert_eq!(
-            p.reasons(&provider("claude"), 2, 2, 1),
+            p.reasons(Some(&pool("claude")), 2, 2, 1),
             vec![
                 SpawnReason::Count,
                 SpawnReason::Depth,
-                SpawnReason::Provider,
+                SpawnReason::Pool,
                 SpawnReason::Rate
             ]
         );
@@ -870,9 +1091,32 @@ mod tests {
             max_spawns: 0,
         });
         assert_eq!(
-            p.reasons(&provider("codex"), 1, 0, 0),
+            p.reasons(Some(&pool("codex")), 1, 0, 0),
             vec![SpawnReason::Rate]
         );
+    }
+
+    /// SPEC §15.6: a spawn that omits its pool never sidesteps `allowed_pools`, and
+    /// an empty allowlist refuses every pool.
+    #[test]
+    fn an_omitted_pool_is_never_allowed() {
+        let mut p = SpawnPolicy {
+            auto_approve: true,
+            allowed_pools: [pool("p1")].into(),
+            ..SpawnPolicy::default()
+        };
+        assert!(p.reasons(Some(&pool("p1")), 1, 0, 0).is_empty());
+        assert_eq!(
+            p.reasons(Some(&pool("p2")), 1, 0, 0),
+            vec![SpawnReason::Pool]
+        );
+        assert_eq!(p.reasons(None, 1, 0, 0), vec![SpawnReason::Pool]);
+        p.allowed_pools.clear();
+        assert_eq!(
+            p.reasons(Some(&pool("p1")), 1, 0, 0),
+            vec![SpawnReason::Pool]
+        );
+        assert_eq!(p.reasons(None, 1, 0, 0), vec![SpawnReason::Pool]);
     }
 
     #[test]

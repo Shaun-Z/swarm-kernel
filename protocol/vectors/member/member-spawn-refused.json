@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,21 +41,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -114,7 +120,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -130,7 +138,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -166,7 +175,7 @@
                 "reason": "spawn_refused",
                 "reasons": [
                   "disabled",
-                  "provider"
+                  "pool"
                 ]
               }
             },
@@ -196,8 +205,11 @@
             }
           },
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -208,6 +220,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -225,21 +240,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "bob",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -249,7 +264,7 @@
               "auto_approve": false,
               "max_generated_members": 0,
               "max_depth": 2,
-              "allowed_providers": []
+              "allowed_pools": []
             }
           }
         },
@@ -262,7 +277,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -278,7 +295,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -315,7 +333,7 @@
                 "reasons": [
                   "disabled",
                   "count",
-                  "provider"
+                  "pool"
                 ]
               }
             },
@@ -345,8 +363,11 @@
             }
           },
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -357,6 +378,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -374,21 +398,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "bob",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -398,7 +422,7 @@
               "auto_approve": false,
               "max_generated_members": 0,
               "max_depth": 2,
-              "allowed_providers": [],
+              "allowed_pools": [],
               "out_of_policy": "propose"
             }
           }
@@ -412,7 +436,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -428,7 +454,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -460,8 +487,11 @@
             }
           },
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -472,6 +502,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -489,21 +522,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "bob",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -513,7 +546,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": []
+              "allowed_pools": []
             }
           }
         },
@@ -526,7 +559,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -542,7 +577,8 @@
                 "epoch": 1
               },
               "member_id": "kid2",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid2",
               "operation_id": "op-kid2",

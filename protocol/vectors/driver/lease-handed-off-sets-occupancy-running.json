@@ -5,8 +5,9 @@
   "description": "SPEC e2f9a6e §7.1 — a handed_off report sets the recipient session's occupancy to running until the driver's next occupancy report for that session. Bob and dave are idle codex recipients at cap 1; bob's lease is reported handed_off, dave stays blocked while bob is running, and only bob's idle report frees the slot. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,26 +27,26 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "dave",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 1
           },

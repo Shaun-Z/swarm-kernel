@@ -38,6 +38,22 @@
     }
   ],
   "$defs": {
+    "reason_v0_4_added": {
+      "x-since": "0.4",
+      "description": "Reasons added in 0.4 (SPEC §15.11). error_v0_4 = error_v0_3 with not_kernel_primary renamed not_kernel_authority, plus these.",
+      "enum": [
+        "ceiling_exceeds",
+        "binding_kind_undeclared",
+        "not_kernel_authority",
+        "not_extension_swarm",
+        "swarm_exists",
+        "open_deliveries",
+        "binding_in_use",
+        "credential_limit",
+        "kind_change_gated",
+        "owner_changed"
+      ]
+    },
     "error_v0_3": {
       "x-since": "0.3",
       "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below, and spawn_refused also its reasons; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
@@ -103,7 +119,7 @@
         "reason": { "const": "spawn_refused" },
         "reasons": {
           "type": "array",
-          "items": { "enum": ["disabled", "count", "depth", "provider", "rate"] },
+          "items": { "enum": ["disabled", "count", "depth", "pool", "rate"] },
           "minItems": 1,
           "maxItems": 5,
           "uniqueItems": true

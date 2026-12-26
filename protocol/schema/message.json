@@ -3,6 +3,248 @@
   "$id": "urn:swarm-kernel:0.1:message",
   "title": "Swarm Kernel Protocol 0.1 — message admission and reads (SPEC §7; ADR 034151 §1, §7)",
   "$defs": {
+    "message_record_v0_4": {
+      "x-since": "0.4",
+      "description": "message_record plus sender_auth and, for session senders, credential_id; delivery state may be consumed (SPEC §15.3, §15.9).",
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "from_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "to_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "thread_title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        },
+        "reply_to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "summary": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/summary"
+        },
+        "tag": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/tag"
+        },
+        "body": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/body"
+        },
+        "admitted_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "delivery": {
+          "type": "object",
+          "properties": {
+            "delivery_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+            },
+            "state": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state_v0_4"
+            },
+            "outcome_unknown": {
+              "type": "boolean"
+            },
+            "expires_at_ms": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "stranded": {
+              "description": "Present when the delivery is stranded (SPEC §15.9).",
+              "const": true
+            }
+          },
+          "required": [
+            "delivery_id",
+            "state",
+            "outcome_unknown",
+            "expires_at_ms"
+          ],
+          "additionalProperties": false
+        },
+        "sender_auth": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/sender_auth"
+        },
+        "credential_id": {
+          "description": "Present when sender_auth is session.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/credential_id"
+        }
+      },
+      "required": [
+        "message_id",
+        "from_member_id",
+        "to_member_id",
+        "thread_id",
+        "summary",
+        "body",
+        "admitted_at_ms",
+        "delivery",
+        "sender_auth"
+      ],
+      "additionalProperties": false
+    },
+    "message.send.params_session": {
+      "x-since": "0.4",
+      "description": "message.send from a session principal: no swarm_id and no from; both come from the credential (SPEC §15.3).",
+      "type": "object",
+      "properties": {
+        "to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "thread_title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        },
+        "reply_to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "summary": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/summary"
+        },
+        "tag": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/tag"
+        },
+        "body": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/body"
+        },
+        "idempotency_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        }
+      },
+      "required": [
+        "to",
+        "thread_id",
+        "summary",
+        "body",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "message.inbox.params": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "message.inbox.result": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "$ref": "#/$defs/message_record_v0_4"
+              },
+              "delivery_state": {
+                "enum": [
+                  "queued",
+                  "dispatching",
+                  "handed_off",
+                  "uncertain"
+                ]
+              },
+              "expires_at_ms": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              }
+            },
+            "required": [
+              "message",
+              "delivery_state",
+              "expires_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "as_of": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of_core"
+        }
+      },
+      "required": [
+        "items",
+        "as_of"
+      ],
+      "additionalProperties": false
+    },
+    "message.ack.params": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "message_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+          },
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "message_ids"
+      ],
+      "additionalProperties": false
+    },
+    "message.ack.result": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "message_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+              },
+              "result": {
+                "enum": [
+                  "consumed",
+                  "already_consumed",
+                  "closed",
+                  "not_found"
+                ]
+              }
+            },
+            "required": [
+              "message_id",
+              "result"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "additionalProperties": false
+    },
     "message.send.params": {
       "type": "object",
       "properties": {
@@ -89,6 +331,43 @@
       },
       "required": ["messages"],
       "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "message.send": {
+      "since": "0.1",
+      "roles": [
+        "driver",
+        "session"
+      ]
+    },
+    "message.get": {
+      "since": "0.1",
+      "roles": [
+        "operator",
+        "driver",
+        "session"
+      ]
+    },
+    "message.list": {
+      "since": "0.1",
+      "roles": [
+        "operator",
+        "driver",
+        "session"
+      ]
+    },
+    "message.inbox": {
+      "since": "0.4",
+      "roles": [
+        "session"
+      ]
+    },
+    "message.ack": {
+      "since": "0.4",
+      "roles": [
+        "session"
+      ]
     }
   }
 }

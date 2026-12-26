@@ -3,6 +3,20 @@
   "$id": "urn:swarm-kernel:0.1:events",
   "title": "Swarm Kernel Protocol 0.1 — events, kernel to client only (SPEC §9)",
   "$defs": {
+    "inbox.available.params": {
+      "x-since": "0.4",
+      "description": "Hint to session connections of the recipient member; at most one per connection per 100 ms (SPEC §15.9).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
     "delivery.available.params": {
       "description": "A hint that driver.lease has work. Carries no message data.",
       "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
@@ -11,6 +25,20 @@
       "x-since": "0.3",
       "description": "A hint that driver.intents has work (SPEC §14.7). Carries no data; at most one per driver per 100 ms.",
       "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
+    },
+    "message.state.params_v0_4": {
+      "x-since": "0.4",
+      "description": "message.state.params; the state may be consumed, and stranded is present when the delivery is stranded (SPEC §15.9).",
+      "type": "object",
+      "properties": {
+        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
+        "state": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state_v0_4" },
+        "outcome_unknown": { "type": "boolean" },
+        "stranded": { "const": true }
+      },
+      "required": ["message_id", "delivery_id", "state", "outcome_unknown"],
+      "additionalProperties": false
     },
     "message.state.params": {
       "type": "object",

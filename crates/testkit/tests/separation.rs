@@ -50,7 +50,7 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -58,18 +58,18 @@ mod tests {
                     {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "carol", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "carol", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM],
                     "capabilities": ["ack", "lifecycle"]}
             },
@@ -97,7 +97,7 @@ mod tests {
 
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
-            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
                 "operation_id": "op-attach"}})
     }
 
@@ -121,7 +121,7 @@ mod tests {
             name,
             "member.spawn",
             json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": member, "provider": "codex",
+                "member_id": member, "binding_kind": "paseo", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
                 "replay_key": format!("rk-{name}"), "operation_id": format!("op-{name}")}),
@@ -190,7 +190,7 @@ mod tests {
                 send("to_ghost", LEAD, 1, "ghost"),
                 terminate("target_ghost", LEAD, "ghost"),
                 driver("bind_ghost", "session.bind", json!({"swarm_id": SWARM,
-                    "member_id": "ghost", "binding": {"kind": "paseo", "agent_id": "agent-g"},
+                    "member_id": "ghost", "binding": {"kind": "paseo", "handle": "agent-g"},
                     "operation_id": "op-bind-ghost",
                     "intent_id": "int_1123456789ABCDEFGHJKMNPQRS"})),
                 send("from_ghost", GHOST, 1, "bob"),
@@ -296,7 +296,7 @@ mod tests {
     }
 
     /// No contrary Observer facts can enter for a `kernel` Swarm (§14.12, Lead
-    /// ruling #1661): `shadow.window.open`, `shadow.submit` and `shadow.gap` get
+    /// ruling #1661): `paseo.shadow.window.open`, `paseo.shadow.submit` and `paseo.shadow.gap` get
     /// `conflict` / `not_native` in a 0.3 session and `forbidden` without data in a
     /// lower one (§14.1), even for a window left open (a state the switch commit
     /// never leaves: it closes the window; reached here by rewriting the record).
@@ -307,11 +307,11 @@ mod tests {
         f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
             "mode_revision": 2}});
         f["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
-            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let window = json!({"window_id": "open.window_id"});
-        let submit = |name: &str, version: &str| {
-            json!({"name": name, "version": version, "caller": "observer",
-                "method": "shadow.submit", "params": {"use_results": window,
+        let submit = |name: &str| {
+            json!({"name": name, "caller": "observer",
+                "method": "paseo.shadow.submit", "params": {"use_results": window,
                 "observations": [{"observation_id": format!("obs-{name}"),
                     "observed_at": NOW, "capture": {"run_id": "run-1", "ordinal": 1},
                     "kind": "stage", "attempt_id": "attempt-1", "operation": "direct_send",
@@ -325,14 +325,14 @@ mod tests {
                         "recipient_binding": "matched", "recipient_occupancy": "idle",
                         "recipient_reserved": false}}]}})
         };
-        let gap = |name: &str, version: &str| {
-            json!({"name": name, "version": version, "caller": "observer",
-                "method": "shadow.gap", "params": {"use_results": window,
+        let gap = |name: &str| {
+            json!({"name": name, "caller": "observer",
+                "method": "paseo.shadow.gap", "params": {"use_results": window,
                 "gap_id": format!("gap-{name}"), "reason": "other", "count": 1,
                 "from": NOW - 1_000, "to": NOW}})
         };
         let open = |name: &str| {
-            json!({"name": name, "caller": "operator", "method": "shadow.window.open",
+            json!({"name": name, "caller": "operator", "method": "paseo.shadow.window.open",
                 "params": {"swarm_id": SWARM, "observer": OBS, "operation_id": format!("w-{name}"),
                     "policy_revision": 1, "control_revision": 0, "mode_revision": 2,
                     "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -343,21 +343,17 @@ mod tests {
                 open("open"),
                 {"name": "flip", "seed_authority": {SWARM: {"authority": "kernel",
                     "native_mode": "off", "mode_revision": 3}}},
-                submit("submit_03", "0.3"),
-                submit("submit_02", "0.2"),
-                gap("gap_03", "0.3"),
-                gap("gap_02", "0.2"),
+                submit("submit"),
+                gap("gap"),
                 open("reopen"),
-                {"name": "close", "caller": "operator", "method": "shadow.window.close",
+                {"name": "close", "caller": "operator", "method": "paseo.shadow.window.close",
                     "params": {"use_results": window, "operation_id": "w-close",
                     "reason": "switched"}}
             ]}),
             json!({"step_expectations": [
                 {"name": "open", "result_has": ["window_id"]},
-                refused("submit_03", "conflict", "not_native"),
-                {"name": "submit_02", "error_code": "forbidden", "error_data_absent": true},
-                refused("gap_03", "conflict", "not_native"),
-                {"name": "gap_02", "error_code": "forbidden", "error_data_absent": true},
+                refused("submit", "conflict", "not_native"),
+                refused("gap", "conflict", "not_native"),
                 refused("reopen", "conflict", "not_native"),
                 {"name": "close", "result_has": ["closed_at"]}
             ]}),

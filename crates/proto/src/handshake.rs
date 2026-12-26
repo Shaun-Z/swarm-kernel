@@ -6,10 +6,13 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::ext_paseo;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use swarm_kernel_core::ids::{DriverId, KernelInstanceId, NodeId, ObserverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{
+    CredentialId, DriverId, KernelInstanceId, MemberId, NodeId, ObserverId, OperatorId, SwarmId,
+};
 
 use crate::text::{Bytes32, Str};
 
@@ -28,11 +31,8 @@ pub struct Version {
 }
 
 impl Version {
-    pub const V0_1: Version = Version { major: 0, minor: 1 };
-    /// 0.1 plus shadow comparison (SPEC §13).
-    pub const V0_2: Version = Version { major: 0, minor: 2 };
-    /// 0.2 plus operator grants, offline downgrade and kernel-primary (SPEC §14).
-    pub const V0_3: Version = Version { major: 0, minor: 3 };
+    /// The harness-neutral protocol (SPEC §15).
+    pub const V0_4: Version = Version { major: 0, minor: 4 };
 }
 
 fn parse_component(text: &str) -> Option<u16> {
@@ -109,31 +109,32 @@ impl CapabilityName {
     }
 }
 
-/// Driver capabilities the kernel accepts in 0.1 (SPEC §5). `consumed` and `withdraw`
+/// Driver capabilities the kernel accepts (SPEC §5, §14.1). `consumed` and `withdraw`
 /// are recognised but not accepted; unknown names are ignored.
-pub const ACCEPTED_DRIVER_CAPABILITIES: [&str; 4] =
-    ["ack", "idempotent_deliver", "lifecycle", "occupancy"];
+pub const ACCEPTED_DRIVER_CAPABILITIES: [&str; 6] = [
+    "ack",
+    AVAILABILITY,
+    "idempotent_deliver",
+    "idempotent_lifecycle",
+    "lifecycle",
+    "occupancy",
+];
 
-/// Driver capabilities accepted only in sessions negotiated at 0.3 (SPEC §14.1).
-pub const ACCEPTED_DRIVER_CAPABILITIES_0_3: [&str; 2] = [AVAILABILITY, "idempotent_lifecycle"];
-
-/// Member availability (SPEC §14.15): the only capability an operator can declare.
+/// Member availability (SPEC §14.15), for drivers and operators.
 pub const AVAILABILITY: &str = "availability";
 
 /// The kernel's echoed capabilities: accepted names the client offered, sorted
-/// bytewise and deduplicated. `version` is the negotiated version.
+/// bytewise and deduplicated.
 pub fn negotiate_capabilities(
     role: ClientRole,
-    version: Version,
     offered: &[Str<CapabilityName>],
 ) -> Vec<Str<CapabilityName>> {
+    let extension = |name: &str| name == ext_paseo::CAPABILITY;
     let accepted = |name: &&str| match role {
-        ClientRole::Driver => {
-            ACCEPTED_DRIVER_CAPABILITIES.contains(name)
-                || (version >= Version::V0_3 && ACCEPTED_DRIVER_CAPABILITIES_0_3.contains(name))
-        }
-        ClientRole::Operator => version >= Version::V0_3 && *name == AVAILABILITY,
-        ClientRole::Session | ClientRole::Observer => false,
+        ClientRole::Driver => ACCEPTED_DRIVER_CAPABILITIES.contains(name) || extension(name),
+        ClientRole::Operator => *name == AVAILABILITY || extension(name),
+        ClientRole::Observer => extension(name),
+        ClientRole::Session => false,
     };
     let set: BTreeSet<&str> = offered
         .iter()
@@ -186,7 +187,7 @@ pub struct HelloResult {
     pub proof: Bytes32,
 }
 
-/// `auth` params: a bearer token, or the reserved Delegated form that 0.1 answers
+/// `auth` params: a bearer token, or the reserved Delegated form, which the kernel answers
 /// with `unsupported_credential` (SPEC §5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -250,8 +251,10 @@ impl std::fmt::Debug for Delegated {
 pub enum PrincipalKind {
     Operator,
     Driver,
-    /// 0.2 only (SPEC §13.2).
+    /// Part of the extension (SPEC §13.2, §15.12).
     Observer,
+    /// A session credential (SPEC §15.3).
+    Session,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,12 +267,54 @@ pub struct Principal {
     /// and drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    /// A session principal's Swarm, member and session (`auth.result_session`);
+    /// absent for every other kind.
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub swarm_id: Option<Str<SwarmId>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_id: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session: Option<crate::wire::SessionRef>,
 }
 
 impl Principal {
-    /// Validates that `id` has the prefix matching `kind`.
+    /// An operator, driver or observer principal (no session fields).
+    pub fn new(kind: PrincipalKind, id: String, operator: Option<String>) -> Self {
+        Self {
+            kind,
+            id,
+            operator,
+            swarm_id: None,
+            member_id: None,
+            session: None,
+        }
+    }
+
+    /// Validates that `id` has the prefix matching `kind`, and that exactly a
+    /// session principal carries its Swarm, member and session.
     pub fn is_valid(&self) -> bool {
+        let session_fields = [
+            self.swarm_id.is_some(),
+            self.member_id.is_some(),
+            self.session.is_some(),
+        ];
         match (self.kind, &self.operator) {
+            (PrincipalKind::Session, None) => {
+                session_fields.iter().all(|f| *f) && CredentialId::parse(&self.id).is_ok()
+            }
+            _ if session_fields.iter().any(|f| *f) => false,
             (PrincipalKind::Operator, None) => OperatorId::parse(&self.id).is_ok(),
             (PrincipalKind::Driver, None) => DriverId::parse(&self.id).is_ok(),
             (PrincipalKind::Observer, Some(op)) => {
@@ -405,7 +450,7 @@ mod tests {
 
     fn hello() -> HelloParams {
         HelloParams {
-            versions: vec![Str("0.1".parse().unwrap())],
+            versions: vec![Str("0.4".parse().unwrap())],
             role: ClientRole::Driver,
             capabilities: vec![
                 Str("occupancy".parse().unwrap()),
@@ -417,11 +462,11 @@ mod tests {
 
     fn result(secret: &[u8; 32], hello: &HelloParams) -> HelloResult {
         let mut r = HelloResult {
-            version: Str(Version::V0_1),
+            version: Str(Version::V0_4),
             kernel_instance_id: Str(KernelInstanceId::from_u128(7)),
             node_id: Str(NodeId::from_u128(9)),
             server_nonce: Bytes32([2; 32]),
-            capabilities: negotiate_capabilities(hello.role, Version::V0_1, &hello.capabilities),
+            capabilities: negotiate_capabilities(hello.role, &hello.capabilities),
             max_frame: 1_048_576,
             proof: Bytes32([0; 32]),
         };
@@ -431,7 +476,7 @@ mod tests {
 
     #[test]
     fn versions_parse_canonically_and_select_the_highest_common() {
-        assert_eq!("0.1".parse::<Version>(), Ok(Version::V0_1));
+        assert_eq!("0.4".parse::<Version>(), Ok(Version::V0_4));
         for bad in [
             "01.1", "0.01", "1", "1.2.3", "a.b", "10000.0", "-1.0", " 0.1", "",
         ] {
@@ -447,45 +492,21 @@ mod tests {
     }
 
     #[test]
-    fn idempotent_lifecycle_only_in_0_3() {
-        let offered: Vec<Str<CapabilityName>> = ["idempotent_lifecycle", "lifecycle"]
-            .iter()
-            .map(|s| Str(s.parse().unwrap()))
-            .collect();
-        let names = |v: Version| -> Vec<String> {
-            negotiate_capabilities(ClientRole::Driver, v, &offered)
-                .iter()
-                .map(|c| c.0.to_string())
-                .collect()
-        };
-        assert_eq!(names(Version::V0_2), ["lifecycle"]);
-        assert_eq!(names(Version::V0_3), ["idempotent_lifecycle", "lifecycle"]);
-    }
-
-    #[test]
-    fn availability_is_for_drivers_and_operators_from_0_3() {
+    fn availability_is_for_drivers_and_operators() {
         let offered: Vec<Str<CapabilityName>> = ["occupancy", "availability"]
             .iter()
             .map(|s| Str(s.parse().unwrap()))
             .collect();
-        let names = |role: ClientRole, v: Version| -> Vec<String> {
-            negotiate_capabilities(role, v, &offered)
+        let names = |role: ClientRole| -> Vec<String> {
+            negotiate_capabilities(role, &offered)
                 .iter()
                 .map(|c| c.0.to_string())
                 .collect()
         };
-        assert_eq!(
-            names(ClientRole::Driver, Version::V0_3),
-            ["availability", "occupancy"]
-        );
-        assert_eq!(names(ClientRole::Operator, Version::V0_3), ["availability"]);
-        assert_eq!(names(ClientRole::Driver, Version::V0_2), ["occupancy"]);
-        for (role, v) in [
-            (ClientRole::Operator, Version::V0_2),
-            (ClientRole::Observer, Version::V0_3),
-            (ClientRole::Session, Version::V0_3),
-        ] {
-            assert!(names(role, v).is_empty(), "{role:?} {v}");
+        assert_eq!(names(ClientRole::Driver), ["availability", "occupancy"]);
+        assert_eq!(names(ClientRole::Operator), ["availability"]);
+        for role in [ClientRole::Observer, ClientRole::Session] {
+            assert!(names(role).is_empty(), "{role:?}");
         }
     }
 
@@ -494,6 +515,7 @@ mod tests {
         let offered: Vec<Str<CapabilityName>> = [
             "occupancy",
             "consumed",
+            "idempotent_lifecycle",
             "ack",
             "zzz-unknown",
             "withdraw",
@@ -502,13 +524,12 @@ mod tests {
         .iter()
         .map(|s| Str(s.parse().unwrap()))
         .collect();
-        let echoed: Vec<String> =
-            negotiate_capabilities(ClientRole::Driver, Version::V0_2, &offered)
-                .iter()
-                .map(|c| c.0.to_string())
-                .collect();
-        assert_eq!(echoed, ["ack", "occupancy"]);
-        assert!(negotiate_capabilities(ClientRole::Operator, Version::V0_3, &offered).is_empty());
+        let echoed: Vec<String> = negotiate_capabilities(ClientRole::Driver, &offered)
+            .iter()
+            .map(|c| c.0.to_string())
+            .collect();
+        assert_eq!(echoed, ["ack", "idempotent_lifecycle", "occupancy"]);
+        assert!(negotiate_capabilities(ClientRole::Operator, &offered).is_empty());
     }
 
     #[test]
@@ -524,7 +545,7 @@ mod tests {
         f(&mut expected, PROOF_LABEL.as_bytes());
         f(&mut expected, &[1; 32]);
         f(&mut expected, &[2; 32]);
-        f(&mut expected, b"0.1");
+        f(&mut expected, b"0.4");
         f(
             &mut expected,
             KernelInstanceId::from_u128(7).to_string().as_bytes(),
@@ -532,7 +553,7 @@ mod tests {
         f(&mut expected, NodeId::from_u128(9).to_string().as_bytes());
         f(&mut expected, b"driver");
         expected.extend_from_slice(&1u32.to_be_bytes());
-        f(&mut expected, b"0.1");
+        f(&mut expected, b"0.4");
         expected.extend_from_slice(&2u32.to_be_bytes());
         f(&mut expected, b"occupancy");
         f(&mut expected, b"idempotent_deliver");
@@ -627,17 +648,17 @@ mod tests {
 
     #[test]
     fn principals_match_their_kind() {
-        let op = Principal {
-            kind: PrincipalKind::Operator,
-            id: OperatorId::from_u128(1).to_string(),
-            operator: None,
-        };
+        let op = Principal::new(
+            PrincipalKind::Operator,
+            OperatorId::from_u128(1).to_string(),
+            None,
+        );
         assert!(op.is_valid());
-        let wrong = Principal {
-            kind: PrincipalKind::Driver,
-            id: OperatorId::from_u128(1).to_string(),
-            operator: None,
-        };
+        let wrong = Principal::new(
+            PrincipalKind::Driver,
+            OperatorId::from_u128(1).to_string(),
+            None,
+        );
         assert!(!wrong.is_valid());
     }
 }

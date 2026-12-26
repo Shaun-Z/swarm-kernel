@@ -8,26 +8,31 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::{
-        Adoption, AuthorityRecord, SwitchStep, SwitchWrite, TransitionPhase,
+    use swarm_kernel_core::authority::AuthorityRecord;
+    use swarm_kernel_core::binding::SessionOwner;
+    use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
+    use swarm_kernel_core::ext_paseo::switch::SwitchStore;
+    use swarm_kernel_core::ext_paseo::switch::{
+        Adoption, SwitchStep, SwitchWrite, TransitionPhase,
     };
-    use swarm_kernel_core::error::{KernelError, Reason};
-    use swarm_kernel_core::ids::{OperationId, OperatorId, SwarmId};
-    use swarm_kernel_core::operator::{Attempts, Grant, GrantId, GrantKind};
+    use swarm_kernel_core::ids::{Epoch, IntentId, OperationId, OperatorId, SwarmId};
+    use swarm_kernel_core::lineage::{IntentState, SettlementReason};
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, Secret, StoredHash};
     use swarm_kernel_core::traits::{
-        AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, StoreError, WallMs,
+        AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, SessionRecord, StoreError,
+        WallMs,
     };
     use swarm_kernel_proto::adopt::AdoptRecord;
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::envelope::Method;
-    use swarm_kernel_proto::handshake::{PrincipalKind, Version};
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
+    use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_proto::wire::PolicyWire;
-    use swarm_kernel_server::auth::{create_principal, revoke_principal, rotate_principal};
+    use swarm_kernel_server::auth::{create_principal, rotate_principal};
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::service::AFTER_COMMIT;
-    use swarm_kernel_server::{AdoptCheck, AdoptView, Caller};
+    use swarm_kernel_server::{AdoptCheck, AdoptView, Caller, OfflineCheck, OfflineRequest};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::fakes::SeededRandom;
@@ -43,25 +48,26 @@ mod tests {
     const DRAIN: u64 = 60_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss"}],
-            "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-            "concurrency": {"per_provider": {}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30}})
     }
 
-    /// The `swarm.mode.begin` that leaves `authority`.
+    /// The `paseo.swarm.mode.begin` that leaves `authority`.
     fn begin(authority: &str) -> Value {
         let mut p = json!({"swarm_id": SWARM, "operation_id": "op-begin",
             "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 0, "drain_timeout_ms": DRAIN,
+            "drain_timeout_ms": DRAIN,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let more = if authority == "kernel" {
             json!({"to": "native", "native_mode": "off"})
         } else {
             let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
-            json!({"to": "kernel", "manifest_digest":
+            json!({"to": "kernel", "expected_lineage_revision": 0,
+                "expected_placement_revision": 0, "expected_driver_epoch": 0,
+                "manifest_digest":
                     manifest_digest(std::iter::empty()).unwrap().as_str(),
                 "manifest_count": 0,
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
@@ -82,13 +88,13 @@ mod tests {
             "authority": {SWARM: {"authority": authority, "native_mode": "off",
                 "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
             "grants": [{"operator": "operator", "kind": "operation",
-                "method": "swarm.mode.begin", "operation_id": "op-begin", "swarm_id": SWARM,
-                "request": {"method": "swarm.mode.begin", "params": begin(authority)}}]
+                "method": "paseo.swarm.mode.begin", "operation_id": "op-begin", "swarm_id": SWARM,
+                "request": {"method": "paseo.swarm.mode.begin", "params": begin(authority)}}]
         })
     }
 
@@ -132,17 +138,22 @@ mod tests {
             id
         }
 
-        /// The number of Swarms the revocation leaves without an operator.
+        /// The number of Swarms the revocation leaves without an operator. As
+        /// `principal revoke` does, through the service: the sessions of its drivers
+        /// end in the same transaction (SPEC §15.4, H1-2g).
         fn revoke(&mut self, op: OperatorId) -> u64 {
             let id = PrincipalRef::Operator(op);
-            revoke_principal(self.h.service.store_mut(), &id, WallMs(NOW))
+            self.h
+                .service
+                .revoke_principal(&id)
                 .unwrap()
+                .0
                 .orphaned_count
         }
 
         /// Revokes a driver or an observer.
         fn end(&mut self, who: PrincipalRef) {
-            revoke_principal(self.h.service.store_mut(), &who, WallMs(NOW)).unwrap();
+            self.h.service.revoke_principal(&who).unwrap();
         }
 
         fn rotate(&mut self, op: OperatorId) {
@@ -161,7 +172,9 @@ mod tests {
         fn adopt(&mut self, op: OperatorId, swarm: &SwarmId) -> Result<AdoptRecord, KernelError> {
             match self.h.service.adopt_check(op, swarm)? {
                 AdoptCheck::Already(record) => Ok(*record),
-                AdoptCheck::Proceed(view) => self.h.service.adopt(&view),
+                AdoptCheck::Proceed(view) => {
+                    swarm_kernel_testkit::harness::adopt(&mut self.h.service, &view)
+                }
             }
         }
 
@@ -183,10 +196,10 @@ mod tests {
 
         fn begin(&mut self, authority: &str) {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1)).at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let caller = caller.on(ConnectionId(1));
+            let mut conn = Connection::authenticated(caller.clone());
             let payload =
-                json!({"id": 1, "method": "swarm.mode.begin", "params": begin(authority)});
+                json!({"id": 1, "method": "paseo.swarm.mode.begin", "params": begin(authority)});
             let Step::Execute { id, method, params } = conn.on_payload(
                 payload.to_string().as_bytes(),
                 &SeededRandom::new(1),
@@ -231,7 +244,7 @@ mod tests {
             let driver = k.create(Some(op), PrincipalKind::Driver);
             let observer = k.create(Some(op), PrincipalKind::Observer);
             let gone = k.create(Some(op), PrincipalKind::Driver);
-            revoke_principal(k.h.service.store_mut(), &gone, WallMs(NOW)).unwrap();
+            k.end(gone);
             let other = k.operator();
             k.create(Some(other), PrincipalKind::Driver);
             assert!(k.holders(&swarm()).is_empty());
@@ -270,6 +283,22 @@ mod tests {
         }
     }
 
+    /// The new grants of an adoption are no trace of a time under the kernel (SPEC §14.9).
+    fn an_adopted_swarm_that_was_never_under_the_kernel_is_served<S: FixtureStore>() {
+        let mut fixture = fixture("native");
+        fixture["authority"][SWARM]["mode_revision"] = json!(0);
+        let mut k = Kit::<S>::of(&fixture);
+        k.revoke(OP.parse().unwrap());
+        let op = k.operator();
+        let driver = k.create(Some(op), PrincipalKind::Driver);
+        k.adopt(op, &swarm()).unwrap();
+        k.h = k.h.restart().unwrap();
+        assert!(k.h.service.is_served(&swarm()));
+        assert_eq!(k.record().ext.mode_revision, 0);
+        let all = [PrincipalRef::Operator(op), driver];
+        assert_eq!(k.holders(&swarm()), BTreeSet::from(all));
+    }
+
     /// An open transition in either phase is aborted, never committed; the authority
     /// stays and the new operator can begin again.
     fn an_open_transition_is_aborted<S: FixtureStore>() {
@@ -281,7 +310,7 @@ mod tests {
             k.begin(authority);
             k.revoke(OP.parse().unwrap());
             let before = k.record();
-            let open = before.transition.clone().unwrap();
+            let open = before.ext.transition.clone().unwrap();
             assert_eq!(open.phase, phase);
             let op = k.operator();
             let out = serde_json::to_value(k.adopt(op, &swarm()).unwrap()).unwrap();
@@ -291,21 +320,16 @@ mod tests {
                     "phase": phase.as_str(), "operation_id": "op-begin"})
             );
             let after = k.record();
-            let expected = AuthorityRecord {
-                transition: None,
-                ..before
-            };
+            let mut expected = before;
+            expected.ext.transition = None;
             assert_eq!(after, expected);
             let store = k.h.service.store();
-            let detail = AuthorityStore::transition_detail(store, &open.transition_id)
+            let detail = SwitchStore::transition_detail(store, &open.transition_id)
                 .unwrap()
                 .unwrap();
             assert_eq!(detail.record.phase, TransitionPhase::Aborted);
             assert_eq!(detail.abort_reason.as_deref(), Some("operator_adopted"));
-            assert_eq!(
-                AuthorityStore::last_transition(store, &swarm()).unwrap(),
-                None
-            );
+            assert_eq!(SwitchStore::last_transition(store, &swarm()).unwrap(), None);
             let aborted = k.audits("swarm.mode.abort");
             assert_eq!(aborted.len(), 1);
             assert!(aborted[0].contains("reason operator_adopted offline true"));
@@ -335,16 +359,16 @@ mod tests {
         let owner: OperatorId = OP.parse().unwrap();
         let who = Caller::operator(owner, [])
             .on(ConnectionId(1))
-            .at(Version::V0_3);
+            .with_extension(true);
         let mut begun = begin("native");
         begun["last_native_seq"] = json!(41);
-        let begun = k.grant(owner, "swarm.mode.begin", begun);
-        k.ask(&who, "swarm.mode.begin", &begun).unwrap();
+        let begun = k.grant(owner, "paseo.swarm.mode.begin", begun);
+        k.ask(&who, "paseo.swarm.mode.begin", &begun).unwrap();
         assert_eq!(counter(&k), Some(7));
         k.revoke(owner);
         let op = k.operator();
         assert!(k.adopt(op, &swarm()).unwrap().adopted);
-        assert!(k.record().transition.is_none());
+        assert!(k.record().ext.transition.is_none());
         assert_eq!(counter(&k), Some(7));
     }
 
@@ -384,8 +408,8 @@ mod tests {
         let op = k.operator();
         k.h.service.store_mut().corrupt_authority(&swarm()).unwrap();
         assert_eq!(
-            k.adopt(op, &swarm()).unwrap_err(),
-            KernelError::CorruptStore
+            k.adopt(op, &swarm()).unwrap_err().code(),
+            ErrorCode::CorruptStore
         );
         assert!(k.holders(&swarm()).is_empty());
     }
@@ -424,7 +448,7 @@ mod tests {
             ),
             (
                 "transition",
-                |k, _| k.change(|r| r.transition = None),
+                |k, _| k.change(|r| r.ext.transition = None),
                 refusal(Reason::RevisionMismatch),
             ),
         ];
@@ -437,8 +461,11 @@ mod tests {
             let op = k.operator();
             let shown = k.view(op, &swarm());
             change(&mut k, op);
+            // Its passphrase, before the state is compared.
+            swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let before = k.snapshot();
-            let refused = k.h.service.adopt(&shown).unwrap_err();
+            let refused =
+                swarm_kernel_testkit::harness::adopt(&mut k.h.service, &shown).unwrap_err();
             assert_eq!(refused, expected, "{name}");
             assert_eq!(k.snapshot(), before, "{name}");
             if matches!(
@@ -454,7 +481,7 @@ mod tests {
         let op = k.operator();
         let shown = k.view(op, &swarm());
         let driver = k.create(Some(op), PrincipalKind::Driver);
-        k.h.service.adopt(&shown).unwrap();
+        swarm_kernel_testkit::harness::adopt(&mut k.h.service, &shown).unwrap();
         let both = BTreeSet::from([PrincipalRef::Operator(op), driver]);
         assert_eq!(k.holders(&swarm()), both);
     }
@@ -516,24 +543,17 @@ mod tests {
             let op = k.operator();
             let listed = [PrincipalKind::Driver, PrincipalKind::Observer]
                 .map(|kind| k.create(Some(op), kind));
-            let failed = Attempts {
-                failures: 3,
-                next_attempt_at: None,
-            };
             let event = |kind| AuditEvent {
                 kind,
                 detail: "fixture".to_owned(),
             };
-            let store = k.h.service.store_mut();
-            store
-                .record_failure(failed, event("operator.passphrase.failed"), WallMs(NOW))
-                .unwrap();
             let view = k.view(op, &swarm());
             assert_eq!(view.granted, BTreeSet::from(listed), "{name}");
             let open = view.transition.as_ref().unwrap();
             let open = (open.transition_id, open.phase);
             change(&mut k, op, &listed);
 
+            let by = swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let (before, held, record) = (k.snapshot(), k.holders(&swarm()), k.record());
             let written = k.h.service.store_mut().switch(SwitchWrite {
                 swarm: swarm(),
@@ -541,6 +561,7 @@ mod tests {
                 step: SwitchStep::Adopt(Box::new(Adoption {
                     operator: op,
                     operator_epoch: view.operator_epoch,
+                    by,
                     authority: view.authority,
                     expected: view.revisions,
                     expected_driver_epoch: view.driver_epoch,
@@ -550,8 +571,7 @@ mod tests {
                 audit: vec![event("swarm.adopted")],
                 operation: None,
             });
-            let attempts = k.h.service.store().attempts().unwrap();
-            let after = AuthorityStore::transition_detail(k.h.service.store(), &open.0)
+            let after = SwitchStore::transition_detail(k.h.service.store(), &open.0)
                 .unwrap()
                 .unwrap();
             if adopts {
@@ -560,13 +580,11 @@ mod tests {
                 all.insert(PrincipalRef::Operator(op));
                 assert_eq!(k.holders(&swarm()), all, "{name}");
                 assert_eq!(after.record.phase, TransitionPhase::Aborted, "{name}");
-                assert_eq!(attempts, Attempts::default(), "{name}");
             } else {
                 assert_eq!(written, Err(StoreError::Conflict), "{name}");
                 assert_eq!(k.holders(&swarm()), held, "{name}");
                 assert_eq!(k.record(), record, "{name}");
                 assert_eq!(after.record.phase, open.1, "{name}");
-                assert_eq!(attempts, failed, "{name}");
                 // The audit, the principals and everything else too.
                 assert_eq!(k.snapshot(), before, "{name}");
             }
@@ -586,6 +604,8 @@ mod tests {
             k.begin("kernel");
             k.revoke(OP.parse().unwrap());
             let op = k.operator();
+            // Its passphrase, before the state is compared.
+            swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let before = k.snapshot();
             k.h.faults.arm(S::write_point(point).unwrap(), 1);
             assert!(k.adopt(op, &swarm()).is_err(), "{point}");
@@ -608,9 +628,15 @@ mod tests {
         let mut k = Kit::<S>::new("native");
         let (a, b, c) = (k.operator(), k.operator(), k.operator());
         let reg = |k: &mut Kit<S>, op: OperatorId, id: &str| {
-            let caller = Caller::operator(op, []);
+            let caller = Caller::operator(op, []).with_extension(true);
             let params = json!({"locator": "loc", "team_id": "team", "operation_id": id});
-            let r = k.h.call(&caller, "swarm.register", &params);
+            if k.h.service.store().has_passphrase(&op).unwrap() {
+                // Who has adopted a Swarm has a passphrase, and approves with it.
+                k.h.principals.insert("adopter".to_owned(), caller.clone());
+                k.h.approve("adopter", "paseo.swarm.register", &params)
+                    .unwrap();
+            }
+            let r = k.h.call(&caller, "paseo.swarm.register", &params);
             r.ok().cloned().ok_or(r.code())
         };
         let live = |k: &Kit<S>, s: &SwarmId| -> Vec<OperatorId> {
@@ -678,7 +704,7 @@ mod tests {
         f["policy"]["members"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"member_id": "alice", "role_id": "boss", "provider": "claude"}));
+            .push(json!({"member_id": "alice", "role_id": "boss", "pool": "claude"}));
         f["grants"] = json!([]);
         f["sessions"] = json!([
             {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
@@ -711,21 +737,22 @@ mod tests {
         };
         assert!(k.adopt(op, &swarm()).unwrap().adopted);
         k.h = k.h.restart().unwrap();
-        let on = |c: Caller, n: u64| c.on(ConnectionId(n)).at(Version::V0_3);
-        let operator = on(Caller::operator(op, []), 1);
+        let on = |c: Caller, n: u64| c.on(ConnectionId(n));
+        let operator = on(Caller::operator(op, []), 1).with_extension(true);
         let driver = on(
             Caller::driver(drv, [], false).with_lifecycle(true, false),
             2,
-        );
+        )
+        .with_extension(true);
         let get = json!({"swarm_id": SWARM});
 
         // The new driver attaches. It is offered the old reset, but no message for a
         // session of the revoked driver, and it cannot speak for one.
-        let attach = |n: u64, mode: u64| {
-            json!({"swarm_id": SWARM, "worker_generation": n, "expected_mode_revision": mode,
+        let attach = |n: u64| {
+            json!({"swarm_id": SWARM, "worker_generation": n, "binding_kinds": ["paseo"],
                 "operation_id": format!("attach-{n}")})
         };
-        k.ask(&driver, "driver.attach", &attach(1, 1)).unwrap();
+        k.ask(&driver, "driver.attach", &attach(1)).unwrap();
         let idle = json!({"sessions": [{"session": {"session_id": ALICE, "epoch": 1},
             "state": "idle"}]});
         let ignored = k.ask(&driver, "driver.occupancy", &idle).unwrap();
@@ -742,34 +769,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused["code"], "not_found");
 
-        // The hand-back: the drain offers the frozen reset, waits for the message until
-        // the deadline, and then ends it without the driver.
+        // The hand-back: the drain waits for the message until the deadline, and then
+        // ends it without the driver. It offers no reset: the revocation ended the
+        // sessions, and the reset that expected alice's with them (SPEC §15.4 "A
+        // session ends").
         let out = k.grant(
             op,
-            "swarm.mode.begin",
+            "paseo.swarm.mode.begin",
             json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
                 "native_mode": "off", "drain_timeout_ms": DRAIN,
                 "host": {"control_revision": 8, "worker_ref": "worker-2",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}}),
         );
-        let out = k.ask(&operator, "swarm.mode.begin", &out).unwrap();
+        let out = k.ask(&operator, "paseo.swarm.mode.begin", &out).unwrap();
         let intents = k.ask(&driver, "driver.intents", &get).unwrap();
-        assert_eq!(intents["intents"][0]["replay_key"], "rk-old", "{intents}");
-        let report = json!({"intent_id": intents["intents"][0]["intent_id"], "lease_epoch": 1,
-            "outcome": {"kind": "refused", "retryable": false, "reason": "not mine"}});
-        k.ask(&driver, "driver.intent_report", &report).unwrap();
+        assert_eq!(intents["intents"], json!([]), "{intents}");
+        let reset: IntentId = "int_1123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        let ended = k.h.service.store().intent(&reset).unwrap().unwrap();
+        assert_eq!(
+            (ended.state, ended.reason),
+            (IntentState::Cancelled, Some(SettlementReason::Superseded))
+        );
         let commit = json!({"transition_id": out["transition_id"], "operation_id": "op-out-2"});
-        let early = k.ask(&operator, "swarm.mode.commit", &commit).unwrap_err();
+        let early = k
+            .ask(&operator, "paseo.swarm.mode.commit", &commit)
+            .unwrap_err();
         assert_eq!(early["data"]["reason"], "drain_pending", "{early}");
         k.h.clock.advance(DRAIN);
         k.h.tick().unwrap();
-        let out = k.ask(&operator, "swarm.mode.commit", &commit).unwrap();
+        let out = k
+            .ask(&operator, "paseo.swarm.mode.commit", &commit)
+            .unwrap();
         assert_eq!(
             out["settled"],
             json!([{"kind": "delivery", "state": "expired", "reason": "switch_abandoned",
                 "count": 1}])
         );
-        let native = k.ask(&driver, "swarm.mode.get", &get).unwrap();
+        let native = k.ask(&driver, "paseo.swarm.mode.get", &get).unwrap();
         assert_eq!(
             native["last_handback"],
             json!({"handback_id": out["handback_id"], "handback_digest": out["handback_digest"]})
@@ -779,7 +815,7 @@ mod tests {
         let wire: PolicyWire = serde_json::from_value(with_open_work()["policy"].clone()).unwrap();
         let back = k.grant(
             op,
-            "swarm.mode.begin",
+            "paseo.swarm.mode.begin",
             json!({"swarm_id": SWARM, "operation_id": "op-back", "to": "kernel",
                 "drain_timeout_ms": DRAIN,
                 "host": {"control_revision": 9, "worker_ref": "worker-2",
@@ -792,20 +828,32 @@ mod tests {
                 "confirmed_differences": [], "drivers": [drv.to_string()],
                 "last_native_seq": 1}),
         );
-        let back = k.ask(&operator, "swarm.mode.begin", &back).unwrap();
-        let bound = |member: &str| {
+        let back = k.ask(&operator, "paseo.swarm.mode.begin", &back).unwrap();
+        let bound_to = |member: &str, handle: &str| {
             json!({"member_id": member, "driver_id": drv.to_string(),
-                "binding": {"kind": "paseo", "agent_id": "fixture-agent"}})
+                "binding": {"kind": "paseo", "handle": handle}})
         };
+        // One `(kind, handle)` per Driver (SPEC §15.4 `binding_in_use`, §15.12): a
+        // commit that binds two members to one handle is refused before any effect.
+        let shared = json!({"transition_id": back["transition_id"],
+            "operation_id": "op-back-shared",
+            "bindings": [bound_to("lead", "fixture-agent"), bound_to("alice", "fixture-agent")]});
+        let refused = k
+            .ask(&operator, "paseo.swarm.mode.commit", &shared)
+            .unwrap_err();
+        assert_eq!(refused["data"]["reason"], "binding_in_use", "{refused}");
+        let bound = |member: &str| bound_to(member, &format!("fixture-agent-{member}"));
         let commit = json!({"transition_id": back["transition_id"], "operation_id": "op-back-2",
             "bindings": [bound("lead"), bound("alice")]});
-        let back = k.ask(&operator, "swarm.mode.commit", &commit).unwrap();
+        let back = k
+            .ask(&operator, "paseo.swarm.mode.commit", &commit)
+            .unwrap();
         assert_eq!(back["mode_revision"], 3);
-        let kernel = k.ask(&driver, "swarm.mode.get", &get).unwrap();
+        let kernel = k.ask(&driver, "paseo.swarm.mode.get", &get).unwrap();
         assert!(kernel.get("last_handback").is_none(), "{kernel}");
 
         // Messages flow again, at the next epoch of each member.
-        k.ask(&driver, "driver.attach", &attach(2, 3)).unwrap();
+        k.ask(&driver, "driver.attach", &attach(2)).unwrap();
         let lead = k.h.session_of("lead").unwrap();
         assert_eq!(lead["epoch"], 2);
         k.ask(&driver, "message.send", &send(&lead, "k2")).unwrap();
@@ -817,12 +865,12 @@ mod tests {
     }
 
     /// A managed `native` Swarm always has the hand-back record that made it `native`
-    /// (SPEC §14.2); without it `swarm.mode.get` refuses instead of leaving it out.
+    /// (SPEC §14.2); without it `paseo.swarm.mode.get` refuses instead of leaving it out.
     fn a_managed_native_swarm_without_its_hand_back_is_damaged<S: FixtureStore>() {
         let mut k = Kit::<S>::new("native");
-        let operator = Caller::operator(OP.parse().unwrap(), []).at(Version::V0_3);
+        let operator = Caller::operator(OP.parse().unwrap(), []).with_extension(true);
         let get = json!({"swarm_id": SWARM});
-        let refused = k.ask(&operator, "swarm.mode.get", &get).unwrap_err();
+        let refused = k.ask(&operator, "paseo.swarm.mode.get", &get).unwrap_err();
         assert_eq!(refused["code"], "corrupt_store");
     }
 
@@ -854,8 +902,8 @@ mod tests {
         let mut k = Kit::<MemoryStore>::new("kernel");
         let a = k.operator();
         let params = json!({"locator": "loc", "team_id": "team", "operation_id": "r"});
-        let made =
-            k.h.call(&Caller::operator(a, []), "swarm.register", &params);
+        let caller = Caller::operator(a, []).with_extension(true);
+        let made = k.h.call(&caller, "paseo.swarm.register", &params);
         let other: SwarmId = made.ok().unwrap()["swarm_id"]
             .as_str()
             .unwrap()
@@ -888,7 +936,7 @@ mod tests {
 
         /// The result or the error of one request.
         fn ask(&mut self, caller: &Caller, name: &str, params: &Value) -> Result<Value, Value> {
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": name, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -913,13 +961,19 @@ mod tests {
             let r = self.record();
             let store = self.h.service.store();
             let policy = store.policy(&swarm()).unwrap().unwrap().revision;
-            let now = json!({"expected_mode_revision": r.mode_revision,
+            let now = json!({"expected_mode_revision": r.ext.mode_revision,
                 "expected_policy_revision": policy,
                 "expected_lineage_revision": r.lineage_revision,
                 "expected_placement_revision": r.placement_revision,
                 "expected_driver_epoch": r.driver_epoch});
             let fields = params.as_object_mut().unwrap();
             fields.extend(now.as_object().unwrap().clone());
+            if fields.get("to") == Some(&json!("native")) {
+                // Members and drivers change both, so the request does not name them.
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_placement_revision");
+                fields.remove("expected_driver_epoch");
+            }
             let issued = self.h.clock.wall();
             let operation: OperationId = fields["operation_id"].as_str().unwrap().parse().unwrap();
             let grant = Grant {
@@ -932,6 +986,7 @@ mod tests {
                 swarm: Some(swarm()),
                 operation_id: Some(operation),
                 request_digest: Some(request_digest_bytes(method, fields).unwrap()),
+                facts_digest: Some(self.h.facts_digest(method, &json!(fields))),
                 issued_at: issued,
                 expires_at: WallMs(issued.0.saturating_add(300_000)),
                 consumed_at: None,
@@ -948,6 +1003,126 @@ mod tests {
         }
     }
 
+    /// The switch asks its look for traces of a time under the kernel about its own Swarm only
+    /// (SPEC §15.11): damage of another one does not hold it up, and its own does. One store and
+    /// two Swarms that were never under the kernel; only the first has a row that only a kernel
+    /// writes, from the start or only after both began.
+    fn only_its_own_traces_stop_a_switch<S: FixtureStore>() {
+        const SOUND: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        let swarms = [SWARM, SOUND];
+        for late in [false, true] {
+            let mut f = fixture("native");
+            f["grants"] = json!([]);
+            f["authority"] = json!({});
+            for swarm in swarms {
+                f["authority"][swarm] =
+                    json!({"authority": "native", "native_mode": "off", "mode_revision": 0});
+            }
+            for who in ["operator", "driver"] {
+                f["principals"][who]["scopes"] = json!(swarms);
+            }
+            let mut k = Kit::<S>::of(&f);
+            let store = k.h.service.store_mut();
+            let mut policy = store.policy(&swarm()).unwrap().unwrap();
+            policy.swarm = SOUND.parse().unwrap();
+            store.seed_policy(policy).unwrap();
+            let caller = k.h.caller("operator").unwrap().on(ConnectionId(1));
+            let damage = |k: &mut Kit<S>| {
+                let row = SessionRecord {
+                    session_id: ALICE.parse().unwrap(),
+                    swarm: swarm(),
+                    member: "lead".parse().unwrap(),
+                    epoch: Epoch::new(1).unwrap(),
+                    owner: SessionOwner::Driver(DRV.parse().unwrap()),
+                    binding: br#"{"kind":"fixture"}"#.to_vec(),
+                    ended: None,
+                    suspended: None,
+                };
+                k.h.service.store_mut().seed_session(row).unwrap();
+            };
+            if !late {
+                damage(&mut k);
+            }
+            let begun = swarms.map(|swarm| {
+                let mut p = begin("native");
+                p["swarm_id"] = json!(swarm);
+                p["operation_id"] = json!(format!("begin-{swarm}"));
+                p["expected_mode_revision"] = json!(0);
+                k.h.approve("operator", "paseo.swarm.mode.begin", &p)
+                    .unwrap();
+                k.ask(&caller, "paseo.swarm.mode.begin", &p)
+            });
+            assert!(begun[1].is_ok(), "{begun:?}");
+            if late {
+                assert!(begun[0].is_ok(), "{begun:?}");
+                damage(&mut k);
+            } else {
+                assert_eq!(begun[0].as_ref().unwrap_err()["code"], "corrupt_store");
+            }
+            for (swarm, begun) in swarms.iter().zip(&begun) {
+                let Ok(begun) = begun else { continue };
+                let p = json!({"transition_id": begun["transition_id"],
+                    "operation_id": format!("commit-{swarm}"),
+                    "bindings": [{"member_id": "lead", "driver_id": DRV,
+                        "binding": {"kind": "paseo", "handle": format!("agent-{swarm}")}}]});
+                let r = k.ask(&caller, "paseo.swarm.mode.commit", &p);
+                if *swarm == SOUND {
+                    assert_eq!(r.unwrap()["mode_revision"], 1);
+                } else {
+                    assert_eq!(r.unwrap_err()["code"], "corrupt_store");
+                }
+            }
+        }
+    }
+
+    /// SPEC §12.4: an adoption and an offline downgrade are approved with the passphrase. The
+    /// recovery code of the same operator, which is right, approves neither.
+    fn a_recovery_code_adopts_and_downgrades_nothing<S: FixtureStore>() {
+        let recovery = |k: &mut Kit<S>, op| {
+            let mut by = swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
+            let record = k.h.service.store().passphrase(&op).unwrap().unwrap();
+            assert_ne!(record.recovery_phc, record.phc);
+            by.secret = Secret::Recovery;
+            by.hash = StoredHash(record.recovery_phc);
+            by
+        };
+        let refused = KernelError::from(StoreError::SecretChanged);
+        let mut k = Kit::<S>::orphaned("kernel");
+        let op = k.operator();
+        let shown = k.view(op, &swarm());
+        let by = recovery(&mut k, op);
+        let before = k.snapshot();
+        assert_eq!(k.h.service.adopt(&shown, by), Err(refused.clone()));
+        assert_eq!(k.snapshot(), before);
+        assert!(k.adopt(op, &swarm()).unwrap().adopted);
+
+        let mut k = Kit::<S>::new("kernel");
+        let op = OP.parse().unwrap();
+        let now = k.record();
+        let params = json!({"swarm_id": SWARM, "operation_id": "down", "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "expected_lineage_revision": now.lineage_revision,
+            "expected_placement_revision": now.placement_revision,
+            "expected_driver_epoch": now.driver_epoch});
+        let request = OfflineRequest {
+            operator: op,
+            params: serde_json::from_value(params).unwrap(),
+            request_digest: [1; 32],
+        };
+        let OfflineCheck::Proceed { operator_epoch } = k.h.service.offline_check(&request).unwrap()
+        else {
+            panic!("a replay");
+        };
+        let by = recovery(&mut k, op);
+        let before = k.snapshot();
+        let got = k.h.service.offline_downgrade(&request, operator_epoch, by);
+        assert_eq!(got.unwrap_err(), refused);
+        assert_eq!(k.snapshot(), before);
+        let done = &mut k.h.service;
+        swarm_kernel_testkit::harness::offline_downgrade(done, &request, operator_epoch).unwrap();
+        assert_ne!(k.record().authority, now.authority);
+    }
+
     macro_rules! both_stores {
         ($($name:ident),+ $(,)?) => {
             mod memory {
@@ -961,6 +1136,7 @@ mod tests {
 
     both_stores!(
         adoption_gives_the_swarm_and_changes_nothing_else,
+        an_adopted_swarm_that_was_never_under_the_kernel_is_served,
         an_open_transition_is_aborted,
         an_adoption_leaves_the_message_counter,
         refusals_change_nothing,
@@ -970,5 +1146,7 @@ mod tests {
         at_most_one_live_operator_has_a_swarm,
         the_recovery_is_a_hand_back_and_a_new_switch,
         a_managed_native_swarm_without_its_hand_back_is_damaged,
+        only_its_own_traces_stop_a_switch,
+        a_recovery_code_adopts_and_downgrades_nothing,
     );
 }

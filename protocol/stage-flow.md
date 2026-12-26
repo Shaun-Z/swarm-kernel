@@ -48,7 +48,7 @@ Drafted by kernel-dev and integration-dev (capture answers in #324), reviewed by
 | | | | submit | `deny`, `error` | closed |
 | | | | outcome | any | closed |
 
-## Data the table relies on (in `schema/shadow.json`)
+## Data the table relies on (in `schema/ext-paseo.json`)
 
 - `direct_send` and `drain` `handoff` (`stage.send.handoff`): `paseo_attempted` (required); `paseo_accepted` only when Paseo was called. When the pending ledger write fails, the plugin sends `handoff` with outcome `error` and `paseo_attempted: false`, then `outcome` `error`.
 - `drain` `outcome` (`stage.drain.outcome`): `delivery_ref`, the resulting outbox state and the persistence result.
@@ -56,5 +56,5 @@ Drafted by kernel-dev and integration-dev (capture answers in #324), reviewed by
 - `terminate` `outcome`: bounded per-target results (at most 64 of `{member_id, result}`), `total` and `truncated`.
 - `reconnect` / `restore`: `scope` (member or workspace), 0 to 64 placement changes, `total` and `truncated`.
 - `spawn_approval` is a fresh attempt keyed by `proposal_ref`.
-- A send failure before routing, when the capped branch is unknowable, is an attribution gap (`shadow.gap`, reason `other`), never a guessed stage.
+- A send failure before routing, when the capped branch is unknowable, is an attribution gap (`paseo.shadow.gap`, reason `other`), never a guessed stage.
 - Fields the plugin could not determine are omitted and named in `unavailable`; early failures validate with partial fields.

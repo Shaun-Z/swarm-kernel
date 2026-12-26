@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 pub const LOCK_FILE: &str = "lock";
@@ -383,15 +384,18 @@ pub fn read_discovery(home: &Path) -> Option<serde_json::Value> {
 /// owner, group or other access, and anything longer than `max` bytes.
 pub fn read_private_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|_| format!("cannot read {}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("cannot read {}", crate::operator::shown_path(path)))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!(
+            "{} is not a regular file",
+            crate::operator::shown_path(path)
+        ));
     }
     let file = OpenOptions::new()
         .read(true)
         .open(path)
-        .map_err(|_| format!("cannot read {}", path.display()))?;
+        .map_err(|_| format!("cannot read {}", crate::operator::shown_path(path)))?;
     same_file(&file, path)?;
     private_file(&file, path)?;
     #[cfg(unix)]
@@ -402,15 +406,21 @@ pub fn read_private_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
             .map_err(|_| "cannot stat an open file")?
             .uid();
         if owner != rustix::process::geteuid().as_raw() {
-            return Err(format!("{} belongs to another user", path.display()));
+            return Err(format!(
+                "{} belongs to another user",
+                crate::operator::shown_path(path)
+            ));
         }
     }
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| format!("cannot read {}", path.display()))?;
+        .map_err(|_| format!("cannot read {}", crate::operator::shown_path(path)))?;
     if u64::try_from(bytes.len()).map_or(true, |n| n > max) {
-        return Err(format!("{} is larger than {max} bytes", path.display()));
+        return Err(format!(
+            "{} is larger than {max} bytes",
+            crate::operator::shown_path(path)
+        ));
     }
     Ok(bytes)
 }
@@ -444,15 +454,21 @@ fn create_private(path: &Path, body: &str, what: &str) -> Result<PathBuf, String
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
-        .open(path)
-        .map_err(|_| format!("cannot create the {what} {}", path.display()))?;
+    let mut f = opts.open(path).map_err(|_| {
+        format!(
+            "cannot create the {what} {}",
+            crate::operator::shown_path(path)
+        )
+    })?;
     f.write_all(body.as_bytes())
         .and_then(|()| f.write_all(b"\n"))
         .and_then(|()| f.sync_all())
         .map_err(|_| {
             let _ = std::fs::remove_file(path);
-            format!("cannot write the {what} {}", path.display())
+            format!(
+                "cannot write the {what} {}",
+                crate::operator::shown_path(path)
+            )
         })?;
     std::path::absolute(path).map_err(|_| format!("cannot resolve the {what} path"))
 }

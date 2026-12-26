@@ -8,7 +8,6 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -56,14 +55,14 @@ mod tests {
 
     fn fixture(intents: Value) -> Value {
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker", "grants": [
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "authority": {
                 SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1},
                 OTHER_SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
@@ -129,7 +128,7 @@ mod tests {
             who,
             "driver.attach",
             json!({"swarm_id": swarm, "worker_generation": generation,
-                "expected_mode_revision": 1, "operation_id": format!("op-{name}")}),
+                "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")}),
         )
     }
 
@@ -198,17 +197,14 @@ mod tests {
     #[test]
     fn abandon_and_reconcile_interleavings_do_not_overwrite() {
         let abandon = json!({"intent_id": I1, "action": "abandon", "operation_id": "op-ab"});
-        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-ab",
-            "request": {"method": "intent.resolve", "params": abandon}}]);
+        let f = fixture(json!([leased(I1, "archive", "uncertain")]));
         // Order 1: abandon -> reconcile(done) ignored, stays failed.
         run(
             "abandon then reconcile",
             &f,
             &json!([
                 attach("a", "w", "driver_a", SWARM, 1),
-                {"name": "ab", "caller": "operator", "method": "intent.resolve", "params": abandon},
+                {"name": "ab", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": abandon},
                 evidence("rec", "w", "driver_a", &[], &[(I1, 1, "done")])
             ]),
             &json!({
@@ -226,7 +222,7 @@ mod tests {
             &json!([
                 attach("a", "w", "driver_a", SWARM, 1),
                 evidence("rec", "w", "driver_a", &[], &[(I1, 1, "done")]),
-                {"name": "ab", "caller": "operator", "method": "intent.resolve", "params": abandon}
+                {"name": "ab", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": abandon}
             ]),
             &json!({
                 "step_expectations": [
@@ -244,12 +240,8 @@ mod tests {
         method: &str,
         params: &Value,
     ) -> Value {
-        let caller = h
-            .caller(who)
-            .unwrap()
-            .on(ConnectionId(conn_id))
-            .at(Version::V0_3);
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let caller = h.caller(who).unwrap().on(ConnectionId(conn_id));
+        let mut conn = Connection::authenticated(caller.clone());
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -274,7 +266,7 @@ mod tests {
             1,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": "op-a1"}),
+                "binding_kinds": ["paseo"], "operation_id": "op-a1"}),
         );
         assert!(a1.get("result").is_some(), "{a1}");
 
@@ -293,7 +285,7 @@ mod tests {
             1,
             "session.bind",
             &json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I3,
-                "binding": {"kind": "paseo", "agent_id": "agent-alice-rebound"},
+                "binding": {"kind": "paseo", "handle": "agent-alice-rebound"},
                 "operation_id": "op-bind-rebound"}),
         );
         assert_eq!(bind["result"]["session"]["epoch"], json!(2), "{bind}");
@@ -318,7 +310,7 @@ mod tests {
             2,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": "op-a2"}),
+                "binding_kinds": ["paseo"], "operation_id": "op-a2"}),
         );
         assert_eq!(a2["result"]["driver_epoch"], json!(2), "{a2}");
 
@@ -363,7 +355,7 @@ mod tests {
             .unwrap();
         assert_eq!(sess.epoch.get(), 2);
         let binding: Value = serde_json::from_slice(&sess.binding).unwrap();
-        assert_eq!(binding["agent_id"], json!("agent-alice-rebound"));
+        assert_eq!(binding["handle"], json!("agent-alice-rebound"));
     }
 
     /// Case 2/14: Member rebound from `ALICE` to a new session while an `archive` intent

@@ -1,0 +1,259 @@
+{
+  "id": "pull-only-replaced-no-archive",
+  "spec_section": "15.4, 15.14",
+  "applies_to": "kernel",
+  "description": "SPEC §15.14 pull-only-replaced-no-archive: another open replaces a pull-only session: its epoch and credentials end, no archive is issued; replacing a driver's session issues one to its owner.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "carol",
+            "role_id": "worker",
+            "pool": "codex"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "codex": 1
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator_a": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator_a"
+      ],
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "origin": "created",
+          "authority": "kernel",
+          "native_mode": "off"
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "att_a",
+        "connection": "wa",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-att-a"
+        }
+      },
+      {
+        "name": "o",
+        "connection": "op",
+        "caller": "operator_a",
+        "method": "session.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "operation_id": "op-o",
+          "expected_session": null,
+          "credential": {}
+        },
+        "approve": "operator_a"
+      },
+      {
+        "name": "o2",
+        "connection": "op",
+        "caller": "operator_a",
+        "method": "session.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "operation_id": "op-o2",
+          "use_results": {
+            "expected_session": "o.session"
+          },
+          "credential": {}
+        },
+        "approve": "operator_a"
+      },
+      {
+        "name": "old",
+        "session_of": "o",
+        "method": "session.info",
+        "params": {}
+      },
+      {
+        "name": "new",
+        "session_of": "o2",
+        "method": "session.info",
+        "params": {}
+      },
+      {
+        "name": "a",
+        "connection": "op",
+        "caller": "operator_a",
+        "method": "session.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "operation_id": "op-a",
+          "expected_session": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          }
+        },
+        "approve": "operator_a"
+      },
+      {
+        "name": "w",
+        "connection": "wa",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "o2",
+        "result_has": [
+          "revoked",
+          "credential_id",
+          "token",
+          "expires_at_ms"
+        ],
+        "result_fields": {
+          "session.epoch": 2,
+          "revoked.epoch": 1
+        }
+      },
+      {
+        "name": "old",
+        "error_code": "unauthenticated",
+        "writes_nothing": true
+      },
+      {
+        "name": "new",
+        "result_fields": {
+          "session.epoch": 2
+        }
+      },
+      {
+        "name": "a",
+        "result_fields": {
+          "revoked": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          }
+        }
+      },
+      {
+        "name": "w",
+        "result_fields": {
+          "intents.0.kind": "archive",
+          "intents.0.expected_session": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          }
+        }
+      }
+    ],
+    "intents_of": {
+      "bob": [],
+      "alice": [
+        {
+          "kind": "archive",
+          "state": "dispatching",
+          "origin": "superseded"
+        }
+      ]
+    },
+    "audit_counts": {
+      "session.opened": 3
+    }
+  }
+}

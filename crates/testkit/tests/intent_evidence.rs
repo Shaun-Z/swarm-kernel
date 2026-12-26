@@ -57,19 +57,19 @@ mod tests {
                 "capabilities": capabilities})
         };
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker", "grants": [
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "driver_a": driver(DRV_A, &["ack", "lifecycle"]),
-                "driver_b": driver(DRV_B, &["ack", "lifecycle"]),
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "driver_a": driver(DRV_A, &["ack", "lifecycle", "ext.paseo"]),
+                "driver_b": driver(DRV_B, &["ack", "lifecycle", "ext.paseo"]),
                 "driver_plain": driver(DRV_PLAIN, &["ack"])},
             "passphrases": ["operator"],
             "sessions": [
@@ -124,7 +124,7 @@ mod tests {
     /// The `generation`-th attach; a repeated generation is the same worker's reconnect.
     fn attach(name: &str, conn: &str, who: &str, generation: u64) -> Value {
         let params = json!({"swarm_id": SWARM, "worker_generation": generation,
-            "expected_mode_revision": 1, "operation_id": format!("op-{name}")});
+            "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")});
         step(name, conn, who, "driver.attach", params)
     }
 
@@ -349,12 +349,14 @@ mod tests {
                 evidence("reconcile", "x", "driver_a", &right)
             ]),
         );
+        // Superseded by the same principal's attach on another connection (SPEC §15.4:
+        // another principal's attach supersedes nothing).
         ignored(
             "superseded",
             &f,
             json!([
                 attach("attach", "w", "driver_a", 1),
-                attach("takeover", "x", "driver_b", 2),
+                attach("takeover", "x", "driver_a", 2),
                 evidence("reconcile", "w", "driver_a", &right)
             ]),
         );
@@ -407,17 +409,14 @@ mod tests {
     fn a_retry_closes_the_old_lease() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
+        let f = fixture(json!([leased(I1, "archive", "uncertain")]));
         let old = [(I1, 1, "done")];
         run(
             "retry",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 evidence("e1", "w", "driver_a", &old),
                 list("pending"),
                 lease("lease", "w", "driver_a"),
@@ -448,7 +447,7 @@ mod tests {
     fn a_report_or_bind_after_a_reconnect_is_too_late() {
         let report = json!({"intent_id": I1, "lease_epoch": 1, "outcome": {"kind": "done"}});
         let bind = json!({"swarm_id": SWARM, "member_id": "bob", "intent_id": I2,
-            "binding": {"kind": "paseo", "agent_id": "agent-bob"},
+            "binding": {"kind": "paseo", "handle": "agent-bob"},
             "operation_id": "op-bind"});
         run(
             "late report and bind",
@@ -507,36 +506,59 @@ mod tests {
         );
     }
 
-    /// The new Driver principal settles what it inherits, whether the kernel restarted
-    /// or the old Driver was superseded.
+    /// After a restart the intent stays pinned to the principal that leased it (SPEC
+    /// §15.8 "Unknown outcomes never cross domains", which replaces §14.7's "the
+    /// attached Driver settles what it inherits"): another principal that attaches
+    /// has its evidence ignored, and the pinned principal settles it on its return.
     #[test]
-    fn another_driver_settles_what_it_inherits() {
-        for (name, change) in [
-            ("superseded", json!([])),
-            ("restarted", json!([{"name": "restart", "restart": true}])),
-        ] {
-            let mut steps = vec![
+    fn only_the_pinned_driver_settles_after_a_restart() {
+        run(
+            "restarted",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-            ];
-            steps.extend(change.as_array().unwrap().iter().cloned());
-            steps.extend([
+                {"name": "restart", "restart": true},
                 attach("takeover", "x", "driver_b", 2),
                 evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")]),
-            ]);
-            run(
-                name,
-                &fixture(json!([intent(I1, "archive")])),
-                &json!(steps),
-                &json!({
-                    "step_expectations": [
-                        {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
-                        {"name": "takeover", "result_fields": {"driver_epoch": 2}}],
-                    "intent_counts": {"done": 1},
-                    "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
-                }),
-            );
-        }
+                attach("back", "w2", "driver_a", 1),
+                evidence("settles", "w2", "driver_a", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "takeover", "result_fields": {"driver_epoch": 2}},
+                    {"name": "reconcile", "result": {"resolved": [], "stale_sessions": []}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
+            }),
+        );
+    }
+
+    /// Another driver's attach never touches this driver's attachment or leases (SPEC
+    /// §15.4 "Fencing per driver"): the lease stays, the other driver's evidence for
+    /// it is ignored, and the leasing driver's settles it.
+    #[test]
+    fn another_drivers_attach_leaves_the_intent_lease_alone() {
+        run(
+            "another driver attached",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                lease("lease", "w", "driver_a"),
+                attach("other", "x", "driver_b", 2),
+                evidence("ignored", "x", "driver_b", &[(I1, 1, "done")]),
+                evidence("settles", "w", "driver_a", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "other", "result_fields": {"driver_epoch": 2}},
+                    {"name": "ignored", "result": {"resolved": [], "stale_sessions": []}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 0, "intent.reconcile": 1}
+            }),
+        );
     }
 
     /// During `draining_out` the evidence settles a frozen intent too: the manifest shows
@@ -546,8 +568,7 @@ mod tests {
     fn evidence_settles_during_a_drain_and_the_hand_back_follows() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(json!([
@@ -555,8 +576,8 @@ mod tests {
             leased(I2, "publish", "uncertain")
         ]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let of_transition = |name: &str, method: &str, params: Value| {
             let params = with(
                 params,
@@ -570,13 +591,13 @@ mod tests {
             &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
                 evidence("reconcile", "w", "driver_a", &[(I1, 1, "done"), (I2, 1, "refused")]),
-                of_transition("manifest", "swarm.mode.manifest", json!({"swarm_id": SWARM})),
-                of_transition("c", "swarm.mode.commit", json!({"operation_id": "op-c"})),
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                of_transition("manifest", "paseo.swarm.mode.manifest", json!({"swarm_id": SWARM})),
+                of_transition("c", "paseo.swarm.mode.commit", json!({"operation_id": "op-c"})),
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),
@@ -617,12 +638,18 @@ mod tests {
     fn check_refusal(name: &str, intent: Value, refuse: &[Value; 2], want: bool) {
         let key = intent["replay_key"].clone();
         let epoch = intent["lease_epoch"].clone();
+        // The `cleanup` of an intent of the extension is marked as its work (SPEC §15.12).
+        let origin = if intent["kind"] == "rebind" {
+            "placement"
+        } else {
+            "superseded"
+        };
         let mut lists = json!({"name": "after", "result_fields": {
             "intents.0.state": "failed", "intents.0.lease_epoch": epoch}});
         let mut lease_fields = json!({"name": "lease", "result": {"intents": []}});
         if want {
             lists["result_fields"] = json!({"intents.0.kind": "cleanup",
-                "intents.0.state": "pending", "intents.0.origin": "superseded",
+                "intents.0.state": "pending", "intents.0.origin": origin,
                 "intents.0.outcome_unknown": false, "intents.0.lease_epoch": 0,
                 "intents.0.replay_key": key, "intents.1.state": "failed",
                 "intents.1.lease_epoch": epoch});
@@ -715,18 +742,15 @@ mod tests {
     fn a_refusal_after_an_operator_retry_cleans_up_the_first_attempt() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([
+        let f = fixture(json!([
             intent(I1, "reset"),
             with(
                 intent(I2, "create"),
                 json!({"member_id": "bob", "depends_on": [I1]})
             )
         ]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
         let bind = json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I1,
-            "binding": {"kind": "paseo", "agent_id": "agent-late"}, "operation_id": "op-late"});
+            "binding": {"kind": "paseo", "handle": "agent-late"}, "operation_id": "op-late"});
         let cleaned = json!({"lease_epoch": 1, "outcome": {"kind": "done"},
             "use_results": {"intent_id": "cleanup.intents.0.intent_id"}});
         run(
@@ -737,7 +761,7 @@ mod tests {
                 lease("first", "w", "driver_a"),
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 lease("second", "w", "driver_a"),
                 refusal("refused", I1, 2),
                 step("late", "w", "driver_a", "session.bind", bind),
@@ -792,7 +816,7 @@ mod tests {
         ] {
             let mut f = fixture(json!([intent(I1, "reset")]));
             f["principals"]["driver_a"]["capabilities"] =
-                json!(["ack", "lifecycle", "idempotent_lifecycle"]);
+                json!(["ack", "lifecycle", "idempotent_lifecycle", "ext.paseo"]);
             let mut steps = vec![
                 attach("attach", "w", "driver_a", 1),
                 lease("first", "w", "driver_a"),
@@ -829,8 +853,13 @@ mod tests {
         ]));
         let entries = [(I1, 2, "refused"), (I2, 2, "refused")];
         let pair = |kind: &str| {
+            let origin = if kind == "rebind" {
+                "placement"
+            } else {
+                "superseded"
+            };
             json!([{"kind": kind, "state": "failed"},
-                {"kind": "cleanup", "state": "pending", "origin": "superseded"}])
+                {"kind": "cleanup", "state": "pending", "origin": origin}])
         };
         run(
             "two refusals",
@@ -848,10 +877,7 @@ mod tests {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
         for by_report in [true, false] {
-            let mut f = fixture(json!([leased(I1, "reset", "uncertain")]));
-            f["grants"] = json!([{"operator": "operator", "kind": "operation",
-                "method": "intent.resolve", "operation_id": "op-retry",
-                "request": {"method": "intent.resolve", "params": retry}}]);
+            let f = fixture(json!([leased(I1, "reset", "uncertain")]));
             let refuse = |name: &str| {
                 if by_report {
                     refusal(name, I1, 2)
@@ -864,7 +890,7 @@ mod tests {
                 &f,
                 &json!([
                     attach("attach", "w", "driver_a", 1),
-                    {"name": "retry", "caller": "operator", "method": "intent.resolve",
+                    {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve",
                         "params": retry},
                     lease("lease", "w", "driver_a"),
                     with(refuse("failed"), json!({"fail_point": "store.lifecycle.commit"})),
@@ -896,7 +922,7 @@ mod tests {
             json!({"member_id": "kid", "generation": 1, "origin": "spawn"})
         )]));
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
-            "provider": "codex", "state": "admitted"}]);
+            "pool": "codex", "state": "admitted"}]);
         run(
             "never bound",
             &f,
@@ -919,27 +945,26 @@ mod tests {
     fn a_cleanup_issued_during_a_drain_is_handed_back() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(json!([leased_again(I1, "reset", "uncertain", true)]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let key = format!("rk-{I1}");
         run(
             "drain",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 evidence("refused", "w", "driver_a", &[(I1, 2, "refused")]),
                 lease("lease", "w", "driver_a"),
-                {"name": "c", "caller": "operator", "method": "swarm.mode.commit",
+                {"name": "c", "caller": "operator", "method": "paseo.swarm.mode.commit",
                     "params": {"operation_id": "op-c",
                         "use_results": {"transition_id": "b.transition_id"}}},
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),

@@ -6,7 +6,9 @@
 macro_rules! service_tests {
     ($store:ty) => {
     use serde_json::{Value, json};
+    use swarm_kernel_core::authority::Authority;
     use swarm_kernel_core::delivery::DeliveryState;
+    use swarm_kernel_core::traits::AuthorityStore as _;
     use swarm_kernel_core::ids::DeliveryId;
     use swarm_kernel_server::Event;
     use swarm_kernel_server::conn::{Connection, Step};
@@ -21,14 +23,14 @@ macro_rules! service_tests {
     const NOW: u64 = 1_700_000_000_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                {"member_id": "carol", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}})
     }
 
     fn msg(seq: u64, from: &str, to: &str) -> Value {
@@ -52,14 +54,14 @@ macro_rules! service_tests {
     /// alice, bob and carol bound through `driver`; D1 alice→bob and D2 carol→bob queued.
     fn fixture(idempotent: bool) -> Value {
         let caps = if idempotent {
-            json!(["ack", "idempotent_deliver"])
+            json!(["ack", "lifecycle", "idempotent_deliver"])
         } else {
-            json!(["ack"])
+            json!(["ack", "lifecycle"])
         };
         json!({
-            "policy": policy(), "policy_revision": 1,
+            "attached": true, "policy": policy(), "policy_revision": 1,
             "principals": {
-                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": caps}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
@@ -74,6 +76,33 @@ macro_rules! service_tests {
 
     fn harness() -> Harness<S> {
         Harness::<S>::from_fixture(&fixture(false)).unwrap()
+    }
+
+    /// The driver leases an intent to bind `member`, whose session it is to replace if there is
+    /// one, and gets the params of that bind.
+    fn to_bind(h: &mut Harness<S>, member: &str) -> Value {
+        let intent = "int_0123456789ABCDEFGHJKMNPQRS";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut i = json!({"intent_id": intent, "kind": "create", "member_id": member,
+            "origin": "apply", "replay_key": "rk", "launch_digest": digest,
+            "prompt_digest": digest});
+        if let Ok(session) = h.session_of(member) {
+            i["kind"] = json!("reset");
+            i["expected_session"] = session;
+        }
+        h.seed_intents(&json!({"intents": [i]})).unwrap();
+        let d = h.caller("driver").unwrap();
+        let work = h.call(&d, "driver.intents", &json!({"swarm_id": SWARM}));
+        assert_eq!(work.result.unwrap()["intents"][0]["intent_id"], json!(intent));
+        json!({"swarm_id": SWARM, "member_id": member, "intent_id": intent,
+            "binding": {"kind": "paseo", "handle": "new"}, "operation_id": "bind"})
+    }
+
+    /// The host of this Swarm still has it, so a policy needs no approval.
+    fn native() -> Harness<S> {
+        let mut f = fixture(false);
+        f["attached"] = json!(false);
+        Harness::<S>::from_fixture(&f).unwrap()
     }
 
     fn send(
@@ -105,7 +134,11 @@ macro_rules! service_tests {
         point: &'static str,
         op: impl Fn(&mut Harness<S>) -> swarm_kernel_testkit::harness::Response,
     ) {
-        let mut h = harness();
+        let policy = point == points::COMMIT_POLICY;
+        let mut h = if policy { native() } else { harness() };
+        if point == points::LIFECYCLE {
+            to_bind(&mut h, "lead");
+        }
         let before = h.service.store().snapshot_text();
         h.faults.arm(point, 1);
         let r = op(&mut h);
@@ -123,6 +156,26 @@ macro_rules! service_tests {
         );
     }
 
+    /// The connection refuses a method of the extension without the echo as well. This is the
+    /// check of the service alone, for a caller that comes another way.
+    #[test]
+    fn the_service_refuses_the_extension_to_who_has_no_echo() {
+        let mut h = harness();
+        let caller = h.caller("operator").unwrap();
+        let list = json!({"locator": "loc", "team_id": "t", "operation_id": "r"});
+        let frame = json!({"id": 1, "method": "paseo.swarm.register", "params": list}).to_string();
+        let mut with = Connection::authenticated(caller.clone().with_extension(true));
+        let step = with.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
+        let Step::Execute { method, params, .. } = step else { panic!("{step:?}") };
+        let mut ask = |echo| {
+            let who = caller.clone().with_extension(echo);
+            let reply = h.service.handle(&who, method, params.clone());
+            reply.result.err().map(|e| e.code().as_str())
+        };
+        assert_eq!(ask(false), Some("forbidden"));
+        assert_ne!(ask(true), Some("forbidden"));
+    }
+
     #[test]
     fn every_store_failpoint_leaves_no_partial_state() {
         atomic(points::ADMIT, |h| send(h, "alice", "bob", "k1"));
@@ -131,17 +184,18 @@ macro_rules! service_tests {
             let o = h.caller("operator").unwrap();
             h.call(
                 &o,
-                "swarm.register",
+                "paseo.swarm.register",
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         });
-        atomic(points::BIND_SESSION, |h| {
+        atomic(points::LIFECYCLE, |h| {
             let d = h.caller("driver").unwrap();
             h.call(
                 &d,
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
-                "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
+                "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
+                "binding": {"kind": "paseo", "handle": "a"}, "operation_id": "b1"}),
             )
         });
         // One lease call moves two deliveries in one transaction.
@@ -170,7 +224,7 @@ macro_rules! service_tests {
 
     #[test]
     fn a_fault_after_commit_loses_only_the_response() {
-        let mut h = harness();
+        let mut h = native();
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(commit(&mut h, 1, "op-1").code(), Some("internal"));
         // The change is durable, and the retry returns the original result.
@@ -267,6 +321,8 @@ macro_rules! service_tests {
         let big_id = big.ok().unwrap()["message_id"].clone();
         let big_dlv: DeliveryId = big.ok().unwrap()["delivery_id"].as_str().unwrap().parse().unwrap();
         let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let o = h.caller("operator").unwrap();
         let get = h.call(&o, "message.get", &json!({"message_id": big_id}));
         assert_eq!(get.code(), Some("internal"));
@@ -317,6 +373,8 @@ macro_rules! service_tests {
         h.clock.advance(600_000);
         let behind = send(&mut h, "alice", "carol", "behind").ok().unwrap()["delivery_id"].clone();
         let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let lease = |h: &mut Harness<S>, max: u64| -> Vec<Value> {
             h.call(&d, "driver.lease", &json!({"max": max})).ok().unwrap()["leases"]
                 .as_array().unwrap().iter().map(|l| l["delivery_id"].clone()).collect()
@@ -378,6 +436,7 @@ macro_rules! service_tests {
         };
         let mut h = harness();
         let fixture_operator = h.caller("operator").unwrap().principal;
+        let fixture_driver = h.caller("driver").unwrap().principal;
         let rng = SeededRandom::new(77);
         let at = WallMs(NOW);
         let store = h.service.store_mut();
@@ -389,9 +448,10 @@ macro_rules! service_tests {
         assert!(create_principal(store, &rng, Some(ghost), PrincipalKind::Driver, at).is_err());
 
         // The operator registers a swarm: it and its driver gain it.
-        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
+            .with_extension(true);
         operator.credential_epoch = Some(1);
-        let reg = h.call(&operator, "swarm.register",
+        let reg = h.call(&operator, "paseo.swarm.register",
             &json!({"locator": "loc", "team_id": "t", "operation_id": "r"}));
         let swarm: swarm_kernel_core::ids::SwarmId =
             reg.ok().unwrap()["swarm_id"].as_str().unwrap().parse().unwrap();
@@ -456,7 +516,7 @@ macro_rules! service_tests {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids, vec![fixture_operator, op.principal, early.principal, late.principal]);
+        assert_eq!(ids, vec![fixture_operator, fixture_driver, op.principal, early.principal, late.principal]);
     }
 
     /// Revoking an operator returns the Swarms it leaves without a live operator
@@ -523,7 +583,7 @@ macro_rules! service_tests {
         scope(store, a, total);
         scope(store, b, total);
         assert_eq!(revoke_principal(store, &a, at).unwrap(), none);
-        let last = Revocation { orphaned_count: 1, orphaned: vec![swarm(total)] };
+        let last = Revocation { orphaned_count: 1, orphaned: vec![swarm(total)], ..Revocation::default() };
         assert_eq!(revoke_principal(store, &b, at).unwrap(), last);
     }
 
@@ -576,7 +636,7 @@ macro_rules! service_tests {
         }
     }
 
-    /// `swarm.register` refuses, inside its own transaction, an operator revoked after
+    /// `paseo.swarm.register` refuses, inside its own transaction, an operator revoked after
     /// the request's credential was checked (SPEC §12.2). A caller without a credential
     /// epoch skips that check, which puts the test in the same position. A rotation in
     /// between does not matter: the operator and its Swarms survive it. An operator the
@@ -596,12 +656,13 @@ macro_rules! service_tests {
             .unwrap()
             .principal;
         let PrincipalRef::Operator(op_id) = op else { panic!() };
-        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, [])
+            .with_extension(true);
         assert_eq!(operator.credential_epoch, None);
         let reg = |team: &str, id: &str| json!({"locator": "loc", "team_id": team, "operation_id": id});
 
         rotate_principal(h.service.store_mut(), &rng, &op, at).unwrap();
-        let first = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        let first = h.call(&operator, "paseo.swarm.register", &reg("a", "r1"));
         assert_eq!(first.ok().unwrap()["created"], json!(true));
 
         let done = revoke_principal(h.service.store_mut(), &op, at).unwrap();
@@ -609,9 +670,10 @@ macro_rules! service_tests {
 
         // An operator without a stored row is refused as well: its identity is uncertain.
         let ghost_id = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-        let ghost = swarm_kernel_server::Caller::operator(ghost_id, []);
+        let ghost = swarm_kernel_server::Caller::operator(ghost_id, [])
+            .with_extension(true);
         let swarms = h.service.store().swarms().unwrap().len();
-        let unknown = h.call(&ghost, "swarm.register", &reg("c", "r3"));
+        let unknown = h.call(&ghost, "paseo.swarm.register", &reg("c", "r3"));
         assert_eq!(unknown.code(), Some("unauthenticated"));
         assert_eq!(h.service.store().swarms().unwrap().len(), swarms);
 
@@ -622,18 +684,18 @@ macro_rules! service_tests {
         let before = state(&h);
         assert!(before.1.is_empty());
         let late = reg("b", "r2");
-        assert_eq!(h.call(&operator, "swarm.register", &late).code(), Some("unauthenticated"));
+        assert_eq!(h.call(&operator, "paseo.swarm.register", &late).code(), Some("unauthenticated"));
         assert_eq!(state(&h), before, "nothing was written");
         let key = OperationKey {
             principal: op,
-            method: "swarm.register",
+            method: "paseo.swarm.register",
             operation_id: OperationId::parse("r2").unwrap(),
         };
         assert!(h.service.store().operation(&key).unwrap().is_none());
 
         // The connection then closes, as for any request of a revoked principal.
         let mut conn = Connection::authenticated(operator.clone());
-        let frame = json!({"id": 1, "method": "swarm.register", "params": late}).to_string();
+        let frame = json!({"id": 1, "method": "paseo.swarm.register", "params": late}).to_string();
         let step = conn.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { id, method, params } = step else { panic!("{step:?}") };
         let reply = h.service.handle(&operator, method, params);
@@ -643,7 +705,7 @@ macro_rules! service_tests {
         // A real connection carries its epoch: the stored result of an operation that
         // committed before the revocation is not returned either.
         operator.credential_epoch = Some(2);
-        let again = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        let again = h.call(&operator, "paseo.swarm.register", &reg("a", "r1"));
         assert_eq!(again.code(), Some("unauthenticated"));
     }
 
@@ -756,26 +818,100 @@ macro_rules! service_tests {
         // A newer alice → bob message is queued behind; carol was served least recently.
         send(&mut h, "alice", "bob", "again").ok().unwrap();
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let next = h.call(&d, "driver.lease", &json!({"max": 1}));
         assert_eq!(next.ok().unwrap()["leases"][0]["delivery_id"], json!(D2));
     }
 
+    /// Two leases from before a restart: D1 of `driver`, which declared no
+    /// `idempotent_deliver`, and D3 of `sure`, which did.
+    fn leased_by_two() -> Harness<S> {
+        let mut f = fixture(false);
+        f["principals"]["sure"] = json!({"kind": "driver", "id": SURE, "scopes": [SWARM],
+            "capabilities": ["ack", "lifecycle", "idempotent_deliver"]});
+        f["sessions"][2]["driver_id"] = json!(SURE);
+        f["deliveries"][0] = dlv(D1, 1, "dispatching", 1, false);
+        f["deliveries"][2] = dlv(D3, 3, "dispatching", 1, false);
+        f["deliveries"][2]["lease_holder"] = json!("sure");
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
+        h.tick().unwrap();
+        for d in [D1, D3] {
+            assert_eq!(h.status(&id(d)).unwrap().state, DeliveryState::Dispatching);
+        }
+        h.restart().unwrap()
+    }
+
+    const SURE: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+
+    fn is(h: &Harness<S>, d: &str, state: DeliveryState, unknown: bool) {
+        let s = h.status(&id(d)).unwrap();
+        assert_eq!((s.state, s.outcome_unknown), (state, unknown), "{d}");
+    }
+
+    /// SPEC §14.2: a restart ends every attachment, so every lease from before it
+    /// lapses by its recorded capability, at the latest with the first timer pass.
     #[test]
-    fn restart_grace_then_lapse_rule() {
-        let mut h = harness();
-        let d = h.caller("driver").unwrap();
-        h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
+    fn the_first_timer_pass_after_a_restart_lapses_every_lease() {
+        let mut h = leased_by_two();
+        h.tick().unwrap();
+        is(&h, D1, DeliveryState::Uncertain, true);
+        is(&h, D3, DeliveryState::Queued, true);
+    }
+
+    /// A driver may be back before the first timer pass. Its attach does the same, and
+    /// what it leases again is the same delivery.
+    #[test]
+    fn an_attach_before_the_first_timer_pass_lapses_every_lease() {
+        let mut h = leased_by_two();
+        h.attach().unwrap();
+        is(&h, D1, DeliveryState::Uncertain, true);
+        is(&h, D3, DeliveryState::Queued, true);
+        let d = h.caller("sure").unwrap();
+        let again = h.call(&d, "driver.lease", &json!({"max": 16})).result.unwrap();
+        assert_eq!(again["leases"][0]["delivery_id"], json!(D3), "{again:?}");
+        assert_eq!(again["leases"][0]["lease_epoch"], json!(2));
+        is(&h, D3, DeliveryState::Dispatching, true);
+        assert_eq!(again["leases"].as_array().unwrap().len(), 1);
+    }
+
+    /// After a restart only `driver.reconcile` brings late evidence.
+    #[test]
+    fn late_evidence_after_a_restart_comes_by_reconcile_only() {
+        for (evidence, state, unknown) in [
+            ("handed_off", DeliveryState::HandedOff, true),
+            ("not_attempted", DeliveryState::Uncertain, true),
+            ("unknown", DeliveryState::Uncertain, true),
+        ] {
+            let mut h = leased_by_two();
+            h.attach().unwrap();
+            let d = h.caller("driver").unwrap();
+            let report = json!({"delivery_id": D1, "lease_epoch": 1,
+                "outcome": {"kind": "handed_off"}});
+            let r = h.call(&d, "driver.report", &report);
+            assert_eq!(r.code(), Some("conflict"));
+            let body: Value = serde_json::from_slice(&r.raw).unwrap();
+            assert_eq!(body["error"]["data"]["reason"], json!("epoch_advanced"));
+            is(&h, D1, DeliveryState::Uncertain, true);
+            let entry = json!({"delivery_id": D1, "lease_epoch": 1, "evidence": evidence});
+            let r = h.call(&d, "driver.reconcile", &json!({"sessions": [], "deliveries": [entry]}));
+            assert!(r.ok().is_some(), "{evidence}: {:?}", r.code());
+            is(&h, D1, state, unknown);
+        }
+    }
+
+    /// The revocation asks for no authority: nothing else would end such a lease.
+    #[test]
+    fn a_lease_of_a_swarm_that_is_not_of_the_kernel_lapses_too() {
+        let mut f = fixture(true);
+        f["deliveries"][0] = dlv(D1, 1, "dispatching", 1, false);
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
+        let mut native = h.service.store().authority(&h.swarm).unwrap().unwrap();
+        native.authority = Authority::Native;
+        FixtureStore::seed_authority(h.service.store_mut(), native).unwrap();
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(59_999);
         h.tick().unwrap();
-        assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Dispatching);
-        h.clock.advance_monotonic(1);
-        h.tick().unwrap();
-        let s = h.status(&id(D1)).unwrap();
-        assert_eq!(
-            (s.state, s.outcome_unknown),
-            (DeliveryState::Uncertain, true)
-        );
+        is(&h, D1, DeliveryState::Queued, true);
     }
 
     #[test]
@@ -849,10 +985,9 @@ macro_rules! service_tests {
         let mut h = harness();
         let d = h.caller("driver").unwrap();
         // alice rebinds (epoch 2) after D1 was admitted.
-        let bind = json!({"swarm_id": SWARM, "member_id": "alice",
-            "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "rebind"});
+        let bind = to_bind(&mut h, "alice");
         assert_eq!(
-            h.call(&d, "session.bind", &bind).ok().unwrap()["session"]["epoch"],
+            h.call(&d, "session.bind", &bind).result.unwrap()["session"]["epoch"],
             json!(2)
         );
         let lease = h.call(&d, "driver.lease", &json!({"max": 1}));
@@ -862,7 +997,7 @@ macro_rules! service_tests {
     #[test]
     fn a_handoff_holds_the_slot_until_the_next_occupancy_report() {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         // D1 alice→bob and D2 alice→carol: different recipients, one codex slot.
         fx["messages"][1] = msg(2, "alice", "carol");
         let mut h = Harness::<S>::from_fixture(&fx).unwrap();
@@ -889,7 +1024,7 @@ macro_rules! service_tests {
     /// D1 alice→bob and D2 carol→bob queued, one codex slot.
     fn capped_at_one() -> Harness<S> {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         Harness::<S>::from_fixture(&fx).unwrap()
     }
 
@@ -995,32 +1130,20 @@ macro_rules! service_tests {
     }
 
     #[test]
-    fn a_failed_grace_write_is_retried_and_keeps_the_others() {
+    fn a_failed_revocation_is_retried_and_keeps_the_others() {
         let mut h = harness();
         let d = h.caller("driver").unwrap();
         h.call(&d, "driver.lease", &json!({"max": 16}))
             .ok()
             .unwrap();
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(60_000);
-        // The first lapse write fails; the second delivery still lapses.
-        h.faults.arm(points::APPLY, 1);
+        // The write of both fails, and then the one of the first alone.
+        h.faults.arm(points::APPLY, 2);
         h.tick().unwrap();
-        let states = |h: &Harness<S>| {
-            (
-                h.status(&id(D1)).unwrap().state,
-                h.status(&id(D2)).unwrap().state,
-            )
-        };
-        assert_eq!(
-            states(&h),
-            (DeliveryState::Dispatching, DeliveryState::Uncertain)
-        );
+        is(&h, D1, DeliveryState::Dispatching, false);
+        is(&h, D2, DeliveryState::Uncertain, true);
         h.tick().unwrap();
-        assert_eq!(
-            states(&h),
-            (DeliveryState::Uncertain, DeliveryState::Uncertain)
-        );
+        is(&h, D1, DeliveryState::Uncertain, true);
     }
 
     #[test]
@@ -1064,7 +1187,7 @@ macro_rules! service_tests {
     #[test]
     fn a_failed_reconcile_leaves_occupancy_unchanged() {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         fx["messages"][1] = msg(2, "alice", "carol");
         let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         let d = h.caller("driver").unwrap();
@@ -1089,7 +1212,9 @@ macro_rules! service_tests {
     #[test]
     fn the_capability_recorded_with_a_lease_governs_its_transitions() {
         // Leased by a driver without idempotent_deliver...
-        let mut h = harness();
+        let mut f = fixture(false);
+        f["passphrases"] = json!(["operator"]);
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
         let d = h.caller("driver").unwrap();
         h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
         h.clock.advance_monotonic(120_000);
@@ -1097,6 +1222,7 @@ macro_rules! service_tests {
         let resolve = json!({"swarm_id": SWARM, "delivery_id": D1, "action": "requeue",
             "accept_duplicate": true, "operation_id": "rq"});
         let op = h.caller("operator").unwrap();
+        h.approve("operator", "delivery.resolve", &resolve).unwrap();
         h.call(&op, "delivery.resolve", &resolve).ok().unwrap();
         h.call(&d, "driver.lease", &json!({"max": 16}))
             .ok()

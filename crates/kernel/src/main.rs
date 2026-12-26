@@ -8,38 +8,58 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef};
+use swarm_kernel_core::traits::{
+    DamageStore as _, FaultInjector, NoFaults, PrincipalRef, Revocation, StoreError,
+};
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
-use swarm_kernel_store::{OpenError, SqliteStore};
+use swarm_kernel_store::{Holder, NobodysLeft, OpenError, Shown, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
-use swarm_kernel::{config, log, os, reading};
-use swarm_kernel::{operator, terminal};
+#[cfg(unix)]
+use swarm_kernel::{config, log};
+use swarm_kernel::{leaked, operator, sessions, summary, terminal};
+use swarm_kernel::{os, reading};
+use swarm_kernel_core::credential::Leaked;
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
+use swarm_kernel_proto::SUPPORTED_VERSIONS;
+use swarm_kernel_proto::envelope::parse_params;
 
-const PROTOCOL_VERSIONS: [&str; 3] = ["0.1", "0.2", "0.3"];
+/// The protocol versions this kernel offers (SPEC §5).
+fn protocol_versions() -> Vec<String> {
+    SUPPORTED_VERSIONS.iter().map(ToString::to_string).collect()
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let invocation = match cli::parse(&args) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("swarm-kernel: {e}");
+            complain(&e);
             return ExitCode::from(2);
         }
     };
     match run(invocation) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // `eprintln!` would panic, and change the exit status, if stderr were
-            // unwritable.
-            let _ = writeln!(std::io::stderr(), "swarm-kernel: {e}");
+            complain(&e);
             ExitCode::from(1)
         }
     }
+}
+
+/// Prints a message on stderr. It may hold text that somebody else chose, such as a
+/// request file's, so nothing in it acts on the terminal. `eprintln!` would panic, and
+/// change the exit status, if stderr were unwritable.
+fn complain(text: &str) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "swarm-kernel: {}",
+        operator::message(text)
+    );
 }
 
 /// Prints one JSON object on stdout.
@@ -54,15 +74,16 @@ fn run(inv: Invocation) -> Result<(), String> {
     match inv.command {
         Command::Version => emit(&json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "protocol_versions": PROTOCOL_VERSIONS,
+            "protocol_versions": protocol_versions(),
         })),
         Command::Status => status(&home::resolve(inv.home.as_deref())?),
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),
         Command::List => {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
-            let (store, _lock) = open_store(&home)?;
-            let list = auth::list_principals(&store).map_err(admin)?;
+            let (store, _lock) = open_beside_damage(&home)?.map_err(opening)?;
+            store.take_damage();
+            let list = auth::list_principals(&store).map_err(|e| needed(&store, e))?;
             let items: Vec<Value> = list
                 .iter()
                 .map(|p| {
@@ -81,38 +102,107 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .collect();
             emit(&json!({ "principals": items }))
         }
-        Command::Revoke { id } => {
+        Command::Revoke { id, leaked } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (mut store, _lock) = open_store(&home)?;
-            let done = auth::revoke_principal(&mut store, &id, os::now()).map_err(admin)?;
-            let out = json!({
-                "principal_id": name(&id),
-                "revoked": true,
-                "orphaned_swarm_count": done.orphaned_count,
-                "orphaned_swarms": done.orphaned.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            });
-            // The revocation is committed: failing to print is not failing to revoke
-            // (SPEC §12.3). `eprintln!` would panic if stderr were unwritable too.
-            if let Err(e) = emit(&out) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: {} is revoked, but {e}",
-                    name(&id)
+            let (store, lock) =
+                open_ledger(&home, SqliteStore::open_to_revoke)?.map_err(|e| match e {
+                    OpenError::Corrupt
+                    | OpenError::OtherSchema
+                    | OpenError::NobodysPassphrase
+                    | OpenError::DamagedUpgrade(_) => not_revoked(&e, &name(&id)),
+                    e @ (OpenError::Incompatible(_) | OpenError::WrongNumber(_)) => format!(
+                        "{}. {} is not revoked and nothing was recorded",
+                        opening(e),
+                        name(&id)
+                    ),
+                    e => opening(e),
+                })?;
+            // Through the service, so every session a revoked driver owns ends in the
+            // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
+            // While the kernel runs, its timer ends the attachments in memory.
+            // Without the start scan: no damaged delivery or Swarm stops a revocation
+            // (SPEC §15.4 "Damaged records").
+            let mut service = local_service(store);
+            let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
+                KernelError::NotFound => NOBODY_TO_REVOKE.to_owned(),
+                KernelError::Conflict(_) => {
+                    "the store refused the change: a session changed meanwhile; try again"
+                        .to_owned()
+                }
+                _ => format!("the store refused the change ({})", e.code().as_str()),
+            })?;
+            let mut out = serde_json::Map::new();
+            out.insert("principal_id".into(), json!(name(&id)));
+            out.insert("revoked".into(), json!(true));
+            out.insert("orphaned_swarm_count".into(), json!(done.orphaned_count));
+            let orphaned = done.orphaned.iter().map(ToString::to_string);
+            out.insert("orphaned_swarms".into(), orphaned.collect());
+            let nobodys = match &id {
+                PrincipalRef::Operator(op) => nobodys_left(service.store(), op),
+                _ => None,
+            };
+            // The revocation is committed. What it left ends in a transaction of its own, on a
+            // ledger that a kernel could rely on: damage that stops it must not keep the token
+            // alive. The next run does what this one could not.
+            drop(service);
+            drop(lock);
+            let ended = leaked.then(|| end_leaked(&home, &id));
+            if let Some(Ok(l)) = &ended {
+                out.extend(leaked::fields(&id, l));
+            }
+            // Failing to print is not failing to revoke (SPEC §12.3). `eprintln!` would panic
+            // if stderr were unwritable too.
+            if let Err(e) = emit(&Value::Object(out)) {
+                complain(&format!("{} is revoked, but {e}", name(&id)));
+            }
+            for swarm in &done.unsettled {
+                complain(&format!(
+                    "the records of {swarm} are damaged. The sessions there have ended, but \
+                     their open deliveries and lifecycle intents were not settled."
+                ));
+            }
+            if done.unsettled_unnamed > 0 {
+                complain(&format!(
+                    "{} ended session(s) belong to a Swarm that cannot be read. Their open \
+                     deliveries and lifecycle intents were not settled.",
+                    done.unsettled_unnamed
+                ));
+            }
+            if done.incomplete {
+                complain(
+                    "some stored principals or scopes cannot be read, so the orphaned Swarms \
+                     listed may be incomplete.",
                 );
+            }
+            for text in left_text(&id, &done).into_iter().chain(nobodys) {
+                complain(&text);
             }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).
             if done.orphaned_count > 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: {} Swarm(s) now have no operator and cannot be changed, \
-                     switched or downgraded. To give one to another operator, stop the kernel \
-                     and run: swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>",
+                complain(&format!(
+                    "{} Swarm(s) now have no operator and cannot be changed, switched or \
+                     downgraded. To give one to another operator, stop the kernel and run: \
+                     swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>",
                     done.orphaned_count
-                );
+                ));
             }
-            Ok(())
+            match ended {
+                Some(Ok(l)) => {
+                    for line in leaked::advice_revoked(&id, &l) {
+                        complain(&line);
+                    }
+                    Ok(())
+                }
+                Some(Err(e)) => Err(format!("{e}. {}", leaked::not_ended(&id))),
+                None => {
+                    if let PrincipalRef::Driver(_) = &id {
+                        complain(&leaked::goes_on(&id));
+                    }
+                    Ok(())
+                }
+            }
         }
         Command::Create {
             kind,
@@ -131,7 +221,8 @@ fn run(inv: Invocation) -> Result<(), String> {
             let (mut store, _lock) = open_store(&home)?;
             let (id, token) = auth::new_principal(&os::OsRandom, kind).map_err(admin)?;
             deliver(token_file.as_deref(), &id, &token, |t| {
-                auth::commit_principal(&mut store, id, operator, t, os::now())
+                auth::commit_principal(&mut store, id, operator, t, os::now())?;
+                Ok(serde_json::Map::new())
             })
             .map_err(|e| {
                 // stdout failed after the commit: the principal must not stay usable.
@@ -164,10 +255,10 @@ fn run(inv: Invocation) -> Result<(), String> {
                     &os::OsRandom,
                     &op,
                     new_recovery_code,
-                    os::now(),
+                    &os::now,
                 ),
                 PassphraseAction::Recover => {
-                    operator::recover(&mut store, &mut tty, &os::OsRandom, &op, os::now())
+                    operator::recover(&mut store, &mut tty, &os::OsRandom, &op, &os::now)
                 }
                 PassphraseAction::Status => return Err("unreachable".into()),
             }?;
@@ -237,24 +328,116 @@ fn run(inv: Invocation) -> Result<(), String> {
             // Beside a running `serve` the store opens without migrating; the consume
             // is one store transaction (SPEC §12.5, ruling #1504 item 11).
             let (store, _lock) = open_store(&home)?;
-            let mut service = local_service(store)?;
+            let mut service = local_service(store);
             let record = service
                 .handback_consume_local(&id, &swarm, &operation_id, &digest, &consumer)
                 .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
             emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
         }
-        Command::Rotate { id, token_file } => {
+        Command::Credentials { swarm, issuer, all } => {
+            credentials(&home::resolve(inv.home.as_deref())?, swarm, issuer, all)
+        }
+        Command::Sessions { swarm } => sessions(&home::resolve(inv.home.as_deref())?, &swarm),
+        Command::AcceptSessions {
+            operator,
+            swarm,
+            members,
+        } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            accept_sessions(&home, &operator, &swarm, members)
+        }
+        Command::Rotate {
+            id,
+            token_file,
+            leaked,
+        } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (mut store, _lock) = open_store(&home)?;
+            let (mut store, _lock) = open_ledger(&home, opened_for(&id))?.map_err(|e| {
+                let nobodys = matches!(e, OpenError::NobodysPassphrase);
+                let text = opening(e);
+                if leaked && nobodys {
+                    format!("{text}. {}", leaked::not_done(&id))
+                } else {
+                    text
+                }
+            })?;
+            store.take_damage();
+            // Before a token file is written; the rotation reads the row again.
+            let known = store.principal(&id).map_err(|e| needed(&store, e.into()))?;
+            if leaked && known.as_ref().is_some_and(|p| p.revoked) {
+                return Err(leaked::revoked_already(&id));
+            }
+            let works = known.is_some();
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
-            deliver(token_file.as_deref(), &id, &token, |t| {
-                auth::commit_rotation(&mut store, &id, t, os::now())
-            })
+            let mut rotated = false;
+            let mut ended = None;
+            let done = deliver(token_file.as_deref(), &id, &token, |t| {
+                let more = if leaked {
+                    let l = auth::commit_leaked(&mut store, &os::OsRandom, &id, t, os::now())?;
+                    let fields = leaked::fields(&id, &l);
+                    ended = Some(l);
+                    fields
+                } else {
+                    auth::commit_rotation(&mut store, &id, t, os::now())?;
+                    serde_json::Map::new()
+                };
+                rotated = true;
+                Ok(more)
+            });
+            if let (true, false, true, Err(e)) = (leaked, rotated, works, &done) {
+                return Err(format!("{e}. {}", leaked::not_done(&id)));
+            }
+            if let Some(ended) = &ended {
+                for line in leaked::advice(&id, ended) {
+                    complain(&line);
+                }
+                // The change is committed, whatever became of the output.
+                match &done {
+                    Err(e) if e == STDOUT_FAILED => complain(
+                        "The change stands and the old token is dead. Only the new token is lost. \
+                         Rotate again WITHOUT --leaked: with it, the sessions that you accept \
+                         until then are suspended again",
+                    ),
+                    Err(_) => complain(
+                        "The change stands and the old token is dead. The new token is in the token \
+                         file",
+                    ),
+                    Ok(()) => {}
+                }
+            }
+            if let (true, PrincipalRef::Operator(op)) = (rotated, &id) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {op} has no passphrase now. Until it has one, its requests on \
+                     native Swarms that were never switched need no approval. To set one, run: \
+                     swarm-kernel operator passphrase set --id {op}"
+                );
+                if let Some(text) = nobodys_left(&store, op) {
+                    complain(&text);
+                }
+            }
+            done
         }
     }
+}
+
+/// How the ledger is opened to rotate `id`, or to end what its stolen token left.
+fn opened_for(id: &PrincipalRef) -> Open {
+    match id {
+        PrincipalRef::Operator(_) => SqliteStore::open_to_rotate,
+        _ => SqliteStore::open_beside_damage,
+    }
+}
+
+/// The second half of `principal revoke --leaked` (SPEC §12.2): `id` is revoked already.
+fn end_leaked(home: &Path, id: &PrincipalRef) -> Result<Leaked, String> {
+    let (mut store, _lock) = open_ledger(home, opened_for(id))?.map_err(opening)?;
+    store.take_damage();
+    let done = auth::end_leaked(&mut store, &os::OsRandom, id, os::now());
+    done.map_err(|e| needed(&store, e))
 }
 
 /// `operator approve` (SPEC §12.4): steps 1–2 here, 3–7 in [`operator::approve`].
@@ -289,42 +472,90 @@ fn approve(
                 .and_then(|s| s.parse().ok())
         })
         .ok_or("kernel_not_running: no valid discovery file")?;
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    let params = parse_params(request.method, request.params.clone())
+        .map_err(|e| format!("request file: params: {e}"))?;
+    let named = service.damaged_swarm_named(&params).map_err(|e| {
+        format!(
+            "{}: the record that the request names cannot be read",
+            e.code()
+        )
+    })?;
+    if let Some(swarm) = named {
+        return Err(format!(
+            "corrupt_store: records of {swarm} are damaged, so the kernel does not serve it and \
+             would refuse the approved request. Repair the ledger while the kernel is stopped"
+        ));
+    }
     let mut tty = terminal::open().map_err(|e| e.to_string())?;
-    let (mut store, _lock) = open_store(home)?;
+    service.store_mut().take_damage();
+    let shown = service
+        .store()
+        .at_one_commit(|| operator::approval(&service, &request))
+        .unwrap_or_else(|e| Err(format!("the ledger cannot be read: {e}")));
+    let store = service.store_mut();
+    let with_tables = |store: &SqliteStore, e: String| match damaged_rows(store) {
+        Some(tables) => format!("{e} ({tables})"),
+        None => e,
+    };
+    let shown = shown.map_err(|e| with_tables(store, e))?;
     let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
     let node = store
         .node_id(fresh)
         .map_err(|_| "cannot read the node identity")?;
     let kernel = operator::Kernel { node, instance };
-    let out = operator::approve(
-        &mut store,
+    let approved = operator::approve(
+        store,
         &mut tty,
         &os::OsRandom,
         &request,
+        &shown,
         &receipt,
         ttl,
         kernel,
-        os::now(),
-        &mut |path, body| home::write_token_file(path, body).map(drop),
-    )?;
+        &os::now,
+        &mut |path, body| home::write_receipt_file(path, body).map(drop),
+    );
+    let out = approved.map_err(|e| with_tables(store, e))?;
     emit(&out)
+}
+
+/// Names the tables of the damaged rows that a command met (SPEC §12.3).
+fn damaged_rows(store: &SqliteStore) -> Option<String> {
+    let tables = store.damaged_tables();
+    (!tables.is_empty()).then(|| {
+        format!(
+            "damaged row in the table {} of the ledger; repair it while the kernel is stopped",
+            tables.join(" or ")
+        )
+    })
+}
+
+/// The refusal of a command that could not read what it needs.
+fn needed(store: &SqliteStore, e: AdminError) -> String {
+    match damaged_rows(store) {
+        Some(tables) => format!("corrupt_store: {tables}"),
+        None => admin(e),
+    }
 }
 
 /// A service over `store` for `swarm receipt consume`: no transport and no listener;
 /// it reads and writes only the hand-back record (SPEC §12.5).
-fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
+fn local_service(store: SqliteStore) -> Service<SqliteStore> {
     service_over(store, Config::new(NodeId::from_u128(0)))
 }
 
-fn service_over(store: SqliteStore, config: Config) -> Result<Service<SqliteStore>, String> {
-    Service::new(
+/// No command leases anything, so none reads the leases of every Swarm: a damaged one
+/// stops no command on another (SPEC §15.11).
+fn service_over(store: SqliteStore, config: Config) -> Service<SqliteStore> {
+    Service::without_leases(
         store,
         Arc::new(os::SystemClock::new()),
         Arc::new(os::OsRandom),
         Arc::new(NoFaults),
         config,
     )
-    .map_err(|e| format!("service: {}", e.code().as_str()))
 }
 
 /// A service over `store` for the commands that run while the kernel is stopped: the
@@ -336,7 +567,7 @@ fn offline_service(home: &Path, mut store: SqliteStore) -> Result<Service<Sqlite
     settings.config.node_id = store
         .node_id(fresh)
         .map_err(|_| "cannot read the node identity")?;
-    service_over(store, settings.config)
+    Ok(service_over(store, settings.config))
 }
 
 /// `swarm adopt` is Unix-only, as `swarm downgrade`.
@@ -363,11 +594,11 @@ fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
             return Err("kernel_running: stop `swarm-kernel serve` first".into());
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
     let mut service = offline_service(home, store)?;
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);
-    let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, os::now())?;
+    let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, &os::now)?;
     if !record.adopted {
         // `eprintln!` would panic if stderr were unwritable.
         let _ = writeln!(
@@ -418,7 +649,7 @@ fn prepare(
     let args = steps::Args {
         home: home.to_path_buf(),
         swarm: swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?,
-        native_mode: swarm_kernel_core::authority::NativeMode::parse(native_mode)
+        native_mode: swarm_kernel_core::ext_paseo::switch::NativeMode::parse(native_mode)
             .ok_or("--native-mode is off or shadow")?,
         operation: operation_id
             .parse()
@@ -433,12 +664,11 @@ fn prepare(
         }
     };
     let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
-        OpenError::NeedsMigration(v) => format!("store: {}", steps::older_schema(home, v)),
-        OpenError::Corrupt => format!("corrupt_store: {e}"),
-        e => format!("store: {e}"),
+        OpenError::Corrupt | OpenError::NobodysPassphrase => format!("corrupt_store: {e}"),
+        e => not_opened(e),
     })?;
     let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
-    let mut service = service_over(store, settings.config)?;
+    let mut service = service_over(store, settings.config);
     let done = steps::prepare(&mut service, &args, &mut |path, body| {
         home::write_request_file(path, body)
     })?;
@@ -448,10 +678,10 @@ fn prepare(
         let _ = writeln!(
             err,
             "swarm-kernel: {} is written, but {e}",
-            done.path.display()
+            operator::shown_path(&done.path)
         );
     }
-    let _ = writeln!(err, "{}", done.text);
+    let _ = writeln!(err, "{}", operator::message(&done.text));
     Ok(())
 }
 
@@ -477,12 +707,12 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         LockState::Busy => {
             return Err(
                 "kernel_running: stop `swarm-kernel serve` first; a running kernel \
-                        is downgraded online with swarm.mode.begin"
+                        is downgraded online with paseo.swarm.mode.begin"
                     .into(),
             );
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
     let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
     let request = offline::parse_request(&bytes)?;
     let receipt = offline::receipt_path(receipt, &request)?;
@@ -494,7 +724,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         &mut tty,
         &request,
         &receipt,
-        os::now(),
+        &os::now,
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
     )
     .map_err(|e| {
@@ -507,12 +737,113 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         }
     })?;
     if let Some(note) = &out.note {
-        eprintln!("swarm-kernel: {note}");
+        complain(note);
     }
     emit(&serde_json::to_value(&out.record).map_err(|_| "cannot encode the record")?)
 }
 
 const STDOUT_FAILED: &str = "cannot write the token to stdout";
+
+/// `credential list` (SPEC §12.3): every credential, of a ledger that a kernel would serve,
+/// from one commit. It changes nothing, and no damaged row hides one.
+fn credentials(
+    home: &Path,
+    swarm: Option<String>,
+    issuer: Option<String>,
+    all: bool,
+) -> Result<(), String> {
+    home::check_home(home)?;
+    let swarm = swarm.map(|s| {
+        s.parse()
+            .map_err(|_| "--swarm is not a Swarm ID".to_owned())
+    });
+    let issuer = issuer.map(|i| match parse_principal(&i) {
+        Ok(p @ (PrincipalRef::Operator(_) | PrincipalRef::Driver(_))) => Ok(p),
+        _ => Err("--issuer is not the ID of an operator or a driver".to_owned()),
+    });
+    let which = Shown {
+        swarm: swarm.transpose()?,
+        issuer: issuer.transpose()?,
+        all,
+        now: os::now(),
+    };
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    service
+        .mark_damaged()
+        .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    let store = service.store();
+    let shown = store.at_one_commit(|| {
+        let rows = store.show_credentials(&which)?;
+        let entries = rows.into_iter().map(|c| leaked::entry(&service, c));
+        Ok::<Vec<Value>, StoreError>(entries.collect())
+    });
+    let shown = shown
+        .and_then(|r| r)
+        .map_err(|_| "the ledger cannot be read".to_owned())?;
+    emit(&json!({ "credentials": shown }))
+}
+
+/// `session list` (SPEC §12.3), of a ledger that a kernel would serve. Changes nothing.
+fn sessions(home: &Path, swarm: &str) -> Result<(), String> {
+    home::check_home(home)?;
+    let swarm = swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?;
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let shown = store.at_one_commit(|| sessions::list(&store, &swarm));
+    let shown = shown.map_err(|e| format!("the ledger cannot be read: {e}"))??;
+    print_escaped(&shown)
+}
+
+/// `session accept` (SPEC §12.3), whether or not a kernel runs.
+fn accept_sessions(
+    home: &Path,
+    operator: &str,
+    swarm: &str,
+    members: Vec<String>,
+) -> Result<(), String> {
+    home::check_home(home)?;
+    let operator: OperatorId = operator
+        .parse()
+        .map_err(|_| "--operator is not an operator ID")?;
+    let swarm = swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?;
+    let which = if members.is_empty() {
+        sessions::Which::All
+    } else {
+        let parsed = members.iter().map(|m| m.parse());
+        let parsed: Result<_, _> = parsed.collect();
+        sessions::Which::Members(parsed.map_err(|_| "--member is not a member ID")?)
+    };
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    service
+        .mark_damaged()
+        .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    let open = || terminal::open().map_err(|e| e.to_string());
+    let done = sessions::accept(&mut service, open, operator, &swarm, &which, &os::now)?;
+    let accepted = done.get("accepted").and_then(Value::as_array);
+    if accepted.is_some_and(Vec::is_empty) {
+        complain("nothing was changed: there is no suspended session to accept");
+    }
+    let left = done.get("still_suspended").and_then(Value::as_u64);
+    if let Some(left @ 1..) = left {
+        complain(&format!(
+            "{left} other session(s) of this Swarm are still suspended. Look at them: swarm-kernel \
+             session list --swarm {swarm}"
+        ));
+    }
+    emit(&done).inspect_err(|_| {
+        complain("The change stands. Look at it: swarm-kernel session list");
+    })
+}
+
+/// Prints one JSON object on stdout whose text nothing in the kernel chose: a character that
+/// acts on a terminal is escaped.
+fn print_escaped(value: &Value) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", summary::escaped(value))
+        .and_then(|()| out.flush())
+        .map_err(|_| "cannot write to stdout".to_owned())
+}
 
 /// SPEC §12.2 token delivery. With a token file: create it exclusively, write and
 /// sync the token, then commit; remove the file if the commit fails. Without: commit,
@@ -521,28 +852,34 @@ fn deliver(
     token_file: Option<&Path>,
     id: &PrincipalRef,
     token: &[u8; 32],
-    commit: impl FnOnce(&[u8; 32]) -> Result<(), AdminError>,
+    commit: impl FnOnce(&[u8; 32]) -> Result<serde_json::Map<String, Value>, AdminError>,
 ) -> Result<(), String> {
     let text = auth::token_text(token);
     match token_file {
         Some(path) => {
             let written = home::write_token_file(path, &text)?;
-            if let Err(e) = commit(token) {
+            let mut out = commit(token).map_err(|e| {
                 let _ = std::fs::remove_file(&written);
-                return Err(admin(e));
-            }
-            emit(&json!({
-                "principal_id": name(id),
-                "token_file": written.display().to_string(),
-            }))
+                admin(e)
+            })?;
+            out.insert("principal_id".into(), json!(name(id)));
+            let file = written.display().to_string();
+            out.insert("token_file".into(), json!(file));
+            emit(&Value::Object(out))
         }
         None => {
-            commit(token).map_err(admin)?;
-            emit(&json!({ "principal_id": name(id), "token": text }))
-                .map_err(|_| STDOUT_FAILED.to_owned())
+            let mut out = commit(token).map_err(admin)?;
+            out.insert("principal_id".into(), json!(name(id)));
+            out.insert("token".into(), json!(text));
+            emit(&Value::Object(out)).map_err(|_| STDOUT_FAILED.to_owned())
         }
     }
 }
+
+/// A principal that is revoked already is no error, so its row is not there. The row that a
+/// repair puts back has the old token.
+const NOBODY_TO_REVOKE: &str = "No principal has this ID in the ledger, so nothing is revoked. \
+    If its row was lost, run this command again after the repair and before the kernel starts.";
 
 fn admin(e: AdminError) -> String {
     match e {
@@ -575,26 +912,60 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, String> {
 /// Opens the store for a `principal` command. Holding the lock allows migrating;
 /// while `serve` holds it an older schema is refused (SPEC §12.3).
 fn open_store(home: &Path) -> Result<(SqliteStore, Option<home::Lock>), String> {
-    let faults: Arc<dyn FaultInjector> = Arc::new(NoFaults);
-    match home::lock(home, true)? {
-        LockState::Held(lock) => {
-            let store = SqliteStore::open(home, faults).map_err(|e| e.to_string())?;
-            Ok((store, Some(lock)))
-        }
-        LockState::Busy => match SqliteStore::open_with(home, faults, false) {
-            Ok(store) => Ok((store, None)),
-            Err(OpenError::NeedsMigration(_)) => {
-                Err("the store needs an upgrade; stop the kernel (serve) to upgrade".into())
-            }
-            Err(e) => Err(e.to_string()),
-        },
+    open_ledger(home, SqliteStore::open_with)?.map_err(opening)
+}
+
+/// As [`open_store`], for the commands that take a ledger that a kernel would serve,
+/// whether or not one runs (SPEC §12.3 "Beside damage").
+fn open_beside_damage(home: &Path) -> Result<Opened, String> {
+    open_ledger(home, SqliteStore::open_beside_damage)
+}
+
+type Opened = Result<(SqliteStore, Option<home::Lock>), OpenError>;
+type Open = fn(&Path, Arc<dyn FaultInjector>, bool) -> Result<SqliteStore, OpenError>;
+
+fn opening(e: OpenError) -> String {
+    match e {
+        OpenError::Incompatible(_) => format!("ledger_incompatible: {e}"),
+        OpenError::WrongNumber(_) => format!("corrupt_store: {e}"),
+        OpenError::NewerVersion(_) => format!("ledger_newer: {e}"),
+        e => e.to_string(),
     }
+}
+
+/// As [`opening`], for the commands that say where another failure comes from.
+#[cfg(unix)]
+fn not_opened(e: OpenError) -> String {
+    match e {
+        OpenError::Incompatible(_) | OpenError::WrongNumber(_) | OpenError::NewerVersion(_) => {
+            opening(e)
+        }
+        e => format!("store: {e}"),
+    }
+}
+
+fn open_ledger(home: &Path, open: Open) -> Result<Opened, String> {
+    let faults: Arc<dyn FaultInjector> = Arc::new(NoFaults);
+    Ok(match home::lock(home, true)? {
+        LockState::Held(lock) => open(home, faults, true).map(|s| (s, Some(lock))),
+        LockState::Busy => open(home, faults, false).map(|s| (s, None)),
+    })
+}
+
+/// What `principal revoke` says about a ledger that it cannot rely on (SPEC §15.4).
+fn not_revoked(e: &OpenError, id: &str) -> String {
+    format!(
+        "{e}. No record in it can be trusted, so {id} is not revoked and nothing was recorded. \
+         A kernel that is already running keeps serving this ledger: stop it to take the \
+         access away at once. That stops every Swarm on it, and it may not start again until \
+         the ledger is repaired"
+    )
 }
 
 fn status(home: &Path) -> Result<(), String> {
     let mut out = serde_json::Map::new();
     out.insert("running".into(), json!(false));
-    out.insert("versions".into(), json!(PROTOCOL_VERSIONS));
+    out.insert("versions".into(), json!(protocol_versions()));
     if std::fs::symlink_metadata(home).is_ok() {
         // `status` creates nothing (SPEC §12.3): no probe file, only a lock attempt.
         home::check_home_readonly(home)?;
@@ -637,8 +1008,10 @@ fn serve(home: &Path) -> Result<(), String> {
     };
     let mut created = Created::new(home);
     let rng = os::OsRandom;
-    let mut store =
-        SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let mut store = SqliteStore::open_to_serve(home, Arc::new(NoFaults)).map_err(not_opened)?;
+    for note in store.take_start_notes() {
+        log.warn(&format!("start: {note}"));
+    }
     let fresh = NodeId::generate(&rng).map_err(|_| "the randomness source failed")?;
     let node = store
         .node_id(fresh)
@@ -657,18 +1030,36 @@ fn serve(home: &Path) -> Result<(), String> {
     rng.fill(&mut secret)
         .map_err(|_| "the randomness source failed")?;
 
+    // Before anything announces this kernel: a ledger it cannot serve stops it here.
+    let mut service = Service::to_serve(
+        store,
+        Arc::new(os::SystemClock::new()),
+        Arc::new(os::OsRandom),
+        Arc::new(NoFaults),
+        settings.config,
+    )
+    .map_err(|e| format!("service: {}", e.code().as_str()))?;
+    let started = service.start();
+    for note in service.take_notes() {
+        log.warn(&format!("start: {note}"));
+    }
+    started.map_err(|e| format!("the check of the ledger failed: {}", e.code().as_str()))?;
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|_| "cannot start the runtime")?;
     let drained = runtime.block_on(async {
+        // Before anything of this kernel can be seen: whoever finds the discovery file may
+        // stop the kernel at once, and it leaves nothing behind.
+        let mut signals = Signals::install()?;
         let listener = tokio::net::UnixListener::bind(&socket)
             .map_err(|_| format!("cannot listen on {}", socket.display()))?;
         created.socket(&socket)?;
         let discovery = json!({
             "format": 1,
-            "versions": PROTOCOL_VERSIONS,
+            "versions": protocol_versions(),
             "endpoint": { "transport": "unix", "path": socket.display().to_string() },
             "kernel_instance_id": instance.to_string(),
             "pid": std::process::id(),
@@ -680,14 +1071,6 @@ fn serve(home: &Path) -> Result<(), String> {
             "serving: instance {instance}, node {node}, socket {}",
             socket.display()
         ));
-        let service = Service::new(
-            store,
-            Arc::new(os::SystemClock::new()),
-            Arc::new(os::OsRandom),
-            Arc::new(NoFaults),
-            settings.config,
-        )
-        .map_err(|e| format!("service: {}", e.code().as_str()))?;
         let hello = KernelHello {
             versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
             instance,
@@ -698,13 +1081,13 @@ fn serve(home: &Path) -> Result<(), String> {
         let home_path = home.to_path_buf();
         let signal_log = log.clone();
         let shutdown = async move {
-            wait_for_signal().await;
+            signals.next().await;
             signal_log.info("shutdown requested");
             // The discovery file goes first, so no client starts a new session.
             home::remove_discovery(&home_path);
             // A second signal exits at once.
-            tokio::spawn(async {
-                wait_for_signal().await;
+            tokio::spawn(async move {
+                signals.next().await;
                 std::process::exit(1);
             });
         };
@@ -737,18 +1120,30 @@ fn serve(home: &Path) -> Result<(), String> {
     }
 }
 
+/// The signals that ask the kernel to stop. From here on they no longer end the process by
+/// themselves.
 #[cfg(unix)]
-async fn wait_for_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut int), Ok(mut term)) = (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = int.recv() => {}
-        _ = term.recv() => {}
+struct Signals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn install() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let on = |kind| signal(kind).map_err(|_| "cannot handle signals".to_owned());
+        Ok(Self {
+            int: on(SignalKind::interrupt())?,
+            term: on(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
     }
 }
 
@@ -794,4 +1189,64 @@ impl Drop for Created {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Says after the rotation or revocation of the operator `op` that a passphrase of nobody is
+/// left, what holds it back and what to do (SPEC §12.4). The change is committed, so an error
+/// here is only a line.
+fn nobodys_left(store: &SqliteStore, op: &OperatorId) -> Option<String> {
+    Some(match store.nobodys_left(op) {
+        Ok(None) => return None,
+        Err(_) => "cannot read whether a passphrase is left that names no operator".to_owned(),
+        Ok(Some(NobodysLeft { holders, refused })) => {
+            let mut text = "a row of the table operator_passphrase still names no operator. It \
+                            stays, because it may be the passphrase of another one."
+                .to_owned();
+            if refused {
+                text.push_str(" The kernel refuses to start.");
+            }
+            for h in holders {
+                text.push_str(&match h {
+                    Holder::Operator(o) => format!(" {o} has no passphrase."),
+                    Holder::Damaged(p) => format!(
+                        " The row of {} in the table principals is damaged: repair it first.",
+                        name(&p)
+                    ),
+                    Holder::Unreadable(row) => format!(
+                        " A principal has no readable ID (table principals, rowid {row}): repair \
+                         its ID first."
+                    ),
+                });
+            }
+            text.push_str(
+                " Then put the ID of its operator back into that row. If nobody knows it, revoke \
+                 all but one of the operators without a passphrase and rotate the last one: that \
+                 deletes the row.",
+            );
+            text
+        }
+    })
+}
+
+/// The drivers and observers that `principal revoke` of the operator `id` could not tell
+/// to be its own (SPEC §15.4 "Damaged records"). `principal list` stops at such a row, so
+/// this is where a human learns their IDs.
+fn left_text(id: &PrincipalRef, done: &Revocation) -> Option<String> {
+    let mut parts: Vec<String> = done.left.iter().map(name).collect();
+    if done.left_more > 0 {
+        parts.push(format!("{} more", done.left_more));
+    }
+    if done.left_unnamed > 0 {
+        parts.push(format!("{} whose ID cannot be read", done.left_unnamed));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "these drivers or observers are not revoked, because the operator stored for them \
+         cannot be read or does not exist: {}. If one of them belongs to {}, revoke it by \
+         its ID: swarm-kernel principal revoke --id <principal_id>",
+        parts.join(", "),
+        name(id)
+    ))
 }

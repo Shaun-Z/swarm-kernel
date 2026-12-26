@@ -46,9 +46,23 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 
 # Argon2id at m = 128 MiB, t = 3 (SPEC §12.4) takes seconds per hash unoptimized;
-# tests and debug builds optimize only the hashing crates.
+# tests and debug builds optimize the hashing crates.
 [profile.dev.package.argon2]
 opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# SQLite does much of the work of the store tests: at level 0 the slowest suite needs 1.7 times
+# the CPU time, which was too long for the CI jobs. Our own crates stay at level 0 here, for a fast
+# build while one works on them.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+# Where one build serves many runs, `CARGO_PROFILE_TEST_OPT_LEVEL=1` in the environment makes the
+# whole suite cheaper. `scripts/test-part.sh`, which CI uses, sets it for the crates where it pays
+# within one run. The tests rely on the checks of a development build, so these are named here and
+# hold at every level: `crates/core/tests/build_profile.rs`.
+[profile.test]
+overflow-checks = true
+debug-assertions = true

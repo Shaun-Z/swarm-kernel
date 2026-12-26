@@ -2,7 +2,7 @@
   "id": "shadow-status-provider-counts",
   "spec_section": "13.5",
   "applies_to": "kernel",
-  "description": "P2-7 \u2014 status pairs only when the scope matches and provider_counts is present; the provider set must equal the per_provider keys plus the providers of live-bound policy members (provider_set_differs), each cap must equal the policy cap in both directions: a capped provider whose native cap is missing and an uncapped provider whose native cap is present both differ (cap_differs), running must equal the busy policy members of that provider with matching session_bound facts (running_differs), any live-bound member without an occupancy fact is incomplete/facts_missing, a live member outside the policy is incomplete/policy_stale, absent provider_counts is incomplete/provider_counts, and duplicate provider entries are invalid_params.",
+  "description": "P2-7 \u2014 status pairs only when the scope matches and pool_counts is present; the provider set must equal the per_provider keys plus the providers of live-bound policy members (provider_set_differs), each cap must equal the policy cap in both directions: a capped provider whose native cap is missing and an uncapped provider whose native cap is present both differ (cap_differs), running must equal the busy policy members of that provider with matching session_bound facts (running_differs), any live-bound member without an occupancy fact is incomplete/facts_missing, a live member outside the policy is incomplete/policy_stale, absent pool_counts is incomplete/pool_counts, and duplicate provider entries are invalid_params.",
   "input": {
     "requires": "p2-7",
     "fixture": {
@@ -14,6 +14,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other_operator": {
@@ -29,6 +32,9 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "observer2": {
@@ -62,7 +68,7 @@
         }
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -76,21 +82,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -103,7 +109,7 @@
       {
         "name": "open_open-status",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -127,7 +133,7 @@
       {
         "name": "status_facts",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -233,7 +239,7 @@
       {
         "name": "status_match",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -256,7 +262,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -277,7 +283,7 @@
       {
         "name": "status_provider_set",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -300,7 +306,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 2,
@@ -316,7 +322,7 @@
       {
         "name": "status_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -339,7 +345,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -360,7 +366,7 @@
       {
         "name": "status_running",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -383,7 +389,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -404,7 +410,7 @@
       {
         "name": "status_absent_counts",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -435,7 +441,7 @@
       {
         "name": "status_duplicate_provider",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -458,7 +464,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 2,
@@ -480,7 +486,7 @@
       {
         "name": "status_cap_missing",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -503,7 +509,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -523,7 +529,7 @@
       {
         "name": "status_cap_uncapped",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -546,7 +552,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -568,7 +574,7 @@
       {
         "name": "status_facts_stale",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -594,7 +600,7 @@
       {
         "name": "status_policy_stale",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -617,7 +623,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -638,7 +644,7 @@
       {
         "name": "open_open-status-fresh",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -662,7 +668,7 @@
       {
         "name": "status_facts_partial",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -752,7 +758,7 @@
       {
         "name": "status_facts_missing",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -775,7 +781,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -796,7 +802,7 @@
       {
         "name": "open_open-status-live",
         "caller": "operator",
-        "method": "shadow.window.open",
+        "method": "paseo.shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
@@ -820,7 +826,7 @@
       {
         "name": "status_facts_live",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -862,7 +868,7 @@
       {
         "name": "status_live_set_match",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -885,7 +891,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 0,
@@ -901,7 +907,7 @@
       {
         "name": "status_live_extra_provider",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -924,7 +930,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -945,7 +951,7 @@
       {
         "name": "status_extra_queued_only",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -968,7 +974,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 0,
@@ -989,7 +995,7 @@
       {
         "name": "status_extra_running",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -1012,7 +1018,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 0,
@@ -1033,7 +1039,7 @@
       {
         "name": "status_extra_cap",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -1056,7 +1062,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "codex",
                     "running": 0,
@@ -1078,7 +1084,7 @@
       {
         "name": "status_missing_expected",
         "caller": "observer",
-        "method": "shadow.submit",
+        "method": "paseo.shadow.submit",
         "params": {
           "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
           "observations": [
@@ -1101,7 +1107,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -1234,7 +1240,7 @@
           "incomplete"
         ],
         "stage_missing_contains": [
-          "provider_counts"
+          "pool_counts"
         ]
       },
       {

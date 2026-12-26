@@ -1,0 +1,228 @@
+{
+  "id": "policy-v04-contact-members-topology",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 the rule-4 topology exception applies only to generated members and requires at least one explicit team.message grant in the member's own effective grants (omitted default grants do not count): the member may message its direct parent and every contact_members entry while its chain is live; outsiders remain denied and a configured member gets no exception. Case-based helper adapter (member/member_origin/parent_member_id/member_grants/ancestor_active/capability/scope/expected_allowed); send and capability.check must agree. [ATK-050, ATK-004]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "broad_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "default_role"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "parent",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "contact",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "contact2",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "outsider",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "default_role"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "default_role"
+          },
+          {
+            "member_id": "carol",
+            "role_id": "default_role"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        },
+        "contact_members": [
+          "contact",
+          "contact2"
+        ]
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "generated_direct_parent_allowed_explicit_grant",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": true
+      },
+      {
+        "name": "generated_contact_members_allowed",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "contact",
+        "expected_allowed": true
+      },
+      {
+        "name": "generated_second_contact_members_allowed",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "contact2",
+        "expected_allowed": true
+      },
+      {
+        "name": "generated_outside_scope_denied",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "outsider",
+        "expected_allowed": false
+      },
+      {
+        "name": "generated_without_explicit_team_message_denied",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": null,
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": false
+      },
+      {
+        "name": "generated_empty_grants_denied",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": false
+      },
+      {
+        "name": "configured_member_has_no_topology_exception",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "contact",
+        "expected_allowed": false
+      },
+      {
+        "name": "generated_chain_inactive_denied",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "ancestor_active": false,
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": false
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}
