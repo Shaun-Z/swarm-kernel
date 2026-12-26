@@ -13611,8 +13611,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 };
                 for i in r["intents"].as_array().into_iter().flatten() {
                     let mut i = i.clone();
-                    // Drawn anew for each world, or raised by the lease itself.
-                    for drawn in ["intent_id", "lease_epoch", "depends_on"] {
+                    // Drawn anew for each world, or raised by the lease or the attach itself.
+                    for drawn in ["intent_id", "lease_epoch", "attach_epoch", "depends_on"] {
                         i.as_object_mut().unwrap().remove(drawn);
                     }
                     // So is the session of a member that a kernel generated.

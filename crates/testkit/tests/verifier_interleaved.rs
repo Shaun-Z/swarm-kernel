@@ -137,7 +137,11 @@ mod tests {
         (
             "Each member that the switch back binds has a session",
             &[AwayAndBack],
-            &[("session", "swarm.status")],
+            &[
+                ("session", "swarm.status"),
+                ("owner", "swarm.status"),
+                ("owner_attached", "swarm.status"),
+            ],
         ),
         (
             "what the kernel knew of the availability and occupancy of the members",
@@ -163,6 +167,8 @@ mod tests {
                 ("state", "lineage.get"),
                 ("state", "swarm.status"),
                 ("session", "swarm.status"),
+                ("owner", "swarm.status"),
+                ("owner_attached", "swarm.status"),
             ],
         ),
     ];
@@ -188,11 +194,12 @@ mod tests {
         }
         match step {
             MoveUncertain | MoveLapsed => all.push(("member_busy", &["policy.commit"])),
-            MoveDone | MoveByAnother => all.extend::<[Row; 4]>([
+            MoveDone | MoveByAnother => all.extend::<[Row; 5]>([
                 ("epoch", &["swarm.status", "intent.list"]),
                 ("superseded", &["intent.list"]),
                 ("owner_changed", &["delivery.resolve"]),
                 ("state", &["message.list", "message.state", "swarm.status"]),
+                ("stranded", &["message.list"]),
             ]),
             MoveEndedUnderAnId => all.push(("operation_conflict", &["intent.resolve"])),
             PublishDone | PublishFails | PublishWaits => all.extend::<[Row; 2]>([
@@ -220,8 +227,10 @@ mod tests {
                 ("state", &["member.proposals"]),
                 ("proposal_closed", &["member.approve"]),
             ]),
-            AwayAndBack | AwayAndBackWithImport => all.extend::<[Row; 6]>([
+            AwayAndBack | AwayAndBackWithImport => all.extend::<[Row; 8]>([
                 ("driver_epoch", &["as_of", "swarm.status", "driver.attach"]),
+                ("attach_epoch", &["as_of", "swarm.status", "driver.attach"]),
+                ("stranded", &["message.list"]),
                 ("epoch", &["swarm.status"]),
                 (
                     "lineage_revision",
@@ -238,7 +247,10 @@ mod tests {
         }
         match step {
             MoveDone => all.push(("epoch", &["driver.lease", "driver.intents"])),
-            MoveByAnother => all.push(("not_found", &["session.end"])),
+            MoveByAnother => {
+                all.push(("not_found", &["session.end"]));
+                all.push(("owner", &["swarm.status"]));
+            }
             AwayAndBack => all.push(("state", &["message.state"])),
             AwayAndBackWithImport => all.push(("generation", &["lineage.get", "swarm.status"])),
             _ => {}
@@ -1685,8 +1697,8 @@ mod tests {
     /// How many members of the pool of `lead` a driver has reported as at work.
     fn occupied<S: FixtureStore>(w: &mut World<S>) -> u64 {
         let all = w.say("operator", "swarm.status", &on());
-        let mut pools = all["result"]["providers"].as_array().unwrap().iter();
-        let of = pools.find(|p| p["provider"] == "p1").unwrap();
+        let mut pools = all["result"]["pools"].as_array().unwrap().iter();
+        let of = pools.find(|p| p["pool"] == "p1").unwrap();
         of["occupied"].as_u64().unwrap()
     }
 

@@ -9,7 +9,7 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use swarm_kernel_core::credential::{CredentialStore, Revoke};
     use swarm_kernel_core::ids::CredentialId;
     use swarm_kernel_core::traits::{
@@ -284,9 +284,9 @@ mod tests {
 
     // ------------------------------------------------------------ the record
 
-    /// The 0.3 record of a session-sent message has the fields of a driver-sent one
-    /// and no other; only the ledger names the credential. The same key and content
-    /// from the member's driver is the same message and changes nothing of it.
+    /// The record of a session-sent message has the fields of a driver-sent one, says so,
+    /// and names the credential, which is all it has more. The same key and content from the
+    /// member's driver is the same message and changes nothing of it.
     fn records<S: FixtureStore>() {
         let mut h = attached::<S>(&fixture(2));
         let (alice, id) = try_credential(&mut h, ALICE, None).unwrap();
@@ -298,20 +298,25 @@ mod tests {
             "message.send",
             &driver_send(ALICE, "bob", "d"),
         ));
-        let keys = |h: &mut Harness<S>, id: &Value| -> Vec<String> {
+        let record = |h: &mut Harness<S>, id: &Value| -> Map<String, Value> {
             let r = ok(&call(
                 h,
                 "operator",
                 "message.get",
                 &json!({"message_id": id}),
             ));
-            assert!(!r.to_string().contains("cred_"), "{r}");
-            r["message"].as_object().unwrap().keys().cloned().collect()
+            r["message"].as_object().unwrap().clone()
         };
+        let mut by_session = record(&mut h, &sent["message_id"]);
+        let by_driver = record(&mut h, &from_driver["message_id"]);
+        assert_eq!(by_session["sender_auth"], json!("session"));
+        assert_eq!(by_driver["sender_auth"], json!("driver"));
         assert_eq!(
-            keys(&mut h, &sent["message_id"]),
-            keys(&mut h, &from_driver["message_id"])
+            by_session.remove("credential_id"),
+            Some(json!(id.to_string()))
         );
+        assert!(!json!(by_driver).to_string().contains("cred_"));
+        assert!(by_session.keys().eq(by_driver.keys()));
         let content = stored(&h, &sent["message_id"]);
         assert_eq!(content["sender_auth"], json!("session"));
         assert_eq!(content["credential_id"], json!(id.to_string()));
