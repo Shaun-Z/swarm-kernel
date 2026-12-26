@@ -2143,6 +2143,7 @@ They carry it only when the Swarm's `origin` is `registered` and the connection 
 | `expired` | `intent.list` | The `reason` of an intent that waited for a hidden one until its own time was over |
 | `state` | `message.list`, `message.get`, `message.state`, `swarm.status`, `member.proposals` | See above: a switch ends deliveries and proposals, and a done `rebind` can make a delivery `uncertain`. `swarm.status` counts the open deliveries |
 | `stranded` | `message.list`, `message.get`, `message.state` | A delivery that became `uncertain` in this way waits for its old session, which has ended (§15.9) |
+| `exposed` | `message.list`, `message.get`, `message.state` | It stands only beside some values of `state` (§15.9). So a delivery whose `state` differs for one of the reasons above can have it or lack it |
 | `owner` | `swarm.status` | The driver that completed a hidden `rebind` has the member's session |
 | `proposal_closed` | `member.approve`, `member.reject` | The begin of a switch ended the proposal |
 | `owner_changed` | `delivery.resolve` | A delivery that may have been handed over is not given to the session that a switch or a hidden `rebind` made |
@@ -2272,6 +2273,7 @@ These are mistakes that a client makes easily, because each answer is right and 
 - **`forbidden`** is not repeated: the rights have to change first. With the reason `not_live` the rights are there, but the member or one above it has no current session. To repeat the call helps only after that has changed.
 - **A suspended session** (§15.4) is not broken. Its own calls are refused, and its messages wait. Only a human ends the suspension, with `session accept` (§12.3). A client shows this and does not end the session.
 - **`unauthenticated` in the middle of a request** takes nothing back: what the request had written before stays. A client repeats the request only with the same `operation_id` or `idempotency_key`, and with a valid credential.
+- **A driver that leases an intent with a `lease_epoch` above 1** may not be the first one. Somebody had a lease of this intent before, and may have made the native object without being able to report it. The number never goes back, also after a `retry` of the intent. So before the driver starts an object, it looks for one with the `replay_key` of the intent, and reports that one if it finds it.
 
 ### 15.17 Several devices
 
