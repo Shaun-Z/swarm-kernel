@@ -20,12 +20,12 @@ mod tests {
     const DRAIN: u64 = 60_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}],
             "members": [
-                {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     fn expected(mut p: Value, [mode, policy, placement, epoch]: [u64; 4]) -> Value {

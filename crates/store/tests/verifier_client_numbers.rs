@@ -31,11 +31,11 @@ mod tests {
     /// threshold added to it and reads it when the next stage of the attempt arrives.
     #[test]
     fn an_observers_largest_deadline_is_no_damage() {
-        let policy = json!({"format": 1, "orchestrator_member_id": "lead",
+        let policy = json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "worker"}],
-            "members": [{"member_id": "lead", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}});
+            "members": [{"member_id": "lead", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}});
         for deadline in [NOW + 60_000, MAX] {
             let mut h = H::from_fixture(&json!({
                 "policy": policy, "policy_revision": 1,

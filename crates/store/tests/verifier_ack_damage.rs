@@ -38,7 +38,7 @@ mod tests {
 
     /// Message 1 waits for bob of `SWARM`, message 2 for bob of `OTHER`.
     fn harness() -> (H, Caller) {
-        let member = |m| json!({"member_id": m, "role_id": "w", "provider": "codex"});
+        let member = |m| json!({"member_id": m, "role_id": "w", "pool": "codex"});
         let message = |swarm, n| {
             json!({"message_id": id(swarm, n), "from_member_id": "alice",
                 "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
@@ -52,11 +52,11 @@ mod tests {
         let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
         let f = json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "alice",
+            "policy": {"format": 2, "orchestrator_member_id": "alice",
                 "roles": [{"role_id": "w",
                     "grants": [{"capability": "team.message", "scope": "*"}]}],
                 "members": [member("alice"), member("bob")],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,

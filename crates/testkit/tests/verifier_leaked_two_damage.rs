@@ -241,18 +241,18 @@ mod tests {
             }
         }
         let members: Vec<Value> = (MEMBERS.iter().map(|m| m.0).chain(["dave", "erin", "frank"]))
-            .map(|m| json!({"member_id": m, "role_id": "w", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "w", "pool": "codex"}))
             .collect();
         let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
         let h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "w", "grants": [
                     {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]}],
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 16,
-                    "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose"},
+                    "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose"},
                 "members": members,
-                "concurrency": {"per_provider": {"codex": 64}, "expiry_minutes": 30}},
+                "concurrency": {"pools": {"codex": 64}, "expiry_minutes": 30}},
             "authority": {SWARM: kernel, SWARM2: kernel},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM, SWARM2]},
                 "a": driver(DRV_A), "b": driver(DRV_B)},
@@ -387,7 +387,7 @@ mod tests {
             "actor": {"session_id": lead, "epoch": 1}, "operation_id": "ended"});
         w.driver("a", "member.terminate", &p);
         let mut members = members.to_vec();
-        members.push(json!({"member_id": "adopted", "role_id": "w", "provider": "codex"}));
+        members.push(json!({"member_id": "adopted", "role_id": "w", "pool": "codex"}));
         let c = w.h.caller("operator").unwrap();
         let now = w.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
         let mut policy = now["policy"].clone();

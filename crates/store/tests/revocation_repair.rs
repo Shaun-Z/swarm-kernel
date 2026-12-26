@@ -43,14 +43,14 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"},
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}})
     }
 
     /// The operator's way back for alice: a new session. (Lead stays busy with the

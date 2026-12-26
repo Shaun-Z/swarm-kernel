@@ -27,32 +27,24 @@ mod tests {
         json!([{"capability": "team.message", "scope": scope}])
     }
 
-    fn policy(format: u64, contacts: &[&str]) -> Value {
-        let mut p = json!({"format": format, "orchestrator_member_id": "lead",
+    fn policy(contacts: &[&str]) -> Value {
+        json!({"format": 2, "orchestrator_member_id": "lead",
+            "contact_members": contacts,
             "roles": [
                 {"role_id": "boss", "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}]},
                 {"role_id": "narrow", "grants": message(&json!(["lead"]))}],
             "members": [{"member_id": "lead", "role_id": "boss"},
                 {"member_id": "alice", "role_id": "narrow"},
-                {"member_id": "bob", "role_id": "boss"}]});
-        if format == 2 {
-            p["concurrency"] = json!({"pools": {}, "expiry_minutes": 30});
-            p["contact_members"] = json!(contacts);
-            p["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 9,
-                "max_depth": 3, "allowed_pools": ["codex"]});
-        } else {
-            p["concurrency"] = json!({"per_provider": {}, "expiry_minutes": 30});
-            for m in p["members"].as_array_mut().unwrap() {
-                m["provider"] = json!("codex");
-            }
-        }
-        p
+                {"member_id": "bob", "role_id": "boss"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30},
+            "spawn_policy": {"auto_approve": true, "max_generated_members": 9,
+                "max_depth": 3, "allowed_pools": ["codex"]}})
     }
 
     /// lead started kid and mute, kid started grandkid. kid and grandkid may write to alice, mute
     /// to nobody.
-    fn world<S: FixtureStore>(format: u64, grants: Value) -> Harness<S> {
+    fn world<S: FixtureStore>(contact: &str, grants: Value) -> Harness<S> {
         let born = |member: &str, parent: &str, depth: u64, grants: Value| {
             json!({"member_id": member, "parent_member_id": parent, "provider": "codex",
                 "depth": depth, "state": "active", "activated_epoch": 1, "grants": grants})
@@ -65,7 +57,7 @@ mod tests {
             .push(json!({"capability": "swarm.spawn"}));
         let mut h = authority_harness::<S>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": policy(format, &["bob"]),
+            "policy": policy(&[contact]),
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
@@ -128,32 +120,32 @@ mod tests {
     }
 
     /// Whom `member` reaches, from the SPEC: its own grants within those above it, and for a
-    /// generated member with a `team.message` grant of its own its parent and the contacts
-    /// (format 2) or the Orchestrator (format 1).
-    fn reached(format: u64, member: &str) -> Vec<&'static str> {
-        match (member, format) {
+    /// generated member with a `team.message` grant of its own its parent and the contact. A
+    /// contact "lead" is what the Orchestrator of a Paseo Swarm becomes.
+    fn reached(contact: &str, member: &str) -> Vec<&'static str> {
+        match (member, contact) {
             ("lead", _) => vec!["alice", "bob", "kid", "grandkid", "mute"],
             ("bob", _) => vec!["lead", "alice", "kid", "grandkid", "mute"],
             ("alice", _) => vec!["lead"],
-            ("kid", 2) => vec!["lead", "alice", "bob"],
+            ("kid", "bob") => vec!["lead", "alice", "bob"],
             ("kid", _) => vec!["lead", "alice"],
-            ("grandkid", 2) => vec!["alice", "bob", "kid"],
+            ("grandkid", "bob") => vec!["alice", "bob", "kid"],
             ("grandkid", _) => vec!["lead", "alice", "kid"],
             _ => vec![],
         }
     }
 
     fn names_whom_it_reaches<S: FixtureStore>() {
-        for format in [1, 2] {
-            let mut h = world::<S>(format, json!([]));
+        for contact in ["lead", "bob"] {
+            let mut h = world::<S>(contact, json!([]));
             for member in NAMES {
-                let reached = reached(format, member);
+                let reached = reached(contact, member);
                 for to in NAMES {
                     // A member with every right may name anybody, itself too: no send follows.
                     if to == member {
                         continue;
                     }
-                    let case = format!("{format} {member} -> {to}");
+                    let case = format!("{contact} {member} -> {to}");
                     let r = issue(&mut h, member, &message(&json!([to])));
                     if !reached.contains(&to) {
                         assert_eq!(
@@ -165,7 +157,7 @@ mod tests {
                     }
                     let c = r.unwrap_or_else(|e| panic!("{case}: {e}"));
                     for other in NAMES.iter().filter(|o| **o != member) {
-                        let key = format!("{format}-{member}-{to}-{other}");
+                        let key = format!("{contact}-{member}-{to}-{other}");
                         let sent = sends(&mut h, &c, other, &key);
                         assert_eq!(sent, *other == to, "{case}, sent to {other}");
                     }
@@ -174,10 +166,10 @@ mod tests {
                 if !matches!(member, "lead" | "bob") {
                     for scope in [json!("*"), json!(["nobody"])] {
                         let r = issue(&mut h, member, &message(&scope));
-                        assert!(r.is_err(), "{format} {member} {scope}");
+                        assert!(r.is_err(), "{contact} {member} {scope}");
                     }
                     let r = issue(&mut h, member, &json!([{"capability": "team.message"}]));
-                    assert!(r.is_err(), "{format} {member} without a scope");
+                    assert!(r.is_err(), "{contact} {member} without a scope");
                     // One that is not reached spoils the list.
                     let mut all = reached.clone();
                     if !all.is_empty() {
@@ -203,7 +195,7 @@ mod tests {
     #[test]
     fn a_child_never_gets_the_exception() {
         for (scope, admitted) in [("alice", true), ("lead", false), ("bob", false)] {
-            let mut h = world::<SqliteStore>(2, json!([]));
+            let mut h = world::<SqliteStore>("bob", json!([]));
             let d = |c: &str| format!("sha256:{}", c.repeat(64));
             let spawn = json!({"swarm_id": SWARM,
                 "parent": {"session_id": session("kid"), "epoch": 1}, "member_id": "new",
@@ -227,12 +219,12 @@ mod tests {
     #[test]
     fn a_contact_that_left_is_refused_at_the_next_send() {
         let commit = json!({"swarm_id": SWARM, "expected_revision": 1,
-            "digest": format!("sha256:{}", "d".repeat(64)), "policy": policy(2, &[]),
+            "digest": format!("sha256:{}", "d".repeat(64)), "policy": policy(&[]),
             "plan": [], "operation_id": "commit"});
         let grant = json!([{"operator": "operator", "kind": "operation",
             "method": "policy.commit", "swarm_id": SWARM, "operation_id": "commit",
             "request": {"method": "policy.commit", "params": commit}}]);
-        let mut h = world::<SqliteStore>(2, grant);
+        let mut h = world::<SqliteStore>("bob", grant);
         let c = issue(&mut h, "kid", &message(&json!(["lead", "bob"]))).unwrap();
         assert!(sends(&mut h, &c, "bob", "1") && sends(&mut h, &c, "lead", "2"));
         let r = call(&mut h, "operator", "policy.commit", &commit);

@@ -71,11 +71,11 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "alice",
+        json!({"format": 2, "orchestrator_member_id": "alice",
             "roles": [{"role_id": "w", "grants": [{"capability": "team.message", "scope": "*"}]}],
-            "members": [{"member_id": "alice", "role_id": "w", "provider": "codex"},
-                {"member_id": "bob", "role_id": "w", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "members": [{"member_id": "alice", "role_id": "w", "pool": "codex"},
+                {"member_id": "bob", "role_id": "w", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     fn harness<S: FixtureStore>(before: Before) -> Harness<S> {

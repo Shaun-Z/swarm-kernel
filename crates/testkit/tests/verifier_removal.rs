@@ -53,24 +53,18 @@ mod tests {
         format!("sha256:{}", byte.repeat(32))
     }
 
-    fn policy(created: bool, members: &[&str]) -> Value {
-        let pool = if created { "pool" } else { "provider" };
+    fn policy(members: &[&str]) -> Value {
         let members: Vec<Value> = members
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "boss", pool: "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "boss", "pool": "codex"}))
             .collect();
-        let (format, limits, allowed) = if created {
-            (2, "pools", "allowed_pools")
-        } else {
-            (1, "per_provider", "allowed_providers")
-        };
-        json!({"format": format, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                 {"capability": "team.message", "scope": "*"}]}],
             "members": members,
-            "concurrency": {limits: {"codex": 9}, "expiry_minutes": 30},
+            "concurrency": {"pools": {"codex": 9}, "expiry_minutes": 30},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                allowed: ["codex"]}})
+                "allowed_pools": ["codex"]}})
     }
 
     type Row = (&'static str, &'static str, &'static str, bool);
@@ -133,7 +127,7 @@ mod tests {
         let caps = json!(["ack", "lifecycle", "availability"]);
         let mut h = authority_harness::<St>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": policy(created, &BEFORE),
+            "policy": policy(&BEFORE),
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
                     "capabilities": ["availability"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
@@ -270,7 +264,7 @@ mod tests {
         let mut h = harness::<St>(created, &rows);
         let was = ledger(&h);
         let noted = audited(&h);
-        let r = commit(&mut h, 1, 1, &policy(created, &AFTER));
+        let r = commit(&mut h, 1, 1, &policy(&AFTER));
         ok(&r);
         let is = ledger(&h);
         let notes = audited(&h);
@@ -338,7 +332,7 @@ mod tests {
 
         // The same request again gives the same answer and changes nothing.
         let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("ab"),
-            "policy": policy(created, &AFTER), "plan": plan(&policy(created, &AFTER)),
+            "policy": policy(&AFTER), "plan": plan(&policy(&AFTER)),
             "operation_id": "commit-1"});
         let again = call(&mut h, "operator", "policy.commit", &p);
         assert_eq!(ok(&again), ok(&r));
@@ -377,7 +371,7 @@ mod tests {
     /// A commit that fails, at any point of its transaction or by its revision, changes no
     /// delivery and says nothing. Tried again, it settles them all.
     fn failures<St: FixtureStore>() -> usize {
-        let next = policy(true, &AFTER);
+        let next = policy(&AFTER);
         let mut h = harness::<St>(true, &few());
         let was = format!("{:?}", ledger(&h));
         let r = commit(&mut h, 7, 2, &next);
@@ -463,12 +457,7 @@ mod tests {
             .flat_map(|(from, to)| STATES.map(|(state, unknown)| (from, to, state, unknown)))
             .collect();
         let mut h = harness::<St>(true, &rows);
-        ok(&commit(
-            &mut h,
-            1,
-            1,
-            &policy(true, &["lead", "alice", "carol"]),
-        ));
+        ok(&commit(&mut h, 1, 1, &policy(&["lead", "alice", "carol"])));
         let p = json!({"swarm_id": SWARM, "parent": session("lead"), "member_id": "bob",
             "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
             "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -490,7 +479,7 @@ mod tests {
             ok(&call(&mut h, "driver", "driver.intent_report", &p));
         }
         let p = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": digest("ab"),
-            "policy": policy(true, &["lead", "alice", "bob", "carol"]),
+            "policy": policy(&["lead", "alice", "bob", "carol"]),
             "plan": [{"action": "create", "member_id": "bob", "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": "rk"}],
             "operation_id": "back"});
@@ -586,7 +575,7 @@ mod tests {
             was.values()
                 .all(|d| d.status.state == S::Queued && d.hold.is_some())
         );
-        ok(&commit(&mut h, 1, 1, &policy(true, &AFTER)));
+        ok(&commit(&mut h, 1, 1, &policy(&AFTER)));
         let is = ledger(&h);
         for (n, row) in (1..).zip(&rows) {
             let (was, is) = (&was[&id(n)], &is[&id(n)]);
@@ -632,7 +621,7 @@ mod tests {
         let p = json!({"swarm_id": SWARM, "member_id": "alice", "operation_id": "release"});
         ok(&call(&mut h, "operator", "member.release", &p));
         assert_eq!(lease(&mut h), ["body 1"]);
-        ok(&commit(&mut h, 1, 1, &policy(true, &AFTER)));
+        ok(&commit(&mut h, 1, 1, &policy(&AFTER)));
         let state = |h: &Harness<St>, n| ledger(h)[&id(n)].status.state;
         assert_eq!(state(&h, 1), S::Uncertain);
         assert_eq!(state(&h, 2), S::Expired);
@@ -661,7 +650,7 @@ mod tests {
         let mut h = harness::<St>(true, &rows);
         let was = ledger(&h);
         let all = [&BEFORE[..], &["gem"]].concat();
-        let r = commit(&mut h, 1, 1, &policy(true, &all));
+        let r = commit(&mut h, 1, 1, &policy(&all));
         ok(&r);
         assert!(changed(&r.events).is_empty());
         assert_eq!(format!("{:?}", ledger(&h)), format!("{was:?}"));
@@ -669,7 +658,7 @@ mod tests {
         let archive = json!([{"action": "archive", "member_id": "gem", "replay_key": "rk-gem",
             "expected_session": session("gem")}]);
         let p = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": digest("ab"),
-            "policy": policy(true, &BEFORE), "plan": archive, "operation_id": "again"});
+            "policy": policy(&BEFORE), "plan": archive, "operation_id": "again"});
         let r = approved(&mut h, 2, "policy.commit", &p);
         ok(&r);
         let gone = ledger(&h);
@@ -687,7 +676,7 @@ mod tests {
         }
         assert_eq!(changed(&r.events).len(), rows.len());
 
-        ok(&commit(&mut h, 3, 3, &policy(true, &all)));
+        ok(&commit(&mut h, 3, 3, &policy(&all)));
         let l = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 16})));
         assert_eq!(bodies(&l), [""; 0]);
         assert_eq!(format!("{:?}", ledger(&h)), format!("{gone:?}"));

@@ -67,17 +67,17 @@ mod tests {
             "grants": []
         });
         if format == 1 {
-            f["policy"] = json!({"format": 1, "orchestrator_member_id": "lead",
+            f["policy"] = json!({"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "web.search"},
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "boss", "provider": "claude"},
-                    {"member_id": "bob", "role_id": "boss", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "boss", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                    {"member_id": "lead", "role_id": "boss", "pool": "claude"},
+                    {"member_id": "bob", "role_id": "boss", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "boss", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}});
+                    "max_depth": 2, "allowed_pools": ["codex"]}});
             f["sessions"].as_array_mut().unwrap().push(
                 json!({"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1,
                     "binding": {"kind": "paseo", "agent_id": "fixture-agent"}}),

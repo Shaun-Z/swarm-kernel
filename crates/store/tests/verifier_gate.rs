@@ -71,7 +71,7 @@ mod tests {
         }
 
         fn with(authority: &Value) -> Self {
-            let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "provider": "p"});
+            let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "pool": "p"});
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]})
@@ -88,16 +88,16 @@ mod tests {
             };
             let f = json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [
                         {"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                             {"capability": "team.message", "scope": "*"}]},
                         {"role_id": "worker",
                             "grants": [{"capability": "team.message", "scope": "*"}]}],
                     "members": [member("lead", "boss"), member("bob", "worker")],
-                    "concurrency": {"per_provider": {"p": 9}, "expiry_minutes": 30},
+                    "concurrency": {"pools": {"p": 9}, "expiry_minutes": 30},
                     "spawn_policy": {"auto_approve": true, "max_generated_members": 9,
-                        "max_depth": 2, "allowed_providers": ["p"]}},
+                        "max_depth": 2, "allowed_pools": ["p"]}},
                 "authority": {SWARM: authority,
                     ELSEWHERE: {"authority": "native", "native_mode": "off", "mode_revision": 0}},
                 "principals": {
@@ -513,12 +513,12 @@ mod tests {
             let sql = "SELECT CAST(coalesce(max(revision), 0) AS INTEGER) FROM policies
                        WHERE swarm_id = ?1";
             let revision: i64 = db.query_row(sql, [swarm], |r| r.get(0)).unwrap();
-            let member = |m: &str| json!({"member_id": m, "role_id": "boss", "provider": "p"});
+            let member = |m: &str| json!({"member_id": m, "role_id": "boss", "pool": "p"});
             json!({"swarm_id": swarm, "expected_revision": revision, "digest": digest("dd"),
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"}]}],
                     "members": [member("lead"), member("bob")],
-                    "concurrency": {"per_provider": {"p": 9}, "expiry_minutes": 30}},
+                    "concurrency": {"pools": {"p": 9}, "expiry_minutes": 30}},
                 "operation_id": format!("commit-{swarm}-{revision}")})
         }
 
@@ -930,7 +930,7 @@ mod tests {
     fn an_adopted_member_never_starts_its_first_launch_again() {
         for lost in [false, true] {
             let mut w = World::new();
-            let x = json!({"member_id": "x", "role_id": "worker", "provider": "p"});
+            let x = json!({"member_id": "x", "role_id": "worker", "pool": "p"});
             w.commit(&[x], "", Some(json!([]))).unwrap();
             if lost {
                 let sql = "SELECT CAST(rowid AS TEXT) FROM member_launch WHERE member_id = 'x'";

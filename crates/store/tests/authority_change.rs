@@ -120,7 +120,7 @@ mod tests {
             let names = [("lead", "boss"), ("dora", "boss"), ("bob", "worker")];
             let configured: Vec<Value> = names
                 .iter()
-                .map(|(m, r)| json!({"member_id": m, "role_id": r, "provider": "p"}))
+                .map(|(m, r)| json!({"member_id": m, "role_id": r, "pool": "p"}))
                 .collect();
             let session = |n: usize, m: &str| {
                 json!({"session_id": format!("sess_{n}123456789ABCDEFGHJKMNPQRS"),
@@ -132,16 +132,16 @@ mod tests {
                 .collect();
             let f = json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [
                         {"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                             {"capability": "team.message", "scope": "*"}]},
                         {"role_id": "worker",
                             "grants": [{"capability": "team.message", "scope": "*"}]}],
                     "members": configured,
-                    "concurrency": {"per_provider": {"p": 64}, "expiry_minutes": 600},
+                    "concurrency": {"pools": {"p": 64}, "expiry_minutes": 600},
                     "spawn_policy": {"auto_approve": true, "max_generated_members": 9,
-                        "max_depth": 3, "allowed_providers": ["p"]}},
+                        "max_depth": 3, "allowed_pools": ["p"]}},
                 "authority": {SWARM: authority,
                     OTHER: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
                 "principals": {
@@ -511,7 +511,7 @@ mod tests {
             if self.members.get("x").is_none_or(|m| m.configured) || !self.may_remove(out) {
                 return false;
             }
-            let x = json!({"member_id": "x", "role_id": "boss", "provider": "p"});
+            let x = json!({"member_id": "x", "role_id": "boss", "pool": "p"});
             let plan = self.archive(out);
             self.commit(&[x], out, &plan)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", self.what));
@@ -585,7 +585,7 @@ mod tests {
             if self.is_member("dora") || self.kernel && self.sessions.values().any(open) {
                 return false;
             }
-            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+            let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
             let plan = json!([{"action": "create", "member_id": "dora", "replay_key": self.op(),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             self.commit(&[dora], "", &plan)
@@ -705,7 +705,7 @@ mod tests {
         /// The `import`ed members in the policy.
         fn added(import: &[(String, String)]) -> Vec<Value> {
             let of = |(id, parent): &(String, String)| {
-                json!({"member_id": id, "role_id": "boss", "provider": "p",
+                json!({"member_id": id, "role_id": "boss", "pool": "p",
                     "parent_member_id": parent})
             };
             import.iter().map(of).collect()
@@ -1920,7 +1920,7 @@ mod tests {
         fn with_names(&mut self, names: &[&str]) -> Result<Value, Refused> {
             let add: Vec<Value> = names
                 .iter()
-                .map(|n| json!({"member_id": n, "role_id": "boss", "provider": "p"}))
+                .map(|n| json!({"member_id": n, "role_id": "boss", "pool": "p"}))
                 .collect();
             self.commit(&add, "", &json!([]))
         }
@@ -2190,7 +2190,7 @@ mod tests {
         // A spawn that was refused leaves nothing, and a name is one of its Swarm.
         let mut w = World::new();
         let mut p = w.ask("z", "p");
-        p["grants"] = json!([{"capability": "paseo.read", "scope": "*"}]);
+        p["grants"] = json!([{"capability": "paseo:read", "scope": "*"}]);
         assert!(w.call("a", "member.spawn", &p).is_err());
         w.is_free("z");
         let mut p = w.ask("z", "p");
@@ -2299,7 +2299,7 @@ mod tests {
         w.is_taken("x");
         let plan = json!([{"action": "create", "member_id": "x", "replay_key": "back",
             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
-        let member = json!({"member_id": "x", "role_id": "boss", "provider": "p"});
+        let member = json!({"member_id": "x", "role_id": "boss", "pool": "p"});
         w.commit(&[member], "", &plan).unwrap();
         w.members.insert(
             "x".into(),
@@ -2407,7 +2407,7 @@ mod tests {
                 let of = "SELECT state || ' ' || coalesce(reason, '-') FROM intents
                     WHERE kind = 'archive' AND member_id = 'dora'";
                 assert_eq!(w.rows(of), ["cancelled superseded"], "{}", w.what);
-                let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+                let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
                 let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "dora-2",
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
                 let r = w.commit(&[dora], "", &plan);
@@ -2479,7 +2479,7 @@ mod tests {
             "binding_kinds": ["paseo", "acme.chat"], "operation_id": w.op()});
         w.done("a", "driver.attach", &p);
         // `z` waits for its bind while `dora` goes.
-        let z = json!({"member_id": "z", "role_id": "boss", "provider": "p"});
+        let z = json!({"member_id": "z", "role_id": "boss", "pool": "p"});
         let plan = json!([{"action": "create", "member_id": "z", "binding_kind": "acme.chat",
             "replay_key": "z-1", "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         w.commit(&[z], "", &plan).unwrap();
@@ -2557,7 +2557,7 @@ mod tests {
                 let id = swarm_kernel_core::traits::PrincipalRef::Driver(A.parse().unwrap());
                 w.h.service.revoke_principal(&id).unwrap();
             }
-            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+            let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
             let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "again",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             let r = w.commit(std::slice::from_ref(&dora), "", &plan);

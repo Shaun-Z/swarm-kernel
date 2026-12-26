@@ -42,16 +42,16 @@ mod tests {
 
     impl<S: FixtureStore> World<S> {
         fn new() -> Self {
-            let member = |(m, _, _)| json!({"member_id": m, "role_id": "boss", "provider": "p"});
+            let member = |(m, _, _)| json!({"member_id": m, "role_id": "boss", "pool": "p"});
             let session =
                 |(m, s, d)| json!({"session_id": s, "member_id": m, "driver_id": d, "epoch": 1});
             let h = authority_harness::<S>(&json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [{"role_id": "boss",
                         "grants": [{"capability": "team.message", "scope": "*"}]}],
                     "members": MEMBERS.map(member),
-                    "concurrency": {"per_provider": {"p": 32}, "expiry_minutes": 30}},
+                    "concurrency": {"pools": {"p": 32}, "expiry_minutes": 30}},
                 "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                     "mode_revision": 1}},
                 "principals": {

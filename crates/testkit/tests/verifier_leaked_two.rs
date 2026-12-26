@@ -94,18 +94,18 @@ mod tests {
         };
         let members: Vec<Value> = ["lead", "alice", "bob", "carol", "dave", "erin"]
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "w", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "w", "pool": "codex"}))
             .collect();
         authority_harness::<S>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "w",
                     "grants": [{"capability": "team.message", "scope": "*"},
                         {"capability": "swarm.spawn"}]}],
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 16,
-                    "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose"},
+                    "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose"},
                 "members": members,
-                "concurrency": {"per_provider": {"codex": 32}, "expiry_minutes": 30}},
+                "concurrency": {"pools": {"codex": 32}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": authority, "native_mode": "off",
                 "mode_revision": revision}},
             "principals": {
@@ -1069,7 +1069,7 @@ mod tests {
                         let r = h.call(&who, "policy.get", &of);
                         let now = r.ok().expect("policy").clone();
                         let mut policy = now["policy"].clone();
-                        let kid = json!({"member_id": "kid", "role_id": "w", "provider": "codex"});
+                        let kid = json!({"member_id": "kid", "role_id": "w", "pool": "codex"});
                         policy["members"].as_array_mut().expect("members").push(kid);
                         let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
                             "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy,

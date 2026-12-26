@@ -56,10 +56,10 @@ mod tests {
         fn of(written: &str, change: &str) -> Self {
             let f = json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [{"role_id": "boss", "grants": []}],
-                    "members": [{"member_id": "lead", "role_id": "boss", "provider": "p"}],
-                    "concurrency": {"per_provider": {"p": 1}, "expiry_minutes": 600}},
+                    "members": [{"member_id": "lead", "role_id": "boss", "pool": "p"}],
+                    "concurrency": {"pools": {"p": 1}, "expiry_minutes": 600}},
                 "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                     "mode_revision": 1}},
                 "principals": {
@@ -392,7 +392,7 @@ mod tests {
     }
 
     fn named(policy: &mut Value, name: &str) {
-        let member = json!({"member_id": name, "role_id": "boss", "provider": "p"});
+        let member = json!({"member_id": name, "role_id": "boss", "pool": "p"});
         policy["members"].as_array_mut().unwrap().push(member);
     }
 

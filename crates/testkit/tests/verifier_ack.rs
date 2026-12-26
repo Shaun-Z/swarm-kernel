@@ -134,17 +134,17 @@ mod tests {
             .iter()
             .map(|m| {
                 let role = if *m == "mute" { "mute" } else { "w" };
-                json!({"member_id": m, "role_id": role, "provider": "codex"})
+                json!({"member_id": m, "role_id": role, "pool": "codex"})
             })
             .collect();
         let mut h = authority_harness::<St>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "alice",
+            "policy": {"format": 2, "orchestrator_member_id": "alice",
                 "roles": [{"role_id": "w",
                         "grants": [{"capability": "team.message", "scope": "*"}]},
                     {"role_id": "mute", "grants": []}],
                 "members": members,
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]}},

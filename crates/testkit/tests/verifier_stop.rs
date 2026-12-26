@@ -29,13 +29,13 @@ mod tests {
 
     fn base_fixture(authority: Value) -> Value {
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose"}},
+                    "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose"}},
             "authority": {SWARM: authority},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},

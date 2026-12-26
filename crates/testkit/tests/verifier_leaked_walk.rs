@@ -1620,25 +1620,22 @@ mod tests {
     fn policy(configured: &BTreeSet<String>, host: &BTreeMap<String, String>) -> Value {
         let mut members: BTreeMap<&String, Value> = BTreeMap::new();
         for m in configured {
-            members.insert(
-                m,
-                json!({"member_id": m, "role_id": "w", "provider": "codex"}),
-            );
+            members.insert(m, json!({"member_id": m, "role_id": "w", "pool": "codex"}));
         }
         for (m, parent) in host {
             members.insert(
                 m,
-                json!({"member_id": m, "role_id": "w", "provider": "codex",
+                json!({"member_id": m, "role_id": "w", "pool": "codex",
                     "parent_member_id": parent}),
             );
         }
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "w", "grants": [{"capability": "team.message", "scope": "*"},
                 {"capability": "swarm.spawn"}]}],
             "spawn_policy": {"auto_approve": true, "max_generated_members": 32,
-                "max_depth": 3, "allowed_providers": ["codex"], "out_of_policy": "propose"},
+                "max_depth": 3, "allowed_pools": ["codex"], "out_of_policy": "propose"},
             "members": members.into_values().collect::<Vec<_>>(),
-            "concurrency": {"per_provider": {"codex": 32}, "expiry_minutes": 30}})
+            "concurrency": {"pools": {"codex": 32}, "expiry_minutes": 30}})
     }
 
     /// How many histories one test runs; more with `WALKS`, from the seed `SEED`.

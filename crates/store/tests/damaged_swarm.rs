@@ -83,15 +83,15 @@ mod tests {
             .collect();
         let members: Vec<Value> = MEMBERS
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "worker", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "worker", "pool": "codex"}))
             .collect();
         json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker",
                     "grants": [{"capability": "team.message", "scope": "*"}]}],
                 "members": members,
-                "concurrency": {"per_provider": {"codex": 9}, "expiry_minutes": 30}},
+                "concurrency": {"pools": {"codex": 9}, "expiry_minutes": 30}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [BAD, GOOD], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [BAD, GOOD], "operator": OP,
@@ -2078,7 +2078,7 @@ mod tests {
         f["policy"]["roles"][0]["grants"] = json!([{"capability": "team.message", "scope": "*"},
             {"capability": "swarm.spawn"}]);
         f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 6,
-            "max_depth": 2, "allowed_providers": ["codex"],
+            "max_depth": 2, "allowed_pools": ["codex"],
             "rate": {"window_minutes": 10, "max_spawns": 2}});
         let h = harness_of(&f);
         let db = raw(&h);
@@ -8414,7 +8414,7 @@ mod tests {
             f["policy"]["roles"][0]["grants"] = json!([
                 {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
             f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
-                "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose",
+                "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose",
                 "rate": {"window_minutes": 10, "max_spawns": 9}});
             let mut h = harness_of(&f);
             let p = reviewed(&h);
@@ -8850,7 +8850,7 @@ mod tests {
                 f["policy"]["roles"][0]["grants"] = json!([
                     {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
                 f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_depth": 2,
-                    "max_generated_members": 6, "allowed_providers": ["codex"],
+                    "max_generated_members": 6, "allowed_pools": ["codex"],
                     "out_of_policy": "propose", "rate": {"window_minutes": 1, "max_spawns": 60}});
                 let policy = f["policy"].clone();
                 let wire: PolicyWire = serde_json::from_value(policy.clone()).unwrap();
@@ -9222,7 +9222,7 @@ mod tests {
 
         /// `dora` as a member that may spawn; `x` and `bob` are her children.
         fn parent() -> Value {
-            json!({"member_id": "dora", "role_id": "boss", "provider": "codex"})
+            json!({"member_id": "dora", "role_id": "boss", "pool": "codex"})
         }
 
         /// The native host gives the agent of `x` to the configured member `y`, and `x` is
@@ -9231,7 +9231,7 @@ mod tests {
             let mut h = worked();
             hand_back(&mut h);
             policy(&mut h, "parent", Some(parent()), "dora");
-            let y = json!({"member_id": "y", "role_id": "boss", "provider": "codex"});
+            let y = json!({"member_id": "y", "role_id": "boss", "pool": "codex"});
             policy(&mut h, "with-y", Some(y), "");
             let resulting = stored(&mut h);
             let y = json!([{"member_id": "y", "driver_id": DRV,
@@ -9251,7 +9251,7 @@ mod tests {
             hand_back(&mut h);
             policy(&mut h, "parent", Some(parent()), "dora");
             let resulting = stored(&mut h);
-            let x = json!({"member_id": "x", "role_id": "worker", "provider": "codex",
+            let x = json!({"member_id": "x", "role_id": "worker", "pool": "codex",
                 "parent_member_id": "dora"});
             policy(&mut h, "with-x", Some(x), "");
             take_over(&mut h, &resulting, &json!(["x"]), bindings);
@@ -9884,7 +9884,7 @@ mod tests {
                                 "binding_kinds": ["paseo"], "operation_id": "again"});
                             ok(&tell(&mut h, "driver", "driver.attach", &p));
                             let m = json!({"member_id": name, "role_id": "worker",
-                                "provider": "codex"});
+                                "pool": "codex"});
                             let plan = json!([{"action": "create", "member_id": name,
                                 "replay_key": "back", "launch_digest": digest("bb"),
                                 "prompt_digest": digest("cc")}]);
@@ -10114,7 +10114,7 @@ mod tests {
             let now = ok(&r);
             let mut policy = now["policy"].clone();
             let members = policy["members"].as_array_mut().unwrap();
-            members.push(json!({"member_id": name, "role_id": "worker", "provider": "codex"}));
+            members.push(json!({"member_id": name, "role_id": "worker", "pool": "codex"}));
             let mut p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
                 "digest": digest("dd"), "policy": policy, "operation_id": "again"});
             let sql = "SELECT authority = 'kernel' FROM swarm_authority WHERE swarm_id = ?1";
@@ -11353,7 +11353,7 @@ mod tests {
         fn a_configured_member_with_an_ended_name_keeps_everything() {
             let mut h = bound();
             terminate("remove")(&mut h);
-            let n1 = json!({"member_id": "n1", "role_id": "boss", "provider": "codex"});
+            let n1 = json!({"member_id": "n1", "role_id": "boss", "pool": "codex"});
             super::handed_back::policy(&mut h, "configured", Some(n1), "");
             raw(&h)
                 .execute_batch(&format!(
@@ -11469,7 +11469,7 @@ mod tests {
             let mut h = plain();
             attach(&mut h, "attach-a");
             deeper(&mut h);
-            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "codex"});
+            let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "codex"});
             let r = commit(&mut h, "boss", "dora", Some(dora), &json!([]));
             assert!(r.contains("\"result\""), "{r}");
             child(&mut h, "n1", &who(5, 1));
@@ -11638,7 +11638,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 assert_eq!(others(&h), before, "{lost}: another Swarm");
                 let mut h = h.restart().unwrap();
                 h.clock.advance(1_000);
-                let n1 = json!({"member_id": "n1", "role_id": "boss", "provider": "codex"});
+                let n1 = json!({"member_id": "n1", "role_id": "boss", "pool": "codex"});
                 policy(&mut h, "with-n1", Some(n1), "");
                 let resulting = stored(&mut h);
                 let same = rows(
@@ -11681,7 +11681,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     "outcome": {"kind": "done"}});
                 done(h, &d, "driver.intent_report", &p);
             }
-            let new = json!({"member_id": member, "role_id": "boss", "provider": "codex"});
+            let new = json!({"member_id": member, "role_id": "boss", "pool": "codex"});
             let plan = json!([{"action": "create", "member_id": member, "replay_key": "named",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             let r = commit(h, "named", "", Some(new), &plan);
@@ -11837,7 +11837,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         #[test]
         fn a_configured_member_with_an_unreadable_epoch_is_not_removed() {
             let served = |h: &H| h.service.is_served(&BAD.parse().unwrap());
-            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "codex"});
+            let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "codex"});
             for epoch in [None, Some(0), Some(-1)] {
                 let case = format!("{epoch:?}");
                 let mut h = plain();
@@ -12047,7 +12047,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let mut h = plain();
                     attach(&mut h, "attach-a");
                     deeper(&mut h);
-                    let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "codex"});
+                    let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "codex"});
                     fine(&commit(&mut h, "boss", "dora", Some(dora), &json!([])));
                     let mut w = World {
                         h,
@@ -12131,7 +12131,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         }
                         'a' => {
                             let new = json!({"member_id": self.who, "role_id": "boss",
-                                "provider": "codex"});
+                                "pool": "codex"});
                             let op = self.op("adopt");
                             fine(&commit(&mut self.h, &op, "", Some(new), &json!([])));
                             self.configured = true;
@@ -12153,7 +12153,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             if step.eq_ignore_ascii_case(&'i') {
                                 assert!(!self.configured);
                                 let new = json!({"member_id": self.who, "role_id": "worker",
-                                    "provider": "codex", "parent_member_id": "dora"});
+                                    "pool": "codex", "parent_member_id": "dora"});
                                 let op = self.op("import");
                                 policy(&mut self.h, &op, Some(new), "");
                                 import = json!([self.who]);
@@ -12203,8 +12203,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
 
                 fn name_it(&mut self) -> String {
-                    let new =
-                        json!({"member_id": self.who, "role_id": "boss", "provider": "codex"});
+                    let new = json!({"member_id": self.who, "role_id": "boss", "pool": "codex"});
                     let (plan, op) = (self.create(), self.op("named"));
                     commit(&mut self.h, &op, "", Some(new), &plan)
                 }
@@ -12824,7 +12823,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                                 let there = open(&w).is_some();
                                 for plan in [w.create(), json!([])] {
                                     let new = json!({"member_id": w.who, "role_id": "boss",
-                                        "provider": "codex"});
+                                        "pool": "codex"});
                                     let op = w.op("named");
                                     let r = commit(&mut w.h, &op, "", Some(new), &plan);
                                     let kept_out = r.contains("\"member_busy\"")
@@ -12963,19 +12962,21 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut f = fixture();
             let send = |to: Value| json!({"capability": "team.message", "scope": to});
             f["policy"]["roles"] = json!([
+                {"role_id": "orchestrator", "grants": [send(json!("*")),
+                    {"capability": "swarm.spawn"}, {"capability": "swarm.terminate"}]},
                 {"role_id": "boss", "grants": [send(json!("*")), {"capability": "swarm.spawn"}]},
                 {"role_id": "worker", "grants": [send(json!(["lead"]))]},
                 {"role_id": "mute", "grants": []}]);
             f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 4,
-                "max_depth": 1, "allowed_providers": ["codex"]});
+                "max_depth": 1, "allowed_pools": ["codex"]});
             if rich {
                 f["policy"]["spawn_policy"]["max_generated_members"] = json!(6);
                 f["policy"]["spawn_policy"]["out_of_policy"] = json!("propose");
             }
             let member =
-                |m: &str, role: &str| json!({"member_id": m, "role_id": role, "provider": "codex"});
+                |m: &str, role: &str| json!({"member_id": m, "role_id": role, "pool": "codex"});
             f["policy"]["members"] = json!([
-                member("lead", "boss"),
+                member("lead", "orchestrator"),
                 member("alice", "worker"),
                 member("bob", "worker"),
                 member("carol", "worker"),
@@ -15713,7 +15714,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"member_id": "x", "role_id": "worker",
-                "provider": "codex", "parent_member_id": "lead"}));
+                "pool": "codex", "parent_member_id": "lead"}));
             let p = json!({"swarm_id": BAD, "expected_revision": now["revision"], "digest": digest("dd"),
                 "policy": policy, "operation_id": "with-x"});
             approve(&mut h, "policy.commit", &p, super::gains::number("with-x"));
@@ -15992,7 +15993,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
                 // The ledger of a kernel before HANDED-BACK-SESSIONS, which left sessions open.
                 as_before(&mut h, downgrade);
-                let member = |m: &str, role: &str| json!({"member_id": m, "role_id": role, "provider": "codex"});
+                let member =
+                    |m: &str, role: &str| json!({"member_id": m, "role_id": role, "pool": "codex"});
                 let change = |p: &mut Value| {
                     p["spawn_policy"]["max_depth"] = json!(3);
                     let members = p["members"].as_array_mut().unwrap();
@@ -18123,7 +18125,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let mut policy = wide(&h);
                     let members = policy["members"].as_array_mut().unwrap();
                     members.push(json!({"member_id": "gen", "role_id": "boss",
-                        "provider": "codex"}));
+                        "pool": "codex"}));
                     let p = json!({"swarm_id": BAD, "operation_id": "back",
                         "expected_revision": revision(&h), "digest": digest("dd"),
                         "policy": policy, "plan": []});
@@ -19310,8 +19312,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 role["grants"] = all.clone();
             }
             policy["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
-                "max_depth": 3, "allowed_providers": ["codex"], "out_of_policy": "propose"});
-            policy["concurrency"] = json!({"per_provider": {"codex": 90}, "expiry_minutes": 30});
+                "max_depth": 3, "allowed_pools": ["codex"], "out_of_policy": "propose"});
+            policy["concurrency"] = json!({"pools": {"codex": 90}, "expiry_minutes": 30});
             let p = json!({"swarm_id": BAD, "expected_revision": 1, "digest": digest("dd"),
                 "policy": policy, "operation_id": "wide",
                 "plan": [{"action": "reset", "member_id": "dora", "expected_session": who(5, 1),
@@ -19532,7 +19534,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             }
             let members = policy["members"].as_array_mut().unwrap();
             if let Some(name) = add {
-                members.push(json!({"member_id": name, "role_id": "worker", "provider": "codex"}));
+                members.push(json!({"member_id": name, "role_id": "worker", "pool": "codex"}));
             }
             let p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
                 "digest": digest("dd"), "policy": policy, "operation_id": operation, "plan": plan});

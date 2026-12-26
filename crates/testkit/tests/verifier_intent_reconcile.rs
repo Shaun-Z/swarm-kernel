@@ -55,14 +55,14 @@ mod tests {
 
     fn fixture(intents: Value) -> Value {
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker", "grants": [
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "authority": {
                 SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1},
                 OTHER_SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},

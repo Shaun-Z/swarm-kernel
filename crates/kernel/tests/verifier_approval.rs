@@ -97,16 +97,16 @@ mod tests {
     fn policy(members: &[&str], providers: &[&str]) -> Value {
         let members: Vec<Value> = members
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "boss", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "boss", "pool": "codex"}))
             .collect();
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                 {"capability": "team.message", "scope": "*"},
                 {"capability": "files.read"}]}],
             "members": members,
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 12, "max_depth": 3,
-                "allowed_providers": providers, "out_of_policy": "propose"}})
+                "allowed_pools": providers, "out_of_policy": "propose"}})
     }
 
     impl World {
@@ -1261,7 +1261,7 @@ mod tests {
         let asked = w.ask("alice", "asked");
         let mut host = policy(&ALL, &[]);
         for (name, parent) in [("kid", "alice"), ("temp", "lead")] {
-            let generated = json!({"member_id": name, "role_id": "boss", "provider": "codex",
+            let generated = json!({"member_id": name, "role_id": "boss", "pool": "codex",
                 "parent_member_id": parent});
             host["members"].as_array_mut().unwrap().push(generated);
         }
@@ -1292,33 +1292,19 @@ mod tests {
             entry("reset", "lead", "r-2", Some(&w.session("lead").unwrap())),
             entry("create", "new", "r-3", None)
         ]);
-        let mut first = json!({"format": 1, "orchestrator_member_id": "lead",
+        let first = json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss", "grants": grants}, {"role_id": "guest", "grants": []}],
-            "members": [{"member_id": "lead", "role_id": "boss", "provider": "codex"},
-                {"member_id": "bob", "role_id": "guest", "provider": "codex"},
-                {"member_id": "kid", "role_id": "guest", "provider": "codex"},
-                {"member_id": "gone", "role_id": "guest", "provider": "other"},
-                {"member_id": "new", "role_id": "boss", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 3, "other": 4}, "expiry_minutes": 45},
+            "members": [{"member_id": "lead", "role_id": "boss", "pool": "codex"},
+                {"member_id": "bob", "role_id": "guest", "pool": "codex"},
+                {"member_id": "kid", "role_id": "guest", "pool": "codex"},
+                {"member_id": "gone", "role_id": "guest", "pool": "other"},
+                {"member_id": "new", "role_id": "boss", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 3, "other": 4}, "expiry_minutes": 45},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 5, "max_depth": 2,
-                "allowed_providers": ["codex", "other"], "out_of_policy": "propose",
+                "allowed_pools": ["codex", "other"], "out_of_policy": "propose",
                 "rate": {"window_minutes": 7, "max_spawns": 3}}});
         let mut second = first.clone();
-        second["format"] = json!(2);
-        // Format 1 has only the capabilities of the core.
-        first["roles"][0]["grants"].as_array_mut().unwrap().pop();
         second["contact_members"] = json!(["lead", "bob"]);
-        for m in second["members"].as_array_mut().unwrap() {
-            let pool = m.as_object_mut().unwrap().remove("provider").unwrap();
-            m["pool"] = pool;
-        }
-        for (part, old, new) in [
-            ("concurrency", "per_provider", "pools"),
-            ("spawn_policy", "allowed_providers", "allowed_pools"),
-        ] {
-            let v = second[part].as_object_mut().unwrap().remove(old).unwrap();
-            second[part][new] = v;
-        }
         let commit = |policy: &Value| {
             json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
                 "policy": policy, "plan": plan, "operation_id": "o-1",
@@ -1507,7 +1493,7 @@ mod tests {
             }
             stuck.retain(|s| !places.iter().any(|at| *s == format!("{method} {at}")));
         }
-        // A Swarm is made with `create` entries and a policy of format 2 only, and the other
+        // A Swarm is made with `create` entries only, and the other
         // names in it are changed like the ones above.
         let rest = [
             "/plan/0/action",
@@ -1597,26 +1583,6 @@ mod tests {
         out
     }
 
-    /// The policy in the other format, with the same content.
-    fn second_format(p: &Value) -> Value {
-        let mut p = p.clone();
-        p["format"] = json!(2);
-        for m in p["members"].as_array_mut().unwrap() {
-            let pool = m.as_object_mut().unwrap().remove("provider").unwrap();
-            m["pool"] = pool;
-        }
-        for (part, old, new) in [
-            ("concurrency", "per_provider", "pools"),
-            ("spawn_policy", "allowed_providers", "allowed_pools"),
-        ] {
-            if let Some(part) = p.get_mut(part).and_then(Value::as_object_mut) {
-                let v = part.remove(old).unwrap();
-                part.insert(new.into(), v);
-            }
-        }
-        p
-    }
-
     impl World {
         fn names(&self, sql: &str) -> BTreeSet<String> {
             let dir = self.h.service.store().temp_dir().unwrap();
@@ -1666,75 +1632,69 @@ mod tests {
     #[test]
     fn a_commit_does_what_its_summary_says() {
         for members in CASES {
-            for format in [1, 2] {
-                let case = format!("{members:?} format {format}");
-                let mut w = family();
-                let mut p = w.commit(members);
-                p["policy"]["orchestrator_member_id"] = json!(members[0]);
-                if format == 2 {
-                    p["policy"] = second_format(&p["policy"]);
-                }
-                let before = w.generated();
-                let used = w.names("SELECT member_id FROM used_members");
-                let old: BTreeSet<String> = ALL.map(str::to_owned).into();
-                let new: BTreeSet<String> = members.iter().map(|m| (*m).to_owned()).collect();
-                let seen = w.approved("policy.commit", &p);
-                w.done("operator", "policy.commit", &p);
-                let after = w.generated();
-                let told = parts(&seen);
-                let list = |l: &str| told.lists.get(l).cloned().unwrap_or_default();
+            let case = format!("{members:?}");
+            let mut w = family();
+            let mut p = w.commit(members);
+            p["policy"]["orchestrator_member_id"] = json!(members[0]);
+            let before = w.generated();
+            let used = w.names("SELECT member_id FROM used_members");
+            let old: BTreeSet<String> = ALL.map(str::to_owned).into();
+            let new: BTreeSet<String> = members.iter().map(|m| (*m).to_owned()).collect();
+            let seen = w.approved("policy.commit", &p);
+            w.done("operator", "policy.commit", &p);
+            let after = w.generated();
+            let told = parts(&seen);
+            let list = |l: &str| told.lists.get(l).cloned().unwrap_or_default();
 
-                let removed: BTreeSet<_> = old.difference(&new).cloned().collect();
-                let adopted: BTreeSet<_> = new.intersection(&before).cloned().collect();
-                let came = |used_too: bool| -> BTreeSet<_> {
-                    let fresh = new.iter().filter(|m| !old.contains(*m));
-                    let fresh = fresh.filter(|m| !adopted.contains(*m));
-                    fresh
-                        .filter(|m| used.contains(*m) == used_too)
-                        .cloned()
-                        .collect()
-                };
-                let mut counts = Vec::new();
-                for (label, want) in [
-                    ("removed", removed),
-                    ("coming back", came(true)),
-                    ("adopted", adopted.clone()),
-                    ("added", came(false)),
-                    ("changed", BTreeSet::new()),
-                ] {
-                    assert_eq!(list(label), want, "{case}: {label}: {seen}");
-                    assert_eq!(told.numbers[label], want.len(), "{case}: {label}: {seen}");
-                    counts.push(format!("{label} {}", want.len()));
-                }
-                let plan = p["plan"].as_array().unwrap().len();
-                counts.push(format!("plan entries {plan}"));
-                for c in counts {
-                    let all: Vec<&str> = told
-                        .last
-                        .split_once(':')
-                        .unwrap()
-                        .1
-                        .split(',')
-                        .map(str::trim)
-                        .collect();
-                    assert!(all.contains(&c.as_str()), "{case}: {c}: {}", told.last);
-                }
-
-                // Nothing happened in between, so exactly those end who were named and counted.
-                let ended: BTreeSet<_> = before
-                    .iter()
-                    .filter(|m| !after.contains(*m) && !adopted.contains(*m))
+            let removed: BTreeSet<_> = old.difference(&new).cloned().collect();
+            let adopted: BTreeSet<_> = new.intersection(&before).cloned().collect();
+            let came = |used_too: bool| -> BTreeSet<_> {
+                let fresh = new.iter().filter(|m| !old.contains(*m));
+                let fresh = fresh.filter(|m| !adopted.contains(*m));
+                fresh
+                    .filter(|m| used.contains(*m) == used_too)
                     .cloned()
+                    .collect()
+            };
+            let mut counts = Vec::new();
+            for (label, want) in [
+                ("removed", removed),
+                ("coming back", came(true)),
+                ("adopted", adopted.clone()),
+                ("added", came(false)),
+                ("changed", BTreeSet::new()),
+            ] {
+                assert_eq!(list(label), want, "{case}: {label}: {seen}");
+                assert_eq!(told.numbers[label], want.len(), "{case}: {label}: {seen}");
+                counts.push(format!("{label} {}", want.len()));
+            }
+            let plan = p["plan"].as_array().unwrap().len();
+            counts.push(format!("plan entries {plan}"));
+            for c in counts {
+                let all: Vec<&str> = told
+                    .last
+                    .split_once(':')
+                    .unwrap()
+                    .1
+                    .split(',')
+                    .map(str::trim)
                     .collect();
-                let named =
-                    list("ended with them, and everything below them when the change is made");
-                assert_eq!(named, ended, "{case}: {seen}");
-                let count = format!(" ended with them now {},", ended.len());
-                assert!(told.last.contains(&count), "{case}: {}", told.last);
-                // Who is adopted goes on.
-                for m in &adopted {
-                    assert!(w.session(m).is_some() || m == "waits", "{case}: {m}");
-                }
+                assert!(all.contains(&c.as_str()), "{case}: {c}: {}", told.last);
+            }
+
+            // Nothing happened in between, so exactly those end who were named and counted.
+            let ended: BTreeSet<_> = before
+                .iter()
+                .filter(|m| !after.contains(*m) && !adopted.contains(*m))
+                .cloned()
+                .collect();
+            let named = list("ended with them, and everything below them when the change is made");
+            assert_eq!(named, ended, "{case}: {seen}");
+            let count = format!(" ended with them now {},", ended.len());
+            assert!(told.last.contains(&count), "{case}: {}", told.last);
+            // Who is adopted goes on.
+            for m in &adopted {
+                assert!(w.session(m).is_some() || m == "waits", "{case}: {m}");
             }
         }
     }
@@ -1773,61 +1733,55 @@ mod tests {
     }
 
     /// Each member whose rights change is shown with what they were and what they become,
-    /// wherever the change was made, on either path and in either format.
+    /// wherever the change was made, on either path.
     #[test]
     fn a_change_of_rights_is_shown_at_every_member() {
-        // A native Swarm takes only the old format.
-        for (swarm, formats) in [(SWARM, &[1, 2][..]), (NATIVE, &[1])] {
-            for format in formats {
-                let case = format!("{swarm} format {format}");
-                let mut w = World::new();
-                let mut p = w.commit(&ALL);
-                p["swarm_id"] = json!(swarm);
-                p["policy"]["roles"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"role_id": "guest", "grants": [{"capability": "web.fetch"}]}));
-                if swarm == NATIVE {
-                    p["expected_revision"] = json!(0);
-                    p.as_object_mut().unwrap().remove("plan");
-                }
-                w.gated("policy.commit", &p).unwrap();
-                // The Role of all three loses one right, and bob moves to the other Role.
-                let revision = p["expected_revision"].as_u64().unwrap() + 1;
-                p["expected_revision"] = json!(revision);
-                p["operation_id"] = json!(w.op());
-                let boss = &mut p["policy"]["roles"][0]["grants"];
-                boss.as_array_mut().unwrap().pop();
-                p["policy"]["members"][2]["role_id"] = json!("guest");
-                if *format == 2 {
-                    p["policy"] = second_format(&p["policy"]);
-                }
-                w.columns = Some(500);
-                let seen = w.approved("policy.commit", &p);
-                let told = parts(&seen);
-                let all: BTreeSet<String> = ALL.map(str::to_owned).into();
-                assert_eq!(told.lists["changed"], all, "{case}: {seen}");
-                for name in ALL {
-                    let from = seen.find(&format!("\n    \"{name}\"\n")).unwrap();
-                    let entry: Vec<&str> = seen[from..]
-                        .lines()
-                        .skip(2)
-                        .take_while(|l| l.starts_with("      "))
-                        .collect();
-                    let of = |label: &str| {
-                        let l = entry.iter().find(|l| l.trim_start().starts_with(label));
-                        *l.unwrap_or_else(|| panic!("{case}: {name}: {label}: {seen}"))
-                    };
-                    let (was, now) = (of("grants before"), of("grants after"));
-                    assert!(was.contains("swarm.spawn") && was.contains("files.read"));
-                    assert!(!now.contains("files.read"), "{case}: {now}");
-                    assert_eq!(now.contains("web.fetch"), name == "bob", "{case}: {now}");
-                    assert_eq!(now.contains("swarm.spawn"), name != "bob", "{case}: {now}");
-                    let role = entry.iter().any(|l| l.contains("\"boss\" -> \"guest\""));
-                    assert_eq!(role, name == "bob", "{case}: {seen}");
-                }
-                w.done("operator", "policy.commit", &p);
+        for swarm in [SWARM, NATIVE] {
+            let case = swarm;
+            let mut w = World::new();
+            let mut p = w.commit(&ALL);
+            p["swarm_id"] = json!(swarm);
+            p["policy"]["roles"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role_id": "guest", "grants": [{"capability": "web.fetch"}]}));
+            if swarm == NATIVE {
+                p["expected_revision"] = json!(0);
+                p.as_object_mut().unwrap().remove("plan");
             }
+            w.gated("policy.commit", &p).unwrap();
+            // The Role of all three loses one right, and bob moves to the other Role.
+            let revision = p["expected_revision"].as_u64().unwrap() + 1;
+            p["expected_revision"] = json!(revision);
+            p["operation_id"] = json!(w.op());
+            let boss = &mut p["policy"]["roles"][0]["grants"];
+            boss.as_array_mut().unwrap().pop();
+            p["policy"]["members"][2]["role_id"] = json!("guest");
+            w.columns = Some(500);
+            let seen = w.approved("policy.commit", &p);
+            let told = parts(&seen);
+            let all: BTreeSet<String> = ALL.map(str::to_owned).into();
+            assert_eq!(told.lists["changed"], all, "{case}: {seen}");
+            for name in ALL {
+                let from = seen.find(&format!("\n    \"{name}\"\n")).unwrap();
+                let entry: Vec<&str> = seen[from..]
+                    .lines()
+                    .skip(2)
+                    .take_while(|l| l.starts_with("      "))
+                    .collect();
+                let of = |label: &str| {
+                    let l = entry.iter().find(|l| l.trim_start().starts_with(label));
+                    *l.unwrap_or_else(|| panic!("{case}: {name}: {label}: {seen}"))
+                };
+                let (was, now) = (of("grants before"), of("grants after"));
+                assert!(was.contains("swarm.spawn") && was.contains("files.read"));
+                assert!(!now.contains("files.read"), "{case}: {now}");
+                assert_eq!(now.contains("web.fetch"), name == "bob", "{case}: {now}");
+                assert_eq!(now.contains("swarm.spawn"), name != "bob", "{case}: {now}");
+                let role = entry.iter().any(|l| l.contains("\"boss\" -> \"guest\""));
+                assert_eq!(role, name == "bob", "{case}: {seen}");
+            }
+            w.done("operator", "policy.commit", &p);
         }
     }
 
@@ -2916,39 +2870,33 @@ mod tests {
     #[test]
     fn grants_left_out_and_written_out_are_told_apart() {
         let core = json!([{"capability": "team.message", "scope": "*"}]);
-        for format in [1, 2] {
-            for back in [false, true] {
-                let mut w = World::new();
-                let mut p = w.commit(&ALL);
-                let mut q = p.clone();
-                p["policy"]["roles"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("grants");
-                q["policy"]["roles"][0]["grants"] = core.clone();
-                if format == 2 {
-                    p["policy"] = second_format(&p["policy"]);
-                    q["policy"] = second_format(&q["policy"]);
-                }
-                if back {
-                    std::mem::swap(&mut p, &mut q);
-                }
-                w.gated("policy.commit", &p).unwrap();
-                q["expected_revision"] = json!(p["expected_revision"].as_u64().unwrap() + 1);
-                q["operation_id"] = json!(w.op());
-                w.columns = Some(500);
-                let seen = w.approved("policy.commit", &q);
-                assert!(seen.contains("default rules"), "{format} {back}: {seen}");
-                assert!(
-                    !parts(&seen)
-                        .lists
-                        .get("changed")
-                        .cloned()
-                        .unwrap_or_default()
-                        .is_empty()
-                );
-                w.done("operator", "policy.commit", &q);
+        for back in [false, true] {
+            let mut w = World::new();
+            let mut p = w.commit(&ALL);
+            let mut q = p.clone();
+            p["policy"]["roles"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("grants");
+            q["policy"]["roles"][0]["grants"] = core.clone();
+            if back {
+                std::mem::swap(&mut p, &mut q);
             }
+            w.gated("policy.commit", &p).unwrap();
+            q["expected_revision"] = json!(p["expected_revision"].as_u64().unwrap() + 1);
+            q["operation_id"] = json!(w.op());
+            w.columns = Some(500);
+            let seen = w.approved("policy.commit", &q);
+            assert!(seen.contains("default rules"), "{back}: {seen}");
+            assert!(
+                !parts(&seen)
+                    .lists
+                    .get("changed")
+                    .cloned()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            w.done("operator", "policy.commit", &q);
         }
     }
 }

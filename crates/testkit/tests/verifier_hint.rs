@@ -42,21 +42,19 @@ mod tests {
 
     /// In `quiet`, alice may send nothing: what she has sent and nobody saw loses its
     /// authorization.
-    fn policy(created: bool, quiet: bool) -> Value {
+    fn policy(quiet: bool) -> Value {
         let members: Vec<Value> = MEMBERS
             .iter()
             .map(|m| {
                 let role = if quiet && *m == "alice" { "q" } else { "w" };
-                let pool = if created { "pool" } else { "provider" };
-                json!({"member_id": m, "role_id": role, pool: "codex"})
+                json!({"member_id": m, "role_id": role, "pool": "codex"})
             })
             .collect();
-        let limits = if created { "pools" } else { "per_provider" };
-        json!({"format": if created { 2 } else { 1 }, "orchestrator_member_id": "alice",
+        json!({"format": 2, "orchestrator_member_id": "alice",
             "roles": [{"role_id": "w", "grants": [{"capability": "team.message", "scope": "*"}]},
                 {"role_id": "q", "grants": []}],
             "members": members,
-            "concurrency": {limits: {"codex": 4}, "expiry_minutes": 5}})
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 5}})
     }
 
     /// A Swarm that the kernel `created`, or one that was registered. Only in the first can the
@@ -77,7 +75,7 @@ mod tests {
         }
         authority_harness::<St>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": policy(created, false),
+            "policy": policy(false),
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]}},
@@ -324,7 +322,7 @@ mod tests {
                         next = quiet.then_some("inbox");
                         let p = json!({"swarm_id": SWARM, "expected_revision": revision,
                             "digest": format!("sha256:{}", "ab".repeat(32)), "plan": [],
-                            "policy": policy(created, quiet), "operation_id": format!("p{step}")});
+                            "policy": policy(quiet), "operation_id": format!("p{step}")});
                         let r = approved(&mut h, step, "policy.commit", &p);
                         assert!(r.ok().is_some(), "{:?}", r.code());
                         revision = u64::wrapping_add(revision, 1);
@@ -463,7 +461,7 @@ mod tests {
             if ["lease", "inbox"].contains(&way) {
                 let p = json!({"swarm_id": SWARM, "expected_revision": 1, "plan": [],
                     "digest": format!("sha256:{}", "ab".repeat(32)),
-                    "policy": policy(created, true), "operation_id": "quiet"});
+                    "policy": policy(true), "operation_id": "quiet"});
                 assert!(approved(&mut h, 2, "policy.commit", &p).ok().is_some());
             }
             // Every hint so far is sent.
