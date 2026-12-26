@@ -128,8 +128,20 @@ fn draining(state: &str) -> bool {
     matches!(state, "queued" | "pending" | "dispatching")
 }
 
-fn delivery_state(state: &str) -> Option<StateWire> {
-    serde_json::from_value(serde_json::Value::String(state.to_owned())).ok()
+/// The state of a delivery that begin froze. It freezes only what is open, so any other word
+/// is damage, whoever reads it: the manifest or the hand-back.
+pub(super) fn frozen_delivery(text: &str) -> Result<StateWire, Unreadable> {
+    DeliveryState::parse(text)
+        .filter(|state| OPEN_DELIVERY.contains(state))
+        .map(StateWire::from)
+        .ok_or(Unreadable)
+}
+
+/// The same for an intent.
+pub(super) fn frozen_intent(text: &str) -> Result<IntentState, Unreadable> {
+    IntentState::parse(text)
+        .filter(|state| !state.is_terminal())
+        .ok_or(Unreadable)
 }
 
 /// The canonical JSON of one hand-back item.
@@ -841,7 +853,7 @@ impl<S: Store> Service<S> {
                 referenced.insert((m.clone(), g));
             }
             let state = frozen_state(i.intent_id.to_string().as_str());
-            let state = state.map(str::parse::<IntentState>).transpose();
+            let state = state.map(frozen_intent).transpose();
             let before = self
                 .decoded(&swarm, "manifest item", state)?
                 .unwrap_or(*before);
@@ -896,7 +908,7 @@ impl<S: Store> Service<S> {
                     let m = f
                         .get(d.delivery_id.to_string().as_str())
                         .ok_or(KernelError::Internal)?;
-                    delivery_state(&m.state).ok_or_else(|| self.damaged(&swarm, "manifest item"))?
+                    self.decoded(&swarm, "manifest item", frozen_delivery(&m.state))?
                 }
                 None => StateWire::from(d.status.state),
             };

@@ -4,11 +4,9 @@
 //! host recorded. Read-only; reads only existing rows.
 
 use swarm_kernel_core::authority::Authority;
-use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::{SettlementKind, TransitionPhase};
 use swarm_kernel_core::ids::{DeliveryId, IntentId};
-use swarm_kernel_core::lineage::IntentState;
 use swarm_kernel_core::traits::{OperationKey, PrincipalRef};
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::switch::{
@@ -22,6 +20,7 @@ use swarm_kernel_proto::wire::StateWire;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
+use crate::ext_paseo::downgrade::{frozen_delivery, frozen_intent};
 use crate::methods::Outcome;
 use crate::service::{Service, Store, invalid, not_found, to_object};
 use swarm_kernel_core::ids::SwarmId;
@@ -41,12 +40,8 @@ fn opaque(text: &str) -> Result<OpaqueRef, Unreadable> {
 /// state for `intent`.
 fn begin_state(kind: SettlementKind, text: &str) -> Result<ItemStateWire, Unreadable> {
     match kind {
-        SettlementKind::Message => DeliveryState::stored(text)
-            .map(|s| ItemStateWire::Delivery(StateWire::from(s)))
-            .ok_or(Unreadable),
-        SettlementKind::Intent => IntentState::parse(text)
-            .map(|s| ItemStateWire::Intent(Str(s)))
-            .ok_or(Unreadable),
+        SettlementKind::Message => frozen_delivery(text).map(ItemStateWire::Delivery),
+        SettlementKind::Intent => frozen_intent(text).map(|s| ItemStateWire::Intent(Str(s))),
         _ => Err(Unreadable),
     }
 }

@@ -8,7 +8,7 @@ mod tests {
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::WallMs;
     use swarm_kernel_proto::canonical::request_digest_bytes;
-    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, NODE, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -102,48 +102,93 @@ mod tests {
         }
     }
 
-    /// The state that a hand-back froze is shown later, so it is read as strictly.
+    /// A switch to `native` has begun, and `state` is written as the frozen state of the
+    /// message or the intent.
+    fn frozen(kind: &str, state: &str) -> (H, Caller, Value) {
+        let mut h = world();
+        let p = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "drain_timeout_ms": 60_000,
+            "host": {"control_revision": 7, "worker_ref": "w",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
+        let method = "paseo.swarm.mode.begin";
+        let digest = request_digest_bytes(method, p.as_object().unwrap()).unwrap();
+        let grant = Grant {
+            grant_id: GrantId::from_bytes([1; 32]),
+            principal: OP.parse().unwrap(),
+            node: h.node,
+            instance: h.service.config().kernel_instance.unwrap(),
+            kind: GrantKind::Operation,
+            method: method.into(),
+            swarm: Some(h.swarm),
+            operation_id: Some("begin".parse().unwrap()),
+            request_digest: Some(digest),
+            facts_digest: Some(h.facts_digest(method, &p)),
+            issued_at: WallMs(NOW),
+            expires_at: WallMs(NOW + 300_000),
+            consumed_at: None,
+        };
+        h.service.store_mut().seed_grant(&grant).unwrap();
+        let c = h
+            .caller("operator")
+            .unwrap()
+            .on(ConnectionId(4))
+            .with_extension(true);
+        let r = h.call(&c, method, &p);
+        assert_eq!(r.code(), None, "{}", String::from_utf8_lossy(&r.raw));
+        let transition = r.ok().unwrap()["transition_id"].clone();
+        let sql = "UPDATE paseo_switch_manifest SET state = ?1 WHERE kind = ?2";
+        assert_eq!(ledger(&h).execute(sql, [state, kind]), Ok(1));
+        (h, c, transition)
+    }
+
+    fn ledger(h: &H) -> Connection {
+        let dir = h.service.store().dir().unwrap();
+        Connection::open(dir.join("ledger.sqlite3")).unwrap()
+    }
+
+    /// The state that a switch froze is shown in the manifest and written into the hand-back
+    /// for good. Both read it as strictly, whichever comes first.
     #[test]
     fn a_frozen_state_that_no_kernel_writes_is_damage() {
-        for (state, is) in [("queued", true), ("admitted", false), ("x", false)] {
-            let mut h = world();
-            let p = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
-                "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-                "drain_timeout_ms": 60_000,
-                "host": {"control_revision": 7, "worker_ref": "w",
-                    "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
-            let method = "paseo.swarm.mode.begin";
-            let digest = request_digest_bytes(method, p.as_object().unwrap()).unwrap();
-            let grant = Grant {
-                grant_id: GrantId::from_bytes([1; 32]),
-                principal: OP.parse().unwrap(),
-                node: h.node,
-                instance: h.service.config().kernel_instance.unwrap(),
-                kind: GrantKind::Operation,
-                method: method.into(),
-                swarm: Some(h.swarm),
-                operation_id: Some("begin".parse().unwrap()),
-                request_digest: Some(digest),
-                facts_digest: Some(h.facts_digest(method, &p)),
-                issued_at: WallMs(NOW),
-                expires_at: WallMs(NOW + 300_000),
-                consumed_at: None,
-            };
-            h.service.store_mut().seed_grant(&grant).unwrap();
-            let c = h
-                .caller("operator")
-                .unwrap()
-                .on(ConnectionId(4))
-                .with_extension(true);
-            let r = h.call(&c, method, &p);
-            assert_eq!(r.code(), None, "{}", String::from_utf8_lossy(&r.raw));
-            let transition = r.ok().unwrap()["transition_id"].clone();
-            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
-            let sql = "UPDATE paseo_switch_manifest SET state = ?1 WHERE kind = 'message'";
-            assert_eq!(Connection::open(file).unwrap().execute(sql, [state]), Ok(1));
+        let message = [
+            ("queued", true),
+            ("dispatching", true),
+            ("uncertain", true),
+            ("admitted", false),
+            ("handed_off", false),
+            ("consumed", false),
+            ("x", false),
+        ];
+        let intent = [
+            ("pending", true),
+            ("uncertain", true),
+            ("done", false),
+            ("cancelled", false),
+            ("x", false),
+        ];
+        let cases = message
+            .map(|c| ("message", c))
+            .into_iter()
+            .chain(intent.map(|c| ("intent", c)));
+        for (kind, (state, is)) in cases {
+            let want = (!is).then_some("corrupt_store");
+            let (mut h, c, transition) = frozen(kind, state);
             let p = json!({"swarm_id": SWARM, "transition_id": transition});
             let r = h.call(&c, "paseo.swarm.mode.manifest", &p);
-            assert_eq!(r.code(), (!is).then_some("corrupt_store"), "{state}");
+            assert_eq!(r.code(), want, "manifest: {kind} {state}");
+
+            // Nobody has read the manifest here.
+            let (mut h, c, transition) = frozen(kind, state);
+            h.clock.set_wall(WallMs(NOW + 61_000));
+            let p = json!({"transition_id": transition, "operation_id": "commit"});
+            let r = h.call(&c, "paseo.swarm.mode.commit", &p);
+            assert_eq!(r.code(), want, "commit: {kind} {state}");
+            let sql = "SELECT COUNT(*) FROM paseo_handback_items
+                WHERE instr(CAST(canonical AS TEXT), ?1) > 0";
+            let before = format!("\"before\":\"{state}\"");
+            let n: i64 = ledger(&h).query_row(sql, [before], |r| r.get(0)).unwrap();
+            assert_eq!(n, i64::from(is), "record: {kind} {state}");
         }
     }
 }
