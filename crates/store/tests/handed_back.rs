@@ -1124,7 +1124,7 @@ mod tests {
             let stored = w.h.service.store().snapshot().unwrap();
             assert_eq!(w.finish(change, &p).unwrap(), answer, "{change:?}");
             assert_eq!(w.h.service.store().snapshot().unwrap(), stored);
-            let record = w.rows("SELECT CAST(canonical AS TEXT) FROM handback_items");
+            let record = w.rows("SELECT CAST(canonical AS TEXT) FROM paseo_handback_items");
             for text in record.iter().chain([&answer]) {
                 for word in ["authority_changed", "owner_changed"] {
                     assert!(!text.contains(word), "{change:?}: {text}");
@@ -1490,7 +1490,7 @@ mod tests {
             (OTHER, "committed", None, true),
         ] {
             let at = after.map(|n: i64| ended.checked_add(n).unwrap());
-            let add = "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+            let add = "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
                 from_authority, to_authority, phase, started_at, drain_deadline, committed_at)
                 VALUES ('t', ?1, 'o', 'native', 'kernel', ?2, 1, 1, ?3)";
             db.execute(add, rusqlite::params![swarm, phase, at])
@@ -1500,7 +1500,7 @@ mod tests {
             let want: &[&str] = if left { &["x"] } else { &[] };
             assert_eq!(found, want, "{swarm} {phase} {after:?}");
             db.execute(
-                "DELETE FROM swarm_transitions WHERE transition_id = 't'",
+                "DELETE FROM paseo_swarm_transitions WHERE transition_id = 't'",
                 [],
             )
             .unwrap();
@@ -1524,11 +1524,12 @@ mod tests {
         let id = kid["session_id"].as_str().unwrap();
         let reopen = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE session_id = ?1";
         assert_eq!(w.db().execute(reopen, [id]).unwrap(), 1);
-        let times =
-            w.rows("SELECT transition_id || ' ' || committed_at FROM swarm_transitions ORDER BY 1");
+        let times = w.rows(
+            "SELECT transition_id || ' ' || committed_at FROM paseo_swarm_transitions ORDER BY 1",
+        );
         assert_eq!(times.len(), 2, "{times:?}");
         w.db()
-            .execute("UPDATE swarm_transitions SET committed_at = NULL", [])
+            .execute("UPDATE paseo_swarm_transitions SET committed_at = NULL", [])
             .unwrap();
 
         let mut w = w.restarted();
@@ -1554,7 +1555,8 @@ mod tests {
 
         for t in &times {
             let (id, at) = t.split_once(' ').unwrap();
-            let sql = "UPDATE swarm_transitions SET committed_at = ?2 WHERE transition_id = ?1";
+            let sql =
+                "UPDATE paseo_swarm_transitions SET committed_at = ?2 WHERE transition_id = ?1";
             let at: i64 = at.parse().unwrap();
             w.db().execute(sql, rusqlite::params![id, at]).unwrap();
         }

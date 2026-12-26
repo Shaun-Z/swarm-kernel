@@ -50,10 +50,6 @@ mod tests {
         "WindowId",
     ];
 
-    /// The tables of the extension, beside all `shadow_*` and `paseo_*`.
-    const TABLES: &str =
-        "handback_items handbacks swarm_transitions switch_manifest switch_settlements";
-
     /// The tables of the kernel with their columns. None of them is for the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
     const KERNEL_TABLES: [(&str, &str); 26] = [
@@ -804,9 +800,8 @@ mod tests {
                 ("TransitionRecord", 2),
                 ("insert_transition", 2),
                 ("open_transition", 2),
-                ("paseo", 7),
+                ("paseo", 8),
                 ("state_from", 1),
-                ("swarm_transitions", 1),
                 ("switch", 3),
                 ("transition", 5),
             ],
@@ -821,7 +816,11 @@ mod tests {
             "stays: the kernel asks the extension who set the placement of a Swarm",
             &[("PLACED_COLUMNS", 2), ("paseo", 2), ("switch", 1)],
         ),
-        ("store/src/lib.rs", "H1-7", &[("paseo", 5)]),
+        (
+            "store/src/lib.rs",
+            "H1-7, and test fixtures that write or print the tables of the extension",
+            &[("paseo", 18)],
+        ),
         (
             "store/src/lib.rs",
             "stays: names of failpoints of the tests",
@@ -835,18 +834,7 @@ mod tests {
                 ("GapRow", 1),
                 ("WindowId", 2),
                 ("shadow", 2),
-                ("shadow_aggregates", 1),
-                ("shadow_aliases", 1),
-                ("shadow_attempts", 1),
-                ("shadow_captures", 2),
-                ("shadow_gaps", 2),
-                ("shadow_lineage", 1),
-                ("shadow_observations", 1),
-                ("shadow_proposals", 1),
-                ("shadow_scope_changes", 1),
                 ("shadow_window", 2),
-                ("shadow_windows", 1),
-                ("swarm_transitions", 1),
             ],
         ),
         (
@@ -1088,12 +1076,8 @@ mod tests {
     fn stored(files: &[(String, String)]) -> BTreeSet<String> {
         let read = |name: &str| &files.iter().find(|(f, _)| f == name).unwrap().1;
         let tables = tables();
-        let shadow: Vec<&str> = tables
-            .keys()
-            .map(String::as_str)
-            .filter(|t| t.starts_with("shadow_") || t.starts_with("paseo_"))
-            .collect();
-        let ours = format!("{TABLES} {}", shadow.join(" "));
+        let ours = tables.keys().filter(|t| t.starts_with("paseo_"));
+        let ours = ours.cloned().collect::<Vec<_>>().join(" ");
         let all = tables.keys().cloned().collect();
         let kernel = KERNEL_TABLES.map(|(t, _)| t).join(" ");
         whose("table", &all, &kernel, &ours);
@@ -1291,19 +1275,9 @@ mod tests {
             ("a handler", "self.swarm_mode_begin(p)", "swarm_mode_begin"),
             ("a field", "record.mode_revision", "mode_revision"),
             (
-                "a table",
-                "\"SELECT 1 FROM swarm_transitions\"",
-                "swarm_transitions",
-            ),
-            (
-                "a hand-back table",
-                "\"FROM handback_items AS h\"",
-                "handback_items",
-            ),
-            (
-                "a shadow table",
-                "\"DELETE FROM shadow_attempts\"",
-                "shadow_attempts",
+                "a table, by its prefix",
+                "\"SELECT 1 FROM paseo_swarm_transitions\"",
+                "paseo",
             ),
             (
                 "a column",

@@ -115,7 +115,7 @@ fn query_windows(
 fn window_state(tx: &Connection, id: &WindowId) -> Result<Option<WindowState>, StoreError> {
     let state: Option<String> = tx
         .query_row(
-            "SELECT state FROM shadow_windows WHERE window_id = ?1",
+            "SELECT state FROM paseo_shadow_windows WHERE window_id = ?1",
             [id.to_string()],
             |r| r.get(0),
         )
@@ -137,7 +137,7 @@ fn window_audit<'a>(swarm: &'a SwarmId, at: WallMs) -> AuditCtx<'a> {
 fn window_swarm(tx: &Connection, id: &WindowId) -> Result<SwarmId, StoreError> {
     let swarm: String = tx
         .query_row(
-            "SELECT swarm_id FROM shadow_windows WHERE window_id = ?1",
+            "SELECT swarm_id FROM paseo_shadow_windows WHERE window_id = ?1",
             [id.to_string()],
             |r| r.get(0),
         )
@@ -149,21 +149,24 @@ fn window_swarm(tx: &Connection, id: &WindowId) -> Result<SwarmId, StoreError> {
 fn delete_rows(tx: &Connection, window: &str) -> Result<(u64, u64), StoreError> {
     let observations = tx
         .execute(
-            "DELETE FROM shadow_observations WHERE window_id = ?1",
+            "DELETE FROM paseo_shadow_observations WHERE window_id = ?1",
             [window],
         )
         .map_err(|e| sql_err(&e))?;
     let gaps = tx
-        .execute("DELETE FROM shadow_gaps WHERE window_id = ?1", [window])
+        .execute(
+            "DELETE FROM paseo_shadow_gaps WHERE window_id = ?1",
+            [window],
+        )
         .map_err(|e| sql_err(&e))?;
     for table in [
-        "shadow_attempts",
-        "shadow_aliases",
-        "shadow_aggregates",
-        "shadow_captures",
-        "shadow_proposals",
-        "shadow_scope_changes",
-        "shadow_lineage",
+        "paseo_shadow_attempts",
+        "paseo_shadow_aliases",
+        "paseo_shadow_aggregates",
+        "paseo_shadow_captures",
+        "paseo_shadow_proposals",
+        "paseo_shadow_scope_changes",
+        "paseo_shadow_lineage",
     ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE window_id = ?1"),
@@ -177,7 +180,7 @@ fn delete_rows(tx: &Connection, window: &str) -> Result<(u64, u64), StoreError> 
 
 fn add_gap(tx: &Connection, window: &str, gap: &GapRow) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT INTO shadow_gaps (window_id, gap_id, source, digest, reason, count, from_ms, to_ms)
+        "INSERT INTO paseo_shadow_gaps (window_id, gap_id, source, digest, reason, count, from_ms, to_ms)
          VALUES (?1, ?2, 'kernel', NULL, ?3, ?4, ?5, ?6)
          ON CONFLICT (window_id, gap_id) DO UPDATE SET count = count + excluded.count,
            from_ms = min(from_ms, excluded.from_ms), to_ms = max(to_ms, excluded.to_ms)",
@@ -206,7 +209,7 @@ fn next_seq(tx: &Connection, window: &str, last: Option<i64>) -> Result<i64, Sto
         tx.query_row(sql, params, |r| r.get(0))
             .map_err(|e| sql_err(&e))
     };
-    let sound = "SELECT coalesce(max(seq), 0) + 1 FROM shadow_observations
+    let sound = "SELECT coalesce(max(seq), 0) + 1 FROM paseo_shadow_observations
          WHERE seq >= 0 AND seq < ?1";
     if let Some(next) = get(sound, &[&SOUND_SEQ_END])?
         && next < SOUND_SEQ_END
@@ -219,20 +222,20 @@ fn next_seq(tx: &Connection, window: &str, last: Option<i64>) -> Result<i64, Sto
     let own = match last {
         Some(last) => last,
         None => get(
-            "SELECT coalesce(max(o.seq), 0) FROM shadow_observations AS o
+            "SELECT coalesce(max(o.seq), 0) FROM paseo_shadow_observations AS o
              WHERE o.seq BETWEEN 0 AND ?2 AND o.window_id IN (
-                SELECT w.window_id FROM shadow_windows AS w WHERE w.swarm_id =
-                    (SELECT swarm_id FROM shadow_windows WHERE window_id = ?1))",
+                SELECT w.window_id FROM paseo_shadow_windows AS w WHERE w.swarm_id =
+                    (SELECT swarm_id FROM paseo_shadow_windows WHERE window_id = ?1))",
             &[&window, &end],
         )?
         .unwrap_or(0),
     };
     let free = "SELECT CASE
-            WHEN ?1 < ?2 AND NOT EXISTS (SELECT 1 FROM shadow_observations WHERE seq = ?1 + 1)
+            WHEN ?1 < ?2 AND NOT EXISTS (SELECT 1 FROM paseo_shadow_observations WHERE seq = ?1 + 1)
                 THEN ?1 + 1
-            ELSE (SELECT s.seq + 1 FROM shadow_observations AS s
+            ELSE (SELECT s.seq + 1 FROM paseo_shadow_observations AS s
                 WHERE s.seq > ?1 AND s.seq < ?2 AND NOT EXISTS (
-                    SELECT 1 FROM shadow_observations AS n WHERE n.seq = s.seq + 1)
+                    SELECT 1 FROM paseo_shadow_observations AS n WHERE n.seq = s.seq + 1)
                 ORDER BY s.seq LIMIT 1) END";
     get(free, &[&own, &end])?.ok_or(StoreError::Exhausted)
 }
@@ -281,14 +284,14 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
         // Whether the run already holds this ordinal (checked before this row exists).
         let duplicate: bool = tx
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM shadow_observations
+                "SELECT EXISTS (SELECT 1 FROM paseo_shadow_observations
                    WHERE window_id = ?1 AND run_id = ?2 AND ordinal = ?3)",
                 params![window, o.at.run_id, int(o.at.ordinal)?],
                 |r| r.get(0),
             )
             .map_err(|e| sql_err(&e))?;
         tx.execute(
-            "INSERT INTO shadow_observations (window_id, observation_id, digest, run_id, ordinal,
+            "INSERT INTO paseo_shadow_observations (window_id, observation_id, digest, run_id, ordinal,
                observed_at, recorded_at, kind, fact, member, operation, stage, attempt_id,
                classification, body, codes, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
@@ -314,7 +317,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
         )
         .map_err(|e| sql_err(&e))?;
         tx.execute(
-            "INSERT INTO shadow_captures
+            "INSERT INTO paseo_shadow_captures
                (window_id, run_id, count, min_ordinal, max_ordinal, duplicates, last_at)
              VALUES (?1, ?2, 1, ?3, ?3, ?5, ?4)
              ON CONFLICT (window_id, run_id) DO UPDATE SET count = count + 1,
@@ -338,7 +341,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for a in &batch.attempts {
         tx.execute(
-            "INSERT INTO shadow_attempts (window_id, attempt_id, state, next_deadline)
+            "INSERT INTO paseo_shadow_attempts (window_id, attempt_id, state, next_deadline)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (window_id, attempt_id) DO UPDATE SET state = excluded.state,
                next_deadline = excluded.next_deadline",
@@ -353,7 +356,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for a in &batch.aliases {
         tx.execute(
-            "INSERT OR IGNORE INTO shadow_aliases (window_id, alias, lineage, run_id, ordinal)
+            "INSERT OR IGNORE INTO paseo_shadow_aliases (window_id, alias, lineage, run_id, ordinal)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![window, int(a.alias)?, a.lineage, a.run_id, int(a.ordinal)?],
         )
@@ -361,7 +364,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for (key, n) in &batch.aggregates {
         tx.execute(
-            "INSERT INTO shadow_aggregates (window_id, operation, stage, counter, code, n)
+            "INSERT INTO paseo_shadow_aggregates (window_id, operation, stage, counter, code, n)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (window_id, operation, stage, counter, code) DO UPDATE SET n = n + excluded.n",
             params![window, key.operation, key.stage, key.counter, key.code, int(*n)?],
@@ -373,7 +376,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for at in &batch.scope_changes {
         tx.execute(
-            "INSERT INTO shadow_scope_changes (window_id, run_id, ordinal, observed_at)
+            "INSERT INTO paseo_shadow_scope_changes (window_id, run_id, ordinal, observed_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![window, at.run_id, int(at.ordinal)?, int(at.observed_at.0)?],
         )
@@ -381,7 +384,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for (p, at) in &batch.proposals {
         tx.execute(
-            "INSERT OR IGNORE INTO shadow_proposals
+            "INSERT OR IGNORE INTO paseo_shadow_proposals
                (window_id, proposal_ref, run_id, ordinal, observed_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -396,7 +399,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
     }
     for row in &batch.lineage {
         tx.execute(
-            "INSERT OR IGNORE INTO shadow_lineage
+            "INSERT OR IGNORE INTO paseo_shadow_lineage
                (window_id, key, run_id, ordinal, observed_at, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -411,7 +414,7 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
         .map_err(|e| sql_err(&e))?;
     }
     tx.execute(
-        "UPDATE shadow_windows SET observations = observations + ?2, facts = facts + ?3,
+        "UPDATE paseo_shadow_windows SET observations = observations + ?2, facts = facts + ?3,
            simulated_seq = coalesce(?4, simulated_seq)
          WHERE window_id = ?1",
         params![
@@ -442,7 +445,7 @@ impl SqliteStore {
         self.conn
             .execute(
                 &format!(
-                    "INSERT INTO shadow_windows ({WINDOW_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5,
+                    "INSERT INTO paseo_shadow_windows ({WINDOW_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5,
                        ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
                        ?21, ?22, ?23, ?24, ?25)"
                 ),
@@ -490,14 +493,14 @@ fn attempt_row(r: &rusqlite::Row<'_>) -> Result<AttemptRow, StoreError> {
 }
 
 /// The Swarm of a comparison window, and so of its detail rows.
-const WINDOW_SWARM: &str = "SELECT swarm_id FROM shadow_windows WHERE window_id = ?1";
+const WINDOW_SWARM: &str = "SELECT swarm_id FROM paseo_shadow_windows WHERE window_id = ?1";
 
 impl ShadowStore for SqliteStore {
     fn shadow_window(&self, id: &WindowId) -> Result<Option<WindowRecord>, StoreError> {
         self.read_by_id("shadow window", WINDOW_SWARM, &id.to_string(), |c| {
             Ok(query_windows(
                 c,
-                &format!("SELECT {WINDOW_COLUMNS} FROM shadow_windows WHERE window_id = ?1"),
+                &format!("SELECT {WINDOW_COLUMNS} FROM paseo_shadow_windows WHERE window_id = ?1"),
                 &[&id.to_string()],
             )?
             .into_iter()
@@ -516,7 +519,7 @@ impl ShadowStore for SqliteStore {
             None => query_windows(
                 c,
                 &format!(
-                    "SELECT {WINDOW_COLUMNS} FROM shadow_windows WHERE swarm_id = ?1
+                    "SELECT {WINDOW_COLUMNS} FROM paseo_shadow_windows WHERE swarm_id = ?1
                      ORDER BY opened_at DESC, window_id DESC LIMIT ?2"
                 ),
                 &[&swarm.to_string(), &limit],
@@ -524,9 +527,9 @@ impl ShadowStore for SqliteStore {
             Some(after) => query_windows(
                 c,
                 &format!(
-                    "SELECT {WINDOW_COLUMNS} FROM shadow_windows w WHERE swarm_id = ?1
+                    "SELECT {WINDOW_COLUMNS} FROM paseo_shadow_windows w WHERE swarm_id = ?1
                        AND (opened_at, window_id) < (SELECT opened_at, window_id
-                         FROM shadow_windows WHERE window_id = ?2)
+                         FROM paseo_shadow_windows WHERE window_id = ?2)
                      ORDER BY opened_at DESC, window_id DESC LIMIT ?3"
                 ),
                 &[&swarm.to_string(), &after.to_string(), &limit],
@@ -543,7 +546,7 @@ impl ShadowStore for SqliteStore {
             query_windows(
                 c,
                 &format!(
-                    "SELECT {WINDOW_COLUMNS} FROM shadow_windows
+                    "SELECT {WINDOW_COLUMNS} FROM paseo_shadow_windows
                      WHERE swarm_id = ?1 AND state = 'open'
                      ORDER BY opened_at DESC, window_id DESC LIMIT 1"
                 ),
@@ -580,14 +583,14 @@ impl ShadowStore for SqliteStore {
             |tx, _| {
                 let id = w.window_id.to_string();
                 tx.execute(
-                    "UPDATE shadow_windows SET state = 'closed', closed_at = ?2
+                    "UPDATE paseo_shadow_windows SET state = 'closed', closed_at = ?2
                  WHERE swarm_id = ?1 AND state = 'open'",
                     params![w.swarm.to_string(), int(w.opened_at.0)?],
                 )
                 .map_err(|e| sql_err(&e))?;
                 tx.execute(
                     &format!(
-                        "INSERT INTO shadow_windows ({WINDOW_COLUMNS})
+                        "INSERT INTO paseo_shadow_windows ({WINDOW_COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, 'open', ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11,
                        ?12, ?13, ?14, ?15, NULL, NULL, 0, 0, 0, ?16, ?17)"
                     ),
@@ -637,7 +640,7 @@ impl ShadowStore for SqliteStore {
                     return Err(StoreError::Conflict);
                 }
                 tx.execute(
-                "UPDATE shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
+                "UPDATE paseo_shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
                  WHERE window_id = ?1",
                 params![id.to_string(), int(at.0)?, operation_id],
             )
@@ -666,7 +669,7 @@ impl ShadowStore for SqliteStore {
                 }
                 let (observations, gaps) = delete_rows(tx, &id.to_string())?;
                 tx.execute(
-                    "UPDATE shadow_windows SET state = 'discarded', discarded_at = ?2,
+                    "UPDATE paseo_shadow_windows SET state = 'discarded', discarded_at = ?2,
                    discard_operation = ?3, observations = 0, facts = 0
                  WHERE window_id = ?1",
                     params![id.to_string(), int(at.0)?, operation_id],
@@ -686,7 +689,7 @@ impl ShadowStore for SqliteStore {
             let n: i64 = c
                 .query_row(
                     concat!(
-                        "SELECT coalesce(sum(min(observations, ?1)), 0) FROM shadow_windows
+                        "SELECT coalesce(sum(min(observations, ?1)), 0) FROM paseo_shadow_windows
                          WHERE typeof(observations) = 'integer'
                            AND observations BETWEEN 0 AND ?2 AND ",
                         served!("swarm_id", "?3")
@@ -715,7 +718,7 @@ impl ShadowStore for SqliteStore {
             |c| {
                 let digest: Option<Vec<u8>> = c
                     .query_row(
-                        "SELECT digest FROM shadow_observations
+                        "SELECT digest FROM paseo_shadow_observations
                      WHERE window_id = ?1 AND observation_id = ?2",
                         params![window.to_string(), observation_id],
                         |r| r.get(0),
@@ -737,7 +740,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow attempt", WINDOW_SWARM, &window.to_string(), |c| {
             let row = c
                 .query_row(
-                    "SELECT attempt_id, state, next_deadline FROM shadow_attempts
+                    "SELECT attempt_id, state, next_deadline FROM paseo_shadow_attempts
                      WHERE window_id = ?1 AND attempt_id = ?2",
                     params![window.to_string(), attempt_id],
                     |r| attempt_from(window, r),
@@ -767,7 +770,7 @@ impl ShadowStore for SqliteStore {
             &window.to_string(),
             |c| {
                 c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM shadow_scope_changes WHERE window_id = ?1
+                    "SELECT EXISTS(SELECT 1 FROM paseo_shadow_scope_changes WHERE window_id = ?1
                    AND ((run_id = ?2 AND ordinal < ?3) OR (run_id <> ?2 AND observed_at < ?4)))",
                     params![
                         window.to_string(),
@@ -796,7 +799,7 @@ impl ShadowStore for SqliteStore {
             |c| {
                 let mut stmt = c
                     .prepare(
-                        "SELECT DISTINCT member FROM shadow_observations
+                        "SELECT DISTINCT member FROM paseo_shadow_observations
                      WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS NOT NULL
                        AND ((run_id = ?3 AND ordinal < ?4) OR (run_id <> ?3 AND observed_at < ?5))
                      ORDER BY member LIMIT ?6",
@@ -828,7 +831,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow lineage", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT key, run_id, ordinal, observed_at, data FROM shadow_lineage
+                    "SELECT key, run_id, ordinal, observed_at, data FROM paseo_shadow_lineage
                      WHERE window_id = ?1 ORDER BY rowid LIMIT ?2",
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -873,7 +876,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow proposal", WINDOW_SWARM, &window.to_string(), |c| {
             let row: Option<(Option<String>, Option<i64>, Option<i64>)> = c
                 .query_row(
-                    "SELECT run_id, ordinal, observed_at FROM shadow_proposals
+                    "SELECT run_id, ordinal, observed_at FROM paseo_shadow_proposals
                      WHERE window_id = ?1 AND proposal_ref = ?2",
                     params![window.to_string(), proposal_ref],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -918,14 +921,14 @@ impl ShadowStore for SqliteStore {
                 // Within the stage's run, capture order only: `observed_at` cannot
                 // reorder facts of one run (SPEC §13.5).
                 let same = query(
-                    "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
+                    "SELECT run_id, ordinal, observed_at, body FROM paseo_shadow_observations
                  WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS ?3
                    AND run_id = ?4 AND ordinal < ?5
                  ORDER BY ordinal DESC, seq DESC LIMIT 1",
                     params![w, kind, member, before.run_id, ordinal],
                 )?;
                 let other = query(
-                    "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
+                    "SELECT run_id, ordinal, observed_at, body FROM paseo_shadow_observations
                  WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS ?3
                    AND run_id <> ?4 AND observed_at < ?5
                  ORDER BY observed_at DESC, ordinal DESC, seq DESC LIMIT 1",
@@ -961,7 +964,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow alias", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT alias, lineage, run_id, ordinal FROM shadow_aliases
+                    "SELECT alias, lineage, run_id, ordinal FROM paseo_shadow_aliases
                      WHERE window_id = ?1 AND (alias = ?2 OR run_id = ?3)",
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -998,7 +1001,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let digest: Option<Option<Vec<u8>>> = c
                 .query_row(
-                    "SELECT digest FROM shadow_gaps
+                    "SELECT digest FROM paseo_shadow_gaps
                      WHERE window_id = ?1 AND gap_id = ?2 AND source = 'observer'",
                     params![window.to_string(), format!("observer:{gap_id}")],
                     |r| r.get(0),
@@ -1056,7 +1059,7 @@ impl ShadowStore for SqliteStore {
                 }
                 let inserted = tx
                     .execute(
-                        "INSERT INTO shadow_gaps (window_id, gap_id, source, digest, reason, count,
+                        "INSERT INTO paseo_shadow_gaps (window_id, gap_id, source, digest, reason, count,
                        from_ms, to_ms)
                      VALUES (?1, ?2, 'observer', ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT (window_id, gap_id) DO NOTHING",
@@ -1083,7 +1086,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow aggregate", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT operation, stage, counter, code, n FROM shadow_aggregates
+                    "SELECT operation, stage, counter, code, n FROM paseo_shadow_aggregates
                      WHERE window_id = ?1 ORDER BY operation, stage, counter, code",
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -1115,7 +1118,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow capture", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT run_id, count, min_ordinal, max_ordinal, last_at, duplicates FROM shadow_captures
+                    "SELECT run_id, count, min_ordinal, max_ordinal, last_at, duplicates FROM paseo_shadow_captures
                      WHERE window_id = ?1 ORDER BY last_at DESC, run_id LIMIT ?2",
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -1152,7 +1155,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow capture", WINDOW_SWARM, &window.to_string(), |c| {
             let n: i64 = c
                 .query_row(
-                    "SELECT count(*) FROM shadow_captures WHERE window_id = ?1",
+                    "SELECT count(*) FROM paseo_shadow_captures WHERE window_id = ?1",
                     [window.to_string()],
                     |r| r.get(0),
                 )
@@ -1166,7 +1169,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT source, reason, count, from_ms, to_ms FROM shadow_gaps
+                    "SELECT source, reason, count, from_ms, to_ms FROM paseo_shadow_gaps
                      WHERE window_id = ?1
                      ORDER BY source = 'kernel', from_ms, gap_id LIMIT ?2",
                 )
@@ -1205,7 +1208,7 @@ impl ShadowStore for SqliteStore {
         self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let n: i64 = c
                 .query_row(
-                    "SELECT count(*) FROM shadow_gaps WHERE window_id = ?1",
+                    "SELECT count(*) FROM paseo_shadow_gaps WHERE window_id = ?1",
                     [window.to_string()],
                     |r| r.get(0),
                 )
@@ -1231,7 +1234,7 @@ impl ShadowStore for SqliteStore {
             let mut stmt = c
                 .prepare(
                     "SELECT seq, operation, stage, attempt_id, classification, body
-                     FROM shadow_observations
+                     FROM paseo_shadow_observations
                      WHERE window_id = ?1 AND kind = 'stage' AND seq > ?2
                        AND (?3 IS NULL OR operation = ?3) AND (?4 IS NULL OR stage = ?4)
                        AND (?5 IS NULL OR classification = ?5)
@@ -1290,7 +1293,7 @@ impl ShadowStore for SqliteStore {
             let mut stmt = c
                 .prepare(concat!(
                     "SELECT a.window_id, a.attempt_id, a.state, a.next_deadline, w.swarm_id
-                     FROM shadow_attempts a LEFT JOIN shadow_windows w ON w.window_id = a.window_id
+                     FROM paseo_shadow_attempts a LEFT JOIN paseo_shadow_windows w ON w.window_id = a.window_id
                      WHERE a.next_deadline IS NOT NULL AND a.next_deadline <= ?1 AND ",
                     served!("coalesce(w.swarm_id, '')", "?2"),
                     " ORDER BY a.next_deadline"
@@ -1315,7 +1318,7 @@ impl ShadowStore for SqliteStore {
                 let ids: Vec<String> = {
                     let mut stmt = tx
                         .prepare(
-                            concat!("SELECT window_id FROM shadow_windows
+                            concat!("SELECT window_id FROM paseo_shadow_windows
                          WHERE state <> 'open' AND coalesce(discarded_at, closed_at) < ?1 AND ", served!("swarm_id", "?3"), "                          ORDER BY coalesce(discarded_at, closed_at) LIMIT ?2"),
                         )
                         .map_err(|e| sql_err(&e))?;
@@ -1326,7 +1329,7 @@ impl ShadowStore for SqliteStore {
                 };
                 for id in &ids {
                     delete_rows(tx, id)?;
-                    tx.execute("DELETE FROM shadow_windows WHERE window_id = ?1", [id])
+                    tx.execute("DELETE FROM paseo_shadow_windows WHERE window_id = ?1", [id])
                         .map_err(|e| sql_err(&e))?;
                 }
                 Ok(ids.len())

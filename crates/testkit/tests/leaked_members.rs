@@ -1725,7 +1725,7 @@ mod tests {
 
     fn brought() -> String {
         format!(
-            "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+            "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
                 from_authority, to_authority, phase, started_at, drain_deadline,
                 committed_at, mode_revision)
              SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',

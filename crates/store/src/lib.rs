@@ -3796,7 +3796,7 @@ impl SqliteStore {
         };
         self.conn
             .execute(
-                "INSERT INTO shadow_gaps (window_id, gap_id, source, digest, reason, count,
+                "INSERT INTO paseo_shadow_gaps (window_id, gap_id, source, digest, reason, count,
                    from_ms, to_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     window.to_string(),
@@ -3821,7 +3821,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO shadow_captures
+                "INSERT OR REPLACE INTO paseo_shadow_captures
                    (window_id, run_id, count, min_ordinal, max_ordinal, duplicates, last_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -3882,16 +3882,16 @@ impl SqliteStore {
         let mut out = self.delivery_snapshot()?;
         out.push_str(&self.snapshot_of(&[
             "principals",
-            "shadow_windows",
-            "shadow_observations",
-            "shadow_attempts",
-            "shadow_aliases",
-            "shadow_aggregates",
-            "shadow_captures",
-            "shadow_proposals",
-            "shadow_scope_changes",
-            "shadow_lineage",
-            "shadow_gaps",
+            "paseo_shadow_windows",
+            "paseo_shadow_observations",
+            "paseo_shadow_attempts",
+            "paseo_shadow_aliases",
+            "paseo_shadow_aggregates",
+            "paseo_shadow_captures",
+            "paseo_shadow_proposals",
+            "paseo_shadow_scope_changes",
+            "paseo_shadow_lineage",
+            "paseo_shadow_gaps",
             "operator_passphrase",
             "operator_attempts",
             "operator_grants",
@@ -3918,7 +3918,7 @@ impl SqliteStore {
             "sessions",
             "lanes",
             "swarm_authority",
-            "swarm_transitions",
+            "paseo_swarm_transitions",
             "availability",
         ])
     }

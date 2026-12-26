@@ -16,55 +16,59 @@ use crate::start::{
 };
 use crate::{OpenError, SqliteStore};
 
-const WINDOW: Owner = Owner::Through("window_id", "shadow_windows");
-const TRANSITION: Owner = Owner::Through("transition_id", "swarm_transitions");
-const HANDBACK: Owner = Owner::Through("handback_id", "handbacks");
+const WINDOW: Owner = Owner::Through("window_id", "paseo_shadow_windows");
+const TRANSITION: Owner = Owner::Through("transition_id", "paseo_swarm_transitions");
+const HANDBACK: Owner = Owner::Through("handback_id", "paseo_handbacks");
 
 /// The tables that others find their Swarm through.
 pub(crate) const EXT_PARENTS: [Owner; 3] = [WINDOW, TRANSITION, HANDBACK];
 
 /// Every table of the extension.
 pub(crate) const EXT_TABLES: &[Table] = &[
-    of_swarm("handback_items", "handback item", HANDBACK),
-    of_swarm("handbacks", "handback", SWARM_ID),
-    of_swarm("shadow_aggregates", "shadow aggregate", WINDOW),
+    of_swarm("paseo_handback_items", "handback item", HANDBACK),
+    of_swarm("paseo_handbacks", "handback", SWARM_ID),
+    of_swarm("paseo_shadow_aggregates", "shadow aggregate", WINDOW),
     of_swarm("paseo_intents", "intent", SWARM_ID),
     of_swarm("paseo_swarms", "authority", SWARM_ID),
-    of_swarm("shadow_aliases", "shadow alias", WINDOW),
-    of_swarm("shadow_attempts", "shadow attempt", WINDOW),
-    of_swarm("shadow_captures", "shadow capture", WINDOW),
-    of_swarm("shadow_gaps", "shadow gap", WINDOW),
-    of_swarm("shadow_lineage", "shadow lineage", WINDOW),
-    of_swarm("shadow_observations", "shadow observation", WINDOW),
-    of_swarm("shadow_proposals", "shadow proposal", WINDOW),
-    of_swarm("shadow_scope_changes", "shadow scope change", WINDOW),
-    of_swarm("shadow_windows", "shadow window", SWARM_ID),
-    of_swarm("swarm_transitions", "transition", SWARM_ID),
-    of_swarm("switch_manifest", "manifest item", TRANSITION),
-    of_swarm("switch_settlements", "settlement", TRANSITION),
+    of_swarm("paseo_shadow_aliases", "shadow alias", WINDOW),
+    of_swarm("paseo_shadow_attempts", "shadow attempt", WINDOW),
+    of_swarm("paseo_shadow_captures", "shadow capture", WINDOW),
+    of_swarm("paseo_shadow_gaps", "shadow gap", WINDOW),
+    of_swarm("paseo_shadow_lineage", "shadow lineage", WINDOW),
+    of_swarm("paseo_shadow_observations", "shadow observation", WINDOW),
+    of_swarm("paseo_shadow_proposals", "shadow proposal", WINDOW),
+    of_swarm("paseo_shadow_scope_changes", "shadow scope change", WINDOW),
+    of_swarm("paseo_shadow_windows", "shadow window", SWARM_ID),
+    of_swarm("paseo_swarm_transitions", "transition", SWARM_ID),
+    of_swarm("paseo_switch_manifest", "manifest item", TRANSITION),
+    of_swarm("paseo_switch_settlements", "settlement", TRANSITION),
 ];
 
 pub(crate) const EXT_WORDS: &[Word] = &[
-    word("handback_items", "part", |w| {
+    word("paseo_handback_items", "part", |w| {
         HandbackPart::ALL.iter().any(|p| p.as_str() == w)
     }),
-    word("shadow_aggregates", "counter", |w| COUNTS.contains(&w)),
-    word("shadow_aggregates", "operation", |w| {
+    word("paseo_shadow_aggregates", "counter", |w| {
+        COUNTS.contains(&w)
+    }),
+    word("paseo_shadow_aggregates", "operation", |w| {
         OPERATIONS.contains(&w)
     }),
-    word("shadow_aggregates", "stage", |w| STAGES.contains(&w)),
-    word("shadow_observations", "classification", |w| {
+    word("paseo_shadow_aggregates", "stage", |w| STAGES.contains(&w)),
+    word("paseo_shadow_observations", "classification", |w| {
         CLASSIFICATIONS.contains(&w)
     }),
-    word("shadow_observations", "fact", |w| FACTS.contains(&w)),
-    word("shadow_observations", "operation", |w| {
+    word("paseo_shadow_observations", "fact", |w| FACTS.contains(&w)),
+    word("paseo_shadow_observations", "operation", |w| {
         OPERATIONS.contains(&w)
     }),
-    word("shadow_observations", "stage", |w| STAGES.contains(&w)),
+    word("paseo_shadow_observations", "stage", |w| {
+        STAGES.contains(&w)
+    }),
     word("paseo_swarms", "native_mode", |w| {
         NativeMode::parse(w).is_some()
     }),
-    word("swarm_transitions", "phase", |w| {
+    word("paseo_swarm_transitions", "phase", |w| {
         TransitionPhase::parse(w).is_some()
     }),
 ];
@@ -126,7 +130,8 @@ const FACTS: [&str; 8] = [
 ];
 
 /// Whether a switch brought the generated member `t` of `lineage` into its Swarm.
-pub(crate) const EXT_BROUGHT: &str = "EXISTS (SELECT 1 FROM swarm_transitions AS s NOT INDEXED
+pub(crate) const EXT_BROUGHT: &str =
+    "EXISTS (SELECT 1 FROM paseo_swarm_transitions AS s NOT INDEXED
      WHERE s.swarm_id = t.swarm_id AND s.committed_at = t.admitted_at)";
 
 /// The methods of the extension and the offline downgrade.
@@ -154,14 +159,14 @@ pub(crate) const EXT_METHODS: [&str; 19] = [
 
 pub(crate) const EXT_DECODED: [Decoded<'static>; 2] = [
     (
-        "shadow_windows AS t",
+        "paseo_shadow_windows AS t",
         crate::ext_paseo::shadow::WINDOW_COLUMNS,
         "shadow window",
         1,
         |r| read(crate::ext_paseo::shadow::window_from(r)),
     ),
     (
-        "handbacks AS t",
+        "paseo_handbacks AS t",
         crate::ext_paseo::switch::HANDBACK_COLUMNS,
         "handback",
         1,
@@ -190,7 +195,7 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
         // `begin_params`; since then every switch has all it needs of them. The digest
         // came with the switch to `native`.
         (
-            "swarm_transitions",
+            "paseo_swarm_transitions",
             "transition",
             "swarm_id",
             "(committed_at IS NOT NULL) <> (phase = 'committed')
@@ -202,10 +207,10 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
         ),
         // The pages of a comparison count its rows from 1 and pass over any other.
         (
-            "shadow_observations",
+            "paseo_shadow_observations",
             "shadow observation",
-            "(SELECT swarm_id FROM shadow_windows NOT INDEXED
-                    WHERE shadow_windows.window_id = shadow_observations.window_id)",
+            "(SELECT swarm_id FROM paseo_shadow_windows NOT INDEXED
+                    WHERE paseo_shadow_windows.window_id = paseo_shadow_observations.window_id)",
             "seq < 1".to_owned(),
         ),
     ]
@@ -288,7 +293,7 @@ impl SqliteStore {
             )
         };
         let sql = format!(
-            "SELECT swarm_id FROM swarm_transitions NOT INDEXED
+            "SELECT swarm_id FROM paseo_swarm_transitions NOT INDEXED
              WHERE phase IN ('fencing_in', 'draining_out') AND mode_revision IS NOT NULL
                AND ({to} IS NOT to_authority OR from_authority = to_authority
                  OR to_authority IS NOT iif(phase = 'fencing_in', 'kernel', 'native')
@@ -304,7 +309,7 @@ impl SqliteStore {
         // In every phase: the revision of a committed switch says which one was the last. A
         // row that moved is missing in the Swarm that it was begun for.
         let sql = format!(
-            "SELECT swarm_id, {asked} FROM swarm_transitions NOT INDEXED
+            "SELECT swarm_id, {asked} FROM paseo_swarm_transitions NOT INDEXED
              WHERE begin_params IS NOT NULL
                AND ({asked} IS NOT swarm_id OR {operation} IS NOT operation_id
                  OR {mode} IS NOT mode_revision OR {policy} IS NOT policy_revision
@@ -338,7 +343,7 @@ impl SqliteStore {
         let mut unnumbered = BTreeSet::new();
         let sql = "SELECT swarm_id, mode_revision, to_authority = 'kernel', transition_id,
                        phase = 'committed'
-                   FROM swarm_transitions NOT INDEXED";
+                   FROM paseo_swarm_transitions NOT INDEXED";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
             let id = row.get::<_, String>(3).ok();
@@ -364,7 +369,7 @@ impl SqliteStore {
             Ok(())
         })?;
         let mut offline: BTreeMap<String, SwarmId> = BTreeMap::new();
-        let sql = "SELECT swarm_id, handback_id FROM handbacks NOT INDEXED
+        let sql = "SELECT swarm_id, handback_id FROM paseo_handbacks NOT INDEXED
                    WHERE transition_id IS NULL";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
@@ -376,7 +381,7 @@ impl SqliteStore {
         let sql = "SELECT handback_id, CASE WHEN json_valid(CAST(canonical AS TEXT)) THEN
                        json_extract(CAST(canonical AS TEXT), '$.revisions.mode_revision.after')
                        END
-                   FROM handback_items NOT INDEXED WHERE part = 'header'";
+                   FROM paseo_handback_items NOT INDEXED WHERE part = 'header'";
         self.each(sql, |row| {
             let Some(swarm) = row
                 .get::<_, String>(0)
@@ -434,7 +439,7 @@ impl SqliteStore {
             // The request that a switch names as its own.
             let mut begun: BTreeMap<(String, String), Vec<TransitionId>> = BTreeMap::new();
             let sql = "SELECT swarm_id, transition_id, principal, operation_id
-                       FROM swarm_transitions NOT INDEXED
+                       FROM paseo_swarm_transitions NOT INDEXED
                        WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
             table_rows(c, sql, &mut |r| {
                 // The check of the owners found a Swarm that is none.
@@ -459,7 +464,7 @@ impl SqliteStore {
             if drains.is_empty() {
                 return Ok(Vec::new());
             }
-            let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
+            let sql = "SELECT transition_id, item_ref, kind FROM paseo_switch_manifest NOT INDEXED";
             table_rows(c, sql, &mut |r| {
                 if let Some(d) = readable(r, 0).and_then(|of| drains.get_mut(&of)) {
                     let text = |at| r.get(at).unwrap_or_default();

@@ -719,7 +719,7 @@ mod tests {
                 "PRAGMA writable_schema = ON;
                  UPDATE sqlite_schema SET rootpage =
                    (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
-                 WHERE name = 'switch_manifest'",
+                 WHERE name = 'paseo_switch_manifest'",
                 false,
             ),
         ] {

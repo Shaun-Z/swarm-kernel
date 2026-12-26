@@ -102,7 +102,7 @@ pub(crate) fn open_transition(
 ) -> Result<Option<TransitionRecord>, StoreError> {
     let mut stmt = c
         .prepare(&format!(
-            "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
+            "SELECT {TRANSITION_COLUMNS} FROM paseo_swarm_transitions
              WHERE swarm_id = ?1 AND phase IN ('fencing_in', 'draining_out')"
         ))
         .map_err(|e| sql_err(&e))?;
@@ -122,8 +122,9 @@ pub(crate) fn open_transition(
 }
 
 /// The Swarm of a transition, and so of its manifest and settlements.
-const TRANSITION_SWARM: &str = "SELECT swarm_id FROM swarm_transitions WHERE transition_id = ?1";
-const HANDBACK_SWARM: &str = "SELECT swarm_id FROM handbacks WHERE handback_id = ?1";
+const TRANSITION_SWARM: &str =
+    "SELECT swarm_id FROM paseo_swarm_transitions WHERE transition_id = ?1";
+const HANDBACK_SWARM: &str = "SELECT swarm_id FROM paseo_handbacks WHERE handback_id = ?1";
 
 pub(super) fn handback_from(r: &rusqlite::Row<'_>) -> Result<HandbackMeta, StoreError> {
     let g = |e: rusqlite::Error| sql_err(&e);
@@ -167,7 +168,7 @@ fn handback_in(
 ) -> Result<Option<HandbackMeta>, StoreError> {
     let found = c
         .query_row(
-            &format!("SELECT {HANDBACK_COLUMNS} FROM handbacks WHERE handback_id = ?1"),
+            &format!("SELECT {HANDBACK_COLUMNS} FROM paseo_handbacks WHERE handback_id = ?1"),
             [id.to_string()],
             |r| {
                 let owner: String = r.get(1)?;
@@ -195,7 +196,7 @@ fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError
         return Err(StoreError::Conflict);
     }
     tx.execute(
-        "INSERT INTO handbacks (handback_id, swarm_id, transition_id, digest, created_at,
+        "INSERT INTO paseo_handbacks (handback_id, swarm_id, transition_id, digest, created_at,
            lineage_count, intents_count, deliveries_count)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
@@ -212,7 +213,7 @@ fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError
     .map_err(|e| sql_err(&e))?;
     let mut stmt = tx
         .prepare(
-            "INSERT INTO handback_items (handback_id, part, seq, canonical)
+            "INSERT INTO paseo_handback_items (handback_id, part, seq, canonical)
              VALUES (?1, ?2, ?3, ?4)",
         )
         .map_err(|e| sql_err(&e))?;
@@ -257,7 +258,7 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
                 "SELECT {TRANSITION_COLUMNS}, swarm_id, principal, grant_id, begin_params,
                     mode_revision, policy_revision, lineage_revision, placement_revision,
                     closed_at, abort_reason, begin_policy_digest
-                 FROM swarm_transitions WHERE transition_id = ?1"
+                 FROM paseo_swarm_transitions WHERE transition_id = ?1"
             ),
             [id.to_string()],
             |r| {
@@ -344,7 +345,7 @@ fn insert_detail(tx: &Connection, d: &TransitionDetail) -> Result<(), StoreError
     let t = &d.record;
     tx.execute(
         &format!(
-            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal, grant_id,
+            "INSERT INTO paseo_swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal, grant_id,
                begin_params, mode_revision, policy_revision, lineage_revision,
                placement_revision, begin_policy_digest)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
@@ -385,7 +386,7 @@ fn close_transition(
     let committed = (phase == TransitionPhase::Committed).then_some(at);
     let changed = tx
         .execute(
-            "UPDATE swarm_transitions SET phase = ?2, committed_at = ?3, closed_at = ?4,
+            "UPDATE paseo_swarm_transitions SET phase = ?2, committed_at = ?3, closed_at = ?4,
                abort_reason = ?5
              WHERE transition_id = ?1 AND phase IN ('fencing_in', 'draining_out')",
             params![
@@ -473,7 +474,7 @@ fn commit_in(
     set_mode(tx, &w.swarm, c.change.native_mode, c.change.mode_revision)?;
     if let Some(operation_id) = &c.close_window {
         tx.execute(
-            "UPDATE shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
+            "UPDATE paseo_shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
              WHERE swarm_id = ?1 AND state = 'open'",
             params![w.swarm.to_string(), int(w.at.0)?, operation_id],
         )
@@ -670,7 +671,7 @@ fn switch_in(
             insert_detail(tx, d)?;
             for item in manifest {
                 tx.execute(
-                    "INSERT INTO switch_manifest (transition_id, item_ref, kind, state,
+                    "INSERT INTO paseo_switch_manifest (transition_id, item_ref, kind, state,
                        outcome_unknown) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         d.record.transition_id.to_string(),
@@ -694,7 +695,7 @@ fn switch_in(
             faults.check(points::SWITCH_AFTER_CAS)?;
             for item in items {
                 tx.execute(
-                    "INSERT INTO switch_settlements (transition_id, item_ref, kind, disposition,
+                    "INSERT INTO paseo_switch_settlements (transition_id, item_ref, kind, disposition,
                        recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         transition.to_string(),
@@ -746,7 +747,7 @@ pub(crate) fn insert_transition(
 ) -> Result<(), StoreError> {
     tx.execute(
         &format!(
-            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS})
+            "INSERT INTO paseo_swarm_transitions (swarm_id, {TRANSITION_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
         ),
         params![
@@ -772,7 +773,7 @@ pub(crate) fn insert_transition(
 pub(crate) fn last_authority_change(c: &Connection, swarm: &SwarmId) -> Result<i64, StoreError> {
     c.query_row(
         "SELECT ifnull(max(iif(typeof(committed_at) = 'integer', committed_at, ?2)), 0)
-         FROM swarm_transitions NOT INDEXED WHERE swarm_id = ?1 AND phase = 'committed'",
+         FROM paseo_swarm_transitions NOT INDEXED WHERE swarm_id = ?1 AND phase = 'committed'",
         params![swarm.to_string(), i64::MAX],
         |r| r.get(0),
     )
@@ -789,7 +790,7 @@ fn manifest_rows(
 ) -> Result<Vec<ManifestItem>, StoreError> {
     let mut stmt = c
         .prepare(
-            "SELECT item_ref, kind, state, outcome_unknown FROM switch_manifest
+            "SELECT item_ref, kind, state, outcome_unknown FROM paseo_switch_manifest
              WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
         )
         .map_err(|e| sql_err(&e))?;
@@ -829,7 +830,7 @@ fn settlement_rows(
 ) -> Result<Vec<SettlementRecord>, StoreError> {
     let mut stmt = c
         .prepare(
-            "SELECT item_ref, kind, disposition, recorded_at FROM switch_settlements
+            "SELECT item_ref, kind, disposition, recorded_at FROM paseo_switch_settlements
              WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
         )
         .map_err(|e| sql_err(&e))?;
@@ -864,7 +865,7 @@ impl SwitchStore for SqliteStore {
             // V9) sorts below every number.
             c.query_row(
                 &format!(
-                    "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
+                    "SELECT {TRANSITION_COLUMNS} FROM paseo_swarm_transitions
                      WHERE swarm_id = ?1 AND phase = 'committed'
                      ORDER BY mode_revision DESC, committed_at DESC, transition_id DESC
                      LIMIT 1"
@@ -913,7 +914,7 @@ impl SwitchStore for SqliteStore {
             |c| {
                 let n: i64 = c
                     .query_row(
-                        "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
+                        "SELECT count(*) FROM paseo_switch_settlements WHERE transition_id = ?1",
                         [id.to_string()],
                         |r| r.get(0),
                     )
@@ -996,9 +997,9 @@ impl SwitchStore for SqliteStore {
     fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError> {
         self.read_for(swarm, "transition or handback", |c| {
             c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM swarm_transitions NOT INDEXED
+                "SELECT EXISTS (SELECT 1 FROM paseo_swarm_transitions NOT INDEXED
                                 WHERE swarm_id = ?1 AND phase = 'committed')
-                     OR EXISTS (SELECT 1 FROM handbacks NOT INDEXED WHERE swarm_id = ?1)",
+                     OR EXISTS (SELECT 1 FROM paseo_handbacks NOT INDEXED WHERE swarm_id = ?1)",
                 [swarm.to_string()],
                 |r| r.get(0),
             )
@@ -1010,7 +1011,7 @@ impl SwitchStore for SqliteStore {
         self.read_for(swarm, "handback", |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT handback_id FROM handbacks WHERE swarm_id = ?1 ORDER BY rowid DESC",
+                    "SELECT handback_id FROM paseo_handbacks WHERE swarm_id = ?1 ORDER BY rowid DESC",
                 )
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
@@ -1033,7 +1034,7 @@ impl SwitchStore for SqliteStore {
             |c| {
                 let mut stmt = c
                     .prepare(
-                        "SELECT seq, canonical FROM handback_items
+                        "SELECT seq, canonical FROM paseo_handback_items
                      WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
                      ORDER BY seq LIMIT ?4",
                     )
@@ -1064,7 +1065,7 @@ impl SwitchStore for SqliteStore {
     fn handbacks_at_start(&self) -> Result<Vec<HandbackMeta>, StoreError> {
         // One that does not read was marked by the check of the ledger.
         self.read(Of::All("handback"), |c| {
-            let sql = format!("SELECT {HANDBACK_COLUMNS} FROM handbacks NOT INDEXED");
+            let sql = format!("SELECT {HANDBACK_COLUMNS} FROM paseo_handbacks NOT INDEXED");
             let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map([], |r| Ok(handback_from(r)))
@@ -1085,7 +1086,7 @@ impl SwitchStore for SqliteStore {
             |tx, _| {
                 let changed = tx
                     .execute(
-                        "UPDATE handbacks SET consumed_at = ?4, consumer_operation_id = ?5,
+                        "UPDATE paseo_handbacks SET consumed_at = ?4, consumer_operation_id = ?5,
                            consumer = ?6
                          WHERE handback_id = ?1 AND swarm_id = ?2 AND digest = ?3
                            AND consumed_at IS NULL",
@@ -1133,7 +1134,7 @@ impl SqliteStore {
             let id = TransitionId::from_u128(swarm.as_u128() ^ 1).to_string();
             let swarm = swarm.to_string();
             tx.execute(
-                "INSERT INTO swarm_transitions
+                "INSERT INTO paseo_swarm_transitions
                    (transition_id, swarm_id, operation_id, from_authority, to_authority, phase,
                     started_at, drain_deadline, committed_at, closed_at, mode_revision)
                  SELECT ?1, swarm_id, 'op-seeded-switch',
@@ -1144,16 +1145,16 @@ impl SqliteStore {
                  FROM swarm_authority JOIN paseo_swarms USING (swarm_id) WHERE swarm_id = ?2
                    AND (authority = 'kernel' OR mode_revision > 0)
                    AND swarm_id IN (SELECT swarm_id FROM swarms)
-                   AND NOT EXISTS (SELECT 1 FROM swarm_transitions AS t
+                   AND NOT EXISTS (SELECT 1 FROM paseo_swarm_transitions AS t
                      WHERE t.swarm_id = ?2 AND t.phase = 'committed')",
                 params![id, swarm],
             )
             .map_err(|e| sql_err(&e))?;
             tx.execute(
-                "INSERT INTO switch_settlements
+                "INSERT INTO paseo_switch_settlements
                    (transition_id, item_ref, kind, disposition, recorded_at)
                  SELECT transition_id, 'seeded', 'message', 'delivered', 0
-                 FROM swarm_transitions WHERE transition_id = ?1",
+                 FROM paseo_swarm_transitions WHERE transition_id = ?1",
                 [id],
             )
             .map_err(|e| sql_err(&e))?;
@@ -1177,7 +1178,7 @@ impl SqliteStore {
     pub fn set_begin_params(&mut self, id: &TransitionId, params: &[u8]) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "UPDATE swarm_transitions SET begin_params = ?2 WHERE transition_id = ?1",
+                "UPDATE paseo_swarm_transitions SET begin_params = ?2 WHERE transition_id = ?1",
                 params![id.to_string(), params],
             )
             .map_err(|e| sql_err(&e))
@@ -1194,12 +1195,12 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         tx.execute(
-            "UPDATE handback_items SET canonical = ?2 WHERE handback_id = ?1 AND part = 'header'",
+            "UPDATE paseo_handback_items SET canonical = ?2 WHERE handback_id = ?1 AND part = 'header'",
             params![id.to_string(), header],
         )
         .map_err(|e| sql_err(&e))?;
         tx.execute(
-            "UPDATE handbacks SET digest = ?2 WHERE handback_id = ?1",
+            "UPDATE paseo_handbacks SET digest = ?2 WHERE handback_id = ?1",
             params![id.to_string(), digest],
         )
         .map_err(|e| sql_err(&e))?;

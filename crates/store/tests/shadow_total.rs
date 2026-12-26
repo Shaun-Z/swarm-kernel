@@ -55,7 +55,7 @@ mod tests {
             format!(
                 "PRAGMA writable_schema = ON;
                  UPDATE sqlite_schema SET sql = replace(sql, '{from}', '{to}')
-                 WHERE name = 'shadow_windows' AND type = 'table';"
+                 WHERE name = 'paseo_shadow_windows' AND type = 'table';"
             )
         };
         db(h).execute_batch(&strict(") STRICT", ") /*s*/")).unwrap();
@@ -63,7 +63,7 @@ mod tests {
             .execute_batch(&format!(
                 "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES
                    ('{OTHER}', 'proj_1123456789ABCDEFGHJKMNPQRS', '/other', 'other');
-                 INSERT INTO shadow_windows (window_id, swarm_id, observer, operator, state,
+                 INSERT INTO paseo_shadow_windows (window_id, swarm_id, observer, operator, state,
                    opened_at, closed_at, policy_revision, control_revision, mode_revision, trust,
                    baseline_trusted, control_rollback, comparator_version, policy, open_operation,
                    observations, facts, simulated_seq)
@@ -202,7 +202,8 @@ mod tests {
             };
             submit(&mut h, &mut sent);
             for seq in wrong {
-                let sql = "INSERT INTO shadow_observations (seq, window_id, observation_id, digest,
+                let sql =
+                    "INSERT INTO paseo_shadow_observations (seq, window_id, observation_id, digest,
                         run_id, ordinal, observed_at, recorded_at, kind, body)
                      VALUES (?1, 'win_1A23456789ABCDEFGHJKMNPQR1', ?2, x'00', 'r', 1, 1, 1,
                         'fact', x'7b7d')";
@@ -215,7 +216,7 @@ mod tests {
                 assert_eq!(listed(&mut h), sent, "{wrong:?}");
             }
             // Also after the other Swarm was repaired.
-            let sql = "DELETE FROM shadow_observations WHERE observation_id LIKE 'b%'";
+            let sql = "DELETE FROM paseo_shadow_observations WHERE observation_id LIKE 'b%'";
             db(&h).execute(sql, []).unwrap();
             submit(&mut h, &mut sent);
             assert_eq!(listed(&mut h), sent, "{wrong:?}");

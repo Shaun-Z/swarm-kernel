@@ -34,7 +34,7 @@ CREATE TABLE paseo_intents (
     CHECK (placed_by <> '' OR project_ref <> '' OR publication_digest <> x'')
 ) STRICT;
 
-CREATE TABLE swarm_transitions (
+CREATE TABLE paseo_swarm_transitions (
     transition_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
     operation_id TEXT NOT NULL,
@@ -56,13 +56,13 @@ CREATE TABLE swarm_transitions (
     abort_reason TEXT,
     begin_policy_digest TEXT
 ) STRICT;
-CREATE UNIQUE INDEX swarm_transitions_open ON swarm_transitions (swarm_id)
+CREATE UNIQUE INDEX paseo_swarm_transitions_open ON paseo_swarm_transitions (swarm_id)
     WHERE phase IN ('fencing_in', 'draining_out');
-CREATE INDEX swarm_transitions_committed ON swarm_transitions (swarm_id, committed_at)
+CREATE INDEX paseo_swarm_transitions_committed ON paseo_swarm_transitions (swarm_id, committed_at)
     WHERE phase = 'committed';
 
-CREATE TABLE switch_settlements (
-    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
+CREATE TABLE paseo_switch_settlements (
+    transition_id TEXT NOT NULL REFERENCES paseo_swarm_transitions (transition_id),
     item_ref TEXT NOT NULL,
     kind TEXT NOT NULL,
     disposition TEXT NOT NULL,
@@ -70,8 +70,8 @@ CREATE TABLE switch_settlements (
     PRIMARY KEY (transition_id, item_ref)
 ) STRICT;
 
-CREATE TABLE switch_manifest (
-    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
+CREATE TABLE paseo_switch_manifest (
+    transition_id TEXT NOT NULL REFERENCES paseo_swarm_transitions (transition_id),
     item_ref TEXT NOT NULL,
     kind TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -79,7 +79,7 @@ CREATE TABLE switch_manifest (
     PRIMARY KEY (transition_id, item_ref)
 ) STRICT;
 
-CREATE TABLE handbacks (
+CREATE TABLE paseo_handbacks (
     handback_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL,
     transition_id TEXT,
@@ -92,17 +92,17 @@ CREATE TABLE handbacks (
     consumer_operation_id TEXT,
     consumer TEXT
 ) STRICT;
-CREATE INDEX handbacks_swarm ON handbacks (swarm_id);
+CREATE INDEX paseo_handbacks_swarm ON paseo_handbacks (swarm_id);
 
-CREATE TABLE handback_items (
-    handback_id TEXT NOT NULL REFERENCES handbacks (handback_id),
+CREATE TABLE paseo_handback_items (
+    handback_id TEXT NOT NULL REFERENCES paseo_handbacks (handback_id),
     part TEXT NOT NULL,
     seq INTEGER NOT NULL,
     canonical BLOB NOT NULL,
     PRIMARY KEY (handback_id, part, seq)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE shadow_windows (
+CREATE TABLE paseo_shadow_windows (
     window_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
     observer TEXT NOT NULL,
@@ -129,12 +129,12 @@ CREATE TABLE shadow_windows (
     scope_project TEXT,
     scope_workspace TEXT
 ) STRICT;
-CREATE INDEX shadow_windows_by_swarm ON shadow_windows (swarm_id, opened_at, window_id);
-CREATE UNIQUE INDEX shadow_windows_open ON shadow_windows (swarm_id) WHERE state = 'open';
+CREATE INDEX paseo_shadow_windows_by_swarm ON paseo_shadow_windows (swarm_id, opened_at, window_id);
+CREATE UNIQUE INDEX paseo_shadow_windows_open ON paseo_shadow_windows (swarm_id) WHERE state = 'open';
 
-CREATE TABLE shadow_observations (
+CREATE TABLE paseo_shadow_observations (
     seq INTEGER PRIMARY KEY,
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     observation_id TEXT NOT NULL,
     digest BLOB NOT NULL,
     run_id TEXT NOT NULL,
@@ -152,35 +152,35 @@ CREATE TABLE shadow_observations (
     codes TEXT,
     UNIQUE (window_id, observation_id)
 ) STRICT;
-CREATE INDEX shadow_facts ON shadow_observations (window_id, fact, member, observed_at)
+CREATE INDEX paseo_shadow_facts ON paseo_shadow_observations (window_id, fact, member, observed_at)
     WHERE kind = 'fact';
-CREATE INDEX shadow_stage_rows ON shadow_observations (window_id, seq) WHERE kind = 'stage';
-CREATE INDEX shadow_ordinals ON shadow_observations (window_id, run_id, ordinal);
-CREATE INDEX shadow_attempt_stages ON shadow_observations (window_id, attempt_id)
+CREATE INDEX paseo_shadow_stage_rows ON paseo_shadow_observations (window_id, seq) WHERE kind = 'stage';
+CREATE INDEX paseo_shadow_ordinals ON paseo_shadow_observations (window_id, run_id, ordinal);
+CREATE INDEX paseo_shadow_attempt_stages ON paseo_shadow_observations (window_id, attempt_id)
     WHERE kind = 'stage';
 
-CREATE TABLE shadow_attempts (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_attempts (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     attempt_id TEXT NOT NULL,
     state BLOB NOT NULL,
     next_deadline INTEGER,
     PRIMARY KEY (window_id, attempt_id)
 ) STRICT;
-CREATE INDEX shadow_attempts_due ON shadow_attempts (next_deadline)
+CREATE INDEX paseo_shadow_attempts_due ON paseo_shadow_attempts (next_deadline)
     WHERE next_deadline IS NOT NULL;
 
-CREATE TABLE shadow_aliases (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_aliases (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     alias INTEGER NOT NULL,
     lineage TEXT NOT NULL,
     run_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
     PRIMARY KEY (window_id, alias, lineage)
 ) STRICT;
-CREATE INDEX shadow_aliases_by_run ON shadow_aliases (window_id, run_id, ordinal);
+CREATE INDEX paseo_shadow_aliases_by_run ON paseo_shadow_aliases (window_id, run_id, ordinal);
 
-CREATE TABLE shadow_aggregates (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_aggregates (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     operation TEXT NOT NULL,
     stage TEXT NOT NULL,
     counter TEXT NOT NULL,
@@ -189,8 +189,8 @@ CREATE TABLE shadow_aggregates (
     PRIMARY KEY (window_id, operation, stage, counter, code)
 ) STRICT;
 
-CREATE TABLE shadow_proposals (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_proposals (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     proposal_ref TEXT NOT NULL,
     run_id TEXT,
     ordinal INTEGER,
@@ -198,8 +198,8 @@ CREATE TABLE shadow_proposals (
     PRIMARY KEY (window_id, proposal_ref)
 ) STRICT;
 
-CREATE TABLE shadow_captures (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_captures (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     run_id TEXT NOT NULL,
     count INTEGER NOT NULL,
     min_ordinal INTEGER NOT NULL,
@@ -209,8 +209,8 @@ CREATE TABLE shadow_captures (
     PRIMARY KEY (window_id, run_id)
 ) STRICT;
 
-CREATE TABLE shadow_gaps (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_gaps (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     gap_id TEXT NOT NULL,
     source TEXT NOT NULL CHECK (source IN ('observer', 'kernel')),
     digest BLOB,
@@ -221,16 +221,16 @@ CREATE TABLE shadow_gaps (
     PRIMARY KEY (window_id, gap_id)
 ) STRICT;
 
-CREATE TABLE shadow_scope_changes (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_scope_changes (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     run_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
     observed_at INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX shadow_scope_changes_by_window ON shadow_scope_changes (window_id);
+CREATE INDEX paseo_shadow_scope_changes_by_window ON paseo_shadow_scope_changes (window_id);
 
-CREATE TABLE shadow_lineage (
-    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+CREATE TABLE paseo_shadow_lineage (
+    window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     key TEXT NOT NULL,
     run_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL,

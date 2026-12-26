@@ -233,7 +233,7 @@ mod tests {
     const BROKEN_FILE: &str = "PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET rootpage =
             (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
-        WHERE name = 'switch_manifest'";
+        WHERE name = 'paseo_switch_manifest'";
     const DRV: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
 
     /// A home with a driver of the operator, and `sql` done to its ledger.

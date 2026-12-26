@@ -376,7 +376,7 @@ impl SqliteStore {
             .map_err(|e| sql_err(&e))?;
         }
         tx.execute(
-            "DELETE FROM swarm_transitions WHERE swarm_id = ?1
+            "DELETE FROM paseo_swarm_transitions WHERE swarm_id = ?1
                AND phase IN ('fencing_in', 'draining_out')",
             [r.swarm.to_string()],
         )

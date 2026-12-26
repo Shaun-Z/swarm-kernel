@@ -859,10 +859,10 @@ mod tests {
                     "members_sandboxed": true}});
             let r = call(&mut h, "operator", "paseo.shadow.window.open", &open);
             assert!(r.ok().is_some(), "{r:?}");
-            let sql = "INSERT INTO shadow_aggregates
-                SELECT window_id, 'spawn', 'submit', 'mismatch', '', 1 FROM shadow_windows";
+            let sql = "INSERT INTO paseo_shadow_aggregates
+                SELECT window_id, 'spawn', 'submit', 'mismatch', '', 1 FROM paseo_shadow_windows";
             raw(&h).execute(sql, []).unwrap();
-            let sql = format!("UPDATE shadow_aggregates SET {changed}");
+            let sql = format!("UPDATE paseo_shadow_aggregates SET {changed}");
             raw(&h).execute(&sql, []).unwrap();
             h
         };

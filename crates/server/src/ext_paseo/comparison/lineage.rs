@@ -1,7 +1,7 @@
 //! The generated-lineage overlay of a shadow window (SPEC §13.5, 817f8c4).
 //!
 //! The overlay is simulated and window-scoped; it is never written to the committed
-//! policy. Its rows are kept in the store (`shadow_lineage`) so that it survives a
+//! policy. Its rows are kept in the store (`paseo_shadow_lineage`) so that it survives a
 //! restart:
 //!
 //! - `spawn:<proposal_ref>`: a spawn submit's parent and requested grants, for a

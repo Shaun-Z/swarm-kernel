@@ -47,7 +47,7 @@ mod tests {
         let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
         Connection::open(db)
             .unwrap()
-            .query_row("SELECT next_deadline FROM shadow_attempts", [], |r| {
+            .query_row("SELECT next_deadline FROM paseo_shadow_attempts", [], |r| {
                 r.get(0)
             })
             .unwrap()
