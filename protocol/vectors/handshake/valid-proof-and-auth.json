@@ -30,10 +30,7 @@
           "principal": {
             "kind": "driver",
             "id": "drv_0123456789ABCDEFGHJKMNPQRS"
-          },
-          "scopes": [
-            "swarm_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          }
         }
       ]
     },
@@ -98,10 +95,7 @@
             "principal": {
               "kind": "driver",
               "id": "drv_0123456789ABCDEFGHJKMNPQRS"
-            },
-            "scopes": [
-              "swarm_0123456789ABCDEFGHJKMNPQRS"
-            ]
+            }
           }
         }
       }
@@ -115,9 +109,6 @@
     "principal": {
       "kind": "driver",
       "id": "drv_0123456789ABCDEFGHJKMNPQRS"
-    },
-    "scopes": [
-      "swarm_0123456789ABCDEFGHJKMNPQRS"
-    ]
+    }
   }
 }
