@@ -92,16 +92,21 @@ mod tests {
                     "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
             };
             let h = authority_harness(&json!({
-                "clock": {"now_utc_ms": NOW}, "policy": policy,
-                "principals": {
-                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
-                        "capabilities": ["ext.paseo"]},
-                    "observer": {"kind": "observer", "id": OBS, "scopes": [SWARM],
-                        "operator": OP, "capabilities": ["ext.paseo"]},
-                    "driver": driver(DRV), "driver_2": driver(DRV_2), "driver_3": driver(DRV_3)},
-                "passphrases": ["operator"],
-                "authority": {SWARM: authority},
-                "sessions": [session(LEAD, "lead"), session(ALICE, "alice")]}))
+            "clock": {"now_utc_ms": NOW}, "policy": policy,
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                    "capabilities": ["ext.paseo"]},
+                "observer": {"kind": "observer", "id": OBS, "scopes": [SWARM],
+                    "operator": OP, "capabilities": ["ext.paseo"]},
+                "driver": driver(DRV), "driver_2": driver(DRV_2), "driver_3": driver(DRV_3)},
+            "passphrases": ["operator"],
+            "authority": {SWARM: authority},
+            // No kernel makes a session in a Swarm that was never switched.
+            "sessions": if authority["authority"] == "kernel" {
+                json!([session(LEAD, "lead"), session(ALICE, "alice")])
+            } else {
+                json!([])
+            }}))
             .unwrap();
             // The restart adds what every real ledger has beside such an authority.
             Self {
@@ -145,15 +150,6 @@ mod tests {
             let left = json!({"member_id": "left", "role_id": "free", "pool": "slow"});
             host["members"].as_array_mut().unwrap().push(left);
             let mut w = Self::on(&json!({"authority": "native", "native_mode": "off"}), &host);
-            let back = w.h.to_kernel().unwrap();
-            w.attach("driver", 1);
-            for (n, to) in ["alice", "bob", "kid", "left"].into_iter().enumerate() {
-                w.send(to, &format!("to-{n}"));
-            }
-            // Only `alice` has a session, so hers is with the driver.
-            let r = w.done("driver", "driver.lease", &json!({"max": 8}));
-            assert_eq!(r["leases"].as_array().unwrap().len(), 1);
-            w.h.to_host(back).unwrap();
             let p = w.host_commit(&hosted());
             w.approve("policy.commit", &p);
             w.done("operator", "policy.commit", &p);
@@ -991,7 +987,11 @@ mod tests {
             }
             assert_eq!(
                 told,
-                BTreeMap::from([("kid", if again { 3 } else { 1 })]),
+                if again {
+                    BTreeMap::from([("kid", 3)])
+                } else {
+                    BTreeMap::new()
+                },
                 "{seen}"
             );
             for name in ["kid", "temp"] {
@@ -2186,9 +2186,10 @@ mod tests {
     #[test]
     fn nothing_in_the_first_switch_to_kernel_stops_the_commit() {
         let did = in_the_middle(World::never);
-        // Nothing is handed out before the switch, and nothing is reported.
+        // Nothing is handed out before the switch, so there is nothing to report.
         assert_eq!(did["driver driver.lease"], "done");
-        for m in ["session.bind", "message.send", "driver.report"] {
+        assert_eq!(did["driver driver.report"], "not_found");
+        for m in ["session.bind", "message.send"] {
             let m = format!("driver {m}");
             assert_eq!(did[&m], "conflict not_kernel_primary", "{m}");
         }
@@ -2299,8 +2300,7 @@ mod tests {
     }
 
     /// The commit ends every session, intent and generated member that is there before it, and
-    /// only the sessions that it binds are open afterwards, also when a driver bound the others
-    /// on the native path.
+    /// only the sessions that it binds are open afterwards.
     #[test]
     fn only_what_the_commit_binds_is_open_afterwards() {
         for world in [World::never as Start, World::back] {
@@ -2374,18 +2374,20 @@ mod tests {
         w.op();
     }
 
-    /// `member_level_lease_authorization`: a waiting message is delivered whether its sender and
-    /// its recipient were bound again or the sender is not live.
+    /// `member_level_lease_authorization`: a waiting message is delivered whether its sender is
+    /// live or not.
     #[test]
-    fn a_message_that_waited_is_delivered_after_the_switch() {
-        for bound in [
-            &[("lead", DRV), ("bob", DRV)][..],
-            &[("bob", DRV)],
-            &[("alice", DRV), ("bob", DRV)],
-        ] {
+    fn a_message_that_waited_is_delivered_after_its_sender_ended() {
+        for ends in [false, true] {
             let mut w = World::never();
-            w.comes(|_| (), bound);
-            assert_eq!(w.given("driver"), ["bob"], "{bound:?}");
+            w.comes(|_| (), &[("lead", DRV), ("bob", DRV)]);
+            w.send("bob", "waits");
+            if ends {
+                let p = json!({"swarm_id": SWARM, "session": w.session("lead"),
+                    "reason": "lost", "operation_id": w.op()});
+                w.done("driver", "session.end", &p);
+            }
+            assert_eq!(w.given("driver"), ["bob"], "{ends}");
         }
     }
 

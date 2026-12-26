@@ -81,7 +81,9 @@ mod tests {
     fn fixture_with(begins: &[Value], seq: Option<u64>) -> Value {
         let mut f = json!({
             "policy": policy(),
-            "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 0}},
+            // Only a Swarm that was under the kernel has a message.
+            "authority": {SWARM: {"authority": "native", "native_mode": "off",
+                "mode_revision": if seq.is_some() { 2 } else { 0 }}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
@@ -144,17 +146,17 @@ mod tests {
 
     #[test]
     fn an_idempotent_commit_replay_after_messages_keeps_the_counter() {
-        let f = fixture_with(&[to_kernel("op-b", 41, [0, 1, 0, 0])], Some(7));
+        let f = fixture_with(&[to_kernel("op-b", 41, [2, 1, 0, 0])], Some(7));
         run(
             f,
             json!([
                 step(
                     "b",
                     "paseo.swarm.mode.begin",
-                    to_kernel("op-b", 41, [0, 1, 0, 0])
+                    to_kernel("op-b", 41, [2, 1, 0, 0])
                 ),
                 commit("c1", "op-c", "b", true),
-                attach(1),
+                attach(3),
                 send("m1", "c1"),
                 send("m2", "c1"),
                 commit("replay", "op-c", "b", true),
@@ -164,7 +166,7 @@ mod tests {
                 "step_expectations": [
                     {"name": "m1", "result_fields": {"message_id.origin_seq": 42}},
                     {"name": "m2", "result_fields": {"message_id.origin_seq": 43}},
-                    {"name": "replay", "result_fields": {"mode_revision": 1}},
+                    {"name": "replay", "result_fields": {"mode_revision": 3}},
                     {"name": "m3", "result_fields": {"message_id.origin_seq": 44}}
                 ],
                 "audit_counts": {"swarm.mode.commit": 1}
@@ -222,17 +224,17 @@ mod tests {
 
     #[test]
     fn offline_downgrade_reports_nonzero_seq_replays_and_refuses_pre_p336_record() {
-        let f = fixture_with(&[to_kernel("op-b", 12, [0, 1, 0, 0])], Some(5));
+        let f = fixture_with(&[to_kernel("op-b", 12, [2, 1, 0, 0])], Some(5));
         let off_params = expected(
             json!({"swarm_id": SWARM, "operation_id": "op-off", "native_mode": "off"}),
-            [1, 2, 1, 2],
+            [3, 2, 1, 2],
         );
         run(
             f,
             json!([
-                step("b", "paseo.swarm.mode.begin", to_kernel("op-b", 12, [0, 1, 0, 0])),
+                step("b", "paseo.swarm.mode.begin", to_kernel("op-b", 12, [2, 1, 0, 0])),
                 commit("c", "op-c", "b", true),
-                attach(1),
+                attach(3),
                 send("m1", "c"),
                 send("m2", "c"),
                 {"name": "off1", "offline_downgrade": {"operator": "operator", "params": off_params}},

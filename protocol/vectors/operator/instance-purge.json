@@ -50,6 +50,13 @@
           "expiry_minutes": 30
         }
       },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
       "principals": {
         "operator": {
           "kind": "operator",

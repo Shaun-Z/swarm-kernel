@@ -1472,8 +1472,8 @@ mod tests {
         put(&file, &cell, &Sql::Text("zz".into()));
         rotate(&dir).unwrap();
         let mut service = service(&dir).unwrap();
-        // It waits, and nobody can accept it like that.
-        assert_eq!(accept(&mut service), Ok((0, 1)));
+        // It waits, and nobody can accept it like that. The three of driver A can be accepted.
+        assert_eq!(accept(&mut service), Ok((3, 1)));
         put(&file, &cell, &was);
         let mut service = self::service(&dir).unwrap();
         assert_eq!(accept(&mut service), Ok((1, 0)));
@@ -1486,7 +1486,9 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        // Those of driver A have ended: it binds them again by itself.
-        assert_eq!(left, ["b-active", "bob", "carol"]);
+        assert_eq!(
+            left,
+            ["a-active", "alice", "b-active", "bob", "carol", "lead"]
+        );
     }
 }

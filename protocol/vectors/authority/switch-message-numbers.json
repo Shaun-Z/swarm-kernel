@@ -116,7 +116,7 @@
                   "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                   "operation_id": "op-b",
                   "to": "kernel",
-                  "expected_mode_revision": 0,
+                  "expected_mode_revision": 2,
                   "expected_policy_revision": 1,
                   "expected_lineage_revision": 0,
                   "expected_placement_revision": 0,
@@ -162,7 +162,14 @@
               "to_member_id": "alice",
               "admitted_at_utc_ms": 1700000000000
             }
-          ]
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "native_mode": "shadow",
+              "mode_revision": 2
+            }
+          }
         },
         "steps": [
           {
@@ -173,7 +180,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -240,7 +247,7 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "expected_mode_revision": 3,
               "operation_id": "op-a"
             }
           },
@@ -290,7 +297,7 @@
             {
               "name": "c",
               "result_fields": {
-                "mode_revision": 1
+                "mode_revision": 3
               }
             },
             {
@@ -335,7 +342,7 @@
                   "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                   "operation_id": "op-b",
                   "to": "kernel",
-                  "expected_mode_revision": 0,
+                  "expected_mode_revision": 2,
                   "expected_policy_revision": 1,
                   "expected_lineage_revision": 0,
                   "expected_placement_revision": 0,
@@ -381,7 +388,14 @@
               "to_member_id": "alice",
               "admitted_at_utc_ms": 1700000000000
             }
-          ]
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "native_mode": "shadow",
+              "mode_revision": 2
+            }
+          }
         },
         "steps": [
           {
@@ -392,7 +406,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -459,7 +473,7 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "expected_mode_revision": 3,
               "operation_id": "op-a"
             }
           },
@@ -509,7 +523,7 @@
             {
               "name": "c",
               "result_fields": {
-                "mode_revision": 1
+                "mode_revision": 3
               }
             },
             {
@@ -554,7 +568,7 @@
                   "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                   "operation_id": "op-b",
                   "to": "kernel",
-                  "expected_mode_revision": 0,
+                  "expected_mode_revision": 2,
                   "expected_policy_revision": 1,
                   "expected_lineage_revision": 0,
                   "expected_placement_revision": 0,
@@ -600,7 +614,14 @@
               "to_member_id": "alice",
               "admitted_at_utc_ms": 1700000000000
             }
-          ]
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "native_mode": "shadow",
+              "mode_revision": 2
+            }
+          }
         },
         "steps": [
           {
@@ -611,7 +632,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -678,7 +699,7 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "expected_mode_revision": 3,
               "operation_id": "op-a"
             }
           },
@@ -728,7 +749,7 @@
             {
               "name": "c",
               "result_fields": {
-                "mode_revision": 1
+                "mode_revision": 3
               }
             },
             {
@@ -978,7 +999,7 @@
                   "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                   "operation_id": "op-b",
                   "to": "kernel",
-                  "expected_mode_revision": 0,
+                  "expected_mode_revision": 2,
                   "expected_policy_revision": 1,
                   "expected_lineage_revision": 0,
                   "expected_placement_revision": 0,
@@ -1024,7 +1045,14 @@
               "to_member_id": "alice",
               "admitted_at_utc_ms": 1700000000000
             }
-          ]
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "native_mode": "shadow",
+              "mode_revision": 2
+            }
+          }
         },
         "steps": [
           {
@@ -1035,7 +1063,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -1102,7 +1130,7 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "expected_mode_revision": 3,
               "operation_id": "op-a"
             }
           },
@@ -1152,7 +1180,7 @@
             {
               "name": "c",
               "result_fields": {
-                "mode_revision": 1
+                "mode_revision": 3
               }
             },
             {
@@ -1402,7 +1430,7 @@
                   "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                   "operation_id": "op-b",
                   "to": "kernel",
-                  "expected_mode_revision": 0,
+                  "expected_mode_revision": 2,
                   "expected_policy_revision": 1,
                   "expected_lineage_revision": 0,
                   "expected_placement_revision": 0,
@@ -1448,7 +1476,14 @@
               "to_member_id": "alice",
               "admitted_at_utc_ms": 1700000000000
             }
-          ]
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "native_mode": "shadow",
+              "mode_revision": 2
+            }
+          }
         },
         "steps": [
           {
@@ -1459,7 +1494,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -1526,7 +1561,7 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "expected_mode_revision": 3,
               "operation_id": "op-a"
             }
           },
@@ -1555,7 +1590,7 @@
                 "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
                 "operation_id": "op-down",
                 "native_mode": "off",
-                "expected_mode_revision": 1,
+                "expected_mode_revision": 3,
                 "expected_policy_revision": 2,
                 "expected_lineage_revision": 0,
                 "expected_placement_revision": 1,
@@ -1575,7 +1610,7 @@
             {
               "name": "c",
               "result_fields": {
-                "mode_revision": 1
+                "mode_revision": 3
               }
             },
             {

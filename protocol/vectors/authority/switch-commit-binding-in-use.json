@@ -61,7 +61,7 @@
         "swarm_0123456789ABCDEFGHJKMNPQRS": {
           "authority": "native",
           "native_mode": "shadow",
-          "mode_revision": 0
+          "mode_revision": 2
         }
       },
       "principals": {
@@ -124,7 +124,7 @@
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
               "to": "kernel",
-              "expected_mode_revision": 0,
+              "expected_mode_revision": 2,
               "expected_policy_revision": 1,
               "expected_lineage_revision": 0,
               "expected_placement_revision": 0,
@@ -182,7 +182,7 @@
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
           "to": "kernel",
-          "expected_mode_revision": 0,
+          "expected_mode_revision": 2,
           "expected_policy_revision": 1,
           "expected_lineage_revision": 0,
           "expected_placement_revision": 0,
@@ -309,7 +309,7 @@
       {
         "name": "c",
         "result_fields": {
-          "mode_revision": 1,
+          "mode_revision": 3,
           "driver_epoch": 1
         },
         "result_has": [
@@ -320,7 +320,7 @@
     "authority": {
       "swarm_0123456789ABCDEFGHJKMNPQRS": {
         "authority": "kernel",
-        "mode_revision": 1,
+        "mode_revision": 3,
         "driver_epoch": 1
       }
     },

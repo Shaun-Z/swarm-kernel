@@ -76,6 +76,16 @@ mod tests {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]})
             };
+            // No kernel makes a session in a Swarm that was never switched.
+            let sessions = if authority["authority"] == "native" {
+                json!([])
+            } else {
+                json!([
+                    {"session_id": LEAD, "member_id": "lead", "driver_id": A, "epoch": 1,
+                        "binding": agent("agent-lead")},
+                    {"session_id": BOB, "member_id": "bob", "driver_id": A, "epoch": 1,
+                        "binding": agent("agent-bob")}])
+            };
             let f = json!({
                 "clock": {"now_utc_ms": NOW},
                 "policy": {"format": 1, "orchestrator_member_id": "lead",
@@ -94,11 +104,7 @@ mod tests {
                     "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, ELSEWHERE], "capabilities": ["ext.paseo"]},
                     "a": driver(A), "b": driver(B)},
                 "passphrases": ["operator"],
-                "sessions": [
-                    {"session_id": LEAD, "member_id": "lead", "driver_id": A, "epoch": 1,
-                        "binding": agent("agent-lead")},
-                    {"session_id": BOB, "member_id": "bob", "driver_id": A, "epoch": 1,
-                        "binding": agent("agent-bob")}]});
+                "sessions": sessions});
             let h = authority_harness::<SqliteStore>(&f).unwrap();
             let mut w = Self { h, n: 0 };
             if authority["authority"] == "native" {

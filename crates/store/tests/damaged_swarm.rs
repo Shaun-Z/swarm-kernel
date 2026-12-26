@@ -221,8 +221,9 @@ mod tests {
         // The counters stand where these numbers would have come from.
         db.execute_batch(
             "INSERT OR REPLACE INTO counters
-               SELECT 'admission_order', max(admission_order) FROM deliveries;
-             INSERT OR REPLACE INTO counters SELECT 'lease_order', max(position) FROM lanes;",
+               SELECT 'admission_order', max(admission_order) FROM deliveries
+                     HAVING count(*) > 0;
+             INSERT OR REPLACE INTO counters SELECT 'lease_order', max(position) FROM lanes HAVING count(*) > 0;",
         )
         .unwrap();
         let mut h = h
@@ -276,6 +277,49 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    /// Makes Swarms that were never under the kernel out of those whose ID is `LIKE` `swarms`:
+    /// `native` with `mode_revision` 0, and without a row or a number that only a kernel with the
+    /// authority writes (SPEC §15.11).
+    fn never_switched(h: &H, swarms: &str) {
+        let db = raw(h);
+        let run = |sql: &str| db.execute(sql, [swarms]).unwrap();
+        run("DELETE FROM paseo_switch_settlements WHERE transition_id IN
+             (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id LIKE ?1)");
+        for (table, column) in [
+            ("paseo_swarm_transitions", "swarm_id"),
+            ("sessions", "swarm_id"),
+            ("credentials", "swarm_id"),
+            ("availability", "swarm_id"),
+            ("lanes", "swarm"),
+            ("seqs", "swarm"),
+            ("messages", "swarm"),
+            ("deliveries", "swarm"),
+            ("idempotency", "swarm"),
+            ("lineage", "swarm_id"),
+            ("member_launch", "swarm_id"),
+            ("spawn_history", "swarm_id"),
+            ("proposals", "swarm_id"),
+            ("intents", "swarm_id"),
+            ("paseo_intents", "swarm_id"),
+        ] {
+            run(&format!("DELETE FROM {table} WHERE {column} LIKE ?1"));
+        }
+        run(
+            "UPDATE grants SET attach_epoch = 0, worker_generation = 0, kinds = ''
+             WHERE swarm_id LIKE ?1",
+        );
+        run(
+            "UPDATE swarm_authority SET authority = 'native', driver_epoch = 0,
+             worker_generation = 0, lineage_revision = 0, placement_revision = 0
+             WHERE swarm_id LIKE ?1",
+        );
+        run(
+            "UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0,
+             placement_project = '', placement_workspace = '', placed_by = ''
+             WHERE swarm_id LIKE ?1",
+        );
     }
 
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
@@ -1809,9 +1853,9 @@ mod tests {
     }
 
     /// The Swarms after `paseo.swarm.mode.begin` of `BAD`, which its operator confirmed.
-    fn begun(to: &Value, prepare: &str) -> H {
+    fn begun(to: &Value, prepare: fn(&H)) -> H {
         let mut h = harness();
-        raw(&h).execute_batch(prepare).unwrap();
+        prepare(&h);
         let r = call(
             &mut h,
             "operator",
@@ -1860,7 +1904,7 @@ mod tests {
     }
 
     fn to_native() -> H {
-        begun(&json!({"to": "native", "native_mode": "off"}), "")
+        begun(&json!({"to": "native", "native_mode": "off"}), |_| ())
     }
 
     /// `BAD` is `native` and on its way to `kernel`, with one settlement.
@@ -1875,14 +1919,7 @@ mod tests {
                 "import": [], "parentless_generated": [],
                 "resulting_policy_digest": policy.digest().unwrap().as_str(),
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
-            &format!(
-                "DELETE FROM paseo_switch_settlements WHERE transition_id IN
-                     (SELECT transition_id FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}');
-                 DELETE FROM paseo_swarm_transitions WHERE swarm_id = '{BAD}';
-                 UPDATE swarm_authority SET authority = 'native' WHERE swarm_id = '{BAD}';
-                 UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0
-                     WHERE swarm_id = '{BAD}'"
-            ),
+            |h| never_switched(h, BAD),
         );
         let p = json!({"operation_id": "op-settle", "transition_id": transition(&h),
             "items": [{"item_ref": "m1", "kind": "message", "disposition": "delivered"}]});
@@ -3305,13 +3342,9 @@ mod tests {
     /// `BAD` is `native`, and its open window has recorded a send, a spawn and two facts.
     fn compared() -> H {
         let h = harness();
+        never_switched(&h, "%");
         raw(&h)
-            .execute_batch(
-                "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
-                 UPDATE swarm_authority SET authority = 'native';
-                     UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
-                 DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
-            )
+            .execute_batch("DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;")
             .unwrap();
         let mut h = h.restart().unwrap();
         let open = json!({"swarm_id": BAD, "observer": WATCHER, "operation_id": "open",
@@ -5972,15 +6005,13 @@ mod tests {
                     "members_sandboxed": true}})
         }
 
-        /// Both Swarms are `native`, and each has one open window that has recorded something.
+        /// Both Swarms were never switched, and each has one open window that has recorded something.
         pub(super) fn native(limits: Option<(u64, u64)>) -> H {
             let h = harness();
+            super::never_switched(&h, "%");
             raw(&h)
                 .execute_batch(
-                    "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
-                     UPDATE swarm_authority SET authority = 'native';
-                         UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
-                     DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
+                    "DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
                 )
                 .unwrap();
             let mut h = h
@@ -7616,12 +7647,10 @@ mod tests {
             // A Swarm that never switched has the authority of its origin.
             for (authority, sound) in [("native", true), ("kernel", false)] {
                 let h = harness();
+                never_switched(&h, "%");
                 raw(&h)
                     .execute_batch(&format!(
-                        "DELETE FROM paseo_switch_settlements; DELETE FROM paseo_swarm_transitions;
-                         UPDATE swarm_authority SET authority = 'native';
-                         UPDATE paseo_swarms SET mode_revision = 0;
-                         UPDATE swarm_authority SET authority = '{authority}'
+                        "UPDATE swarm_authority SET authority = '{authority}'
                            WHERE swarm_id = '{BAD}'"
                     ))
                     .unwrap();
@@ -12911,9 +12940,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         pub(super) fn counted(db: &Connection) {
             db.execute_batch(
                 "INSERT OR REPLACE INTO counters (name, value)
-                     SELECT 'admission_order', max(admission_order) FROM deliveries;
+                     SELECT 'admission_order', max(admission_order) FROM deliveries
+                     HAVING count(*) > 0;
                  INSERT OR REPLACE INTO counters (name, value)
-                     SELECT 'lease_order', max(position) FROM lanes;
+                     SELECT 'lease_order', max(position) FROM lanes HAVING count(*) > 0;
                  INSERT OR REPLACE INTO seqs (swarm, node, last)
                      SELECT swarm, node, max(seq) FROM messages GROUP BY swarm, node;",
             )
@@ -16361,6 +16391,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("paseo_switch_manifest", "item_ref"),
             ("paseo_switch_settlements", "item_ref"),
         ];
+        /// The same, but only in the world where no Swarm was ever under the kernel. There no
+        /// grant has an attachment, and a grant without one gives nothing; the principal cannot
+        /// log in any more.
+        const UNREAD_WITHOUT_ATTACHMENT: [(&str, &str); 2] =
+            [("grants", "principal"), ("principals", "principal_id")];
         /// Tables without a row in any world.
         const NO_ROWS: [&str; 3] = [
             "paseo_shadow_aliases",
@@ -16463,6 +16498,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             for (table, column) in UNREAD_KEYS {
                 let was = unread.remove(&(table.to_owned(), column.to_owned()));
                 assert!(was.is_some(), "{table}.{column} is read now");
+            }
+            for (table, column) in UNREAD_WITHOUT_ATTACHMENT {
+                let was = unread.remove(&(table.to_owned(), column.to_owned()));
+                let was = was.unwrap_or_else(|| panic!("{table}.{column} is read now"));
+                assert!(was.iter().all(|c| c.starts_with("native: ")), "{was:#?}");
             }
             assert!(unread.is_empty(), "{unread:#?}");
         }
@@ -17519,8 +17559,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         }
 
         /// Damages every value of `BAD` in turn and calls every read that has an answer in
-        /// `begin`. Only every `of`th damage, from `first` on: all of them take an hour.
-        fn survey(begin: fn() -> H, first: usize, of: usize) {
+        /// `begin`. Only every `of`th damage, from `first` on: all of them take an hour. There are
+        /// more than `least` of them; a Swarm that was never under the kernel has fewer rows.
+        fn survey(begin: fn() -> H, least: usize, first: usize, of: usize) {
             let control = begin();
             let mut want = Vec::new();
             for (who, method, p) in reads(&control) {
@@ -17538,7 +17579,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut values = VALUES.to_vec();
             values.extend(["-1", "''"]);
             let mut damages = every_damage(&control, &tables, &values);
-            assert!(damages.len() > 800, "{}", damages.len());
+            assert!(damages.len() > least, "{}", damages.len());
             damages = damages.into_iter().skip(first).step_by(of).collect();
             let failed = sweep(&damages, |sql| {
                 let fresh = || {
@@ -17588,43 +17629,43 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         #[test]
         fn every_read_beside_every_damage_plain() {
             let (first, of) = part();
-            survey(harness, first, of);
+            survey(harness, 800, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_drain() {
             let (first, of) = part();
-            survey(to_native, first, of);
+            survey(to_native, 800, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_upgrade() {
             let (first, of) = part();
-            survey(to_kernel, first, of);
+            survey(to_kernel, 400, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_handback() {
             let (first, of) = part();
-            survey(handed_back, first, of);
+            survey(handed_back, 800, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_launched() {
             let (first, of) = part();
-            survey(launched, first, of);
+            survey(launched, 800, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_compared() {
             let (first, of) = part();
-            survey(compared, first, of);
+            survey(compared, 700, first, of);
         }
 
         #[test]
         fn every_read_beside_every_damage_native() {
             let (first, of) = part();
-            survey(|| native(None), first, of);
+            survey(|| native(None), 700, first, of);
         }
     }
 

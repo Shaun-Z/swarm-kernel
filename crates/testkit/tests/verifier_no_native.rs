@@ -270,7 +270,8 @@ mod tests {
 
     fn a_native_swarm_gives_a_driver_nothing<S: FixtureStore>() {
         let (mut seen, mut wrong) = (BTreeSet::new(), Vec::new());
-        for (revision, restarts) in [(0, false), (0, true), (3, false), (3, true)] {
+        // At its next start a Swarm with revision 0 and these rows is a damaged one.
+        for (revision, restarts) in [(0, false), (3, false), (3, true)] {
             let case = format!("mode_revision {revision} restarts {restarts}");
             let mut w = World::<S>::new();
             assert!(w.send(1, 2).ok().is_some() && w.send(0, 1).ok().is_some());

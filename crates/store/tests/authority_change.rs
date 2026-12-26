@@ -94,10 +94,20 @@ mod tests {
             w
         }
 
-        /// Never switched. The sessions are as a 0.2 client binds them.
+        /// Handed back. The sessions are open, as a repair leaves rows that the hand-back
+        /// could not read (SPEC §14.9 "Damage").
         fn native() -> Self {
-            Self::with(&json!({"authority": "native", "native_mode": "off",
-                "mode_revision": 0}))
+            let mut w = Self::with(&json!({"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}));
+            let last = w.prepare('b');
+            w.finish(&last).unwrap();
+            let open = format!(
+                "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
+                 WHERE swarm_id = '{SWARM}'"
+            );
+            assert_eq!(w.sql(&open), 3);
+            w.kernel = false;
+            w
         }
 
         fn with(authority: &Value) -> Self {
@@ -2676,11 +2686,11 @@ mod tests {
         format!("{r:?}").chars().take(160).collect()
     }
 
-    /// Messages of a member that a policy removed on a native Swarm, of every state, as
-    /// sender and as recipient: the commit settles and counts them (A1). The others stay,
-    /// and what was given to a driver is stranded.
+    /// Messages of a member that a policy removes on a native Swarm, of every state, as
+    /// sender and as recipient: the removal settles them (A1). The switch waits for the others,
+    /// settles none, and what was given to a driver is stranded.
     #[test]
-    fn a_switch_settles_the_messages_of_everybody_who_left() {
+    fn a_removal_settles_the_messages_of_everybody_who_left() {
         for how in ['n', 'k'] {
             let mut w = World::native();
             w.what = format!("left {how}:");
@@ -2734,25 +2744,27 @@ mod tests {
             for state in ["queued", "dispatching", "uncertain"] {
                 assert!(first.iter().any(|s| s.starts_with(state)), "{first:?}");
             }
-            let unsure = first.iter().find(|s| s.starts_with("uncertain")).unwrap();
-            let unsure: u64 = unsure.rsplit(' ').next().unwrap().parse().unwrap();
             w.remove("dora");
+            let waits = |of: &[String]| {
+                let open = ["queued", "dispatching"];
+                of.iter().any(|s| open.iter().any(|o| s.starts_with(o)))
+            };
+            assert!(!waits(&of(&w, true)), "{how}: {:?}", of(&w, true));
+            assert!(waits(&of(&w, false)), "{how}: {:?}", of(&w, false));
+            // The policy says that a message lives ten hours.
+            w.h.clock.advance(600 * 60_000);
+            w.h.tick().unwrap();
+            assert!(!waits(&of(&w, false)), "{how}: {:?}", of(&w, false));
             let last = w.prepare(how);
             let r = w.finish(&last).unwrap();
             println!("{how}: {:?} {:?}", of(&w, true), of(&w, false));
             println!("{how}: {}", r["settled"]);
-            let left = of(&w, true);
-            assert!(
-                !left
-                    .iter()
-                    .any(|s| s.starts_with("queued") || s.starts_with("disp")),
-                "{how}: {left:?}"
+            let settled = r["settled"].as_array().unwrap().iter();
+            assert_eq!(
+                settled.filter(|s| s["kind"] == "delivery").count(),
+                0,
+                "{how}"
             );
-            let gone: u64 = (r["settled"].as_array().unwrap().iter())
-                .filter(|s| s["reason"] == "member_terminated" && s["kind"] == "delivery")
-                .map(|s| s["count"].as_u64().unwrap())
-                .sum();
-            assert_eq!(gone, 12 - unsure, "{how}: {}", r["settled"]);
             w.changed_by(how, &last, &r);
             w.last();
         }
@@ -2778,6 +2790,11 @@ mod tests {
                         let id = r.unwrap()["leases"][0]["delivery_id"].clone();
                         w.given.insert(id.as_str().unwrap().to_owned());
                     });
+                }
+                if !w.kernel {
+                    // A lease that nobody holds lapses with the first pass after a start.
+                    w.h = w.h.restart().unwrap();
+                    w.h.tick().unwrap();
                 }
                 let last = w.prepare(how);
                 let r = w.finish(&last).unwrap();
