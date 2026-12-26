@@ -1490,6 +1490,52 @@ mod tests {
         }
     }
 
+    /// Alice read a message in her inbox. Without a switch the driver leases it next, and its
+    /// state says enough. A switch ends it before, and `exposed` stands beside `expired`.
+    fn read_before_a_switch<S: FixtureStore>(set: &mut Used) {
+        for switched in [false, true] {
+            let mut w = World::<S>::new(false);
+            w.attach(1);
+            let p = json!({"swarm_id": ON, "session": w.session("alice"),
+                "operation_id": "op-cred"});
+            let alice = w.done("operator", "session.credential.issue", &p);
+            let sent = w.send("lead", "alice", "m-read")["message_id"].clone();
+            let id = alice["credential_id"].as_str().unwrap().parse().unwrap();
+            let c = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
+            let inbox = w.call_as(&c, "alice", "message.inbox", &json!({}));
+            assert_eq!(inbox["result"]["items"].as_array().map(Vec::len), Some(1));
+            w.heard.clear();
+            if switched {
+                let id = w.begin(json!({"to": "native", "native_mode": "off"}));
+                w.h.clock.advance(61_000);
+                w.h.tick().unwrap();
+                let p = json!({"transition_id": id, "operation_id": "op-back"});
+                w.ext("paseo.swarm.mode.commit", &p);
+                w.import(99);
+                w.attach(2);
+            }
+            w.done("driver", "driver.lease", &json!({}));
+            let want = if switched { "expired" } else { "dispatching" };
+            let list = w.done("operator", "message.list", &json!({"swarm_id": ON}));
+            let one = w.done("operator", "message.get", &json!({"message_id": sent}));
+            for m in [&list["messages"][0], &one["message"]] {
+                let d = &m["delivery"];
+                assert_eq!(
+                    (&d["state"], d["exposed"] == true),
+                    (&json!(want), switched)
+                );
+            }
+            let told = w
+                .heard
+                .iter()
+                .any(|e| matches!(e, Event::MessageState { params, .. } if params.exposed));
+            assert_eq!(told, switched);
+        }
+        for place in ["message.list", "message.get", "message.state"] {
+            used(set, "exposed", place);
+        }
+    }
+
     /// The hidden `rebind` of `rob` is done, by `who`.
     fn moved_by<S: FixtureStore>(w: &mut World<S>, who: &str) {
         moved_to(w, who, "rob");
@@ -1956,6 +2002,7 @@ mod tests {
         downgraded::<S>(&mut set);
         attach_tells_nothing::<S>();
         ended_by_a_switch::<S>(&mut set);
+        read_before_a_switch::<S>(&mut set);
         after_a_move::<S>(&mut set);
         of_another_driver::<S>(&mut set);
         without_a_launch::<S>(&mut set);

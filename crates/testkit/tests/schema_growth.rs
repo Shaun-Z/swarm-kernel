@@ -13,13 +13,16 @@ use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 
 /// Each field of an answer with a fixed value.
-const FIXED: [&str; 18] = [
+const FIXED: [&str; 21] = [
     "authority/operation.lookup.result/status",
     "authority/swarm.status.result/properties/members/items/pull_only",
     "authority/swarm.status.result/properties/members/items/suspended",
+    "common/delivery_view/exposed",
     "common/delivery_view/stranded",
     "common/delivery_view/withdrawn",
     "credential/session.credential.issue.result/credential_withheld",
+    "delivery/delivery.resolve.result/exposed",
+    "events/message.state.params/exposed",
     "events/message.state.params/stranded",
     "events/message.state.params/withdrawn",
     "ext-paseo/classification/kind",
