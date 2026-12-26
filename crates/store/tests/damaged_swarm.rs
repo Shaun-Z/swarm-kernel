@@ -16417,6 +16417,105 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             assert!(unread.is_empty(), "{unread:#?}");
         }
 
+        /// Values that no start misses when they are lost, of every row or of those in one
+        /// state, and what the loss gives.
+        const UNSEEN_NONE: [(&str, &str); 24] = [
+            ("availability.wait_end", "the member waits for a report"),
+            ("intents.reason", "a report"),
+            ("lineage.activated_at terminated", "history"),
+            ("lineage.activated_epoch terminated", "history"),
+            ("lineage.terminated_by terminated", "history"),
+            // No approval outlives a start, and one without its request approves none.
+            ("operator_grants.operation_id", "no request has it"),
+            ("operator_grants.request_digest", "no request has it"),
+            ("operator_grants.swarm_id", "no request has it"),
+            ("paseo_shadow_attempts.next_deadline", "a measurement"),
+            ("paseo_shadow_gaps.digest", "a measurement"),
+            ("paseo_shadow_observations.attempt_id", "a measurement"),
+            ("paseo_shadow_observations.classification", "a measurement"),
+            ("paseo_shadow_observations.fact", "a measurement"),
+            ("paseo_shadow_observations.member", "a measurement"),
+            ("paseo_shadow_observations.operation", "a measurement"),
+            ("paseo_shadow_observations.stage", "a measurement"),
+            ("paseo_swarm_transitions.abort_reason", "a report"),
+            ("paseo_swarm_transitions.auth_method", "a report"),
+            ("paseo_swarm_transitions.grant_id", "a report"),
+            ("proposals.decided_by approved", "a report"),
+            ("proposals.decided_by rejected", "a report"),
+            ("proposals.decision_auth", "a report"),
+            ("proposals.decision_grant", "a report"),
+            // The epoch says which session is the current one.
+            ("sessions.replaced_at ended", "it has ended"),
+        ];
+
+        /// A value that can be none is lost: once for each kind of row that has it. The start
+        /// finds it, or [`UNSEEN_NONE`] says what the loss gives.
+        #[test]
+        fn a_lost_value_is_found_or_gives_nothing() {
+            let mut cells = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, begin) in WORLDS {
+                let db = raw(&sound(begin));
+                let list = |sql: &str| -> Vec<String> {
+                    let mut s = db.prepare(sql).unwrap();
+                    let rows = s.query_map([], |r| r.get(0)).unwrap();
+                    rows.map(Result::unwrap).collect()
+                };
+                for c in list(
+                    "SELECT t.name || ' ' || c.name || ' ' || coalesce((SELECT group_concat(k.name, '||') FROM
+                             pragma_table_info(t.name) AS k WHERE k.name IN ('state', 'phase', 'kind', 'has_part')), '''-''')
+                     FROM sqlite_schema AS t, pragma_table_info(t.name) AS c
+                     WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%' AND c.\"notnull\" = 0
+                         AND c.pk = 0",
+                ) {
+                    let [t, column, kind] = c.split(' ').collect::<Vec<_>>()[..] else {
+                        panic!("{c}")
+                    };
+                    let rows = list(&format!(
+                        "SELECT min(rowid) || ' ' || {kind} FROM {t} WHERE {column} IS NOT NULL
+                         GROUP BY {kind}"
+                    ));
+                    for row in rows {
+                        let (row, kind) = row.split_once(' ').unwrap();
+                        if seen.insert((t.to_owned(), column.to_owned(), kind.to_owned())) {
+                            let sql = format!("UPDATE {t} SET {column} = NULL WHERE rowid = {row}");
+                            let of = format!("{t}.{column} {kind}");
+                            cells.push((name, begin, t.to_owned(), of, sql));
+                        }
+                    }
+                }
+            }
+            let unseen = Mutex::new(std::collections::BTreeSet::new());
+            sweep(&cells, |(_, begin, table, of, sql)| {
+                let h = sound(*begin);
+                if !execute_loose(&h, table, sql) {
+                    return Ok(());
+                }
+                let dir = h.service.store().dir().unwrap();
+                let quiet = SqliteStore::open_to_serve(dir, Arc::new(Failpoints::new()))
+                    .is_ok_and(|mut s| s.take_start_notes().is_empty());
+                let quiet = quiet
+                    && h.restart()
+                        .is_ok_and(|h| served(&h, BAD) && served(&h, GOOD));
+                if quiet {
+                    unseen.lock().unwrap().insert(of.clone());
+                }
+                Ok(())
+            });
+            let unseen = unseen.into_inner().unwrap();
+            let allowed = |of: &str| {
+                let known = |(k, _): &&(&str, &str)| *k == of || Some(*k) == of.split(' ').next();
+                UNSEEN_NONE.iter().find(known).map(|(k, _)| *k)
+            };
+            let new: Vec<_> = unseen.iter().filter(|of| allowed(of).is_none()).collect();
+            assert_eq!(new, [""; 0], "of {}", cells.len());
+            let still: std::collections::BTreeSet<_> =
+                unseen.iter().filter_map(|of| allowed(of)).collect();
+            let listed = UNSEEN_NONE.iter().map(|(k, _)| *k).collect();
+            assert_eq!(still, listed, "one of them is found now");
+            assert!(cells.len() > 150, "{}", cells.len());
+        }
+
         /// Every sound world starts and serves both Swarms.
         #[test]
         fn a_sound_ledger_of_every_kind_starts() {
