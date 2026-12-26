@@ -1,37 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:driver",
-  "title": "Swarm Kernel Protocol 0.1 — driver lease cycle (SPEC §7, §8; ADR 034151 §5, ADR 034152 §1)",
+  "$id": "urn:swarm-kernel:0.4:driver",
+  "title": "Swarm Kernel Protocol 0.4 — driver lease cycle (SPEC §7, §8; ADR 034151 §5, ADR 034152 §1)",
   "$defs": {
-    "driver.attach.result_v0_4": {
-      "x-since": "0.4",
-      "type": "object",
-      "properties": {
-        "attach_epoch": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "driver_epoch": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        }
-      },
-      "required": [
-        "attach_epoch",
-        "driver_epoch"
-      ],
-      "additionalProperties": false
-    },
     "driver.detach.params": {
-      "x-since": "0.4",
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "end_sessions": {
           "type": "boolean"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -42,7 +24,6 @@
       "additionalProperties": false
     },
     "driver.detach.result": {
-      "x-since": "0.4",
       "type": "object",
       "properties": {
         "ended_sessions": {
@@ -51,10 +32,10 @@
             "type": "object",
             "properties": {
               "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
               },
               "session": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
               }
             },
             "required": [
@@ -68,60 +49,6 @@
       },
       "required": [
         "ended_sessions"
-      ],
-      "additionalProperties": false
-    },
-    "lease_v0_4": {
-      "x-since": "0.4",
-      "description": "Only for recipients whose current session the caller owns (SPEC §15.4).",
-      "type": "object",
-      "properties": {
-        "delivery_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
-        },
-        "lease_epoch": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        },
-        "lease_ttl_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms"
-        },
-        "message": {
-          "$ref": "urn:swarm-kernel:0.1:message#/$defs/message_record_v0_4"
-        },
-        "recipient": {
-          "type": "object",
-          "properties": {
-            "member_id": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-            },
-            "session": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
-            },
-            "binding": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
-            }
-          },
-          "required": [
-            "member_id",
-            "session",
-            "binding"
-          ],
-          "additionalProperties": false
-        },
-        "attach_epoch": {
-          "description": "The attachment this lease was issued to; reports under an older attach_epoch of the same driver get epoch_advanced (SPEC §15.4).",
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        }
-      },
-      "required": [
-        "delivery_id",
-        "lease_epoch",
-        "lease_ttl_ms",
-        "message",
-        "recipient",
-        "attach_epoch"
       ],
       "additionalProperties": false
     },
@@ -149,7 +76,7 @@
               "type": "boolean"
             },
             "reason": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/reason"
             }
           },
           "required": [
@@ -165,7 +92,7 @@
               "const": "uncertain"
             },
             "reason": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/reason"
             }
           },
           "required": [
@@ -179,10 +106,10 @@
       "type": "object",
       "properties": {
         "session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "state": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/occupancy_state"
         }
       },
       "required": [
@@ -195,30 +122,34 @@
       "type": "object",
       "properties": {
         "delivery_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
         },
         "lease_epoch": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991
         },
+        "attach_epoch": {
+          "description": "The attachment that has the lease (SPEC §15.4).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+        },
         "lease_ttl_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/duration_ms"
         },
         "message": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/message_record"
         },
         "recipient": {
           "type": "object",
           "properties": {
             "member_id": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
             },
             "session": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
             },
             "binding": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/driver_binding"
             }
           },
           "required": [
@@ -232,6 +163,7 @@
       "required": [
         "delivery_id",
         "lease_epoch",
+        "attach_epoch",
         "lease_ttl_ms",
         "message",
         "recipient"
@@ -269,7 +201,7 @@
       "type": "object",
       "properties": {
         "delivery_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
         },
         "lease_epoch": {
           "type": "integer",
@@ -291,7 +223,7 @@
       "type": "object",
       "properties": {
         "state": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_state"
         }
       },
       "required": [
@@ -315,7 +247,7 @@
             "type": "object",
             "properties": {
               "delivery_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
               },
               "lease_epoch": {
                 "type": "integer",
@@ -342,14 +274,13 @@
           "maxItems": 1024
         },
         "intents": {
-          "x-since": "0.3",
           "description": "Evidence per open lifecycle-intent lease (SPEC §14.7). done is allowed only for archive, cleanup and publish intents; the durability rules of deliveries apply. Entries for a kernel-authority Swarm are applied only from its attached connection at the current driver_epoch; others are ignored.",
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
               "intent_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
               },
               "lease_epoch": {
                 "type": "integer",
@@ -390,10 +321,10 @@
             "type": "object",
             "properties": {
               "delivery_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
               },
               "state": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_state"
               }
             },
             "required": [
@@ -408,7 +339,7 @@
           "description": "Reported sessions whose epoch is no longer current; the driver must stop delivering to them.",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
           },
           "maxItems": 1024
         }
@@ -437,7 +368,7 @@
       "additionalProperties": false
     },
     "driver.occupancy.result": {
-      "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
+      "$ref": "urn:swarm-kernel:0.4:common#/$defs/empty"
     }
   },
   "x-methods": {

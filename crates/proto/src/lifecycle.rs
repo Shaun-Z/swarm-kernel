@@ -1,4 +1,4 @@
-//! Wire types of the 0.3 member-lifecycle methods (SPEC §14.4–§14.7,
+//! Wire types of the member-lifecycle methods (SPEC §14.4–§14.7,
 //! `schema/lifecycle.json`): `member.spawn`, `member.approve`, `member.reject`,
 //! `member.terminate`, `lineage.get`, `member.proposals`, `driver.intents`,
 //! `driver.intent_report`, `intent.resolve`, `intent.list`, `member.reset` and
@@ -21,7 +21,7 @@ use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Positive, Reason, Str, Uint53, present};
 use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
 
-/// `as_of` (SPEC §14.11): provenance of a 0.3 read, read in its transaction.
+/// `as_of` (SPEC §14.11): what a read is based on, read in its transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AsOf {
@@ -36,6 +36,13 @@ pub struct AsOf {
     pub lineage_revision: Uint53,
     pub placement_revision: Uint53,
     pub driver_epoch: Uint53,
+    /// Of the caller's own attachment, for an attached driver (SPEC §15.4).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attach_epoch: Option<Uint53>,
     pub read_at_ms: Uint53,
 }
 
@@ -209,9 +216,25 @@ pub struct IntentWire {
     pub publication_digest: Option<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<Str<IntentId>>,
-    pub replay_key: Str<ReplayKey>,
+    /// In `intent.list` only for an operator, and for the driver that has or last had the
+    /// lease: under it a driver finds the native object.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replay_key: Option<Str<ReplayKey>>,
     pub state: Str<IntentState>,
     pub lease_epoch: Uint53,
+    /// The attachment that has the lease (SPEC §15.4).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attach_epoch: Option<Uint53>,
+    /// The kind that an attachment declares to get it (SPEC §15.8).
+    pub binding_kind: Str<BindingKind>,
     pub outcome_unknown: bool,
     pub issued_at_ms: Uint53,
     pub expires_at_ms: Uint53,
@@ -499,7 +522,7 @@ pub struct IntentStateResult {
     pub state: Str<IntentState>,
 }
 
-/// `driver.reconcile` `intents[]` evidence (0.3).
+/// `driver.reconcile` `intents[]` evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentEvidence {

@@ -1,24 +1,23 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:session",
-  "title": "Swarm Kernel Protocol 0.1 — session binding (SPEC §7; ADR 034149 §1)",
+  "$id": "urn:swarm-kernel:0.4:session",
+  "title": "Swarm Kernel Protocol 0.4 — session binding (SPEC §7; ADR 034149 §1)",
   "$defs": {
     "session.open.params": {
-      "x-since": "0.4",
       "description": "Pull-only session owned by the operator, binding kind none (SPEC §15.4). Gated as session.credential.issue.",
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "expected_session": {
           "description": "Compare-and-set on the member's current session, absence included: null means the member has no current session (SPEC §15.4, R2 item 3).",
           "oneOf": [
             {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
             },
             {
               "type": "null"
@@ -40,7 +39,7 @@
           "additionalProperties": false
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -52,24 +51,23 @@
       "additionalProperties": false
     },
     "session.open.result": {
-      "x-since": "0.4",
       "description": "credential_id, token and expires_at_ms only on the first execution; a replay returns credential_withheld: true and never the token.",
       "type": "object",
       "properties": {
         "session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "revoked": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "credential_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/credential_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/credential_id"
         },
         "token": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/base64url32"
         },
         "expires_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "credential_withheld": {
           "const": true
@@ -80,45 +78,14 @@
       ],
       "additionalProperties": false
     },
-    "session.bind.params_v0_4": {
-      "x-since": "0.4",
-      "description": "binding.kind must be declared at the caller's attachment and equal the intent's binding_kind (SPEC §15.4, §15.8).",
-      "type": "object",
-      "properties": {
-        "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
-        },
-        "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-        },
-        "binding": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        },
-        "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
-        }
-      },
-      "required": [
-        "swarm_id",
-        "member_id",
-        "binding",
-        "operation_id",
-        "intent_id"
-      ],
-      "additionalProperties": false
-    },
     "session.end.params": {
-      "x-since": "0.4",
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "reason": {
           "enum": [
@@ -128,7 +95,7 @@
           ]
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -140,7 +107,6 @@
       "additionalProperties": false
     },
     "session.end.result": {
-      "x-since": "0.4",
       "type": "object",
       "properties": {
         "ended": {
@@ -154,31 +120,31 @@
       "additionalProperties": false
     },
     "session.bind.params": {
+      "description": "`binding.kind` must be declared at the caller's attachment and equal the kind of the intent, the dispatching create, reset or rebind that this bind completes (SPEC §14.3, §15.4, §15.8).",
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "binding": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/driver_binding"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         },
         "intent_id": {
-          "x-since": "0.3",
-          "description": "Required on kernel-authority Swarms: the dispatching create, reset or rebind intent this bind completes (SPEC §14.3).",
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         }
       },
       "required": [
         "swarm_id",
         "member_id",
         "binding",
-        "operation_id"
+        "operation_id",
+        "intent_id"
       ],
       "additionalProperties": false
     },
@@ -186,11 +152,11 @@
       "type": "object",
       "properties": {
         "session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "revoked": {
           "description": "The member's previous session epoch, if one was active; it is revoked by this bind.",
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         }
       },
       "required": [

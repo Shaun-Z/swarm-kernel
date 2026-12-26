@@ -282,18 +282,18 @@ fn attach_worker_generations_epochs_and_audit() {
         ]}),
         json!({
             "step_expectations": [
-                {"name": "a5", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "a5", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
                 {"name": "a4", "error_code": "conflict", "error_reason": "stale_worker"},
-                {"name": "again", "result": {"driver_epoch": 2, "mode_revision": 1}},
-                {"name": "a7", "result": {"driver_epoch": 3, "mode_revision": 1}},
+                {"name": "again", "result": {"driver_epoch": 2, "attach_epoch": 2, "mode_revision": 1}},
+                {"name": "a7", "result": {"driver_epoch": 3, "attach_epoch": 3, "mode_revision": 1}},
                 {"name": "rev", "error_code": "invalid_params"},
-                {"name": "again_w2", "result": {"driver_epoch": 4, "mode_revision": 1}},
-                {"name": "same_op_w1", "result": {"driver_epoch": 5, "mode_revision": 1}},
+                {"name": "again_w2", "result": {"driver_epoch": 4, "attach_epoch": 4, "mode_revision": 1}},
+                {"name": "same_op_w1", "result": {"driver_epoch": 5, "attach_epoch": 5, "mode_revision": 1}},
                 {"name": "w2_revoked", "error_code": "conflict", "error_reason": "attachment_revoked"},
                 {"name": "w1_bound", "result_has": ["session"]},
                 {"name": "other_params", "error_code": "conflict", "error_reason": "operation_conflict"},
                 {"name": "lookup", "result_fields": {"status": "committed",
-                    "result": {"driver_epoch": 5, "mode_revision": 1}}}
+                    "result": {"driver_epoch": 5, "attach_epoch": 5, "mode_revision": 1}}}
             ],
             "authority": {SWARM: {"driver_epoch": 5, "worker_generation": 7, "mode_revision": 1}},
             "audit_counts": {"driver.attach.stale_worker": 1, "driver.attached": 5}
@@ -318,7 +318,7 @@ fn attach_gates_native_managed_and_transitions() {
                         "to": "bob", "thread_id": "t1", "summary": "s", "body": "b", "idempotency_key": "k1"}},
                    {"name": "lease", "connection": "w", "caller": "driver_a", "method": "driver.lease", "params": {}}],
          "expected": {"step_expectations": [
-            {"name": "a", "result": {"driver_epoch": 1, "mode_revision": 1}},
+            {"name": "a", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
             {"name": "commit", "error_code": "conflict", "error_reason": "transition_in_progress"},
             {"name": "lease", "result": {"leases": []}}
          ]}}
@@ -426,7 +426,7 @@ fn restart_drops_attachments_and_lapses_their_leases() {
             "step_expectations": [
                 {"name": "leased", "leases": [DLV]},
                 {"name": "bind", "error_code": "conflict", "error_reason": "not_attached"},
-                {"name": "a2", "result": {"driver_epoch": 2, "mode_revision": 1}}
+                {"name": "a2", "result": {"driver_epoch": 2, "attach_epoch": 2, "mode_revision": 1}}
             ],
             "delivery_states": {DLV: {"state": "uncertain", "outcome_unknown": true}}
         }),
@@ -460,11 +460,11 @@ fn attach_epochs_are_stored_per_principal_and_only_rise() {
         ]}),
         json!({
             "step_expectations": [
-                {"name": "a1", "result": {"driver_epoch": 1, "mode_revision": 1}},
-                {"name": "b1", "result": {"driver_epoch": 2, "mode_revision": 1}},
-                {"name": "a2", "result": {"driver_epoch": 3, "mode_revision": 1}},
+                {"name": "a1", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
+                {"name": "b1", "result": {"driver_epoch": 2, "attach_epoch": 2, "mode_revision": 1}},
+                {"name": "a2", "result": {"driver_epoch": 3, "attach_epoch": 3, "mode_revision": 1}},
                 {"name": "a_stale", "error_code": "conflict", "error_reason": "stale_worker"},
-                {"name": "a3", "result": {"driver_epoch": 4, "mode_revision": 1}}
+                {"name": "a3", "result": {"driver_epoch": 4, "attach_epoch": 4, "mode_revision": 1}}
             ],
             "attachments": {SWARM: {
                 DRV_A: {"attach_epoch": 4, "worker_generation": 3, "kinds": ["paseo"]},
@@ -494,9 +494,9 @@ fn attach_epoch_rises_across_a_crash_between_the_write_and_the_reply() {
         ]}),
         json!({
             "step_expectations": [
-                {"name": "a1", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "a1", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
                 {"name": "lost_reply", "error_code": "internal"},
-                {"name": "a3", "result": {"driver_epoch": 3, "mode_revision": 1}}
+                {"name": "a3", "result": {"driver_epoch": 3, "attach_epoch": 3, "mode_revision": 1}}
             ],
             "attachments": {SWARM: {
                 DRV_A: {"attach_epoch": 3, "worker_generation": 1, "kinds": ["paseo"]}
@@ -519,7 +519,7 @@ fn attach_epoch_rises_across_a_crash_between_the_write_and_the_reply() {
             json!({
                 "step_expectations": [
                     {"name": "crash", "error_code": "internal"},
-                    {"name": "a2", "result": {"driver_epoch": 2, "mode_revision": 1}}
+                    {"name": "a2", "result": {"driver_epoch": 2, "attach_epoch": 2, "mode_revision": 1}}
                 ],
                 "attachments": {SWARM: {
                     DRV_A: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]},
@@ -554,7 +554,7 @@ fn a_superseded_attachments_lease_is_refused_after_a_restart() {
         json!({
             "step_expectations": [
                 {"name": "leased", "leases": [DLV]},
-                {"name": "a3", "result": {"driver_epoch": 3, "mode_revision": 1}},
+                {"name": "a3", "result": {"driver_epoch": 3, "attach_epoch": 3, "mode_revision": 1}},
                 {"name": "old_lease_w1", "error_code": "conflict", "error_reason": "epoch_advanced"},
                 {"name": "old_lease_other", "error_code": "conflict", "error_reason": "not_attached"}
             ],
@@ -640,7 +640,7 @@ fn attach_write_faults_leave_no_trace() {
                 "step_expectations": [
                     {"name": "a", "error_code": "internal"},
                     {"name": "bind", "error_code": "conflict", "error_reason": "not_attached"},
-                    {"name": "retry", "result": {"driver_epoch": 1, "mode_revision": 1}}
+                    {"name": "retry", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}}
                 ],
                 "authority": {SWARM: {"driver_epoch": 1, "worker_generation": 1}},
                 "audit_counts": {"driver.attached": 1}

@@ -453,8 +453,8 @@ fn status(name: &str) -> Value {
 
 /// The `codex` pool's occupied count (alice's pool) after the step `name`.
 fn codex_occupied(name: &str, n: u64) -> Value {
-    json!({"name": name, "result_fields": {"providers.1.provider": "codex",
-        "providers.1.occupied": n}})
+    json!({"name": name, "result_fields": {"pools.1.pool": "codex",
+        "pools.1.occupied": n}})
 }
 
 /// Lead #224 B1: a lease records the exact recipient session it was issued for. While

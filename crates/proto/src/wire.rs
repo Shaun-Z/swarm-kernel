@@ -9,8 +9,8 @@ use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::binding::Binding;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{
-    BindingKind, DeliveryId, Epoch, Handle, IdempotencyKey, MemberId, MessageId, NodeId,
-    OperationId, PoolId, ProjectId, RoleId, Seq, SessionId, SwarmId, TeamId, ThreadId,
+    BindingKind, CredentialId, DeliveryId, Epoch, Handle, IdempotencyKey, MemberId, MessageId,
+    NodeId, OperationId, PoolId, ProjectId, RoleId, Seq, SessionId, SwarmId, TeamId, ThreadId,
 };
 use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{
@@ -111,7 +111,7 @@ impl Tag {
     }
 }
 
-/// Delivery states on the wire; `consumed` is not part of 0.1 to 0.3 (SPEC §15.9).
+/// Delivery states on the wire; see SPEC §8 and §15.9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateWire {
@@ -155,6 +155,28 @@ impl From<StateWire> for DeliveryState {
     }
 }
 
+/// How the sender of a message was established (SPEC §15.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderAuthWire {
+    Driver,
+    Session,
+}
+
+/// A mark of a delivery: `true`, or absent.
+pub(crate) fn marked<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("true, or absent"))
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+pub(crate) fn unmarked(mark: &bool) -> bool {
+    !mark
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryView {
@@ -162,6 +184,12 @@ pub struct DeliveryView {
     pub state: StateWire,
     pub outcome_unknown: bool,
     pub expires_at_ms: Uint53,
+    /// It waited or ran under a session that ended (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub stranded: bool,
+    /// The rotation of a leaked driver token took it out of the inbox (SPEC §12.2).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub withdrawn: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +221,14 @@ pub struct MessageRecord {
     pub body: Body,
     pub admitted_at_ms: Uint53,
     pub delivery: DeliveryView,
+    pub sender_auth: SenderAuthWire,
+    /// The sender's credential, for a session.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_id: Option<Str<CredentialId>>,
 }
 
 /// `{}` with no members allowed.
@@ -637,7 +673,7 @@ pub struct PolicyCommitParams {
     pub digest: Digest,
     pub policy: PolicyWire,
     pub operation_id: Str<OperationId>,
-    /// The Apply plan (0.3; required on `kernel` Swarms, refused on `native` ones;
+    /// The Apply plan (required on `kernel` Swarms, refused on `native` ones;
     /// SPEC §14.8).
     #[serde(
         default,
@@ -660,7 +696,7 @@ pub struct PolicyCommitParams {
 }
 
 impl PolicyCommitParams {
-    /// Whether the request carries any 0.3 plan field.
+    /// Whether the request carries any plan field.
     pub fn has_plan_fields(&self) -> bool {
         self.plan.is_some() || self.publication.is_some() || self.workspace.is_some()
     }
@@ -711,8 +747,7 @@ pub struct CreateRegistrationWire {
     pub placement: Option<crate::text::OpaqueRef>,
 }
 
-/// `swarm.create.params` (SPEC §15.5). Served in 0.3 sessions until H1-7 negotiates
-/// 0.4.
+/// `swarm.create.params` (SPEC §15.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmCreateParams {
@@ -755,7 +790,7 @@ pub struct SwarmCreateResult {
 pub struct PolicyCommitResult {
     pub revision: Positive,
     pub policy_digest: Digest,
-    /// 0.3, `kernel` Swarms: the lineage revision after the commit.
+    /// `kernel` Swarms: the lineage revision after the commit.
     #[serde(
         default,
         deserialize_with = "present",
@@ -794,7 +829,7 @@ pub struct SessionBindParams {
     pub member_id: Str<MemberId>,
     pub binding: DriverBinding,
     pub operation_id: Str<OperationId>,
-    /// 0.3, required on `kernel` Swarms: the `dispatching` `create`, `reset` or
+    /// Required on `kernel` Swarms: the `dispatching` `create`, `reset` or
     /// `rebind` intent this bind completes (SPEC §14.3).
     #[serde(
         default,
@@ -885,7 +920,7 @@ pub struct MessageGetParams {
 #[serde(deny_unknown_fields)]
 pub struct MessageGetResult {
     pub message: MessageRecord,
-    /// 0.3 sessions only (SPEC §14.11); absent, never null, in lower sessions.
+    /// What the answer is based on (SPEC §14.11).
     #[serde(
         default,
         deserialize_with = "present",
@@ -944,7 +979,7 @@ pub struct MessageListResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub next_cursor: Option<Cursor>,
-    /// 0.3 sessions only (SPEC §14.11): one per page.
+    /// What the page is based on (SPEC §14.11).
     #[serde(
         default,
         deserialize_with = "present",
@@ -985,6 +1020,8 @@ pub struct Lease {
     pub lease_ttl_ms: Uint53,
     pub message: MessageRecord,
     pub recipient: LeaseRecipient,
+    /// The attachment this lease was given to, which fences it (SPEC §15.4).
+    pub attach_epoch: Uint53,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1085,7 +1122,7 @@ pub struct DeliveryEvidence {
 pub struct DriverReconcileParams {
     pub sessions: Vec<SessionOccupancy>,
     pub deliveries: Vec<DeliveryEvidence>,
-    /// 0.3: evidence per open lifecycle-intent lease (SPEC §14.7).
+    /// Evidence per open lifecycle-intent lease (SPEC §14.7).
     #[serde(
         default,
         deserialize_with = "present",
@@ -1151,6 +1188,12 @@ pub struct MessageStateParams {
     pub delivery_id: Str<DeliveryId>,
     pub state: StateWire,
     pub outcome_unknown: bool,
+    /// It waited or ran under a session that ended (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub stranded: bool,
+    /// The rotation of a leaked driver token took it out of the inbox (SPEC §12.2).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub withdrawn: bool,
 }
 
 // ---------------------------------------------------------------- list limits

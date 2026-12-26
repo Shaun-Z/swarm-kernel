@@ -1,6 +1,6 @@
-//! Protocol 0.3 vectors (`version/` and `authority/` areas, SPEC §14.1, §14.2): one
+//! Protocol 0.4 vectors (`version/` and `authority/` areas, SPEC §14.1, §14.2): one
 //! generic step engine over [`Harness`], with the P3-5 runner extensions 1, 2 and 8:
-//! a 0.3 session and an `authority` fixture per Swarm, named connections (attach,
+//! a session and an `authority` fixture per Swarm, named connections (attach,
 //! close, supersede, reconnect), and the store v6 write points.
 //!
 //! Every `expected` key must be consulted, so a vector the runner cannot fully
@@ -26,7 +26,7 @@
 //! - Per-driver attachments (SPEC §15.4, H1-2): a `kernel` Swarm with a
 //!   `driver_epoch` above 0 gets a stored attachment record for every fixture driver
 //!   principal, with that epoch as `attach_epoch`, the Swarm's `worker_generation`
-//!   and kind `paseo`. A 0.3 fixture with one driver then keeps `attach_epoch` equal to
+//!   and kind `paseo`. A fixture with one driver then keeps `attach_epoch` equal to
 //!   `driver_epoch` through its attaches, and its worker-generation rule unchanged.
 //! - `deliveries[].hard_end_ms` and `held_remaining_ms` (SPEC §14.15): the hold of a
 //!   delivery; with `held_remaining_ms` its `expires_at_utc_ms` must be the hard end.
@@ -99,7 +99,7 @@
 //! `expected`:
 //!
 //! - `step_expectations: [{name, ...}]` with any of `closed`, `error_code`,
-//!   `error_reason` (the 0.3 `data.reason`), `error_data` (the whole `data` object,
+//!   `error_reason` (the `data.reason`), `error_data` (the whole `data` object,
 //!   exact; P3-21), `error_data_absent`, `result` (exact),
 //!   `result_fields` (subset; a dotted key walks into the result and a numeric
 //!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
@@ -107,8 +107,7 @@
 //!   `error` object, field for field), `writes_nothing: true` (the store, audit
 //!   included, is unchanged by the step), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
-//!   successful reply, in order), `event_versions` (the same events with their
-//!   internal routing tag, e.g. `message.state 0.3`; P3-11a), `rows_read_at_most` (the lineage,
+//!   successful reply, in order), `rows_read_at_most` (the lineage,
 //!   proposal, intent and session rows the step's store reads returned; P3-10b3),
 //!   `availability` (as below, right after the step). An expectation that names a
 //!   `tick`, `restart` or other step without a response may hold only `availability`.
@@ -118,8 +117,7 @@
 //!   means none is stored.
 //! - `ownership: {swarm_id: {members: {member: {owner, owner_attached}}, drivers:
 //!   [{driver_id, attached, attach_epoch, worker_generation, binding_kinds}]}}`: the
-//!   0.4 `swarm.status` ownership fields (SPEC §15.4, §15.11) through the server's
-//!   internal accessor, exact (H1-7 puts them on the wire).
+//!   what the operator's `swarm.status` says about ownership (SPEC §14.11), exact.
 //! - `availability: {member: partial record | null}` (SPEC §14.15) with the fields of
 //!   the fixture key, read back from the store; `null` means no record, and a field
 //!   named as null must be absent.
@@ -304,7 +302,7 @@ pub(crate) fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, Strin
 
 /// Applies `fixture.authority` (`{swarm_id: record | {"missing": true} |
 /// {"unreadable": true}}`) and `fixture.transitions` (closed switches).
-/// A harness over `fixture` with its 0.3 `authority` and `transitions` keys seeded,
+/// A harness over `fixture` with its `authority` and `transitions` keys seeded,
 /// as the authority runner builds it: for tests outside this crate that drive a
 /// `kernel` Swarm without the step engine (the `swarm downgrade` CLI tests).
 pub fn authority_harness<S: FixtureStore>(fixture: &Value) -> Result<Harness<S>, String> {
@@ -562,6 +560,7 @@ impl<S: FixtureStore> Runner<S> {
                 Step::Respond { reply, close } => (reply.unwrap_or_default(), Vec::new(), close),
                 Step::Authenticated { reply, .. } => (reply, Vec::new(), false),
             };
+        crate::schema::hold(&caller, payload.as_bytes(), &raw, &events);
         if closed && let Some(name) = step.get("connection").and_then(Value::as_str) {
             self.close(name)?;
         }
@@ -826,8 +825,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
             .collect();
         check("events", &names, want)?;
     }
-    // Each event with its internal routing tag (P3-11a, Lead ruling #1647 R2):
-    // "message.state 0.3", "delivery.available 0.1", "lifecycle.available".
+    // The events of the step in order, by name.
     if let Some(want) = e.get("events").and_then(Value::as_array) {
         let tagged: Vec<Value> = r
             .events
@@ -887,8 +885,7 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
 
 fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     // H1-3: `swarm_count: n`, the Swarms in the store ("nothing created"), and
-    // `origins: {swarm_id: "created" | "registered"}` (SPEC §15.5; internal until
-    // H1-7 puts `origin` on the `swarm.list` wire).
+    // `origins: {swarm_id: "created" | "registered"}` (SPEC §15.5), as stored.
     if let Some(n) = e.get("swarm_count").and_then(Value::as_u64) {
         let got = h.service.store().swarms().map_err(|e| e.to_string())?.len();
         check("swarm_count", u64::try_from(got).ok(), Some(n))?;
@@ -940,34 +937,22 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
             }
         }
     }
+    // Whose session each member has and which drivers there are, as `swarm.status` shows it.
     if let Some(want) = e.get("ownership").and_then(Value::as_object) {
+        let operator = h.by_role("operator")?;
         for (swarm, w) in want {
-            let swarm: SwarmId = parse(swarm)?;
-            let o = h
-                .service
-                .swarm_ownership(&swarm)
-                .map_err(|e| format!("ownership {swarm}: {}", e.code()))?;
-            let members: Map<String, Value> = o
-                .members
-                .iter()
-                .map(|(m, s)| {
-                    (
-                        m.to_string(),
-                        json!({"owner": s.owner.to_string(), "owner_attached": s.owner_attached}),
-                    )
-                })
-                .collect();
-            let drivers: Vec<Value> = o
-                .drivers
-                .iter()
-                .map(|d| {
-                    json!({"driver_id": d.driver_id.to_string(), "attached": d.attached,
-                        "attach_epoch": d.attach_epoch, "worker_generation": d.worker_generation,
-                        "binding_kinds": d.binding_kinds.iter().map(|k| k.as_str())
-                            .collect::<Vec<_>>()})
-                })
-                .collect();
-            let got = json!({"members": members, "drivers": drivers});
+            let r = h.call(&operator, "swarm.status", &json!({"swarm_id": swarm}));
+            let got = r.ok().ok_or(format!("ownership {swarm}: {:?}", r.code()))?;
+            let mut members = Map::new();
+            for m in got["members"].as_array().into_iter().flatten() {
+                if let Some(owner) = m.get("owner") {
+                    members.insert(
+                        text(m, "member_id")?.to_owned(),
+                        json!({"owner": owner, "owner_attached": m.get("owner_attached")}),
+                    );
+                }
+            }
+            let got = json!({"members": members, "drivers": got["drivers"]});
             check(&format!("ownership {swarm}"), Some(&got), Some(w))?;
         }
     }

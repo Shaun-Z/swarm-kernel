@@ -72,7 +72,7 @@ impl<S: Store> Service<S> {
         if next.has_generated_members() {
             return Err(refused(Reason::GeneratedMemberInPolicy));
         }
-        // The plan: `create` entries only, each naming its kind (no 0.3 input).
+        // The plan: `create` entries only, each naming its kind.
         let plan = p.plan.clone().unwrap_or_default();
         let creates_only = plan.iter().all(|e| {
             e.action == PlanAction::Create && e.binding_kind.is_some() && e.is_well_formed()

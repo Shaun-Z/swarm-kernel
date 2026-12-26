@@ -729,7 +729,7 @@ impl<S: FixtureStore> Harness<S> {
     }
 
     fn send_on(&mut self, caller: &Caller, mut conn: Connection, payload: &[u8]) -> Response {
-        match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
+        let response = match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
                 let reply = self.service.handle(caller, method, params);
                 let raw = conn.complete(id, &reply).unwrap_or_default();
@@ -739,7 +739,9 @@ impl<S: FixtureStore> Harness<S> {
                 decode_response(reply.unwrap_or_default(), Vec::new(), close)
             }
             Step::Authenticated { reply, .. } => decode_response(reply, Vec::new(), false),
-        }
+        };
+        crate::schema::hold(caller, payload, &response.raw, &response.events);
+        response
     }
 
     pub fn tick(&mut self) -> Result<Vec<Event>, String> {

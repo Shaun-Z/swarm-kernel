@@ -1,22 +1,22 @@
-//! `capability.check` and `swarm.status` (SPEC §14.11): the 0.3 reads of a
+//! `capability.check` and `swarm.status` (SPEC §14.11): the reads of a
 //! `kernel` Swarm's authorization and state.
 
 use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::binding::SessionOwner;
 
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::authority::AuthorityRecord;
+use swarm_kernel_core::authority::{AuthorityRecord, SwarmOrigin};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, PoolId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
 use swarm_kernel_core::policy::{Grant, MemberOrigin as PolicyOrigin};
 use swarm_kernel_core::traits::{DeliveryRecord, StoreError};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, CapabilityCheckParams, CapabilityCheckResult, CheckedCapability,
-    IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
-    SwarmStatusResult,
+    DriverRow, IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, OwnerWire, PoolStatus,
+    SwarmOriginWire, SwarmStatusParams, SwarmStatusResult,
 };
 use swarm_kernel_proto::availability::MemberAvailability;
 use swarm_kernel_proto::credential::SessionCapabilityCheckParams;
@@ -39,6 +39,14 @@ fn uint(v: u64) -> Result<Uint53, KernelError> {
 fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     let n = map.entry(key).or_default();
     *n = n.saturating_add(1);
+}
+
+/// How the Swarm came to exist, for the wire (SPEC §15.5).
+pub(super) fn origin_wire(record: &AuthorityRecord) -> SwarmOriginWire {
+    match record.origin {
+        SwarmOrigin::Created(_) => SwarmOriginWire::Created,
+        SwarmOrigin::Registered => SwarmOriginWire::Registered,
+    }
 }
 
 /// The audit name of [`DenyReason::NotLive`].
@@ -313,7 +321,7 @@ impl<S: Store> Service<S> {
             .deliveries_open(&swarm, &[DeliveryState::Uncertain])?;
         let open: Vec<&DeliveryRecord> = view.pending.iter().chain(uncertain.iter()).collect();
 
-        // Per member and per pool counts (0.3 wire rows `providers`) over the non-terminal deliveries.
+        // Per member and per pool counts over the non-terminal deliveries.
         let mut inbound: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut held: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut outbound: BTreeMap<MemberId, u64> = BTreeMap::new();
@@ -349,25 +357,25 @@ impl<S: Store> Service<S> {
             .chain(by_pool.keys().cloned())
             .chain(view.occupied.keys().cloned())
             .collect();
-        if names.len() > SwarmStatusParams::MAX_PROVIDERS {
+        if names.len() > SwarmStatusParams::MAX_POOLS {
             // Never truncated silently; unreachable while pools stay a handful.
             self.notes.push(format!(
                 "swarm.status {swarm}: {} pools exceed the {} rows of the schema",
                 names.len(),
-                SwarmStatusParams::MAX_PROVIDERS
+                SwarmStatusParams::MAX_POOLS
             ));
             return Err(KernelError::Internal);
         }
-        let mut providers = Vec::with_capacity(names.len());
+        let mut pools = Vec::with_capacity(names.len());
         for name in names {
             let counts = by_pool.remove(&name).unwrap_or_default();
-            providers.push(ProviderStatus {
+            pools.push(PoolStatus {
                 cap: caps.get(&name).copied(),
                 occupied: uint(view.occupied.get(&name).copied().unwrap_or(0))?,
                 dispatching: uint(counts.dispatching)?,
                 queued: uint(counts.queued)?,
                 uncertain: uint(counts.uncertain)?,
-                provider: Str(name),
+                pool: Str(name),
             });
         }
 
@@ -390,12 +398,23 @@ impl<S: Store> Service<S> {
         intents.dispatching = uint(by_state.get("dispatching").copied().unwrap_or(0))?;
         intents.uncertain = uint(by_state.get("uncertain").copied().unwrap_or(0))?;
 
-        let attached = self
+        let attached: BTreeMap<DriverId, &Attachment> = self
             .attachments
             .current(&swarm, record.driver_epoch)
-            .next()
-            .is_some();
+            .map(|(d, a)| (*d, a))
+            .collect();
+        let mut drivers = Vec::new();
+        for (driver, a) in self.store.attachments(&swarm)? {
+            drivers.push(DriverRow {
+                driver_id: Str(driver),
+                attached: attached.contains_key(&driver),
+                attach_epoch: uint(a.attach_epoch)?,
+                worker_generation: uint(a.worker_generation)?,
+                binding_kinds: a.kinds.into_iter().map(Str).collect(),
+            });
+        }
         let mut result = SwarmStatusResult {
+            origin: origin_wire(&record),
             record: caller.shown(self.decoded(
                 &swarm,
                 "authority",
@@ -403,10 +422,10 @@ impl<S: Store> Service<S> {
             )?),
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
-            providers,
+            pools,
             members: Vec::new(),
             intents,
-            attached,
+            drivers,
             as_of: self.as_of(caller, &record, policy_revision, now)?,
             members_next_cursor: None,
         };
@@ -448,7 +467,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let mut row = self.member_status(&swarm, &members, id, &inbound, &outbound)?;
+            let mut row = self.member_status(&record, &members, id, (&inbound, &outbound))?;
             row.availability = outages.remove(id);
             let size = serde_json::to_vec(&row)
                 .map_err(|_| KernelError::Internal)?
@@ -461,8 +480,8 @@ impl<S: Store> Service<S> {
             used = used.saturating_add(size);
             result.members.push(row);
         }
-        // Unreachable at the smallest configurable frame (16,384 bytes holds the
-        // aggregates of 64 pools and one member); refuse rather than exceed it.
+        // Only with a small frame and close to every limit at once: 64 pools and 16 drivers
+        // with 8 kinds each. Refuse rather than exceed the frame or leave rows out.
         if used > self.config.max_frame {
             self.notes.push(format!(
                 "swarm.status {swarm}: {used} bytes exceed max_frame {}",
@@ -481,12 +500,12 @@ impl<S: Store> Service<S> {
 
     fn member_status(
         &self,
-        swarm: &SwarmId,
+        record: &AuthorityRecord,
         members: &crate::members::Members,
         id: &MemberId,
-        inbound: &BTreeMap<MemberId, u64>,
-        outbound: &BTreeMap<MemberId, u64>,
+        (inbound, outbound): (&BTreeMap<MemberId, u64>, &BTreeMap<MemberId, u64>),
     ) -> Result<MemberStatus, KernelError> {
+        let swarm = &record.swarm;
         let (origin, state, generation) = match members.policy.member(id) {
             Some(m) => (
                 match m.origin {
@@ -518,6 +537,23 @@ impl<S: Store> Service<S> {
                 .filter(|o| o.epoch == s.epoch)
                 .map(|o| o.state)
         });
+        let suspended = session.as_ref().is_some_and(|s| s.suspended.is_some());
+        let (owner, owner_attached) = match &session {
+            None => (None, None),
+            Some(s) => match s.owner {
+                SessionOwner::Operator(o) => (Some(OwnerWire::Operator(Str(o))), None),
+                SessionOwner::Driver(d) => {
+                    // A kind that the attachment does not declare counts as detached
+                    // (SPEC §15.4 "Kinds").
+                    let kind = self.decoded(swarm, "session", session_kind(s))?;
+                    let attached = self
+                        .attachments
+                        .get(swarm, &d)
+                        .is_some_and(|a| a.epoch == record.driver_epoch && a.kinds.contains(&kind));
+                    (Some(OwnerWire::Driver(Str(d))), Some(attached))
+                }
+            },
+        };
         let session = session
             .map(|s| {
                 Ok::<_, KernelError>(SessionRef {
@@ -532,66 +568,14 @@ impl<S: Store> Service<S> {
             state,
             generation,
             session,
+            owner,
+            owner_attached,
+            pull_only: matches!(owner, Some(OwnerWire::Operator(_))),
+            suspended,
             occupancy,
             queued_in: uint(inbound.get(id).copied().unwrap_or(0))?,
             queued_out: uint(outbound.get(id).copied().unwrap_or(0))?,
             availability: None,
-        })
-    }
-
-    /// The 0.4 ownership fields of `swarm.status` (SPEC §15.4 "A detached driver",
-    /// §15.11): per member the current session's `owner` and `owner_attached`, and one
-    /// row per stored attachment record. Computed now and read by tests; H1-7 puts
-    /// them on the wire (Lead #154). A session whose kind the owner's attachment does
-    /// not declare counts as detached (§15.4 "Kinds").
-    pub fn swarm_ownership(&mut self, swarm: &SwarmId) -> Result<Ownership, KernelError> {
-        let record = self.kernel_record(swarm)?;
-        let members = self.members(swarm)?.ok_or_else(not_found)?;
-        let attached: BTreeMap<DriverId, &Attachment> = self
-            .attachments
-            .current(swarm, record.driver_epoch)
-            .map(|(d, a)| (*d, a))
-            .collect();
-        let ids: BTreeSet<&MemberId> = members
-            .policy
-            .members()
-            .map(|m| &m.id)
-            .chain(members.latest.keys())
-            .collect();
-        let mut owners = BTreeMap::new();
-        for (id, s) in self.current_sessions_of(swarm, ids)? {
-            if !members.owns(&s) {
-                continue;
-            }
-            let kind = self.decoded(swarm, "session", session_kind(&s))?;
-            let owner_attached = s
-                .owner
-                .driver()
-                .and_then(|d| attached.get(&d))
-                .is_some_and(|a| a.kinds.contains(&kind));
-            owners.insert(
-                id,
-                OwnerStatus {
-                    owner: s.owner,
-                    owner_attached,
-                },
-            );
-        }
-        let drivers = self
-            .store
-            .attachments(swarm)?
-            .into_iter()
-            .map(|(driver_id, a)| DriverStatus {
-                driver_id,
-                attached: attached.contains_key(&driver_id),
-                attach_epoch: a.attach_epoch,
-                worker_generation: a.worker_generation,
-                binding_kinds: a.kinds,
-            })
-            .collect();
-        Ok(Ownership {
-            members: owners,
-            drivers,
         })
     }
 }
@@ -630,28 +614,4 @@ impl<S: Store> Service<S> {
         }
         Ok(None)
     }
-}
-
-/// See [`Service::swarm_ownership`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ownership {
-    pub members: BTreeMap<MemberId, OwnerStatus>,
-    pub drivers: Vec<DriverStatus>,
-}
-
-/// A member's current session's owner (SPEC §15.4).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnerStatus {
-    pub owner: SessionOwner,
-    pub owner_attached: bool,
-}
-
-/// One `swarm.status` `drivers` row (SPEC §15.11), per stored attachment record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriverStatus {
-    pub driver_id: DriverId,
-    pub attached: bool,
-    pub attach_epoch: u64,
-    pub worker_generation: u64,
-    pub binding_kinds: Vec<BindingKind>,
 }

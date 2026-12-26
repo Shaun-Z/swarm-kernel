@@ -260,7 +260,7 @@ impl Method {
 pub enum EventName {
     DeliveryAvailable,
     MessageState,
-    /// 0.3: `driver.intents` has work (SPEC §14.7).
+    /// `driver.intents` has work (SPEC §14.7).
     LifecycleAvailable,
     /// 0.4: `message.inbox` may have more (SPEC §15.9).
     InboxAvailable,

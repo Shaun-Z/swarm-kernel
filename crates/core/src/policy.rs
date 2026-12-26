@@ -62,7 +62,7 @@ impl fmt::Display for ExtensionCapability {
 
 /// One grant. Core capabilities (SPEC §15.6) are variants; every other capability is
 /// an [`ExtensionCapability`]. `files.*`, `web.*` and `shell` are harness-enforced:
-/// the kernel records them and checks only their presence (§14.11 (d)).
+/// the kernel records them and checks only their presence (§14.11 (b)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Grant {
     TeamMessage {

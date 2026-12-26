@@ -637,6 +637,7 @@ impl<S: Store> Service<S> {
     ) -> Result<SwarmListEntry, KernelError> {
         let policy_revision = self.store.policy(&s.swarm_id)?.map_or(0, |p| p.revision);
         Ok(caller.shown(SwarmListEntry {
+            origin: super::status::origin_wire(r),
             swarm_id: Str(s.swarm_id),
             project_id: Str(s.project_id),
             team_id: Str(s.team_id.clone()),
@@ -838,6 +839,7 @@ impl<S: Store> Service<S> {
         };
         let attach_epoch = attach.attachment.attach_epoch;
         let whole = DriverAttachResult {
+            attach_epoch: uint(attach_epoch)?,
             driver_epoch: uint(attach.swarm.driver_epoch)?,
             mode_revision: Some(uint(record.ext.mode_revision)?),
         };
@@ -856,7 +858,6 @@ impl<S: Store> Service<S> {
             swarm,
             expected_driver_epoch: record.driver_epoch,
             expected_worker_generation: record.worker_generation,
-            expected_mode_revision: record.ext.mode_revision,
             driver_epoch: attach.swarm.driver_epoch,
             worker_generation: attach.swarm.worker_generation,
             driver,

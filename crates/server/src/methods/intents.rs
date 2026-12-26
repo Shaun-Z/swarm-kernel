@@ -249,6 +249,19 @@ impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
     }
 }
 
+/// Whether `caller` gets the `replay_key` of `i` in `intent.list`: an operator, and the
+/// driver that has or last had the lease. For anybody else it would name a native object
+/// that is not theirs (SPEC §14.7).
+fn may_know_key(caller: &Caller, i: &Intent) -> bool {
+    match caller.driver_id() {
+        None => true,
+        Some(d) => {
+            i.lease.as_ref().is_some_and(|l| l.principal == d)
+                || i.pin.as_ref().is_some_and(|p| p.principal == d)
+        }
+    }
+}
+
 impl<S: Store> Service<S> {
     // ------------------------------------------------------------ commit
 
@@ -1229,7 +1242,10 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = self.intent_shown(caller, row, &mut known)?;
+            let mut wire = self.intent_shown(caller, row, &mut known)?;
+            if !may_know_key(caller, row) {
+                wire.replay_key = None;
+            }
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;

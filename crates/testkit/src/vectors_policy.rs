@@ -101,7 +101,7 @@ fn expect(name: &str, what: &str, got: bool, want: bool) -> R {
 /// ceiling?, capability, scope?, expected_allowed}` over the fixture's policy. A
 /// configured member gets `member_grants` through a Role of its own; a generated one
 /// is a lineage member under `parent_member_id`. `team.message` with a scope is the
-/// `message.send` decision (as `capability.check` rule (c) asks it); anything else
+/// `message.send` decision (as `capability.check` asks it); anything else
 /// is the generic presence rule.
 fn authorize_cases(v: &Vector) -> R {
     let base = field(field(&v.input, "fixture")?, "policy")?;
@@ -250,7 +250,7 @@ fn step_cases<S: FixtureStore>(v: &Vector) -> R {
 /// Cases `{allowed_pools, child_pool (null: omitted), expected_allowed,
 /// expected_reason?}` over [`SpawnPolicy::reasons`] with spawning on and nothing
 /// else outside the policy (SPEC §15.6, R2 item 8). `expected_reason` names the core
-/// reason: `pool` is [`SpawnReason::Pool`], whose 0.3 wire token is `provider`.
+/// reason: `pool` is [`SpawnReason::Pool`], on the wire `pool` too.
 fn spawn_pool_cases(v: &Vector) -> R {
     let cases = field(&v.input, "cases")?
         .as_array()

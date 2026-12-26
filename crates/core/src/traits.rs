@@ -951,14 +951,13 @@ pub trait ControlStore {
 }
 
 /// An accepted `driver.attach` (SPEC §14.2): a compare-and-set on the authority
-/// record's `driver_epoch`, `worker_generation` and `mode_revision`, written with its
-/// audit event and operation record.
+/// record's `driver_epoch` and `worker_generation` in a Swarm of the kernel, written with
+/// its audit event and operation record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachWrite {
     pub swarm: SwarmId,
     pub expected_driver_epoch: u64,
     pub expected_worker_generation: u64,
-    pub expected_mode_revision: u64,
     pub driver_epoch: u64,
     pub worker_generation: u64,
     /// The attaching principal and its new attachment record (SPEC §15.4), a

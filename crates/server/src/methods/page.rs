@@ -108,6 +108,7 @@ mod tests {
 
         let max = Uint53::try_from(swarm_kernel_core::ids::MAX_SAFE_INTEGER).unwrap();
         let as_of = AsOf {
+            attach_epoch: Some(max),
             mode_revision: Some(max),
             policy_revision: max,
             lineage_revision: max,
@@ -130,7 +131,7 @@ mod tests {
         let with_as_of = RESPONSE_OVERHEAD.saturating_add(super::super::messages::AS_OF_RESERVE);
         for (name, around, reserve) in [
             (
-                "message.list 0.3",
+                "message.list with as_of",
                 encoded_len(&messages(Some(as_of))),
                 with_as_of,
             ),
@@ -184,7 +185,7 @@ mod tests {
                 "delivery_state": "dispatching", "expires_at_ms": max}],
             "next_cursor": "A".repeat(43),
             "as_of": {"mode_revision": max, "policy_revision": max, "lineage_revision": max,
-                "placement_revision": max, "driver_epoch": max, "read_at_ms": max}}))
+                "placement_revision": max, "driver_epoch": max, "attach_epoch": max, "read_at_ms": max}}))
         .unwrap();
         // Counted with the shortest record in it, which is more than the text around it.
         let whole = encoded_len(&result).unwrap();
@@ -288,7 +289,7 @@ mod tests {
         let reasons: Vec<&str> = SpawnReason::ALL.iter().map(|r| r.as_str()).collect();
 
         let swarm = json!({"swarm_id": id("swarm_"), "project_id": id("proj_"),
-            "team_id": name, "registration": {"project_ref": opaque, "workspace_ref": opaque,
+            "team_id": name, "origin": "registered", "registration": {"project_ref": opaque, "workspace_ref": opaque,
                 "team_title": title},
             "registration_revision": max, "registered_at_ms": max, "authority": "native",
             "native_mode": "shadow", "mode_revision": max, "policy_revision": max,
@@ -304,11 +305,12 @@ mod tests {
             "kind": longest(IntentKind::ALL, IntentKind::as_str), "member_id": name,
             "generation": max, "origin": longest(IntentOrigin::ALL, IntentOrigin::as_str),
             "expected_session": {"session_id": id("sess_"), "epoch": max},
-            "binding": {"kind": "paseo", "handle": key}, "launch_digest": digest,
+            "binding": {"kind": "k".repeat(64), "handle": key}, "launch_digest": digest,
             "prompt_digest": digest, "placement": digest, "paseo_placement": place, "project_ref": opaque,
             "publication_digest": digest, "depends_on": [id("int_"), id("int_")],
             "replay_key": key, "state": longest(IntentState::ALL, IntentState::as_str),
-            "lease_epoch": max, "outcome_unknown": false, "issued_at_ms": max,
+            "lease_epoch": max, "attach_epoch": max, "binding_kind": "k".repeat(64),
+            "outcome_unknown": false, "issued_at_ms": max,
             "expires_at_ms": max, "settled_at_ms": max,
             "reason": longest(SettlementReason::ALL, SettlementReason::as_str)});
         // The typed form: a misspelt field or a value over its limit would not decode.

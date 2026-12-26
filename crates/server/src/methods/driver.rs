@@ -420,7 +420,12 @@ impl<S: Store> Service<S> {
             "session",
             serde_json::from_slice(&session.binding),
         )?;
+        // Only an attached driver is given work (SPEC §14.8).
+        let attach_epoch = self
+            .attach_epoch_of(caller, &session.swarm)
+            .ok_or(KernelError::Internal)?;
         let lease = Lease {
+            attach_epoch: super::lifecycle::uint(attach_epoch)?,
             delivery_id: Str(delivery.delivery_id),
             lease_epoch: wire_epoch,
             lease_ttl_ms: Uint53::try_from(self.config.lease_ttl_ms)
@@ -1173,7 +1178,7 @@ impl<S: Store> Service<S> {
         if !writes.is_empty() || !closed.is_empty() {
             self.commit_transitions(&writes, closed, None)?;
         }
-        // 0.3: intent evidence, one lifecycle transaction per `kernel` Swarm.
+        // Intent evidence, one lifecycle transaction per `kernel` Swarm.
         if let Some(intents) = &p.intents
             && let Err(e) = self.reconcile_intents(caller, intents)
         {

@@ -879,9 +879,9 @@ mod tests {
         let marks: Vec<(String, bool)> = events
             .iter()
             .filter_map(|e| match e {
-                Event::MessageState {
-                    params, stranded, ..
-                } => Some((params.delivery_id.to_string(), *stranded)),
+                Event::MessageState { params, .. } => {
+                    Some((params.delivery_id.to_string(), params.stranded))
+                }
                 _ => None,
             })
             .collect();

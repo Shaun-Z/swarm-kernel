@@ -613,6 +613,12 @@ mod tests {
             assert_eq!((done.total.sessions_suspended, done.for_sessions), (2, 1));
             assert!(w.seen("kid").is_some() && w.seen("lead").is_some());
             assert!(w.seen("own").is_none() && w.seen("bob").is_none());
+            // `swarm.status` says it, and only of these.
+            let status = w.done("operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            let members = status["members"].as_array().expect("members");
+            let suspended = members.iter().filter(|m| m["suspended"] == true);
+            let suspended: Vec<_> = suspended.map(|m| m["member_id"].clone()).collect();
+            assert_eq!(suspended, ["kid", "lead"]);
             // lead back in force frees nothing of it.
             w.accept("lead");
             let p = |from: &str| {

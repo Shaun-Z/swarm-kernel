@@ -1099,10 +1099,14 @@ mod tests {
     fn handback_intents_beyond_their_cap_are_refused() {
         let (mut f, b) = seeded_at_the_intents_cap(true);
         let stop = stop_all_grant(&mut f);
+        // In two calls, because one answer names at most 1,280 intents.
+        let first = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "g000",
+            "operation_id": "op-remove"});
         run(
             json!({"fixture": f, "steps": [
                 attach(),
                 step("b", "operator", "paseo.swarm.mode.begin", b),
+                step("first", "operator", "member.terminate", first),
                 step("stop", "operator", "member.terminate", stop),
                 tick_past_deadline(),
                 commit("c", "op-c"),

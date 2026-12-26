@@ -1,4 +1,4 @@
-//! Wire types of the authority methods of protocol 0.3 (SPEC §14.2,
+//! Wire types of the authority methods (SPEC §14.2,
 //! `schema/authority.json`): `paseo.swarm.mode.get`, `swarm.list`, `operation.lookup` and
 //! `driver.attach`, plus the `registration` refs of `paseo.swarm.register`.
 
@@ -12,6 +12,7 @@ use swarm_kernel_core::ids::{BindingKind, MemberId, OperationId, ProjectId, Swar
 use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, TextError, Uint53, present};
 use crate::wire::SessionRef;
+use crate::wire::{marked, unmarked};
 
 /// The stored record does not fit the wire schema: refuse as corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -127,6 +128,7 @@ impl crate::wire::Limits for SwarmListParams {
 #[serde(deny_unknown_fields)]
 pub struct SwarmListEntry {
     pub swarm_id: Str<SwarmId>,
+    pub origin: SwarmOriginWire,
     pub project_id: Str<ProjectId>,
     pub team_id: Str<TeamId>,
     #[serde(
@@ -302,6 +304,8 @@ pub struct SessionEndResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriverAttachResult {
+    /// Fences this driver's leases (SPEC §15.4).
+    pub attach_epoch: Uint53,
     pub driver_epoch: Uint53,
     /// Only with the `ext.paseo` echo (SPEC §15.12), as every optional field above that a
     /// switch, a registration or a placement gives.
@@ -451,14 +455,14 @@ pub struct SwarmStatusParams {
 impl SwarmStatusParams {
     /// Members per page (`authority.json` `members.maxItems`).
     pub const MEMBERS_PER_PAGE: usize = 512;
-    /// Provider rows (`authority.json` `providers.maxItems`).
-    pub const MAX_PROVIDERS: usize = 64;
+    /// Pool rows (`authority.json` `pools.maxItems`).
+    pub const MAX_POOLS: usize = 64;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderStatus {
-    pub provider: Str<swarm_kernel_core::ids::PoolId>,
+pub struct PoolStatus {
+    pub pool: Str<swarm_kernel_core::ids::PoolId>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -469,6 +473,33 @@ pub struct ProviderStatus {
     pub dispatching: Uint53,
     pub queued: Uint53,
     pub uncertain: Uint53,
+}
+
+/// The owner of a session (SPEC §15.4), told apart by the prefix of the ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OwnerWire {
+    Driver(Str<swarm_kernel_core::ids::DriverId>),
+    Operator(Str<swarm_kernel_core::ids::OperatorId>),
+}
+
+/// A driver that has attached to the Swarm (SPEC §15.4), now or before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverRow {
+    pub driver_id: Str<swarm_kernel_core::ids::DriverId>,
+    pub attached: bool,
+    pub attach_epoch: Uint53,
+    pub worker_generation: Uint53,
+    pub binding_kinds: Vec<Str<swarm_kernel_core::ids::BindingKind>>,
+}
+
+/// How a Swarm came to exist (SPEC §15.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmOriginWire {
+    Created,
+    Registered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +536,26 @@ pub struct MemberStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub session: Option<SessionRef>,
+    /// The principal of the session: a driver, or the operator of a pull-only session.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owner: Option<OwnerWire>,
+    /// Whether the owner is attached and declares the kind of the session. Not for a
+    /// pull-only session, which has no driver.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owner_attached: Option<bool>,
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub pull_only: bool,
+    /// The rotation of a leaked driver token suspended the session (SPEC §12.2).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub suspended: bool,
     #[serde(
         default,
         deserialize_with = "present",
@@ -533,13 +584,14 @@ pub struct IntentCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmStatusResult {
+    pub origin: SwarmOriginWire,
     pub record: AuthorityRecordWire,
     pub policy_revision: Uint53,
     pub lineage_revision: Uint53,
-    pub providers: Vec<ProviderStatus>,
+    pub pools: Vec<PoolStatus>,
     pub members: Vec<MemberStatus>,
     pub intents: IntentCounts,
-    pub attached: bool,
+    pub drivers: Vec<DriverRow>,
     pub as_of: crate::lifecycle::AsOf,
     #[serde(
         default,

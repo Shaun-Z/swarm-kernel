@@ -26,8 +26,8 @@ use super::availability::recipient_availability;
 /// an inbox (its fields beside the record, the sender's credential and `as_of`).
 pub(super) const LEASE_WRAPPER: usize = 2_048;
 
-/// Bytes reserved for `"as_of":{…}` in a `message.list` page: six uint53
-/// fields with their names encode in under 260 bytes.
+/// Bytes reserved for `"as_of":{…}` in a `message.list` page: seven uint53
+/// fields with their names encode in under 300 bytes.
 pub(super) const AS_OF_RESERVE: usize = 320;
 
 /// How many messages `message.list` reads at once at most, when its filters leave out many.
@@ -361,7 +361,7 @@ impl<S: Store> Service<S> {
         sender: &MemberId,
     ) -> Result<bool, KernelError> {
         use swarm_kernel_proto::text::Uint53;
-        use swarm_kernel_proto::wire::{DeliveryView, MessageRecord, StateWire};
+        use swarm_kernel_proto::wire::{DeliveryView, MessageRecord, SenderAuthWire, StateWire};
         const MAX: u64 = 9_007_199_254_740_991;
         let id = MessageIdWire {
             swarm_id: p.swarm_id,
@@ -386,7 +386,13 @@ impl<S: Store> Service<S> {
                 state: StateWire::Dispatching,
                 outcome_unknown: false,
                 expires_at_ms: longest,
+                stranded: true,
+                withdrawn: true,
             },
+            sender_auth: SenderAuthWire::Session,
+            credential_id: Some(Str(swarm_kernel_core::ids::CredentialId::from_u128(
+                u128::MAX,
+            ))),
         };
         let size = serde_json::to_vec(&record)
             .map_err(|_| KernelError::Internal)?

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:envelope",
-  "title": "Swarm Kernel Protocol 0.1 — frame payload envelope (SPEC §4)",
+  "$id": "urn:swarm-kernel:0.4:envelope",
+  "title": "Swarm Kernel Protocol 0.4 — frame payload envelope (SPEC §4)",
   "description": "Every frame payload is exactly one of these shapes. `params`/`result` are validated afterwards against the method's own schema (handshake, policy, session, message, driver, delivery, events).",
   "oneOf": [
     {
@@ -19,7 +19,7 @@
   ],
   "$defs": {
     "request_id": {
-      "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+      "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
     },
     "method": {
       "enum": [
@@ -87,7 +87,7 @@
           "$ref": "#/$defs/request_id"
         },
         "error": {
-          "$ref": "urn:swarm-kernel:0.1:error"
+          "$ref": "urn:swarm-kernel:0.4:error"
         }
       },
       "required": [

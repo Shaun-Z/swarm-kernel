@@ -571,9 +571,8 @@ mod tests {
                         swarm,
                         driver,
                         params,
-                        stranded,
                     } => json!({"event": "message.state", "params": params,
-                        "to": format!("{swarm} {driver:?} {stranded}")}),
+                        "to": format!("{swarm} {driver:?}")}),
                     other => json!(format!("{other:?}")),
                 })
                 .collect();
@@ -1429,7 +1428,13 @@ mod tests {
                     let listed = listed.clone().find(|m| &m["message_id"] == id).unwrap();
                     let p = json!({"message_id": id});
                     let one = w.done("operator", "message.get", &p);
-                    [listed, &one["message"]].map(|m| m["delivery"]["state"].clone())
+                    // The one that was leased waits for a session that has ended.
+                    let stranded = json!(switched && id == &leased);
+                    [listed, &one["message"]].map(|m| {
+                        let d = &m["delivery"];
+                        assert_eq!(d["stranded"] == true, stranded, "{way}: {d}");
+                        d["state"].clone()
+                    })
                 });
                 for (n, [listed, one]) in got.iter().enumerate() {
                     assert_eq!([listed, one], [want[0][n], want[1][n]], "{way} {n}");
@@ -1439,6 +1444,11 @@ mod tests {
                     _ => None,
                 });
                 let told: BTreeSet<String> = told.map(|s| s.to_string()).collect();
+                let stranded = w
+                    .heard
+                    .iter()
+                    .any(|e| matches!(e, Event::MessageState { params, .. } if params.stranded));
+                assert_eq!(stranded, switched, "{way}");
                 let ends = ["\"expired\"", "\"uncertain\""].map(str::to_owned);
                 assert_eq!(told == BTreeSet::from(ends), switched, "{way} {told:?}");
                 // `swarm.status` counts the open ones, and says what is known of a member.
@@ -1474,6 +1484,9 @@ mod tests {
             "member.proposals",
         ] {
             used(set, "state", place);
+        }
+        for place in ["message.list", "message.get", "message.state"] {
+            used(set, "stranded", place);
         }
     }
 
@@ -1738,6 +1751,9 @@ mod tests {
                 let status = w.done("operator", "swarm.status", &json!({"swarm_id": ON}));
                 let mut all = status["members"].as_array().unwrap().iter();
                 let of = all.find(|m| m["member_id"] == member).unwrap();
+                let id = if owner == "driver2" { DRV2 } else { DRV };
+                assert_eq!(of["owner"], id, "{at}: {of}");
+                used(set, "owner", "swarm.status");
                 assert_eq!(
                     of.get("occupancy").is_none(),
                     owner == "driver2",

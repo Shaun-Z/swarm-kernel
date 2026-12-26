@@ -8,6 +8,7 @@ pub mod backend;
 pub mod fakes;
 pub mod harness;
 pub mod parts;
+pub mod schema;
 pub mod sim;
 pub mod store;
 pub mod vectors;

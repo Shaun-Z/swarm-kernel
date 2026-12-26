@@ -210,11 +210,13 @@ mod tests {
     #[test]
     fn an_attach_is_read_strictly() {
         let result = |name: &str| {
-            let r = json!({"driver_epoch": 2, name: 3});
+            let r = json!({"driver_epoch": 2, "attach_epoch": 2, name: 3});
             r.as_object().cloned().unwrap()
         };
         let whole = result("mode_revision");
-        let bare = json!({"driver_epoch": 2}).as_object().cloned();
+        let bare = json!({"driver_epoch": 2, "attach_epoch": 2})
+            .as_object()
+            .cloned();
         let shown =
             |r: &Map<String, Value>, echo| shown_of_stored(Method::DriverAttach, r.clone(), echo);
         assert_eq!(shown(&whole, true), Ok(Some(whole.clone())));

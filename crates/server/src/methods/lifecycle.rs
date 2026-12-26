@@ -234,9 +234,16 @@ pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
             .transpose()?,
         publication_digest: i.ext.publication_digest.map(|d| Digest::sha256(&d)),
         depends_on: i.depends_on.iter().map(|d| Str(*d)).collect(),
-        replay_key: Str(i.replay_key.clone()),
+        replay_key: Some(Str(i.replay_key.clone())),
         state: Str(i.state),
         lease_epoch: stored_uint(i.lease_epoch)?,
+        attach_epoch: i
+            .lease
+            .as_ref()
+            .filter(|_| i.state == IntentState::Dispatching)
+            .map(|l| stored_uint(l.attach_epoch))
+            .transpose()?,
+        binding_kind: Str(i.binding_kind.clone()),
         outcome_unknown: i.outcome_unknown,
         issued_at_ms: stored_uint(i.issued_at.0)?,
         expires_at_ms: stored_uint(i.expires_at.0)?,
@@ -1739,6 +1746,10 @@ impl<S: Store> Service<S> {
             lineage_revision: uint(record.lineage_revision)?,
             placement_revision: uint(record.placement_revision)?,
             driver_epoch: uint(record.driver_epoch)?,
+            attach_epoch: self
+                .attach_epoch_of(caller, &record.swarm)
+                .map(uint)
+                .transpose()?,
             read_at_ms: uint(now.0)?,
         }))
     }
@@ -2114,7 +2125,7 @@ impl<S: Store> Service<S> {
         Ok(())
     }
 
-    // ------------------------------------------------------------ session.bind (0.3)
+    // ------------------------------------------------------------ session.bind
 
     /// `session.bind` on a `kernel` Swarm (SPEC §14.3): completes the named
     /// `dispatching` `create`, `reset` or `rebind` intent leased at the current

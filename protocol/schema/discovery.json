@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:discovery",
+  "$id": "urn:swarm-kernel:0.4:discovery",
   "title": "Swarm Kernel discovery file, format 1 (SPEC §11)",
   "description": "Node-local file at <kernel home>/discovery.json; owner-only; at most 4096 bytes.",
   "type": "object",
@@ -11,7 +11,7 @@
     "versions": {
       "type": "array",
       "items": {
-        "$ref": "urn:swarm-kernel:0.1:common#/$defs/version"
+        "$ref": "urn:swarm-kernel:0.4:common#/$defs/version"
       },
       "minItems": 1,
       "maxItems": 16,
@@ -60,7 +60,7 @@
       ]
     },
     "kernel_instance_id": {
-      "$ref": "urn:swarm-kernel:0.1:common#/$defs/kernel_instance_id"
+      "$ref": "urn:swarm-kernel:0.4:common#/$defs/kernel_instance_id"
     },
     "pid": {
       "type": "integer",
@@ -68,7 +68,7 @@
       "maximum": 4294967295
     },
     "discovery_secret": {
-      "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+      "$ref": "urn:swarm-kernel:0.4:common#/$defs/base64url32"
     }
   },
   "required": [

@@ -329,7 +329,7 @@ pub enum KernelError {
     CorruptStore(Recorded),
     #[error("internal error")]
     Internal,
-    /// A refusal under a rule of protocol 0.3 with its closed reason (SPEC §14.13):
+    /// A refusal under a rule of SPEC §14 or §15 with its closed reason (SPEC §14.13):
     /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`].
     #[error("{}", refusal_message(*.0))]
     Refused(Reason),

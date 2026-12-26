@@ -11,7 +11,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::inbox::{
     AckResult, Acknowledged, InboxItem, InboxState, MessageAckParams, MessageAckResult,
-    MessageInboxParams, MessageInboxResult, MessageRecordV04,
+    MessageInboxParams, MessageInboxResult,
 };
 use swarm_kernel_proto::wire::MessageIdWire;
 
@@ -20,7 +20,7 @@ use super::credential::OwnCredential;
 use super::driver::{SenderCheck, sender_allowed};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
-use crate::content::{SenderAuth, record};
+use crate::content::record;
 use crate::cursor;
 use crate::damage::Unreadable;
 use crate::members::Members;
@@ -92,7 +92,7 @@ impl OwnCredential {
 
 /// The stored message as `message.inbox` lists it.
 fn inbox_item(m: &StoredMessage) -> Result<InboxItem, Unreadable> {
-    let (message, content) = record(m)?;
+    let (message, _) = record(m)?;
     let delivery_state = match m.delivery.status.state {
         DeliveryState::Queued => InboxState::Queued,
         DeliveryState::Dispatching => InboxState::Dispatching,
@@ -100,13 +100,9 @@ fn inbox_item(m: &StoredMessage) -> Result<InboxItem, Unreadable> {
         DeliveryState::Uncertain => InboxState::Uncertain,
         _ => return Err(Unreadable),
     };
-    let credential = match content.sender_auth()? {
-        SenderAuth::Driver(_) => None,
-        SenderAuth::Session(id) => Some(id),
-    };
     Ok(InboxItem {
         expires_at_ms: message.delivery.expires_at_ms,
-        message: MessageRecordV04::new(message, credential, m.delivery.domain.stranded),
+        message,
         delivery_state,
     })
 }

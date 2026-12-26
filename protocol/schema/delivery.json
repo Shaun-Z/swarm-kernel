@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:delivery",
-  "title": "Swarm Kernel Protocol 0.1 — operator resolution of uncertain deliveries (SPEC §8)",
+  "$id": "urn:swarm-kernel:0.4:delivery",
+  "title": "Swarm Kernel Protocol 0.4 — operator resolution of uncertain deliveries (SPEC §8)",
   "$defs": {
     "delivery.resolve.params": {
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "delivery_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
         },
         "action": {
           "enum": [
@@ -23,7 +23,7 @@
           "type": "boolean"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [

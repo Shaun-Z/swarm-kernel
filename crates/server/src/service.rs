@@ -1280,7 +1280,6 @@ impl<S: Store> Service<S> {
                 SenderAuth::Session(_) => None,
             },
             params: state_params(delivery.message_id, delivery)?,
-            stranded: delivery.domain.stranded,
         })
     }
 

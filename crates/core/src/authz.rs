@@ -1099,7 +1099,7 @@ pub(crate) mod tests {
             term("tkid", "quiet"),
             Decision::Deny(DenyReason::NotGranted)
         );
-        // The 0.3 ancestor rule still applies.
+        // The ancestor rule still applies.
         assert!(term("spawner", "grandchild").is_allowed());
         assert_eq!(term("dev", "child"), Decision::Deny(DenyReason::NotGranted));
         // A dead boss terminates nothing.

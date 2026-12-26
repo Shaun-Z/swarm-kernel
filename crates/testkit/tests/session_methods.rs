@@ -256,9 +256,8 @@ mod tests {
         );
         let m = admitted(&got)["message"].clone();
         assert_eq!(m["from_member_id"], json!("alice"));
-        // The 0.3 record shape is unchanged until H1-7.
-        assert_eq!(m.get("sender_auth"), None);
-        assert_eq!(m.get("credential_id"), None);
+        assert_eq!(m["sender_auth"], json!("session"));
+        assert_eq!(m["credential_id"], json!(cred));
         // A repeat of the key is the same message; the driver path stores `driver`.
         let again = act(&mut h, &alice, "message.send", &send("bob", "k"));
         assert_eq!(admitted(&again)["duplicate"], json!(true));

@@ -131,9 +131,9 @@ fn two_drivers_attach_side_by_side_and_lease_only_their_own_sessions() {
         ]}),
         json!({
             "step_expectations": [
-                {"name": "a1", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "a1", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
                 {"name": "lease_a", "leases": [D_TO_ALICE]},
-                {"name": "b1", "result": {"driver_epoch": 2, "mode_revision": 1}},
+                {"name": "b1", "result": {"driver_epoch": 2, "attach_epoch": 2, "mode_revision": 1}},
                 {"name": "lease_b", "leases": [D_TO_BOB]},
                 {"name": "report_a", "result_fields": {"state": "handed_off"}},
                 {"name": "report_cross", "error_code": "not_found"},
@@ -212,7 +212,7 @@ fn sessions_of_an_undeclared_kind_wait_for_their_owner() {
         ]}),
         json!({
             "step_expectations": [
-                {"name": "b1", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "b1", "result": {"driver_epoch": 1, "attach_epoch": 1, "mode_revision": 1}},
                 {"name": "nothing", "result": {"leases": []}},
                 {"name": "hidden", "error_code": "not_found"},
                 {"name": "leased", "leases": [D_TO_BOB]},
@@ -583,8 +583,7 @@ fn driver_row(id: &str, attached: bool, epoch: u64, kinds: Value) -> Value {
         "worker_generation": 1, "binding_kinds": kinds})
 }
 
-/// The 0.4 `swarm.status` ownership fields (SPEC §15.4 "A detached driver", §15.11),
-/// through the internal accessor until H1-7 puts them on the wire (Lead #154): each
+/// What `swarm.status` says about ownership (SPEC §15.4 "A detached driver", §14.11): each
 /// member's owner, whether that owner is attached and declares the session's kind,
 /// and one row per stored attachment record, which stays after its connection closes.
 #[test]

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:error",
-  "title": "Swarm Kernel Protocol 0.1 — error object (SPEC §6)",
-  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it.",
+  "$id": "urn:swarm-kernel:0.4:error",
+  "title": "Swarm Kernel Protocol 0.4 — error object (SPEC §6)",
+  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it. `forbidden`, `conflict` and `invalid_params` may carry a reason (SPEC §15.11).",
   "type": "object",
   "properties": {
     "code": {
@@ -80,9 +80,60 @@
       "if": {
         "properties": {
           "code": {
+            "const": "forbidden"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/forbidden_data"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "code": {
+            "const": "conflict"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/conflict_data"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "code": {
+            "const": "invalid_params"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/invalid_params_data"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "code": {
             "enum": [
               "unsupported_version",
-              "busy"
+              "busy",
+              "forbidden",
+              "conflict",
+              "invalid_params"
             ]
           }
         }
@@ -97,155 +148,7 @@
     }
   ],
   "$defs": {
-    "reason_v0_4_added": {
-      "x-since": "0.4",
-      "description": "Reasons added in 0.4 (SPEC §15.11). error_v0_4 = error_v0_3 with not_kernel_primary renamed not_kernel_authority, plus these.",
-      "enum": [
-        "ceiling_exceeds",
-        "binding_kind_undeclared",
-        "not_kernel_authority",
-        "not_extension_swarm",
-        "swarm_exists",
-        "open_deliveries",
-        "binding_in_use",
-        "credential_limit",
-        "kind_change_gated",
-        "owner_changed"
-      ]
-    },
-    "error_v0_3": {
-      "x-since": "0.3",
-      "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below, and spawn_refused also its reasons; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
-      "type": "object",
-      "properties": {
-        "code": {
-          "$ref": "#/properties/code"
-        },
-        "message": {
-          "$ref": "#/properties/message"
-        },
-        "data": {
-          "type": "object"
-        }
-      },
-      "required": [
-        "code",
-        "message"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "const": "unsupported_version"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "data": {
-                "$ref": "#/$defs/unsupported_version_data"
-              }
-            },
-            "required": [
-              "data"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "const": "busy"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "data": {
-                "$ref": "#/$defs/busy_data"
-              }
-            },
-            "required": [
-              "data"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "const": "forbidden"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "data": {
-                "$ref": "#/$defs/forbidden_data"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "const": "conflict"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "data": {
-                "$ref": "#/$defs/conflict_data"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "const": "invalid_params"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "data": {
-                "$ref": "#/$defs/invalid_params_data"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "code": {
-                "enum": [
-                  "unsupported_version",
-                  "busy",
-                  "forbidden",
-                  "conflict",
-                  "invalid_params"
-                ]
-              }
-            }
-          },
-          "else": {
-            "not": {
-              "required": [
-                "data"
-              ]
-            }
-          }
-        }
-      ]
-    },
     "forbidden_data": {
-      "x-since": "0.3",
       "oneOf": [
         {
           "type": "object",
@@ -258,7 +161,9 @@
                 "delegation_exceeds",
                 "invalid_chain",
                 "not_ancestor",
-                "configured_target"
+                "configured_target",
+                "binding_kind_undeclared",
+                "ceiling_exceeds"
               ]
             }
           },
@@ -273,7 +178,6 @@
       ]
     },
     "spawn_refused_data": {
-      "x-since": "0.3",
       "description": "member.spawn outside spawn_policy with out_of_policy refuse (SPEC §14.6). `reasons` holds every reason, in the order of the enum. `next_available_at_ms` is present only with the reason rate and max_spawns above 0.",
       "type": "object",
       "properties": {
@@ -296,7 +200,7 @@
           "uniqueItems": true
         },
         "next_available_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         }
       },
       "required": [
@@ -306,51 +210,95 @@
       "additionalProperties": false
     },
     "conflict_data": {
-      "x-since": "0.3",
-      "type": "object",
-      "properties": {
-        "reason": {
-          "enum": [
-            "not_kernel_primary",
-            "not_native",
-            "transition_in_progress",
-            "transition_closed",
-            "already_in_mode",
-            "revision_mismatch",
-            "not_attached",
-            "attachment_revoked",
-            "stale_worker",
-            "epoch_advanced",
-            "launch_unknown",
-            "already_consumed",
-            "member_exists",
-            "member_busy",
-            "proposal_exists",
-            "proposal_closed",
-            "digest_differs",
-            "import_mismatch",
-            "parentless_member",
-            "settlement_incomplete",
-            "drain_pending",
-            "intent_required",
-            "intent_stale",
-            "intent_closed",
-            "bind_required",
-            "replay_key_in_use",
-            "operation_conflict",
-            "depth_exceeded",
-            "accept_duplicate_required",
-            "operator_live"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "enum": [
+                "not_kernel_authority",
+                "not_native",
+                "transition_in_progress",
+                "transition_closed",
+                "already_in_mode",
+                "revision_mismatch",
+                "not_attached",
+                "attachment_revoked",
+                "stale_worker",
+                "epoch_advanced",
+                "launch_unknown",
+                "already_consumed",
+                "member_exists",
+                "member_busy",
+                "proposal_exists",
+                "proposal_closed",
+                "digest_differs",
+                "import_mismatch",
+                "parentless_member",
+                "settlement_incomplete",
+                "drain_pending",
+                "intent_required",
+                "intent_stale",
+                "intent_closed",
+                "bind_required",
+                "replay_key_in_use",
+                "operation_conflict",
+                "depth_exceeded",
+                "accept_duplicate_required",
+                "operator_live",
+                "binding_in_use",
+                "kind_change_gated",
+                "owner_changed",
+                "not_extension_swarm"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The Swarm that has the natural key, when the caller may see it (SPEC §15.5).",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "swarm_exists"
+            },
+            "swarm_id": {
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
+            }
+          },
+          "required": [
+            "reason",
+            "swarm_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "How many messages from before the hand-back are open, and when the last of them ends (SPEC §14.9).",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "open_deliveries"
+            },
+            "count": {
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+            },
+            "expires_at_ms": {
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
+            }
+          },
+          "required": [
+            "reason",
+            "count",
+            "expires_at_ms"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "reason"
-      ],
-      "additionalProperties": false
+      ]
     },
     "invalid_params_data": {
-      "x-since": "0.3",
       "type": "object",
       "properties": {
         "reason": {
@@ -374,7 +322,7 @@
         "supported": {
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:common#/$defs/version"
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/version"
           },
           "minItems": 1,
           "maxItems": 16,
@@ -387,16 +335,33 @@
       "additionalProperties": false
     },
     "busy_data": {
-      "type": "object",
-      "properties": {
-        "retry_after_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms"
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "retry_after_ms": {
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/duration_ms"
+            }
+          },
+          "required": [
+            "retry_after_ms"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The session or the Swarm has as many live credentials as it may have. Waiting does not help (SPEC §15.3).",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "credential_limit"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "retry_after_ms"
-      ],
-      "additionalProperties": false
+      ]
     }
   }
 }

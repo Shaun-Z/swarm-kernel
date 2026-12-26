@@ -23,8 +23,6 @@ pub enum Event {
         swarm: SwarmId,
         driver: Option<DriverId>,
         params: MessageStateParams,
-        /// The delivery is stranded: on the wire as a mark (SPEC §15.9).
-        stranded: bool,
     },
     /// To the live session connections of `member` in `swarm`: `message.inbox` may have
     /// more (SPEC §15.9).

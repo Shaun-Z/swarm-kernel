@@ -1626,8 +1626,11 @@ mod tests {
 
     /// The whole row of a configured member without `availability`.
     fn row(member: &str, session: &str, queued_in: u64, queued_out: u64) -> Value {
+        // Only `driver_a` is attached, and `carol` is not its member.
+        let owner = if member == "carol" { DRV_B } else { DRV };
         json!({"member_id": member, "origin": "configured", "state": "configured",
-            "session": {"session_id": session, "epoch": 1}, "queued_in": queued_in,
+            "session": {"session_id": session, "epoch": 1}, "owner": owner,
+            "owner_attached": owner == DRV, "queued_in": queued_in,
             "queued_out": queued_out})
     }
 
@@ -1705,7 +1708,7 @@ mod tests {
         );
     }
 
-    /// At the smallest frame, with 64 providers and the longest IDs, a page still holds
+    /// At the smallest frame, with 64 pools and the longest IDs, a page still holds
     /// a member that is out.
     #[test]
     fn the_longest_status_row_fits_the_smallest_frame() {
@@ -1731,7 +1734,7 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [status("page", "o", "operator")]}),
             json!({"step_expectations": [{"name": "page", "result_fields": {
-                "providers.63.provider": long("p", 63),
+                "pools.63.pool": long("p", 63),
                 "members.0.member_id": member,
                 "members.0.availability": {"state": "unavailable", "reason": "content_refused",
                     "for_ms": NOW - 1, "retry_after_ms": 604_800_000_u64, "held": 0}}}]}),

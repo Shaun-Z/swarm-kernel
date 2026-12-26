@@ -7,8 +7,8 @@ use swarm_kernel_core::ids::{CredentialId, DriverId, ThreadId};
 use swarm_kernel_core::traits::StoredMessage;
 use swarm_kernel_proto::text::{Body, Str, Summary, ThreadTitle, Uint53};
 use swarm_kernel_proto::wire::{
-    DeliveryView, MessageIdWire, MessageRecord, MessageSendParams, MessageStateParams, StateWire,
-    Tag,
+    DeliveryView, MessageIdWire, MessageRecord, MessageSendParams, MessageStateParams,
+    SenderAuthWire, StateWire, Tag,
 };
 
 use crate::damage::{Unreadable, unreadable};
@@ -104,6 +104,10 @@ fn uint53(value: u64) -> Result<Uint53, Unreadable> {
 pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unreadable> {
     let c = StoredContent::decode(&m.content)?;
     let d = &m.delivery;
+    let (sender_auth, credential_id) = match c.sender_auth()? {
+        SenderAuth::Driver(_) => (SenderAuthWire::Driver, None),
+        SenderAuth::Session(id) => (SenderAuthWire::Session, Some(Str(id))),
+    };
     let record = MessageRecord {
         message_id: id_wire(m)?,
         from_member_id: Str(d.sender.clone()),
@@ -120,7 +124,11 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
             state: StateWire::from(d.status.state),
             outcome_unknown: d.status.outcome_unknown,
             expires_at_ms: uint53(d.expires_at.0)?,
+            stranded: d.domain.stranded,
+            withdrawn: d.withdrawn,
         },
+        sender_auth,
+        credential_id,
     };
     Ok((record, c))
 }
@@ -135,6 +143,8 @@ pub fn state_params(
         delivery_id: Str(delivery.delivery_id),
         state: StateWire::from(delivery.status.state),
         outcome_unknown: delivery.status.outcome_unknown,
+        stranded: delivery.domain.stranded,
+        withdrawn: delivery.withdrawn,
     })
 }
 

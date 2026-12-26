@@ -346,21 +346,22 @@ mod tests {
                 status("driver", "driver_a", Some("w"))
             ]}),
             json!({"step_expectations": [
-                {"name": "before_attach", "result_fields": {"attached": false}},
+                {"name": "before_attach", "result_fields": {"drivers": []}},
                 {"name": "after", "result_fields": {
-                    "attached": true,
+                    "drivers.0.driver_id": DRV,
+                    "drivers.0.attached": true,
                     "policy_revision": 1,
                     "record.authority": "kernel",
-                    "providers.0.provider": "claude",
-                    "providers.0.cap": 1,
-                    "providers.0.occupied": 0,
-                    "providers.0.queued": 0,
-                    "providers.1.provider": "codex",
-                    "providers.1.cap": 4,
-                    "providers.1.occupied": 1,
-                    "providers.1.queued": 1,
-                    "providers.1.dispatching": 0,
-                    "providers.1.uncertain": 0,
+                    "pools.0.pool": "claude",
+                    "pools.0.cap": 1,
+                    "pools.0.occupied": 0,
+                    "pools.0.queued": 0,
+                    "pools.1.pool": "codex",
+                    "pools.1.cap": 4,
+                    "pools.1.occupied": 1,
+                    "pools.1.queued": 1,
+                    "pools.1.dispatching": 0,
+                    "pools.1.uncertain": 0,
                     "members.0.member_id": "alice",
                     "members.0.origin": "configured",
                     "members.0.state": "configured",
@@ -403,12 +404,12 @@ mod tests {
                     "members.299.member_id": "g299",
                     "members.300.member_id": "lead",
                     "members.511.member_id": "m210",
-                    "providers.1.provider": "codex"
+                    "pools.1.pool": "codex"
                 }, "result_has": ["members_next_cursor"]},
                 {"name": "p2", "result_fields": {
                     "members.0.member_id": "m211",
                     "members.43.member_id": "m254",
-                    "providers.1.provider": "codex"
+                    "pools.1.pool": "codex"
                 }, "result_absent": ["members_next_cursor"]}
             ]}),
         );
@@ -455,7 +456,7 @@ mod tests {
             json!({"step_expectations": [
                 {"name": "p1", "result_fields": {"members.0.member_id": "g000"},
                     "result_has": ["members_next_cursor"]},
-                {"name": "p2", "result_has": ["members_next_cursor", "providers", "as_of"]}
+                {"name": "p2", "result_has": ["members_next_cursor", "pools", "as_of"]}
             ]}),
         );
     }

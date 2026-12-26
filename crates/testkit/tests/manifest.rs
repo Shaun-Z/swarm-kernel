@@ -862,9 +862,10 @@ mod tests {
         assert_eq!(at_begin, &intent["then"]["properties"]["state"]);
         // The recipient can acknowledge a message during the drain; a consumed one is not
         // in a manifest that begins (SPEC §15.9).
-        let mut both = enum_of(&message["then"]["properties"]["state_at_begin"]);
-        both.push("consumed".to_owned());
-        assert_eq!(both, enum_of(&message["then"]["properties"]["state"]));
+        let mut at_begin = message["then"]["properties"]["state_at_begin"].clone();
+        let not = at_begin.as_object_mut().unwrap().remove("not");
+        assert_eq!(not, Some(json!({"const": "consumed"})));
+        assert_eq!(at_begin, message["then"]["properties"]["state"]);
         let delivery_states = enum_of(&message["then"]["properties"]["state"]);
         let intent_states = enum_of(&intent["then"]["properties"]["state"]);
         // Cross-kind negatives.

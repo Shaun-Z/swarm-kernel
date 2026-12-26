@@ -965,7 +965,7 @@ impl AuthorityStore for MemoryStore {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             let unchanged = current.driver_epoch == w.expected_driver_epoch
                 && current.worker_generation == w.expected_worker_generation
-                && current.ext.mode_revision == w.expected_mode_revision;
+                && current.authority == Authority::Kernel;
             if !unchanged || w.driver_epoch <= current.driver_epoch {
                 return Err(StoreError::Conflict);
             }

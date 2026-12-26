@@ -16,7 +16,7 @@ use swarm_kernel_proto::ext_paseo::shadow::{
 };
 use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
-use swarm_kernel_proto::inbox::{InboxAvailableParams, MessageStateParamsV04};
+use swarm_kernel_proto::inbox::InboxAvailableParams;
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
 use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::Empty;
@@ -503,16 +503,10 @@ impl<S: Store> Engine<S> {
                         .into_iter()
                         .collect(),
                 ),
-                Event::MessageState {
-                    params, stranded, ..
-                } => {
-                    let params = MessageStateParamsV04::new(params, *stranded);
-                    (
-                        envelope::encode_event(EventName::MessageState, &params)
-                            .unwrap_or_default(),
-                        self.audience(event),
-                    )
-                }
+                Event::MessageState { params, .. } => (
+                    envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
+                    self.audience(event),
+                ),
                 Event::InboxAvailable { swarm, .. } => (
                     envelope::encode_event(
                         EventName::InboxAvailable,
@@ -1331,7 +1325,6 @@ mod tests {
                     "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap(),
-                stranded: false,
             }
         }
 
@@ -1520,12 +1513,14 @@ mod tests {
 
             fn route_marked(&mut self, hinted: u64, stranded: bool) {
                 let driver = self.principals[&DRIVER].driver_id().unwrap();
-                let params = serde_json::from_value(serde_json::json!({
+                let mut params: swarm_kernel_proto::wire::MessageStateParams =
+                    serde_json::from_value(serde_json::json!({
                     "message_id": {"swarm_id": SWARM,
                         "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
                     "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
                     "state": "queued", "outcome_unknown": false}))
-                .unwrap();
+                    .unwrap();
+                params.stranded = stranded;
                 self.engine.route(&[
                     Event::DeliveryAvailable { driver },
                     Event::LifecycleAvailable {
@@ -1535,7 +1530,6 @@ mod tests {
                         swarm: SWARM.parse().unwrap(),
                         driver: Some(driver),
                         params,
-                        stranded,
                     },
                 ]);
             }

@@ -567,7 +567,7 @@ mod tests {
             "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[
                 ("RegistrationWire", 2),
-                ("mode_revision", 5),
+                ("mode_revision", 4),
                 ("native_mode", 2),
                 ("registration", 2),
                 ("registration_revision", 2),
@@ -761,11 +761,6 @@ mod tests {
             "server/src/service.rs",
             "stays: the state machine of a delivery has a function of this name",
             &[("transition", 3)],
-        ),
-        (
-            "store/src/authority.rs",
-            "H1-7: the 0.3 form of `driver.attach` names it",
-            &[("mode_revision", 1)],
         ),
         (
             "store/src/authority.rs",

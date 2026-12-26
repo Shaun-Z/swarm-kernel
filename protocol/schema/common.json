@@ -1,115 +1,57 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.1:common",
-  "title": "Swarm Kernel Protocol 0.1 — shared definitions",
+  "$id": "urn:swarm-kernel:0.4:common",
+  "title": "Swarm Kernel Protocol 0.4 — shared definitions",
   "description": "Identifiers, bounded strings and records shared by every message family. Keywords prefixed with x- are annotations: `x-maxUtf8Bytes` is the normative limit in decoded UTF-8 bytes (SPEC §3.5); `maxLength` counts code points and is only a necessary bound.",
   "$defs": {
-    "as_of_v0_4": {
-      "x-since": "0.4",
-      "description": "0.4 provenance: as 0.3, plus the caller's own attach_epoch for a driver with an attachment to the Swarm (SPEC §15.4). mode_revision only with the ext.paseo echo (SPEC §15.12). Drivers fence on attach_epoch; driver_epoch is the Swarm-level counter for the extension.",
-      "type": "object",
-      "properties": {
-        "mode_revision": {
-          "$ref": "#/$defs/uint53"
-        },
-        "policy_revision": {
-          "$ref": "#/$defs/uint53"
-        },
-        "lineage_revision": {
-          "$ref": "#/$defs/uint53"
-        },
-        "placement_revision": {
-          "$ref": "#/$defs/uint53"
-        },
-        "driver_epoch": {
-          "$ref": "#/$defs/uint53"
-        },
-        "read_at_ms": {
-          "$ref": "#/$defs/timestamp_ms"
-        },
-        "attach_epoch": {
-          "$ref": "#/$defs/uint53"
-        }
-      },
-      "required": [
-        "policy_revision",
-        "lineage_revision",
-        "placement_revision",
-        "driver_epoch",
-        "read_at_ms"
-      ],
-      "additionalProperties": false
-    },
     "binding_kind": {
-      "x-since": "0.4",
       "description": "Namespaced, opaque routing key of a driver binding (SPEC §15.4). Undotted names are reserved: paseo, claude-code, codex-app-server, opencode, pi-rpc, acp, and none (pull-only sessions opened by an operator; never declared by a driver, never in an intent). Others use a dotted name under a domain the driver's author controls. Compared byte for byte, never interpreted.",
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*(\\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"
     },
+    "launch_kind": {
+      "description": "The kind of a new session or of a driver: never `none`, which only a pull-only session has (SPEC §15.4, §15.8).",
+      "$ref": "#/$defs/binding_kind",
+      "not": {
+        "const": "none"
+      }
+    },
     "pool_id": {
-      "x-since": "0.4",
       "description": "Operator-defined concurrency pool (SPEC §15.6). Replaces provider; the kernel does not know what a pool stands for.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]{0,63}$"
     },
     "extension_capability": {
-      "x-since": "0.4",
       "description": "<namespace>:<name>; presence-checked only (SPEC §15.6).",
       "type": "string",
       "maxLength": 97,
       "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9._-]{0,63}$"
     },
     "credential_id": {
-      "x-since": "0.4",
       "type": "string",
       "pattern": "^cred_[0-9A-HJKMNP-TV-Z]{26}$"
     },
     "placement_ref": {
-      "x-since": "0.3",
       "description": "Opaque placement of a kernel-authority Swarm, recorded and passed to create/reset intents, never interpreted (SPEC §15.8). For a registered Swarm it is the digest of the pair (SPEC §15.12).",
       "$ref": "#/$defs/opaque_ref"
     },
-    "delivery_state_v0_4": {
-      "x-since": "0.4",
-      "description": "0.4 adds consumed, produced only by a session principal's message.ack (SPEC §15.9).",
-      "enum": [
-        "admitted",
-        "queued",
-        "dispatching",
-        "handed_off",
-        "uncertain",
-        "failed",
-        "expired",
-        "consumed"
-      ]
-    },
     "sender_auth": {
-      "x-since": "0.4",
       "description": "How the sender was established: attested by the owning driver, or a session credential (SPEC §15.3).",
       "enum": [
         "driver",
         "session"
       ]
     },
-    "authority_v0_4": {
-      "x-since": "0.4",
-      "description": "native exists only for Swarms of the Paseo extension (SPEC §15.12).",
-      "enum": [
-        "native",
-        "kernel"
-      ]
-    },
     "swarm_origin": {
-      "x-since": "0.4",
+      "description": "created: by swarm.create. registered: by the ext.paseo extension, for a Swarm of the harness (SPEC §15.5, §15.12).",
       "enum": [
         "created",
         "registered"
       ]
     },
     "purpose": {
-      "x-since": "0.4",
       "description": "Opaque, recorded only (capability.check, SPEC §15.6).",
       "type": "string",
       "minLength": 1,
@@ -158,8 +100,20 @@
       "type": "string",
       "pattern": "^drv_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
+    "session_owner": {
+      "description": "The principal that opened a session: a driver, or for a pull-only session an operator (SPEC §15.4).",
+      "type": "string",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/driver_id"
+        },
+        {
+          "$ref": "#/$defs/operator_id"
+        }
+      ]
+    },
     "observer_id": {
-      "description": "0.2 (SPEC §13.2)",
+      "description": "SPEC §13.2",
       "type": "string",
       "pattern": "^obs_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
@@ -190,10 +144,6 @@
     "thread_id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
-    },
-    "provider": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
     },
     "tag": {
       "enum": [
@@ -319,7 +269,7 @@
       "type": "object",
       "properties": {
         "kind": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/binding_kind"
         },
         "handle": {
           "description": "Native session handle; opaque. The only place native IDs may appear (SPEC §2).",
@@ -337,7 +287,7 @@
       "additionalProperties": false
     },
     "delivery_state": {
-      "description": "`consumed` is reserved and not part of 0.1 (SPEC §8).",
+      "description": "`consumed` comes only from a session principal's `message.ack` (SPEC §15.9).",
       "enum": [
         "admitted",
         "queued",
@@ -345,7 +295,8 @@
         "handed_off",
         "uncertain",
         "failed",
-        "expired"
+        "expired",
+        "consumed"
       ]
     },
     "occupancy_state": {
@@ -370,6 +321,14 @@
         },
         "expires_at_ms": {
           "$ref": "#/$defs/timestamp_ms"
+        },
+        "stranded": {
+          "description": "Present when the delivery is stranded (SPEC §15.9).",
+          "const": true
+        },
+        "withdrawn": {
+          "description": "Present when the rotation of a leaked driver token took the message out of the inbox (SPEC §12.2).",
+          "const": true
         }
       },
       "required": [
@@ -415,6 +374,13 @@
         },
         "delivery": {
           "$ref": "#/$defs/delivery_view"
+        },
+        "sender_auth": {
+          "$ref": "#/$defs/sender_auth"
+        },
+        "credential_id": {
+          "description": "Present when `sender_auth` is `session` (SPEC §15.3).",
+          "$ref": "#/$defs/credential_id"
         }
       },
       "required": [
@@ -425,32 +391,47 @@
         "summary",
         "body",
         "admitted_at_ms",
-        "delivery"
+        "delivery",
+        "sender_auth"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "sender_auth": {
+            "const": "session"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "credential_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "credential_id"
+          ]
+        }
+      }
     },
     "proposal_id": {
-      "x-since": "0.3",
       "type": "string",
       "pattern": "^prop_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
     "intent_id": {
-      "x-since": "0.3",
       "type": "string",
       "pattern": "^int_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
     "transition_id": {
-      "x-since": "0.3",
       "type": "string",
       "pattern": "^trn_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
     "replay_key": {
-      "x-since": "0.3",
       "description": "Stable native-effect key of a lifecycle intent (SPEC §14.7).",
       "$ref": "#/$defs/idempotency_key"
     },
     "opaque_ref": {
-      "x-since": "0.3",
       "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label.",
       "type": "string",
       "minLength": 1,
@@ -458,7 +439,6 @@
       "pattern": "^[A-Za-z0-9._:-]+$"
     },
     "placement": {
-      "x-since": "0.3",
       "type": "object",
       "properties": {
         "project_ref": {
@@ -475,28 +455,25 @@
       "additionalProperties": false
     },
     "authority": {
-      "x-since": "0.3",
+      "description": "native exists only for Swarms of the Paseo extension (SPEC §15.12).",
       "enum": [
         "native",
         "kernel"
       ]
     },
     "native_mode": {
-      "x-since": "0.3",
       "enum": [
         "off",
         "shadow"
       ]
     },
     "auth_method": {
-      "x-since": "0.3",
       "enum": [
         "token",
         "token+passphrase"
       ]
     },
     "lineage_state": {
-      "x-since": "0.3",
       "enum": [
         "admitted",
         "active",
@@ -504,8 +481,7 @@
       ]
     },
     "settlement_reason": {
-      "x-since": "0.3",
-      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are added in 0.4; a 0.3 kernel never sends them.",
+      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are among them.",
       "enum": [
         "member_terminated",
         "switch_abandoned",
@@ -519,14 +495,12 @@
       ]
     },
     "handback_id": {
-      "x-since": "0.3",
       "description": "Hand-back record ID; an offline downgrade's receipt ID is the same value (SPEC §12.5, §14.10).",
       "type": "string",
       "pattern": "^hbk_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     },
     "as_of": {
-      "x-since": "0.3",
-      "description": "Provenance of a 0.3 read result (SPEC §14.11). With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+      "description": "Provenance of a read result (SPEC §14.11). With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
       "oneOf": [
         {
           "$ref": "#/$defs/as_of_core"
@@ -537,8 +511,7 @@
       ]
     },
     "as_of_core": {
-      "x-since": "0.3",
-      "description": "Provenance of a 0.3 read result, read in the same transaction (SPEC §14.11).",
+      "description": "Provenance of a read result, read in the same transaction (SPEC §14.11).",
       "type": "object",
       "properties": {
         "policy_revision": {
@@ -551,6 +524,10 @@
           "$ref": "#/$defs/uint53"
         },
         "driver_epoch": {
+          "$ref": "#/$defs/uint53"
+        },
+        "attach_epoch": {
+          "description": "Only for an attached driver: the epoch of its own attachment (SPEC §15.4).",
           "$ref": "#/$defs/uint53"
         },
         "read_at_ms": {

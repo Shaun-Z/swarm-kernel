@@ -32,6 +32,5 @@ pub use ext_paseo::offline::{
 };
 pub use ext_paseo::switch::{Imported, OpenNow};
 pub use methods::open::Openable;
-pub use methods::status::{DriverStatus, OwnerStatus, Ownership};
 pub use service::{Service, Store};
 pub use stored::Forms;

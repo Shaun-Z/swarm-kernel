@@ -860,6 +860,27 @@ mod tests {
         }
     }
 
+    /// The text that stands for "no pool" in place of a name reads as a value of the kernel,
+    /// so no read finds it. The start does, for a member that a spawn admitted: the stored
+    /// answer of that spawn names the pool.
+    #[test]
+    fn a_pool_that_became_none_is_found_by_the_answer_of_the_spawn() {
+        for (from, to, sound) in [("fast", "fast", true), ("fast", "(none)", false)] {
+            let mut w = World::kernel();
+            w.spawn_in(from, "kid").unwrap();
+            w.bind().unwrap();
+            let dir = w.h.service.store().dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            let sql = "UPDATE lineage SET pool = ?1 WHERE member_id = 'kid' AND pool = ?2";
+            assert_eq!(db.execute(sql, [to, from]).unwrap(), 1);
+            drop(db);
+            let h = w.h.restart().unwrap();
+            let mut w = World { h, ..w };
+            let read = w.call("operator", "lineage.get", &json!({"swarm_id": SWARM}));
+            assert_eq!(read.is_ok(), sound, "{from} to {to}: {read:?}");
+        }
+    }
+
     /// No text of the request can look like a line of the summary: every string of it is refused
     /// with such a name, and the refusal does not repeat it. Only the operation ID takes a quote.
     #[test]
