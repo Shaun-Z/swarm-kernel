@@ -17,7 +17,7 @@ mod tests {
     };
     use swarm_kernel_core::ids::{Epoch, IntentId, OperationId, OperatorId, SwarmId};
     use swarm_kernel_core::lineage::{IntentState, SettlementReason};
-    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, Secret, StoredHash};
     use swarm_kernel_core::traits::{
         AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, SessionRecord, StoreError,
         WallMs,
@@ -32,7 +32,7 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::service::AFTER_COMMIT;
-    use swarm_kernel_server::{AdoptCheck, AdoptView, Caller};
+    use swarm_kernel_server::{AdoptCheck, AdoptView, Caller, OfflineCheck, OfflineRequest};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::fakes::SeededRandom;
@@ -1075,6 +1075,54 @@ mod tests {
         }
     }
 
+    /// SPEC §12.4: an adoption and an offline downgrade are approved with the passphrase. The
+    /// recovery code of the same operator, which is right, approves neither.
+    fn a_recovery_code_adopts_and_downgrades_nothing<S: FixtureStore>() {
+        let recovery = |k: &mut Kit<S>, op| {
+            let mut by = swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
+            let record = k.h.service.store().passphrase(&op).unwrap().unwrap();
+            assert_ne!(record.recovery_phc, record.phc);
+            by.secret = Secret::Recovery;
+            by.hash = StoredHash(record.recovery_phc);
+            by
+        };
+        let refused = KernelError::from(StoreError::SecretChanged);
+        let mut k = Kit::<S>::orphaned("kernel");
+        let op = k.operator();
+        let shown = k.view(op, &swarm());
+        let by = recovery(&mut k, op);
+        let before = k.snapshot();
+        assert_eq!(k.h.service.adopt(&shown, by), Err(refused.clone()));
+        assert_eq!(k.snapshot(), before);
+        assert!(k.adopt(op, &swarm()).unwrap().adopted);
+
+        let mut k = Kit::<S>::new("kernel");
+        let op = OP.parse().unwrap();
+        let now = k.record();
+        let params = json!({"swarm_id": SWARM, "operation_id": "down", "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "expected_lineage_revision": now.lineage_revision,
+            "expected_placement_revision": now.placement_revision,
+            "expected_driver_epoch": now.driver_epoch});
+        let request = OfflineRequest {
+            operator: op,
+            params: serde_json::from_value(params).unwrap(),
+            request_digest: [1; 32],
+        };
+        let OfflineCheck::Proceed { operator_epoch } = k.h.service.offline_check(&request).unwrap()
+        else {
+            panic!("a replay");
+        };
+        let by = recovery(&mut k, op);
+        let before = k.snapshot();
+        let got = k.h.service.offline_downgrade(&request, operator_epoch, by);
+        assert_eq!(got.unwrap_err(), refused);
+        assert_eq!(k.snapshot(), before);
+        let done = &mut k.h.service;
+        swarm_kernel_testkit::harness::offline_downgrade(done, &request, operator_epoch).unwrap();
+        assert_ne!(k.record().authority, now.authority);
+    }
+
     macro_rules! both_stores {
         ($($name:ident),+ $(,)?) => {
             mod memory {
@@ -1099,5 +1147,6 @@ mod tests {
         the_recovery_is_a_hand_back_and_a_new_switch,
         a_managed_native_swarm_without_its_hand_back_is_damaged,
         only_its_own_traces_stop_a_switch,
+        a_recovery_code_adopts_and_downgrades_nothing,
     );
 }

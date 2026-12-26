@@ -2223,7 +2223,8 @@ fn check_operator(t: &Tables, op: &OperatorId, epoch: u64) -> Result<(), StoreEr
     }
 }
 
-/// [`check_operator`], and it still has the secret that approved this.
+/// [`check_operator`], and it still has the passphrase that approved this
+/// ([`OperatorStore::rely_on_secret`]). A recovery code approves nothing but a new passphrase.
 fn check_approval(
     t: &Tables,
     op: &OperatorId,
@@ -2231,7 +2232,7 @@ fn check_approval(
     by: &Verified,
 ) -> Result<(), StoreError> {
     check_operator(t, op, epoch)?;
-    if by.operator == *op {
+    if by.operator == *op && by.secret == Secret::Passphrase {
         check_secret(t, by)
     } else {
         Err(StoreError::SecretChanged)
@@ -2302,7 +2303,8 @@ impl OperatorStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.write(points::PASSPHRASE, |t| {
             let operator = &by.operator;
-            check_approval(t, operator, expected_epoch, &by)?;
+            check_operator(t, operator, expected_epoch)?;
+            check_secret(t, &by)?;
             let r = t
                 .passphrases
                 .get_mut(operator)

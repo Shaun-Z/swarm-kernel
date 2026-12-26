@@ -27,8 +27,8 @@ fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreErr
     )
 }
 
-/// [`check_operator`], and it still has the secret that approved this
-/// ([`OperatorStore::rely_on_secret`]).
+/// [`check_operator`], and it still has the passphrase that approved this
+/// ([`OperatorStore::rely_on_secret`]). A recovery code approves nothing but a new passphrase.
 pub(crate) fn check_approval(
     tx: &Connection,
     op: &OperatorId,
@@ -36,7 +36,7 @@ pub(crate) fn check_approval(
     by: &Verified,
 ) -> Result<(), StoreError> {
     check_operator(tx, op, epoch)?;
-    if by.operator == *op {
+    if by.operator == *op && by.secret == Secret::Passphrase {
         check_secret(tx, by)
     } else {
         Err(StoreError::SecretChanged)
@@ -558,7 +558,8 @@ impl OperatorStore for SqliteStore {
             Of::Nobody("principal or passphrase"),
             |tx, _| {
                 let operator = &by.operator;
-                check_approval(tx, operator, expected_epoch, &by)?;
+                check_operator(tx, operator, expected_epoch)?;
+                check_secret(tx, &by)?;
                 let changed = tx
                     .execute(
                         "UPDATE operator_passphrase

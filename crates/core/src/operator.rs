@@ -456,7 +456,8 @@ pub trait OperatorStore {
     ///
     /// What an operator approves with a secret (a new passphrase, a grant, accepted sessions,
     /// an offline downgrade, an adoption) takes `by` too and compares it again in its own
-    /// transaction, with the same error.
+    /// transaction, with the same error. A recovery code approves only a new passphrase: the
+    /// other acts refuse it, also with this error.
     fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError>;
 
     /// Inserts a grant and writes `operator.grant.issued`.

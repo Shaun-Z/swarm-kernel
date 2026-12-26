@@ -7,6 +7,7 @@ mod tests {
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     use serde_json::json;
     use swarm_kernel::operator::{self, Kernel, Secret as Which, VERIFICATION_FAILED};
@@ -631,6 +632,15 @@ mod tests {
         assert_eq!(new(s, "p3", None, passphrase()), changed);
         // The recovery code is still the same.
         s.rely_on_secret(0, &recovery()).unwrap();
+        // It approves a new passphrase and nothing else (SPEC §12.4).
+        assert_eq!(s.issue_grant(grant(2), 1, recovery(), event()), changed);
+        let accept = |s: &mut dyn OperatorStore, by| {
+            s.accept_sessions(&op(), 1, by, &SwarmId::from_u128(1), &[], WallMs(NOW))
+        };
+        assert_eq!(accept(s, recovery()), Err(StoreError::SecretChanged));
+        // With the passphrase it is the Swarm that is missing.
+        let right = by(op(), Which::Passphrase, "p2");
+        assert_eq!(accept(s, right), Err(StoreError::Conflict));
         new(s, "p3", Some("r2"), recovery()).unwrap();
         assert_eq!(s.rely_on_secret(0, &recovery()), changed);
         // Nobody acts with the secret of another operator, also when the hash is the same.
@@ -677,7 +687,8 @@ mod tests {
                     operator::change(&mut s, &mut t, &OsRandom, &op(), false, &now)
                 };
                 let e = done.unwrap_err();
-                assert_eq!(e, CHANGED);
+                let code = "conflict: the recovery code was changed meanwhile; nothing was done";
+                assert_eq!(e, if thief_recovers { code } else { CHANGED });
                 drop(t);
                 let check = |typed| {
                     let mut t = Human::new(typed);
@@ -708,6 +719,29 @@ mod tests {
         let e = approve(&mut s, &mut Human::new(PASS)).unwrap_err();
         assert_eq!(e, CHANGED);
         assert!(s.all_grants().unwrap().is_empty());
+    }
+
+    /// Somebody reads the time, is stopped before the booking and goes on after the guesses of
+    /// others. That does not set the wait back. (The probe of `verifier-critical`, F1.)
+    #[test]
+    fn the_time_is_read_in_the_booking() {
+        const LATER: WallMs = WallMs(NOW + 100_000);
+        let (home, _) = Home::with_passphrase("time");
+        let clock = Arc::new(AtomicU64::new(NOW));
+        let faults = Arc::new(Failpoints::new());
+        let mut s = SqliteStore::open(&home.0, faults.clone()).unwrap();
+        let (mut others, late) = (home.store(), clock.clone());
+        faults.hook(points::PASSPHRASE, move || {
+            late.store(LATER.0, SeqCst);
+            for _ in 0..4 {
+                let b = others.book_attempt(&op(), Which::Passphrase, "t", &|| LATER);
+                assert!(matches!(b.unwrap(), Booking::Booked(..)));
+            }
+        });
+        let now = || WallMs(clock.load(SeqCst));
+        s.book_attempt(&op(), Which::Passphrase, "t", &now).unwrap();
+        let next = s.book_attempt(&op(), Which::Passphrase, "t", &now);
+        assert!(matches!(next, Ok(Booking::Wait(2_000))), "{next:?}");
     }
 
     /// Only a new passphrase ends what the old one approved, not an attempt at it.

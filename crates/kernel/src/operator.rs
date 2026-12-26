@@ -280,11 +280,11 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
             },
             now(),
         )
-        .map_err(|e| {
-            approved(
-                &e,
-                "the passphrase was not recovered (the operator changed meanwhile?)",
-            )
+        .map_err(|e| match e {
+            StoreError::SecretChanged => {
+                "conflict: the recovery code was changed meanwhile; nothing was done"
+            }
+            _ => "the passphrase was not recovered (the operator changed meanwhile?)",
         })?;
     Ok(json!({"principal_id": op.to_string(), "passphrase_set": true}))
 }
