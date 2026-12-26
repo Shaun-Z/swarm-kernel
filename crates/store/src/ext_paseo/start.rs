@@ -276,7 +276,7 @@ impl SqliteStore {
         &self,
         notes: &mut Vec<String>,
     ) -> Result<(), OpenError> {
-        for (swarm, tables) in traces(&self.conn).map_err(|e| open_err(&e))? {
+        for (swarm, tables) in traces(&self.conn, None).map_err(|e| open_err(&e))? {
             self.damaged(Some(swarm), "authority");
             let tables: Vec<&str> = tables.into_iter().collect();
             notes.push(format!(

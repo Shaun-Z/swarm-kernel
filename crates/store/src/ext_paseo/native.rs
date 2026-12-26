@@ -31,14 +31,19 @@ const OF_THE_KERNEL: [(&str, &str); 15] = [
 /// The Swarms that were never under the kernel by their authority record and have traces of
 /// such a time: the tables with their rows, and the tables with a number above 0. No kernel
 /// writes them, so the ledger was changed, or the record of a switch is lost.
+///
+/// `only` asks about one Swarm: the tables are not read at all when it was under the kernel. No
+/// statement uses an index, because a damaged one could hide a row.
 pub(crate) fn traces(
     c: &Connection,
+    only: Option<&SwarmId>,
 ) -> Result<BTreeMap<SwarmId, BTreeSet<&'static str>>, rusqlite::Error> {
+    let only = only.map(ToString::to_string);
     let mut never = BTreeSet::new();
     let mut found: BTreeMap<SwarmId, BTreeSet<&'static str>> = BTreeMap::new();
     let rows = |sql: &str, f: &mut dyn FnMut(SwarmId, &rusqlite::Row<'_>)| {
         let mut stmt = c.prepare(sql)?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([&only])?;
         while let Some(row) = rows.next()? {
             // The check of the owners finds an ID that does not read.
             if let Some(id) = row.get::<_, String>(0).ok().and_then(|s| s.parse().ok()) {
@@ -52,7 +57,8 @@ pub(crate) fn traces(
                 AND placement_revision = 0,
             placed_by = ''
         FROM swarm_authority NOT INDEXED NATURAL JOIN paseo_swarms NOT INDEXED
-        WHERE origin = 'registered' AND authority = 'native' AND mode_revision = 0";
+        WHERE origin = 'registered' AND authority = 'native' AND mode_revision = 0
+            AND (?1 IS NULL OR swarm_id = ?1)";
     rows(sql, &mut |id, row| {
         never.insert(id);
         for (at, table) in [(1, "swarm_authority"), (2, "paseo_swarms")] {
@@ -64,9 +70,12 @@ pub(crate) fn traces(
     if never.is_empty() {
         return Ok(found);
     }
-    let attached = "SELECT DISTINCT swarm_id FROM grants NOT INDEXED WHERE attach_epoch IS NOT 0";
+    let attached = "SELECT DISTINCT swarm_id FROM grants NOT INDEXED
+        WHERE attach_epoch IS NOT 0 AND (?1 IS NULL OR swarm_id = ?1)";
     let of = |(table, column): (&'static str, &str)| {
-        let sql = format!("SELECT DISTINCT {column} FROM {table} NOT INDEXED");
+        let sql = format!(
+            "SELECT DISTINCT {column} FROM {table} NOT INDEXED WHERE ?1 IS NULL OR {column} = ?1"
+        );
         (table, sql)
     };
     let all = OF_THE_KERNEL.into_iter().map(of);
@@ -85,7 +94,8 @@ pub(crate) fn traces(
 /// A hand-back settles them all, but it passes over rows that are damaged, and a repair can
 /// bring those back.
 pub(crate) fn may_leave(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
-    if traces(c).map_err(|e| sql_err(&e))?.contains_key(swarm) {
+    let found = traces(c, Some(swarm)).map_err(|e| sql_err(&e))?;
+    if found.contains_key(swarm) {
         return Err(corrupt());
     }
     let (count, until): (i64, Option<i64>) = c

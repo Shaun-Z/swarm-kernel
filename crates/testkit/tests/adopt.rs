@@ -9,16 +9,18 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_core::authority::AuthorityRecord;
+    use swarm_kernel_core::binding::SessionOwner;
     use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
     use swarm_kernel_core::ext_paseo::switch::SwitchStore;
     use swarm_kernel_core::ext_paseo::switch::{
         Adoption, SwitchStep, SwitchWrite, TransitionPhase,
     };
-    use swarm_kernel_core::ids::{IntentId, OperationId, OperatorId, SwarmId};
+    use swarm_kernel_core::ids::{Epoch, IntentId, OperationId, OperatorId, SwarmId};
     use swarm_kernel_core::lineage::{IntentState, SettlementReason};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
-        AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, StoreError, WallMs,
+        AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, SessionRecord, StoreError,
+        WallMs,
     };
     use swarm_kernel_proto::adopt::AdoptRecord;
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -1001,6 +1003,78 @@ mod tests {
         }
     }
 
+    /// The switch asks its look for traces of a time under the kernel about its own Swarm only
+    /// (SPEC §15.11): damage of another one does not hold it up, and its own does. One store and
+    /// two Swarms that were never under the kernel; only the first has a row that only a kernel
+    /// writes, from the start or only after both began.
+    fn only_its_own_traces_stop_a_switch<S: FixtureStore>() {
+        const SOUND: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        let swarms = [SWARM, SOUND];
+        for late in [false, true] {
+            let mut f = fixture("native");
+            f["grants"] = json!([]);
+            f["authority"] = json!({});
+            for swarm in swarms {
+                f["authority"][swarm] =
+                    json!({"authority": "native", "native_mode": "off", "mode_revision": 0});
+            }
+            for who in ["operator", "driver"] {
+                f["principals"][who]["scopes"] = json!(swarms);
+            }
+            let mut k = Kit::<S>::of(&f);
+            let store = k.h.service.store_mut();
+            let mut policy = store.policy(&swarm()).unwrap().unwrap();
+            policy.swarm = SOUND.parse().unwrap();
+            store.seed_policy(policy).unwrap();
+            let caller = k.h.caller("operator").unwrap().on(ConnectionId(1));
+            let damage = |k: &mut Kit<S>| {
+                let row = SessionRecord {
+                    session_id: ALICE.parse().unwrap(),
+                    swarm: swarm(),
+                    member: "lead".parse().unwrap(),
+                    epoch: Epoch::new(1).unwrap(),
+                    owner: SessionOwner::Driver(DRV.parse().unwrap()),
+                    binding: br#"{"kind":"fixture"}"#.to_vec(),
+                    ended: None,
+                    suspended: None,
+                };
+                k.h.service.store_mut().seed_session(row).unwrap();
+            };
+            if !late {
+                damage(&mut k);
+            }
+            let begun = swarms.map(|swarm| {
+                let mut p = begin("native");
+                p["swarm_id"] = json!(swarm);
+                p["operation_id"] = json!(format!("begin-{swarm}"));
+                p["expected_mode_revision"] = json!(0);
+                k.h.approve("operator", "paseo.swarm.mode.begin", &p)
+                    .unwrap();
+                k.ask(&caller, "paseo.swarm.mode.begin", &p)
+            });
+            assert!(begun[1].is_ok(), "{begun:?}");
+            if late {
+                assert!(begun[0].is_ok(), "{begun:?}");
+                damage(&mut k);
+            } else {
+                assert_eq!(begun[0].as_ref().unwrap_err()["code"], "corrupt_store");
+            }
+            for (swarm, begun) in swarms.iter().zip(&begun) {
+                let Ok(begun) = begun else { continue };
+                let p = json!({"transition_id": begun["transition_id"],
+                    "operation_id": format!("commit-{swarm}"),
+                    "bindings": [{"member_id": "lead", "driver_id": DRV,
+                        "binding": {"kind": "paseo", "agent_id": format!("agent-{swarm}")}}]});
+                let r = k.ask(&caller, "paseo.swarm.mode.commit", &p);
+                if *swarm == SOUND {
+                    assert_eq!(r.unwrap()["mode_revision"], 1);
+                } else {
+                    assert_eq!(r.unwrap_err()["code"], "corrupt_store");
+                }
+            }
+        }
+    }
+
     macro_rules! both_stores {
         ($($name:ident),+ $(,)?) => {
             mod memory {
@@ -1024,5 +1098,6 @@ mod tests {
         at_most_one_live_operator_has_a_swarm,
         the_recovery_is_a_hand_back_and_a_new_switch,
         a_managed_native_swarm_without_its_hand_back_is_damaged,
+        only_its_own_traces_stop_a_switch,
     );
 }
