@@ -156,6 +156,26 @@ macro_rules! service_tests {
         );
     }
 
+    /// The connection refuses a method of the extension without the echo as well. This is the
+    /// check of the service alone, for a caller that comes another way.
+    #[test]
+    fn the_service_refuses_the_extension_to_who_has_no_echo() {
+        let mut h = harness();
+        let caller = h.caller("operator").unwrap();
+        let list = json!({"locator": "loc", "team_id": "t", "operation_id": "r"});
+        let frame = json!({"id": 1, "method": "paseo.swarm.register", "params": list}).to_string();
+        let mut with = Connection::authenticated(caller.clone().with_extension(true));
+        let step = with.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
+        let Step::Execute { method, params, .. } = step else { panic!("{step:?}") };
+        let mut ask = |echo| {
+            let who = caller.clone().with_extension(echo);
+            let reply = h.service.handle(&who, method, params.clone());
+            reply.result.err().map(|e| e.code().as_str())
+        };
+        assert_eq!(ask(false), Some("forbidden"));
+        assert_ne!(ask(true), Some("forbidden"));
+    }
+
     #[test]
     fn every_store_failpoint_leaves_no_partial_state() {
         atomic(points::ADMIT, |h| send(h, "alice", "bob", "k1"));

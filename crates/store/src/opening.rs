@@ -57,7 +57,7 @@ impl std::fmt::Display for OldLedger {
         write!(
             f,
             "the ledger has schema version {}, from before protocol 0.4. This kernel does not read \
-             or upgrade it, and it has changed nothing. Use a new kernel home",
+             or upgrade it, and the ledger is as it was. Use a new kernel home",
             self.version
         )?;
         let Some(swarms) = &self.swarms else {

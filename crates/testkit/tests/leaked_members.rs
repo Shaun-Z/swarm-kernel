@@ -1203,31 +1203,51 @@ mod tests {
 
     /// The row of a parent is gone, by damage. An end of whoever is above it would not reach the
     /// child, so no start serves that Swarm, whether or not a session still names the parent.
-    /// The repair that SPEC §15.11 names lets the child end.
+    /// The repair that SPEC §15.11 names works for a child that a switch brought and for one that
+    /// a driver asked for, whose stored answer still names the parent.
     #[test]
     fn a_ledger_that_lost_the_row_of_a_parent_is_repaired_by_hand() {
-        for session in [true, false] {
-            let w = World::<SqliteStore>::imported(false);
-            damage(&w, "DELETE FROM lineage WHERE member_id = 'up'", 2);
-            damage(&w, "DELETE FROM spawn_history WHERE member_id = 'up'", 1);
+        for (spawned, session) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (up, below): (_, &[&str]) = if spawned {
+                ("kid", &["sub"])
+            } else {
+                ("up", &BELOW)
+            };
+            let w = if spawned {
+                let mut w = World::<SqliteStore>::new();
+                let kid = w.member("a", LEAD, "kid", "b");
+                w.member("b", &kid, "sub", "b");
+                w
+            } else {
+                World::<SqliteStore>::imported(false)
+            };
+            damage(
+                &w,
+                &format!("DELETE FROM lineage WHERE member_id = '{up}'"),
+                if spawned { 1 } else { 2 },
+            );
             if !session {
-                damage(&w, "DELETE FROM sessions WHERE member = 'up'", 1);
+                damage(
+                    &w,
+                    &format!("DELETE FROM sessions WHERE member = '{up}'"),
+                    1,
+                );
             }
             let (mut w, notes) = unserved(w);
-            assert!(
-                notes[0].contains(" lineage member row is damaged"),
-                "{notes:?}"
-            );
-            let sql = "UPDATE lineage SET parent_member_id = 'lead'
-                WHERE member_id = 'down' AND state <> 'terminated'";
-            damage(&w, sql, 1);
-            w = w.restarted();
-            assert!(served(&w));
-            w.remove("down");
-            for m in BELOW {
+            let named = |notes: &[String], what: &str| notes.iter().any(|n| n.contains(what));
+            assert!(named(&notes, " lineage member row is damaged"), "{notes:?}");
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": below[0],
+                "operation_id": w.op()});
+            w.done("operator", "member.terminate", &p);
+            let (w, notes) = unserved(w);
+            assert!(named(&notes, " spawn history "), "{notes:?}");
+            let sql = format!("DELETE FROM spawn_history WHERE member_id = '{up}'");
+            damage(&w, &sql, 1);
+            let w = w.restarted();
+            assert!(served(&w), "{spawned} {session}");
+            for m in below {
                 assert_eq!(w.lineage(m), LineageState::Terminated);
             }
-            assert!(served(&w.restarted()));
         }
     }
 

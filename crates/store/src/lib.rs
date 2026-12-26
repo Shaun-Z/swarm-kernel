@@ -806,7 +806,9 @@ impl SqliteStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Exclusive)
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
-            // Another process can have made the tables of a new file since the look.
+            // Another process can have made the tables of a new file since the look. Their
+            // version is not looked at, because there is only one so far. With a second one this
+            // place has to: an older binary can have made them.
             if found == Found::New && next == schema::FIRST && opening::look(&tx)? != found {
                 return Ok(());
             }
