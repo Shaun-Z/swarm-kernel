@@ -635,6 +635,15 @@ mod tests {
         assert_eq!(stored(&h, 1), d);
     }
 
+    /// What the `message.state` events say beside the state: `outcome_unknown`, `exposed`.
+    fn marks(events: &[Event]) -> Vec<(bool, bool)> {
+        let of = |e: &Event| match e {
+            Event::MessageState { params, .. } => Some((params.outcome_unknown, params.exposed)),
+            _ => None,
+        };
+        events.iter().filter_map(of).collect()
+    }
+
     fn canceling(n: u64) -> Value {
         json!({"swarm_id": SWARM, "delivery_id": dlv(n), "action": "cancel",
             "operation_id": format!("cancel-{n}")})
@@ -661,6 +670,7 @@ mod tests {
             }
             assert_eq!(ok(&r), answer, "{n}");
             assert_eq!(announced(&r.events), [(dlv(n), "Expired".to_owned())]);
+            assert_eq!(marks(&r.events), [(unknown, exposed)], "{n}");
             assert_eq!(state(&h, n), (DeliveryState::Expired, unknown));
             assert_eq!(audits(&h, n).last().unwrap(), "delivery.resolved");
             let p = json!({"message_id": seq(n)});
@@ -723,6 +733,22 @@ mod tests {
                 "{action}"
             );
         }
+        // An abandoned one is `failed`, and the recipient may have read it all the same. Only
+        // the answer does not repeat it.
+        let mut p = canceling(1);
+        p["action"] = json!("abandon");
+        h.approve("operator", "delivery.resolve", &p).unwrap();
+        let r = call(&mut h, "operator", "delivery.resolve", &p);
+        assert_eq!(ok(&r), json!({"state": "failed"}));
+        assert_eq!(announced(&r.events), [(dlv(1), "Failed".to_owned())]);
+        assert!(marks(&r.events)[0].1);
+        let record = ok(&call(
+            &mut h,
+            "operator",
+            "message.get",
+            &json!({"message_id": seq(1)}),
+        ));
+        assert_eq!(record["message"]["delivery"]["exposed"], json!(true));
     }
 
     /// Lead #417 item 5: the frozen manifest keeps what it says, and the commit takes
