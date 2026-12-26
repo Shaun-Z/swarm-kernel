@@ -23,7 +23,9 @@ use swarm_kernel_core::lineage::{
     SettlementReason, cleanup_origin, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{
+    MonoMs, PrincipalRef, SessionRecord, StoreError, TransitionWrite, WallMs,
+};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::visible::mark_extension;
 use swarm_kernel_proto::lifecycle::{
@@ -253,9 +255,10 @@ impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
 /// driver that has or last had the lease. For anybody else it would name a native object
 /// that is not theirs (SPEC §14.7).
 fn may_know_key(caller: &Caller, i: &Intent) -> bool {
-    match caller.driver_id() {
-        None => true,
-        Some(d) => i.lease.as_ref().is_some_and(|l| l.principal == d),
+    match &caller.principal {
+        PrincipalRef::Operator(_) => true,
+        PrincipalRef::Driver(d) => i.lease.as_ref().is_some_and(|l| l.principal == *d),
+        PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
     }
 }
 
