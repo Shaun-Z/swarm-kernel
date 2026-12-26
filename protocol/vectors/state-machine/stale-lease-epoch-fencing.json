@@ -2,7 +2,7 @@
   "id": "state-machine-stale-lease-epoch-fencing",
   "spec_section": "6, 7.1, 8",
   "applies_to": "kernel",
-  "description": "Fencing by lease_epoch: stale driver.report(lease_epoch=1) after re-lease at lease_epoch=2 MUST return stale_lease without altering state; late report for current lease_epoch=2 after kernel restart within 60,000 ms grace IS accepted. [V1-SEC-06, V1-SEC-10, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
+  "description": "Fencing by lease_epoch: stale driver.report(lease_epoch=1) after re-lease at lease_epoch=2 MUST return stale_lease without altering state; a kernel restart ends lease_epoch=2 as well, so a late report for it MUST return conflict (epoch_advanced) without altering state. [V1-SEC-06, V1-SEC-10, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
   "input": {
     "driver_capabilities": [
       "ack",
@@ -46,8 +46,8 @@
         }
       },
       {
-        "name": "restart_within_grace",
-        "op": "kernel_restart_within_grace"
+        "name": "restart",
+        "op": "kernel_restart"
       },
       {
         "name": "late_current_report_epoch_2",
@@ -85,16 +85,19 @@
         "lease_epoch": 2
       },
       {
-        "name": "restart_within_grace",
+        "name": "restart",
         "accepted": true,
-        "state": "dispatching",
-        "lease_epoch": 2
+        "state": "queued",
+        "lease_epoch": 2,
+        "outcome_unknown": true
       },
       {
         "name": "late_current_report_epoch_2",
-        "accepted": true,
-        "state": "handed_off",
-        "lease_epoch": 2
+        "accepted": false,
+        "state": "queued",
+        "error_code": "conflict",
+        "lease_epoch": 2,
+        "outcome_unknown": true
       }
     ]
   }

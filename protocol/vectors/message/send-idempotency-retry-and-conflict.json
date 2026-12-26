@@ -28,6 +28,7 @@
         "name": "rebind_alice_epoch_2",
         "caller": "driver_a",
         "method": "session.bind",
+        "intent": "reset",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
@@ -35,6 +36,7 @@
             "kind": "paseo",
             "agent_id": "ag-alice-2"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "rebind-1"
         }
       },
@@ -84,6 +86,7 @@
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -148,7 +151,8 @@
           ],
           "capabilities": [
             "ack",
-            "idempotent_deliver"
+            "idempotent_deliver",
+            "lifecycle"
           ]
         },
         "driver_b": {

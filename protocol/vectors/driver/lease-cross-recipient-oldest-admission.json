@@ -5,6 +5,7 @@
   "description": "SPEC e2f9a6e §7.1 — cross-recipient selection: each recipient contributes its round-robin candidate, and the earliest candidate in local admission order is selected, one at a time until max. Fixtures record local admission order as the deliveries array order (origin_seq order within one swarm/origin). Dave (seq 1) is older than Bob (seq 2), so max 1 returns dave, then bob after dave is handed off. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

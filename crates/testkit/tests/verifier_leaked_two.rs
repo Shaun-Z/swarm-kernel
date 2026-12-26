@@ -125,11 +125,6 @@ mod tests {
     }
 
     impl Driver {
-        fn unattached<S: FixtureStore>(h: &Harness<S>, label: &str, conn: u64) -> Self {
-            let caller = h.caller(label).expect("caller").on(ConnectionId(conn));
-            Self { caller, ops: 0 }
-        }
-
         fn attached<S: FixtureStore>(h: &mut Harness<S>, label: &str, conn: u64) -> Self {
             let caller = h.caller(label).expect("caller").on(ConnectionId(conn));
             let mut d = Self { caller, ops: 0 };
@@ -593,8 +588,9 @@ mod tests {
             let mut states = Vec::new();
             for step in ["queued", "leased", "uncertain"] {
                 let mut h = harness_in::<S>("native");
-                let mut a = Driver::unattached(&h, "driver_a", 1);
-                let mut b = Driver::unattached(&h, "driver_b", 2);
+                let host = h.to_kernel().expect("kernel");
+                let mut a = Driver::attached(&mut h, "driver_a", 1);
+                let mut b = Driver::attached(&mut h, "driver_b", 2);
                 let honest = b.send(&mut h, BOB, "alice", "honest");
                 if step != "queued" {
                     let got = a.lease(&mut h);
@@ -604,6 +600,7 @@ mod tests {
                             .expect("report");
                     }
                 }
+                h.to_host(host).expect("host");
                 let who = h.principal_ref("driver_a").expect("principal");
                 if revoke {
                     h.service.revoke_principal(&who).expect("revoke");

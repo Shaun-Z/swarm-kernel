@@ -52,7 +52,6 @@
           ],
           "config": {
             "lease_ttl_ms": 120000,
-            "restart_grace_ms": 60000,
             "retry_after_ms": 1000,
             "window_days": 7
           }
@@ -104,7 +103,6 @@
           ],
           "config": {
             "lease_ttl_ms": 120000,
-            "restart_grace_ms": 60000,
             "retry_after_ms": 1000,
             "window_days": 7
           }
@@ -232,7 +230,6 @@
       },
       "config": {
         "lease_ttl_ms": 120000,
-        "restart_grace_ms": 60000,
         "retry_after_ms": 1000,
         "window_days": 7
       }

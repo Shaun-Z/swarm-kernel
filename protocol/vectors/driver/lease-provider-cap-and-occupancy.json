@@ -5,6 +5,7 @@
   "description": "SPEC e2f9a6e §7.1 — concurrency follows provider-queue.ts: a provider absent from per_provider is uncapped; an occupied recipient session needs no extra slot; an idle recipient needs occupied < cap. Cases override only the fixture keys they need; cross-recipient order is covered by `driver-lease-cross-recipient-oldest-admission`. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -184,6 +185,7 @@
       {
         "name": "uncapped_claude_leases_two",
         "fixture": {
+          "attached": true,
           "occupancy": [],
           "deliveries": [
             {
@@ -242,6 +244,7 @@
       {
         "name": "occupied_codex_needs_no_slot",
         "fixture": {
+          "attached": true,
           "occupancy": [
             {
               "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
@@ -290,6 +293,7 @@
       {
         "name": "idle_codex_blocked_at_cap",
         "fixture": {
+          "attached": true,
           "occupancy": [
             {
               "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",

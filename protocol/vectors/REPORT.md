@@ -270,7 +270,7 @@ Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shal
 - `deliveries[]`: `{delivery_id, message_id, state, outcome_unknown, lease_epoch, lease_open, lease_holder, expires_at_utc_ms}` (plus `durable_nonretryable_refusal_record` where the vector needs it).
 - `occupancy[]`: `{session_id, state}`.
 - `clock`: `{now_utc_ms, monotonic_ms}`.
-- `config`: `{per_sender, per_recipient, per_swarm, per_kernel, retry_after_ms, lease_ttl_ms?, restart_grace_ms?, window_days?}`; cap values are the SPEC §7.1 rule 6 limits.
+- `config`: `{per_sender, per_recipient, per_swarm, per_kernel, retry_after_ms, lease_ttl_ms?, window_days?}`; cap values are the SPEC §7.1 rule 6 limits.
 - Step params may use `{"from": {"use_session_from": "<bind-step>"}}` to reference the session id returned by an earlier `session.bind` (used by the idempotency retry).
 
 ### Retrofit (31 service vectors) and key renames
@@ -324,9 +324,9 @@ SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whos
 - **`driver-lease-member-level-recheck-after-rebind`** — the lease-time re-check is at member level: alice's session is rebound to epoch 2 after admission and her queued delivery still leases; after a policy commit removes alice from the members, the next delivery loses authorization and becomes `expired` (flag false).
 - **`driver-lease-cross-recipient-oldest-admission`** — cross-recipient selection: each recipient contributes its round-robin candidate and the earliest in local admission order is selected, one at a time until `max`. Dave (seq 1) is older than Bob (seq 2), so `max: 1` returns dave, then bob after dave is handed off.
 
-### Restart-grace convention (Lead #126)
+### Restart convention
 
-A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant and the restart grace does **not** apply. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false); only then does the grace rule apply. Only `driver-reconcile-missing-queue-row-is-unknown` sets it, on the case whose op is `grace_period_60000ms_elapsed`; every other service fixture is a live lease: `driver-lease-ttl-expiry-lapse-rule` starts at monotonic 0 and ticks 120,000 ms (no grace), and the pure grace path is covered by `state-machine-restart-grace-without-idempotent-deliver` through its explicit restart op.
+A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false) or with the op `kernel_restart`. A restart ends every attachment, so the lease lapses with the next pass of the timer or the next `driver.attach` (SPEC §14.2, "Revocation"); there is no grace period.
 
 ### Verification evidence
 

@@ -164,6 +164,7 @@
       "note": "3000 bytes of U+0001 escapes as 18000 ASCII bytes (6x), violating max_frame before sending"
     },
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

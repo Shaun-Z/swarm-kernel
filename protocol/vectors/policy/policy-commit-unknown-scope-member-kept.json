@@ -10,6 +10,7 @@
         "name": "commit_with_future_scope_member",
         "caller_role": "operator",
         "method": "policy.commit",
+        "approved": true,
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "expected_revision": 0,
@@ -53,7 +54,8 @@
               "expiry_minutes": 30
             }
           },
-          "operation_id": "fut-1"
+          "operation_id": "fut-1",
+          "plan": []
         }
       },
       {
@@ -78,6 +80,7 @@
         "name": "commit_adds_future_helper",
         "caller_role": "operator",
         "method": "policy.commit",
+        "approved": true,
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "expected_revision": 1,
@@ -126,13 +129,15 @@
               "expiry_minutes": 30
             }
           },
-          "operation_id": "fut-2"
+          "operation_id": "fut-2",
+          "plan": []
         }
       },
       {
         "name": "bind_future_helper_session",
         "caller_role": "driver",
         "method": "session.bind",
+        "intent": "create",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "future-helper",
@@ -140,6 +145,7 @@
             "kind": "paseo",
             "agent_id": "ag-future-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "fut-bind-1"
         }
       },
@@ -156,6 +162,7 @@
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": null,
       "policy_revision": 0,
       "principals": {
@@ -177,10 +184,14 @@
           ],
           "capabilities": [
             "ack",
-            "idempotent_deliver"
+            "idempotent_deliver",
+            "lifecycle"
           ]
         }
       },
+      "passphrases": [
+        "operator"
+      ],
       "sessions": [
         {
           "member_id": "alice",

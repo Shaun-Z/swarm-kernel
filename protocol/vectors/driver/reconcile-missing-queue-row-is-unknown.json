@@ -2,7 +2,7 @@
   "id": "driver-reconcile-missing-queue-row-is-unknown",
   "spec_section": "7.1, 8",
   "applies_to": "both",
-  "description": "SPEC §7.1:268-279 & #49 — schema/driver.json allows handed_off|refused|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain after grace (never queued); durable pre-handoff 'not_attempted' moves dispatching -> queued leaving outcome_unknown unchanged (true stays true, covering only the current lease). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "description": "SPEC §7.1:268-279 & #49 — schema/driver.json allows handed_off|refused|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain once a restart has ended its lease (never queued); durable pre-handoff 'not_attempted' moves dispatching -> queued leaving outcome_unknown unchanged (true stays true, covering only the current lease). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
   "input": {
     "cases": [
       {
@@ -37,6 +37,9 @@
         "driver_must_report_evidence": "unknown",
         "operations": [
           {
+            "op": "attach"
+          },
+          {
             "method": "driver.reconcile",
             "params": {
               "sessions": [],
@@ -48,18 +51,15 @@
                 }
               ]
             }
-          },
-          {
-            "op": "grace_period_60000ms_elapsed"
           }
         ],
         "expected": {
-          "during_grace_state": "dispatching",
           "final_state": "uncertain",
           "outcome_unknown": true,
           "must_not_become_queued": true
         },
         "fixture": {
+          "attached": true,
           "deliveries": [
             {
               "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
@@ -110,6 +110,7 @@
           "outcome_unknown": true
         },
         "fixture": {
+          "attached": true,
           "deliveries": [
             {
               "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
@@ -130,6 +131,7 @@
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

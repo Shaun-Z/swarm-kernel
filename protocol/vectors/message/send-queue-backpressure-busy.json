@@ -21,6 +21,7 @@
       }
     },
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

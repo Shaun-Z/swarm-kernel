@@ -145,12 +145,15 @@ mod tests {
             let left = json!({"member_id": "left", "role_id": "free", "pool": "slow"});
             host["members"].as_array_mut().unwrap().push(left);
             let mut w = Self::on(&json!({"authority": "native", "native_mode": "off"}), &host);
+            let back = w.h.to_kernel().unwrap();
+            w.attach("driver", 1);
             for (n, to) in ["alice", "bob", "kid", "left"].into_iter().enumerate() {
                 w.send(to, &format!("to-{n}"));
             }
             // Only `alice` has a session, so hers is with the driver.
             let r = w.done("driver", "driver.lease", &json!({"max": 8}));
             assert_eq!(r["leases"].as_array().unwrap().len(), 1);
+            w.h.to_host(back).unwrap();
             let p = w.host_commit(&hosted());
             w.approve("policy.commit", &p);
             w.done("operator", "policy.commit", &p);
@@ -764,10 +767,7 @@ mod tests {
             (
                 World::never,
                 &[
-                    "session.bind",
-                    "message.send",
                     "driver.lease",
-                    "driver.report",
                     "paseo.shadow.window.open",
                     "paseo.shadow.window.close",
                     "paseo.shadow.submit",
@@ -791,6 +791,10 @@ mod tests {
             only_these_end_it(&ended, &want);
             for m in writes {
                 assert_eq!(did[*m], "done", "{m}");
+            }
+            // The kernel takes no session and no message of a Swarm that it does not have.
+            for m in ["session.bind", "message.send"] {
+                assert_eq!(did[m], "conflict not_kernel_primary", "{m}");
             }
         }
     }
@@ -2182,9 +2186,11 @@ mod tests {
     #[test]
     fn nothing_in_the_first_switch_to_kernel_stops_the_commit() {
         let did = in_the_middle(World::never);
-        // A driver of the native path may still finish what it has.
-        for m in ["driver driver.lease", "driver driver.report"] {
-            assert_eq!(did[m], "done", "{m}");
+        // Nothing is handed out before the switch, and nothing is reported.
+        assert_eq!(did["driver driver.lease"], "done");
+        for m in ["session.bind", "message.send", "driver.report"] {
+            let m = format!("driver {m}");
+            assert_eq!(did[&m], "conflict not_kernel_primary", "{m}");
         }
     }
 

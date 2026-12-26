@@ -2183,15 +2183,6 @@ mod tests {
             raw(&h)
                 .execute("UPDATE counters SET value = 1000", [])
                 .unwrap();
-            if native {
-                for set in [
-                    "swarm_authority SET authority = 'native'",
-                    "paseo_swarms SET native_mode = 'shadow', mode_revision = 0",
-                ] {
-                    let sql = format!("UPDATE {set} WHERE swarm_id = '{BAD}'");
-                    assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
-                }
-            }
             h.clock.advance(5_000);
             h.tick().unwrap();
             let send = |h: &mut H, swarm: &str, key: String| {
@@ -2211,6 +2202,16 @@ mod tests {
                 assert!(raw(&h).execute(&sql, []).unwrap() > 0);
                 send(&mut h, BAD, "refused".to_owned());
                 assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            }
+            // It got its messages while the kernel had it (SPEC §14.2).
+            if native {
+                for set in [
+                    "swarm_authority SET authority = 'native'",
+                    "paseo_swarms SET native_mode = 'shadow', mode_revision = 0",
+                ] {
+                    let sql = format!("UPDATE {set} WHERE swarm_id = '{BAD}'");
+                    assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                }
             }
             h.clock.advance(5_000);
             let events = h.tick().unwrap();
@@ -3486,7 +3487,9 @@ mod tests {
         // Without a driver nobody may do anything, and the leases are those of nobody.
         db.execute_batch(
             "DELETE FROM grants;
-             UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL;
+             UPDATE deliveries SET holder = NULL, holder_attach_epoch = NULL, holder_driver_epoch = NULL, lease_open = 0,
+                 terminal_at = iif(state = 'dispatching', 1, terminal_at),
+                 state = iif(state = 'dispatching', 'failed', state);
              UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
                  lease_driver_epoch = NULL, lease_idempotent = NULL",
         )
@@ -6041,7 +6044,9 @@ mod tests {
             raw(&h)
                 .execute_batch(&format!(
                     "DELETE FROM grants WHERE swarm_id = '{BAD}';
-                     UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL
+                     UPDATE deliveries SET holder = NULL, holder_attach_epoch = NULL, holder_driver_epoch = NULL, lease_open = 0,
+                 terminal_at = iif(state = 'dispatching', 1, terminal_at),
+                 state = iif(state = 'dispatching', 'failed', state)
                        WHERE swarm = '{BAD}';
                      UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
                          lease_driver_epoch = NULL, lease_idempotent = NULL
@@ -6696,7 +6701,9 @@ mod tests {
                 format!("UPDATE swarm_authority SET driver_epoch = {n} WHERE swarm_id = '{BAD}'")
             };
             let no_delivery =
-                "UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL";
+                "UPDATE deliveries SET holder = NULL, holder_attach_epoch = NULL, holder_driver_epoch = NULL, lease_open = 0,
+                 terminal_at = iif(state = 'dispatching', 1, terminal_at),
+                 state = iif(state = 'dispatching', 'failed', state)";
             let no_intent = "UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
                 lease_driver_epoch = NULL, lease_idempotent = NULL";
             let again = format!(

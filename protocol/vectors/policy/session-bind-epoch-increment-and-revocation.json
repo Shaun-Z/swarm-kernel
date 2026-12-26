@@ -10,6 +10,7 @@
         "name": "bind_first_epoch",
         "caller_role": "driver",
         "method": "session.bind",
+        "intent": "create",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
@@ -17,6 +18,7 @@
             "kind": "paseo",
             "agent_id": "ag-alice-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
         }
       },
@@ -31,6 +33,7 @@
             "kind": "paseo",
             "agent_id": "ag-alice-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
         }
       },
@@ -38,6 +41,7 @@
         "name": "bind_re_bind_revokes_epoch_1",
         "caller_role": "driver",
         "method": "session.bind",
+        "intent": "reset",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
@@ -45,6 +49,7 @@
             "kind": "paseo",
             "agent_id": "ag-alice-2"
           },
+          "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-2"
         }
       },
@@ -59,6 +64,7 @@
             "kind": "paseo",
             "agent_id": "ag-ghost"
           },
+          "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-3"
         }
       },
@@ -73,11 +79,13 @@
             "kind": "paseo",
             "agent_id": "ag-op"
           },
+          "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-4"
         }
       }
     ],
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -132,7 +140,8 @@
           ],
           "capabilities": [
             "ack",
-            "idempotent_deliver"
+            "idempotent_deliver",
+            "lifecycle"
           ]
         }
       },

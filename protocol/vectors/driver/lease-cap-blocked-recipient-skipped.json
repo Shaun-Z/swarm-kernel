@@ -5,6 +5,7 @@
   "description": "SPEC e2f9a6e §7.1 — a recipient blocked by its provider cap is skipped: bob (codex) is idle but carol's running codex session fills cap 1, while dave (claude, uncapped) is idle. max 1 leases dave's older-eligible delivery even though bob's head has the lower seq. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

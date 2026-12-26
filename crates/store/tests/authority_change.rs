@@ -315,6 +315,17 @@ mod tests {
             self.done(who, "driver.attach", &p);
         }
 
+        /// Runs `f` while the kernel has this `native` Swarm. So come its messages and
+        /// leases, which no kernel gives a `native` Swarm (SPEC §14.2).
+        fn under_the_kernel(&mut self, f: impl FnOnce(&mut Self)) {
+            let host = self.h.to_kernel().unwrap();
+            for who in ["a", "b"] {
+                self.attach(who);
+            }
+            f(self);
+            self.h.to_host(host).unwrap();
+        }
+
         fn restart(self) -> Self {
             let h = self.h.restart().unwrap();
             let mut w = Self { h, ..self };
@@ -2676,29 +2687,31 @@ mod tests {
                 ("bob", "dora"),
             ];
             // Per pair one that may have arrived, one with an open lease, one that waits.
-            for round in 0..3 {
-                for (from, to) in pairs {
-                    let p = json!({"swarm_id": SWARM, "from": pins[from], "to": to,
-                        "thread_id": format!("t{round}"), "summary": "s", "body": "b",
-                        "idempotency_key": w.op()});
-                    w.call(driver_of(from), "message.send", &p).unwrap();
-                }
-                if round < 2 {
-                    for who in ["a", "b"] {
-                        let r = w.call(who, "driver.lease", &json!({"max": 8}));
-                        for l in r.unwrap()["leases"].as_array().unwrap() {
-                            w.given
-                                .insert(l["delivery_id"].as_str().unwrap().to_owned());
-                            if round == 0 {
-                                let p = json!({"delivery_id": l["delivery_id"],
-                                    "lease_epoch": l["lease_epoch"], "outcome":
-                                        {"kind": "uncertain", "reason": "turn_canceled"}});
-                                w.call(who, "driver.report", &p).unwrap();
+            w.under_the_kernel(|w| {
+                for round in 0..3 {
+                    for (from, to) in pairs {
+                        let p = json!({"swarm_id": SWARM, "from": pins[from], "to": to,
+                            "thread_id": format!("t{round}"), "summary": "s", "body": "b",
+                            "idempotency_key": w.op()});
+                        w.call(driver_of(from), "message.send", &p).unwrap();
+                    }
+                    if round < 2 {
+                        for who in ["a", "b"] {
+                            let r = w.call(who, "driver.lease", &json!({"max": 8}));
+                            for l in r.unwrap()["leases"].as_array().unwrap() {
+                                w.given
+                                    .insert(l["delivery_id"].as_str().unwrap().to_owned());
+                                if round == 0 {
+                                    let p = json!({"delivery_id": l["delivery_id"],
+                                        "lease_epoch": l["lease_epoch"], "outcome":
+                                            {"kind": "uncertain", "reason": "turn_canceled"}});
+                                    w.call(who, "driver.report", &p).unwrap();
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
             let of = |w: &World, dora: bool| {
                 let not = if dora { "" } else { "NOT" };
                 w.rows(&format!(
@@ -2750,10 +2763,12 @@ mod tests {
                     let p = json!({"swarm_id": SWARM, "from": pin, "to": "bob",
                         "thread_id": "t", "summary": "s", "body": "b",
                         "idempotency_key": "one"});
-                    w.call("a", "message.send", &p).unwrap();
-                    let r = w.call("b", "driver.lease", &json!({"max": 1}));
-                    let id = r.unwrap()["leases"][0]["delivery_id"].clone();
-                    w.given.insert(id.as_str().unwrap().to_owned());
+                    w.under_the_kernel(|w| {
+                        w.call("a", "message.send", &p).unwrap();
+                        let r = w.call("b", "driver.lease", &json!({"max": 1}));
+                        let id = r.unwrap()["leases"][0]["delivery_id"].clone();
+                        w.given.insert(id.as_str().unwrap().to_owned());
+                    });
                 }
                 let last = w.prepare(how);
                 let r = w.finish(&last).unwrap();

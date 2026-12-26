@@ -5,6 +5,7 @@
   "description": "db5c607 §7.1 — at lease time the kernel re-checks that the sender may still message the recipient. A denial applies authorization loss: expired when outcome_unknown is false, uncertain when it is true. A policy commit revokes alice's team.message grant before the lease call. [ATK-005, V1-SEC-10]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -76,6 +77,9 @@
           ]
         }
       },
+      "passphrases": [
+        "operator"
+      ],
       "sessions": [
         {
           "member_id": "alice",
@@ -165,6 +169,7 @@
         "name": "revoke_alice_message",
         "caller": "operator",
         "method": "policy.commit",
+        "approved": true,
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "expected_revision": 1,
@@ -211,7 +216,8 @@
               "expiry_minutes": 30
             }
           },
-          "operation_id": "revoke-1"
+          "operation_id": "revoke-1",
+          "plan": []
         }
       },
       {

@@ -5,6 +5,7 @@
   "description": "SPEC e2f9a6e §7.1 — the lease-time re-check is at member level. Alice's session is rebound to a new epoch after admission, yet her queued delivery is still leased; after a policy commit removes alice from the members, the next queued delivery loses authorization and becomes expired (outcome_unknown false). [ATK-005, V1-SEC-10]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -67,10 +68,14 @@
           ],
           "capabilities": [
             "ack",
-            "idempotent_deliver"
+            "idempotent_deliver",
+            "lifecycle"
           ]
         }
       },
+      "passphrases": [
+        "operator"
+      ],
       "sessions": [
         {
           "member_id": "alice",
@@ -154,6 +159,7 @@
         "name": "rebind_alice_epoch2",
         "caller": "driver_a",
         "method": "session.bind",
+        "intent": "reset",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "member_id": "alice",
@@ -161,6 +167,7 @@
             "kind": "paseo",
             "agent_id": "ag-alice-2"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-rebind"
         }
       },
@@ -188,6 +195,7 @@
         "name": "revoke_alice_membership",
         "caller": "operator",
         "method": "policy.commit",
+        "approved": true,
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "expected_revision": 1,
@@ -229,7 +237,17 @@
               "expiry_minutes": 30
             }
           },
-          "operation_id": "revoke-alice"
+          "operation_id": "revoke-alice",
+          "plan": [
+            {
+              "action": "archive",
+              "member_id": "alice",
+              "replay_key": "rk-alice",
+              "expected_session": {
+                "use_session_from": "rebind_alice_epoch2"
+              }
+            }
+          ]
         }
       },
       {

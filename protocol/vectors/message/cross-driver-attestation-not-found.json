@@ -5,6 +5,7 @@
   "description": "db5c607 §7 — a driver may name a session in from/viewer only if that session was bound through the same driver principal; any other session gets not_found as if unknown, for message.send, message.get and message.list. The owning driver still reads the same message. [V1-SEC-05, ATK-014]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",

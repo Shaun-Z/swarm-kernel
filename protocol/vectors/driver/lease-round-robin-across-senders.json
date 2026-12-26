@@ -5,6 +5,7 @@
   "description": "SPEC 31510c8 §7.1 — among eligible sender heads for one recipient, the kernel leases the sender leased to that recipient least recently (never leased = least recent); ties go to the earliest head in local admission order (lowest (origin_node, origin_seq)), and the per-recipient order survives restarts. Case 1: after alice's a1 is handed off, carol's c1 is leased before alice's a2. Case 2: both heads are never leased, so the tie goes to carol's lower seq even though alice's head is otherwise first. Leases use max:1 so the order is the only signal. [ATK-010]",
   "input": {
     "fixture": {
+      "attached": true,
       "policy": {
         "format": 1,
         "orchestrator_member_id": "lead",
@@ -290,6 +291,7 @@
       {
         "name": "tie_break_lowest_seq_head_wins",
         "fixture": {
+          "attached": true,
           "messages": [
             {
               "message_id": {

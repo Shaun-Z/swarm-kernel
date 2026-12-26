@@ -550,7 +550,8 @@ mod tests {
                     .unwrap();
                 s.epoch = s.epoch.next().unwrap();
                 s.session_id = "sess_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-                store.bind_session(s, operation("bind")).unwrap();
+                swarm_kernel_testkit::backend::bind_session(&mut store, s, operation("bind"))
+                    .unwrap();
             }
             End::Removed => {
                 let old = store.policy(&swarm).unwrap().unwrap();

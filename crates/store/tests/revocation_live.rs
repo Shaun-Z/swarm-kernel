@@ -198,7 +198,8 @@ mod tests {
         fn apply(&self, db: &Connection) {
             let (t, c, key) = (self.table, self.column, self.key());
             db.execute_batch(&format!(
-                "CREATE TEMP TABLE kept AS SELECT rowid AS r, {c} AS v FROM {t}
+                "PRAGMA ignore_check_constraints = ON;
+                 CREATE TEMP TABLE kept AS SELECT rowid AS r, {c} AS v FROM {t}
                      WHERE {key} = '{SWARM}';
                  UPDATE {t} SET {c} = {} WHERE {key} = '{SWARM}';",
                 self.value
