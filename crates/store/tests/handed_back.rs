@@ -1329,6 +1329,14 @@ mod tests {
         assert_eq!(r.err(), Some(refused("conflict", "open_deliveries")));
         assert_eq!(w.h.service.store().snapshot().unwrap(), before);
         hide(&w, "uncertain", "queued");
+        // One that is there only after the first look is found in the transaction.
+        let db = w.db();
+        let appears = move || assert_eq!(db.execute(sql, []).unwrap(), 1);
+        w.h.faults.hook(points::SWITCH, appears);
+        let r = w.call("operator", "paseo.swarm.mode.commit", &p);
+        assert_eq!(r.err(), Some(refused("conflict", "open_deliveries")));
+        assert_eq!(w.h.service.store().snapshot().unwrap(), before);
+        hide(&w, "uncertain", "queued");
         w.call("operator", "paseo.swarm.mode.commit", &p).unwrap();
     }
 
