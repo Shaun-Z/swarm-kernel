@@ -2262,3 +2262,25 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 **Unknown data of an error.** A client goes by the `code`, and shows nothing of data that it does not know: neither in a log nor to its user.
 
 **Tests for clients.** `growth_proxy`, an example program of `crates/testkit`, stands between a client and a real kernel and adds what a later kernel could: an unknown field in every object that is not closed, an unknown event before some answers, and on request an unknown value of one enum. A client that keeps this section passes its own tests behind it.
+
+### 15.16 What a client tells its user, and what it repeats
+
+These are mistakes that a client makes easily, because each answer is right and says less than it seems to.
+
+- **A pushed message stays in the inbox until it is acknowledged.** A session that gets its messages both ways sees such a message twice. It acknowledges what was pushed to it too, and follows `next_cursor` of `message.inbox` to the end.
+- **`expired` does not always mean "never arrived".** With `outcome_unknown: true` an earlier attempt may have delivered the message, and with `exposed: true` the recipient may have read it (§15.9). A client says so, and does not offer to send the message again without that warning.
+- **`forbidden`** is not repeated: the rights have to change first. With the reason `not_live` the rights are there, but the member or one above it has no current session. To repeat the call helps only after that has changed.
+- **A suspended session** (§15.4) is not broken. Its own calls are refused, and its messages wait. Only a human ends the suspension, with `session accept` (§12.3). A client shows this and does not end the session.
+- **`unauthenticated` in the middle of a request** takes nothing back: what the request had written before stays. A client repeats the request only with the same `operation_id` or `idempotency_key`, and with a valid credential.
+
+### 15.17 Several devices
+
+0.4 serves one device. The shapes of 0.4 already fit several: no ID holds a path or a host, a `message_id` names the node where it began, and a session belongs to a driver principal and not to a connection. These rules hold from now on, so that nothing that is stored or built today gets in the way:
+
+- **One driver principal is one installation on one device.** Two devices with the same driver token look like one driver that connects again, and each `driver.attach` ends the leases of the other.
+- **`locator` is a name of the Project that the operator chooses,** with the same meaning on every device. The kernel compares it and never opens it. A path of this device is allowed only as long as the Project is used on one device.
+- **Every time in an answer is of the clock of the kernel that holds the Swarm.** A client does not compare it with its own clock. A driver measures a lease by `lease_ttl_ms`, from the moment when it asked for it.
+- **No param of the core has an absolute time of a client.**
+- **The scope of a `files.*` grant is a text.** Only the harness knows which files it means, and on which device.
+
+What several devices still need can come within 0.4 (§15.15): a target device for a `create`, a list of Swarms for a driver principal, a credential that is bound to a key, and the home node of a Swarm in `swarm.list`.

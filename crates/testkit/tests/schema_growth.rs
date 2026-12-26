@@ -259,6 +259,26 @@ fn the_spec_names_every_closed_object() {
     assert_eq!(marked, named);
 }
 
+/// Two devices have two clocks (SPEC §15.17). The extension, which lives on one, has times.
+#[test]
+fn no_param_of_the_core_has_a_time_of_its_client() {
+    let params = reach(Registry::get(), taken);
+    let times = |f: &Found<'_>| -> Vec<String> {
+        let fields = f.schema.get("properties").and_then(Value::as_object);
+        let time = |(name, s): &(&String, &Value)| {
+            name.ends_with("_at_ms") || s.to_string().contains("timestamp_ms")
+        };
+        let named = fields.into_iter().flatten().filter(time);
+        named.map(|(name, _)| name.clone()).collect()
+    };
+    let (extension, core): (Vec<_>, Vec<_>) = params
+        .iter()
+        .flat_map(|(place, f)| times(f).into_iter().map(move |t| format!("{place}/{t}")))
+        .partition(|place| place.contains("ext-paseo"));
+    assert_eq!(core, Vec::<String>::new());
+    assert!(!extension.is_empty(), "the walk finds times");
+}
+
 /// The vectors for clients show answers of today with more in them, and nothing else.
 #[test]
 fn the_vectors_for_clients_are_answers_of_today_with_more() {
