@@ -4681,7 +4681,9 @@ mod tests {
             ] {
                 out.push(("operator", method, json!({"swarm_id": BAD})));
             }
-            out.push(("operator", "swarm.list", json!({})));
+            for role in ["operator", "driver", "observer"] {
+                out.push((role, "swarm.list", json!({})));
+            }
             for scope in ["remove", "stop_all"] {
                 let mut p = json!({"swarm_id": BAD, "scope": scope,
                 "operation_id": format!("f-{scope}")});
