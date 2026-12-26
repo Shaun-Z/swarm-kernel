@@ -80,7 +80,7 @@ mod tests {
     fn steps(
         swarm: SwarmId,
         record: &AuthorityRecord,
-        by: &Verified,
+        by: Verified,
     ) -> Vec<(&'static str, SwitchStep)> {
         let id = TransitionId::from_u128(1);
         let revisions = Revisions {
@@ -152,7 +152,7 @@ mod tests {
                 SwitchStep::Offline(Box::new(OfflineDowngrade {
                     operator: OP.parse().unwrap(),
                     operator_epoch: 1,
-                    by: by.clone(),
+                    by,
                     expected: revisions,
                     expected_driver_epoch: record.driver_epoch,
                     abort: None,
@@ -205,7 +205,7 @@ mod tests {
                 store.seed_authority(r).unwrap();
             }
             let before = store.snapshot_text();
-            for (name, step) in steps(swarm, &clean, &by) {
+            for (name, step) in steps(swarm, &clean, by) {
                 let refused = store
                     .switch(SwitchWrite {
                         swarm,

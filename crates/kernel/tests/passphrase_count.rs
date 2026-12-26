@@ -314,7 +314,7 @@ mod tests {
             _: String,
             _: Option<String>,
             _: u64,
-            _: &Verified,
+            _: Verified,
             _: AuditEvent,
             _: WallMs,
         ) -> Result<(), StoreError> {
@@ -325,7 +325,7 @@ mod tests {
             &mut self,
             _: Grant,
             _: u64,
-            _: &Verified,
+            _: Verified,
             _: AuditEvent,
         ) -> Result<(), StoreError> {
             unreachable!()
@@ -365,7 +365,7 @@ mod tests {
             &mut self,
             _: &OperatorId,
             _: u64,
-            _: &Verified,
+            _: Verified,
             _: &SwarmId,
             _: &[SeenSession],
             _: WallMs,
@@ -593,7 +593,7 @@ mod tests {
     /// secret may have changed.
     fn an_old_secret_approves_nothing(s: &mut (impl OperatorStore + PrincipalStore)) {
         two(s);
-        let new = |s: &mut dyn OperatorStore, phc: &str, recovery: Option<&str>, by: &Verified| {
+        let new = |s: &mut dyn OperatorStore, phc: &str, recovery: Option<&str>, by: Verified| {
             let (phc, recovery) = (phc.to_owned(), recovery.map(str::to_owned));
             s.replace_passphrase(phc, recovery, 1, by, event(), WallMs(NOW))
         };
@@ -612,32 +612,32 @@ mod tests {
             expires_at: WallMs(NOW + 1_000),
             consumed_at: None,
         };
-        let passphrase = by(op(), Which::Passphrase, "p");
-        let recovery = by(op(), Which::Recovery, "r");
-        let others = by(other(), Which::Passphrase, "p");
-        s.issue_grant(grant(1), 1, &passphrase, event()).unwrap();
+        let passphrase = || by(op(), Which::Passphrase, "p");
+        let recovery = || by(op(), Which::Recovery, "r");
+        let others = || by(other(), Which::Passphrase, "p");
+        s.issue_grant(grant(1), 1, passphrase(), event()).unwrap();
         let foreign = Grant {
             principal: other(),
             ..grant(3)
         };
-        s.issue_grant(foreign, 1, &others, event()).unwrap();
+        s.issue_grant(foreign, 1, others(), event()).unwrap();
         let grants = |s: &dyn OperatorStore, of| s.operation_grants(&of, &[1; 32]).unwrap().len();
-        new(s, "p2", None, &passphrase).unwrap();
+        new(s, "p2", None, passphrase()).unwrap();
         // What the old one approved is gone, and nobody else's.
         assert_eq!((grants(s, op()), grants(s, other())), (0, 1));
         let changed = Err(StoreError::SecretChanged);
-        assert_eq!(s.rely_on_secret(0, &passphrase), changed);
-        assert_eq!(s.issue_grant(grant(2), 1, &passphrase, event()), changed);
-        assert_eq!(new(s, "p3", None, &passphrase), changed);
+        assert_eq!(s.rely_on_secret(0, &passphrase()), changed);
+        assert_eq!(s.issue_grant(grant(2), 1, passphrase(), event()), changed);
+        assert_eq!(new(s, "p3", None, passphrase()), changed);
         // The recovery code is still the same.
-        s.rely_on_secret(0, &recovery).unwrap();
-        new(s, "p3", Some("r2"), &recovery).unwrap();
-        assert_eq!(s.rely_on_secret(0, &recovery), changed);
+        s.rely_on_secret(0, &recovery()).unwrap();
+        new(s, "p3", Some("r2"), recovery()).unwrap();
+        assert_eq!(s.rely_on_secret(0, &recovery()), changed);
         // Nobody acts with the secret of another operator, also when the hash is the same.
-        s.rely_on_secret(0, &others).unwrap();
-        new(s, "p", None, &by(op(), Which::Passphrase, "p3")).unwrap();
-        assert_eq!(s.issue_grant(grant(2), 1, &others, event()), changed);
-        s.issue_grant(grant(2), 1, &passphrase, event()).unwrap();
+        s.rely_on_secret(0, &others()).unwrap();
+        new(s, "p", None, by(op(), Which::Passphrase, "p3")).unwrap();
+        assert_eq!(s.issue_grant(grant(2), 1, others(), event()), changed);
+        s.issue_grant(grant(2), 1, passphrase(), event()).unwrap();
     }
 
     #[test]
@@ -702,7 +702,7 @@ mod tests {
             let phc = "another".to_owned();
             let by = approval(&mut others, &op());
             others
-                .replace_passphrase(phc, None, 1, &by, event(), WallMs(NOW))
+                .replace_passphrase(phc, None, 1, by, event(), WallMs(NOW))
                 .unwrap();
         });
         let e = approve(&mut s, &mut Human::new(PASS)).unwrap_err();

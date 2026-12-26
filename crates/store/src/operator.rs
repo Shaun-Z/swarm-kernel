@@ -548,7 +548,7 @@ impl OperatorStore for SqliteStore {
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         event: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
@@ -558,7 +558,7 @@ impl OperatorStore for SqliteStore {
             Of::Nobody("principal or passphrase"),
             |tx, _| {
                 let operator = &by.operator;
-                check_approval(tx, operator, expected_epoch, by)?;
+                check_approval(tx, operator, expected_epoch, &by)?;
                 let changed = tx
                     .execute(
                         "UPDATE operator_passphrase
@@ -629,7 +629,7 @@ impl OperatorStore for SqliteStore {
         &mut self,
         g: Grant,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         event: AuditEvent,
     ) -> Result<(), StoreError> {
         self.write(
@@ -637,7 +637,7 @@ impl OperatorStore for SqliteStore {
             points::GRANT_COMMIT,
             Of::Nobody("principal or approval"),
             |tx, faults| {
-                check_approval(tx, &g.principal, expected_epoch, by)?;
+                check_approval(tx, &g.principal, expected_epoch, &by)?;
                 tx.execute(
                     &format!(
                         "INSERT INTO operator_grants ({GRANT_COLUMNS})
@@ -669,12 +669,12 @@ impl OperatorStore for SqliteStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,
     ) -> Result<Acceptance, StoreError> {
-        crate::sessions::accept(self, operator, expected_epoch, by, swarm, seen, at)
+        crate::sessions::accept(self, operator, expected_epoch, &by, swarm, seen, at)
     }
 
     fn delete_grant(

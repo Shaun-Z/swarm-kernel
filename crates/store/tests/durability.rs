@@ -698,7 +698,7 @@ mod tests {
                     consumed_at: None,
                 },
                 1,
-                &by,
+                by,
                 AuditEvent {
                     kind: "operator.grant.issued",
                     detail: String::new(),

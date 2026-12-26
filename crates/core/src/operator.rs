@@ -221,7 +221,10 @@ impl fmt::Debug for StoredHash {
 /// The operator's approval: the stored hash that a typed secret matched. Everything that a
 /// secret allows asks for it, and is only done while the operator still has this hash: a new
 /// passphrase ends the commands that wait with the old one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It is of one act: every act takes it by value, and it is not `Clone`. So a second act needs
+/// the secret once more.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Verified {
     pub operator: OperatorId,
     pub secret: Secret,
@@ -432,7 +435,7 @@ pub trait OperatorStore {
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
@@ -463,7 +466,7 @@ pub trait OperatorStore {
         &mut self,
         grant: Grant,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
     /// Deletes a grant whose receipt could not be written.
@@ -501,7 +504,7 @@ pub trait OperatorStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,

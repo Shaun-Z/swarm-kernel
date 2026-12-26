@@ -2251,13 +2251,13 @@ impl OperatorStore for MemoryStore {
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
         self.write(points::PASSPHRASE, |t| {
             let operator = &by.operator;
-            check_approval(t, operator, expected_epoch, by)?;
+            check_approval(t, operator, expected_epoch, &by)?;
             let r = t
                 .passphrases
                 .get_mut(operator)
@@ -2318,11 +2318,11 @@ impl OperatorStore for MemoryStore {
         &mut self,
         grant: Grant,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
         self.write(points::GRANT, |t| {
-            check_approval(t, &grant.principal, expected_epoch, by)?;
+            check_approval(t, &grant.principal, expected_epoch, &by)?;
             if t.operator_grants.contains_key(&grant.grant_id) {
                 return Err(StoreError::Conflict);
             }
@@ -2341,13 +2341,13 @@ impl OperatorStore for MemoryStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
-        by: &Verified,
+        by: Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,
     ) -> Result<Acceptance, StoreError> {
         self.write(points::ACCEPT, |t| {
-            check_approval(t, operator, expected_epoch, by)?;
+            check_approval(t, operator, expected_epoch, &by)?;
             let who = PrincipalRef::Operator(*operator);
             if !t.grants.contains(&(who, *swarm)) {
                 return Err(StoreError::Conflict);

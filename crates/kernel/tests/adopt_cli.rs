@@ -106,7 +106,7 @@ mod tests {
         let phc = "another".to_owned();
         let by = swarm_kernel_testkit::harness::approval(&mut store, &op);
         store
-            .replace_passphrase(phc, None, 1, &by, event, WallMs(NOW))
+            .replace_passphrase(phc, None, 1, by, event, WallMs(NOW))
             .unwrap();
     }
 

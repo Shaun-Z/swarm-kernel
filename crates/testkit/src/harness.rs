@@ -1281,7 +1281,7 @@ pub fn accept_sessions<S: FixtureStore>(
     at: WallMs,
 ) -> Result<Acceptance, StoreError> {
     let by = approval(store, operator);
-    store.accept_sessions(operator, epoch, &by, swarm, seen, at)
+    store.accept_sessions(operator, epoch, by, swarm, seen, at)
 }
 
 /// [`Service::offline_downgrade`] with the [`approval`] of its operator.

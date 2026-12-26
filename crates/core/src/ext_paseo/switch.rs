@@ -341,7 +341,7 @@ pub struct ModeChange {
 
 /// One step of a switch, written in one store transaction with its audit events
 /// and operation record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SwitchStep {
     /// Inserts the open transition. The Swarm's stored revisions and `driver_epoch`
     /// must equal `detail.revisions` and `expected_driver_epoch`, its authority
@@ -386,7 +386,7 @@ pub const OFFLINE_ABORT_REASON: &str = "offline_downgrade";
 /// (settlements, superseded proposals, its audit and the operation record), sets the
 /// authority change and inserts the hand-back record (no `transition`). Any mismatch
 /// is [`StoreError::Conflict`] and changes nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct OfflineDowngrade {
     pub operator: OperatorId,
     pub operator_epoch: u64,
@@ -422,7 +422,7 @@ pub fn adopter_in(detail: &str) -> Option<OperatorId> {
 /// live drivers and observers under `operator`. It then adds the Swarm to the scopes
 /// of `operator` and `granted`, closes `open` as `aborted` with
 /// [`ADOPTED_ABORT_REASON`]. Any mismatch is [`StoreError::Conflict`] and changes nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Adoption {
     pub operator: OperatorId,
     pub operator_epoch: u64,
@@ -488,7 +488,7 @@ pub struct SwitchCommit {
 /// A switch step for `swarm` at `at`. `operation` is `None` only for a commit or an
 /// offline downgrade, whose operation travels in its lifecycle write, and for an
 /// adoption, which has none.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SwitchWrite {
     pub swarm: SwarmId,
     pub at: WallMs,

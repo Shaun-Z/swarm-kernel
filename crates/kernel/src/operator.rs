@@ -238,7 +238,7 @@ pub fn change<S: OperatorStore + PrincipalStore, T: Terminal>(
             phc,
             recovery,
             epoch,
-            &by,
+            by,
             AuditEvent {
                 kind: "operator.passphrase.changed",
                 detail: format!("principal_id {op} recovery_code_rotated {new_recovery_code}"),
@@ -273,7 +273,7 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
             phc,
             Some(recovery),
             epoch,
-            &by,
+            by,
             AuditEvent {
                 kind: "operator.passphrase.recovered",
                 detail: format!("principal_id {op} recovery_code_rotated true"),
@@ -527,7 +527,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
         ),
     };
     let expires_at = grant.expires_at;
-    store.issue_grant(grant, epoch, &by, issued).map_err(|e| {
+    store.issue_grant(grant, epoch, by, issued).map_err(|e| {
         approved(
             &e,
             "the grant was not stored (the operator changed meanwhile?)",

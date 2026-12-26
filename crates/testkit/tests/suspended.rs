@@ -10,7 +10,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use swarm_kernel_core::ids::{Epoch, SwarmId};
-    use swarm_kernel_core::operator::{Acceptance, OperatorStore as _, SeenSession};
+    use swarm_kernel_core::operator::{Acceptance, OperatorStore as _, SeenSession, Verified};
     use swarm_kernel_core::traits::{
         ControlStore as _, FaultInjector, InjectedFault, NoFaults, PrincipalRef,
         PrincipalStore as _, StoreError, WallMs,
@@ -841,9 +841,14 @@ mod tests {
         let op = OP.parse().expect("operator");
         let swarm: SwarmId = SWARM.parse().expect("swarm");
         // Before the faults, which are for the write alone.
-        let by = swarm_kernel_testkit::harness::approval(w.h.service.store_mut(), &op);
+        let approval = swarm_kernel_testkit::harness::approval(w.h.service.store_mut(), &op);
         let accept = |store: &mut SqliteStore| {
-            let changed = store.accept_sessions(&op, 1, &by, &swarm, &seen, WallMs(NOW + 2))?;
+            let by = Verified {
+                operator: approval.operator,
+                secret: approval.secret,
+                hash: approval.hash.clone(),
+            };
+            let changed = store.accept_sessions(&op, 1, by, &swarm, &seen, WallMs(NOW + 2))?;
             assert_eq!(changed, Acceptance::Done { still_suspended: 0 });
             Ok(())
         };
