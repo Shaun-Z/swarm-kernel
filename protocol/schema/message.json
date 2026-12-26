@@ -141,7 +141,7 @@
                   "closed",
                   "not_found"
                 ],
-                "x-unknown": "Not acknowledged: ask again."
+                "x-unknown": "Not acknowledged: ask again later, and not without a limit."
               }
             },
             "required": [

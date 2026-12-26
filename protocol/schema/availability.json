@@ -113,7 +113,13 @@
       "additionalProperties": false
     },
     "member_availability": {
-      "description": "`availability` of a `swarm.status` member row. Durations at `as_of.read_at_ms`.",
+      "description": "`availability` of a `swarm.status` member row. Durations at `as_of.read_at_ms`. A shape of its own for each state, and a state that a client does not know has the meaning of `availability_state`.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/availability_state"
+        }
+      },
       "oneOf": [
         {
           "type": "object",
@@ -174,7 +180,13 @@
       ]
     },
     "recipient_availability": {
-      "description": "`recipient_availability` of a `message.send` result. It names no reason.",
+      "description": "`recipient_availability` of a `message.send` result. It names no reason. A shape of its own for each state, and a state that a client does not know has the meaning of `availability_state`.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/availability_state"
+        }
+      },
       "oneOf": [
         {
           "type": "object",

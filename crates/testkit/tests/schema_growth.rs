@@ -4,13 +4,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swarm_kernel_proto::envelope::{EventName, Method};
-use swarm_kernel_testkit::growth::{EVENT, FIELD, VALUE};
+use swarm_kernel_testkit::growth::{Connection, EVENT, FIELD, VALUE};
 use swarm_kernel_testkit::schema::Registry;
 use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
+
+/// Each field of an answer with a fixed value.
+const FIXED: [&str; 18] = [
+    "authority/operation.lookup.result/status",
+    "authority/swarm.status.result/properties/members/items/pull_only",
+    "authority/swarm.status.result/properties/members/items/suspended",
+    "common/delivery_view/stranded",
+    "common/delivery_view/withdrawn",
+    "credential/session.credential.issue.result/credential_withheld",
+    "events/message.state.params/stranded",
+    "events/message.state.params/withdrawn",
+    "ext-paseo/classification/kind",
+    "handshake/auth.result/properties/principal/kind",
+    "handshake/auth.result_session/properties/principal/kind",
+    "lifecycle/member.spawn.result/outcome",
+    "message/message.send.result/state",
+    "policy/grant/capability",
+    "policy/policy/format",
+    "policy/swarm.create.result/lineage_revision",
+    "policy/swarm.create.result/policy_revision",
+    "session/session.open.result/credential_withheld",
+];
 
 /// An object or an enum that a definition leads to.
 struct Found<'a> {
@@ -143,6 +165,66 @@ fn an_unknown_value_in_an_answer_has_a_meaning() {
     assert_eq!(without, Vec::<&String>::new());
 }
 
+/// A fixed value in an answer has no `x-unknown`: another value there, and another shape of
+/// its `oneOf`, needs a capability. The list says where that is, so that a new place is a
+/// decision. The states of an availability are not in it, their object has the meaning.
+#[test]
+fn a_fixed_value_in_an_answer_is_in_the_list() {
+    let answers = reach(Registry::get(), sent);
+    let field = |f: &Found<'_>, name: &str, key: &str| {
+        let field = f.schema.get("properties").and_then(|p| p.get(name));
+        field.is_some_and(|s| s.get(key).is_some())
+    };
+    let mut found = BTreeSet::new();
+    for (place, f) in &answers {
+        let fields = f.schema.get("properties").and_then(Value::as_object);
+        for name in fields.into_iter().flatten().map(|(name, _)| name) {
+            // An `if` only asks for a value.
+            if !field(f, name, "const") || place.split('/').any(|p| p == "if") {
+                continue;
+            }
+            // The object around the shapes can say what an unknown value means.
+            let around = place.split_once("/oneOf/").map(|(around, _)| around);
+            if around.is_some_and(|a| answers.get(a).is_some_and(|f| field(f, name, "$ref"))) {
+                continue;
+            }
+            let place = place.rsplit_once(':').map_or(place.as_str(), |(_, p)| p);
+            let place = place.split("/oneOf/").next().unwrap_or(place);
+            found.insert(format!("{place}/{name}"));
+        }
+    }
+    let list = FIXED.map(str::to_owned).into();
+    assert_eq!(found, list);
+}
+
+/// The states of an availability grow at all three places, also where each has its own shape.
+#[test]
+fn an_unknown_availability_reaches_every_reader() {
+    let away = json!({"state": "unavailable", "reason": "usage_limit", "for_ms": 1, "held": 0});
+    for (method, result, at) in [
+        (
+            "message.send",
+            json!({"recipient_availability": {"state": "probing"}}),
+            "/recipient_availability",
+        ),
+        (
+            "swarm.status",
+            json!({"members": [{"member_id": "bob", "availability": away}]}),
+            "/members/0/availability",
+        ),
+    ] {
+        let later = Connection::new(Some("availability_state".to_owned()));
+        let more = later.grown(method, &json!({"id": 1, "result": result.clone()}));
+        let read = more.frame.pointer(&format!("/result{at}"));
+        let read = read.unwrap_or(&Value::Null);
+        assert_eq!(read["state"], VALUE, "{method}");
+        assert!(read.get(FIELD).is_some(), "{method}");
+        let mut today = without(read);
+        today["state"] = result.pointer(at).unwrap_or(&Value::Null)["state"].clone();
+        assert_eq!(Some(&today), result.pointer(at), "{method}");
+    }
+}
+
 #[test]
 fn what_a_client_sends_back_or_hashes_is_closed() {
     let r = Registry::get();
@@ -156,11 +238,7 @@ fn what_a_client_sends_back_or_hashes_is_closed() {
     });
     let open: Vec<_> = answers
         .iter()
-        .filter(|(_, f)| {
-            f.schema
-                .get("properties")
-                .is_some_and(|p| p != &serde_json::json!({}))
-        })
+        .filter(|(_, f)| f.schema.get("properties").is_some_and(|p| p != &json!({})))
         .filter(|(place, _)| params.contains_key(*place) || hashed.contains_key(*place))
         .filter(|(_, f)| f.closed.is_none())
         .map(|(place, _)| place)

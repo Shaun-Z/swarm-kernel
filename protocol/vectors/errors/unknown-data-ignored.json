@@ -1,5 +1,5 @@
 {
-  "id": "errors-unexpected-data-field-rejected",
+  "id": "errors-unknown-data-ignored",
   "spec_section": "6, 15.15",
   "applies_to": "client",
   "description": "A later 0.4 kernel may give an error a reason, or data, that the client does not know (SPEC §15.15). The client goes by the code, keeps the connection and puts nothing of the unknown data into a log or a message to its user. [V1-SEC-12, V1-SEC-14, ATK-009, ATK-015]",

@@ -4617,7 +4617,7 @@
                   "dropped",
                   "refused"
                 ],
-                "x-unknown": "Not known to be recorded: report it again with the same ID."
+                "x-unknown": "Not known to be recorded: report it again later with the same ID, and not without a limit."
               },
               "reason": {
                 "$ref": "#/$defs/result_reason"
@@ -4683,7 +4683,7 @@
             "recorded",
             "duplicate"
           ],
-          "x-unknown": "Not known to be recorded: report it again with the same ID."
+          "x-unknown": "Not known to be recorded: report it again later with the same ID, and not without a limit."
         }
       },
       "additionalProperties": false,

@@ -1026,7 +1026,7 @@ In a `kernel`-authority Swarm the kernel decides and records; the plugin, as the
 - Version 0.3 was 0.2 plus §12.4, §12.5 and this section. Neither it nor a lower version is offered any more (§15.1), so no rule for a lower session is left. Every rule here is a rule of 0.4, as §15 changes it.
 - The driver capabilities `lifecycle` (§5) and `idempotent_lifecycle` (§14.7) are accepted.
 - The capability `availability` (§14.15) is accepted from the roles `driver` and `operator`. It is the only capability an operator can declare. On a connection for which the kernel did not echo it, the two methods of §14.15 get `forbidden` (no `data`) and no result carries a field that §14.15 adds: its shape is that of a kernel without this section. Values can still differ, because the state is the same for everyone: `expires_at_ms` of a held message is later, and `delivery.available` is not sent for messages that wait for an unavailable member.
-- **Error data.** `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of §14 and §15 MUST carry a reason from the closed enums of §14.13 and §15.11, except where a rule says that there is no `data`. Schema: `error.json`.
+- **Error data.** `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of §14 and §15 MUST carry a reason of §14.13 or §15.11, except where a rule says that there is no `data`. Schema: `error.json`.
 
 ### 14.2 Swarm authority record, lookup and Driver attachment
 
@@ -1458,7 +1458,7 @@ A client never substitutes the queue of a harness for it.
 
 ### 14.13 Errors, reasons and limits
 
-The `data.reason` values (closed enums in `schema/error.json`; §15.11 adds those of §15):
+The `data.reason` values of this version (`schema/error.json`; §15.11 adds those of §15, and §15.15 says what a client does with one that it does not know):
 
 | Code | Reasons |
 |---|---|
@@ -2222,6 +2222,7 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 | A new value of an enum in an answer | allowed where the schema has `x-unknown` | takes the meaning in `x-unknown` |
 | A new optional param, or a new value in a param | belongs to a capability | never sends it |
 | A new method | belongs to a capability. An unknown method closes the connection (§4), so a client cannot find out by calling it | never calls it |
+| A new value where the schema has a fixed value (`const`), or a new shape of a `oneOf` | belongs to a capability. Only the `state` of an availability can get one without it: it has the meaning in `availability_state` | is never sent one |
 | A new `data.reason` | allowed | goes by `code` |
 | A new error `code`, a change of meaning, a field that goes, a new required param | needs a new protocol version | is refused in the handshake |
 
@@ -2229,9 +2230,11 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 
 **The handshake.** The proof in the answer to `hello` covers the fields that §5 names and no other. So a client ignores an unknown field there too, and a later kernel puts nothing into it that a client would rely on. The envelope of a frame (§4) gets no new field.
 
+**The discovery file** (§11) gets no new member either. A client refuses a file with one, so any change to it gets a new `format`.
+
 **Every role can declare capabilities.** A kernel ignores a name that it does not know and does not echo it (§5). For the role `session` there is none yet, and `session` clients follow the same rule: use a method, a param or a value of a capability only after the echo.
 
-**Unknown values.** Beside each enum that an answer can have, the schema says in `x-unknown` what a client makes of a value that it does not know. It is always the careful side: a state that may not be over, a delivery that may have arrived, a member that gets no new work. A client never takes an unknown value for the end of something. The same enum in params has no such meaning: there the kernel refuses an unknown value. The enums of a policy and of a grant have none either, because both grow only by a capability.
+**Unknown values.** Beside each enum that an answer can have, the schema says in `x-unknown` what a client makes of a value that it does not know. It is always the careful side: a state that may not be over, a delivery that may have arrived, a member that gets no new work. A client never takes an unknown value for the end of something. Where the schema says to read, ask or report again, a client waits before it does so and stops after a limit of its own, because the value may be a final one that it does not know. The same enum in params has no such meaning: there the kernel refuses an unknown value. The enums of a policy and of a grant have none either, because both grow only by a capability.
 
 **Closed objects.** A client hashes these objects, compares them or sends them back. If one had a field that the client does not know, the digest would be another one, or the field would be lost on the way back. They get no new field without a capability, and neither does anything inside them. A client may refuse an unknown field there. The schemas mark them with `x-closed`. A new object in an answer is open unless it is in this list:
 
