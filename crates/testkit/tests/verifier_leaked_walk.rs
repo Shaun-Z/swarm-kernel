@@ -994,6 +994,10 @@ mod tests {
             self.host.clear();
             self.attach();
             self.note("switch", "");
+            // The start compares those that the switch brought with their parents.
+            if self.random && self.dice.one_in(2) {
+                self.restart();
+            }
         }
 
         // -------------------------------------------------------- the rotation
@@ -1458,7 +1462,9 @@ mod tests {
             assert!(did.contains_key(what), "no {what}");
         }
         let grows = did.contains_key("gets the drivers of its parent");
-        assert_eq!(grows, asks, "{did:?}");
+        assert!(asks || !grows, "{did:?}");
+        // It is rare, so only the usual histories have to have it.
+        assert!(grows || !asks || seeds().start != 1, "{did:?}");
     }
 
     /// A asks for nobody: a rotation of its token changes only what is its own.
@@ -1863,6 +1869,125 @@ mod tests {
     fn what_both_asked_for_ends_and_can_be_asked_for_again() {
         both_asked::<SqliteStore>();
         both_asked::<MemoryStore>();
+    }
+
+    /// How the token of A ends in [`one_end`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum End {
+        RotateThenRevoke,
+        /// The two halves of `principal revoke --leaked`, and what comes between them.
+        Halves,
+        HalvesAndPass,
+        HalvesAndStart,
+    }
+
+    /// What is there, by name: IDs are random.
+    fn plain<S: FixtureStore + 'static>(w: &mut World<S>) -> Vec<String> {
+        let seen = w.seen();
+        let mut rows: Vec<String> = Vec::new();
+        for (m, (_, epoch, suspended)) in &seen.sessions {
+            rows.push(format!("session {m} {epoch} suspended {suspended}"));
+        }
+        for (n, m) in w.mail.iter().enumerate() {
+            rows.push(format!("mail {n} of {} {:?}", m.from, seen.mail.get(&m.id)));
+        }
+        for (m, state) in &seen.lineage {
+            rows.push(format!("generation {m} {state}"));
+        }
+        for (n, p) in w.proposals.iter().enumerate() {
+            // A pass between the halves can close it first, for another reason.
+            let closed = seen.proposals.get(&p.id).map(|s| s != "pending");
+            rows.push(format!("proposal {n} of {} closed {closed:?}", p.name));
+        }
+        for (kind, m, state) in seen.intents.values() {
+            rows.push(format!("{kind} {m} {state}"));
+        }
+        rows.sort();
+        rows
+    }
+
+    /// The history of `seed` with this end: what is there before the end, and after it and the
+    /// next passes.
+    fn one_end<S: FixtureStore + 'static>(seed: u64, end: End) -> [Vec<String>; 2] {
+        let mut w = World::<S>::new(seed, true);
+        w.trace.push(format!("seed {seed} {end:?}"));
+        w.random = true;
+        for _ in 0..w.dice.below(50).saturating_add(20) {
+            w.step();
+        }
+        let before = plain(&mut w);
+        if end == End::RotateThenRevoke {
+            w.end_what_a_left([251; 32]);
+        }
+        w.revoke();
+        match end {
+            End::RotateThenRevoke | End::Halves => {}
+            End::HalvesAndPass => drop(w.h().tick().expect("tick")),
+            End::HalvesAndStart => w.restart(),
+        }
+        if end != End::RotateThenRevoke {
+            w.end_what_a_left([0; 32]);
+        }
+        w.h().tick().expect("tick");
+        w.restart();
+        w.h().tick().expect("tick");
+        [before, plain(&mut w)]
+    }
+
+    /// Without a model of what has to end: the same random history ends once with
+    /// `principal rotate --leaked` and then `principal revoke`, and once with each way through
+    /// `principal revoke --leaked`. All leave the same. (From `verifier-critical`.)
+    fn all_ways_end_the_same<S: FixtureStore + 'static>() {
+        let mut ended = 0_u64;
+        // Four histories for each seed, so fewer seeds.
+        for seed in seeds().step_by(4) {
+            let want = one_end::<S>(seed, End::RotateThenRevoke);
+            ended = ended.saturating_add(u64::from(want[0] != want[1]));
+            for end in [End::Halves, End::HalvesAndPass, End::HalvesAndStart] {
+                let got = one_end::<S>(seed, end);
+                assert_eq!(got[0], want[0], "seed {seed} {end:?}: another history");
+                assert_eq!(got[1], want[1], "seed {seed} {end:?}");
+            }
+        }
+        assert!(ended > 0, "nothing to end");
+    }
+
+    #[test]
+    fn every_way_to_end_a_leaked_token_leaves_the_same_sqlite() {
+        all_ways_end_the_same::<SqliteStore>();
+    }
+
+    #[test]
+    fn every_way_to_end_a_leaked_token_leaves_the_same_memory() {
+        all_ways_end_the_same::<MemoryStore>();
+    }
+
+    /// A switch brought `sub` with the drivers of `kid` above it. A list that has lost one of
+    /// them would keep `sub` out of a leak, so the start finds it. (From `verifier-critical`.)
+    #[test]
+    fn the_start_compares_a_member_that_a_switch_brought_with_its_parent() {
+        for (list, sound) in [
+            (format!("[\"{DRV_A}\",\"{DRV_B}\"]"), true),
+            (format!("[\"{DRV_B}\"]"), false),
+            ("[]".to_owned(), false),
+        ] {
+            let mut w = World::<SqliteStore>::new(1, true);
+            w.spawn_below("lead", "kid", "codex");
+            w.all_work("b");
+            w.spawn_below("kid", "sub", "codex");
+            w.all_work("b");
+            w.hand_back();
+            w.host.clear();
+            w.hosts(&[("kid", "lead"), ("sub", "kid")]);
+            w.switch_without(Some("nobody"));
+            let dir = w.store().dir().expect("dir").to_owned();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            let sql = "UPDATE used_members SET asked_by = ?1 WHERE member_id = 'sub'";
+            assert_eq!(db.execute(sql, [&list]).expect("update"), 1);
+            drop(db);
+            let h = w.h.take().expect("harness").restart().expect("restart");
+            assert_eq!(h.service.is_served(&swarm()), sound, "{list}");
+        }
     }
 
     /// Two Swarms have members with the same names. What the host of one moves changes nobody in
