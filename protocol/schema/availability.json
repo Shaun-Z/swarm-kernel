@@ -14,7 +14,8 @@
         "available",
         "unavailable",
         "probing"
-      ]
+      ],
+      "x-unknown": "As `unavailable`: give no new work."
     },
     "outage_reason": {
       "description": "Recorded and returned. No kernel rule depends on it.",
@@ -26,7 +27,8 @@
         "signed_out",
         "runtime_lost",
         "unknown"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "retry_after_ms": {
       "description": "At most 7 days, counted from the kernel's commit of the report.",

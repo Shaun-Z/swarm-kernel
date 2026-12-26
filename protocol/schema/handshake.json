@@ -166,7 +166,8 @@
                   "enum": [
                     "operator",
                     "driver"
-                  ]
+                  ],
+                  "x-unknown": "Close the connection."
                 },
                 "id": {
                   "type": "string",

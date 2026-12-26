@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use swarm_kernel_server::{Caller, Event};
 
 /// Keywords that say something to a reader and nothing about a value.
-const NOTES: [&str; 11] = [
+const NOTES: [&str; 13] = [
     "$schema",
     "$id",
     "$defs",
@@ -23,6 +23,8 @@ const NOTES: [&str; 11] = [
     "replaces",
     "x-methods",
     "x-removed",
+    "x-unknown",
+    "x-closed",
 ];
 
 /// The schemas by `$id`.
@@ -86,6 +88,17 @@ impl Registry {
         first
     }
 
+    /// Every definition with its document and its name.
+    pub fn definitions(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
+        self.docs.iter().flat_map(|(id, d)| {
+            let named = d.get("$defs").and_then(Value::as_object);
+            named
+                .into_iter()
+                .flatten()
+                .map(|(name, s)| (id.as_str(), name.as_str(), s))
+        })
+    }
+
     /// What is wrong with `value` as `name`, on a connection with or without the echo.
     pub fn faults(&self, name: &str, value: &Value, echo: bool) -> Vec<String> {
         let mut out = Vec::new();
@@ -108,7 +121,8 @@ impl Registry {
         out
     }
 
-    fn resolve<'a>(&'a self, doc: &'a str, to: &str) -> Option<(&'a str, &'a Value)> {
+    /// What a `$ref` in `doc` leads to, with its document.
+    pub fn resolve<'a>(&'a self, doc: &'a str, to: &str) -> Option<(&'a str, &'a Value)> {
         let (id, pointer) = to.split_once('#').unwrap_or((to, ""));
         let (id, root) = if id.is_empty() {
             (doc, self.docs.get(doc)?)

@@ -11,7 +11,8 @@
         "reset",
         "archive",
         "cleanup"
-      ]
+      ],
+      "x-unknown": "Cannot happen, because a new kind belongs to a capability. If it does, report nothing about the intent, let its lease lapse and tell the operator."
     },
     "intent_state": {
       "enum": [
@@ -21,11 +22,13 @@
         "failed",
         "uncertain",
         "cancelled"
-      ]
+      ],
+      "x-unknown": "Not known to be over: start nothing in its place, read it again later."
     },
     "lineage_record": {
       "description": "A lineage member including terminated generations (hand-back record, SPEC §14.10).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "member_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
@@ -78,7 +81,8 @@
             "parent_removed",
             "never_bound",
             "switch_retired"
-          ]
+          ],
+          "x-unknown": "Show it and decide nothing by it."
         }
       },
       "required": [
@@ -198,7 +202,8 @@
               "depth",
               "pool",
               "rate"
-            ]
+            ],
+            "x-unknown": "Show it and decide nothing by it."
           },
           "maxItems": 5,
           "minItems": 1,
@@ -214,7 +219,8 @@
             "rejected",
             "expired",
             "superseded"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         },
         "created_at_ms": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -284,7 +290,8 @@
             "parent_removed",
             "never_bound",
             "superseded"
-          ]
+          ],
+          "x-unknown": "Show it and decide nothing by it."
         },
         "expected_session": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
@@ -642,7 +649,8 @@
                   "removed",
                   "stop_all",
                   "ancestor_terminated"
-                ]
+                ],
+                "x-unknown": "Show it and decide nothing by it."
               }
             },
             "required": [
@@ -941,7 +949,8 @@
             "done",
             "failed",
             "uncertain"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         }
       },
       "required": [
@@ -982,7 +991,8 @@
           "enum": [
             "failed",
             "pending"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         }
       },
       "required": [

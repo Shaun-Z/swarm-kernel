@@ -12,6 +12,7 @@
     "paseo_binding": {
       "description": "A binding imported by paseo.swarm.mode.commit: kind is always paseo (SPEC §15.12).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "kind": {
           "const": "paseo"
@@ -29,6 +30,7 @@
     "paseo_placement": {
       "description": "The extension's placement; the core placement_ref of an extension Swarm is the digest of this pair (SPEC §15.12).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "project_ref": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/opaque_ref"
@@ -230,7 +232,8 @@
         "rebind",
         "publish",
         "workspace"
-      ]
+      ],
+      "x-unknown": "Cannot happen, because a new kind belongs to a capability. If it does, report nothing about the intent, let its lease lapse and tell the operator."
     },
     "paseo_intent": {
       "description": "An intent with the ext.paseo echo: any kind, and the extension's fields (SPEC §14.7, §15.12).",
@@ -267,7 +270,8 @@
             "parent_removed",
             "never_bound",
             "superseded"
-          ]
+          ],
+          "x-unknown": "Show it and decide nothing by it."
         },
         "expected_session": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
@@ -802,7 +806,8 @@
           "enum": [
             "fencing_in",
             "draining_out"
-          ]
+          ],
+          "x-unknown": "The switch is not known to be over: read it again later, and act for neither side."
         },
         "drain_deadline_ms": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -952,7 +957,8 @@
                   "delivery",
                   "intent",
                   "proposal"
-                ]
+                ],
+                "x-unknown": "Show it and decide nothing by it."
               },
               "state": {
                 "type": "string",
@@ -1009,6 +1015,7 @@
     },
     "handback_header": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "handback_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/handback_id"
@@ -1138,7 +1145,8 @@
                   "delivery",
                   "intent",
                   "proposal"
-                ]
+                ],
+                "x-unknown": "Stop: do not take over the hand-back that has it."
               },
               "state": {
                 "type": "string",
@@ -1204,6 +1212,7 @@
     },
     "handback_intent": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "intent_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
@@ -1262,6 +1271,7 @@
     },
     "handback_delivery": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "delivery_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id"
@@ -1735,6 +1745,7 @@
     "manifest_entry": {
       "description": "One item of a to: native manifest (SPEC §14.9). state_at_begin is the frozen state; state is the item's current state. kind message carries delivery states and no reason; kind intent carries intent states and may carry reason. A message that is consumed when the drain begins is not in the manifest (SPEC §15.9).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "item_ref": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/opaque_ref"
@@ -1743,7 +1754,8 @@
           "enum": [
             "message",
             "intent"
-          ]
+          ],
+          "x-unknown": "The item is not known to be over: do not settle it and do not commit."
         },
         "state_at_begin": {
           "anyOf": [
@@ -1856,7 +1868,8 @@
             "session_reservation",
             "other",
             "intent"
-          ]
+          ],
+          "x-unknown": "Stop: do not take over the hand-back that has it."
         },
         "disposition": {
           "enum": [
@@ -1866,7 +1879,8 @@
             "uncertain",
             "superseded",
             "cleaned"
-          ]
+          ],
+          "x-unknown": "Stop: do not take over the hand-back that has it."
         },
         "recorded_at_ms": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -1893,7 +1907,8 @@
           "enum": [
             "fencing_in",
             "draining_out"
-          ]
+          ],
+          "x-unknown": "The switch is not known to be over: read it again later, and act for neither side."
         },
         "manifest_digest": {
           "description": "Begin's value, never recomputed per page.",
@@ -2062,6 +2077,7 @@
     "window_scope": {
       "description": "The Project and Workspace placement a window protects, supplied by the operator with the same trust as the policy baseline (SPEC §13.3); the kernel's reference for the feed and status evaluators.",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "project_ref": {
           "$ref": "#/$defs/opaque_ref"
@@ -2088,6 +2104,7 @@
     },
     "capture": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "run_id": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/idempotency_key"
@@ -3008,6 +3025,7 @@
     },
     "native": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "outcome": {
           "$ref": "#/$defs/native_outcome"
@@ -4598,7 +4616,8 @@
                   "duplicate",
                   "dropped",
                   "refused"
-                ]
+                ],
+                "x-unknown": "Not known to be recorded: report it again with the same ID."
               },
               "reason": {
                 "$ref": "#/$defs/result_reason"
@@ -4663,7 +4682,8 @@
           "enum": [
             "recorded",
             "duplicate"
-          ]
+          ],
+          "x-unknown": "Not known to be recorded: report it again with the same ID."
         }
       },
       "additionalProperties": false,
@@ -4717,7 +4737,8 @@
                   "restore",
                   "feed",
                   "status"
-                ]
+                ],
+                "x-unknown": "Show it, and count the row neither as equal nor as different."
               },
               "stage": {
                 "enum": [
@@ -4727,7 +4748,8 @@
                   "handoff",
                   "expiry",
                   "outcome"
-                ]
+                ],
+                "x-unknown": "Show it, and count the row neither as equal nor as different."
               },
               "counts": {
                 "type": "object",
@@ -4811,7 +4833,8 @@
                 "enum": [
                   "observer",
                   "kernel"
-                ]
+                ],
+                "x-unknown": "Show it and decide nothing by it."
               },
               "reason": {
                 "type": "string",
@@ -4956,7 +4979,8 @@
                   "restore",
                   "feed",
                   "status"
-                ]
+                ],
+                "x-unknown": "Show it, and count the row neither as equal nor as different."
               },
               "stage": {
                 "enum": [
@@ -4966,7 +4990,8 @@
                   "handoff",
                   "expiry",
                   "outcome"
-                ]
+                ],
+                "x-unknown": "Show it, and count the row neither as equal nor as different."
               },
               "observed_at": {
                 "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -5060,10 +5085,12 @@
         "store_full",
         "queue_share"
       ],
+      "x-unknown": "Show it and decide nothing by it.",
       "description": "refused: the first seven (SPEC §13.4); dropped: rate_limit, store_full (per window or per kernel) or queue_share (§13.7)."
     },
     "trust": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "host": {
           "enum": [
@@ -5071,7 +5098,8 @@
             "sandboxed",
             "mixed",
             "unknown"
-          ]
+          ],
+          "x-unknown": "As `unknown`."
         },
         "operator_approved_baseline": {
           "type": "boolean"
@@ -5129,7 +5157,8 @@
         "uncertain",
         "handed_off",
         "error"
-      ]
+      ],
+      "x-unknown": "Show it, and count the row neither as equal nor as different."
     },
     "kernel_outcome": {
       "description": "The kernel's independent decision; `unavailable` when the evaluator lacks inputs (the stage is then incomplete).",
@@ -5142,7 +5171,8 @@
         "handed_off",
         "error",
         "unavailable"
-      ]
+      ],
+      "x-unknown": "Show it, and count the row neither as equal nor as different."
     },
     "unavailable": {
       "description": "Names of data fields the plugin could not determine; they are omitted and the comparison is incomplete with these names (SPEC §13.5).",
@@ -5327,7 +5357,8 @@
             "open",
             "closed",
             "discarded"
-          ]
+          ],
+          "x-unknown": "Not known to be closed: draw no result from the window."
         },
         "discarded_at": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"

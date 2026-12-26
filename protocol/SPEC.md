@@ -2209,3 +2209,46 @@ For the verifier to derive (areas under `vectors/`; bodies come with the impleme
     - **`session.open`** (`message/`): `open-admitted-member` (`active`, `lineage_revision` + 1, no `never_bound` later); `open-admitted-past-deadline` (`not_live`); `open-rebind-busy` (registered Swarm: a `rebind` that may have run → `member_busy`; a never-leased one is superseded); `open-result-too-large` (small `max_frame`: `invalid_params`, the old session, its credentials and the member's intents unchanged, the grant consumed); `archive-done-ends-only-named-current` (after a rebind of the member, the `archive` `done` ends nothing).
     - **Creation** (`swarm/`): `create-operator-revoked-after-consume` (an offline revocation between the grant's consumption and the commit: `unauthenticated`, nothing created, no scope published); `create-approve-summary-authority` (CLI: the summary lists effective grants, pool caps, `spawn_policy` defaults and plan kinds).
     - **Policy** (`policy/`): `split-scope` (delegation from the union of same-name grants at a link, core and extension).
+
+### 15.15 Changes within 0.4
+
+Clients of many harnesses use one kernel, and they are not updated at the same time (ADR 261225-172500). So a later 0.4 kernel may say more than this text, and a 0.4 client goes on working with it. A client MUST follow the third column from its first release.
+
+| Change in a later 0.4 kernel | Rule | What a client does that does not know it |
+|---|---|---|
+| A new field in a result or an event | allowed, except in a closed object | ignores it |
+| A new field that a client must understand to act rightly, or any new field in a closed object | belongs to a capability. To a connection without its echo the kernel refuses the call, or answers with a value that already means "stop". It may leave the field out only where not knowing it does no harm | is refused, or stops |
+| A new event | allowed. An event is never the only carrier of a fact: a read shows it too | ignores it |
+| A new value of an enum in an answer | allowed where the schema has `x-unknown` | takes the meaning in `x-unknown` |
+| A new optional param, or a new value in a param | belongs to a capability | never sends it |
+| A new method | belongs to a capability. An unknown method closes the connection (§4), so a client cannot find out by calling it | never calls it |
+| A new `data.reason` | allowed | goes by `code` |
+| A new error `code`, a change of meaning, a field that goes, a new required param | needs a new protocol version | is refused in the handshake |
+
+**The kernel stays strict.** It refuses an unknown field and an unknown value in params. The client could rely on what it says there, for example on a restriction, and to ignore it would be unsafe.
+
+**Every role can declare capabilities.** A kernel ignores a name that it does not know and does not echo it (§5). For the role `session` there is none yet, and `session` clients follow the same rule: use a method, a param or a value of a capability only after the echo.
+
+**Unknown values.** Beside each enum that an answer can have, the schema says in `x-unknown` what a client makes of a value that it does not know. It is always the careful side: a state that may not be over, a delivery that may have arrived, a member that gets no new work. A client never takes an unknown value for the end of something. The same enum in params has no such meaning: there the kernel refuses an unknown value. The enums of a policy and of a grant have none either, because both grow only by a capability.
+
+**Closed objects.** A client hashes these objects, compares them or sends them back. If one had a field that the client does not know, the digest would be another one, or the field would be lost on the way back. They get no new field without a capability, and neither does anything inside them. A client may refuse an unknown field there. The schemas mark them with `x-closed`. A new object in an answer is open unless it is in this list:
+
+- `policy`: a policy, in `policy.get`, `policy.commit` and a hand-back.
+- `grant`: one grant, in a policy, a ceiling or a spawn.
+- `placement`: the placement of a Swarm.
+- `session_ref`: a session with its generation.
+- `driver_binding`: the kind and the handle of a session.
+- `message_id`: the name of a message.
+- `lineage_record`: a generated member in a hand-back.
+- `paseo_binding`: a binding of the extension.
+- `paseo_placement`: the placement of a Swarm of the extension.
+- `manifest_entry`: an item that a switch still has to settle.
+- `handback_header`: the header of a hand-back.
+- `handback_intent`: an intent in a hand-back.
+- `handback_delivery`: a delivery in a hand-back.
+- `trust`: what an operator says about the host of a comparison window.
+- `window_scope`: what a comparison window protects.
+- `native`: what the native path decided.
+- `capture`: the place of an observation in its run.
+
+**A policy that is read, changed and written back.** A client that ignored a field of a policy would write the policy without it, and a restriction would be gone. So the kernel refuses `policy.get`, and every other answer with a policy, to a connection without the capability for a field in it. Such a connection cannot commit over such a policy either. One with the capability may remove the field. A policy has its own number, `format`; an older kernel refuses a policy with a field that it does not know as a whole.

@@ -76,7 +76,8 @@
                   "dispatching",
                   "handed_off",
                   "uncertain"
-                ]
+                ],
+                "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
               },
               "expires_at_ms": {
                 "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -139,7 +140,8 @@
                   "already_consumed",
                   "closed",
                   "not_found"
-                ]
+                ],
+                "x-unknown": "Not acknowledged: ask again."
               }
             },
             "required": [

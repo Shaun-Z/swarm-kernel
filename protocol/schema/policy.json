@@ -5,6 +5,7 @@
   "$defs": {
     "grant": {
       "description": "0.4 grant (SPEC §15.6): core capabilities plus namespaced extension capabilities. Absent grants = default rules, which never imply swarm.spawn, swarm.terminate or any extension capability.",
+      "x-closed": true,
       "oneOf": [
         {
           "type": "object",
@@ -193,6 +194,7 @@
     "policy": {
       "description": "Policy format 2 (SPEC §15.6). 0.4 refuses format 1.",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "format": {
           "const": 2

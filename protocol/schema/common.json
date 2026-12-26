@@ -42,14 +42,16 @@
       "enum": [
         "driver",
         "session"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "swarm_origin": {
       "description": "created: by swarm.create. registered: by the ext.paseo extension, for a Swarm of the harness (SPEC §15.5, §15.12).",
       "enum": [
         "created",
         "registered"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "purpose": {
       "description": "Opaque, recorded only (capability.check, SPEC §15.6).",
@@ -153,7 +155,8 @@
         "report",
         "blocker",
         "decision"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "idempotency_key": {
       "type": "string",
@@ -229,6 +232,7 @@
     },
     "message_id": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "swarm_id": {
           "$ref": "#/$defs/swarm_id"
@@ -250,6 +254,7 @@
     "session_ref": {
       "description": "A bound member session at a specific epoch.",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "session_id": {
           "$ref": "#/$defs/session_id"
@@ -267,6 +272,7 @@
     "driver_binding": {
       "description": "A session as its driver names it: the kind of driver and its handle (SPEC §15.4).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "kind": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/binding_kind"
@@ -297,7 +303,8 @@
         "failed",
         "expired",
         "consumed"
-      ]
+      ],
+      "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
     },
     "occupancy_state": {
       "enum": [
@@ -305,7 +312,8 @@
         "awaiting_permission",
         "initializing",
         "idle"
-      ]
+      ],
+      "x-unknown": "As `running`: give no new work."
     },
     "delivery_view": {
       "type": "object",
@@ -440,6 +448,7 @@
     },
     "placement": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "project_ref": {
           "$ref": "#/$defs/opaque_ref"
@@ -459,26 +468,30 @@
       "enum": [
         "native",
         "kernel"
-      ]
+      ],
+      "x-unknown": "Another authority than this kernel decides for the Swarm: send nothing."
     },
     "native_mode": {
       "enum": [
         "off",
         "shadow"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "auth_method": {
       "enum": [
         "token",
         "token+passphrase"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "lineage_state": {
       "enum": [
         "admitted",
         "active",
         "terminated"
-      ]
+      ],
+      "x-unknown": "Not known to be over: start nothing in its place, read it again later."
     },
     "settlement_reason": {
       "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are among them.",
@@ -492,7 +505,8 @@
         "dependency_failed",
         "abandoned",
         "owner_changed"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "handback_id": {
       "description": "Hand-back record ID; an offline downgrade's receipt ID is the same value (SPEC §12.5, §14.10).",

@@ -53,7 +53,8 @@
             "draining_out",
             "committed",
             "aborted"
-          ]
+          ],
+          "x-unknown": "The switch is not known to be over: read it again later, and act for neither side."
         },
         "started_at_ms": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
@@ -554,7 +555,8 @@
                 "enum": [
                   "configured",
                   "generated"
-                ]
+                ],
+                "x-unknown": "Show it and decide nothing by it."
               },
               "state": {
                 "enum": [
@@ -562,7 +564,8 @@
                   "admitted",
                   "active",
                   "terminated"
-                ]
+                ],
+                "x-unknown": "Not known to be over: start nothing in its place, read it again later."
               },
               "generation": {
                 "type": "integer",
