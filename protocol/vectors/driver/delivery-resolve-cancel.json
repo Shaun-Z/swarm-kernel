@@ -1,0 +1,568 @@
+{
+  "id": "driver-delivery-resolve-cancel",
+  "spec_section": "6, 7.1, 8, 12.4, 15.9",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1, §8 and §12.4: `delivery.resolve` with `cancel` ends a `queued` delivery as `expired`, without an approval also for an operator with a passphrase, and keeps `outcome_unknown`. The answer has `exposed: true` when the recipient may have read the message. Any other state gets `conflict` and stays, also when a driver leased the message first. Only an operator in whose scopes the Swarm is may cancel, and `abandon` keeps its approval.",
+  "input": {
+    "fixture": {
+      "attached": true,
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "carol",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "dave",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "erin",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "frank",
+            "role_id": "worker",
+            "pool": "codex"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "codex": 6
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "operator_b": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "sessions": [
+        {
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "carol",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "dave",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "erin",
+          "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "frank",
+          "session_id": "sess_5123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "from_member_id": "alice",
+          "to_member_id": "carol",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3
+          },
+          "from_member_id": "alice",
+          "to_member_id": "dave",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4
+          },
+          "from_member_id": "alice",
+          "to_member_id": "erin",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 5
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 6
+          },
+          "from_member_id": "alice",
+          "to_member_id": "frank",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "lease_holder": "driver_a",
+          "expires_at_utc_ms": 1700001800000,
+          "exposed": true
+        },
+        {
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3
+          },
+          "state": "queued",
+          "outcome_unknown": true,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "lease_holder": "driver_a",
+          "expires_at_utc_ms": 1700001800000,
+          "exposed": true
+        },
+        {
+          "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4
+          },
+          "state": "uncertain",
+          "outcome_unknown": true,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "lease_holder": "driver_a",
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_5123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 5
+          },
+          "state": "handed_off",
+          "outcome_unknown": false,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "lease_holder": "driver_a",
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 6
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "steps": [
+      {
+        "name": "never_read",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c1"
+        }
+      },
+      {
+        "name": "may_have_been_read",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c2"
+        }
+      },
+      {
+        "name": "and_unknown_whether_delivered",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c3"
+        }
+      },
+      {
+        "name": "the_same_operation_again",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c3"
+        }
+      },
+      {
+        "name": "the_same_id_for_another_action",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "action": "abandon",
+          "operation_id": "c3"
+        }
+      },
+      {
+        "name": "already_canceled",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c4"
+        }
+      },
+      {
+        "name": "uncertain_is_not_waiting",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c5"
+        }
+      },
+      {
+        "name": "handed_off_is_not_waiting",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_5123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c6"
+        }
+      },
+      {
+        "name": "accept_duplicate_true",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c7",
+          "accept_duplicate": true
+        }
+      },
+      {
+        "name": "by_a_driver",
+        "caller": "driver_a",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c8"
+        }
+      },
+      {
+        "name": "by_an_operator_of_another_swarm",
+        "caller": "operator_b",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c9"
+        }
+      },
+      {
+        "name": "no_such_delivery",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_7123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c10"
+        }
+      },
+      {
+        "name": "abandon_still_needs_an_approval",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+          "action": "abandon",
+          "operation_id": "c11"
+        }
+      },
+      {
+        "name": "lease_what_is_left",
+        "caller": "driver_a",
+        "method": "driver.lease",
+        "params": {
+          "max": 8
+        }
+      },
+      {
+        "name": "the_driver_was_faster",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+          "action": "cancel",
+          "operation_id": "c12"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "never_read",
+        "result": {
+          "state": "expired"
+        }
+      },
+      {
+        "name": "may_have_been_read",
+        "result": {
+          "state": "expired",
+          "exposed": true
+        }
+      },
+      {
+        "name": "and_unknown_whether_delivered",
+        "result": {
+          "state": "expired",
+          "exposed": true
+        }
+      },
+      {
+        "name": "the_same_operation_again",
+        "result": {
+          "state": "expired",
+          "exposed": true
+        }
+      },
+      {
+        "name": "the_same_id_for_another_action",
+        "error_code": "conflict",
+        "error_reason": "operation_conflict"
+      },
+      {
+        "name": "already_canceled",
+        "error_code": "conflict"
+      },
+      {
+        "name": "uncertain_is_not_waiting",
+        "error_code": "conflict"
+      },
+      {
+        "name": "handed_off_is_not_waiting",
+        "error_code": "conflict"
+      },
+      {
+        "name": "accept_duplicate_true",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "by_a_driver",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "by_an_operator_of_another_swarm",
+        "error_code": "not_found"
+      },
+      {
+        "name": "no_such_delivery",
+        "error_code": "not_found"
+      },
+      {
+        "name": "abandon_still_needs_an_approval",
+        "error_code": "forbidden",
+        "error_reason": "approval_required"
+      },
+      {
+        "name": "lease_what_is_left",
+        "leases": [
+          "dlv_6123456789ABCDEFGHJKMNPQRS"
+        ]
+      },
+      {
+        "name": "the_driver_was_faster",
+        "error_code": "conflict"
+      }
+    ],
+    "delivery_states": {
+      "dlv_1123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired",
+        "outcome_unknown": false
+      },
+      "dlv_2123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired",
+        "outcome_unknown": false
+      },
+      "dlv_3123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired",
+        "outcome_unknown": true
+      },
+      "dlv_4123456789ABCDEFGHJKMNPQRS": {
+        "state": "uncertain",
+        "outcome_unknown": true
+      },
+      "dlv_5123456789ABCDEFGHJKMNPQRS": {
+        "state": "handed_off",
+        "outcome_unknown": false
+      },
+      "dlv_6123456789ABCDEFGHJKMNPQRS": {
+        "state": "dispatching",
+        "outcome_unknown": false
+      }
+    }
+  }
+}

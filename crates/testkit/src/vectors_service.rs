@@ -57,6 +57,7 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "driver-lease-member-level-recheck-after-rebind" => steps_vector::<S>,
         "driver-lease-recorded-capability-governs-refusal" => steps_vector::<S>,
         "driver-delivery-resolve-operator-guards" => resolve_guards::<S>,
+        "driver-delivery-resolve-cancel" => steps_vector::<S>,
         "driver-events-envelope-and-scoping" => events_scoping::<S>,
         "driver-lease-concurrency-cap-and-occupancy" => steps_vector::<S>,
         "driver-lease-fifo-per-pair-and-no-thread-barrier" => lease_fifo::<S>,
