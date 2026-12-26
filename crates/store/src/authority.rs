@@ -16,9 +16,8 @@ use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
 };
 
-use crate::codec::{corrupt, int, missing, sql_err, uint};
+use crate::codec::{corrupt, int, missing, some, sql_err, uint};
 use crate::damage::Of;
-use crate::ext_paseo::intents::some;
 use crate::ext_paseo::swarms;
 #[cfg(feature = "test-fixtures")]
 use crate::ext_paseo::switch::insert_transition;

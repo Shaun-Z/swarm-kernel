@@ -130,6 +130,10 @@ fn made() -> Result<&'static [(u32, SchemaText)], OpenError> {
 }
 
 fn open_err(e: &rusqlite::Error) -> OpenError {
+    let code = e.sqlite_error().map(|f| f.extended_code);
+    if code == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK) {
+        return OpenError::Unfinished;
+    }
     OpenError::from(sql_err(e))
 }
 

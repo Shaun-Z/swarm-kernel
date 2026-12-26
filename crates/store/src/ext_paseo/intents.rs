@@ -10,7 +10,7 @@ use swarm_kernel_core::leaked::Placed;
 use swarm_kernel_core::lineage::Intent;
 use swarm_kernel_core::traits::StoreError;
 
-use crate::codec::{Flag, corrupt, sql_err};
+use crate::codec::{Flag, corrupt, some, sql_err};
 use crate::lifecycle::bytes32;
 
 /// What [`part_from`] reads, in a query with [`with_parts!`].
@@ -61,11 +61,6 @@ pub(crate) fn part_from(
             },
         ))
     })())
-}
-
-/// An empty text is a stored "none": no name of the protocol is empty.
-pub(crate) fn some(text: String) -> Option<String> {
-    (!text.is_empty()).then_some(text)
 }
 
 /// A placement and who set it, from three columns that are all set or all none.

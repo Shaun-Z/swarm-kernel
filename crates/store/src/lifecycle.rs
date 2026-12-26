@@ -23,11 +23,11 @@ use swarm_kernel_core::lineage::{
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
 
-use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
+use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, some, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::ext_paseo::intents::{
-    PART_COLUMNS, columns as part_columns, part_from, some, with_parts, write as write_part,
+    PART_COLUMNS, columns as part_columns, part_from, with_parts, write as write_part,
 };
 use crate::ext_paseo::swarms::set_placement;
 use crate::ext_paseo::switch::last_authority_change;

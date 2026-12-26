@@ -325,6 +325,9 @@ pub enum OpenError {
     NobodysPassphrase,
     /// The tables, indexes or triggers are not the ones that this kernel makes.
     OtherSchema,
+    /// A process died in the middle of a write, and SQLite has to take that write back
+    /// before anybody can read. [`SqliteStore::open_read_only`] writes nothing, so it cannot.
+    Unfinished,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
     /// The `audit` table has a row number after which no more can follow, so no write
@@ -368,6 +371,11 @@ impl std::fmt::Display for OpenError {
             OpenError::OtherSchema => f.write_str(
                 "the tables of the ledger are not the ones this kernel makes: the ledger is \
                  damaged, or another build of the kernel made it",
+            ),
+            OpenError::Unfinished => f.write_str(
+                "a write to the ledger was interrupted, and this command only reads. Run \
+                 `swarm-kernel principal list` while no kernel runs, or start the kernel: \
+                 either takes the unfinished write back",
             ),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
             OpenError::AuditNumbers => f.write_str(
@@ -481,10 +489,10 @@ fn check_directory(dir: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Refuses an existing database file, or its `-wal`/`-shm`, that is a symlink, not a
+/// Refuses an existing database file, or its `-wal`, `-shm` or `-journal`, that is a symlink, not a
 /// regular file, or (on Unix) grants group or other access. Missing files are fine.
 fn check_files(db: &Path) -> Result<(), OpenError> {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = PathBuf::from(format!("{}{suffix}", db.display()));
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -650,7 +658,12 @@ impl SqliteStore {
         check_files(&path)?;
         if std::fs::symlink_metadata(&path).is_ok() {
             let c = opening::untouched(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            opening::look_at_one_commit(&c)?;
+            match opening::look_at_one_commit(&c) {
+                // A kernel died while it made this file. SQLite takes that write back on the
+                // connection below, and the look there decides.
+                Ok(_) | Err(OpenError::Unfinished) => {}
+                Err(e) => return Err(e),
+            }
         }
         faults
             .check(points::OPEN_AFTER_LOOK)

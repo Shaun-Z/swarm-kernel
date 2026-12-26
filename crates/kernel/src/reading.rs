@@ -65,7 +65,9 @@ fn open_refusal(e: &OpenError) -> Refusal {
         OpenError::NeedsMigration(_) => "ledger_older",
         OpenError::Incompatible(_) => "ledger_incompatible",
         OpenError::NewerVersion(_) => "ledger_newer",
-        OpenError::UnsafeFile(_) | OpenError::Unavailable => "ledger_unusable",
+        OpenError::UnsafeFile(_) | OpenError::Unfinished | OpenError::Unavailable => {
+            "ledger_unusable"
+        }
         OpenError::Corrupt
         | OpenError::AuditNumbers
         | OpenError::NobodysPassphrase

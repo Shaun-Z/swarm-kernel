@@ -39,6 +39,11 @@ pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
     text.parse().map_err(|_| StoreError::corrupt())
 }
 
+/// An empty text is a stored "none": no name of the protocol is empty.
+pub(crate) fn some(text: String) -> Option<String> {
+    (!text.is_empty()).then_some(text)
+}
+
 /// A stored flag: exactly 0 or 1. Any other number is damage; read as `true`, a changed
 /// one would still decide something.
 pub struct Flag(pub bool);

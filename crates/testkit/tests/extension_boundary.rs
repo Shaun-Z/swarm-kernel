@@ -800,7 +800,7 @@ mod tests {
                 ("TransitionRecord", 2),
                 ("insert_transition", 2),
                 ("open_transition", 2),
-                ("paseo", 8),
+                ("paseo", 7),
                 ("state_from", 1),
                 ("switch", 3),
                 ("transition", 5),
