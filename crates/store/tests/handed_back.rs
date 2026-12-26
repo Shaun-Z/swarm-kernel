@@ -23,7 +23,7 @@ mod tests {
     use swarm_kernel_server::{OfflineRequest, Service};
     use swarm_kernel_store::{OpenError, SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
-    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::harness::{self, Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     use super::index_loss::lose;
@@ -2265,7 +2265,7 @@ mod tests {
     /// there, nor after the next switch, which ends it.
     #[test]
     fn an_accepted_session_gets_nothing_on_native() {
-        use swarm_kernel_core::operator::{Acceptance, OperatorStore as _, SeenSession};
+        use swarm_kernel_core::operator::{Acceptance, SeenSession};
         let mut w = World::with_a_credential();
         w.leaked();
         let swarm = SWARM.parse().unwrap();
@@ -2282,10 +2282,7 @@ mod tests {
             .collect();
         assert_eq!(seen.len(), 2);
         let (op, at) = (OP.parse().unwrap(), w.h.clock.wall());
-        let done =
-            w.h.service
-                .store_mut()
-                .accept_sessions(&op, 1, &swarm, &seen, at);
+        let done = harness::accept_sessions(w.h.service.store_mut(), &op, 1, &swarm, &seen, at);
         assert_eq!(done, Ok(Acceptance::Done { still_suspended: 0 }));
         let accepted = w.power();
         assert_eq!(
