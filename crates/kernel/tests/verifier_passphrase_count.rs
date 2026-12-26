@@ -134,7 +134,7 @@ mod tests {
             phc: String,
             recovery: Option<String>,
             e: u64,
-            by: &Verified,
+            by: Verified,
             a: AuditEvent,
             at: WallMs,
         ) -> Result<(), StoreError> {
@@ -160,7 +160,7 @@ mod tests {
             &mut self,
             g: Grant,
             e: u64,
-            by: &Verified,
+            by: Verified,
             a: AuditEvent,
         ) -> Result<(), StoreError> {
             self.store.issue_grant(g, e, by, a)
@@ -198,7 +198,7 @@ mod tests {
             &mut self,
             o: &OperatorId,
             e: u64,
-            by: &Verified,
+            by: Verified,
             s: &SwarmId,
             seen: &[SeenSession],
             at: WallMs,
@@ -467,7 +467,7 @@ mod tests {
                         fresh.to_string(),
                         new_code.then(|| fresh.to_string()),
                         1,
-                        &by,
+                        by,
                         event(),
                         WallMs(now),
                     );
