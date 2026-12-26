@@ -183,7 +183,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a1"
             }
           },
@@ -195,7 +197,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 2,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a2"
             }
           }
@@ -262,7 +266,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a1"
             }
           },
@@ -274,7 +280,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 2,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a2"
             }
           }

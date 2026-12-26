@@ -174,7 +174,7 @@
           "epoch": 1,
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-lead"
+            "handle": "agent-lead"
           }
         }
       ]

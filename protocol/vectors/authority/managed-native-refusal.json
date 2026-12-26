@@ -177,7 +177,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 2,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       }

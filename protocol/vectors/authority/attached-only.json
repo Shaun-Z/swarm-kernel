@@ -147,7 +147,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-unattached"
@@ -161,7 +161,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a1"
         }
       },
@@ -175,7 +177,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-bound"
@@ -189,7 +191,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 2,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a2"
         }
       },
@@ -203,7 +207,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-revoked"

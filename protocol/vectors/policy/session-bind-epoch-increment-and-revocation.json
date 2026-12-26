@@ -16,7 +16,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-1"
+            "handle": "ag-alice-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
@@ -31,7 +31,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-1"
+            "handle": "ag-alice-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-1"
@@ -47,7 +47,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-2"
+            "handle": "ag-alice-2"
           },
           "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-2"
@@ -62,7 +62,7 @@
           "member_id": "ghost",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-ghost"
+            "handle": "ag-ghost"
           },
           "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-3"
@@ -77,7 +77,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-op"
+            "handle": "ag-op"
           },
           "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-4"

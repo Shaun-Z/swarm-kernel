@@ -120,7 +120,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -136,7 +138,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -172,7 +175,7 @@
                 "reason": "spawn_refused",
                 "reasons": [
                   "disabled",
-                  "provider"
+                  "pool"
                 ]
               }
             },
@@ -274,7 +277,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -290,7 +295,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -327,7 +333,7 @@
                 "reasons": [
                   "disabled",
                   "count",
-                  "provider"
+                  "pool"
                 ]
               }
             },
@@ -430,7 +436,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -446,7 +454,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid",
               "operation_id": "op-kid",
@@ -550,7 +559,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -566,7 +577,8 @@
                 "epoch": 1
               },
               "member_id": "kid2",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [],
               "replay_key": "rk-kid2",
               "operation_id": "op-kid2",

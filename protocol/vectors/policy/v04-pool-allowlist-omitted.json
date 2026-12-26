@@ -2,7 +2,7 @@
   "id": "policy-v04-pool-allowlist-omitted",
   "spec_section": "15.6",
   "applies_to": "kernel",
-  "description": "SPEC \u00a715.6 spawn_policy.allowed_pools on the H1-1 dev wire: named allowed pool admitted; named disallowed pool refused (without allowed_pools entry) and with allowed_pools [] everything named is refused. Interim 0.3 wire emits reason provider and requires provider (the 0.4 wire renames it to pool and allows an omitted pool; the omitted-pool rule is exercised in v04-pool-allowlist-omitted-core and the H1-7 wire vector). R2 item 8 rule: omission never sidesteps allowed_pools. [ATK-050, ATK-046]",
+  "description": "SPEC \u00a715.6 spawn_policy.allowed_pools: a named allowed pool is admitted; a named pool outside the list is refused with the reason pool, and with allowed_pools [] every one is. A spawn that omits the pool is refused in both cases (R2 item 8): omission never sidesteps allowed_pools. [ATK-050, ATK-046]",
   "input": {
     "cases": [
       {
@@ -115,7 +115,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -131,7 +133,8 @@
                 "epoch": 1
               },
               "member_id": "kid1",
-              "provider": "p1",
+              "binding_kind": "paseo",
+              "pool": "p1",
               "grants": [
                 {
                   "capability": "team.message",
@@ -157,7 +160,8 @@
                 "epoch": 1
               },
               "member_id": "kid2",
-              "provider": "p2",
+              "binding_kind": "paseo",
+              "pool": "p2",
               "grants": [
                 {
                   "capability": "team.message",
@@ -169,6 +173,32 @@
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-kid2-spawn_denied_named_other",
               "operation_id": "op-sp2"
+            }
+          },
+          {
+            "name": "spawn_denied_omitted",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "member.spawn",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "parent": {
+                "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "member_id": "kid3",
+              "binding_kind": "paseo",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ],
+              "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-kid3-spawn_denied_omitted",
+              "operation_id": "op-sp3"
             }
           }
         ],
@@ -188,7 +218,18 @@
               "error_data": {
                 "reason": "spawn_refused",
                 "reasons": [
-                  "provider"
+                  "pool"
+                ]
+              }
+            },
+            {
+              "name": "spawn_denied_omitted",
+              "error_code": "forbidden",
+              "error_reason": "spawn_refused",
+              "error_data": {
+                "reason": "spawn_refused",
+                "reasons": [
+                  "pool"
                 ]
               }
             }
@@ -303,7 +344,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-attach"
             }
           },
@@ -319,7 +362,8 @@
                 "epoch": 1
               },
               "member_id": "kid1",
-              "provider": "p1",
+              "binding_kind": "paseo",
+              "pool": "p1",
               "grants": [
                 {
                   "capability": "team.message",
@@ -332,6 +376,32 @@
               "replay_key": "rk-kid1-spawn_denied_named_empty_allowlist",
               "operation_id": "op-sp1"
             }
+          },
+          {
+            "name": "spawn_denied_omitted",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "member.spawn",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "parent": {
+                "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "member_id": "kid3",
+              "binding_kind": "paseo",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ],
+              "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-kid3-spawn_denied_omitted",
+              "operation_id": "op-sp2"
+            }
           }
         ],
         "expected": {
@@ -343,7 +413,18 @@
               "error_data": {
                 "reason": "spawn_refused",
                 "reasons": [
-                  "provider"
+                  "pool"
+                ]
+              }
+            },
+            {
+              "name": "spawn_denied_omitted",
+              "error_code": "forbidden",
+              "error_reason": "spawn_refused",
+              "error_data": {
+                "reason": "spawn_refused",
+                "reasons": [
+                  "pool"
                 ]
               }
             }

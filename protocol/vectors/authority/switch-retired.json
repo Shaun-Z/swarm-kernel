@@ -122,7 +122,7 @@
         {
           "member_id": "kid",
           "parent_member_id": "lead",
-          "provider": "codex",
+          "pool": "codex",
           "state": "active",
           "grants": [
             {
@@ -134,7 +134,7 @@
         {
           "member_id": "orphan",
           "parent_member_id": "lead",
-          "provider": "codex",
+          "pool": "codex",
           "state": "active",
           "grants": []
         }

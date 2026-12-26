@@ -166,7 +166,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       },
@@ -242,6 +244,7 @@
             "epoch": 1
           },
           "member_id": "kid",
+          "binding_kind": "paseo",
           "grants": [
             {
               "capability": "team.message",
@@ -253,7 +256,7 @@
           "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           "replay_key": "rk-kid-spawn_kid_ok",
           "operation_id": "op-s1",
-          "provider": "p1"
+          "pool": "p1"
         }
       },
       {
@@ -268,6 +271,7 @@
             "epoch": 1
           },
           "member_id": "kid2",
+          "binding_kind": "paseo",
           "grants": [
             {
               "capability": "team.message",
@@ -282,7 +286,7 @@
           "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           "replay_key": "rk-kid2-spawn_child_terminate_delegation_denied",
           "operation_id": "op-s2",
-          "provider": "p1"
+          "pool": "p1"
         }
       },
       {
@@ -297,6 +301,7 @@
             "epoch": 1
           },
           "member_id": "kid3",
+          "binding_kind": "paseo",
           "grants": [
             {
               "capability": "team.message",
@@ -308,7 +313,7 @@
           "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           "replay_key": "rk-kid3-spawn_kid3_ok",
           "operation_id": "op-s3",
-          "provider": "p1"
+          "pool": "p1"
         }
       },
       {

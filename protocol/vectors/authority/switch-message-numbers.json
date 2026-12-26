@@ -228,7 +228,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -236,7 +236,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -253,7 +253,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -454,7 +456,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -462,7 +464,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -479,7 +481,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -680,7 +684,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -688,7 +692,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -705,7 +709,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -885,7 +891,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -893,7 +899,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -910,7 +916,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -1111,7 +1119,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -1119,7 +1127,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -1136,7 +1144,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -1316,7 +1326,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -1324,7 +1334,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -1341,7 +1351,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -1542,7 +1554,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -1550,7 +1562,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -1567,7 +1579,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -2276,7 +2290,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -2284,7 +2298,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -2301,7 +2315,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -2503,7 +2519,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -2511,7 +2527,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -2582,7 +2598,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -2590,7 +2606,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -2607,7 +2623,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a"
             }
           },
@@ -2640,7 +2658,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -2648,7 +2666,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -2901,7 +2919,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -2909,7 +2927,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -2926,7 +2944,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 1,
-              "expected_mode_revision": 1,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a1"
             }
           },
@@ -3074,7 +3094,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -3082,7 +3102,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -3099,7 +3119,9 @@
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "worker_generation": 2,
-              "expected_mode_revision": 3,
+              "binding_kinds": [
+                "paseo"
+              ],
               "operation_id": "op-a2"
             }
           },
@@ -3352,7 +3374,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -3360,7 +3382,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],
@@ -3576,7 +3598,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-lead"
+                    "handle": "agent-lead"
                   }
                 },
                 {
@@ -3584,7 +3606,7 @@
                   "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
                   "binding": {
                     "kind": "paseo",
-                    "agent_id": "agent-alice"
+                    "handle": "agent-alice"
                   }
                 }
               ],

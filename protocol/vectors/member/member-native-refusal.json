@@ -165,7 +165,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [
                 {
                   "capability": "team.message",
@@ -254,7 +255,8 @@
                 "epoch": 1
               },
               "member_id": "kid",
-              "provider": "codex",
+              "binding_kind": "paseo",
+              "pool": "codex",
               "grants": [
                 {
                   "capability": "team.message",

@@ -165,7 +165,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-alice-2"
+            "handle": "ag-alice-2"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "bind-rebind"

@@ -174,7 +174,7 @@
           "epoch": 1,
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-lead"
+            "handle": "agent-lead"
           }
         }
       ]
@@ -260,7 +260,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -268,7 +268,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             }
           ]
@@ -289,7 +289,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-lead"
+                "handle": "agent-lead"
               }
             },
             {
@@ -297,7 +297,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-alice"
+                "handle": "agent-alice"
               }
             }
           ]

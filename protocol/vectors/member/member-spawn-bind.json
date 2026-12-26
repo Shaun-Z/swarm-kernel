@@ -167,7 +167,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       },
@@ -183,7 +185,8 @@
             "epoch": 1
           },
           "member_id": "kid",
-          "provider": "codex",
+          "binding_kind": "paseo",
+          "pool": "codex",
           "grants": [
             {
               "capability": "team.message",
@@ -225,7 +228,7 @@
           "member_id": "kid",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-kid"
+            "handle": "agent-kid"
           },
           "operation_id": "op-plain"
         }
@@ -240,7 +243,7 @@
           "member_id": "kid",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-kid"
+            "handle": "agent-kid"
           },
           "operation_id": "op-unleased",
           "use_results": {
@@ -284,7 +287,7 @@
           "member_id": "kid",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-kid"
+            "handle": "agent-kid"
           },
           "operation_id": "op-b",
           "use_results": {
@@ -302,7 +305,7 @@
           "member_id": "kid",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-kid"
+            "handle": "agent-kid"
           },
           "operation_id": "op-b_again",
           "use_results": {
@@ -348,7 +351,8 @@
             "epoch": 1
           },
           "member_id": "kid",
-          "provider": "codex",
+          "binding_kind": "paseo",
+          "pool": "codex",
           "grants": [
             {
               "capability": "team.message",
@@ -374,7 +378,8 @@
             "epoch": 1
           },
           "member_id": "kid",
-          "provider": "codex",
+          "binding_kind": "paseo",
+          "pool": "codex",
           "grants": [
             {
               "capability": "team.message",
@@ -400,7 +405,8 @@
             "epoch": 1
           },
           "member_id": "bob",
-          "provider": "codex",
+          "binding_kind": "paseo",
+          "pool": "codex",
           "grants": [
             {
               "capability": "team.message",
@@ -426,7 +432,8 @@
             "epoch": 1
           },
           "member_id": "kid2",
-          "provider": "codex",
+          "binding_kind": "paseo",
+          "pool": "codex",
           "grants": [
             {
               "capability": "team.message",

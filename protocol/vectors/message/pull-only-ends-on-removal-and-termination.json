@@ -277,7 +277,7 @@
             {
               "member_id": "kid",
               "parent_member_id": "lead",
-              "provider": "codex",
+              "pool": "codex",
               "depth": 1,
               "state": "admitted",
               "admitted_at_ms": 1700000000000,

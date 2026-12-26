@@ -328,6 +328,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -423,6 +424,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -439,6 +441,7 @@
                 {
                   "action": "create",
                   "member_id": "alice",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-alice"
@@ -534,6 +537,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -638,6 +642,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -645,6 +650,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -740,6 +746,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -756,6 +763,7 @@
                 {
                   "action": "reset",
                   "member_id": "alice",
+                  "binding_kind": "paseo",
                   "expected_session": {
                     "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                     "epoch": 1
@@ -931,6 +939,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1021,6 +1030,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1037,6 +1047,7 @@
             {
               "action": "create",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-alice"
@@ -1127,6 +1138,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1226,6 +1238,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1233,6 +1246,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1323,6 +1337,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1339,6 +1354,7 @@
             {
               "action": "reset",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "expected_session": {
                 "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                 "epoch": 1
@@ -1433,6 +1449,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1449,6 +1466,7 @@
             {
               "action": "reset",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "expected_session": {
                 "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                 "epoch": 1
@@ -1473,7 +1491,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       },
@@ -1584,7 +1604,7 @@
           "member_id": "carol",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-carol"
+            "handle": "agent-carol"
           },
           "operation_id": "op-bind-carol",
           "use_results": {

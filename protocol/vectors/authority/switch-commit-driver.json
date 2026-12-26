@@ -248,7 +248,7 @@
               "driver_id": "drv_1123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             }
           ]
@@ -269,7 +269,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-x"
+                "handle": "agent-x"
               }
             }
           ]
@@ -290,7 +290,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -298,7 +298,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid2"
+                "handle": "agent-kid2"
               }
             }
           ]
@@ -319,7 +319,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -327,7 +327,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-alice"
+                "handle": "agent-alice"
               }
             }
           ]
@@ -348,7 +348,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "handle": "agent-kid"
               }
             },
             {
@@ -356,7 +356,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-alice"
+                "handle": "agent-alice"
               }
             }
           ]
