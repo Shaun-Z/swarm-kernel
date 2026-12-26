@@ -72,7 +72,7 @@ mod tests {
              expires_at admission_order withdrawn terminal_at holder_driver_epoch \
              held_remaining hard_end holder_attach_epoch domain_driver \
              domain_kind domain_handle stranded lease_session_id \
-             lease_session_epoch exposed",
+             lease_session_epoch exposed hold",
         ),
         (
             "grants",

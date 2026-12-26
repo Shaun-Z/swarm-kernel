@@ -640,9 +640,9 @@ impl<S: Store> Service<S> {
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Dispatching
-                    && !i
-                        .lease
-                        .is_some_and(|l| self.issued_to_current(swarm, l.principal, l.attach_epoch))
+                    && !i.lease.is_some_and(|l| {
+                        self.issued_to_current(swarm, l.principal, Some(l.attach_epoch))
+                    })
             })
             .collect();
         if stale.is_empty() {
@@ -728,7 +728,8 @@ impl<S: Store> Service<S> {
         // evidence of a native effect (SPEC §15.8 "abandon", R4 precedence).
         if i.reason == Some(SettlementReason::Abandoned)
             && p.lease_epoch.get() == i.lease_epoch
-            && i.lease.is_some_and(|l| l.principal == caller.driver_id())
+            && i.lease
+                .is_some_and(|l| Some(l.principal) == caller.driver_id())
         {
             let mut write = LifecycleWrite::new(i.swarm, now, record.lineage_revision);
             write.audit.push(audit(
@@ -769,10 +770,9 @@ impl<S: Store> Service<S> {
         }
         // Issued to this attachment, which still declares the intent's kind (a reattach
         // that dropped the kind lapsed the lease, SPEC §15.4 "Kinds").
-        if !i
-            .lease
-            .is_some_and(|l| self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch))
-            || !self.may_act_pinned(caller, &i)
+        if !i.lease.is_some_and(|l| {
+            self.issued_to_caller(caller, &i.swarm, l.principal, Some(l.attach_epoch))
+        }) || !self.may_act_pinned(caller, &i)
         {
             return Err(refused(Reason::EpochAdvanced));
         }
@@ -864,7 +864,7 @@ impl<S: Store> Service<S> {
                 && self.may_act_pinned(caller, &i)
                 && match i.state {
                     IntentState::Dispatching => i.lease.is_some_and(|l| {
-                        self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch)
+                        self.issued_to_caller(caller, &i.swarm, l.principal, Some(l.attach_epoch))
                     }),
                     // Only a Driver that can lease intents can have evidence for one.
                     IntentState::Uncertain => caller.lifecycle,
@@ -1691,12 +1691,10 @@ pub(crate) fn intent_kind(i: &Intent) -> BindingKind {
 /// principal of its last lease with its kind.
 pub(crate) fn effect_domain(i: &Intent) -> Option<EffectDomain> {
     i.pin.clone().or_else(|| {
-        i.lease
-            .and_then(|l| l.principal)
-            .map(|principal| EffectDomain {
-                principal,
-                kind: intent_kind(i),
-            })
+        i.lease.map(|l| EffectDomain {
+            principal: l.principal,
+            kind: intent_kind(i),
+        })
     })
 }
 

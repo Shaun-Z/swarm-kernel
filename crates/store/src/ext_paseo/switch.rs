@@ -124,6 +124,10 @@ pub(crate) fn open_transition(
 /// The Swarm of a transition, and so of its manifest and settlements.
 const TRANSITION_SWARM: &str =
     "SELECT swarm_id FROM paseo_swarm_transitions WHERE transition_id = ?1";
+fn handback_state(consumed: bool) -> &'static str {
+    if consumed { "consumed" } else { "open" }
+}
+
 const HANDBACK_SWARM: &str = "SELECT swarm_id FROM paseo_handbacks WHERE handback_id = ?1";
 
 pub(super) fn handback_from(r: &rusqlite::Row<'_>) -> Result<HandbackMeta, StoreError> {
@@ -143,6 +147,10 @@ pub(super) fn handback_from(r: &rusqlite::Row<'_>) -> Result<HandbackMeta, Store
         }),
         _ => return Err(corrupt()),
     };
+    // A record that has lost all three could be consumed once more.
+    if text(11)? != handback_state(consumed.is_some()) {
+        return Err(corrupt());
+    }
     Ok(HandbackMeta {
         handback_id: parse::<HandbackId>(&text(0)?)?,
         swarm: parse::<SwarmId>(&text(1)?)?,
@@ -197,8 +205,8 @@ fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError
     }
     tx.execute(
         "INSERT INTO paseo_handbacks (handback_id, swarm_id, transition_id, digest, created_at,
-           lineage_count, intents_count, deliveries_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+           lineage_count, intents_count, deliveries_count, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
         params![
             m.handback_id.to_string(),
             m.swarm.to_string(),
@@ -240,14 +248,14 @@ fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError
     Ok(())
 }
 
-/// The detail of a switch; `None` if unknown, corrupt if it lacks the V9 columns.
+/// The detail of a switch; `None` if unknown.
 fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
     type DetailRow = (
         String,
+        String,
         Option<String>,
-        Option<String>,
-        Option<Vec<u8>>,
-        [Option<i64>; 4],
+        Vec<u8>,
+        [i64; 4],
         Option<i64>,
         Option<String>,
         Option<String>,
@@ -285,25 +293,24 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
         return Ok(None);
     };
     let record = transition(t)?;
-    // The V9 columns are there (below), so a closed switch says when it was closed.
-    if closed.is_some() == record.phase.is_open() {
+    let to_native = record.to == Authority::Native;
+    if closed.is_some() == record.phase.is_open() || policy_digest.is_some() != to_native {
         return Err(corrupt());
     }
     let [mode, policy, lineage, placement] = revisions;
-    let rev = |v: Option<i64>| v.ok_or_else(corrupt).and_then(ranged);
     Ok(Some(TransitionDetail {
         swarm: parse::<SwarmId>(&swarm)?,
         record,
-        principal: OperatorId::parse(&principal.ok_or_else(corrupt)?).map_err(|_| corrupt())?,
+        principal: OperatorId::parse(&principal).map_err(|_| corrupt())?,
         grant: grant
             .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
             .transpose()?,
-        begin_params: params.ok_or_else(corrupt)?,
+        begin_params: params,
         revisions: Revisions {
-            mode: rev(mode)?,
-            policy: rev(policy)?,
-            lineage: rev(lineage)?,
-            placement: rev(placement)?,
+            mode: ranged(mode)?,
+            policy: ranged(policy)?,
+            lineage: ranged(lineage)?,
+            placement: ranged(placement)?,
         },
         policy_digest,
         closed_at: closed.map(ranged).transpose()?.map(WallMs),
@@ -739,6 +746,8 @@ fn switch_in(
     Ok(())
 }
 
+/// Inserts `t` with what a kernel would have written beside it: the request that began it and
+/// the revisions that it named (test-only).
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn insert_transition(
     tx: &Connection,
@@ -747,8 +756,23 @@ pub(crate) fn insert_transition(
 ) -> Result<(), StoreError> {
     tx.execute(
         &format!(
-            "INSERT INTO paseo_swarm_transitions (swarm_id, {TRANSITION_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            "INSERT INTO paseo_swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal,
+                begin_params, mode_revision, policy_revision, lineage_revision,
+                placement_revision, closed_at, begin_policy_digest)
+             SELECT swarm_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                'op_00000000000000000000000000',
+                CAST(json_object('swarm_id', swarm_id, 'operation_id', ?3, 'to', ?5,
+                    'drain_timeout_ms', ?8 - ?7, 'expected_mode_revision', mode,
+                    'expected_policy_revision', policy, 'expected_lineage_revision',
+                    lineage_revision, 'expected_placement_revision', placement_revision) AS BLOB),
+                mode, policy, lineage_revision, placement_revision,
+                iif(?6 IN ('fencing_in', 'draining_out'), NULL, coalesce(?9, ?7)),
+                iif(?5 = 'native', coalesce((SELECT policy_digest FROM policies AS p
+                    WHERE p.swarm_id = ?1), 'none'), NULL)
+             FROM (SELECT *, max(mode_revision - (?6 = 'committed'), 0) AS mode,
+                    coalesce((SELECT revision FROM policies AS p WHERE p.swarm_id = ?1), 0)
+                        AS policy
+                 FROM swarm_authority JOIN paseo_swarms USING (swarm_id) WHERE swarm_id = ?1)"
         ),
         params![
             swarm.to_string(),
@@ -1087,9 +1111,9 @@ impl SwitchStore for SqliteStore {
                 let changed = tx
                     .execute(
                         "UPDATE paseo_handbacks SET consumed_at = ?4, consumer_operation_id = ?5,
-                           consumer = ?6
+                           consumer = ?6, state = 'consumed'
                          WHERE handback_id = ?1 AND swarm_id = ?2 AND digest = ?3
-                           AND consumed_at IS NULL",
+                           AND state = 'open' AND consumed_at IS NULL",
                         params![
                             w.handback_id.to_string(),
                             w.swarm.to_string(),
@@ -1120,7 +1144,7 @@ impl SwitchStore for SqliteStore {
 /// The columns [`handback_from`] reads.
 pub(super) const HANDBACK_COLUMNS: &str = "handback_id, swarm_id, transition_id, digest,
     created_at, lineage_count, intents_count, deliveries_count, consumed_at,
-    consumer_operation_id, consumer";
+    consumer_operation_id, consumer, state";
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
@@ -1131,25 +1155,40 @@ impl SqliteStore {
         let seeded = std::mem::take(&mut self.seeded);
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         for swarm in seeded {
-            let id = TransitionId::from_u128(swarm.as_u128() ^ 1).to_string();
-            let swarm = swarm.to_string();
-            tx.execute(
-                "INSERT INTO paseo_swarm_transitions
-                   (transition_id, swarm_id, operation_id, from_authority, to_authority, phase,
-                    started_at, drain_deadline, committed_at, closed_at, mode_revision)
-                 SELECT ?1, swarm_id, 'op-seeded-switch',
-                    iif(authority = 'kernel', 'native', 'kernel'), authority, 'committed', 0, 0,
-                    0, iif(mode_revision > 0, 0, NULL),
-                    -- Revision 0 is what a switch of an old schema would have left.
-                    iif(mode_revision > 0, mode_revision - 1, NULL)
-                 FROM swarm_authority JOIN paseo_swarms USING (swarm_id) WHERE swarm_id = ?2
-                   AND (authority = 'kernel' OR mode_revision > 0)
-                   AND swarm_id IN (SELECT swarm_id FROM swarms)
-                   AND NOT EXISTS (SELECT 1 FROM paseo_swarm_transitions AS t
-                     WHERE t.swarm_id = ?2 AND t.phase = 'committed')",
-                params![id, swarm],
-            )
-            .map_err(|e| sql_err(&e))?;
+            let id = TransitionId::from_u128(swarm.as_u128() ^ 1);
+            let missing: Option<String> = tx
+                .query_row(
+                    "SELECT authority FROM swarm_authority JOIN paseo_swarms USING (swarm_id)
+                     WHERE swarm_id = ?1 AND origin = 'registered'
+                       AND (authority = 'kernel' OR mode_revision > 0)
+                       AND swarm_id IN (SELECT swarm_id FROM swarms)
+                       AND NOT EXISTS (SELECT 1 FROM paseo_swarm_transitions AS t
+                         WHERE t.swarm_id = ?1 AND t.phase = 'committed')",
+                    [swarm.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            let Some(to) = missing.as_deref().and_then(Authority::parse) else {
+                continue;
+            };
+            let from = match to {
+                Authority::Kernel => Authority::Native,
+                Authority::Native => Authority::Kernel,
+            };
+            let t = TransitionRecord {
+                transition_id: id,
+                operation_id: parse::<OperationId>("op-seeded-switch")?,
+                from,
+                to,
+                phase: TransitionPhase::Committed,
+                started_at: WallMs(0),
+                drain_deadline: WallMs(0),
+                committed_at: Some(WallMs(0)),
+                auth_method: None,
+            };
+            insert_transition(&tx, &swarm, &t)?;
+            let id = id.to_string();
             tx.execute(
                 "INSERT INTO paseo_switch_settlements
                    (transition_id, item_ref, kind, disposition, recorded_at)

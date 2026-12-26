@@ -315,7 +315,16 @@ CREATE TABLE deliveries (
     lease_session_epoch INTEGER,
     exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1)),
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0, 1)),
+    hold TEXT NOT NULL DEFAULT 'never',
     UNIQUE (swarm, node, seq),
+    CHECK ((holder_driver_epoch IS NULL) = (holder_attach_epoch IS NULL)
+        AND (holder IS NOT NULL OR holder_driver_epoch IS NULL)),
+    CHECK (lease_open = 0 OR (holder IS NOT NULL AND domain_driver IS NOT NULL)),
+    CHECK (CASE hold
+        WHEN 'never' THEN hard_end IS NULL AND held_remaining IS NULL
+        WHEN 'held' THEN hard_end IS NOT NULL AND held_remaining IS NOT NULL
+        WHEN 'released' THEN hard_end IS NOT NULL AND held_remaining IS NULL
+        ELSE 0 END),
     FOREIGN KEY (swarm, node, seq) REFERENCES messages (swarm, node, seq)
 ) STRICT;
 CREATE INDEX deliveries_by_state ON deliveries (swarm, state, admission_order);
@@ -370,7 +379,7 @@ CREATE TABLE member_launch (
     launch_digest BLOB NOT NULL,
     prompt_digest BLOB NOT NULL,
     binding_kind TEXT NOT NULL,
-    PRIMARY KEY (swarm_id, member_id, generation)
+    PRIMARY KEY (swarm_id, member_id)
 ) STRICT;
 
 CREATE TABLE spawn_history (
@@ -439,7 +448,14 @@ CREATE TABLE intents (
     pin_kind TEXT,
     placement TEXT NOT NULL,
     has_part INTEGER NOT NULL CHECK (has_part IN (0, 1)),
-    CHECK (has_part = 0 OR placement = '')
+    CHECK (has_part = 0 OR placement = ''),
+    CHECK ((lease_driver_epoch IS NULL) = (lease_driver IS NULL)
+        AND (lease_driver_epoch IS NULL) = (lease_idempotent IS NULL)
+        AND (lease_driver_epoch IS NULL) = (lease_attach_epoch IS NULL)),
+    CHECK ((pin_driver IS NULL) = (pin_kind IS NULL)),
+    CHECK (pin_driver IS NOT NULL OR (outcome_unknown = 0 AND kind <> 'cleanup')),
+    CHECK ((expected_session IS NULL) = (expected_epoch IS NULL)),
+    CHECK (expected_session IS NOT NULL OR kind NOT IN ('archive', 'reset', 'rebind'))
 ) STRICT;
 CREATE UNIQUE INDEX intents_seq ON intents (swarm_id, seq);
 CREATE INDEX intents_open ON intents (swarm_id, seq)

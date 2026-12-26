@@ -1500,10 +1500,9 @@ mod tests {
         let intent_id: IntentId = I1.parse().unwrap();
         let swarm = SWARM.parse().unwrap();
         let driver: DriverId = DRV.parse().unwrap();
-        let read_intent = || {
-            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-            store.intent(&intent_id).map(|i| i.is_some())
-        };
+        // Opened before the damage, as by a running kernel: a start refuses some of it.
+        let running = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let read_intent = || running.intent(&intent_id).map(|i| i.is_some());
         let read_attachment = || {
             let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
             store.attachment(&swarm, &driver).map(|a| a.is_some())
@@ -1511,7 +1510,9 @@ mod tests {
         assert_eq!(read_intent(), Ok(true));
         assert_eq!(read_attachment(), Ok(true));
         let set = |sql: &str| {
-            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}"))
+                .unwrap();
         };
         for (damage, repair) in [
             (
@@ -1762,29 +1763,29 @@ mod tests {
         let path = h.service.store().dir().unwrap().join(DB_FILE);
         let id = D1.parse().unwrap();
         let set = |state: &str, epoch: u64, open: i64, holder: &str| {
-            Connection::open(&path)
-                .unwrap()
-                .execute(
-                    &format!(
-                        "UPDATE deliveries SET state = '{state}', lease_epoch = {epoch}, \
-                         lease_open = {open}, holder = {holder}, exposed = {epoch} > 0"
-                    ),
-                    [],
-                )
-                .unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE deliveries SET state = '{state}', lease_epoch = {epoch},
+                     lease_open = {open}, holder = {holder}, exposed = {epoch} > 0,
+                     domain_driver = {holder}, domain_kind = iif({holder} IS NULL, NULL, 'paseo'),
+                     domain_handle = iif({holder} IS NULL, NULL, 'a')"
+            ))
+            .unwrap();
         };
         let drv = format!("'{}'", swarm_kernel_core::ids::DriverId::from_u128(7));
         set("dispatching", 1, 1, &drv);
         assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
         set("dispatching", 1, 0, &drv);
         assert!(!h.service.store().delivery(&id).unwrap().unwrap().lease_open);
-        set("uncertain", 1, 1, "NULL");
+        set("uncertain", 1, 1, &drv);
         assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
         for (state, epoch, open, holder) in [
             ("dispatching", 1, 2, drv.as_str()),
             ("dispatching", 1, -1, drv.as_str()),
             ("dispatching", 0, 1, drv.as_str()),
             ("queued", 1, 1, drv.as_str()),
+            ("uncertain", 1, 1, "NULL"),
         ] {
             set(state, epoch, open, holder);
             assert_eq!(
@@ -1840,16 +1841,18 @@ mod tests {
         let path = h.service.store().dir().unwrap().join(DB_FILE);
         let id = D1.parse().unwrap();
         let set = |expires: u64, remaining: &str, hard: &str| {
-            Connection::open(&path)
-                .unwrap()
-                .execute(
-                    &format!(
-                        "UPDATE deliveries SET expires_at = {expires}, \
-                         held_remaining = {remaining}, hard_end = {hard}"
-                    ),
-                    [],
-                )
-                .unwrap();
+            let hold = match (remaining, hard) {
+                (_, "NULL") => "never",
+                ("NULL", _) => "released",
+                _ => "held",
+            };
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE deliveries SET expires_at = {expires}, held_remaining = {remaining},
+                     hard_end = {hard}, hold = '{hold}'"
+            ))
+            .unwrap();
         };
         let end = NOW + 86_400_000;
         let hard = end.to_string();

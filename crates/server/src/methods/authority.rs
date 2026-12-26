@@ -319,17 +319,16 @@ impl<S: Store> Service<S> {
 
     /// Whether a lease or intent lease recorded as issued to `(principal,
     /// attach_epoch)` was issued to `caller`'s current attachment to `swarm` (SPEC
-    /// §15.4 "Fencing per driver"). A lease without an `attach_epoch` predates the
-    /// per-driver attachments and was issued to a superseded attachment.
+    /// §15.4 "Fencing per driver"). A lease without an `attach_epoch` is one of a
+    /// `native` Swarm and was issued to no attachment.
     pub(crate) fn issued_to_caller(
         &self,
         caller: &Caller,
         swarm: &SwarmId,
-        principal: Option<DriverId>,
+        principal: DriverId,
         attach_epoch: Option<u64>,
     ) -> bool {
-        principal.is_some()
-            && principal == caller.driver_id()
+        Some(principal) == caller.driver_id()
             && attach_epoch.is_some()
             && attach_epoch == self.attach_epoch_of(caller, swarm)
     }
@@ -339,12 +338,9 @@ impl<S: Store> Service<S> {
     pub(crate) fn issued_to_current(
         &self,
         swarm: &SwarmId,
-        principal: Option<DriverId>,
+        principal: DriverId,
         attach_epoch: Option<u64>,
     ) -> bool {
-        let Some(principal) = principal else {
-            return false;
-        };
         attach_epoch.is_some()
             && self
                 .attachments
@@ -389,7 +385,7 @@ impl<S: Store> Service<S> {
             DriverAccess::Refused(r) => Err(r.error()),
             DriverAccess::Attached(_) => {
                 let current = holder.is_some_and(|h| {
-                    self.issued_to_caller(caller, swarm, Some(h.driver), h.attach_epoch)
+                    self.issued_to_caller(caller, swarm, h.driver, h.attach_epoch)
                 });
                 if require_epoch && !current {
                     Err(refused(Reason::EpochAdvanced))
@@ -540,7 +536,7 @@ impl<S: Store> Service<S> {
             let Some(h) = d.lease_holder.filter(|h| h.driver_epoch.is_some()) else {
                 continue;
             };
-            if self.issued_to_current(swarm, Some(h.driver), h.attach_epoch) {
+            if self.issued_to_current(swarm, h.driver, h.attach_epoch) {
                 continue;
             }
             let issued = h.attach_epoch.map_or("none".to_owned(), |e| e.to_string());

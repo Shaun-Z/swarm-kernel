@@ -289,9 +289,9 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
         };
         let principal = lease_principal(fixture, i)?;
         // `binding_kind` (default `paseo`) and the effect-domain pin (SPEC §15.8):
-        // `pin: {driver_id?, kind?}` or `null`; by default an intent that may have run
-        // is pinned to its lease principal and kind, as a lease after store version 14
-        // would have pinned it.
+        // `pin: {driver_id?, kind?}` or `null`; by default an intent that may have run,
+        // and every `cleanup`, is pinned to its lease principal and kind, as the kernel
+        // pins it.
         let binding_kind = match i.get("binding_kind").and_then(Value::as_str) {
             Some(k) => BindingKind::parse(k).map_err(|e| format!("binding_kind: {e}"))?,
             None => BindingKind::paseo(),
@@ -313,7 +313,11 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 },
             }),
             None => principal
-                .filter(|_| intent_may_have_run(state, outcome_unknown))
+                .filter(|_| {
+                    intent_may_have_run(state, outcome_unknown)
+                        || outcome_unknown
+                        || i.get("kind").and_then(Value::as_str) == Some("cleanup")
+                })
                 .map(|principal| EffectDomain {
                     principal,
                     kind: binding_kind.clone(),
@@ -365,27 +369,19 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .get("outcome_unknown")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            lease: opt_u64(i, "driver_epoch").map(|driver_epoch| {
-                // The leasing principal and its `attach_epoch` come together, and an
-                // `attach_epoch` is at least 1 (a lease before any attach, at
-                // `driver_epoch` 0, records neither, as before store version 14).
-                let attach_epoch = opt_u64(i, "attach_epoch")
-                    .or(Some(driver_epoch))
-                    .filter(|e| *e > 0);
-                let (principal, attach_epoch) = match (principal, attach_epoch) {
-                    (Some(p), Some(e)) => (Some(p), Some(e)),
-                    _ => (None, None),
-                };
-                IntentLease {
+            lease: match opt_u64(i, "driver_epoch") {
+                None => None,
+                // An `attach_epoch` is at least 1; `driver_epoch` is 0 before any attach.
+                Some(driver_epoch) => Some(IntentLease {
                     driver_epoch,
                     idempotent: i
                         .get("idempotent")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                    principal,
-                    attach_epoch,
-                }
-            }),
+                    principal: principal.ok_or("lease: no driver that leased it")?,
+                    attach_epoch: opt_u64(i, "attach_epoch").unwrap_or(driver_epoch).max(1),
+                }),
+            },
             binding_kind: binding_kind.clone(),
             pin,
             issued_at: WallMs(issued),

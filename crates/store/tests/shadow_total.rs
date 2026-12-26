@@ -66,9 +66,9 @@ mod tests {
                  INSERT INTO paseo_shadow_windows (window_id, swarm_id, observer, operator, state,
                    opened_at, closed_at, policy_revision, control_revision, mode_revision, trust,
                    baseline_trusted, control_rollback, comparator_version, policy, open_operation,
-                   observations, facts, simulated_seq)
+                   observations, facts, simulated_seq, scope_project, scope_workspace)
                  VALUES ('win_1A23456789ABCDEFGHJKMNPQR1', '{OTHER}', '{OBS}', '{OP}', 'closed',
-                   {NOW}, {NOW}, 1, 0, 0, x'7b7d', 0, 0, 'v', x'7b7d', 'open', {count}, 0, 0);"
+                   {NOW}, {NOW}, 1, 0, 0, x'7b7d', 0, 0, 'v', x'7b7d', 'open', {count}, 0, 0, '', '');"
             ))
             .unwrap();
         db(h).execute_batch(&strict(") /*s*/", ") STRICT")).unwrap();

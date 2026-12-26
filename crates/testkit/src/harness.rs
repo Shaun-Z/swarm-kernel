@@ -611,11 +611,22 @@ impl<S: FixtureStore> Harness<S> {
             // occupies no queue capacity).
             let record = match deliveries.get(&id) {
                 Some(d) => {
+                    let open = d
+                        .get("lease_open")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let holder = match d.get("lease_holder").and_then(Value::as_str) {
-                        Some(label) => {
-                            let c = principals
+                        Some(label) => Some(
+                            principals
                                 .get(label)
-                                .ok_or(format!("fixture: unknown lease_holder {label}"))?;
+                                .ok_or(format!("fixture: unknown lease_holder {label}"))?,
+                        ),
+                        // An open lease has a holder: the first driver when none is named.
+                        None if open => principals.values().find(|c| c.driver_id().is_some()),
+                        None => None,
+                    };
+                    let holder = match holder {
+                        Some(c) => {
                             Some(DriverRef {
                                 driver: c.driver_id().ok_or("lease_holder is not a driver")?,
                                 idempotent_deliver: c.idempotent_deliver,
@@ -653,10 +664,7 @@ impl<S: FixtureStore> Harness<S> {
                                 .and_then(Value::as_u64)
                                 .is_some_and(|e| e > 0),
                         lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
-                        lease_open: d
-                            .get("lease_open")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        lease_open: open,
                         lease_holder: holder,
                         admission_order: 0, // assigned by seed_message
                         expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
@@ -670,29 +678,35 @@ impl<S: FixtureStore> Harness<S> {
                         )?,
                     }
                 }
-                None => DeliveryRecord {
-                    delivery_id: DeliveryId::from_u128(
-                        u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
-                    ),
-                    message_id: id,
-                    sender: parse(from)?,
-                    recipient: parse(text(m, "to_member_id")?)?,
-                    status: DeliveryStatus::new(DeliveryState::HandedOff, false),
-                    withdrawn: false,
-                    exposed: true,
-                    lease_epoch: 1,
-                    lease_open: true,
-                    lease_holder: any_driver.map(|driver| DriverRef {
-                        driver,
-                        idempotent_deliver: false,
-                        driver_epoch: None,
-                        attach_epoch: None,
-                    }),
-                    admission_order: 0, // assigned by seed_message
-                    expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
-                    hold: None,
-                    domain: DeliveryDomain::default(),
-                },
+                None => {
+                    let recipient = text(m, "to_member_id")?;
+                    let domain =
+                        fixture_domain(fixture, &json!({}), id.swarm, recipient, any_driver)?;
+                    DeliveryRecord {
+                        delivery_id: DeliveryId::from_u128(
+                            u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
+                        ),
+                        message_id: id,
+                        sender: parse(from)?,
+                        recipient: parse(recipient)?,
+                        status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                        withdrawn: false,
+                        exposed: true,
+                        lease_epoch: 1,
+                        // An open lease has a holder and a domain.
+                        lease_open: any_driver.is_some() && domain.domain.is_some(),
+                        lease_holder: any_driver.map(|driver| DriverRef {
+                            driver,
+                            idempotent_deliver: false,
+                            driver_epoch: None,
+                            attach_epoch: None,
+                        }),
+                        admission_order: 0, // assigned by seed_message
+                        expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
+                        hold: None,
+                        domain,
+                    }
+                }
             };
             let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
             store.seed_message(record, admitted_at, bytes)?;

@@ -45,16 +45,19 @@ CREATE TABLE paseo_swarm_transitions (
     drain_deadline INTEGER NOT NULL,
     committed_at INTEGER,
     auth_method TEXT,
-    principal TEXT,
+    principal TEXT NOT NULL,
     grant_id TEXT,
-    begin_params BLOB,
-    mode_revision INTEGER,
-    policy_revision INTEGER,
-    lineage_revision INTEGER,
-    placement_revision INTEGER,
+    begin_params BLOB NOT NULL,
+    mode_revision INTEGER NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    lineage_revision INTEGER NOT NULL,
+    placement_revision INTEGER NOT NULL,
     closed_at INTEGER,
     abort_reason TEXT,
-    begin_policy_digest TEXT
+    begin_policy_digest TEXT,
+    CHECK ((committed_at IS NOT NULL) = (phase = 'committed')),
+    CHECK ((closed_at IS NULL) = (phase IN ('fencing_in', 'draining_out'))),
+    CHECK ((begin_policy_digest IS NOT NULL) = (to_authority = 'native'))
 ) STRICT;
 CREATE UNIQUE INDEX paseo_swarm_transitions_open ON paseo_swarm_transitions (swarm_id)
     WHERE phase IN ('fencing_in', 'draining_out');
@@ -90,7 +93,11 @@ CREATE TABLE paseo_handbacks (
     deliveries_count INTEGER NOT NULL,
     consumed_at INTEGER,
     consumer_operation_id TEXT,
-    consumer TEXT
+    consumer TEXT,
+    state TEXT NOT NULL CHECK (state IN ('open', 'consumed')),
+    CHECK ((state = 'consumed') = (consumed_at IS NOT NULL)
+        AND (state = 'consumed') = (consumer_operation_id IS NOT NULL)
+        AND (state = 'consumed') = (consumer IS NOT NULL))
 ) STRICT;
 CREATE INDEX paseo_handbacks_swarm ON paseo_handbacks (swarm_id);
 
@@ -126,8 +133,9 @@ CREATE TABLE paseo_shadow_windows (
     observations INTEGER NOT NULL,
     facts INTEGER NOT NULL,
     simulated_seq INTEGER NOT NULL,
-    scope_project TEXT,
-    scope_workspace TEXT
+    scope_project TEXT NOT NULL,
+    scope_workspace TEXT NOT NULL,
+    CHECK ((scope_project = '') = (scope_workspace = ''))
 ) STRICT;
 CREATE INDEX paseo_shadow_windows_by_swarm ON paseo_shadow_windows (swarm_id, opened_at, window_id);
 CREATE UNIQUE INDEX paseo_shadow_windows_open ON paseo_shadow_windows (swarm_id) WHERE state = 'open';
@@ -150,6 +158,7 @@ CREATE TABLE paseo_shadow_observations (
     classification TEXT,
     body BLOB NOT NULL,
     codes TEXT,
+    CHECK ((kind = 'stage') = (codes IS NOT NULL)),
     UNIQUE (window_id, observation_id)
 ) STRICT;
 CREATE INDEX paseo_shadow_facts ON paseo_shadow_observations (window_id, fact, member, observed_at)
@@ -163,7 +172,7 @@ CREATE TABLE paseo_shadow_attempts (
     window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     attempt_id TEXT NOT NULL,
     state BLOB NOT NULL,
-    next_deadline INTEGER,
+    next_deadline INTEGER CHECK (next_deadline BETWEEN 0 AND 9007199254740991),
     PRIMARY KEY (window_id, attempt_id)
 ) STRICT;
 CREATE INDEX paseo_shadow_attempts_due ON paseo_shadow_attempts (next_deadline)
@@ -192,9 +201,9 @@ CREATE TABLE paseo_shadow_aggregates (
 CREATE TABLE paseo_shadow_proposals (
     window_id TEXT NOT NULL REFERENCES paseo_shadow_windows (window_id),
     proposal_ref TEXT NOT NULL,
-    run_id TEXT,
-    ordinal INTEGER,
-    observed_at INTEGER,
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL,
     PRIMARY KEY (window_id, proposal_ref)
 ) STRICT;
 

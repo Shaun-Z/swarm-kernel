@@ -392,10 +392,9 @@ impl Proposal {
 pub struct IntentLease {
     pub driver_epoch: u64,
     pub idempotent: bool,
-    /// The leasing principal and its `attach_epoch` (SPEC §15.4, §15.8), for leases
-    /// issued from store version 14 on.
-    pub principal: Option<DriverId>,
-    pub attach_epoch: Option<u64>,
+    /// The leasing principal and its `attach_epoch` (SPEC §15.4, §15.8).
+    pub principal: DriverId,
+    pub attach_epoch: u64,
 }
 
 /// A lifecycle intent (§14.7).

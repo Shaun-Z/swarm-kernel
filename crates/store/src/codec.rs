@@ -91,6 +91,15 @@ pub fn principal(p: &PrincipalRef) -> String {
     p.to_string()
 }
 
+/// What a row says of its hold beside the two numbers.
+pub fn hold_word(hold: Option<Hold>) -> &'static str {
+    match hold {
+        None => "never",
+        Some(h) if h.remaining_ms.is_some() => "held",
+        Some(_) => "released",
+    }
+}
+
 pub struct Row;
 
 impl Row {
@@ -101,26 +110,26 @@ impl Row {
         let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
         let flag = |i: usize| r.get(i).map(|Flag(f)| f).map_err(g);
         let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::corrupt())?;
-        let holder: Option<String> = r.get(10).map_err(g)?;
-        let holder = holder
-            .map(|h| -> Result<DriverRef, StoreError> {
-                let driver_epoch: Option<i64> = r.get(14).map_err(g)?;
-                Ok(DriverRef {
-                    driver: parse::<DriverId>(&h)?,
-                    idempotent_deliver: flag(11)?,
-                    driver_epoch: driver_epoch.map(uint).transpose()?,
-                    attach_epoch: r
-                        .get::<_, Option<i64>>(17)
-                        .map_err(g)?
-                        .map(uint)
-                        .transpose()?,
-                })
-            })
-            .transpose()?;
         let optional = |i: usize| {
             r.get::<_, Option<i64>>(i)
                 .map_err(g)
                 .and_then(|v| v.map(uint).transpose())
+        };
+        let holder: Option<String> = r.get(10).map_err(g)?;
+        let holder = match (holder, optional(14)?, optional(17)?) {
+            (None, None, None) => None,
+            // Both epochs, or neither for a lease of a `native` Swarm (SPEC §14.2).
+            (Some(h), driver_epoch, attach_epoch)
+                if driver_epoch.is_some() == attach_epoch.is_some() =>
+            {
+                Some(DriverRef {
+                    driver: parse::<DriverId>(&h)?,
+                    idempotent_deliver: flag(11)?,
+                    driver_epoch,
+                    attach_epoch,
+                })
+            }
+            _ => return Err(StoreError::corrupt()),
         };
         let hold = match (optional(15)?, optional(16)?) {
             (None, None) => None,
@@ -130,6 +139,10 @@ impl Row {
             }),
             (Some(_), None) => return Err(StoreError::corrupt()),
         };
+        // A lost number would read as one more time to hold the message (SPEC §14.15).
+        if text(26)? != hold_word(hold) {
+            return Err(StoreError::corrupt());
+        }
         let domain = match (
             r.get::<_, Option<String>>(18).map_err(g)?,
             r.get::<_, Option<String>>(19).map_err(g)?,
@@ -182,10 +195,12 @@ impl Row {
             withdrawn: flag(25)?,
         };
         // An open lease was issued (epoch above 0) and has not returned to `queued`,
-        // which closes it (`lease_open_after`). A holder is not required: a lease
-        // imported from a native Swarm records none.
+        // which closes it (`lease_open_after`). It has its holder and its domain.
         let lease_consistent = !record.lease_open
-            || (record.lease_epoch > 0 && record.status.state != DeliveryState::Queued);
+            || (record.lease_epoch > 0
+                && record.status.state != DeliveryState::Queued
+                && record.lease_holder.is_some()
+                && record.domain.domain.is_some());
         // Whatever was leased or acknowledged was exposed (SPEC §15.9).
         let exposure_consistent = record.exposed
             || (record.lease_epoch == 0 && record.status.state != DeliveryState::Consumed);
@@ -196,7 +211,7 @@ impl Row {
                 DeliveryState::Queued | DeliveryState::Dispatching
             );
         // The time of the end comes with the end.
-        let end_consistent = optional(26)?.is_some() == record.status.state.is_terminal();
+        let end_consistent = optional(27)?.is_some() == record.status.state.is_terminal();
         let withdrawn_consistent =
             !record.withdrawn || record.status.state == DeliveryState::HandedOff;
         if record.deadline().is_consistent()

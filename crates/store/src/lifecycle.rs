@@ -480,28 +480,20 @@ pub(crate) fn intent_row(r: &Row<'_>) -> rusqlite::Result<Result<(Intent, bool),
         if has && placement.is_some() {
             return Err(corrupt());
         }
-        // The leasing principal and its `attach_epoch` come together (both absent on
-        // a lease from before store version 14), only with a lease, and an
-        // `attach_epoch` is never 0 (Lead #141 item 2).
-        let leased_by = match (d.1.as_deref(), d.2) {
-            (Some(principal), Some(epoch)) => {
-                let epoch = uint(epoch)?;
-                if epoch == 0 {
-                    return Err(corrupt());
-                }
-                Some((parse::<DriverId>(principal)?, epoch))
+        // The four values of a lease come together, and an `attach_epoch` is never 0
+        // (Lead #141 item 2).
+        let lease = match (c.2, c.3, d.1.as_deref(), d.2) {
+            (Some(e), Some(Flag(idempotent)), Some(principal), Some(attach_epoch))
+                if attach_epoch != 0 =>
+            {
+                Some(IntentLease {
+                    driver_epoch: uint(e)?,
+                    idempotent,
+                    principal: parse::<DriverId>(principal)?,
+                    attach_epoch: uint(attach_epoch)?,
+                })
             }
-            (None, None) => None,
-            _ => return Err(corrupt()),
-        };
-        let lease = match (c.2, c.3) {
-            (Some(e), Some(Flag(idempotent))) => Some(IntentLease {
-                driver_epoch: uint(e)?,
-                idempotent,
-                principal: leased_by.map(|(p, _)| p),
-                attach_epoch: leased_by.map(|(_, e)| e),
-            }),
-            (None, None) if leased_by.is_none() => None,
+            (None, None, None, None) => None,
             _ => return Err(corrupt()),
         };
         let kind = |t: &str| BindingKind::parse(t).map_err(|_| corrupt());
@@ -625,8 +617,8 @@ pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), Sto
             i.reason.map(SettlementReason::as_str),
             i.exempt,
             i.binding_kind.as_str(),
-            i.lease.and_then(|l| l.principal).map(|p| p.to_string()),
-            opt_int(i.lease.and_then(|l| l.attach_epoch))?,
+            i.lease.map(|l| l.principal.to_string()),
+            opt_int(i.lease.map(|l| l.attach_epoch))?,
             i.pin.as_ref().map(|p| p.principal.to_string()),
             i.pin.as_ref().map(|p| p.kind.as_str()),
             placement,
@@ -751,20 +743,9 @@ pub(crate) fn commit_in(
     }
     if let Some(l) = &w.launch {
         // The member has the launch of its latest bind and no other, so that no intent has to
-        // say which one counts (SPEC §14.8 `member.reset`).
-        tx.execute(
-            "DELETE FROM member_launch NOT INDEXED
-             WHERE swarm_id = ?1 AND member_id = ?2 AND generation <> ?3",
-            params![
-                l.swarm.to_string(),
-                l.member_id.as_str(),
-                int(l.generation)?
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
-        // No `ON CONFLICT`: it finds the old row only through the index, and beside a lost
-        // entry there would be two launches, of which the reader could take the old one. An
-        // update of the other columns does not need the index.
+        // say which one counts (SPEC §14.8 `member.reset`). No `ON CONFLICT`: it finds the old
+        // row only through the index, and beside a lost entry there would be two launches, of
+        // which the reader could take the old one.
         let launch = params![
             l.swarm.to_string(),
             l.member_id.as_str(),
@@ -776,8 +757,8 @@ pub(crate) fn commit_in(
         let known = tx
             .execute(
                 "UPDATE member_launch NOT INDEXED
-                 SET launch_digest = ?4, prompt_digest = ?5, binding_kind = ?6
-                 WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
+                 SET generation = ?3, launch_digest = ?4, prompt_digest = ?5, binding_kind = ?6
+                 WHERE swarm_id = ?1 AND member_id = ?2",
                 launch,
             )
             .map_err(|e| sql_err(&e))?;

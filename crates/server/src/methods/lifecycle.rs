@@ -1934,8 +1934,10 @@ impl<S: Store> Service<S> {
             next.lease = Some(IntentLease {
                 driver_epoch: epoch,
                 idempotent: caller.idempotent_lifecycle,
-                principal: caller.driver_id(),
-                attach_epoch: self.attach_epoch_of(caller, &swarm),
+                principal: caller.driver_id().ok_or(KernelError::Internal)?,
+                attach_epoch: self
+                    .attach_epoch_of(caller, &swarm)
+                    .ok_or(KernelError::Internal)?,
             });
             let wire = self.intent_shown(caller, &next, &mut known)?;
             let size = serde_json::to_vec(&wire)
@@ -2200,7 +2202,7 @@ impl<S: Store> Service<S> {
             && intent.member.as_ref() == Some(&member)
             && its_own(intent.generation)
             && intent.lease.is_some_and(|l| {
-                self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
+                self.issued_to_caller(caller, &swarm, l.principal, Some(l.attach_epoch))
             })
             // The bind uses the intent's kind, from its pinned domain (SPEC §15.8).
             && intent_kind(&intent) == p.binding.kind

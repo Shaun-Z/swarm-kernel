@@ -3438,7 +3438,7 @@ enum Key {
 }
 
 fn last_lease(i: &Intent) -> LastLease {
-    let by = i.lease.and_then(|l| l.principal);
+    let by = i.lease.map(|l| l.principal);
     by.map_or(LastLease::None, LastLease::By)
 }
 

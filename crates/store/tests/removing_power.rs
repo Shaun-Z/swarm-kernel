@@ -1108,9 +1108,11 @@ mod tests {
                     .execute_batch(&format!(
                         "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                              origin, replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                             expires_at, exempt, binding_kind, depends_on, placement, has_part)
+                             expires_at, exempt, binding_kind, depends_on, placement, has_part,
+                             expected_session, expected_epoch)
                          VALUES ('int_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 1, 'archive', 'pal',
-                             1, 'remove', 'k', 'pending', 0, 0, {NOW}, {}, 1, 'paseo', '', '', 0)",
+                             1, 'remove', 'k', 'pending', 0, 0, {NOW}, {}, 1, 'paseo', '', '', 0,
+                             '{PAL}', 1)",
                         NOW + 86_400_000
                     ))
                     .unwrap();

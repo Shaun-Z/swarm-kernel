@@ -736,11 +736,7 @@ mod tests {
                 byte.repeat(32)
             )
         };
-        let sql = format!(
-            "DELETE FROM member_launch; {}; {}",
-            row(1, "11"),
-            row(2, "22")
-        );
+        let sql = format!("DELETE FROM member_launch; {}", row(2, "22"));
         raw(&h).execute_batch(&sql).unwrap();
         let swarm = SWARM.parse().unwrap();
         let launch = |generation: u64| {
@@ -748,10 +744,7 @@ mod tests {
             store.approved_launch(&swarm, &"kid".parse().unwrap(), generation)
         };
         let before = [launch(1), launch(2)];
-        assert!(
-            before.iter().all(|l| matches!(l, Ok(Some(_)))),
-            "{before:?}"
-        );
+        assert!(matches!(before, [Ok(None), Ok(Some(_))]), "{before:?}");
         let id = "SELECT CAST(rowid AS TEXT) FROM member_launch WHERE generation = 2";
         let id = texts(&raw(&h), id)[0].parse().unwrap();
         let index = &indexes(&h, "member_launch")[0];

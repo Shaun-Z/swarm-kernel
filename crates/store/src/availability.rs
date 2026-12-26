@@ -96,13 +96,14 @@ pub(crate) fn set_deadline(
     }
     let remaining = d.hold.and_then(|h| h.remaining_ms);
     tx.execute(
-        "UPDATE deliveries SET expires_at = ?2, held_remaining = ?3, hard_end = ?4
+        "UPDATE deliveries SET expires_at = ?2, held_remaining = ?3, hard_end = ?4, hold = ?5
          WHERE delivery_id = ?1",
         params![
             delivery.to_string(),
             int(d.expires_at.0)?,
             remaining.map(int).transpose()?,
             d.hold.map(|h| int(h.hard_end.0)).transpose()?,
+            crate::codec::hold_word(d.hold),
         ],
     )
     .map_err(|e| sql_err(&e))

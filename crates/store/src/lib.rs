@@ -1134,7 +1134,7 @@ const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
     domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch,
-    exposed, withdrawn";
+    exposed, withdrawn, hold";
 
 fn query_deliveries(
     c: &Connection,
@@ -1202,7 +1202,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -1240,6 +1240,7 @@ fn insert_delivery(
             d.domain.session.map(|l| int(l.epoch)).transpose()?,
             d.exposed,
             d.withdrawn,
+            codec::hold_word(d.hold),
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -2726,6 +2727,16 @@ pub(crate) fn apply_transitions(
             None => (record.lease_epoch, record.lease_holder),
         };
         let terminal_at = w.next.state.is_terminal().then_some(w.at);
+        // An open lease always has a domain (a rule of the table), so a new lease stores it
+        // first.
+        let (before, after) = if w.lease.is_some() {
+            (w.domain.as_ref(), None)
+        } else {
+            (None, w.domain.as_ref())
+        };
+        if let Some(domain) = before {
+            write_domain(tx, &w.delivery_id, domain)?;
+        }
         tx.execute(
             "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                lease_open = ?5, holder = ?6, holder_idempotent = ?7,
@@ -2747,7 +2758,7 @@ pub(crate) fn apply_transitions(
             ],
         )
         .map_err(|e| sql_err(&e))?;
-        if let Some(domain) = &w.domain {
+        if let Some(domain) = after {
             write_domain(tx, &w.delivery_id, domain)?;
         }
         if let Some(d) = &w.deadline {

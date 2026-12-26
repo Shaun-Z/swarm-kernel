@@ -1727,10 +1727,11 @@ mod tests {
         format!(
             "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
                 from_authority, to_authority, phase, started_at, drain_deadline,
-                committed_at, mode_revision)
+                committed_at, principal, begin_params, mode_revision, policy_revision,
+                lineage_revision, placement_revision, closed_at)
              SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',
-                'committed', 1, 1, 1,
-                mode_revision - 1 FROM paseo_swarms"
+                'committed', 1, 1, 1, 'op_0123456789ABCDEFGHJKMNPQRS', x'7b7d',
+                mode_revision - 1, 0, 0, 0, 1 FROM paseo_swarms"
         )
     }
 

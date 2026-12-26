@@ -48,7 +48,7 @@ pub(crate) fn window_from(
     let close_operation: Option<String> = r.get(18)?;
     let discard_operation: Option<String> = r.get(19)?;
     let counts: [i64; 3] = [r.get(20)?, r.get(21)?, r.get(22)?];
-    let scope: (Option<String>, Option<String>) = (r.get(23)?, r.get(24)?);
+    let scope: (String, String) = (r.get(23)?, r.get(24)?);
     Ok((|| {
         // Each end of a window has its time, and an open one has none.
         let times = (closed_at.is_some(), discarded_at.is_some());
@@ -87,12 +87,12 @@ pub(crate) fn window_from(
             facts: uint(counts[1])?,
             simulated_seq: uint(counts[2])?,
             scope: match scope {
-                (Some(project_ref), Some(workspace_ref)) => Some(WindowScope {
+                (p, w) if p.is_empty() && w.is_empty() => None,
+                (p, w) if p.is_empty() || w.is_empty() => return Err(corrupt()),
+                (project_ref, workspace_ref) => Some(WindowScope {
                     project_ref,
                     workspace_ref,
                 }),
-                (None, None) => None,
-                _ => return Err(corrupt()),
             },
         })
     })())
@@ -473,8 +473,8 @@ impl SqliteStore {
                     int(w.observations)?,
                     int(w.facts)?,
                     int(w.simulated_seq)?,
-                    w.scope.as_ref().map(|s| s.project_ref.as_str()),
-                    w.scope.as_ref().map(|s| s.workspace_ref.as_str())
+                    w.scope.as_ref().map_or("", |s| s.project_ref.as_str()),
+                    w.scope.as_ref().map_or("", |s| s.workspace_ref.as_str())
                 ],
             )
             .map_err(|e| sql_err(&e))
@@ -610,8 +610,8 @@ impl ShadowStore for SqliteStore {
                         w.comparator_version,
                         w.policy,
                         w.open_operation,
-                        w.scope.as_ref().map(|s| s.project_ref.as_str()),
-                        w.scope.as_ref().map(|s| s.workspace_ref.as_str())
+                        w.scope.as_ref().map_or("", |s| s.project_ref.as_str()),
+                        w.scope.as_ref().map_or("", |s| s.workspace_ref.as_str())
                     ],
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -874,7 +874,7 @@ impl ShadowStore for SqliteStore {
         proposal_ref: &str,
     ) -> Result<Option<CapturePoint>, StoreError> {
         self.read_by_id("shadow proposal", WINDOW_SWARM, &window.to_string(), |c| {
-            let row: Option<(Option<String>, Option<i64>, Option<i64>)> = c
+            let row: Option<(String, i64, i64)> = c
                 .query_row(
                     "SELECT run_id, ordinal, observed_at FROM paseo_shadow_proposals
                      WHERE window_id = ?1 AND proposal_ref = ?2",
@@ -883,14 +883,14 @@ impl ShadowStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            match row {
-                Some((Some(run_id), Some(ordinal), Some(at))) => Ok(Some(CapturePoint {
+            row.map(|(run_id, ordinal, at)| {
+                Ok(CapturePoint {
                     run_id,
                     ordinal: uint(ordinal)?,
                     observed_at: WallMs(uint(at)?),
-                })),
-                _ => Ok(None),
-            }
+                })
+            })
+            .transpose()
         })
     }
 

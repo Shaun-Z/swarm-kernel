@@ -519,9 +519,8 @@ pub struct DriverRef {
     /// The Swarm's `driver_epoch` the lease was issued under, for leases of a
     /// `kernel` Swarm (SPEC §14.2); `None` for every other lease.
     pub driver_epoch: Option<u64>,
-    /// The leasing principal's `attach_epoch` (SPEC §15.4), for leases issued from
-    /// store version 14 on. A lease of a `kernel` Swarm without it predates the
-    /// per-driver attachments and counts as issued to a superseded attachment.
+    /// The leasing principal's `attach_epoch` (SPEC §15.4), exactly when `driver_epoch`
+    /// is set.
     pub attach_epoch: Option<u64>,
 }
 

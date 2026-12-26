@@ -1,7 +1,7 @@
 //! What a start checks of the rows and words that only the extension has. The rules are those
 //! of [`crate::start`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use swarm_kernel_core::ext_paseo::switch::{
     DrainAtStart, HandbackPart, NativeMode, TransitionPhase,
@@ -176,7 +176,7 @@ pub(crate) const EXT_DECODED: [Decoded<'static>; 2] = [
 
 /// The rows whose state and time contradict each other: the table, the kind that the log
 /// names, SQL for their Swarm, and SQL for the contradiction.
-pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str, String); 4] {
+pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str, String); 3] {
     // A placement that a driver reported names the work that it did, as long as that is
     // stored.
     let placed = || {
@@ -191,20 +191,6 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
     [
         ("paseo_swarms", "authority", "swarm_id", placed()),
         ("paseo_intents", "intent", "swarm_id", placed()),
-        // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
-        // `begin_params`; since then every switch has all it needs of them. The digest
-        // came with the switch to `native`.
-        (
-            "paseo_swarm_transitions",
-            "transition",
-            "swarm_id",
-            "(committed_at IS NOT NULL) <> (phase = 'committed')
-                 OR CASE WHEN phase IN ('fencing_in', 'draining_out') THEN closed_at IS NOT NULL
-                    ELSE closed_at IS NULL AND mode_revision IS NOT NULL END
-                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)
-                 OR (phase = 'draining_out' AND begin_policy_digest IS NULL)"
-                .to_owned(),
-        ),
         // The pages of a comparison count its rows from 1 and pass over any other.
         (
             "paseo_shadow_observations",
@@ -294,7 +280,7 @@ impl SqliteStore {
         };
         let sql = format!(
             "SELECT swarm_id FROM paseo_swarm_transitions NOT INDEXED
-             WHERE phase IN ('fencing_in', 'draining_out') AND mode_revision IS NOT NULL
+             WHERE phase IN ('fencing_in', 'draining_out')
                AND ({to} IS NOT to_authority OR from_authority = to_authority
                  OR to_authority IS NOT iif(phase = 'fencing_in', 'kernel', 'native')
                  OR {timeout} IS NOT drain_deadline - started_at)",
@@ -310,8 +296,7 @@ impl SqliteStore {
         // row that moved is missing in the Swarm that it was begun for.
         let sql = format!(
             "SELECT swarm_id, {asked} FROM paseo_swarm_transitions NOT INDEXED
-             WHERE begin_params IS NOT NULL
-               AND ({asked} IS NOT swarm_id OR {operation} IS NOT operation_id
+             WHERE ({asked} IS NOT swarm_id OR {operation} IS NOT operation_id
                  OR {mode} IS NOT mode_revision OR {policy} IS NOT policy_revision
                  OR {lineage} IS NOT lineage_revision OR {placement} IS NOT placement_revision)",
             asked = begun("swarm_id"),
@@ -339,8 +324,6 @@ impl SqliteStore {
     fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         // What each change left: the revision, and whether the Swarm was `kernel`.
         let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
-        // A switch of a schema before 9 says no revision, so it leaves open what came later.
-        let mut unnumbered = BTreeSet::new();
         let sql = "SELECT swarm_id, mode_revision, to_authority = 'kernel', transition_id,
                        phase = 'committed'
                    FROM paseo_swarm_transitions NOT INDEXED";
@@ -349,7 +332,7 @@ impl SqliteStore {
             let id = row.get::<_, String>(3).ok();
             let (Some(_), Ok(revision), Ok(to_kernel), Ok(committed)) = (
                 id.and_then(|id| id.parse::<TransitionId>().ok()),
-                row.get::<_, Option<i64>>(1),
+                row.get::<_, i64>(1),
                 row.get::<_, bool>(2),
                 row.get::<_, bool>(4),
             ) else {
@@ -359,11 +342,7 @@ impl SqliteStore {
             if !committed {
                 return Ok(());
             }
-            let Some(before) = revision else {
-                unnumbered.insert(swarm);
-                return Ok(());
-            };
-            let left = (before.saturating_add(1), to_kernel);
+            let left = (revision.saturating_add(1), to_kernel);
             let known = last.entry(swarm).or_insert(left);
             *known = (*known).max(left);
             Ok(())
@@ -420,7 +399,6 @@ impl SqliteStore {
             // A created Swarm never switches (SPEC §15.5).
             let left = match last.get(&swarm) {
                 Some(left) => *left,
-                None if unnumbered.contains(&swarm) => return Ok(()),
                 None => (0, created),
             };
             if (revision, kernel) != left {
@@ -440,7 +418,7 @@ impl SqliteStore {
             let mut begun: BTreeMap<(String, String), Vec<TransitionId>> = BTreeMap::new();
             let sql = "SELECT swarm_id, transition_id, principal, operation_id
                        FROM paseo_swarm_transitions NOT INDEXED
-                       WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
+                       WHERE phase = 'draining_out'";
             table_rows(c, sql, &mut |r| {
                 // The check of the owners found a Swarm that is none.
                 let Some(swarm) = readable(r, 0) else { return };

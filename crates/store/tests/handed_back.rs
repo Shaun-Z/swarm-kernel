@@ -1478,7 +1478,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")
+            .unwrap();
         for (swarm, phase, after, left) in [
             (SWARM, "committed", Some(-1), true),
             (SWARM, "committed", Some(0), true),
@@ -1491,8 +1492,11 @@ mod tests {
         ] {
             let at = after.map(|n: i64| ended.checked_add(n).unwrap());
             let add = "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
-                from_authority, to_authority, phase, started_at, drain_deadline, committed_at)
-                VALUES ('t', ?1, 'o', 'native', 'kernel', ?2, 1, 1, ?3)";
+                from_authority, to_authority, phase, started_at, drain_deadline, committed_at,
+                principal, begin_params, mode_revision, policy_revision, lineage_revision,
+                placement_revision, closed_at)
+                VALUES ('t', ?1, 'o', 'native', 'kernel', ?2, 1, 1, ?3, 'op', x'7b7d', 0, 0, 0, 0,
+                iif(?2 = 'draining_out', NULL, 1))";
             db.execute(add, rusqlite::params![swarm, phase, at])
                 .unwrap();
             let found = w.h.service.store().sessions_left_over(&w.h.swarm).unwrap();
@@ -1528,9 +1532,13 @@ mod tests {
             "SELECT transition_id || ' ' || committed_at FROM paseo_swarm_transitions ORDER BY 1",
         );
         assert_eq!(times.len(), 2, "{times:?}");
-        w.db()
-            .execute("UPDATE paseo_swarm_transitions SET committed_at = NULL", [])
-            .unwrap();
+        let db = w.db();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE paseo_swarm_transitions SET committed_at = NULL",
+        )
+        .unwrap();
+        drop(db);
 
         let mut w = w.restarted();
         let swarm = SWARM.parse().unwrap();

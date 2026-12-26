@@ -195,7 +195,7 @@ impl<S: Store> Service<S> {
             }
             (_, None) => return Ok(()),
         };
-        let leased = i.lease.and_then(|l| l.principal);
+        let leased = i.lease.map(|l| l.principal);
         let by = PlacementOrigin::Driver(leased.ok_or(KernelError::Internal)?, i.intent_id);
         for d in self.store.open_intents(&i.swarm)? {
             if d.state == IntentState::Pending && d.depends_on.contains(&i.intent_id) {
