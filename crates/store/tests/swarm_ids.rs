@@ -81,6 +81,23 @@ mod tests {
         }
     }
 
+    /// A connection may be older than a grant, and it may use that Swarm at once.
+    #[test]
+    fn a_swarm_granted_after_the_login_is_listed() {
+        let both = json!({"swarms": [{"swarm_id": SWARM}, {"swarm_id": OTHER}]});
+        for who in ["driver", "observer"] {
+            let mut h = world();
+            let mut c = h.caller(who).unwrap().on(ConnectionId(4));
+            assert!(c.scopes.remove(&OTHER.parse().unwrap()));
+            let r = h.call(&c, "swarm.list", &json!({}));
+            assert_eq!(
+                r.ok().cloned().map(Value::Object),
+                Some(both.clone()),
+                "{who}"
+            );
+        }
+    }
+
     /// Nobody knows which Swarm such a scope named, so no list may look complete.
     #[test]
     fn a_scope_that_names_no_swarm_refuses_the_list() {

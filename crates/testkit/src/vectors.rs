@@ -737,12 +737,12 @@ fn run_handshake(v: &Vector) -> R {
         let r = hello_result.as_ref().ok_or("no hello result")?;
         check("proof", b64::encode(&r.proof.0), want.to_owned())?;
     }
-    if let PreAuthStep::Authenticated { session, .. } = &last {
-        if let Some(want) = exp.get("principal") {
-            let principal = &session.auth.principal;
-            let principal = serde_json::to_value(principal).map_err(|e| e.to_string())?;
-            check("principal", &principal, want)?;
-        }
+    if let PreAuthStep::Authenticated { session, .. } = &last
+        && let Some(want) = exp.get("principal")
+    {
+        let principal = &session.auth.principal;
+        let principal = serde_json::to_value(principal).map_err(|e| e.to_string())?;
+        check("principal", &principal, want)?;
     }
     let mut forbidden: Vec<String> = exp
         .get("forbidden_substrings")
