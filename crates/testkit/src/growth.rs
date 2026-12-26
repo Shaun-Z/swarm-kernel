@@ -47,6 +47,16 @@ impl Connection {
         }
     }
 
+    /// After the handshake of a client with this role, with or without the echo of `ext.paseo`.
+    pub fn of(role: &str, echo: bool) -> Self {
+        Self {
+            role: role.to_owned(),
+            echo,
+            ready: true,
+            ..Self::new(None)
+        }
+    }
+
     /// Notes what a frame of the client asks. The frame itself goes on unchanged.
     pub fn asked(&mut self, payload: &[u8]) {
         let Ok(request) = serde_json::from_slice::<Value>(payload) else {
@@ -129,6 +139,7 @@ impl Connection {
                 r,
                 echo: self.echo,
                 unknown: self.unknown.as_deref(),
+                closed: false,
             };
             let mut new = old.clone();
             at.grow(doc, &name, schema, old, &mut new, &mut out.enums);
@@ -140,13 +151,13 @@ impl Connection {
     }
 }
 
-/// A frame with more in it, and the enums that it has a value of, each by its place: the
+/// A frame with more in it, and the values of enums that it has, each with its place: the
 /// nearest definition and the path from there, such as `delivery_state` or
 /// `member.terminate.result/terminated/reason`.
 #[derive(Debug)]
 pub struct Grown {
     pub frame: Value,
-    pub enums: Vec<String>,
+    pub enums: Vec<(String, String)>,
 }
 
 fn text<'a>(v: &'a Value, at: &str) -> &'a str {
@@ -165,6 +176,8 @@ struct Walk<'a> {
     r: &'a Registry,
     echo: bool,
     unknown: Option<&'a str>,
+    /// Inside a closed object.
+    closed: bool,
 }
 
 impl Walk<'_> {
@@ -177,11 +190,16 @@ impl Walk<'_> {
         schema: &Value,
         old: &Value,
         new: &mut Value,
-        enums: &mut Vec<String>,
+        enums: &mut Vec<(String, String)>,
     ) {
         let Some(s) = schema.as_object() else { return };
-        if s.contains_key("x-closed") {
-            return;
+        if s.contains_key("x-closed") && !self.closed {
+            // No new field in it, but a value of its enums can be unknown.
+            let inside = Walk {
+                closed: true,
+                ..*self
+            };
+            return inside.grow(doc, place, schema, old, new, enums);
         }
         if let Some(to) = s.get("$ref").and_then(Value::as_str)
             && let Some((doc, target)) = self.r.resolve(doc, to)
@@ -190,7 +208,8 @@ impl Walk<'_> {
             self.grow(doc, name, target, old, new, enums);
         }
         if s.contains_key("x-unknown") {
-            enums.push(place.to_owned());
+            let value = old.as_str().unwrap_or_default();
+            enums.push((place.to_owned(), value.to_owned()));
             if self.unknown == Some(place) {
                 *new = Value::from(VALUE);
             }
@@ -220,7 +239,7 @@ impl Walk<'_> {
         place: &str,
         s: &Map<String, Value>,
         (old, new): (&Map<String, Value>, &mut Map<String, Value>),
-        enums: &mut Vec<String>,
+        enums: &mut Vec<(String, String)>,
     ) {
         let fields = s.get("properties").and_then(Value::as_object);
         for (name, field) in fields.into_iter().flatten() {
@@ -229,7 +248,7 @@ impl Walk<'_> {
             }
         }
         match s.get("additionalProperties") {
-            Some(Value::Bool(false)) => {
+            Some(Value::Bool(false)) if !self.closed => {
                 new.insert(FIELD.to_owned(), later());
             }
             // A map: its keys are data, and only its values have a shape.

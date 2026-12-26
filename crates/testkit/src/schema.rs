@@ -3,12 +3,14 @@
 //! ([`Registry::unknown_keywords`]). The harness runs every answer and every event of
 //! every test through it, and the params of every call that succeeded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value};
 use swarm_kernel_server::{Caller, Event};
+
+use crate::growth::Connection;
 
 /// Keywords that say something to a reader and nothing about a value.
 const NOTES: [&str; 13] = [
@@ -477,6 +479,35 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
 pub(crate) fn hold(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Event]) {
     let faults = answer_faults(caller, payload, raw, events);
     assert!(faults.is_empty(), "not as the schemas say: {faults:#?}");
+    note_values(caller, payload, raw);
+}
+
+/// The enum values in the answers of this process so far, by the place of the enum.
+static VALUES: Mutex<BTreeMap<String, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
+
+fn note_values(caller: &Caller, payload: &[u8], raw: &[u8]) {
+    let (Ok(request), Ok(answer)) = (
+        serde_json::from_slice::<Value>(payload),
+        serde_json::from_slice::<Value>(raw),
+    ) else {
+        return;
+    };
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    let connection = Connection::of(caller.role().as_str(), caller.extension);
+    let found = connection.grown(method, &answer).enums;
+    if let Ok(mut values) = VALUES.lock() {
+        for (place, value) in found {
+            values.entry(place).or_default().insert(value);
+        }
+    }
+}
+
+/// What the answers of this process had, by the place of the enum
+/// ([`crate::growth::Grown`]).
+pub fn values_seen() -> BTreeMap<String, BTreeSet<String>> {
+    VALUES.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
 /// The regular expressions of the schemas: characters, classes, groups with `|`, and the
