@@ -64,7 +64,7 @@
           "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
         },
         "exposed": {
-          "description": "Present when the recipient may have read the message (SPEC §15.9).",
+          "description": "Present after a cancel when the recipient may have read the message (SPEC §15.9).",
           "const": true
         }
       },

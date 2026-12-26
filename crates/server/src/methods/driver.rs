@@ -1329,7 +1329,8 @@ impl<S: Store> Service<S> {
         };
         let result = to_object(&DeliveryResolveResult {
             state: StateWire::from(w.next.state),
-            exposed: crate::content::exposed(&after),
+            // A delivery of the other two actions was handed to a driver before.
+            exposed: p.action == ResolveAction::Cancel && crate::content::exposed(&after),
         })?;
         let op = self.operation(key, digest, &result)?;
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;

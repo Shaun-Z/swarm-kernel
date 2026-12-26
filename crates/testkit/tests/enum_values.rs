@@ -29,6 +29,8 @@ mod tests {
 ../transport/tests/limits.rs all_roles_outlive_handshake_deadline_and_unauthenticated_closes
     auth.result/principal/kind=driver
     auth.result/principal/kind=operator
+tests/ack.rs an_operator_cancels_a_message_that_waits
+    delivery.resolve.result/state=expired
 tests/availability.rs a_clock_that_went_back_never_stretches_a_wait
     outage_reason=unknown
 tests/availability.rs a_longer_deadline_of_the_policy_is_kept

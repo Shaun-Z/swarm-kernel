@@ -210,10 +210,12 @@ pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) 
     // A delivery without the stranded mark (SPEC §15.9), as every state-machine
     // vector describes it: the stranded deadline is not an event it can meet. Nor is
     // the recipient's acknowledgement: the vectors describe 0.1, where nothing
-    // produces `consumed`.
+    // produces `consumed`. Nor is the cancel of an operator (0.4): what the vectors refuse,
+    // the kernel still never does by itself.
+    let asked = [DeliveryEvent::Acknowledge, DeliveryEvent::OperatorCancel];
     let mut described = DeliveryEvent::ALL
         .iter()
-        .filter(|e| !e.needs_stranded_mark() && **e != DeliveryEvent::Acknowledge);
+        .filter(|e| !e.needs_stranded_mark() && !asked.contains(e));
     described.any(|event| {
         [false, true].iter().any(|idem| {
             transition(
