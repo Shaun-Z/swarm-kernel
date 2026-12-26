@@ -145,7 +145,7 @@ pub fn ceiling_delegable(
             let alone = Grant::TeamMessage {
                 scope: MessageScope::Members(BTreeSet::from([to.clone()])),
             };
-            by_topology(policy, &sender, to) == Some(true) || delegable(&alone)
+            by_topology(policy, &sender, to) || delegable(&alone)
         };
         let fits = |entry: &Grant| match entry {
             Grant::TeamMessage {
@@ -244,17 +244,10 @@ fn decide(
             require(to != principal, DenyReason::SelfTarget)?;
             require(policy.entry(to).is_some(), DenyReason::UnknownTarget)?;
             let mut chain = actor_chain(policy, liveness, principal)?;
-            let ceiling_allows =
-                ceiling.is_none_or(|c| holds(Some(c), "team.message", Some(to.as_str())));
-            if !sender.generated {
-                return require(
-                    holds(sender.grants, "team.message", Some(to.as_str())) && ceiling_allows,
-                    DenyReason::NotGranted,
-                );
-            }
-            // It needs a live chain, checked above.
-            if let Some(explicit) = by_topology(policy, &sender, to) {
-                return require(explicit && ceiling_allows, DenyReason::NotGranted);
+            // It needs a live chain, checked above. It stands in for the grants of the
+            // chain, never for the ceiling.
+            if by_topology(policy, &sender, to) {
+                chain.clear();
             }
             push_ceiling(&mut chain, ceiling);
             require(
@@ -310,20 +303,18 @@ fn decide(
     }
 }
 
-/// The topology exception (rule 4, SPEC §15.6), the one place that knows it: `None` when
-/// `to` is not a target of it, else whether `sender` may use it. The targets of a generated
+/// The topology exception (rule 4, SPEC §15.6), the one place that knows it: whether
+/// `sender` reaches `to` whatever the members above it may do. The targets of a generated
 /// member are its direct parent and `contact_members`. Using it takes a `team.message` grant
-/// among the member's own explicit grants, and a live chain, which the caller checks.
-fn by_topology(policy: &dyn Membership, sender: &Entry<'_>, to: &MemberId) -> Option<bool> {
-    let target = sender.generated
+/// among the member's own explicit grants, and a live chain, which the caller checks. It only
+/// adds to what the grants of the chain allow.
+fn by_topology(policy: &dyn Membership, sender: &Entry<'_>, to: &MemberId) -> bool {
+    let explicit = |grants: &[Grant]| grants.iter().any(|g| g.kind() == "team.message");
+    sender.generated
         && to != sender.id
         && policy.entry(to).is_some()
-        && (sender.parent == Some(to) || policy.is_contact(to));
-    target.then(|| {
-        sender
-            .grants
-            .is_some_and(|grants| grants.iter().any(|g| g.kind() == "team.message"))
-    })
+        && (sender.parent == Some(to) || policy.is_contact(to))
+        && sender.grants.is_some_and(explicit)
 }
 
 struct ChainLink<'p> {
@@ -712,6 +703,60 @@ pub(crate) mod tests {
         );
         assert!(send(&p, &live, "grandchild", "verifier").is_allowed());
         assert!(send(&p, &live, "grandchild", "child").is_allowed());
+    }
+
+    /// A generated member with the default rules writes to its parent and to a contact as to
+    /// everybody else: the exception only adds (H1-7 D4).
+    #[test]
+    fn the_exception_takes_nothing_away_from_the_default_rules() {
+        let policy = |above: Option<Vec<Grant>>| {
+            Policy::new(PolicyParts {
+                orchestrator: None,
+                roles: vec![role("above", above), role("default", None)],
+                members: vec![
+                    member("above", "above", MemberOrigin::Configured),
+                    member("dev", "default", MemberOrigin::Configured),
+                    member("desk", "default", MemberOrigin::Configured),
+                    member("kid", "default", generated("above")),
+                ],
+                concurrency: Concurrency {
+                    pools: BTreeMap::new(),
+                    expiry_minutes: 30,
+                },
+                spawn_policy: None,
+                contact_members: vec![id("desk")],
+            })
+            .unwrap()
+        };
+        let reached = |p: &Policy, ceiling: Option<&[Grant]>| -> Vec<&'static str> {
+            let live = all_live(p);
+            let may = |to: &&str| {
+                let to = id(to);
+                let send = Action::MessageSend { to: &to };
+                authorize_with_ceiling(p, &live, &id("kid"), send, ceiling).is_allowed()
+            };
+            ["above", "desk", "dev"].into_iter().filter(may).collect()
+        };
+        let all = ["above", "desk", "dev"];
+        let default = policy(None);
+        assert_eq!(reached(&default, None), all);
+        assert_eq!(
+            reached(&policy(Some(vec![msg(MessageScope::Any)])), None),
+            all
+        );
+        // What a member above holds limits it, as everywhere: it has no grant of its own.
+        let scoped = policy(Some(vec![msg(only(&["dev"]))]));
+        assert_eq!(reached(&scoped, None), ["dev"]);
+        assert_eq!(reached(&policy(Some(vec![])), None), [""; 0]);
+        // And so does a ceiling.
+        for (scope, reach) in [
+            (msg(MessageScope::Any), &all[..]),
+            (msg(only(&["above"])), &["above"]),
+            (msg(only(&["dev"])), &["dev"]),
+        ] {
+            assert_eq!(reached(&default, Some(&[scope])), reach);
+        }
+        assert_eq!(reached(&default, Some(&[])), [""; 0]);
     }
 
     #[test]
