@@ -54,6 +54,7 @@ mod ext_paseo;
 mod leaked;
 mod lifecycle;
 mod open;
+mod opening;
 mod operator;
 mod schema;
 mod sessions;
@@ -66,6 +67,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::damage::served;
+use opening::Found;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord};
 use swarm_kernel_core::availability::AvailabilityWrite;
@@ -94,6 +97,7 @@ use swarm_kernel_core::traits::{
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
 pub use leaked::{Shown, ShownCredential};
+pub use opening::{OldLedger, OldSwarm, OldSwarms};
 pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;
 pub use sessions::ShownSession;
@@ -108,6 +112,9 @@ pub const DB_FILE: &str = "ledger.sqlite3";
 /// is open (a fault there rolls the whole transaction back), and `<method>.commit`
 /// right before `COMMIT`.
 pub mod points {
+    /// Between the look at a file and its opening for writing. No write happens
+    /// there.
+    pub const OPEN_AFTER_LOOK: &str = "store.open.after_look";
     pub const ADMIT: &str = "store.admit";
     pub const ADMIT_AFTER_SEQ: &str = "store.admit.after_seq";
     pub const ADMIT_AFTER_MESSAGE: &str = "store.admit.after_message";
@@ -301,25 +308,21 @@ pub enum OpenError {
     /// instance lock may migrate (SPEC §12.3).
     NeedsMigration(u32),
     /// The database was written by a newer kernel (`user_version` above ours).
-    NewerVersion(u32),
+    NewerVersion(i64),
+    /// A ledger from before protocol 0.4: this kernel neither reads nor upgrades it
+    /// (SPEC §15.13).
+    Incompatible(OldLedger),
+    /// The tables are the ones this kernel makes, but the number of their version, this one,
+    /// is not.
+    WrongNumber(i64),
     /// The integrity check failed, or the file is not a database.
     Corrupt,
     /// The schema is this old, and an upgrade needs a ledger without damage.
     DamagedUpgrade(u32),
-    /// The schema is this old, and a name in an unsettled row cannot be read. After an upgrade
-    /// its repair could look like damage, so the repair comes first (SPEC §15.11).
-    DamagedName {
-        version: u32,
-        table: &'static str,
-        /// The `rowid`.
-        row: i64,
-        /// If the row says it readably.
-        swarm: Option<SwarmId>,
-    },
     /// A stored passphrase names no operator that is stored and not revoked, and an operator
     /// has none: nobody can say who has to be asked for an approval (SPEC §15.11).
     NobodysPassphrase,
-    /// The tables, indexes or triggers are not the ones that the migrations make.
+    /// The tables, indexes or triggers are not the ones that this kernel makes.
     OtherSchema,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
@@ -337,7 +340,7 @@ impl std::fmt::Display for OpenError {
             OpenError::NewerVersion(v) => write!(f, "database schema version {v} is newer"),
             OpenError::NeedsMigration(v) => write!(
                 f,
-                "database schema version {v} needs an upgrade; stop the kernel to upgrade"
+                "the ledger has schema version {v}, which is older than that of this kernel"
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
             OpenError::DamagedUpgrade(v) => write!(
@@ -345,26 +348,14 @@ impl std::fmt::Display for OpenError {
                 "the ledger is damaged: a stored value is broken, and a ledger with schema \
                  version {v} is upgraded only without damage"
             ),
-            OpenError::DamagedName {
-                version,
-                table,
-                row,
-                swarm,
-            } => {
-                write!(
-                    f,
-                    "the ledger is damaged: a member ID in table {table}, rowid {row}, "
-                )?;
-                match swarm {
-                    Some(s) => write!(f, "swarm {s}, ")?,
-                    None => f.write_str("swarm unreadable, ")?,
-                }
-                write!(
-                    f,
-                    "cannot be read; a ledger with schema version {version} is upgraded only \
-                     after its repair"
-                )
-            }
+            OpenError::Incompatible(old) => old.fmt(f),
+            OpenError::WrongNumber(n) => write!(
+                f,
+                "the ledger is damaged: its tables are those of schema version {v}, but the \
+                 stored version is {n}. To repair it, set the version back with a SQLite tool \
+                 while no kernel runs: `PRAGMA user_version={v}`",
+                v = schema::VERSION
+            ),
             OpenError::NobodysPassphrase => f.write_str(
                 "the ledger is damaged: a row of the table operator_passphrase names no operator \
                  that is stored and not revoked, and an operator has no passphrase. To repair it, \
@@ -426,8 +417,6 @@ pub struct SqliteStore {
     /// The Swarms whose authority a test wrote, see [`Self::seed_switches`].
     #[cfg(feature = "test-fixtures")]
     seeded: BTreeSet<SwarmId>,
-    /// This open upgraded a ledger from before kernels stored their identity.
-    before_identities: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -588,7 +577,6 @@ impl SqliteStore {
         let mut store = Self::unchecked(dir, faults, true)?;
         store.check_to_serve()?;
         store.add_used().map_err(OpenError::from)?;
-        store.keep_last_launches().map_err(OpenError::from)?;
         Ok(store)
     }
 
@@ -650,6 +638,8 @@ impl SqliteStore {
         Ok(done)
     }
 
+    /// Opens the ledger, or makes a new one, without a look at its rows. Nothing is written
+    /// before the file is known to be one that this kernel goes on with (SPEC §15.13).
     fn unchecked(
         dir: &Path,
         faults: Arc<dyn FaultInjector>,
@@ -658,9 +648,30 @@ impl SqliteStore {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         check_files(&path)?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let c = opening::untouched(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            opening::look_at_one_commit(&c)?;
+        }
+        faults
+            .check(points::OPEN_AFTER_LOOK)
+            .map_err(|_| OpenError::Unavailable)?;
         create_owner_only(&path)?;
-        let conn = Connection::open(&path).map_err(|e| OpenError::from(sql_err(&e)))?;
-        let mut store = Self {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = opening::untouched(&path, flags)?;
+        // The file can have been exchanged since. This connection keeps the one it looks at.
+        let found = opening::look_at_one_commit(&conn)?;
+        let mut store = Self::over(conn, faults, path);
+        store.configure()?;
+        store.migrate(found, migrate)?;
+        store
+            .conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| OpenError::from(sql_err(&e)))?;
+        Ok(store)
+    }
+
+    fn over(conn: Connection, faults: Arc<dyn FaultInjector>, path: PathBuf) -> Self {
+        Self {
             conn,
             faults,
             path,
@@ -676,12 +687,7 @@ impl SqliteStore {
             start_notes: Vec::new(),
             #[cfg(feature = "test-fixtures")]
             seeded: BTreeSet::new(),
-            before_identities: false,
-        };
-        store.configure()?;
-        store.before_identities = store.schema_version()? == 1;
-        store.migrate(migrate)?;
-        Ok(store)
+        }
     }
 
     /// Opens an existing ledger so that its bytes cannot change (SPEC §12.5, "What
@@ -702,37 +708,17 @@ impl SqliteStore {
         // A missing ledger first: it says more than a leftover file beside it.
         check_writable(&path)?;
         check_files(&path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn =
-            Connection::open_with_flags(&path, flags).map_err(|e| OpenError::from(sql_err(&e)))?;
-        let store = Self {
-            conn,
-            faults,
-            path,
-            rows_counter: std::sync::atomic::AtomicU64::new(0),
-            held: false,
-            fence: None,
-            relied: Vec::new(),
-            fence_tripped: false,
-            damage: Default::default(),
-            left_out: "[]".to_owned(),
-            lookups: Lookups::Indexed,
-            reader: None,
-            start_notes: Vec::new(),
-            #[cfg(feature = "test-fixtures")]
-            seeded: BTreeSet::new(),
-            before_identities: false,
-        };
+        let conn = opening::untouched(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let store = Self::over(conn, faults, path);
         store
             .conn
-            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON; BEGIN")
+            .execute_batch("PRAGMA query_only=ON; BEGIN")
             .map_err(|e| OpenError::from(sql_err(&e)))?;
-        match store.schema_version()? {
+        match opening::look(&store.conn)? {
             // An empty file: a kernel stopped before it wrote the first schema.
-            0 => return Err(OpenError::Missing),
-            v if v > schema::VERSION => return Err(OpenError::NewerVersion(v)),
-            v if v < schema::VERSION => return Err(OpenError::NeedsMigration(v)),
-            _ => {}
+            Found::New => return Err(OpenError::Missing),
+            Found::Ledger(v) if v < schema::VERSION => return Err(OpenError::NeedsMigration(v)),
+            Found::Ledger(_) => {}
         }
         store.integrity()?;
         Ok(store)
@@ -774,7 +760,6 @@ impl SqliteStore {
         let pragmas = [
             "PRAGMA synchronous=FULL",
             "PRAGMA foreign_keys=ON",
-            "PRAGMA busy_timeout=5000",
             #[cfg(target_os = "macos")]
             "PRAGMA fullfsync=ON",
             #[cfg(target_os = "macos")]
@@ -787,51 +772,41 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn schema_version(&self) -> Result<u32, OpenError> {
-        self.conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| OpenError::from(sql_err(&e)))
-    }
-
-    fn migrate(&mut self, allowed: bool) -> Result<(), OpenError> {
-        let version = self.schema_version()?;
-        if version > schema::VERSION {
-            return Err(OpenError::NewerVersion(version));
-        }
-        // A fresh file (version 0) is initialised by whoever creates it.
-        if !allowed && version != 0 && version < schema::VERSION {
-            return Err(OpenError::NeedsMigration(version));
-        }
-        // No upgrade beside damage: a migration rewrites tables, and what it makes of a
-        // broken value nobody could tell from a sound one.
-        let damaged = |e| match e {
-            // A broken value that the check of the older schema allows.
-            StoreError::Corrupt(_) | StoreError::Conflict => OpenError::DamagedUpgrade(version),
-            e => OpenError::from(e),
-        };
-        if version != 0 && version < schema::VERSION {
-            self.integrity().map_err(|e| match e {
-                OpenError::Corrupt => OpenError::DamagedUpgrade(version),
-                e => e,
-            })?;
-            if version < schema::USED_MEMBERS {
-                used::check_names(&self.conn, version)?;
+    /// Brings the ledger to the version of this kernel, one step in one transaction.
+    fn migrate(&mut self, found: Found, allowed: bool) -> Result<(), OpenError> {
+        let version = match found {
+            // A fresh file is initialised by whoever creates it.
+            Found::New => 0,
+            Found::Ledger(schema::VERSION) => return Ok(()),
+            Found::Ledger(v) if !allowed => return Err(OpenError::NeedsMigration(v)),
+            Found::Ledger(v) => {
+                // No upgrade beside damage: a step rewrites tables, and what it makes of a
+                // broken value nobody could tell from a sound one.
+                self.integrity().map_err(|e| match e {
+                    OpenError::Corrupt => OpenError::DamagedUpgrade(v),
+                    e => e,
+                })?;
+                v
             }
-        }
-        let pending = schema::MIGRATIONS
-            .iter()
-            .enumerate()
-            .skip(usize::try_from(version).map_err(|_| OpenError::Unavailable)?);
-        for (i, sql) in pending {
-            let next = u32::try_from(i)
-                .ok()
-                .and_then(|i| i.checked_add(1))
-                .ok_or(OpenError::Unavailable)?;
+        };
+        for (next, sql) in schema::steps_after(version) {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Exclusive)
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
-            tx.execute_batch(sql).map_err(|e| damaged(sql_err(&e)))?;
+            // Another process can have made the tables of a new file since the look.
+            if found == Found::New && next == schema::FIRST && opening::look(&tx)? != found {
+                return Ok(());
+            }
+            for part in sql {
+                tx.execute_batch(part).map_err(|e| match sql_err(&e) {
+                    // A broken value that the check of the older schema allows.
+                    StoreError::Corrupt(_) | StoreError::Conflict => {
+                        OpenError::DamagedUpgrade(version)
+                    }
+                    e => OpenError::from(e),
+                })?;
+            }
             tx.execute_batch(&format!("PRAGMA user_version={next}"))
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
             tx.commit().map_err(|e| OpenError::from(sql_err(&e)))?;
@@ -3656,7 +3631,6 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
-        let before_identities = self.before_identities;
         self.write(
             points::PRINCIPAL,
             points::PRINCIPAL_COMMIT,
@@ -3672,7 +3646,7 @@ impl PrincipalStore for SqliteStore {
                         |r| r.get(0),
                     )
                     .map_err(|e| sql_err(&e))?;
-                if lost && !before_identities {
+                if lost {
                     return Err(corrupt());
                 }
                 tx.execute(
@@ -3692,250 +3666,6 @@ impl PrincipalStore for SqliteStore {
 }
 
 // ---------------------------------------------------------------- fixtures
-
-/// Fixture seeding and inspection for tests; each seeder is its own transaction and
-/// bypasses the protocol checks. Compiled only with the `test-fixtures` feature, which
-/// only the test support crate enables: production builds carry no unchecked mutators.
-/// Creates `<dir>/ledger.sqlite3` with exactly the v1 schema (as committed in P1-7),
-/// for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v1_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    conn.execute_batch(schema::MIGRATIONS[0])
-        .map_err(|e| sql_err(&e))?;
-    conn.execute_batch("PRAGMA user_version=1")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v2 schema (as committed in P1-8),
-/// for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v2_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..2).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=2")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v3 schema (as committed in P2-2,
-/// fa256fc), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v3_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..3).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=3")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v5 schema (the last before the
-/// authority record), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v5_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..5).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=5")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v6 schema (the last before
-/// operator passphrases and grants), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v6_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..6).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=6")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v7 schema (the last before
-/// lineage, proposals, spawn history and intents), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v7_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..7).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=7")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v8 schema (the last before the
-/// switch detail, settlement rows and nullable lineage grants), for migration tests.
-/// Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v8_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..8).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=8")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v9 schema (the last before the
-/// downgrade manifest and hand-back records), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v9_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..9).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=9")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v10 schema (the last before the
-/// bounded-read partial indexes), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v10_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..10).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=10")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v11 schema (the last before the
-/// filtered intent indexes), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v11_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..11).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=11")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v12 schema (the last before member
-/// availability), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v12_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..12).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=12")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v14 schema (the last before
-/// session ends, H1-2d), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..14).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=14")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v17 schema (the last before the
-/// exposure marks, H1-5), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v17_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..17).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=17")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v16 schema (the last before
-/// session credentials, H1-4), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v16_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..16).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=16")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v15 schema (the last before Swarm
-/// origins, H1-3), for migration tests. Test fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v15_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..15).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=15")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
-
-/// Creates `<dir>/ledger.sqlite3` with exactly the v13 schema (the last before
-/// per-principal attachments and delivery domains, H1-2), for migration tests. Test
-/// fixtures only.
-#[cfg(feature = "test-fixtures")]
-pub fn create_v13_database(dir: &Path) -> Result<PathBuf, StoreError> {
-    let path = dir.join(DB_FILE);
-    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
-    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
-    for migration in schema::MIGRATIONS.get(..13).unwrap_or_default() {
-        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
-    }
-    conn.execute_batch("PRAGMA user_version=13")
-        .map_err(|e| sql_err(&e))?;
-    Ok(path)
-}
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
@@ -4142,54 +3872,6 @@ impl SqliteStore {
         let terminal = d.status.state.is_terminal().then_some(admitted_at);
         insert_delivery(&tx, &d, terminal)?;
         tx.commit().map_err(|e| sql_err(&e))
-    }
-
-    /// Takes the ledger back to schema 11 with its rows: an older ledger that holds a
-    /// Swarm. V12 only adds indexes; the availability records of V13 and the
-    /// attachments, delivery domains and intent pins of V14 and the session ends and
-    /// launch kinds of V15 are lost. Test
-    /// fixtures only.
-    pub fn back_to_v11(self) -> Result<(), StoreError> {
-        self.conn
-            .execute_batch(
-                "DROP TABLE used_members;
-                 ALTER TABLE proposals DROP COLUMN asked_by;
-                 DROP INDEX deliveries_inbox;
-                 ALTER TABLE sessions DROP COLUMN suspended;
-                 DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn;
-                 ALTER TABLE swarm_authority DROP COLUMN placed_by;
-                 ALTER TABLE intents DROP COLUMN placed_by;
-                 ALTER TABLE deliveries DROP COLUMN exposed;
-                 DROP TABLE credentials;
-                 ALTER TABLE swarm_authority DROP COLUMN origin;
-                 ALTER TABLE swarm_authority DROP COLUMN created_title;
-                 ALTER TABLE swarm_authority DROP COLUMN created_placement;
-                 DROP INDEX sessions_open_by_driver;
-                 ALTER TABLE deliveries DROP COLUMN lease_session_id;
-                 ALTER TABLE deliveries DROP COLUMN lease_session_epoch;
-                 ALTER TABLE member_launch DROP COLUMN binding_kind;
-                 ALTER TABLE sessions DROP COLUMN replaced_at;
-                 ALTER TABLE sessions DROP COLUMN ended_at;
-                 ALTER TABLE sessions DROP COLUMN end_reason;
-                 DROP TABLE driver_attachments;
-                 ALTER TABLE deliveries DROP COLUMN holder_attach_epoch;
-                 ALTER TABLE deliveries DROP COLUMN domain_driver;
-                 ALTER TABLE deliveries DROP COLUMN domain_kind;
-                 ALTER TABLE deliveries DROP COLUMN domain_handle;
-                 ALTER TABLE deliveries DROP COLUMN stranded;
-                 ALTER TABLE intents DROP COLUMN placement;
-                 ALTER TABLE intents DROP COLUMN binding_kind;
-                 ALTER TABLE intents DROP COLUMN lease_driver;
-                 ALTER TABLE intents DROP COLUMN lease_attach_epoch;
-                 ALTER TABLE intents DROP COLUMN pin_driver;
-                 ALTER TABLE intents DROP COLUMN pin_kind;
-                 DROP TABLE availability;
-                 ALTER TABLE deliveries DROP COLUMN held_remaining;
-                 ALTER TABLE deliveries DROP COLUMN hard_end;
-                 DROP INDEX intents_by_state; DROP INDEX intents_by_member;
-                 DROP INDEX intents_by_member_state; PRAGMA user_version=11",
-            )
-            .map_err(|e| sql_err(&e))
     }
 
     /// Every row of every table, in a fixed order, for before/after comparisons.

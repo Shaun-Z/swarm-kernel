@@ -13,7 +13,6 @@ mod tests {
     use swarm_kernel_core::ids::NodeId;
     use swarm_kernel_core::operator::OperatorStore;
     use swarm_kernel_core::traits::{NoFaults, PrincipalRef, PrincipalStore, WallMs};
-    use swarm_kernel_store as store;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore};
     use swarm_kernel_testkit::backend::{DirGuard, temp_store_dir};
 
@@ -190,25 +189,25 @@ mod tests {
 
     #[test]
     fn another_schema_is_refused_and_not_changed() {
-        type Create = fn(&Path) -> Result<PathBuf, swarm_kernel_core::traits::StoreError>;
-        let older: [(u32, Create); 11] = [
-            (1, store::create_v1_database),
-            (2, store::create_v2_database),
-            (3, store::create_v3_database),
-            (5, store::create_v5_database),
-            (6, store::create_v6_database),
-            (7, store::create_v7_database),
-            (8, store::create_v8_database),
-            (9, store::create_v9_database),
-            (10, store::create_v10_database),
-            (11, store::create_v11_database),
-            (12, store::create_v12_database),
+        let old = [
+            (1, include_str!("fixtures/ledger-v1.sql")),
+            (23, include_str!("fixtures/ledger-v23.sql")),
         ];
-        for (version, create) in older {
+        for (version, sql) in old {
             let d = dir();
-            create(&d.0).unwrap();
+            let c = Connection::open(file(&d.0, "")).unwrap();
+            c.execute_batch(&format!("{sql} PRAGMA user_version = {version}"))
+                .unwrap();
+            drop(c);
+            mode(&file(&d.0, ""), 0o600);
             let before = bytes(&d.0);
-            assert_eq!(refusal(&d.0), OpenError::NeedsMigration(version));
+            for refused in [refusal(&d.0), open(&d.0).map(drop).unwrap_err()] {
+                let OpenError::Incompatible(old) = refused else {
+                    panic!("version {version}: {refused:?}");
+                };
+                assert_eq!(old.version, version);
+                assert!(!old.swarms.unwrap().named.is_empty(), "version {version}");
+            }
             assert_eq!(bytes(&d.0), before, "version {version}");
         }
         let d = dir();
@@ -216,10 +215,12 @@ mod tests {
         let newer = SCHEMA_VERSION.saturating_add(1);
         Connection::open(file(&d.0, ""))
             .unwrap()
-            .execute_batch(&format!("PRAGMA user_version={newer}"))
+            .execute_batch(&format!(
+                "PRAGMA user_version={newer}; CREATE TABLE later (a)"
+            ))
             .unwrap();
         let before = bytes(&d.0);
-        assert_eq!(refusal(&d.0), OpenError::NewerVersion(newer));
+        assert_eq!(refusal(&d.0), OpenError::NewerVersion(newer.into()));
         assert_eq!(bytes(&d.0), before);
     }
 

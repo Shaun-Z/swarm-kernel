@@ -57,15 +57,12 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::schema::MIGRATIONS;
     use rusqlite::Connection;
     use swarm_kernel_core::delivery::DeliveryState;
 
     fn ledger() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        for m in MIGRATIONS {
-            db.execute_batch(m).unwrap();
-        }
+        crate::schema::make(&db, crate::schema::VERSION).unwrap();
         db
     }
 

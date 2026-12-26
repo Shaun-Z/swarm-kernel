@@ -251,6 +251,17 @@ mod tests {
             home
         }
 
+        /// A home with a ledger of schema 23, from before protocol 0.4.
+        fn old() -> Self {
+            let home = Self::empty();
+            let sql = include_str!("../../store/tests/fixtures/ledger-v23.sql");
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+            drop(c);
+            mode(&home.ledger(), 0o600);
+            home
+        }
+
         fn ledger(&self) -> PathBuf {
             self.path.join(DB_FILE)
         }
@@ -670,13 +681,12 @@ mod tests {
         mode(&home.ledger(), 0o600);
         home.both_refused("ledger_missing");
 
-        // The lock is taken, and the schema is older: nobody is told to upgrade now.
+        // The lock is taken, and the schema is older.
         let (h, _, id) = downgraded();
-        let home = Home::stopped(&h);
-        home.store().back_to_v11().unwrap();
+        let home = Home::old();
         let lock = home.lock();
         home.show().refused("kernel_running");
-        home.receipt(&id).refused("ledger_older");
+        home.receipt(&id).refused("ledger_incompatible");
         drop(lock);
         // A file that cannot be used, and the schema is older.
         for bad in [0o400, 0o640] {
@@ -684,9 +694,7 @@ mod tests {
             home.both_refused("ledger_unusable");
         }
         mode(&home.ledger(), 0o600);
-        // The schema is older, and the ledger is damaged.
-        damage(&home);
-        home.both_refused("ledger_older");
+        home.both_refused("ledger_incompatible");
 
         // The ledger is damaged, and the Swarm and the record are unknown.
         let home = Home::stopped(&h);
@@ -751,56 +759,43 @@ mod tests {
         }
     }
 
-    /// The command that the refusal prints, run as printed by a shell: without input, it
-    /// upgrades and prints no secret, and the same read then works.
+    /// The text says what to do with the Swarms of the old ledger, and which they are.
     #[test]
-    fn the_named_command_upgrades_an_older_ledger() {
-        let (h, record, id) = downgraded();
-        let mut home = Home::stopped(&h);
-        let path = home.root.join("it's a home");
-        std::fs::rename(&home.path, &path).unwrap();
-        home.path = path;
-        home.store().back_to_v11().unwrap();
-        for out in [home.show(), home.receipt(&id)] {
-            let text = out.refused("ledger_older");
-            assert!(text.contains("schema version 11"), "{text}");
-            let (_, command) = text.split_once("upgrade it with: ").unwrap();
-            let (command, rest) = command.split_once(". Then").unwrap();
-            assert!(rest.contains("run this command again"), "{rest}");
-            let arguments = command.strip_prefix("swarm-kernel ").unwrap();
-            assert!(arguments.ends_with(" principal list"), "{arguments}");
-            let done = Command::new("sh")
-                .arg("-c")
-                .arg(format!("'{BIN}' {arguments}"))
-                .env("XDG_RUNTIME_DIR", &home.root)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let shown = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
-            assert!(done.status.success() && shown.contains(OP), "{shown}");
-            assert!(
-                !shown.contains("argon2") && !shown.contains("skt_"),
-                "{shown}"
-            );
-            assert_eq!(
-                home.show().json()["mode"]["last_handback"]["handback_id"],
-                json!(id)
-            );
-            assert_eq!(home.receipt(&id).json(), record);
-            home.store().back_to_v11().unwrap();
+    fn an_older_ledger_is_named_and_left_alone() {
+        let home = Home::old();
+        for out in [home.show(), home.receipt(UNKNOWN_RECORD)] {
+            let text = out.refused("ledger_incompatible");
+            for part in [
+                "schema version 23",
+                "Use a new kernel home",
+                "swarm_0123456789ABCDEFGHJKMNPQRS (under the kernel)",
+                "swarm_1123456789ABCDEFGHJKMNPQRS (native)",
+                "swarm_2123456789ABCDEFGHJKMNPQRS (created here)",
+                "swarm_3123456789ABCDEFGHJKMNPQRS (authority unknown)",
+                "Hand every swarm that is under the kernel back",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
         }
+        // A command that writes says the same and writes nothing either.
+        home.read(&["principal", "list"])
+            .refused("ledger_incompatible");
     }
 
     #[test]
     fn a_newer_schema_is_refused() {
         let (h, _, _) = downgraded();
         let home = Home::stopped(&h);
-        // `user_version` is the big-endian number at byte 60 of the file.
-        let mut ledger = home.bytes()[0].clone();
-        let version = swarm_kernel_store::SCHEMA_VERSION;
-        assert_eq!(ledger[60..64], version.to_be_bytes());
-        ledger[60..64].copy_from_slice(&(version + 1).to_be_bytes());
-        std::fs::write(home.ledger(), &ledger).unwrap();
+        let newer = swarm_kernel_store::SCHEMA_VERSION + 1;
+        let number = format!("PRAGMA user_version = {newer}");
+        let sql = |sql: &str| {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+        };
+        // The number alone is a damaged one.
+        sql(&number);
+        home.both_refused("corrupt_store");
+        sql("CREATE TABLE later (a)");
         home.both_refused("ledger_newer");
         damage(&home);
         home.both_refused("ledger_newer");
@@ -858,12 +853,11 @@ mod tests {
 
     // ------------------------------------------------------------ `receipt consume`
 
-    /// It still upgrades an older ledger and keeps its messages.
+    /// It keeps its messages.
     #[test]
     fn consuming_works_as_before() {
         let (h, record, id) = downgraded();
         let home = Home::stopped(&h);
-        home.store().back_to_v11().unwrap();
         let done = home.consume(&record, "c-1");
         assert_eq!(
             done.json()["consumed"]["consumer_operation_id"],

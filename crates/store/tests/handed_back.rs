@@ -1571,42 +1571,18 @@ mod tests {
         }
     }
 
-    /// A ledger of schema 18 whose sessions a hand-back left open: it upgrades with every row
-    /// as it was, a start settles nothing in it, and the switch ends what is left.
+    /// Sessions that are open though the Swarm was handed back: a start settles nothing, and
+    /// the switch ends what is left.
     #[test]
-    fn a_v18_ledger_from_before_opens_and_the_switch_ends_what_is_left() {
+    fn a_start_leaves_open_sessions_and_the_switch_ends_them() {
         let mut w = World::new();
         w.hand_back(Back::Online);
         w.as_an_older_kernel_left_it();
-        let db = w.db();
-        let made: String = db
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'sessions'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let old = made.replace(", 'authority_changed'", "");
-        assert_ne!(old, made);
-        // The last column, of schema 22.
-        let at = old.find(", suspended").unwrap();
-        let old = format!("{})", &old[..at]);
-        let index = w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'");
-        db.execute_batch(&format!(
-            "BEGIN; ALTER TABLE sessions DROP COLUMN suspended;
-             DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn;
-                 ALTER TABLE used_members DROP COLUMN asked_by; ALTER TABLE used_members DROP COLUMN restored; ALTER TABLE proposals DROP COLUMN asked_by; ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
-             {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
-             DROP TABLE used_members; ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 18; COMMIT",
-            index[0]
-        ))
-        .unwrap();
         let all = "SELECT session_id || swarm_id || member || epoch || driver || hex(binding) ||
                    quote(ended_at) || quote(end_reason) || quote(replaced_at) FROM sessions
                    ORDER BY rowid";
         let before = w.rows(all);
         assert_eq!(before.len(), 3);
-        drop(db);
         let World { h, n } = w;
         let mut w = World {
             h: h.restart().unwrap(),
@@ -1614,10 +1590,6 @@ mod tests {
         };
         assert!(w.h.service.take_notes().is_empty());
         assert_eq!(w.rows(all), before);
-        assert_eq!(
-            w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'"),
-            index
-        );
         w.take_over(&[], &[LEAD_BACK]).unwrap();
         let open = w.rows("SELECT member || epoch FROM sessions WHERE ended_at IS NULL");
         assert_eq!(open, ["lead2"]);

@@ -1,6 +1,5 @@
-//! H1-6 part 2: schema 20 gives the stored operations of the migration extension their new
-//! method names (SPEC §15.12). Each of them really ran here, on Swarms with their switches
-//! and shadow windows. Then the ledger goes back to what schema 19 kept, and upgrades again.
+//! The stored answers of the migration extension (SPEC §15.12). Each operation really ran
+//! here, on Swarms with their switches and shadow windows, and is repeated after a restart.
 //! SQLite only, without Paseo.
 
 #[cfg(test)]
@@ -17,7 +16,7 @@ mod tests {
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
-    use swarm_kernel_store::{OpenError, SqliteStore};
+    use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -26,17 +25,17 @@ mod tests {
     const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
-    /// The nine names that a ledger of schema 19 can hold and schema 20 changes.
-    const OLD: [&str; 9] = [
-        "placement.change",
-        "shadow.window.close",
-        "shadow.window.discard",
-        "shadow.window.open",
-        "swarm.mode.abort",
-        "swarm.mode.begin",
-        "swarm.mode.commit",
-        "swarm.mode.settle",
-        "swarm.register",
+    /// The operations of the migration extension.
+    const METHODS: [&str; 9] = [
+        "paseo.placement.change",
+        "paseo.shadow.window.close",
+        "paseo.shadow.window.discard",
+        "paseo.shadow.window.open",
+        "paseo.swarm.mode.abort",
+        "paseo.swarm.mode.begin",
+        "paseo.swarm.mode.commit",
+        "paseo.swarm.mode.settle",
+        "paseo.swarm.register",
     ];
 
     /// A request that committed, and its answer.
@@ -221,14 +220,11 @@ mod tests {
 
         /// Every row of every table, and the schema, without the event that each start
         /// writes (SPEC §12.4).
-        /// Without `placed_by` and `asked_by`: an upgrade can prove no more of them than the
-        /// older ledger kept.
         fn dump(&self) -> Vec<String> {
             let mut all = self.rows("SELECT coalesce(sql, name) FROM sqlite_schema ORDER BY name");
             for t in self.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'sqlite_sequence' ORDER BY 1") {
                 let columns = self.rows(&format!(
-                    "SELECT 'quote(' || name || ')' FROM pragma_table_info('{t}')
-                     WHERE name NOT IN ('placed_by', 'asked_by')"
+                    "SELECT 'quote(' || name || ')' FROM pragma_table_info('{t}')"
                 ));
                 let sql = format!(
                     "SELECT '{t} ' || concat_ws(' ', {}) FROM {t}",
@@ -253,17 +249,6 @@ mod tests {
             self.rows("SELECT DISTINCT method FROM operations ORDER BY 1")
         }
 
-        /// What schema 19 kept: it differs in these names and in the columns of schemas
-        /// 21 and 22.
-        fn back_to_19(&self) {
-            self.sql(
-                "BEGIN; UPDATE operations SET method = substr(method, 7) WHERE method GLOB 'paseo.*';
-                 ALTER TABLE sessions DROP COLUMN suspended; DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn;
-                 ALTER TABLE used_members DROP COLUMN asked_by; ALTER TABLE used_members DROP COLUMN restored; ALTER TABLE proposals DROP COLUMN asked_by; ALTER TABLE swarm_authority DROP COLUMN placed_by; ALTER TABLE intents DROP COLUMN placed_by;
-                 ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 19; COMMIT",
-            );
-        }
-
         fn restart(self) -> Self {
             Self {
                 h: self.h.restart().unwrap(),
@@ -280,25 +265,15 @@ mod tests {
         [only(a, b), only(b, a)].concat()
     }
 
-    /// Only the names change. Every repeat gets the stored answer and writes nothing. The
-    /// events of the audit keep their kinds, and the start marks no Swarm.
+    /// Every repeat gets the stored answer and writes nothing, and the start marks no Swarm.
     #[test]
-    fn a_repeat_finds_every_operation_under_its_new_name() {
+    fn a_repeat_after_a_restart_gets_the_stored_answer() {
         let w = World::new();
-        let new = w.dump();
-        w.back_to_19();
-        assert_eq!(w.methods(), OLD);
-        let old = w.dump();
-        let changed = old.iter().filter(|r| !new.contains(r)).count();
-        // And the tables that got a column: `intents`, `sessions`, `deliveries`,
-        // `swarm_authority`, `proposals` and `used_members`; and the row of the one member,
-        // whose list the upgrade proves again.
-        assert_eq!(changed, w.done.len().saturating_add(7));
+        assert_eq!(w.methods(), METHODS);
         let mut w = w.restart();
         assert_eq!(w.notes(), Vec::<String>::new());
         assert!(w.h.service.is_served(&SWARM.parse().unwrap()));
         let after = w.dump();
-        assert_eq!(apart(&after, &new), Vec::<String>::new());
         for n in 0..w.done.len() {
             let (method, params) = (w.done[n].method.clone(), w.done[n].params.clone());
             if method == "paseo.placement.change" {
@@ -323,7 +298,6 @@ mod tests {
     #[test]
     fn a_repeated_placement_change_gets_its_stored_answer() {
         let w = World::kernel();
-        w.back_to_19();
         let mut w = w.restart();
         let before = w.dump();
         for d in std::mem::take(&mut w.done) {
@@ -331,80 +305,6 @@ mod tests {
             assert_eq!(answer(&r), d.answer, "{}", d.method);
         }
         assert_eq!(apart(&w.dump(), &before), Vec::<String>::new());
-    }
-
-    /// The code of a missing field was `provider_counts` before the field was renamed. What
-    /// is stored keeps it: the open window goes on, and each code counts for itself.
-    #[test]
-    fn a_window_from_before_goes_on_with_both_codes_of_the_missing_counts() {
-        let status = |id: &str, n: u64, more: Value| {
-            let mut data = json!({"source": "available", "rows": 3, "project_ref": "p",
-                "workspace_ref": "w", "placement": "matched"});
-            data.as_object_mut()
-                .unwrap()
-                .extend(more.as_object().unwrap().clone());
-            json!({"observation_id": id, "observed_at": NOW + 60_000, "kind": "stage",
-                "capture": {"run_id": "r", "ordinal": n}, "attempt_id": id,
-                "operation": "status", "stage": "outcome", "policy_revision": 1,
-                "native": {"outcome": "allow"}, "data": data})
-        };
-        let mut w = World::kernel();
-        let t = w.begin("b", &json!({"to": "native", "native_mode": "shadow"}));
-        w.h.clock.advance(60_000);
-        let commit = json!({"transition_id": t, "operation_id": "c"});
-        w.run("paseo.swarm.mode.commit", commit);
-        let window = w.open_window("w");
-        let submit = |w: &mut World, items: &[Value]| {
-            let c = w.h.caller("observer").unwrap();
-            let c = c.on(ConnectionId(4)).at(Version::V0_3);
-            let p = json!({"window_id": window, "observations": items});
-            let r = w.h.call(&c, "paseo.shadow.submit", &p);
-            answer(&r)["result"]["results"].clone()
-        };
-        let got = submit(&mut w, &[status("s-1", 1, json!({}))]);
-        assert_eq!(got[0]["status"], "recorded", "{got}");
-        let codes = |w: &World| {
-            w.rows(
-                "SELECT CAST(n AS TEXT) || ' ' || code FROM shadow_aggregates
-                    WHERE code GLOB '*_counts' ORDER BY code",
-            )
-        };
-        assert_eq!(codes(&w), ["1 pool_counts"]);
-        w.sql("UPDATE shadow_aggregates SET code = 'provider_counts' WHERE code = 'pool_counts';
-               UPDATE shadow_observations SET
-                   codes = replace(codes, 'pool_counts', 'provider_counts'),
-                   body = CAST(replace(CAST(body AS TEXT), 'pool_counts', 'provider_counts') AS BLOB)");
-        w.back_to_19();
-        let mut w = w.restart();
-        assert_eq!(w.notes(), Vec::<String>::new());
-        assert!(w.h.service.is_served(&SWARM.parse().unwrap()));
-        let changed = status("s-1", 1, json!({"pool_counts": []}));
-        let got = submit(
-            &mut w,
-            &[
-                changed,
-                status("s-1", 1, json!({})),
-                status("s-2", 2, json!({})),
-            ],
-        );
-        let statuses: Vec<&Value> = (0..3).map(|n| &got[n]["status"]).collect();
-        assert_eq!(statuses, ["refused", "duplicate", "recorded"], "{got}");
-        assert_eq!(got[0]["reason"], "observation_conflict", "{got}");
-        assert_eq!(codes(&w), ["1 pool_counts", "1 provider_counts"]);
-        // Reads of the shadow need no approval without a passphrase.
-        w.sql("DELETE FROM operator_passphrase");
-        for (code, want) in [("pool_counts", "s-2"), ("provider_counts", "s-1")] {
-            let p = json!({"swarm_id": SWARM, "window_id": window, "code": code});
-            let r = answer(&w.call("paseo.shadow.stages", &p));
-            let stages = r["result"]["stages"].as_array();
-            let stages = stages.unwrap_or_else(|| panic!("{code}: {r}"));
-            assert_eq!(stages.len(), 1, "{code}: {r}");
-            assert_eq!(stages[0]["attempt_id"], want);
-        }
-        let r = w.call("paseo.shadow.report", &json!({"swarm_id": SWARM}));
-        assert!(r.ok().is_some(), "{r:?}");
-        let close = json!({"window_id": window, "operation_id": "x", "reason": "r"});
-        w.run("paseo.shadow.window.close", close);
     }
 
     /// An approval names the method, and its digest covers it: one for an old name approves
@@ -424,7 +324,7 @@ mod tests {
         let old = request_digest_bytes("swarm.mode.begin", p.as_object().unwrap()).unwrap();
         let old: String = old.iter().map(|b| format!("{b:02X}")).collect();
         let open = "SELECT method FROM operator_grants WHERE consumed_at IS NULL";
-        // The name, the digest, and both, as an older kernel wrote them.
+        // The name, the digest, and both.
         for (set, name) in [
             ("method = 'swarm.mode.begin'".to_owned(), "swarm.mode.begin"),
             (format!("request_digest = X'{old}'"), new),
@@ -473,74 +373,6 @@ mod tests {
             let r = w.call(&d.method, &d.params);
             let reason = &answer(&r)["error"]["data"]["reason"];
             assert_eq!(reason, "not_extension_swarm", "{}: {r:?}", d.method);
-        }
-    }
-
-    /// A name that is none stays as it is: one line in the log, and every Swarm is served.
-    /// So does one whose new name is taken, which only damage leaves.
-    #[test]
-    fn a_damaged_name_stays_and_stops_nothing() {
-        for (damage, left) in [
-            (
-                "UPDATE operations SET method = 'swarm.mode.settlf' WHERE method = 'swarm.mode.settle'",
-                "swarm.mode.settlf",
-            ),
-            (
-                "INSERT INTO operations SELECT principal, 'paseo.' || method, operation_id,
-                params_digest, result, at, request_digest, auth_method, grant_id
-                FROM operations WHERE method = 'swarm.register'",
-                "swarm.register",
-            ),
-        ] {
-            let w = World::new();
-            w.back_to_19();
-            w.sql(damage);
-            let mut w = w.restart();
-            let notes = w.notes();
-            assert_eq!(notes.len(), 1, "{notes:?}");
-            assert!(notes[0].contains("operation"), "{notes:?}");
-            assert!(w.h.service.is_served(&SWARM.parse().unwrap()));
-            let other: Vec<String> = w
-                .methods()
-                .into_iter()
-                .filter(|m| !m.starts_with("paseo."))
-                .collect();
-            assert_eq!(other, [left]);
-            let d = w
-                .done
-                .iter()
-                .find(|d| d.method == "paseo.shadow.window.open")
-                .unwrap();
-            let (method, params, want) = (d.method.clone(), d.params.clone(), d.answer.clone());
-            assert_eq!(answer(&w.call(&method, &params)), want);
-        }
-    }
-
-    /// The step is one transaction: one that fails in the middle leaves schema 19 whole, and
-    /// the next start does it.
-    #[test]
-    fn a_failed_upgrade_leaves_the_old_ledger_and_the_next_start_ends_it() {
-        for stop in OLD {
-            let w = World::new();
-            let new = w.dump();
-            w.back_to_19();
-            let old = w.dump();
-            w.sql(&format!(
-                "CREATE TRIGGER stop BEFORE UPDATE ON operations WHEN old.method = '{stop}'
-                 BEGIN SELECT RAISE(ROLLBACK, 'stop'); END"
-            ));
-            let dir = w.h.service.store().dir().unwrap().to_owned();
-            let failed = SqliteStore::open(&dir, Arc::new(NoFaults)).err();
-            assert!(failed.is_some(), "{stop}");
-            w.sql("DROP TRIGGER stop");
-            assert_eq!(apart(&w.dump(), &old), Vec::<String>::new(), "{stop}");
-            assert_eq!(
-                SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
-                Some(OpenError::NeedsMigration(19)),
-                "{stop}"
-            );
-            let w = w.restart();
-            assert_eq!(apart(&w.dump(), &new), Vec::<String>::new(), "{stop}");
         }
     }
 }

@@ -4,15 +4,15 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 use swarm_kernel_core::asked::{self, AskedBy, Used};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
 use swarm_kernel_core::lineage::LineageMember;
 use swarm_kernel_core::traits::{StoreError, UsedId};
 
+use crate::SqliteStore;
 use crate::codec::{parse, sql_err, uint};
 use crate::schema::{is_member_id, names_in_rows};
-use crate::{OpenError, SqliteStore, start};
 
 /// What is stored with `member`. `None`: it has no row, or it has two.
 pub(crate) fn of(
@@ -179,48 +179,6 @@ pub(crate) const NAMING_ROWS: [(&str, &str, [&str; 2]); 3] = [
     ),
 ];
 
-/// Refuses an upgrade of a ledger with schema `version` to the first one that knows the used
-/// IDs, while the name of a sender, a recipient or a parent in an unsettled row cannot be
-/// read. The upgrade could not collect that name, so after its repair it would be one that
-/// nobody ever had, and that is damage.
-pub(crate) fn check_names(c: &Connection, version: u32) -> Result<(), OpenError> {
-    for (table, swarm, [one, other]) in NAMING_ROWS {
-        let there: bool = c
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
-                [table],
-                |r| r.get(0),
-            )
-            .map_err(|e| OpenError::from(sql_err(&e)))?;
-        if !there {
-            continue;
-        }
-        let sql = format!(
-            "SELECT id, swarm FROM (SELECT rowid AS id, {swarm} AS swarm, {one} AS one,
-                    {other} AS other FROM {table} NOT INDEXED WHERE {})
-             WHERE NOT ({} AND {}) ORDER BY id LIMIT 1",
-            start::unsettled(table),
-            is_member_id!("one"),
-            is_member_id!("other"),
-        );
-        let found = c
-            .query_row(&sql, [], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1).ok()))
-            })
-            .optional()
-            .map_err(|e| OpenError::from(sql_err(&e)))?;
-        if let Some((row, swarm)) = found {
-            return Err(OpenError::DamagedName {
-                version,
-                table,
-                row,
-                swarm: swarm.and_then(|s| s.parse().ok()),
-            });
-        }
-    }
-    Ok(())
-}
-
 impl SqliteStore {
     /// Whether `member` is a used ID of `swarm`. SQLite looks for rows that hide one and
     /// returns none of them.
@@ -271,37 +229,6 @@ impl SqliteStore {
                     " EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)
                      WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))"
                 ),
-                [self.marked_at_start()],
-            )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
-    }
-
-    /// Removes the launches that an earlier kernel kept for each generation of a member: the
-    /// one that its newest `done` `create` or `reset` names stays (SPEC §14.8). Without such an
-    /// intent all stay. Not in a Swarm in which this start found damage: an older intent could
-    /// speak for one that cannot be read, and the right launch would be gone for good. A start
-    /// after the repair does it. This kernel stores one launch for each member, so there is
-    /// nothing to remove later.
-    pub(crate) fn keep_last_launches(&self) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "DELETE FROM member_launch
-                 WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))
-                   AND (swarm_id, member_id) IN (
-                     SELECT swarm_id, member_id FROM member_launch NOT INDEXED
-                     GROUP BY swarm_id, member_id HAVING count(*) > 1)
-                   AND EXISTS (SELECT 1 FROM (
-                       SELECT swarm_id, member_id, coalesce(generation, 0) AS generation, max(seq)
-                       FROM intents NOT INDEXED
-                       WHERE state = 'done' AND kind IN ('create', 'reset')
-                       GROUP BY swarm_id, member_id) AS last
-                     WHERE last.swarm_id = member_launch.swarm_id
-                       AND last.member_id = member_launch.member_id
-                       AND last.generation <> member_launch.generation
-                       AND EXISTS (SELECT 1 FROM member_launch AS l NOT INDEXED
-                         WHERE l.swarm_id = last.swarm_id AND l.member_id = last.member_id
-                           AND l.generation = last.generation))",
                 [self.marked_at_start()],
             )
             .map_err(|e| sql_err(&e))

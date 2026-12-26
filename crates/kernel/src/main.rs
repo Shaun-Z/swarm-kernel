@@ -107,8 +107,12 @@ fn run(inv: Invocation) -> Result<(), String> {
                     OpenError::Corrupt
                     | OpenError::OtherSchema
                     | OpenError::NobodysPassphrase
-                    | OpenError::DamagedUpgrade(_)
-                    | OpenError::DamagedName { .. } => not_revoked(&e, &name(&id)),
+                    | OpenError::DamagedUpgrade(_) => not_revoked(&e, &name(&id)),
+                    e @ (OpenError::Incompatible(_) | OpenError::WrongNumber(_)) => format!(
+                        "{}. {} is not revoked and nothing was recorded",
+                        opening(e),
+                        name(&id)
+                    ),
                     e => opening(e),
                 })?;
             // Through the service, so every session a revoked driver owns ends in the
@@ -586,7 +590,7 @@ fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
             return Err("kernel_running: stop `swarm-kernel serve` first".into());
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
     let mut service = offline_service(home, store)?;
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);
@@ -656,9 +660,8 @@ fn prepare(
         }
     };
     let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
-        OpenError::NeedsMigration(v) => format!("store: {}", steps::older_schema(home, v)),
         OpenError::Corrupt | OpenError::NobodysPassphrase => format!("corrupt_store: {e}"),
-        e => format!("store: {e}"),
+        e => not_opened(e),
     })?;
     let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
     let mut service = service_over(store, settings.config);
@@ -705,7 +708,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
             );
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
     let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
     let request = offline::parse_request(&bytes)?;
     let receipt = offline::receipt_path(receipt, &request)?;
@@ -919,10 +922,17 @@ type Open = fn(&Path, Arc<dyn FaultInjector>, bool) -> Result<SqliteStore, OpenE
 
 fn opening(e: OpenError) -> String {
     match e {
-        OpenError::NeedsMigration(_) => {
-            "the store needs an upgrade; stop the kernel (serve) to upgrade".into()
-        }
+        OpenError::Incompatible(_) => format!("ledger_incompatible: {e}"),
+        OpenError::WrongNumber(_) => format!("corrupt_store: {e}"),
         e => e.to_string(),
+    }
+}
+
+/// As [`opening`], for the commands that say where another failure comes from.
+fn not_opened(e: OpenError) -> String {
+    match e {
+        OpenError::Incompatible(_) | OpenError::WrongNumber(_) => opening(e),
+        e => format!("store: {e}"),
     }
 }
 
@@ -990,8 +1000,7 @@ fn serve(home: &Path) -> Result<(), String> {
     };
     let mut created = Created::new(home);
     let rng = os::OsRandom;
-    let mut store =
-        SqliteStore::open_to_serve(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let mut store = SqliteStore::open_to_serve(home, Arc::new(NoFaults)).map_err(not_opened)?;
     for note in store.take_start_notes() {
         log.warn(&format!("start: {note}"));
     }

@@ -371,7 +371,6 @@ impl SqliteStore {
     /// All of [`Self::check_to_serve`] but the owners of the passphrases.
     pub(crate) fn check_to_rotate(&mut self) -> Result<(), OpenError> {
         let mut notes = Vec::new();
-        self.check_schema()?;
         let broken = self.broken_values()?;
         let swarms = self.swarms_at_start()?;
         self.check_keys(&swarms)?;
@@ -577,10 +576,9 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// What even a revocation needs: tables that can be read, and the schema of the
-    /// migrations, whose triggers would not undo it.
+    /// What even a revocation needs: tables that can be read. The opening has compared their
+    /// schema, so that no trigger would undo it.
     pub(crate) fn check_to_revoke(&self) -> Result<(), OpenError> {
-        self.check_schema()?;
         self.broken_values().map(drop)
     }
 
@@ -596,29 +594,6 @@ impl SqliteStore {
     /// each principal and each kind of row, never the content of a row.
     pub fn take_start_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.start_notes)
-    }
-
-    /// The schema in the ledger is the one that the migrations make, word for word. A
-    /// changed rule would let broken values pass, and a changed index or trigger would
-    /// hide rows or let them be changed.
-    fn check_schema(&self) -> Result<(), OpenError> {
-        // What the migrations make is the same for every ledger of this process.
-        static MADE: std::sync::OnceLock<SchemaText> = std::sync::OnceLock::new();
-        let right = if let Some(right) = MADE.get() {
-            right
-        } else {
-            let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
-            for sql in crate::schema::MIGRATIONS {
-                made.execute_batch(sql).map_err(|e| open_err(&e))?;
-            }
-            let text = schema_text(&made)?;
-            MADE.get_or_init(|| text)
-        };
-        if schema_text(&self.conn)? == *right {
-            Ok(())
-        } else {
-            Err(OpenError::OtherSchema)
-        }
     }
 
     /// The key of a stored operation: who did it, and the method. Under a broken one no
@@ -1729,7 +1704,7 @@ impl SqliteStore {
                 Err(OpenError::Corrupt)
             }
         })?;
-        if !node && !swarms.registered.is_empty() && !self.before_identities {
+        if !node && !swarms.registered.is_empty() {
             return Err(OpenError::Corrupt);
         }
         let mut last: BTreeMap<String, i64> = BTreeMap::new();
@@ -1855,20 +1830,6 @@ fn principal_note(p: &PrincipalRef, table: &Table) -> String {
 
 fn row_note(kind: &str) -> String {
     format!("a stored {kind} row is damaged; it marks no swarm and is passed over")
-}
-
-/// Type, name, table and text of every object in a schema.
-type SchemaText = BTreeSet<(String, String, String, Option<String>)>;
-
-/// Everything the schema of `c` says, without the pages.
-fn schema_text(c: &Connection) -> Result<SchemaText, OpenError> {
-    let mut stmt = c
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
-        .map_err(|e| open_err(&e))?;
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| open_err(&e))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| open_err(&e))
 }
 
 type Each<'a> = &'a mut dyn FnMut(&rusqlite::Row<'_>);
@@ -1999,9 +1960,7 @@ mod tests {
 
     fn schema() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        for sql in crate::schema::MIGRATIONS {
-            c.execute_batch(sql).unwrap();
-        }
+        crate::schema::make(&c, crate::schema::VERSION).unwrap();
         c
     }
 
@@ -2127,39 +2086,20 @@ mod tests {
         assert!(found >= 10, "{found}");
     }
 
-    /// Sound ledgers of every schema version start, with rows in the tables that the check
-    /// compares, and so does one that no kernel has served yet.
+    /// A sound ledger starts, with rows in the tables that the check compares, and so does one
+    /// that no kernel has served yet.
     #[cfg(unix)]
     #[test]
     fn every_sound_ledger_starts() {
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
         use swarm_kernel_core::traits::{NoFaults, PrincipalStore as _};
 
         const SWARM: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
         const NODE: &str = "node_2123456789ABCDEFGHJKMNPQRS";
         let faults = || std::sync::Arc::new(NoFaults);
         let policy = r#"{"format":1,"members":[]}"#;
-        for (n, version) in (1..=crate::schema::MIGRATIONS.len())
-            .chain([1000])
-            .enumerate()
-        {
-            let dir = std::env::temp_dir().join(format!("sk-sound-{}-{n}", std::process::id()));
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            let empty = version == 1000;
-            let version = version.min(crate::schema::MIGRATIONS.len());
-            let file = dir.join(crate::DB_FILE);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file)
-                .unwrap();
-            let c = Connection::open(&file).unwrap();
-            for sql in crate::schema::MIGRATIONS.iter().take(version) {
-                c.execute_batch(sql).unwrap();
-            }
-            c.execute_batch(&format!("PRAGMA user_version = {version}"))
-                .unwrap();
+        for empty in [false, true] {
+            let dir = ledger_at(if empty { "sound-empty" } else { "sound" }, "");
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
             if empty {
                 // `principal create` before the first `serve`: no identity yet.
                 c.execute_batch(
@@ -2185,24 +2125,19 @@ mod tests {
                     policy_digest(policy.as_bytes())
                 ))
                 .unwrap();
-                if version >= crate::schema::USED_MEMBERS as usize {
-                    let used = "INSERT INTO used_members (swarm_id, member_id) VALUES (?1, 'a'), (?1, 'b')";
-                    c.execute(used, [SWARM]).unwrap();
-                }
-                // Schema 1 has no place for the identity of the kernel.
-                if version > 1 {
-                    c.execute("INSERT INTO meta VALUES ('node_id', ?1)", [NODE])
-                        .unwrap();
-                }
+                let used =
+                    "INSERT INTO used_members (swarm_id, member_id) VALUES (?1, 'a'), (?1, 'b')";
+                c.execute(used, [SWARM]).unwrap();
+                c.execute("INSERT INTO meta VALUES ('node_id', ?1)", [NODE])
+                    .unwrap();
             }
             drop(c);
             let mut s = SqliteStore::open_to_serve(&dir, faults()).unwrap();
-            assert_eq!(s.take_start_notes(), Vec::<String>::new(), "{version}");
-            assert!(s.damage.borrow().is_empty(), "{version}");
+            assert_eq!(s.take_start_notes(), Vec::<String>::new());
+            assert!(s.damage.borrow().is_empty());
             let node = s.node_id(NodeId::from_u128(7)).unwrap();
-            assert_eq!(node.to_string() == NODE, version > 1 && !empty, "{version}");
+            assert_eq!(node.to_string() == NODE, !empty);
             drop(s);
-            // Not only the start that upgrades.
             let mut s = SqliteStore::open_to_serve(&dir, faults()).unwrap();
             assert_eq!(s.node_id(NodeId::from_u128(8)).unwrap(), node);
             drop(s);
@@ -2210,9 +2145,9 @@ mod tests {
         }
     }
 
-    /// A home with a ledger of schema `version`, and what `fill` puts into it.
+    /// A home with a ledger and what `fill` puts into it.
     #[cfg(unix)]
-    fn ledger_at(name: &str, version: usize, fill: &str) -> std::path::PathBuf {
+    fn ledger_at(name: &str, fill: &str) -> std::path::PathBuf {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
         let dir = std::env::temp_dir().join(format!("sk-{name}-{}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -2224,9 +2159,8 @@ mod tests {
             .open(&file)
             .unwrap();
         let c = Connection::open(&file).unwrap();
-        for sql in crate::schema::MIGRATIONS.iter().take(version) {
-            c.execute_batch(sql).unwrap();
-        }
+        let version = crate::schema::VERSION;
+        crate::schema::make(&c, version).unwrap();
         c.execute_batch(&format!("PRAGMA user_version = {version}; {fill}"))
             .unwrap();
         dir
@@ -2236,34 +2170,6 @@ mod tests {
     fn serve(dir: &std::path::Path) -> Result<SqliteStore, OpenError> {
         let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
         SqliteStore::open_to_serve(dir, faults)
-    }
-
-    /// A migration carries no broken value on, whether the check of the older schema finds
-    /// it or only the migration does. The refusal says why.
-    #[cfg(unix)]
-    #[test]
-    fn a_damaged_ledger_is_not_upgraded() {
-        let broken = "PRAGMA ignore_check_constraints = ON;
-                      INSERT INTO principals (principal_id, kind, epoch, revoked)
-                      VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'x', 1, 0)";
-        // The rules of this table are gone, so nothing says that its row breaks one.
-        let hidden = "DROP TABLE member_launch;
-                      CREATE TABLE member_launch (swarm_id, member_id, generation, launch_digest,
-                          prompt_digest);
-                      INSERT INTO member_launch VALUES ('s', 'm', 'x', x'00', x'00')";
-        for (name, version, fill) in [("up-broken", 18, broken), ("up-hidden", 14, hidden)] {
-            let dir = ledger_at(name, version, fill);
-            let e = serve(&dir).unwrap_err();
-            let version = u32::try_from(version).unwrap();
-            assert_eq!(e, OpenError::DamagedUpgrade(version));
-            assert!(e.to_string().contains("the ledger is damaged"), "{e}");
-            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
-            let now: u32 = c
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(now, version, "{name}");
-            std::fs::remove_dir_all(dir).unwrap();
-        }
     }
 
     /// A passphrase whose owner cannot be told is not "no passphrase": the operator would act
@@ -2288,7 +2194,6 @@ mod tests {
             format!("PRAGMA foreign_keys = OFF; UPDATE operator_passphrase SET principal_id = {of}")
         };
         let has = |s: &SqliteStore| s.has_passphrase(&A.parse().unwrap());
-        let version = crate::schema::MIGRATIONS.len();
         let mine = format!("'{A}'");
         let nobody = [
             "''",
@@ -2300,7 +2205,7 @@ mod tests {
         ];
         for (n, of) in nobody.into_iter().enumerate() {
             let fill = principals.clone() + &passphrase(&mine);
-            let dir = ledger_at(&format!("phrase-{n}"), version, &fill);
+            let dir = ledger_at(&format!("phrase-{n}"), &fill);
             let store = serve(&dir).unwrap();
             assert_eq!(has(&store), Ok(true));
             // While the kernel runs, and at the next start.
@@ -2317,7 +2222,7 @@ mod tests {
 
             // It is of nobody who acts when the operator has its own.
             let fill = principals.clone() + &passphrase(&mine) + &passphrase(of);
-            let dir = ledger_at(&format!("phrases-{n}"), version, &fill);
+            let dir = ledger_at(&format!("phrases-{n}"), &fill);
             let mut store = serve(&dir).unwrap();
             assert_eq!(has(&store), Ok(true));
             assert_eq!(store.take_start_notes(), [row_note("passphrase")], "{of}");
@@ -2331,34 +2236,13 @@ mod tests {
             + &format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{A}';")
             + "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
                VALUES ('op_4123456789ABCDEFGHJKMNPQRS', 'operator', 1, randomblob(32), 0)";
-        let dir = ledger_at("phrase-kind", version, &damaged);
+        let dir = ledger_at("phrase-kind", &damaged);
         let store = serve(&dir).unwrap();
         let other = "op_4123456789ABCDEFGHJKMNPQRS".parse().unwrap();
         assert_eq!(store.has_passphrase(&other), Ok(false));
         std::fs::remove_dir_all(dir).unwrap();
-        let dir = ledger_at("phrase-none", version, &principals);
+        let dir = ledger_at("phrase-none", &principals);
         assert_eq!(has(&serve(&dir).unwrap()), Ok(false));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// An approval of an older kernel does not say what the human was shown, so it counts for
-    /// nothing after the upgrade. A new one for an operation always says it.
-    #[cfg(unix)]
-    #[test]
-    fn an_upgrade_keeps_no_approval() {
-        let grant = "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
-                         kind, method, request_digest, issued_at, expires_at)
-                     VALUES (zeroblob(32), 'op', 'n', 'i', 'operation', 'policy.commit',
-                         zeroblob(32), 1, 2)";
-        let dir = ledger_at("grants", 18, grant);
-        let store = serve(&dir).unwrap();
-        let left: i64 = store
-            .conn
-            .query_row("SELECT count(*) FROM operator_grants", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(left, 0);
-        let refused = store.conn.execute_batch(grant).unwrap_err().to_string();
-        assert!(refused.contains("facts_digest"), "{refused}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2367,7 +2251,7 @@ mod tests {
     #[test]
     fn a_start_deletes_an_approval_of_no_instance() {
         use swarm_kernel_core::operator::OperatorStore as _;
-        let dir = ledger_at("purge", crate::schema::MIGRATIONS.len(), "");
+        let dir = ledger_at("purge", "");
         let mut store = serve(&dir).unwrap();
         let sql = "PRAGMA writable_schema = ON;
              UPDATE sqlite_schema SET sql = replace(sql, 'instance_id TEXT NOT NULL', 'instance_id TEXT')
@@ -2387,66 +2271,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// What an older kernel left out is written out by the upgrade and reads as before.
-    #[cfg(unix)]
-    #[test]
-    fn an_upgrade_writes_out_that_there_is_no_list() {
-        use swarm_kernel_core::credential::CredentialStore as _;
-        use swarm_kernel_core::lineage::LifecycleStore as _;
-        const S: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
-        const N: &str = "node_2123456789ABCDEFGHJKMNPQRS";
-        const OP: &str = "op_2123456789ABCDEFGHJKMNPQRS";
-        let mut fill = format!(
-            "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
-             INSERT INTO meta VALUES ('node_id', '{N}');"
-        );
-        let list = "CAST('[]' AS BLOB)";
-        for (n, stored) in [(1, "NULL"), (2, list)] {
-            fill += &format!(
-                "INSERT INTO lineage VALUES ('{S}', 'gen{n}', 1, 'lead', 'p', {stored}, 1,
-                     'active', '{N}', 1, 1, 1, NULL, NULL, NULL);
-                 INSERT INTO credentials VALUES ('cred_{n}123456789ABCDEFGHJKMNPQRS', '{S}', 'm',
-                     'sess_2123456789ABCDEFGHJKMNPQRS', 1, {stored}, '{OP}', 1000, 2000,
-                     randomblob(32), 'live', NULL, NULL);"
-            );
-        }
-        fill +=
-            &format!("INSERT INTO spawn_history VALUES ('{S}', 'gen1', 1), ('{S}', 'gone', 1);");
-        let dir = ledger_at("up-lists", 18, &fill);
-        let mut s = serve(&dir).unwrap();
-        assert_eq!(s.take_start_notes(), Vec::<String>::new());
-        assert!(s.damage.borrow().is_empty());
-        for (n, list) in [(1, None), (2, Some(b"[]".to_vec()))] {
-            let id = format!("cred_{n}123456789ABCDEFGHJKMNPQRS")
-                .parse()
-                .unwrap();
-            assert_eq!(s.credential(&id).unwrap().unwrap().ceiling, list);
-            let member = format!("gen{n}").parse().unwrap();
-            let m = s.latest_lineage(&S.parse().unwrap(), &member).unwrap();
-            assert_eq!(m.unwrap().grants_json, list);
-        }
-        // An earlier kernel removed `gone`, and not the record of its spawn.
-        let history: String = s
-            .conn
-            .query_row(
-                "SELECT group_concat(member_id) FROM spawn_history",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(history, "gen1");
-        for sql in [
-            "UPDATE credentials SET ceiling = NULL",
-            "UPDATE lineage SET grants = NULL",
-        ] {
-            assert!(s.conn.execute(sql, []).is_err(), "{sql}");
-        }
-        drop(s);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A start needs the schema that the migrations make. The offline commands compare
-    /// nothing.
+    /// A start needs the schema that this kernel makes.
     #[cfg(unix)]
     #[test]
     fn another_schema_refuses_the_start() {
@@ -2461,8 +2286,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let version = crate::schema::MIGRATIONS.len();
-            let dir = ledger_at(&format!("schema-{n}"), version, change);
+            let dir = ledger_at(&format!("schema-{n}"), change);
             assert_eq!(serve(&dir).unwrap_err(), OpenError::OtherSchema, "{change}");
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -2492,8 +2316,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let version = crate::schema::MIGRATIONS.len();
-            let dir = ledger_at(&format!("operation-{n}"), version, &rows(&keys));
+            let dir = ledger_at(&format!("operation-{n}"), &rows(&keys));
             let mut s = serve(&dir).unwrap();
             let notes = s.take_start_notes();
             assert_eq!(notes.len(), lines, "{notes:?}");
@@ -2521,6 +2344,7 @@ mod tests {
             "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
              INSERT INTO meta VALUES ('node_id', '{NODE}');
              INSERT INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
+             INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL);
              INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
                VALUES ('{S}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1);",
             policy_digest(policy.as_bytes())
@@ -2554,8 +2378,9 @@ mod tests {
             "NULL, NULL, NULL"
         };
         format!(
-            "INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p', NULL, 1, '{state}',
-                 '{NODE}', 1, 1, 1, {over});"
+            "INSERT INTO used_members VALUES ('{S}', '{name}', NULL, NULL);
+             INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p',
+                 CAST('null' AS BLOB), 1, '{state}', '{NODE}', 1, 1, 1, {over});"
         )
     }
 
@@ -2569,7 +2394,7 @@ mod tests {
         format!(
             "INSERT INTO proposals VALUES ('prop_2123456789ABCDEFGHJKMNPQRS', '{S}', '{parent}',
                  '{name}', 'p', CAST('null' AS BLOB), 1, zeroblob(32), zeroblob(32), zeroblob(32),
-                 'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL);",
+                 'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL, NULL);",
             PROPOSAL_LIFETIME_MS
         )
     }
@@ -2582,144 +2407,6 @@ mod tests {
         c.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
-    /// The upgrade collects every name that some record still has, whatever became of its
-    /// member, and among them the spawns whose member is gone, before it deletes their
-    /// records. Each record here is the only one with its name;
-    /// a policy replaces the one before, so whoever only that one had is not known. Only proposed is not used.
-    #[cfg(unix)]
-    #[test]
-    fn an_upgrade_collects_every_used_id() {
-        let intent = format!(
-            "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
-                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                 expires_at, settled_at, exempt)
-               VALUES ('intent_2123456789ABCDEFGHJKMNPQRS', '{S}', 1, 'create', 'kid', 1, 'commit',
-                 '[]', 'r', 'cancelled', 0, 0, 1, 9, 2, 0);"
-        );
-        let session = format!(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, ended_at,
-                 end_reason)
-               VALUES ('sess_2123456789ABCDEFGHJKMNPQRS', '{S}', 'kid', 1,
-                 'drv_2123456789ABCDEFGHJKMNPQRS', x'00', 2, 'archived');"
-        );
-        for (name, fill, used) in [
-            ("policy", String::new(), "lead"),
-            (
-                "lineage",
-                generated("kid", "lead", "terminated"),
-                "kid,lead",
-            ),
-            (
-                "parent",
-                generated("kid", "old", "terminated"),
-                "kid,lead,old",
-            ),
-            ("proposer", proposal("wish", "old", "rejected"), "lead,old"),
-            (
-                "history",
-                format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);"),
-                "kid,lead",
-            ),
-            ("intent", intent, "kid,lead"),
-            ("session", session, "kid,lead"),
-            ("sender", delivery("kid", "lead", "failed"), "kid,lead"),
-            ("recipient", delivery("lead", "kid", "failed"), "kid,lead"),
-            (
-                "lane",
-                format!("INSERT INTO lanes VALUES ('{S}', 'to', 'from', 1);"),
-                "from,lead,to",
-            ),
-        ] {
-            let dir = ledger_at(&format!("used-{name}"), 18, &(one_swarm() + &fill));
-            // Not the start that serves, which would add a name too.
-            let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
-            drop(SqliteStore::open(&dir, faults).unwrap());
-            assert_eq!(used_in(&dir), used, "{name}");
-            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
-            let orphans: i64 = c
-                .query_row("SELECT count(*) FROM spawn_history", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(orphans, 0, "{name}");
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    /// An `intents` row of an earlier kernel for one that is over.
-    #[cfg(unix)]
-    fn launched(seq: u32, member: &str, generation: &str, kind: &str, state: &str) -> String {
-        format!(
-            "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
-                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                 expires_at, settled_at, exempt, launch_digest, prompt_digest, binding_kind)
-               VALUES ('int_{seq}123456789ABCDEFGHJKMNPQRS', '{S}', {seq}, '{kind}', '{member}',
-                 {generation}, 'apply', '', 'r{seq}', '{state}', 0, 0, 1, 9, 2, 0,
-                 zeroblob(32), zeroblob(32), 'paseo');"
-        )
-    }
-
-    /// The launches of `kid` for these generations.
-    #[cfg(unix)]
-    fn launches(of: &[u32]) -> String {
-        let one = |g: &u32| {
-            format!(
-                "INSERT INTO member_launch VALUES ('{S}', 'kid', {g}, zeroblob(32),
-                     zeroblob(32), 'paseo');"
-            )
-        };
-        of.iter().map(one).collect()
-    }
-
-    #[cfg(unix)]
-    fn launches_left(s: &SqliteStore) -> String {
-        let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
-                   ORDER BY generation)";
-        s.conn.query_row(sql, [], |r| r.get(0)).unwrap()
-    }
-
-    /// Of the launches that an older kernel kept for each generation of a member, the first
-    /// start that serves the Swarm keeps the one that the newest `done` `create` or `reset`
-    /// names. The ledger passes the check of the start.
-    #[cfg(unix)]
-    #[test]
-    fn an_upgrade_keeps_the_launch_of_the_last_bind() {
-        let intent = launched;
-        for (n, (stored, intents, kept)) in [
-            (
-                &[0, 1][..],
-                intent(1, "kid", "1", "create", "done")
-                    + &intent(2, "kid", "NULL", "reset", "done"),
-                "0",
-            ),
-            (
-                &[0, 1],
-                intent(1, "kid", "NULL", "create", "done")
-                    + &intent(2, "kid", "1", "create", "done"),
-                "1",
-            ),
-            // Nothing says which was the last.
-            (&[0, 1], String::new(), "0,1"),
-            (
-                &[0, 1],
-                intent(1, "kid", "1", "create", "failed")
-                    + &intent(2, "other", "1", "create", "done"),
-                "0,1",
-            ),
-            (&[0, 1], intent(1, "kid", "2", "create", "done"), "0,1"),
-            (&[1], intent(1, "kid", "1", "create", "done"), "1"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let fill = one_swarm() + &launches(stored) + &intents;
-            let dir = ledger_at(&format!("launch-{n}"), 18, &fill);
-            let s = serve(&dir).unwrap();
-            assert!(s.damage.borrow().is_empty(), "{n}: {:?}", s.damage.borrow());
-            assert_eq!(launches_left(&s), kept, "{n}");
-            drop(s);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
     #[cfg(unix)]
     fn change(dir: &std::path::Path, sql: &str) {
         let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
@@ -2728,62 +2415,7 @@ mod tests {
         assert_eq!(c.execute(sql, []).unwrap(), 1, "{sql}");
     }
 
-    /// While the newest intent of a member cannot be read, the older one does not speak for
-    /// it: both launches stay, and the start after the repair keeps the right one.
-    #[cfg(unix)]
-    #[test]
-    fn a_damaged_intent_keeps_the_launches_until_its_repair() {
-        for (n, (column, broken)) in [
-            ("state", "'x'"),
-            ("kind", "'x'"),
-            ("member_id", "''"),
-            ("generation", "-1"),
-            ("seq", "-1"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let sound = [
-                ("state", "'done'"),
-                ("kind", "'reset'"),
-                ("member_id", "'kid'"),
-                ("generation", "NULL"),
-                ("seq", "2"),
-            ][n];
-            let fill = one_swarm()
-                + &launches(&[0, 1])
-                + &launched(1, "kid", "1", "create", "done")
-                + &launched(2, "kid", "NULL", "reset", "done");
-            let dir = ledger_at(&format!("launch-damaged-{n}"), 18, &fill);
-            let set = |value: &str| {
-                let row = "intent_id = 'int_2123456789ABCDEFGHJKMNPQRS'";
-                change(
-                    &dir,
-                    &format!("UPDATE intents SET {column} = {value} WHERE {row}"),
-                );
-            };
-            assert_eq!(sound.0, column);
-            set(broken);
-            for _ in 0..2 {
-                let s = serve(&dir).unwrap();
-                assert!(!s.damage.borrow().is_empty(), "{column}: not marked");
-                assert_eq!(launches_left(&s), "0,1", "{column}");
-            }
-            set(sound.1);
-            let s = serve(&dir).unwrap();
-            assert!(
-                s.damage.borrow().is_empty(),
-                "{column}: {:?}",
-                s.damage.borrow()
-            );
-            assert_eq!(launches_left(&s), "0", "{column}");
-            drop(s);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    /// The upgrade removes the record of a spawn only when its member is gone, not when the
-    /// name in either of the two rows cannot be read. After the repair the spawn counts for
+    /// The record of a spawn stays when its name or that of its member cannot be read. After the repair the spawn counts for
     /// the rate again.
     #[cfg(unix)]
     #[test]
@@ -2793,7 +2425,7 @@ mod tests {
                 let fill = one_swarm()
                     + &generated("kid", "lead", "terminated")
                     + &format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);");
-                let dir = ledger_at(&format!("spawn-{n}-{}", broken.len()), 18, &fill);
+                let dir = ledger_at(&format!("spawn-{n}-{}", broken.len()), &fill);
                 change(&dir, &format!("UPDATE {table} SET member_id = '{broken}'"));
                 let s = serve(&dir).unwrap();
                 assert!(
@@ -2814,88 +2446,6 @@ mod tests {
                 drop(s);
                 std::fs::remove_dir_all(dir).unwrap();
             }
-        }
-    }
-
-    /// The upgrade waits for the repair of a name in a row that is not over, and says where it
-    /// is. A row that is over does not stop it, and a start after its repair adds the name.
-    #[cfg(unix)]
-    #[test]
-    fn an_upgrade_needs_the_names_in_open_rows() {
-        for (n, (table, column, open, over)) in [
-            (
-                "deliveries",
-                "sender",
-                delivery("no name", "lead", "queued"),
-                delivery("no name", "lead", "failed"),
-            ),
-            (
-                "deliveries",
-                "recipient",
-                delivery("lead", "no name", "uncertain"),
-                delivery("lead", "no name", "expired"),
-            ),
-            (
-                "proposals",
-                "parent_member_id",
-                proposal("wish", "no name", "pending"),
-                proposal("wish", "no name", "rejected"),
-            ),
-            (
-                "lineage",
-                "parent_member_id",
-                generated("kid", "no name", "active"),
-                generated("kid", "no name", "terminated"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let repair = |dir: &std::path::Path| {
-                let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
-                let sql = format!("UPDATE {table} SET {column} = 'late'");
-                assert_eq!(c.execute(&sql, []).unwrap(), 1);
-            };
-            let dir = ledger_at(&format!("names-open-{n}"), 18, &(one_swarm() + &open));
-            let e = serve(&dir).unwrap_err();
-            let text = e.to_string();
-            assert!(
-                matches!(
-                    e,
-                    OpenError::DamagedName {
-                        version: 18,
-                        row: 1,
-                        ..
-                    }
-                ),
-                "{e:?}"
-            );
-            for part in [table, "rowid 1,", S, "schema version 18"] {
-                assert!(text.contains(part), "{part}: {text}");
-            }
-            assert!(!text.contains("no name"), "{text}");
-            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
-            let now: u32 = c
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(now, 18);
-            drop(c);
-            repair(&dir);
-            let s = serve(&dir).unwrap();
-            assert!(s.damage.borrow().is_empty(), "{table}");
-            drop(s);
-            assert!(used_in(&dir).contains("late"), "{table}");
-            std::fs::remove_dir_all(dir).unwrap();
-
-            let dir = ledger_at(&format!("names-over-{n}"), 18, &(one_swarm() + &over));
-            drop(serve(&dir).unwrap());
-            assert!(!used_in(&dir).contains("late"), "{table}");
-            repair(&dir);
-            let s = serve(&dir).unwrap();
-            assert!(s.damage.borrow().is_empty(), "{table}");
-            drop(s);
-            assert!(used_in(&dir).contains("late"), "{table}");
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -2925,7 +2475,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let dir = ledger_at(&format!("nobody-{n}"), 18, &(one_swarm() + &open));
+            let dir = ledger_at(&format!("nobody-{n}"), &(one_swarm() + &open));
             let marked = || {
                 let marked = serve(&dir).unwrap().damage.into_inner();
                 !marked.is_empty()

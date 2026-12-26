@@ -17,7 +17,6 @@ use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
 
 use crate::home::{self, Lock, LockState};
-use crate::prepare::older_schema;
 use crate::{downgrade, os};
 
 /// Why one of the two commands printed nothing: a row of the table in SPEC §12.5.
@@ -59,18 +58,19 @@ fn kernel_refusal(e: &KernelError) -> Refusal {
     }
 }
 
-fn open_refusal(home: &Path, e: &OpenError) -> Refusal {
+fn open_refusal(e: &OpenError) -> Refusal {
     let code = match e {
         OpenError::UnsafeDirectory(_) => "home_unusable",
         OpenError::Missing => "ledger_missing",
-        OpenError::NeedsMigration(v) => return refusal("ledger_older", older_schema(home, *v)),
+        OpenError::NeedsMigration(_) => "ledger_older",
+        OpenError::Incompatible(_) => "ledger_incompatible",
         OpenError::NewerVersion(_) => "ledger_newer",
         OpenError::UnsafeFile(_) | OpenError::Unavailable => "ledger_unusable",
         OpenError::Corrupt
         | OpenError::AuditNumbers
         | OpenError::NobodysPassphrase
         | OpenError::DamagedUpgrade(_)
-        | OpenError::DamagedName { .. }
+        | OpenError::WrongNumber(_)
         | OpenError::OtherSchema => "corrupt_store",
     };
     refusal(code, e)
@@ -124,8 +124,8 @@ fn enter(home: Option<&str>) -> Result<(PathBuf, Option<Lock>), Refusal> {
 /// A service over the read-only ledger: no transport, no configuration file and no node
 /// identity; the two reads need none of them.
 fn open(home: &Path) -> Result<Service<SqliteStore>, Refusal> {
-    let store = SqliteStore::open_read_only(home, Arc::new(NoFaults))
-        .map_err(|e| open_refusal(home, &e))?;
+    let store =
+        SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| open_refusal(&e))?;
     Service::new(
         store,
         Arc::new(os::SystemClock::new()),

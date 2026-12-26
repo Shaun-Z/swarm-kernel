@@ -178,6 +178,17 @@ mod tests {
             Self { root, path }
         }
 
+        /// A home with a ledger of schema 23, from before protocol 0.4.
+        fn old() -> Self {
+            let home = Self::empty();
+            let sql = include_str!("../../store/tests/fixtures/ledger-v23.sql");
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+            drop(c);
+            mode(&home.ledger(), 0o600);
+            home
+        }
+
         /// The ledger of `h` as a killed kernel leaves it: with what is only in `-wal`.
         fn crashed(h: &Harness<SqliteStore>) -> Self {
             let home = Self::empty();
@@ -646,14 +657,9 @@ mod tests {
     /// Another schema, a damaged ledger, and files or a home that cannot be written.
     #[test]
     fn a_ledger_that_cannot_be_used_is_refused() {
-        let home = Home::new();
-        home.store().back_to_v11().unwrap();
-        let error = home.refused("store: the ledger has the older schema version 11");
-        let upgrade = format!("swarm-kernel --home {} principal list", home.path.display());
-        assert!(error.contains(&upgrade), "{error}");
-        // The named command is the way on.
-        assert!(home.run(&["principal", "list"]).ok);
-        assert!(home.prepare("op-d", "request.json").ok);
+        let home = Home::old();
+        let error = home.refused("ledger_incompatible");
+        assert!(error.contains("Use a new kernel home"), "{error}");
 
         let home = Home::new();
         let mut ledger = home.bytes()[0].clone();

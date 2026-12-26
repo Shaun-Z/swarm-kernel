@@ -950,33 +950,10 @@ mod tests {
         assert_eq!(&done.swarms[0].also, t);
     }
 
-    /// A ledger of schema 21 keeps every value and marks nothing. The marks and their counter
-    /// outlast a restart: no number is given twice.
+    /// The marks and their counter outlast a restart: no number is given twice.
     #[test]
-    fn an_older_ledger_is_upgraded_and_a_restart_keeps_the_marks() {
-        const NEW: [(&str, &str); 7] = [
-            ("used_members", "asked_by"),
-            ("used_members", "restored"),
-            ("proposals", "asked_by"),
-            ("sessions", "suspended"),
-            ("deliveries", "withdrawn"),
-            ("swarm_authority", "placed_by"),
-            ("intents", "placed_by"),
-        ];
+    fn a_restart_keeps_the_marks() {
         let mut w = World::<SqliteStore>::full();
-        let file = w.dir().join("ledger.sqlite3");
-        let sql = |sql: &str| {
-            let db = rusqlite::Connection::open(&file).expect("open");
-            db.execute_batch(sql).expect("sql");
-        };
-        let mut old = String::from("BEGIN; DROP INDEX deliveries_open;");
-        for (table, column) in NEW {
-            old.push_str(&format!("ALTER TABLE {table} DROP COLUMN {column};"));
-        }
-        sql(&format!("{old} PRAGMA user_version = 21; COMMIT"));
-        let before = ledger(&w.dir(), &NEW);
-        drop(SqliteStore::open(&w.dir(), Arc::new(NoFaults)).expect("upgrade"));
-        assert_eq!(ledger(&w.dir(), &NEW), before);
         let marks = |w: &World<SqliteStore>| {
             let store = w.h.service.store();
             [LEAD, ALICE, BOB].map(|s| {
