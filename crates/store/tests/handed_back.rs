@@ -1323,6 +1323,67 @@ mod tests {
         }
     }
 
+    /// The repair gives each message back to its own Swarm, also when two Swarms are damaged
+    /// that have the same message numbers, whichever of them comes first. (A find of
+    /// `verifier`.)
+    #[test]
+    fn the_repair_does_not_mix_up_two_swarms() {
+        for other in [
+            "swarm_0000000000ABCDEFGHJKMNPQRS",
+            "swarm_zzzzzzzzzzABCDEFGHJKMNPQRS",
+        ] {
+            for (here, there) in [("a", "x"), ("x", "a")] {
+                let mut w = World::empty(&json!({"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}));
+                w.attach("a");
+                w.send("a", "lead", "bob").unwrap();
+                w.send("a", "bob", "lead").unwrap();
+                let db = w.loose();
+                db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                let mut copy = String::new();
+                for (table, set) in [
+                    ("swarms", ", team_id = 'other'"),
+                    ("messages", ", delivery_id = 'o' || delivery_id"),
+                    (
+                        "deliveries",
+                        ", delivery_id = 'o' || delivery_id, admission_order = admission_order + 9",
+                    ),
+                ] {
+                    let swarm = if table == "swarms" {
+                        "swarm_id"
+                    } else {
+                        "swarm"
+                    };
+                    copy += &format!(
+                        "CREATE TEMP TABLE c AS SELECT * FROM {table};
+                         UPDATE c SET {swarm} = '{other}'{set};
+                         INSERT INTO {table} SELECT * FROM c;
+                         DROP TABLE c;"
+                    );
+                }
+                db.execute_batch(&copy).unwrap();
+                db.execute_batch(&format!(
+                    "UPDATE deliveries SET swarm = iif(swarm = '{SWARM}', '{here}', '{there}')"
+                ))
+                .unwrap();
+                let repair = repair_of_the_spec("UPDATE deliveries SET swarm =");
+                assert_eq!(
+                    db.execute(repair.trim().trim_end_matches(';'), []).unwrap(),
+                    4
+                );
+                let right: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM deliveries AS d JOIN messages AS m
+                         USING (delivery_id, swarm, node, seq)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(right, 4, "{other} {here} {there}");
+            }
+        }
+    }
+
     /// A member that has open messages and no session, as after a hand-back that passed over
     /// them, takes them with it when it is removed on `native`: the switch waits for none, and
     /// whoever listens hears of each. (The probe of `verifier-critical`, F3.)

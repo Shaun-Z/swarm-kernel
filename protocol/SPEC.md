@@ -1882,14 +1882,11 @@ New `data.reason` values (`error.json` `error_v0_4`, which carries every 0.3 rea
 | `conflict` | `not_kernel_authority`, `not_extension_swarm`, `swarm_exists`, `binding_in_use`, `kind_change_gated`, `owner_changed` (`delivery.resolve requeue` of a stranded delivery or outside its domain, §15.9), `open_deliveries` (`paseo.swarm.mode.begin` and `.commit` with `to: kernel`, §14.9; `data` has `count` and `expires_at_ms`) |
 | `busy` | `credential_limit` (0.4 lets `busy` carry `data.reason` for this one case) |
 
-**A message without a Swarm stops every switch to `kernel`** (`corrupt_store`, §14.9). It is a row of `deliveries` that is not over and whose `swarm` is no Swarm of the ledger. The log names the kind of the row, `delivery`. The kernel that runs goes on, but no kernel starts with such a ledger. To repair it, stop the kernel and give the row the Swarm of the message that has no delivery:
+**A message without a Swarm stops every switch to `kernel`** (`corrupt_store`, §14.9). It is a row of `deliveries` that is not over and whose `swarm` is no Swarm of the ledger. The log names the kind of the row, `delivery`. The kernel that runs goes on, but no kernel starts with such a ledger. To repair it, stop the kernel and give the row the Swarm of its message, which has the same `delivery_id`:
 
 ```sql
 UPDATE deliveries SET swarm =
-    (SELECT m.swarm FROM messages AS m
-     WHERE m.node = deliveries.node AND m.seq = deliveries.seq AND NOT EXISTS
-        (SELECT 1 FROM deliveries AS d
-         WHERE d.swarm = m.swarm AND d.node = m.node AND d.seq = m.seq))
+    (SELECT m.swarm FROM messages AS m WHERE m.delivery_id = deliveries.delivery_id)
 WHERE swarm NOT IN (SELECT swarm_id FROM swarms);
 ```
 
