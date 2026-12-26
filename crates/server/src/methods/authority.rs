@@ -34,7 +34,7 @@ use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
 use crate::event::Event;
 use crate::ext_paseo;
-use crate::service::{Service, Store, audit, extension_data, holder_traits, invalid, to_object};
+use crate::service::{Service, Store, audit, extension_data, holder_traits, to_object};
 use swarm_kernel_proto::ext_paseo::visible::carries_extension;
 
 /// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
@@ -384,11 +384,6 @@ impl<S: Store> Service<S> {
             if driver_scope != caller.driver_id().is_some() {
                 return Err(KernelError::Forbidden);
             }
-        }
-        // A shape error comes before every state gate, also for the methods a session
-        // shares with drivers (SPEC §15.3).
-        if caller.credential_id().is_some() && is_driver_feed_read(caller, params) {
-            return Err(invalid(SESSION_VIEWER));
         }
         let swarm = match params.named() {
             Named::Swarm(s) => s,

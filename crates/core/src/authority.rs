@@ -184,8 +184,8 @@ impl PlacementOrigin {
 }
 
 impl AuthorityRecord {
-    /// The record of a newly registered Swarm: `native`, `off`, revision 0 (SPEC §14.2). Registration refs, when
-    /// given, start at registration revision 1.
+    /// The record of a newly registered Swarm: `native`, `off`, revision 0 (SPEC §14.2).
+    /// Registration refs, when given, start at registration revision 1.
     pub fn registered(
         swarm: SwarmId,
         registered_at: WallMs,
@@ -277,8 +277,9 @@ impl AuthorityRecord {
     }
 }
 
-/// The admission gate of SPEC §14.2 for the §14.6–§14.8 admissions on a Swarm, given its record: `not_kernel_primary` while
-/// `native`, `transition_in_progress` while a switch is open.
+/// The admission gate of SPEC §14.2 for the §14.6–§14.8 admissions on a Swarm, given its
+/// record: `not_kernel_primary` while `native`, `transition_in_progress` while a switch is
+/// open.
 pub fn admission(record: &AuthorityRecord) -> Result<(), Reason> {
     if record.open_phase().is_some() {
         return Err(Reason::TransitionInProgress);

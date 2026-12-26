@@ -420,10 +420,11 @@ impl<S: Store> Service<S> {
         ));
     }
 
-    /// Adds what a change of the Swarm's authority to `to` ends (SPEC §14.9): every open session, and
-    /// with it the push of every delivery that may have been handed over. `open` holds the
-    /// Swarm's open deliveries. No intent is issued: the native sessions are the host's. The
-    /// change is refused when a session row cannot be read, so that none stays open unseen.
+    /// Adds what a change of the Swarm's authority to `to` ends (SPEC §14.9): every open
+    /// session, and with it the push of every delivery that may have been handed over. `open`
+    /// holds the Swarm's open deliveries. No intent is issued: the native sessions are the
+    /// host's. The change is refused when a session row cannot be read, so that none stays
+    /// open unseen.
     pub(crate) fn end_period(
         &mut self,
         write: &mut LifecycleWrite,

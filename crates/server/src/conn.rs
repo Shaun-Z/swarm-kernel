@@ -42,7 +42,7 @@ enum Phase {
 #[derive(Debug)]
 pub struct Connection {
     phase: Phase,
-    /// The negotiated protocol version; methods defined later are unknown (SPEC §13.1).
+    /// The requests that wait for their answer.
     in_flight: BTreeSet<u64>,
     max_in_flight: usize,
     retry_after_ms: u64,

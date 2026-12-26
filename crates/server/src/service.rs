@@ -1535,8 +1535,9 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timers
 
-    /// Runs due timers: lease lapses, message deadlines, and paced `delivery.available` events. Call it periodically; it
-    /// never sleeps. Errors leave the affected delivery for the next tick.
+    /// Runs due timers: lease lapses, message deadlines, and paced `delivery.available`
+    /// events. Call it periodically; it never sleeps. Errors leave the affected delivery for
+    /// the next tick.
     pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
         let now = self.now();
         let mono = self.mono();

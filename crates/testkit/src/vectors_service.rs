@@ -386,6 +386,11 @@ fn check_step(
     e.ignore(&["name"]);
     if let Some(c) = e.str("error_code") {
         want_code(r, c)?;
+        if let Some(reason) = e.str("error_reason") {
+            let data = r.result.as_ref().err().and_then(|e| e.data.as_ref());
+            let got = data.and_then(|d| d.get("reason")).and_then(Value::as_str);
+            check("error_reason", got, Some(reason))?;
+        }
         return e.finish();
     }
     let got = ok(r, name)?;

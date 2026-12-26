@@ -509,9 +509,8 @@ impl<S: Store> Service<S> {
             if self.is_damaged(&swarm) || left_out.contains(&swarm) {
                 continue;
             }
-            // Only Swarms this session may lease from (SPEC §14.1, §14.2): never a
-            // `kernel` Swarm in a lower session or from an unattached connection,
-            // never a managed `native` one, and nothing from an unreadable record.
+            // Only Swarms this connection may lease from (SPEC §14.2): a `kernel` Swarm
+            // that it is attached to, and nothing from an unreadable record.
             let access = self.driver_access(caller, &swarm);
             if let DriverAccess::Refused(r) = &access {
                 if matches!(r, DriverRefusal::Unread(_)) {

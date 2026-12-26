@@ -1179,10 +1179,10 @@ impl<S: Store> Service<S> {
         known.as_ref().ok_or(KernelError::Internal)
     }
 
-    /// Whether the `active` member `m`, which ends now, had a session that no row names any more, ended or not.
-    /// An `active` generation was bound, by the write that made it `active`, and no session
-    /// is ever deleted. So the Swarm is marked, and the row stays as it is: nothing says
-    /// which one it was (Lead #727).
+    /// Whether the `active` member `m`, which ends now, had a session that no row names any
+    /// more, ended or not. An `active` generation was bound, by the write that made it
+    /// `active`, and no session is ever deleted. So the Swarm is marked, and the row stays as
+    /// it is: nothing says which one it was (Lead #727).
     fn lost_session(&self, swarm: &SwarmId, m: &LineageMember) -> Result<bool, KernelError> {
         let Some(bound) = m.activated_epoch else {
             return Ok(false);
