@@ -1,0 +1,95 @@
+{
+  "id": "growth-unknown-event-ignored",
+  "spec_section": "15.15",
+  "applies_to": "client",
+  "description": "An event of a later 0.4 kernel arrives between a request and its answer. The client ignores the event and still takes the answer.",
+  "input": {
+    "role": "operator",
+    "capabilities": [
+      "ext.paseo"
+    ],
+    "requests": [
+      {
+        "id": 3,
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 7
+          }
+        }
+      }
+    ],
+    "frames": [
+      {
+        "event": "later.event",
+        "params": {
+          "later_field": {
+            "of": [
+              "a",
+              1,
+              null
+            ]
+          }
+        }
+      },
+      {
+        "id": 3,
+        "result": {
+          "message": {
+            "message_id": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+              "origin_seq": 7
+            },
+            "from_member_id": "alice",
+            "to_member_id": "bob",
+            "thread_id": "t",
+            "summary": "s",
+            "body": "b",
+            "admitted_at_ms": 1700000000000,
+            "delivery": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "state": "queued",
+              "outcome_unknown": false,
+              "expires_at_ms": 1700001800000
+            },
+            "sender_auth": "driver"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "connection_open": true,
+    "events_handled": [],
+    "read_as": [
+      {
+        "id": 3,
+        "result": {
+          "message": {
+            "message_id": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+              "origin_seq": 7
+            },
+            "from_member_id": "alice",
+            "to_member_id": "bob",
+            "thread_id": "t",
+            "summary": "s",
+            "body": "b",
+            "admitted_at_ms": 1700000000000,
+            "delivery": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "state": "queued",
+              "outcome_unknown": false,
+              "expires_at_ms": 1700001800000
+            },
+            "sender_auth": "driver"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use swarm_kernel_testkit::growth::{EVENT, FIELD, VALUE};
 use swarm_kernel_testkit::schema::Registry;
+use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 
@@ -148,4 +150,53 @@ fn the_spec_names_every_closed_object() {
     let text = text.split("\n\n").nth(1).unwrap();
     let named: BTreeSet<&str> = text.lines().filter_map(|l| l.split('`').nth(1)).collect();
     assert_eq!(marked, named);
+}
+
+/// The vectors for clients show answers of today with more in them, and nothing else.
+#[test]
+fn the_vectors_for_clients_are_answers_of_today_with_more() {
+    let r = Registry::get();
+    let vectors = load_all(&vectors_dir().join("growth")).unwrap();
+    assert_eq!(vectors.len(), 3);
+    for v in vectors {
+        let mut unknown = 0;
+        let requests = v.input["requests"].as_array().unwrap();
+        for frame in v.input["frames"].as_array().unwrap() {
+            let today: Value =
+                serde_json::from_str(&frame.to_string().replace(VALUE, "queued")).unwrap();
+            let today = without(&today);
+            unknown += usize::from(&today != frame || frame["event"] == EVENT);
+            let Some(asked) = requests.iter().find(|q| q["id"] == frame["id"]) else {
+                assert_eq!(frame["event"], EVENT);
+                continue;
+            };
+            let name = |kind: &str| format!("{}.{kind}", asked["method"].as_str().unwrap());
+            let mut faults = r.faults(&name("params"), &asked["params"], true);
+            faults.extend(match today.get("result") {
+                Some(result) => r.faults(&name("result"), result, true),
+                None => r.error_faults(&today["error"]),
+            });
+            assert_eq!(faults, Vec::<String>::new(), "{}", v.id);
+            let read = v.expected["read_as"].as_array();
+            let mut read = read.into_iter().flatten();
+            if let Some(read) = read.find(|e| e["id"] == frame["id"])
+                && let Some(result) = read.get("result")
+            {
+                assert_eq!(today.get("result"), Some(result), "{}", v.id);
+            }
+        }
+        assert!(unknown > 0, "{}", v.id);
+    }
+}
+
+fn without(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => a.iter().map(without).collect(),
+        Value::Object(o) => o
+            .iter()
+            .filter(|(k, _)| *k != FIELD)
+            .map(|(k, v)| (k.clone(), without(v)))
+            .collect(),
+        v => v.clone(),
+    }
 }

@@ -2255,4 +2255,6 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 
 **A policy that is read, changed and written back.** A client that ignored a field of a policy would write the policy without it, and a restriction would be gone. So the kernel refuses `policy.get`, and every other answer with a policy, to a connection without the capability for a field in it. Such a connection cannot commit over such a policy either. One with the capability may remove the field. A policy has its own number, `format`; an older kernel refuses a policy with a field that it does not know as a whole.
 
+**Unknown data of an error.** A client goes by the `code`, and shows nothing of data that it does not know: neither in a log nor to its user.
+
 **Tests for clients.** `growth_proxy`, an example program of `crates/testkit`, stands between a client and a real kernel and adds what a later kernel could: an unknown field in every object that is not closed, an unknown event before some answers, and on request an unknown value of one enum. A client that keeps this section passes its own tests behind it.
