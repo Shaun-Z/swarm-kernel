@@ -167,11 +167,11 @@ mod tests {
             w
         }
 
-        /// The second Swarm: the same policy, sessions, a credential and a message that may
+        /// The second Swarm: the same policy, sessions, used IDs, a credential and a message that may
         /// have arrived.
         fn neighbour(&mut self) {
             let db = self.db();
-            for t in ["policies", "sessions"] {
+            for t in ["policies", "sessions", "used_members"] {
                 let names = self.rows(&format!("SELECT name FROM pragma_table_info('{t}')"));
                 let all: Vec<String> = names
                     .into_iter()

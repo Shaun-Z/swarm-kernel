@@ -594,10 +594,10 @@ mod tests {
         ]
     }
 
-    /// An unreadable name in a row that is over stops no upgrade. The start after its repair
-    /// records it, before the first request.
+    /// An unreadable name in a row that is over takes nothing from the record of its ID: after
+    /// the repair the Swarm is served, and nobody gets the ID.
     #[test]
-    fn an_unreadable_name_that_is_over_is_recorded_after_its_repair() {
+    fn an_unreadable_name_that_is_over_leaves_its_record() {
         for (place, change) in alone() {
             // Nobody repairs a record that the upgrade deletes.
             if place == "spawn_history" || place == "lineage parent" {
@@ -612,12 +612,19 @@ mod tests {
                     "sender" | "recipient" => ("deliveries", place),
                     _ => ("lanes", place.split_once(' ').unwrap().1),
                 };
-                let w = World::old(&change);
+                let record = format!(
+                    "INSERT INTO used_members VALUES ('{SWARM}', 'solo', '[\"{A}\"]', NULL)"
+                );
+                let w = World::old(&format!("{change}; {record}"));
                 w.one(&format!(
                     "UPDATE {table} SET {column} = {value} WHERE {column} = 'solo'"
                 ));
                 w.opened().unwrap_or_else(|e| panic!("{case}: {e}"));
-                assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
+                assert_eq!(
+                    w.used(SWARM),
+                    ["bob", "kid", "late", "lead", "solo"],
+                    "{case}"
+                );
                 w.one(&format!(
                     "UPDATE {table} SET {column} = 'solo' WHERE {column} = {value}"
                 ));
@@ -630,11 +637,10 @@ mod tests {
 
     // ------------------------------------------------------------ every start
 
-    /// A start compares before it records: a name that nobody ever had, in a row where
-    /// something waits, marks the Swarm and does not become a used one by that. In a row that
-    /// is over it only counts as used.
+    /// A name that nobody ever had marks the Swarm and does not become a used one by that, in a
+    /// row where something waits and in one that is over.
     #[test]
-    fn a_start_compares_before_it_records() {
+    fn a_name_that_nobody_had_marks_the_swarm() {
         for (table, column, change) in waiting() {
             let case = format!("{table}.{column}");
             let w = World::new("");
@@ -648,21 +654,24 @@ mod tests {
             assert!(!w.served(SWARM) && w.served(OTHER), "{case}");
             w.spawn(OTHER, "ghost").unwrap();
         }
-        let sql = "UPDATE deliveries SET sender = 'ghost'
-             WHERE sender = 'kid' AND state = 'expired'";
         let w = World::new("");
-        w.one(sql);
-        let mut w = w.restart();
+        w.one(
+            "UPDATE deliveries SET sender = 'ghost'
+             WHERE sender = 'kid' AND state = 'expired'",
+        );
+        let w = w.restart();
+        assert!(!w.served(SWARM) && w.served(OTHER));
+        w.one("UPDATE deliveries SET sender = 'kid' WHERE sender = 'ghost'");
+        let w = w.restart();
         assert!(w.served(SWARM));
-        w.is_taken(SWARM, "ghost");
+        assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"]);
     }
 
-    /// A lost record comes back with the next start while another row names the member. Where
-    /// something waits for that member, the Swarm is marked. A start of a sound ledger writes
-    /// nothing.
+    /// A lost record marks the Swarm while another row names the member, whatever the state of
+    /// that row: no start can say who asked for it. A start of a sound ledger writes nothing.
     #[test]
-    fn a_lost_record_comes_back_with_a_start() {
-        for (name, served) in [("late", true), ("bob", false), ("kid", false)] {
+    fn a_lost_record_marks_the_swarm() {
+        for name in ["late", "bob", "kid"] {
             let w = World::new("");
             w.opened().unwrap();
             let before = w.dump();
@@ -672,13 +681,8 @@ mod tests {
                 "DELETE FROM used_members WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
             ));
             let mut w = w.restart();
-            assert_eq!(w.served(SWARM), served, "{name}");
-            assert!(w.served(OTHER), "{name}");
-            if served {
-                w.is_taken(SWARM, name);
-            } else {
-                assert_eq!(w.spawn(SWARM, name), no("corrupt_store", ""), "{name}");
-            }
+            assert!(!w.served(SWARM) && w.served(OTHER), "{name}");
+            assert_eq!(w.spawn(SWARM, name), no("corrupt_store", ""), "{name}");
         }
     }
 
@@ -703,7 +707,8 @@ mod tests {
         ));
         step(&format!(
             "DELETE {of} 'index'; UPDATE sqlite_schema SET sql = 'CREATE TABLE used_members
-                 (swarm_id TEXT NOT NULL, member_id TEXT NOT NULL) STRICT'
+                 (swarm_id TEXT NOT NULL, member_id TEXT NOT NULL, asked_by TEXT, restored INTEGER)
+                 STRICT'
              WHERE name = 'used_members'"
         ));
         w.one(sql);
@@ -719,9 +724,8 @@ mod tests {
         assert_eq!(w.rows("PRAGMA quick_check"), ["ok"], "{sql}");
     }
 
-    /// One changed row, and the index still has the old name: the start finds the name in the
-    /// other rows and adds it, or it does not serve the Swarm. Whoever is made afterwards is
-    /// recorded.
+    /// One changed row, and the index still has the old name: the start does not serve the
+    /// Swarm. Whoever is made afterwards is recorded.
     #[test]
     fn a_stale_index_hides_no_lost_record() {
         let mut wrong = Vec::new();
@@ -738,13 +742,7 @@ mod tests {
                 ),
             );
             w = w.restart();
-            assert!(w.served(OTHER), "{name}");
-            if w.served(SWARM) {
-                let r = w.spawn(SWARM, name);
-                if r != no("conflict", "member_exists") {
-                    wrong.push(format!("{name} after a start: {r:?}"));
-                }
-            }
+            assert!(!w.served(SWARM) && w.served(OTHER), "{name}");
         }
         let mut w = World::new("");
         w.spawn(SWARM, "new").unwrap();

@@ -1758,13 +1758,6 @@ mod tests {
             db.execute_batch("PRAGMA foreign_keys = 0").expect("sql");
             db
         }
-
-        /// Whom the ledger names for `m` in `swarm`.
-        fn stored(&self, swarm: &str, m: &str) -> Option<String> {
-            let sql = "SELECT asked_by FROM used_members WHERE swarm_id = ?1 AND member_id = ?2";
-            let got = self.db().query_row(sql, [swarm, m], |r| r.get(0));
-            got.expect("one row")
-        }
     }
 
     /// In a `native` Swarm the host decides who lives. The rotation tells nobody there that the
@@ -1830,8 +1823,8 @@ mod tests {
     }
 
     /// Two rows of one ID contradict each other, and a running kernel has read none of them:
-    /// nobody can say who asked for a member that is spawned below it, and the host cannot
-    /// bring one there with a policy.
+    /// nobody can say who asked for a member below it, so none is spawned there, and the host
+    /// cannot bring one there with a policy.
     #[test]
     fn two_rows_of_a_parent_say_nothing() {
         for native in [false, true] {
@@ -1845,15 +1838,14 @@ mod tests {
             assert_eq!(w.db().execute(sql, [SWARM]), Ok(1));
             if !native {
                 w.spawn_below("kid", "below", "codex");
-                assert_eq!(w.stored(SWARM, "below"), None);
-                continue;
+            } else {
+                w.host = [("kid", "lead"), ("below", "kid")]
+                    .map(|(m, p)| (m.to_owned(), p.to_owned()))
+                    .into();
+                let next = w.configured.clone();
+                assert!(!w.commit(&next, &[]));
+                assert!(w.trace.last().expect("why").contains("corrupt_store"));
             }
-            w.host = [("kid", "lead"), ("below", "kid")]
-                .map(|(m, p)| (m.to_owned(), p.to_owned()))
-                .into();
-            let next = w.configured.clone();
-            assert!(!w.commit(&next, &[]));
-            assert!(w.trace.last().expect("why").contains("corrupt_store"));
             let sql = "SELECT count(*) FROM used_members WHERE member_id = 'below'";
             assert_eq!(w.db().query_row(sql, [], |r| r.get(0)), Ok(0));
         }

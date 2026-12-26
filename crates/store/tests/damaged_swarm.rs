@@ -6505,10 +6505,12 @@ mod tests {
             assert!(h.restart().is_err(), "{what}");
         }
 
-        /// The start marks `BAD`, and only it.
+        /// The start marks `BAD`, and only it. A note may say which rows of `BAD` it is about.
         #[track_caller]
         pub(super) fn marked(h: H, kind: &str) -> H {
-            assert_eq!(notes(&h).unwrap(), Vec::<String>::new());
+            let bad = format!("swarm {BAD}: ");
+            let notes = notes(&h).unwrap();
+            assert!(notes.iter().all(|n| n.starts_with(&bad)), "{notes:?}");
             let mut h = h.restart().unwrap();
             assert!(!served(&h, BAD) && served(&h, GOOD), "{kind}");
             let lines = h.service.take_notes();

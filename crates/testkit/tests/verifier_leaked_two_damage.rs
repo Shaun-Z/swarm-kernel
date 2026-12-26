@@ -822,6 +822,16 @@ mod tests {
             if is_damaged(&file, cell, to, &damaged) {
                 put(&file, cell, was);
             }
+            // The rotation settles the work of a row by the name that it reads there. The
+            // repair takes that name out of every row (SPEC §15.11).
+            if cell.2 == "member_id"
+                && let (rusqlite::types::Value::Text(to), rusqlite::types::Value::Text(was)) =
+                    (to, was)
+                && to.parse::<swarm_kernel_core::ids::MemberId>().is_ok()
+            {
+                let sql = "UPDATE intents SET member_id = ?2 WHERE member_id = ?1";
+                open(&file).execute(sql, [to, was]).unwrap();
+            }
             let work = "SELECT intent_id || ' ' || swarm_id || ' ' || member_id FROM intents
                 WHERE member_id IN ('a-direct', 'a-approved') AND kind = 'create'";
             let work = texts(&open(&file), work);
@@ -1296,7 +1306,13 @@ mod tests {
                 assert_eq!(db.execute(&sql, []), Ok(1));
                 let sql = "INSERT INTO used_members (swarm_id, member_id, asked_by)
                     VALUES (?1, 'guest', ?2)";
-                assert_eq!(db.execute(sql, rusqlite::params![SWARM, list]), Ok(1));
+                assert_eq!(
+                    db.execute(
+                        sql,
+                        rusqlite::params![SWARM, list.clone().unwrap_or_default()]
+                    ),
+                    Ok(1)
+                );
                 db.execute("DELETE FROM paseo_swarm_transitions", [])
                     .unwrap();
                 for (n, (swarm, import, at)) in switches.iter().enumerate() {
