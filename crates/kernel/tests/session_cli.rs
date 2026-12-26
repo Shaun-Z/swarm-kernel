@@ -349,6 +349,25 @@ mod tests {
             let at = rest.find(step).unwrap_or_else(|| panic!("{step}: {text}"));
             rest = &rest[at..];
         }
+        // A revoked driver gets no token, and nobody is offered its work.
+        let revoked = leaked::advice_revoked(&id, &done).join("\n");
+        let mut rest = revoked.as_str();
+        for step in [
+            "1. 23 open archive(s) (\"open_archives\") are offered to nobody any more",
+            "\"placement_to_check\"",
+            "2. This driver gets no new token",
+            "3. 20 generated member(s)",
+            "4. 13 session(s) are suspended",
+            "5. A member of the policy",
+            "A cleanup of this driver is offered to nobody",
+            "Spawn each one again under another ID",
+        ] {
+            let at = rest
+                .find(step)
+                .unwrap_or_else(|| panic!("{step}: {revoked}"));
+            rest = &rest[at..];
+        }
+        assert!(!revoked.contains("its new token"), "{revoked}");
         // Nothing of it for another principal, whose rotation ends none of that.
         let other = PrincipalRef::Operator(OP.parse().unwrap());
         assert!(!leaked::fields(&other, &done).contains_key("messages_ended"));

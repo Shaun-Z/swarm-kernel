@@ -2041,9 +2041,23 @@ impl PrincipalStore for MemoryStore {
     ) -> Result<Option<Leaked>, StoreError> {
         self.write(points::PRINCIPAL, |t| {
             match rotate(t, id, token_hash, at)? {
-                Some(_) => end_leaked(t, id, at, forms).map(Some),
+                Some(_) => end_leaked(t, id, at, forms, false).map(Some),
                 None => Ok(None),
             }
+        })
+    }
+
+    fn end_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+        forms: &dyn StoredForms,
+    ) -> Result<Option<Leaked>, StoreError> {
+        self.write(points::PRINCIPAL, |t| {
+            if !t.principals.get(id).is_some_and(|p| p.revoked) {
+                return Ok(None);
+            }
+            end_leaked(t, id, at, forms, true).map(Some)
         })
     }
 
@@ -3324,6 +3338,7 @@ fn end_leaked(
     id: &PrincipalRef,
     at: WallMs,
     forms: &dyn StoredForms,
+    revoked: bool,
 ) -> Result<Leaked, StoreError> {
     let unknown = |t: &Tables, c: &Credential| !t.principals.contains_key(&c.issued_by);
     let mut out = Leaked::default();
@@ -3374,7 +3389,7 @@ fn end_leaked(
     );
     if let PrincipalRef::Operator(op) = id {
         for (who, p) in &t.principals {
-            if p.revoked || p.operator != Some(*op) {
+            if (p.revoked && !revoked) || p.operator != Some(*op) {
                 continue;
             }
             out.not_covered_count = out.not_covered_count.saturating_add(1);

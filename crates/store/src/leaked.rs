@@ -107,13 +107,15 @@ fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
 /// nobody can name now. No damage keeps one alive: a repair must not bring back what the
 /// holder of a stolen token issued (the exception of SPEC §15.11 "ends no credential").
 /// A driver's stored worker generations go back to 0 in every Swarm. For a driver it also
-/// ends what [`leaked::plan`] says, and the credentials for its sessions.
+/// ends what [`leaked::plan`] says, and the credentials for its sessions. With `revoked`, those
+/// under an operator were revoked with it, so the output names them too.
 pub(crate) fn end_leaked(
     tx: &Connection,
     faults: &dyn FaultInjector,
     id: &PrincipalRef,
     at: WallMs,
     forms: &dyn StoredForms,
+    revoked: bool,
 ) -> Result<Leaked, StoreError> {
     let stored = stored_ids(tx)?;
     let mut out = Leaked::default();
@@ -231,7 +233,7 @@ pub(crate) fn end_leaked(
             .map(|(swarm, s)| LeakedSwarm { swarm, ..s }),
     );
     if let PrincipalRef::Operator(_) = id {
-        not_covered(tx, id, &stored, &others, &mut out)?;
+        not_covered(tx, id, &stored, &others, revoked, &mut out)?;
     }
     // The number only keeps an older worker with the same token out, and that token is dead.
     // The holder may have attached with the largest one, which nobody could go above
@@ -738,16 +740,17 @@ fn not_covered(
     operator: &PrincipalRef,
     stored: &BTreeSet<String>,
     live: &BTreeMap<PrincipalRef, u64>,
+    revoked: bool,
     out: &mut Leaked,
 ) -> Result<(), StoreError> {
     let mut stmt = tx
         .prepare(
             "SELECT principal_id, operator, kind FROM principals NOT INDEXED
-             WHERE (revoked = 1 AND token_hash IS NULL) IS NOT 1
+             WHERE ?1 OR (revoked = 1 AND token_hash IS NULL) IS NOT 1
              ORDER BY principal_id",
         )
         .map_err(|e| sql_err(&e))?;
-    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([revoked]).map_err(|e| sql_err(&e))?;
     while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
         let who = stored_principal(r, 0);
         let above = stored_principal(r, 1)

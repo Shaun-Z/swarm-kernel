@@ -984,6 +984,92 @@ mod tests {
         );
     }
 
+    /// The same damage lets the revocation pass and stops what follows it. The words say what is
+    /// done and what is not, and the next run does the rest.
+    #[test]
+    fn a_revocation_stands_when_the_rest_cannot_be_ended() {
+        let home = operators(&[], &[DRV]);
+        home.sql(&credentials(SWARM, DRV, 1..3));
+        let revoke = ["principal", "revoke", "--leaked", "--id", DRV];
+        let dead = "SELECT count(*) || '' FROM principals WHERE revoked = 1 AND token_hash IS NULL";
+        for _ in 0..2 {
+            let (done, out, err) = home.run(&revoke);
+            assert!(!done, "{err}");
+            let out = json_of(&out);
+            assert_eq!(out["revoked"], true);
+            assert!(out.get("spawned").is_none(), "{out}");
+            for words in [
+                "principal rotate --id <op_id>",
+                "is revoked and its token is dead. Nothing else is ended",
+                "run the same command again",
+            ] {
+                assert!(err.contains(words), "{words}: {err}");
+            }
+            assert_eq!(texts(&home, dead), ["1"]);
+        }
+        let events =
+            "SELECT kind FROM audit WHERE kind IN ('principal.revoked', 'principal.leaked')";
+        assert_eq!(texts(&home, events), ["principal.revoked"]);
+        assert!(home.run(&["principal", "rotate", "--id", OP]).0);
+        let (done, out, err) = home.run(&revoke);
+        assert!(done, "{err}");
+        assert_eq!(json_of(&out)["spawned"], json!([]));
+        assert_eq!(
+            texts(&home, events),
+            ["principal.revoked", "principal.leaked"]
+        );
+        starts(&home).unwrap();
+    }
+
+    /// Whoever revokes a driver reads that this is not all, and the command that is. It gives
+    /// no token, works again, and names those under an operator whenever they were revoked.
+    #[test]
+    fn a_revocation_names_what_goes_on_and_the_command_that_ends_it() {
+        let home = operators(&[], &[]);
+        let (done, out, err) = home.run(&["principal", "revoke", "--id", DRV]);
+        assert!(done, "{err}");
+        assert_eq!(
+            json_of(&out),
+            json!({"principal_id": DRV, "revoked": true, "orphaned_swarm_count": 0,
+                "orphaned_swarms": []})
+        );
+        let way = format!("run: swarm-kernel principal revoke --leaked --id {DRV}");
+        for words in ["go on", "messages that it sent", &way] {
+            assert!(err.contains(words), "{words}: {err}");
+        }
+        for _ in 0..2 {
+            let (done, out, err) = home.run(&["principal", "revoke", "--leaked", "--id", DRV]);
+            assert!(done, "{err}");
+            let out = json_of(&out);
+            for name in [
+                "orphaned_swarms",
+                "credentials_ended",
+                "spawned",
+                "open_archives",
+            ] {
+                assert!(out.get(name).is_some(), "{name}: {out}");
+            }
+            assert!(out.get("token").is_none(), "{out}");
+            assert!(err.contains("gets no new token"), "{err}");
+            assert!(
+                !err.contains("go on.") && !err.contains("Give the driver"),
+                "{err}"
+            );
+        }
+        let (done, out, err) = home.run(&["principal", "revoke", "--leaked", "--id", OP]);
+        assert!(done, "{err}");
+        let out = json_of(&out);
+        assert_eq!(out["not_covered"][0]["principal_id"], DRV, "{out}");
+        for words in [
+            "also those that were revoked before it",
+            "swarm-kernel principal revoke --leaked --id <principal_id>",
+            "swarm-kernel swarm adopt",
+        ] {
+            assert!(err.contains(words), "{words}: {err}");
+        }
+        assert!(!err.contains("need the new token"), "{err}");
+    }
+
     /// The end is committed before the output: without a stdout the words say so.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1050,7 +1136,8 @@ mod tests {
         // Without the flag nobody said that the token was stolen.
         let (done, _, err) = home.run(&["principal", "rotate", "--token-file", taken, "--id", DRV]);
         assert!(!done && !err.contains("revoke"), "{err}");
-        // An unknown ID has no old token, and that of a revoked one is dead.
+        // An unknown ID has no old token, and that of a revoked one is dead: another command
+        // ends what is left of it.
         let unknown = DRV.replace("drv_0", "drv_1");
         assert!(home.run(&["principal", "revoke", "--id", DRV]).0);
         for id in [unknown.as_str(), DRV] {
@@ -1058,9 +1145,11 @@ mod tests {
             for args in [&args[..], &["principal", "rotate", "--leaked", "--id", id]] {
                 let (done, _, err) = home.run(args);
                 assert!(!done, "{id}");
-                for words in ["still works", "principal revoke", "run the command again"] {
+                for words in ["still works", "run the command again"] {
                     assert!(!err.contains(words), "{words}: {err}");
                 }
+                let other = format!("run: swarm-kernel principal revoke --leaked --id {id}");
+                assert_eq!(err.contains(&other), id == DRV, "{err}");
             }
         }
     }
@@ -1074,8 +1163,7 @@ mod tests {
             "the old token still works",
             "Correct this and run the command again",
             "Only if that is impossible",
-            &format!("principal revoke --id {id}"),
-            &format!("--leaked is refused for {id}"),
+            &format!("principal revoke --leaked --id {id}"),
         ] {
             let at = rest.find(words);
             let (_, after) = rest.split_at(at.unwrap_or_else(|| panic!("{words}: {err}")));

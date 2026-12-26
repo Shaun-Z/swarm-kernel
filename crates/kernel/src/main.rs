@@ -21,6 +21,7 @@ use swarm_kernel::home::{self, LockState};
 use swarm_kernel::{config, log};
 use swarm_kernel::{leaked, operator, sessions, summary, terminal};
 use swarm_kernel::{os, reading};
+use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
@@ -97,11 +98,11 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .collect();
             emit(&json!({ "principals": items }))
         }
-        Command::Revoke { id } => {
+        Command::Revoke { id, leaked } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (store, _lock) =
+            let (store, lock) =
                 open_ledger(&home, SqliteStore::open_to_revoke)?.map_err(|e| match e {
                     OpenError::Corrupt
                     | OpenError::OtherSchema
@@ -124,60 +125,76 @@ fn run(inv: Invocation) -> Result<(), String> {
                 }
                 _ => format!("the store refused the change ({})", e.code().as_str()),
             })?;
-            let out = json!({
-                "principal_id": name(&id),
-                "revoked": true,
-                "orphaned_swarm_count": done.orphaned_count,
-                "orphaned_swarms": done.orphaned.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            });
-            // The revocation is committed: failing to print is not failing to revoke
-            // (SPEC §12.3). `eprintln!` would panic if stderr were unwritable too.
-            if let Err(e) = emit(&out) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: {} is revoked, but {e}",
-                    name(&id)
-                );
+            let mut out = serde_json::Map::new();
+            out.insert("principal_id".into(), json!(name(&id)));
+            out.insert("revoked".into(), json!(true));
+            out.insert("orphaned_swarm_count".into(), json!(done.orphaned_count));
+            let orphaned = done.orphaned.iter().map(ToString::to_string);
+            out.insert("orphaned_swarms".into(), orphaned.collect());
+            let nobodys = match &id {
+                PrincipalRef::Operator(op) => nobodys_left(service.store(), op),
+                _ => None,
+            };
+            // The revocation is committed. What it left ends in a transaction of its own, on a
+            // ledger that a kernel could rely on: damage that stops it must not keep the token
+            // alive. The next run does what this one could not.
+            drop(service);
+            drop(lock);
+            let ended = leaked.then(|| end_leaked(&home, &id));
+            if let Some(Ok(l)) = &ended {
+                out.extend(leaked::fields(&id, l));
+            }
+            // Failing to print is not failing to revoke (SPEC §12.3). `eprintln!` would panic
+            // if stderr were unwritable too.
+            if let Err(e) = emit(&Value::Object(out)) {
+                complain(&format!("{} is revoked, but {e}", name(&id)));
             }
             for swarm in &done.unsettled {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: the records of {swarm} are damaged. The sessions there have \
-                     ended, but their open deliveries and lifecycle intents were not settled."
-                );
+                complain(&format!(
+                    "the records of {swarm} are damaged. The sessions there have ended, but \
+                     their open deliveries and lifecycle intents were not settled."
+                ));
             }
             if done.unsettled_unnamed > 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: {} ended session(s) belong to a Swarm that cannot be read. \
-                     Their open deliveries and lifecycle intents were not settled.",
+                complain(&format!(
+                    "{} ended session(s) belong to a Swarm that cannot be read. Their open \
+                     deliveries and lifecycle intents were not settled.",
                     done.unsettled_unnamed
-                );
+                ));
             }
             if done.incomplete {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: some stored principals or scopes cannot be read, so the \
-                     orphaned Swarms listed may be incomplete."
+                complain(
+                    "some stored principals or scopes cannot be read, so the orphaned Swarms \
+                     listed may be incomplete.",
                 );
             }
-            if let Some(text) = left_text(&id, &done) {
-                let _ = writeln!(std::io::stderr(), "swarm-kernel: {text}");
-            }
-            if let PrincipalRef::Operator(op) = &id {
-                nobodys_left(service.store(), op);
+            for text in left_text(&id, &done).into_iter().chain(nobodys) {
+                complain(&text);
             }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).
             if done.orphaned_count > 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "swarm-kernel: {} Swarm(s) now have no operator and cannot be changed, \
-                     switched or downgraded. To give one to another operator, stop the kernel \
-                     and run: swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>",
+                complain(&format!(
+                    "{} Swarm(s) now have no operator and cannot be changed, switched or \
+                     downgraded. To give one to another operator, stop the kernel and run: \
+                     swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>",
                     done.orphaned_count
-                );
+                ));
             }
-            Ok(())
+            match ended {
+                Some(Ok(l)) => {
+                    for line in leaked::advice_revoked(&id, &l) {
+                        complain(&line);
+                    }
+                    Ok(())
+                }
+                Some(Err(e)) => Err(format!("{e}. {}", leaked::not_ended(&id))),
+                None => {
+                    if let PrincipalRef::Driver(_) = &id {
+                        complain(&leaked::goes_on(&id));
+                    }
+                    Ok(())
+                }
+            }
         }
         Command::Create {
             kind,
@@ -330,11 +347,7 @@ fn run(inv: Invocation) -> Result<(), String> {
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let open = match &id {
-                PrincipalRef::Operator(_) => SqliteStore::open_to_rotate,
-                _ => SqliteStore::open_beside_damage,
-            };
-            let (mut store, _lock) = open_ledger(&home, open)?.map_err(|e| {
+            let (mut store, _lock) = open_ledger(&home, opened_for(&id))?.map_err(|e| {
                 let nobodys = matches!(e, OpenError::NobodysPassphrase);
                 let text = opening(e);
                 if leaked && nobodys {
@@ -346,7 +359,10 @@ fn run(inv: Invocation) -> Result<(), String> {
             store.take_damage();
             // Before a token file is written; the rotation reads the row again.
             let known = store.principal(&id).map_err(|e| needed(&store, e.into()))?;
-            let works = known.is_some_and(|p| !p.revoked);
+            if leaked && known.as_ref().is_some_and(|p| p.revoked) {
+                return Err(leaked::revoked_already(&id));
+            }
+            let works = known.is_some();
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
             let mut rotated = false;
             let mut ended = None;
@@ -391,11 +407,29 @@ fn run(inv: Invocation) -> Result<(), String> {
                      native Swarms that were never switched need no approval. To set one, run: \
                      swarm-kernel operator passphrase set --id {op}"
                 );
-                nobodys_left(&store, op);
+                if let Some(text) = nobodys_left(&store, op) {
+                    complain(&text);
+                }
             }
             done
         }
     }
+}
+
+/// How the ledger is opened to rotate `id`, or to end what its stolen token left.
+fn opened_for(id: &PrincipalRef) -> Open {
+    match id {
+        PrincipalRef::Operator(_) => SqliteStore::open_to_rotate,
+        _ => SqliteStore::open_beside_damage,
+    }
+}
+
+/// The second half of `principal revoke --leaked` (SPEC §12.2): `id` is revoked already.
+fn end_leaked(home: &Path, id: &PrincipalRef) -> Result<Leaked, String> {
+    let (mut store, _lock) = open_ledger(home, opened_for(id))?.map_err(opening)?;
+    store.take_damage();
+    let done = auth::end_leaked(&mut store, &os::OsRandom, id, os::now());
+    done.map_err(|e| needed(&store, e))
 }
 
 /// `operator approve` (SPEC §12.4): steps 1–2 here, 3–7 in [`operator::approve`].
@@ -1138,9 +1172,9 @@ impl Drop for Created {
 /// Says after the rotation or revocation of the operator `op` that a passphrase of nobody is
 /// left, what holds it back and what to do (SPEC §12.4). The change is committed, so an error
 /// here is only a line.
-fn nobodys_left(store: &SqliteStore, op: &OperatorId) {
-    let text = match store.nobodys_left(op) {
-        Ok(None) => return,
+fn nobodys_left(store: &SqliteStore, op: &OperatorId) -> Option<String> {
+    Some(match store.nobodys_left(op) {
+        Ok(None) => return None,
         Err(_) => "cannot read whether a passphrase is left that names no operator".to_owned(),
         Ok(Some(NobodysLeft { holders, refused })) => {
             let mut text = "a row of the table operator_passphrase still names no operator. It \
@@ -1169,8 +1203,7 @@ fn nobodys_left(store: &SqliteStore, op: &OperatorId) {
             );
             text
         }
-    };
-    let _ = writeln!(std::io::stderr(), "swarm-kernel: {text}");
+    })
 }
 
 /// The drivers and observers that `principal revoke` of the operator `id` could not tell

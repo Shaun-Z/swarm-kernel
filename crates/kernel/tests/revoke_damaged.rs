@@ -187,6 +187,13 @@ mod tests {
     /// Text that is not UTF-8.
     const NOT_TEXT: &str = "CAST(x'ff' AS TEXT)";
 
+    /// Every revocation of a driver says what it leaves. Nothing else is said here.
+    fn only_what_goes_on(stderr: &str, driver: &str) -> bool {
+        stderr.lines().count() == 1
+            && stderr.contains("go on")
+            && stderr.contains(&format!("principal revoke --leaked --id {driver}"))
+    }
+
     /// One damaged row outside the principals: the revocation of a driver with sessions
     /// in the Swarm succeeds and names it when its work was left unsettled. The
     /// revocation of a driver without one has nothing to settle there.
@@ -350,7 +357,7 @@ mod tests {
         home3.check_revoked(&[DRV], "operator");
         // What stderr says to do works.
         let (ok, stderr) = home3.revoke(OTHER);
-        assert!(ok && stderr.is_empty(), "{stderr}");
+        assert!(ok && only_what_goes_on(&stderr, OTHER), "{stderr}");
         home3.check_revoked(&[DRV, OTHER], "operator, by ID");
 
         let home4 = home();
@@ -408,7 +415,7 @@ mod tests {
         add("'op_garbage'", "operator", "NULL", 0);
 
         let (ok, stderr) = home.revoke(IDLE);
-        assert!(ok && stderr.is_empty(), "{stderr}");
+        assert!(ok && only_what_goes_on(&stderr, IDLE), "{stderr}");
         let (ok, stderr) = home.revoke(OP);
         assert!(ok, "{stderr}");
         let named = "drv_5123456789ABCDEFGHJKMNPQRS, drv_6123456789ABCDEFGHJKMNPQRS, \

@@ -24,6 +24,8 @@ pub enum Command {
     },
     Revoke {
         id: String,
+        /// Its token was stolen: end what the holder set in motion too (SPEC §12.2).
+        leaked: bool,
     },
     List,
     /// `credential list` (SPEC §12.3).
@@ -161,7 +163,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         matches!(
             (command, sub, w),
             ("operator", _, "--new-recovery-code")
-                | ("principal", Some("rotate"), "--leaked")
+                | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
                 | ("session", Some("accept"), "--all")
         )
@@ -258,6 +260,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             allow(&["--id"])?;
             Command::Revoke {
                 id: get("--id").ok_or("--id is required")?,
+                leaked: !flags.is_empty(),
             }
         }
         ("principal", Some("list")) => {
@@ -441,6 +444,14 @@ mod tests {
             };
             assert_eq!(p(args).unwrap().command, want);
         }
+        for (args, leaked) in [
+            (&["principal", "revoke", "--id", "op_x"][..], false),
+            (&["principal", "revoke", "--leaked", "--id", "op_x"], true),
+            (&["principal", "revoke", "--id", "op_x", "--leaked"], true),
+        ] {
+            let id = "op_x".into();
+            assert_eq!(p(args).unwrap().command, Command::Revoke { id, leaked });
+        }
         assert_eq!(
             p(&["credential", "list", "--all", "--issuer", "drv_x"])
                 .unwrap()
@@ -460,7 +471,8 @@ mod tests {
                 "--leaked",
                 "--leaked",
             ][..],
-            &["principal", "revoke", "--id", "op_x", "--leaked"],
+            &["principal", "revoke", "--leaked"],
+            &["principal", "create", "--kind", "operator", "--leaked"],
             &["principal", "rotate", "--id", "op_x", "--all"],
             &["principal", "list", "--all"],
             &["credential", "list", "--all", "--all"],

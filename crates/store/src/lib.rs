@@ -3496,7 +3496,32 @@ impl PrincipalStore for SqliteStore {
                 if rotate_in(tx, id, token_hash, at)?.is_none() {
                     return Ok(None);
                 }
-                leaked::end_leaked(tx, faults, id, at, forms).map(Some)
+                leaked::end_leaked(tx, faults, id, at, forms, false).map(Some)
+            },
+        )
+    }
+
+    fn end_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+        forms: &dyn StoredForms,
+    ) -> Result<Option<Leaked>, StoreError> {
+        self.write(
+            points::PRINCIPAL,
+            points::PRINCIPAL_COMMIT,
+            Of::Nobody("principal"),
+            |tx, faults| {
+                // Both marks, as a revocation leaves them.
+                let sql = "SELECT EXISTS (SELECT 1 FROM principals NOT INDEXED
+                    WHERE principal_id = ?1 AND revoked = 1 AND token_hash IS NULL)";
+                let revoked: bool = tx
+                    .query_row(sql, [principal(id)], |r| r.get(0))
+                    .map_err(|e| sql_err(&e))?;
+                if !revoked {
+                    return Ok(None);
+                }
+                leaked::end_leaked(tx, faults, id, at, forms, true).map(Some)
             },
         )
     }

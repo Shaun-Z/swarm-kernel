@@ -10,7 +10,9 @@ mod tests {
     use swarm_kernel_core::ids::{MemberId, SwarmId};
     use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
-    use swarm_kernel_core::traits::{DamageStore as _, WallMs};
+    use swarm_kernel_core::traits::{
+        DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
+    };
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
@@ -69,6 +71,11 @@ mod tests {
         whoever_the_policy_names_stays_with_those_below => adopted_below;
         a_parent_that_the_host_names_late_counts => late_parent;
         a_member_that_the_host_moves_keeps_its_drivers_and_gets_more => moved;
+        what_a_revoked_driver_set_in_motion_ends_too => after_a_revocation;
+        only_a_revoked_principal_is_cleaned_up_without_a_token => only_revoked;
+        whoever_was_revoked_with_an_operator_is_named => under_an_operator;
+        an_acceptance_that_a_second_leak_overtakes_changes_nothing => overtaken;
+        a_created_swarm_beside_a_registered_one_goes_by_its_own_lists => created;
     }
 
     struct World<S: FixtureStore> {
@@ -255,6 +262,19 @@ mod tests {
             let store = self.h.service.store_mut();
             let done = store.rotate_leaked(&who, [9; 32], WallMs(NOW + 1), &forms);
             done.expect("rotate").expect("stored")
+        }
+
+        fn revoke(&mut self, who: &PrincipalRef) {
+            let done = self.h.service.revoke_principal(who);
+            done.expect("revoke");
+        }
+
+        /// The second half of `principal revoke --leaked`.
+        fn end_leaked(&mut self, who: &PrincipalRef) -> Option<Leaked> {
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = self.h.service.store_mut();
+            let done = store.end_leaked(who, WallMs(NOW + 1), &forms);
+            done.expect("end")
         }
 
         fn seen(&self, member: &str) -> Option<SeenSession> {
@@ -838,6 +858,274 @@ mod tests {
             [true, true, false, false]
         );
         assert!(w.restarted().h.service.is_served(&swarm()));
+    }
+
+    /// A asked for kid and `new`, kid for `below`. kid runs at B and has sent, `new` waits for
+    /// its first agent, and `open` for a human. B asked for `own`.
+    fn busy<S: FixtureStore>() -> (World<S>, [String; 2], [Value; 2]) {
+        let mut w = World::<S>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        w.member("b", &kid, "below", "b");
+        let own = w.member("b", BOB, "own", "b");
+        let mail = [("b", &kid), ("b", &own)].map(|(who, from)| w.send(who, from, "carol", from));
+        let open = [&kid, &own].map(|s| w.spawn("b", s, &format!("open{}", w.ops), "other"));
+        w.spawn("a", LEAD, "new", "codex");
+        (w, mail, open)
+    }
+
+    fn driver_a() -> PrincipalRef {
+        PrincipalRef::Driver(DRV_A.parse().expect("id"))
+    }
+
+    fn after_a_revocation<S: FixtureStore>() {
+        let (mut w, mail, open) = busy::<S>();
+        w.revoke(&driver_a());
+        // A plain revocation leaves all this, and a start changes nothing of it.
+        w.h = w.h.restart().expect("restart");
+        w.attach("b");
+        assert!(w.seen("kid").is_none() && w.seen("below").is_none());
+        assert_eq!(w.lineage("new"), LineageState::Admitted);
+        assert_eq!(w.state(&mail[0]).0, "queued");
+        assert_eq!(w.proposal(&open[0]).1, "pending");
+        let done = w.end_leaked(&driver_a()).expect("revoked");
+        assert_eq!(done.spawned_count, 2);
+        let t = &done.total;
+        assert_eq!((t.sessions_suspended, t.members_terminated), (2, 1));
+        assert_eq!((t.messages_ended, t.proposals_rejected), (1, 1));
+        for m in ["kid", "below"] {
+            assert_eq!(w.acts(m), [false; 4], "{m}");
+        }
+        assert_eq!(w.lineage("new"), LineageState::Terminated);
+        assert_eq!(mail.map(|m| w.state(&m).0), ["expired", "handed_off"]);
+        assert_eq!(open.map(|o| w.proposal(&o).1), ["rejected", "pending"]);
+        assert!(w.seen("own").is_none() && w.seen("bob").is_none());
+        // Once more: what was accepted is suspended again, and nothing else is there to end.
+        w.accept("kid");
+        // Its parent lost its agent with the driver, so it only gets mail for now.
+        assert_eq!(w.acts("kid"), [false, false, true, true]);
+        let again = w.end_leaked(&driver_a()).expect("revoked");
+        assert_eq!(again.total.members_terminated, 0);
+        assert!(w.seen("kid").is_some());
+        w.h = w.h.restart().expect("restart");
+        assert!(w.h.service.is_served(&swarm()));
+    }
+
+    /// `session accept` has shown `down`, which a leak of B suspended, and waits for the
+    /// passphrase. Meanwhile a leak of A ends `up` above it. (From `verifier-critical`.)
+    fn overtaken<S: FixtureStore>() {
+        for restart in [false, true] {
+            let mut w = World::<S>::imported(true);
+            let who = PrincipalRef::Driver(DRV_B.parse().expect("id"));
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = w.h.service.store_mut();
+            let done = store.rotate_leaked(&who, [8; 32], WallMs(NOW + 1), &forms);
+            assert_eq!(done.expect("rotate").expect("stored").ends_with_parent, []);
+            w.attach("b");
+            let shown = w.seen("down").expect("suspended");
+            w.rotate();
+            assert_ne!(
+                w.seen("down").expect("suspended").suspended,
+                shown.suspended
+            );
+            let store = w.h.service.store_mut();
+            let op = OP.parse().expect("operator");
+            let done = store.accept_sessions(&op, 1, &swarm(), &[shown], WallMs(NOW + 3));
+            assert!(
+                matches!(&done, Ok(Acceptance::Changed(m)) if *m == [name("down")]),
+                "{done:?}"
+            );
+            assert_eq!(w.acts("down"), [false; 4]);
+            if restart {
+                w = w.restarted();
+            } else {
+                w.h.tick().expect("tick");
+            }
+            assert_eq!(w.lineage("down"), LineageState::Terminated);
+        }
+    }
+
+    /// The same names in a created Swarm (format 2, another kind) and in the registered one,
+    /// where B asked for kid itself. (From `verifier-critical`.)
+    fn created<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        w.member("b", BOB, "kid", "b");
+        let entry = |m: &str| {
+            json!({"action": "create", "member_id": m, "replay_key": format!("c-{m}"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "binding_kind": "acme.chat"})
+        };
+        let grants = json!([{"capability": "team.message", "scope": "*"},
+            {"capability": "swarm.spawn"}]);
+        let members =
+            ["lead", "bob", "carol"].map(|m| json!({"member_id": m, "role_id": "w", "pool": "p"}));
+        let p = json!({"operation_id": "op-create",
+            "registration": {"locator": "loc-9", "team_id": "team-9", "title": "T",
+                "placement": "proj-9"},
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "w", "grants": grants}], "members": members,
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 16,
+                    "max_depth": 3, "allowed_pools": ["p"], "out_of_policy": "propose"},
+                "concurrency": {"pools": {"p": 32}, "expiry_minutes": 30}},
+            "plan": [entry("lead")]});
+        let sw = id(&w.gated("swarm.create", &p)["swarm_id"]);
+        let mut work: Vec<Value> = Vec::new();
+        let mut bind = |w: &mut World<S>, who: &str, m: &str| {
+            let more = w.done(who, "driver.intents", &json!({"swarm_id": sw}));
+            work.extend(more["intents"].as_array().expect("intents").clone());
+            let i = work.iter().find(|i| i["member_id"] == m).expect("work");
+            let agent = format!("cr-{m}");
+            // A 0.3 `member.spawn` cannot name another kind.
+            let binding = if ["lead", "bob", "carol"].contains(&m) {
+                json!({"kind": "acme.chat", "handle": agent})
+            } else {
+                json!({"kind": "paseo", "agent_id": agent})
+            };
+            let p = json!({"swarm_id": sw, "member_id": m, "intent_id": i["intent_id"],
+                "binding": binding,
+                "operation_id": w.op()});
+            id(&w.done(who, "session.bind", &p)["session"]["session_id"])
+        };
+        let spawn = |w: &mut World<S>, who: &str, parent: &str, m: &str, pool: &str| {
+            let p = json!({"swarm_id": sw, "parent": {"session_id": parent, "epoch": 1},
+                "member_id": m, "provider": pool, "grants": grants,
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": format!("rk-{m}"),
+                "operation_id": w.op()});
+            Value::Object(w.done(who, "member.spawn", &p))
+        };
+        for (n, who) in [(1, "a"), (2, "b")] {
+            let p = json!({"swarm_id": sw, "worker_generation": n,
+                "binding_kinds": ["acme.chat", "paseo"], "operation_id": w.op()});
+            w.done(who, "driver.attach", &p);
+        }
+        bind(&mut w, "a", "lead");
+        // B is the one that asks for this work.
+        let now = w.done("operator", "policy.get", &json!({"swarm_id": sw}));
+        let p = json!({"swarm_id": sw, "expected_revision": now["revision"],
+            "digest": digest("dd"), "policy": p["policy"],
+            "plan": [entry("bob"), entry("carol")], "operation_id": w.op()});
+        w.gated("policy.commit", &p);
+        let bob = bind(&mut w, "b", "bob");
+        bind(&mut w, "b", "carol");
+        let sid: SwarmId = sw.parse().expect("id");
+        let store = w.h.service.store();
+        let lead = store.current_session(&sid, &name("lead")).expect("read");
+        let lead = lead.expect("session").session_id.to_string();
+        spawn(&mut w, "a", &lead, "kid", "p");
+        let kid = bind(&mut w, "b", "kid");
+        spawn(&mut w, "b", &kid, "sub", "p");
+        bind(&mut w, "b", "sub");
+        spawn(&mut w, "b", &bob, "own", "p");
+        bind(&mut w, "b", "own");
+        let asked =
+            [(&kid, "ask-1"), (&bob, "ask-2")].map(|(s, m)| spawn(&mut w, "b", s, m, "other"));
+        let p = json!({"swarm_id": sw, "from": {"session_id": kid, "epoch": 1}, "to": "carol",
+            "thread_id": "t", "summary": "s", "body": "x", "idempotency_key": "cm"});
+        let mail = id(&w.done("b", "message.send", &p)["delivery_id"]);
+        w.rotate_only();
+        for (of, m, drivers, suspended) in [
+            (sid, "lead", &[][..], true),
+            (sid, "bob", &[], false),
+            (sid, "carol", &[], false),
+            (sid, "kid", &[DRV_A], true),
+            (sid, "sub", &[DRV_A, DRV_B], true),
+            (sid, "own", &[DRV_B], false),
+            (swarm(), "kid", &[DRV_B], false),
+            (swarm(), "lead", &[], true),
+        ] {
+            let store = w.h.service.store();
+            let used = store.used_row(&of, &name(m)).expect("read").expect("row");
+            assert_eq!(listed(&used.asked_by), by(drivers), "{of} {m}");
+            let now = store.current_session(&of, &name(m)).expect("read");
+            assert_eq!(
+                now.expect("session").suspended.is_some(),
+                suspended,
+                "{of} {m}"
+            );
+        }
+        assert_eq!(asked.map(|p| w.proposal(&p).1), ["rejected", "pending"]);
+        assert_eq!(w.state(&mail).0, "expired");
+        w.h = w.h.restart().expect("restart");
+        assert!(w.h.service.is_served(&sid) && w.h.service.is_served(&swarm()));
+    }
+
+    /// A driver that still works keeps its token, so it is not enough to end the rest.
+    fn only_revoked<S: FixtureStore>() {
+        let (mut w, mail, _) = busy::<S>();
+        let stranger = DRV_A.replace("drv_0", "drv_2");
+        let stranger = PrincipalRef::Driver(stranger.parse().expect("id"));
+        for who in [driver_a(), stranger] {
+            assert_eq!(w.end_leaked(&who), None);
+        }
+        assert_eq!(w.state(&mail[0]).0, "queued");
+        assert!(w.seen("kid").is_none());
+    }
+
+    /// The ledger does not keep when a principal was revoked, so all of them are named.
+    fn under_an_operator<S: FixtureStore>() {
+        let operator = PrincipalRef::Operator(OP.parse().expect("id"));
+        let both = [DRV_A, DRV_B].map(|d| PrincipalRef::Driver(d.parse().expect("id")));
+        let mut w = World::<S>::new();
+        w.revoke(&both[0]);
+        w.revoke(&operator);
+        for _ in 0..2 {
+            let done = w.end_leaked(&operator).expect("revoked");
+            let named: Vec<_> = done.not_covered.iter().map(|n| n.principal).collect();
+            assert_eq!(named, both.map(Some));
+            assert_eq!(done.not_covered_count, 2);
+            w.h = w.h.restart().expect("restart");
+        }
+    }
+
+    /// Every row of the ledger, with the name of its table.
+    fn tables(dir: &std::path::Path) -> Vec<String> {
+        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+        let texts = |sql: &str| -> Vec<String> {
+            let mut stmt = db.prepare(sql).expect(sql);
+            let rows = stmt.query_map([], |r| r.get(0)).expect(sql);
+            rows.collect::<Result<_, _>>().expect(sql)
+        };
+        let mut out = Vec::new();
+        for table in texts("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name") {
+            let columns = texts(&format!(
+                "SELECT 'quote(\"' || name || '\")' FROM pragma_table_info('{table}')"
+            ));
+            let columns = columns.join(" || ' ' || ");
+            out.extend(texts(&format!(
+                "SELECT '{table} ' || {columns} FROM \"{table}\" ORDER BY 1"
+            )));
+        }
+        out
+    }
+
+    /// The program can die between the two halves of `principal revoke --leaked`. The next run
+    /// revokes nothing again and leaves the ledger that an undisturbed run leaves.
+    #[test]
+    fn a_clean_up_that_was_interrupted_is_finished_by_the_next_run() {
+        let (mut w, ..) = busy::<SqliteStore>();
+        w.revoke(&driver_a());
+        let dir = w.h.service.store().dir().expect("dir").to_owned();
+        let once = tables(&dir);
+        // The same ledger, on which nothing comes between the halves.
+        let copy = swarm_kernel_testkit::backend::temp_store_dir().expect("dir");
+        for file in std::fs::read_dir(&dir).expect("list") {
+            let file = file.expect("entry");
+            std::fs::copy(file.path(), copy.join(file.file_name())).expect("copy");
+        }
+        w.h.clock.advance(5);
+        w.revoke(&driver_a());
+        assert_eq!(tables(&dir), once);
+        let left = [&dir, &copy].map(|dir| {
+            let mut store = SqliteStore::open(dir, std::sync::Arc::new(NoFaults)).expect("open");
+            let random = swarm_kernel_testkit::fakes::SeededRandom::new(7);
+            let forms = swarm_kernel_server::Forms(&random);
+            let done = store.end_leaked(&driver_a(), WallMs(NOW + 9), &forms);
+            assert_eq!(done.expect("end").expect("revoked").spawned_count, 2);
+            tables(dir)
+        });
+        assert_eq!(left[0], left[1]);
+        assert_ne!(left[0], once);
+        std::fs::remove_dir_all(copy).expect("remove");
     }
 
     /// A kernel before schema 22 could remove the row of an ended parent while its child was

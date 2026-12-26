@@ -332,6 +332,19 @@ pub fn commit_leaked(
         .ok_or(AdminError::NotFound)
 }
 
+/// What [`commit_leaked`] ends beside the token, for a principal that is revoked already
+/// (SPEC §12.3 `principal revoke --leaked`).
+pub fn end_leaked(
+    store: &mut impl PrincipalStore,
+    random: &dyn RandomSource,
+    id: &PrincipalRef,
+    at: WallMs,
+) -> Result<swarm_kernel_core::credential::Leaked, AdminError> {
+    store
+        .end_leaked(id, at, &Forms(random))?
+        .ok_or(AdminError::NotFound)
+}
+
 /// The text form of a token (canonical base64url).
 pub fn token_text(token: &[u8; 32]) -> String {
     b64::encode(token)

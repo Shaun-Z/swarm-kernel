@@ -116,6 +116,15 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
 
 /// What the human has to know and to do next, one line each.
 pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
+    steps(id, done, false)
+}
+
+/// As [`advice`], after `principal revoke --leaked`: there is no new token.
+pub fn advice_revoked(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
+    steps(id, done, true)
+}
+
+fn steps(id: &PrincipalRef, done: &Leaked, revoked: bool) -> Vec<String> {
     let mut out = vec![format!(
         "{} credential(s) that {id} issued are ended, in {} Swarm(s).",
         done.issued, done.swarm_count
@@ -154,6 +163,14 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
              --id <principal_id>",
             names.join(", ")
         ));
+        if revoked {
+            out.push(
+                "These are all that are stored under it, also those that were revoked before it: \
+                 the ledger does not keep when. For one that is revoked, the command is: \
+                 swarm-kernel principal revoke --leaked --id <principal_id>"
+                    .to_owned(),
+            );
+        }
     }
     if done.unreadable_principals {
         out.push(
@@ -164,7 +181,12 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
         );
     }
     match id {
-        PrincipalRef::Driver(_) => for_driver(done, &mut out),
+        PrincipalRef::Driver(_) => for_driver(done, revoked, &mut out),
+        PrincipalRef::Operator(_) if revoked => out.push(
+            "The pull-only sessions of this operator ended with its revocation, and its Swarms \
+             need another one (swarm-kernel swarm adopt)."
+                .to_owned(),
+        ),
         PrincipalRef::Operator(_) => out.push(
             "The tools of this operator need the new token now. Any session that the holder of the \
              old token opened is still there. Look at swarm.status and end what you do not know: \
@@ -181,10 +203,16 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
     let ended = [done.issued, done.unknown_issuer, done.for_sessions];
     if ended.iter().any(|n| *n > 0) {
         out.push(
-            "Then the sessions whose credentials ended need new ones: a driver issues them with \
-             its new token, and for a pull-only session its operator does \
-             (session.credential.issue, approved)."
-                .to_owned(),
+            if revoked {
+                "Then the sessions whose credentials ended need new ones, from the driver that \
+                 owns the session, or for a pull-only session from its operator \
+                 (session.credential.issue, approved)."
+            } else {
+                "Then the sessions whose credentials ended need new ones: a driver issues them \
+                 with its new token, and for a pull-only session its operator does \
+                 (session.credential.issue, approved)."
+            }
+            .to_owned(),
         );
     }
     if matches!(id, PrincipalRef::Driver(_) | PrincipalRef::Operator(_)) {
@@ -199,7 +227,7 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
 
 /// What was ended beside the credentials, and the steps that are left to a human, in the
 /// order of SPEC §12.2.
-fn for_driver(done: &Leaked, out: &mut Vec<String>) {
+fn for_driver(done: &Leaked, revoked: bool, out: &mut Vec<String>) {
     let t = &done.total;
     if done.for_sessions > 0 {
         out.push(format!(
@@ -239,7 +267,13 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     }
     let archives = done.open_archives.iter();
     let archives = archives.fold(0u64, |n, (_, more)| n.saturating_add(*more));
-    if archives > 0 {
+    if archives > 0 && revoked {
+        out.push(format!(
+            "1. {archives} open archive(s) (\"open_archives\") are offered to nobody any more. \
+             Look at them: intent.list. End each one (intent.resolve, abandon), and close its \
+             agent in the harness yourself when it has to go."
+        ));
+    } else if archives > 0 {
         out.push(format!(
             "1. BEFORE the driver gets its new token: it will be offered {archives} open \
              archive(s) (\"open_archives\") and close these agents. The holder can have caused \
@@ -258,9 +292,16 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
         ));
     }
     out.push(
-        "2. Give the driver its new token. If somebody else can still start agents in the \
-         driver's harness, end that access first."
-            .to_owned(),
+        if revoked {
+            "2. This driver gets no new token, and its sessions ended with the revocation. A \
+             member of the policy that it ran starts at another driver with a create in the plan \
+             of a policy.commit. If somebody else can still start agents in the harness of this \
+             driver, end that access."
+        } else {
+            "2. Give the driver its new token. If somebody else can still start agents in the \
+             driver's harness, end that access first."
+        }
+        .to_owned(),
     );
     if t.sessions_ended > 0 {
         out.push(format!(
@@ -301,14 +342,18 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
         ));
     }
     if t.work_ended > 0 || !done.adopted_ended.is_empty() {
-        out.push(
+        let first = if revoked {
+            "A cleanup of this driver is offered to nobody, so end it as the next sentence says."
+        } else {
+            "Let the driver carry it out first."
+        };
+        out.push(format!(
             "5. A member of the policy whose create was ended, and each one in \"adopted_ended\", \
              starts only with a new create in the plan of a policy.commit. While the cleanup \
-             of the ended work is open, that gets member_busy: let the driver carry it out first. \
+             of the ended work is open, that gets member_busy. {first} \
              When the driver does not declare the kind of a cleanup, nobody is offered it: end it \
              (intent.resolve, abandon) and remove its object in the harness yourself."
-                .to_owned(),
-        );
+        ));
     }
     if !done.spawn_again.is_empty() {
         out.push(format!(
@@ -319,13 +364,13 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     }
 }
 
-/// What to do when the rotation did not happen. A revocation is no second way to the same:
-/// it leaves what the rotation would have ended.
+/// What to do when the rotation did not happen. A revocation costs more than a rotation, so it
+/// is the last way.
 pub fn not_done(id: &PrincipalRef) -> String {
     let left = match id {
         PrincipalRef::Driver(_) => {
-            "It leaves a lot: messages that are queued already, open work, spawned members and \
-             proposals go on"
+            "The driver then needs a new identity, and its members in the policy start again at \
+             another driver"
         }
         PrincipalRef::Operator(_) => {
             "It also revokes every driver and observer under it, and its Swarms have no operator \
@@ -335,8 +380,41 @@ pub fn not_done(id: &PrincipalRef) -> String {
     };
     format!(
         "Nothing is changed: the old token still works. Correct this and run the command again. \
-         Only if that is impossible: swarm-kernel principal revoke --id {id} stops whoever has the \
-         token. {left}, and afterwards --leaked is refused for {id}"
+         Only if that is impossible: swarm-kernel principal revoke --leaked --id {id} stops \
+         whoever has the token, also when it cannot end the rest at once. {left}"
+    )
+}
+
+/// Why `principal rotate --leaked` refuses a revoked principal, and what does the same for it.
+pub fn revoked_already(id: &PrincipalRef) -> String {
+    format!(
+        "{id} is revoked, so it gets no new token, and nothing is changed. To end what the holder \
+         of its token set in motion, run: swarm-kernel principal revoke --leaked --id {id}"
+    )
+}
+
+/// What a plain revocation of a driver leaves, said after each one: whoever revokes a stolen
+/// token must not think that this was enough.
+pub fn goes_on(id: &PrincipalRef) -> String {
+    format!(
+        "The generated members that {id} asked for, the messages that it sent, its open work and \
+         its proposals go on. If its token may have leaked, run: swarm-kernel principal revoke \
+         --leaked --id {id}"
+    )
+}
+
+/// The token is dead, and [`crate::leaked`] could not end the rest.
+pub fn not_ended(id: &PrincipalRef) -> String {
+    let left = match id {
+        PrincipalRef::Driver(_) => {
+            "the generated members that it asked for, the messages that it sent, its open work \
+             and its proposals go on"
+        }
+        _ => "a credential that names no readable issuer can still be there",
+    };
+    format!(
+        "{id} is revoked and its token is dead. Nothing else is ended: {left}. Correct this and \
+         run the same command again"
     )
 }
 

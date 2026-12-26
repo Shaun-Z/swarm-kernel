@@ -1169,6 +1169,14 @@ pub trait PrincipalStore {
         at: WallMs,
         forms: &dyn crate::leaked::StoredForms,
     ) -> Result<Option<crate::credential::Leaked>, StoreError>;
+    /// What [`Self::rotate_leaked`] ends, for a principal that is revoked already and gets no
+    /// token. `None` if `id` is not stored as revoked. It can be repeated.
+    fn end_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+        forms: &dyn crate::leaked::StoredForms,
+    ) -> Result<Option<crate::credential::Leaked>, StoreError>;
     /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
     /// Revoking an operator also revokes every driver and observer under it. `None` if
     /// unknown.

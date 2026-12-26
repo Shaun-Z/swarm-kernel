@@ -121,6 +121,8 @@ SPEC §12.2 "A leaked token" has all steps, in order, and what a thief leaves be
 3. Do the same for each driver and observer under that operator whose token may also have leaked: rotate all of them first, then look at the suspended sessions of each driver with `session list` and accept those that you know with `session accept`, which takes the passphrase. Rotating the operator does not rotate them.
 4. If the passphrase may have been exposed too, apply the evidence rule above.
 
+A principal that is revoked already gets no new token. `principal revoke --leaked` ends for it what `principal rotate --leaked` would have ended (SPEC §12.2 (e)).
+
 #### Recovery and its threat
 
 - **Recovery code format:** 20 random bytes encoded as base32 in groups, for example `XXXX-XXXX-…`. It is shown once when the passphrase is set and stored only as an Argon2id hash.
