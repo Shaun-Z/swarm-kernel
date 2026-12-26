@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use swarm_kernel_proto::envelope::{EventName, Method};
 use swarm_kernel_testkit::growth::{EVENT, FIELD, VALUE};
 use swarm_kernel_testkit::schema::Registry;
 use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
@@ -93,6 +94,34 @@ fn taken(name: &str) -> bool {
     name.ends_with(".params") && !sent(name)
 }
 
+/// `envelope.json` keeps no list of the methods and events: a method or an event is one that
+/// has `<name>.params` in a schema. These are exactly those of the program, and all of them
+/// fit the patterns of the envelope.
+#[test]
+fn the_schemas_have_the_methods_and_events_of_the_program() {
+    let r = Registry::get();
+    let (mut methods, mut events) = (BTreeSet::new(), BTreeSet::new());
+    for (doc, name, _) in r.definitions() {
+        if let Some((name, _)) = name.split_once(".params") {
+            let of = match doc.ends_with(":events") {
+                true => &mut events,
+                false => &mut methods,
+            };
+            of.insert(name.to_owned());
+        }
+    }
+    let sent: BTreeSet<String> = EventName::ALL.map(|e| e.as_str().to_owned()).into();
+    assert_eq!(events, sent);
+    let taken: BTreeSet<String> = Method::ALL.map(|m| m.as_str().to_owned()).into();
+    assert_eq!(methods, taken);
+    for (kind, names) in [("event_name", events), ("method", methods)] {
+        for name in names {
+            let faults = r.faults(kind, &Value::from(name.as_str()), true);
+            assert!(faults.is_empty(), "{name}: {faults:?}");
+        }
+    }
+}
+
 #[test]
 fn an_unknown_value_in_an_answer_has_a_meaning() {
     let answers = reach(Registry::get(), sent);
@@ -174,7 +203,7 @@ fn the_vectors_for_clients_are_answers_of_today_with_more() {
             let mut faults = r.faults(&name("params"), &asked["params"], true);
             faults.extend(match today.get("result") {
                 Some(result) => r.faults(&name("result"), result, true),
-                None => r.error_faults(&today["error"]),
+                None => r.faults("response_error", &today, true),
             });
             assert_eq!(faults, Vec::<String>::new(), "{}", v.id);
             let read = v.expected["read_as"].as_array();

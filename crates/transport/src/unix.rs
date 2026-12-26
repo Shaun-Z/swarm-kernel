@@ -10,16 +10,13 @@ use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECT
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
+use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
 use swarm_kernel_proto::ext_paseo::shadow::{
     ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
 };
 use swarm_kernel_proto::ext_paseo::{ExtMethod, ExtParams};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
-use swarm_kernel_proto::inbox::InboxAvailableParams;
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
-use swarm_kernel_proto::text::Str;
-use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
 use swarm_kernel_server::caller::{Caller, ConnectionId};
 use swarm_kernel_server::conn::{Connection, Step};
@@ -484,51 +481,28 @@ impl<S: Store> Engine<S> {
     fn route(&self, events: &[Event]) {
         let budget = self.budget();
         for event in events {
-            let (payload, targets): (Vec<u8>, Vec<&ConnState>) = match event {
-                Event::DeliveryAvailable { .. } => (
-                    envelope::encode_event(EventName::DeliveryAvailable, &Empty {})
-                        .unwrap_or_default(),
-                    self.audience(event),
-                ),
-                Event::LifecycleAvailable { connection } => (
-                    envelope::encode_event(EventName::LifecycleAvailable, &Empty {})
-                        .unwrap_or_default(),
-                    self.conns
-                        .get(&connection.0)
-                        .filter(|c| {
-                            c.conn
-                                .caller()
-                                .is_some_and(|k| k.lifecycle && self.may_receive(k))
-                        })
-                        .into_iter()
-                        .collect(),
-                ),
-                Event::MessageState { params, .. } => (
-                    envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
-                    self.audience(event),
-                ),
-                Event::InboxAvailable { swarm, .. } => (
-                    envelope::encode_event(
-                        EventName::InboxAvailable,
-                        &InboxAvailableParams {
-                            swarm_id: Str(*swarm),
-                        },
-                    )
-                    .unwrap_or_default(),
-                    self.audience(event),
-                ),
+            let targets: Vec<&ConnState> = match event {
+                Event::LifecycleAvailable { connection } => self
+                    .conns
+                    .get(&connection.0)
+                    .filter(|c| {
+                        c.conn
+                            .caller()
+                            .is_some_and(|k| k.lifecycle && self.may_receive(k))
+                    })
+                    .into_iter()
+                    .collect(),
+                Event::DeliveryAvailable { .. }
+                | Event::MessageState { .. }
+                | Event::InboxAvailable { .. } => self.audience(event),
             };
+            let payload = event.frame().unwrap_or_default();
             self.send_event(event, &payload, &targets, budget);
         }
     }
 
     fn send_event(&self, event: &Event, payload: &[u8], targets: &[&ConnState], budget: usize) {
-        let kind = match event {
-            Event::DeliveryAvailable { .. } => "delivery.available",
-            Event::LifecycleAvailable { .. } => "lifecycle.available",
-            Event::MessageState { .. } => "message.state",
-            Event::InboxAvailable { .. } => "inbox.available",
-        };
+        let kind = event.name().as_str();
         if payload.is_empty() {
             self.log
                 .warn(&format!("event {kind} could not be encoded; dropped"));

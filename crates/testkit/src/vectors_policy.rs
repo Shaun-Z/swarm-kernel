@@ -224,7 +224,7 @@ fn delegation_cases(v: &Vector) -> R {
 }
 
 /// Cases `{name, fixture, steps, expected}`: each case is one step vector, run with
-/// the 0.3 step runner like the other 0.4 policy step vectors.
+/// the step runner like the other 0.4 policy step vectors.
 fn step_cases<S: FixtureStore>(v: &Vector) -> R {
     let cases = field(&v.input, "cases")?
         .as_array()

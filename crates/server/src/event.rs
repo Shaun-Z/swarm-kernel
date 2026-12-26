@@ -3,7 +3,10 @@
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
-use swarm_kernel_proto::wire::MessageStateParams;
+use swarm_kernel_proto::envelope::{self, EventName};
+use swarm_kernel_proto::inbox::InboxAvailableParams;
+use swarm_kernel_proto::text::Str;
+use swarm_kernel_proto::wire::{Empty, MessageStateParams};
 
 /// An event for connections (SPEC §9). The router decides the connections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +30,33 @@ pub enum Event {
     /// To the live session connections of `member` in `swarm`: `message.inbox` may have
     /// more (SPEC §15.9).
     InboxAvailable { swarm: SwarmId, member: MemberId },
+}
+
+impl Event {
+    pub fn name(&self) -> EventName {
+        match self {
+            Event::DeliveryAvailable { .. } => EventName::DeliveryAvailable,
+            Event::LifecycleAvailable { .. } => EventName::LifecycleAvailable,
+            Event::MessageState { .. } => EventName::MessageState,
+            Event::InboxAvailable { .. } => EventName::InboxAvailable,
+        }
+    }
+
+    /// The payload of its frame, the same for every connection that gets it.
+    pub fn frame(&self) -> Result<Vec<u8>, KernelError> {
+        match self {
+            Event::DeliveryAvailable { .. } | Event::LifecycleAvailable { .. } => {
+                envelope::encode_event(self.name(), &Empty {})
+            }
+            Event::MessageState { params, .. } => envelope::encode_event(self.name(), params),
+            Event::InboxAvailable { swarm, .. } => envelope::encode_event(
+                self.name(),
+                &InboxAvailableParams {
+                    swarm_id: Str(*swarm),
+                },
+            ),
+        }
+    }
 }
 
 /// The outcome of one request: the `result` object or the error, plus events that

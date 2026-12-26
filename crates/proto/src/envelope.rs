@@ -276,15 +276,15 @@ impl EventName {
         }
     }
 
+    pub const ALL: [EventName; 4] = [
+        EventName::DeliveryAvailable,
+        EventName::MessageState,
+        EventName::LifecycleAvailable,
+        EventName::InboxAvailable,
+    ];
+
     pub fn parse(text: &str) -> Option<Self> {
-        [
-            EventName::DeliveryAvailable,
-            EventName::MessageState,
-            EventName::LifecycleAvailable,
-            EventName::InboxAvailable,
-        ]
-        .into_iter()
-        .find(|e| e.as_str() == text)
+        Self::ALL.into_iter().find(|e| e.as_str() == text)
     }
 }
 

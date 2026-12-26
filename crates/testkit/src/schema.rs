@@ -123,18 +123,6 @@ impl Registry {
         out
     }
 
-    /// What is wrong with `value` as an error object.
-    pub fn error_faults(&self, value: &Value) -> Vec<String> {
-        let mut out = Vec::new();
-        match self.docs.iter().find(|(id, _)| id.ends_with(":error")) {
-            None => out.push("no schema of the error".to_owned()),
-            Some((doc, schema)) => {
-                self.check(At { doc, echo: true }, schema, value, "", &mut out);
-            }
-        }
-        out
-    }
-
     /// What a `$ref` in `doc` leads to, with its document.
     pub fn resolve<'a>(&'a self, doc: &'a str, to: &str) -> Option<(&'a str, &'a Value)> {
         let (id, pointer) = to.split_once('#').unwrap_or((to, ""));
@@ -478,11 +466,13 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
     };
     let mut out = Vec::new();
     for event in events {
-        if let Event::MessageState { params, .. } = event {
-            let params = serde_json::to_value(params).unwrap_or_default();
-            let faults = r.faults("message.state.params", &params, caller.extension);
-            out.extend(faults.into_iter().map(|f| format!("message.state{f}")));
-        }
+        let name = event.name().as_str();
+        let frame = event.frame().unwrap_or_default();
+        let frame: Value = serde_json::from_slice(&frame).unwrap_or_default();
+        let mut faults = r.faults("event", &frame, caller.extension);
+        let params = frame.get("params").unwrap_or(&Value::Null);
+        faults.extend(r.faults(&format!("{name}.params"), params, caller.extension));
+        out.extend(faults.into_iter().map(|f| format!("{name}{f}")));
     }
     let (Ok(request), Ok(answer)) = (
         serde_json::from_slice::<Value>(payload),
@@ -494,11 +484,15 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if let Some(error) = answer.get("error") {
-        let faults = r.error_faults(error);
-        out.extend(faults.into_iter().map(|f| format!("{method} error{f}")));
-    }
+    let (whole, said) = match answer.get("error") {
+        Some(_) => ("response_error", "error"),
+        None => ("response_ok", "answer"),
+    };
+    let faults = r.faults(whole, &answer, caller.extension);
+    out.extend(faults.into_iter().map(|f| format!("{method} {said} {f}")));
     if let Some(result) = answer.get("result") {
+        let faults = r.faults("request", &request, caller.extension);
+        out.extend(faults.into_iter().map(|f| format!("{method} request{f}")));
         let params = request.get("params").unwrap_or(&Value::Null);
         for (kind, value) in [("params", params), ("result", result)] {
             let own = format!("{method}.{kind}_{}", caller.role().as_str());
