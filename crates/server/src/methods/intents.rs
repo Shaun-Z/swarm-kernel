@@ -1316,9 +1316,8 @@ impl<S: Store> Service<S> {
 
     /// The launch that `member` was last bound with (SPEC §14.8 `member.reset`).
     /// `generation` is `None` for a policy member. One that the policy adopted has it under its
-    /// live generation or under 0, whichever was bound last: a bind removes the other. A ledger
-    /// from an older kernel can hold both when nothing says which is right, and then there is
-    /// none.
+    /// live generation or under 0, whichever was bound last: a bind removes the other. Of two
+    /// nothing says which is right, so then there is none.
     fn launch_of(
         &self,
         swarm: &SwarmId,

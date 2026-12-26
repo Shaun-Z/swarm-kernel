@@ -76,7 +76,7 @@
 //!   harness Swarm's stored policy with the next revision and the plugin definition
 //!   digest `sha256:ee…ee`.
 //! - `{name, forget_message_numbers: true}`: the open switch of the harness Swarm and
-//!   its hand-back records are rewritten as a kernel before P3-36 stored them: no
+//!   its hand-back records are damaged: no
 //!   `last_native_seq` in the begin params, no `last_origin_seq` in the headers, each
 //!   record's digest recomputed over what is left.
 //! - `{name, offline_downgrade: {operator, params}, fail_point?}`: `swarm-kernel

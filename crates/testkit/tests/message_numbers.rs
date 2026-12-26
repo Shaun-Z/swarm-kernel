@@ -227,8 +227,8 @@ mod tests {
         }
     }
 
-    /// A switch an earlier kernel began has no number: its commit is refused and leaves
-    /// it open, an abort closes it, and a new begin with the number works.
+    /// The number of an open switch is lost: its commit is refused and nothing goes on in the
+    /// Swarm.
     #[test]
     fn a_transition_without_the_number_cannot_commit() {
         run(
@@ -237,29 +237,21 @@ mod tests {
                 {"name": "old", "forget_message_numbers": true},
                 commit("refused", "op-c", "b", true),
                 step("get", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
-                step("abort", "paseo.swarm.mode.abort", json!({"operation_id": "op-x",
-                    "reason": "begun by an earlier kernel",
-                    "use_results": {"transition_id": "b.transition_id"}})),
-                begin("b2", to_kernel("op-b2", 41, FIRST)),
-                commit("c", "op-c2", "b2", true),
-                attach(1),
-                send("m", "c")
+                commit("again", "op-c2", "b", true)
             ]),
             json!({
                 "step_expectations": [
-                    {"name": "refused", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "get", "result_fields": {"record.transition.phase": "fencing_in"}},
-                    {"name": "abort", "result_fields": {"mode_revision": 0}},
-                    numbered("m", 42)
+                    {"name": "refused", "error_code": "corrupt_store"},
+                    {"name": "get", "error_code": "corrupt_store"},
+                    {"name": "again", "error_code": "corrupt_store"}
                 ],
-                "audit_counts": {"swarm.mode.commit": 1}
+                "audit_counts": {"swarm.mode.commit": 0}
             }),
         );
     }
 
-    /// A hand-back record of an earlier kernel has no number: its header is refused, not
-    /// read as 0, it cannot be consumed, and its other parts stay readable. The next
-    /// switch does not need it.
+    /// A hand-back record whose number is lost is damaged: it is not read as 0, and it cannot
+    /// be consumed.
     #[test]
     fn a_hand_back_without_the_number_is_refused() {
         let get = |name: &str, part: &str| {
@@ -278,34 +270,25 @@ mod tests {
                 commit("o2", "op-o2", "o", false),
                 {"name": "old", "forget_message_numbers": true},
                 get("header", "header"),
-                get("policy", "policy"),
-                get("lineage", "lineage"),
                 step("mode", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
                 step("consume", "paseo.swarm.handback.consume", json!({"swarm_id": SWARM,
                     "consumer_operation_id": "op-plugin",
-                    "use_results": {"handback_id": "mode.last_handback.handback_id",
-                        "handback_digest": "mode.last_handback.handback_digest"}})),
+                    "use_results": {"handback_id": "o2.handback_id",
+                        "handback_digest": "o2.handback_digest"}})),
                 {"name": "show", "receipt_show": {"params": {
                     "use_results": {"handback_id": "o2.handback_id"}}}},
                 {"name": "consume_cli", "receipt_consume": {"params": {"swarm_id": SWARM,
                     "operation_id": "op-o", "consumer_operation_id": "op-cli",
-                    "use_results": {"handback_id": "mode.last_handback.handback_id",
-                        "handback_digest": "mode.last_handback.handback_digest"}}}},
-                begin("b3", to_kernel("op-b3", 45, [2, 2, 1, 2])),
-                commit("c3", "op-c3", "b3", true),
-                attach(3),
-                send("m", "c3")
+                    "use_results": {"handback_id": "o2.handback_id",
+                        "handback_digest": "o2.handback_digest"}}}}
             ]),
             json!({
                 "step_expectations": [
-                    {"name": "header", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "policy", "result_has": ["policy"]},
-                    {"name": "lineage", "result_has": ["lineage"]},
-                    {"name": "mode", "result_has": ["last_handback"]},
-                    {"name": "consume", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "show", "error_code": "conflict"},
-                    {"name": "consume_cli", "error_code": "conflict"},
-                    numbered("m", 46)
+                    {"name": "header", "error_code": "corrupt_store"},
+                    {"name": "mode", "error_code": "corrupt_store"},
+                    {"name": "consume", "error_code": "corrupt_store"},
+                    {"name": "show", "error_code": "corrupt_store"},
+                    {"name": "consume_cli", "error_code": "corrupt_store"}
                 ],
                 "audit_counts": {"swarm.handback.consumed": 0}
             }),

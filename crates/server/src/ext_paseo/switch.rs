@@ -679,13 +679,8 @@ impl<S: Store> Service<S> {
             "transition",
             serde_json::from_slice(&detail.begin_params),
         )?;
-        if begin.last_native_seq.is_none() {
-            // Begun by a kernel that did not ask for the host's number: continuing at
-            // the kernel's own counter could repeat a native one. An abort still works.
-            return Err(KernelError::Conflict(
-                "this transition began without last_native_seq; abort it and begin again",
-            ));
-        }
+        // One without `last_native_seq` is damaged too: the kernel's own counter could repeat a
+        // number of the host.
         let k = begin
             .kernel_fields()
             .ok_or_else(|| self.damaged(&swarm, "transition"))?;

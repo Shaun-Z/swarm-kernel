@@ -885,8 +885,7 @@ impl SwitchStore for SqliteStore {
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
         self.read_for(swarm, "transition", |c| {
             // `mode_revision` is the one at begin, which every commit raises: it orders
-            // the switches whatever the wall clock did. NULL (a row from before schema
-            // V9) sorts below every number.
+            // the switches whatever the wall clock did.
             c.query_row(
                 &format!(
                     "SELECT {TRANSITION_COLUMNS} FROM paseo_swarm_transitions
@@ -1212,8 +1211,7 @@ impl SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))
     }
 
-    /// Replaces the stored begin params of a switch (test-only: a transition begun by
-    /// an earlier kernel).
+    /// Replaces the stored begin params of a switch (test-only).
     pub fn set_begin_params(&mut self, id: &TransitionId, params: &[u8]) -> Result<(), StoreError> {
         self.conn
             .execute(
@@ -1224,8 +1222,7 @@ impl SqliteStore {
             .map(drop)
     }
 
-    /// Replaces the stored header of a hand-back record and its digest (test-only: a
-    /// record written by an earlier kernel).
+    /// Replaces the stored header of a hand-back record and its digest (test-only).
     pub fn set_handback_header(
         &mut self,
         id: &HandbackId,

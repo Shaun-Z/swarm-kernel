@@ -785,9 +785,8 @@ impl<S: Store> Service<S> {
             .map(|s| s.session_id)
             .collect();
         // A dispatching delivery holds the session its lease was issued for, never a
-        // replacement (Lead #224 B1). A lease recorded before the kernel kept that
-        // session (schema 14 and earlier) holds no session at all: it is never guessed
-        // onto the recipient's current one, also not one in the same domain (SPEC
+        // replacement (Lead #224 B1). A lease that names no session holds none: it is never
+        // guessed onto the recipient's current one, also not one in the same domain (SPEC
         // §15.9, Lead #275 D2).
         for d in pending
             .iter()

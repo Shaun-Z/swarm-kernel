@@ -876,7 +876,7 @@ fn commit_lines<S: Store>(
             "{}\n      had this name before and keeps its history; open mail: {mail}",
             seat.line()
         );
-        // An earlier kernel ended no session when a `native` Swarm lost a member.
+        // An open session under the name would go on as that of the member.
         if let Some(kept) = kept_session(store, &swarm, id)? {
             text = format!("{text}\n{kept}");
         }

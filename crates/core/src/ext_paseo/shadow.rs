@@ -308,8 +308,7 @@ pub trait ShadowStore {
         run_id: &str,
     ) -> Result<Vec<AliasRow>, StoreError>;
     /// The capture point of the spawn that left `proposal_ref` pending in the
-    /// window; `None` if there is none or its capture point is unknown (a row from
-    /// before schema v4).
+    /// window; `None` if there is none.
     fn shadow_proposal(
         &self,
         window: &WindowId,

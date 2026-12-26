@@ -141,38 +141,10 @@ pub(super) fn count_of(items: &[Vec<u8>]) -> Result<u64, KernelError> {
     u64::try_from(items.len()).map_err(|_| KernelError::Internal)
 }
 
-const NUMBER: &str = "last_origin_seq";
-
-fn header_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, Unreadable> {
+/// A stored hand-back header. One without `last_origin_seq` is damaged and never read as 0: a
+/// host that took 0 for it would assign numbers that the kernel already used (SPEC §14.10).
+pub(super) fn stored_header(bytes: &[u8]) -> Result<HandbackHeaderWire, Unreadable> {
     serde_json::from_slice(bytes).map_err(unreadable)
-}
-
-fn header_from(
-    object: serde_json::Map<String, serde_json::Value>,
-) -> Result<HandbackHeaderWire, Unreadable> {
-    serde_json::from_value(object.into()).map_err(unreadable)
-}
-
-/// A stored hand-back header. A record an earlier kernel wrote has no
-/// `last_origin_seq` and is `None`: it is refused ([`complete`]), never read as 0,
-/// because a host that took 0 for it would assign numbers the kernel already used (SPEC
-/// §14.10).
-pub(super) fn stored_header(bytes: &[u8]) -> Result<Option<HandbackHeaderWire>, Unreadable> {
-    let object = header_object(bytes)?;
-    if !object.contains_key(NUMBER) {
-        return Ok(None);
-    }
-    header_from(object).map(Some)
-}
-
-/// The header of a record that can be read and consumed.
-pub(super) fn complete(
-    header: Option<HandbackHeaderWire>,
-) -> Result<HandbackHeaderWire, KernelError> {
-    header.ok_or(KernelError::Conflict(
-        "an earlier kernel wrote this hand-back record without last_origin_seq; \
-         it cannot be read or consumed",
-    ))
 }
 
 /// What a stored header says of its record.
@@ -201,13 +173,9 @@ impl Place {
     }
 }
 
-/// Where a stored header belongs, and its revisions, checked like [`stored_header`] but
-/// also for a record without `last_origin_seq`, which `paseo.swarm.mode.get` still has to name.
+/// Where a stored header belongs, and its revisions.
 pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), Unreadable> {
-    let mut object = header_object(bytes)?;
-    // Only for the check: the header and this value are dropped here.
-    object.entry(NUMBER).or_insert_with(|| 0.into());
-    let h = header_from(object)?;
+    let h = stored_header(bytes)?;
     Ok((Place::named_by(&h), h.revisions))
 }
 
@@ -1074,7 +1042,7 @@ impl<S: Store> Service<S> {
         let result = match p.part {
             HandbackPart::Header => {
                 let header = stored_header(&self.handback_single(&id, StorePart::Header)?);
-                let mut header = complete(self.decoded(&swarm, "handback item", header)?)?;
+                let mut header = self.decoded(&swarm, "handback item", header)?;
                 header.handback_digest = Some(handback_digest.clone());
                 header.consumed = meta
                     .consumed
@@ -1305,7 +1273,7 @@ impl<S: Store> Service<S> {
                 }
                 let header =
                     stored_header(&self.handback_single(&h.handback_id, StorePart::Header)?);
-                complete(self.decoded(&h.swarm, "handback item", header)?)?;
+                self.decoded(&h.swarm, "handback item", header)?;
                 let consumption = HandbackConsumption {
                     at: self.now(),
                     consumer_operation_id: consumer.to_owned(),

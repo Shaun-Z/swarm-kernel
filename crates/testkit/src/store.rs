@@ -457,15 +457,14 @@ impl MemoryStore {
         self.t.transitions.push((swarm, t));
     }
 
-    /// Replaces the stored begin params of a switch (a transition of an earlier kernel).
+    /// Replaces the stored begin params of a switch.
     pub fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) {
         if let Some(d) = self.t.switch_details.get_mut(id) {
             d.begin_params = params;
         }
     }
 
-    /// Replaces the stored header of a hand-back record and its digest (a record of an
-    /// earlier kernel).
+    /// Replaces the stored header of a hand-back record and its digest.
     pub fn set_handback_header(&mut self, id: &HandbackId, header: Vec<u8>, digest: &str) {
         if let Some(h) = self.t.handbacks.get_mut(id) {
             h.header = header;

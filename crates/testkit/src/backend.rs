@@ -82,10 +82,9 @@ pub trait FixtureStore: Store + Sized {
     ) -> Result<(), String>;
     /// Records a closed switch (`last_transition` fixtures).
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String>;
-    /// Replaces the stored begin params of a switch (a transition of an earlier kernel).
+    /// Replaces the stored begin params of a switch.
     fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) -> Result<(), String>;
-    /// Replaces the stored header and digest of a hand-back record (a record of an
-    /// earlier kernel).
+    /// Replaces the stored header and digest of a hand-back record.
     fn set_handback_header(
         &mut self,
         id: &HandbackId,
@@ -383,10 +382,10 @@ pub fn temp_store_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Writes an empty ledger of the newest schema into `dir`. The migrations take most of the time
-/// of a small test, so they run once per process, and every test gets a copy of the file. They
-/// write no ID, time or other value that belongs to one ledger; `durability.rs` compares a copy
-/// with a ledger that was upgraded itself.
+/// Writes an empty ledger of the newest schema into `dir`. Making the tables takes most of the
+/// time of a small test, so that runs once per process, and every test gets a copy of the file.
+/// The file has no ID, time or other value that belongs to one ledger; `durability.rs` compares
+/// a copy with a ledger that was made on its own.
 fn copy_empty_ledger(dir: &Path) -> Result<(), String> {
     static EMPTY: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     let empty = EMPTY.get_or_init(|| {

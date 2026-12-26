@@ -33,8 +33,8 @@ use swarm_kernel_proto::text::{Digest, Str};
 use swarm_kernel_proto::wire::PolicyWire;
 
 use super::downgrade::{
-    KERNEL_VERSION, OPEN_DELIVERY, Place, Settled, before_after, canon, complete, count_of,
-    refused, stored_header, stored_place, uint,
+    KERNEL_VERSION, OPEN_DELIVERY, Place, Settled, before_after, canon, count_of, refused,
+    stored_header, stored_place, uint,
 };
 use crate::damage::{Unreadable, unreadable};
 use crate::methods::control::policy_view;
@@ -566,13 +566,12 @@ impl<S: Store> Service<S> {
         id: &HandbackId,
     ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
         let header = self.header_bytes(id)?.ok_or_else(not_found)?;
-        let header = complete(self.header_decoded(None, stored_header(&header))?)?;
+        let header = self.header_decoded(None, stored_header(&header))?;
         let meta = self.meta_of(id, &Place::named_by(&header))?;
         Ok((header, meta))
     }
 
-    /// The revisions and the metadata of record `id` of `swarm`, also of one an earlier
-    /// kernel wrote without `last_origin_seq`; `None` without a header.
+    /// The revisions and the metadata of record `id` of `swarm`; `None` without a header.
     pub(crate) fn handback_place(
         &self,
         swarm: &SwarmId,
@@ -667,7 +666,7 @@ impl<S: Store> Service<S> {
         // The header as `paseo.swarm.handback.get` serves it: with its digest and
         // consumption state, which the stored canonical form leaves out.
         let item = "handback item";
-        let mut header = complete(self.decoded(swarm, item, stored_header(&header))?)?;
+        let mut header = self.decoded(swarm, item, stored_header(&header))?;
         header.handback_digest = Some(digest.clone());
         header.consumed = consumed.clone();
         Ok(HandbackRecordOutput {

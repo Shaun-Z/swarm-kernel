@@ -306,8 +306,7 @@ pub struct SwarmModeBeginParams {
     )]
     pub drivers: Option<Vec<Str<DriverId>>>,
     /// The highest number the host assigned to a message of this Swarm on its native
-    /// path, 0 for none (SPEC §14.9 message numbers). Absent in transitions an earlier
-    /// kernel began; a commit refuses those.
+    /// path, 0 for none (SPEC §14.9 message numbers).
     #[serde(
         default,
         deserialize_with = "present",

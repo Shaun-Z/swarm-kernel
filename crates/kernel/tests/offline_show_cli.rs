@@ -469,17 +469,12 @@ mod tests {
         );
         assert_eq!(home.receipt(&id).json(), consumed);
 
-        // A record that an earlier kernel wrote: the Swarm can still be shown.
+        // The number in a record is lost.
         let (mut h, _, id) = downgraded();
         forget_message_number(h.service.store_mut(), &id.parse().unwrap());
         let home = Home::crashed(&h);
-        let refused = home.receipt(&id);
-        let text = refused.refused("conflict");
-        assert!(text.contains("without last_origin_seq"), "{text}");
-        assert_eq!(
-            home.show().json()["mode"]["last_handback"]["handback_id"],
-            json!(id)
-        );
+        home.receipt(&id).refused("corrupt_store");
+        home.show().refused("corrupt_store");
     }
 
     /// With two records in the ledger each ID gives its own, and `swarm show` names the
