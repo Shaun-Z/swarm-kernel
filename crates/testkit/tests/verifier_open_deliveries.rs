@@ -12,9 +12,10 @@ mod tests {
     use serde_json::{Value, json};
     use std::fmt::Write as _;
     use swarm_kernel_core::delivery::DeliveryState;
-    use swarm_kernel_core::ids::{MessageId, Seq};
+    use swarm_kernel_core::ids::{MessageId, Seq, SwarmId};
     use swarm_kernel_core::traits::{
-        ControlStore, DamageStore, DeliveryRecord, Lookups, MessageStore, OutboxStore, WallMs,
+        ControlStore, DamageStore, DeliveryRecord, LedgerStore, Lookups, MessageStore, OutboxStore,
+        WallMs,
     };
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
@@ -631,5 +632,121 @@ mod tests {
             w.raw().execute_batch(&sql).unwrap();
             assert!(w.h.take().unwrap().restart().is_err(), "{other}");
         }
+    }
+
+    /// Retention deletes no settled delivery that a read of it would refuse, and nothing else
+    /// of its Swarm then. It marks no Swarm for a sound row, and another Swarm goes on.
+    #[test]
+    fn retention_reads_a_delivery_like_everybody_else() {
+        const TABLES: [&str; 3] = ["idempotency", "deliveries", "messages"];
+        let mut w = full_ledger(106);
+        let swarm: SwarmId = SWARM.parse().unwrap();
+        let db = w.raw();
+        let settled = ["handed_off", "consumed", "expired", "failed"];
+        let rows = settled.map(|state| -> i64 {
+            let find = "SELECT rowid FROM deliveries WHERE state = ?1 ORDER BY rowid DESC LIMIT 1";
+            db.query_row(find, [state], |r| r.get(0)).unwrap()
+        });
+        let columns = |table: &str| -> Vec<(String, String)> {
+            let sql = format!("SELECT name, type FROM pragma_table_info('{table}')");
+            let mut stmt = db.prepare(&sql).unwrap();
+            let all = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            all.map(Result::unwrap).collect()
+        };
+        let names = |table: &str| -> String {
+            let all: Vec<String> = columns(table).into_iter().map(|(name, _)| name).collect();
+            all.join(", ")
+        };
+        // Four settled deliveries stay, and one more in the other Swarm.
+        let [a, b, c, d] = rows;
+        db.execute_batch(&format!(
+            "DELETE FROM deliveries WHERE rowid NOT IN ({a}, {b}, {c}, {d});
+             DELETE FROM messages WHERE (swarm, node, seq) NOT IN
+                 (SELECT swarm, node, seq FROM deliveries);
+             DELETE FROM idempotency WHERE delivery_id NOT IN
+                 (SELECT delivery_id FROM deliveries)"
+        ))
+        .unwrap();
+        for table in ["messages", "deliveries"] {
+            let names = names(table);
+            let other = names
+                .replacen("swarm", &format!("'{OTHER}'"), 1)
+                .replace("delivery_id", "'dlv_0123456789ABCDEFGHJKMNPQRS'")
+                .replace("admission_order", "admission_order + 100000");
+            let from = format!(
+                "(SELECT * FROM {table} WHERE seq = (SELECT seq FROM deliveries WHERE rowid = {a}))"
+            );
+            let sql = format!("INSERT INTO {table} ({names}) SELECT {other} FROM {from}");
+            assert_eq!(db.execute(&sql, []), Ok(1), "{sql}");
+        }
+        for table in TABLES {
+            db.execute_batch(&format!(
+                "CREATE TEMP TABLE kept_{table} AS SELECT rowid AS id, * FROM {table}"
+            ))
+            .unwrap();
+        }
+        let count = |table: &str, swarm: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table} WHERE swarm = ?1");
+            db.query_row(&sql, [swarm], |r| r.get(0)).unwrap()
+        };
+        let (mut kept, mut gone) = (0, 0);
+        for (column, kind) in columns("deliveries") {
+            let values: &[&str] = if kind == "TEXT" {
+                &[
+                    "'!'",
+                    "''",
+                    "'EXPIRED'",
+                    "NULL",
+                    "CAST(x'61FF' AS TEXT)",
+                    "lower(delivery_id)",
+                ]
+            } else {
+                &["-1", "0", "1", "7", "9007199254740993", "NULL"]
+            };
+            // Without its message, or without an end, it is not found.
+            if ["swarm", "node", "seq"].contains(&column.as_str()) {
+                continue;
+            }
+            for (value, row) in values.iter().flat_map(|v| rows.map(|r| (v, r))) {
+                let sql = format!("UPDATE deliveries SET {column} = {value} WHERE rowid = {row}");
+                if db.execute(&sql, []).is_ok() {
+                    let what = format!("{sql}: {:?}", count("deliveries", SWARM));
+                    let refused = w
+                        .store()
+                        .deliveries_in(&swarm, &DeliveryState::ALL)
+                        .is_err();
+                    w.store().take_damage();
+                    let late = WallMs(9_000_000_000_000_000);
+                    let store = w.h.as_mut().unwrap().service.store_mut();
+                    let report = store.prune(late, late, 1_000, WallMs(NOW)).unwrap();
+                    let marked = !w.store().take_damage().is_empty();
+                    assert_eq!(count("deliveries", OTHER), 0, "{what}");
+                    if refused {
+                        // It stays, also when its end is too far away to be reached.
+                        let there = "SELECT count(*) FROM deliveries AS d JOIN messages AS m
+                            USING (swarm, node, seq) WHERE d.rowid = ?1";
+                        assert_eq!(db.query_row(there, [row], |r| r.get(0)), Ok(1), "{what}");
+                        assert!(marked || column == "terminal_at", "{what}");
+                    }
+                    if marked {
+                        kept += 1;
+                        assert_eq!(report.messages, 1, "{what}");
+                        assert_eq!(TABLES.map(|t| count(t, SWARM)), [4; 3], "{what}");
+                        assert!(refused || column == "state", "{what}: a sound row");
+                    } else {
+                        gone += 1;
+                    }
+                }
+                for table in TABLES {
+                    let names = names(table);
+                    db.execute_batch(&format!(
+                        "DELETE FROM {table};
+                         INSERT INTO {table} (rowid, {names}) SELECT id, {names} FROM kept_{table}"
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+        assert!(kept > 100 && gone > 50, "{kept} {gone}");
     }
 }
