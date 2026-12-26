@@ -2,9 +2,9 @@
   "id": "shadow-observer-principal-and-forbidden-methods",
   "spec_section": "13.1, 13.2",
   "applies_to": "kernel",
-  "description": "SPEC §13.2 — the 0.2 observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, a fifth authenticated connection is busy, and the observer role stays reserved in a 0.1 session. [V1-SEC-03, ATK-002]",
+  "description": "SPEC §13.2 — the observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, and a fifth authenticated connection is busy. [V1-SEC-03, ATK-002]",
   "input": {
-    "notes": "Semantic cases for the future 0.2 shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
+    "notes": "Semantic cases for the future shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
     "fixture": {
       "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
       "now_utc_ms": 1100000,

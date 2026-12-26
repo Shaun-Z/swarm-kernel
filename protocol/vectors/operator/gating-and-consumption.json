@@ -2,7 +2,7 @@
   "id": "operator-gating-and-consumption",
   "spec_section": "12.4",
   "applies_to": "kernel",
-  "description": "SPEC §12.4 — a passphrase operator needs a grant on a never-switched native Swarm; 0.2 gets bare forbidden; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
+  "description": "SPEC §12.4 — a passphrase operator needs a grant on a never-switched native Swarm; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
   "input": {
     "fixture": {
       "clock": {

@@ -164,7 +164,8 @@
     "step_expectations": [
       {
         "name": "report_retryable_refusal_from_reconnected_driver",
-        "error_code": "conflict"
+        "error_code": "conflict",
+        "error_reason": "epoch_advanced"
       },
       {
         "name": "lease_finds_nothing",

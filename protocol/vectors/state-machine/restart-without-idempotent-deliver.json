@@ -1,5 +1,5 @@
 {
-  "id": "state-machine-restart-grace-without-idempotent-deliver",
+  "id": "state-machine-restart-without-idempotent-deliver",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
   "description": "When driver lacks idempotent_deliver, a kernel restart MUST move dispatching -> uncertain (outcome_unknown=true), never queued. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",

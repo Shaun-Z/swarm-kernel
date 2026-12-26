@@ -2,7 +2,7 @@
   "id": "authority-managed-native-refusal",
   "spec_section": "14.2",
   "applies_to": "kernel",
-  "description": "SPEC §14.2 — a managed native Swarm refuses retained Driver work: 0.2 bare forbidden, 0.3 conflict/not_kernel_primary; operator reads work. [ATK-027]",
+  "description": "SPEC §14.2 — a managed native Swarm refuses retained Driver work with conflict/not_kernel_primary; operator reads work. [ATK-027]",
   "input": {
     "fixture": {
       "policy": {
