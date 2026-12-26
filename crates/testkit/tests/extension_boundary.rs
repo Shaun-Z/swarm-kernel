@@ -106,7 +106,7 @@ mod tests {
             "lineage",
             "swarm_id member_id generation parent_member_id provider grants \
              depth state origin_node admitted_at activated_at activated_epoch \
-             terminated_at terminated_reason terminated_by",
+             terminated_at terminated_reason terminated_by counted",
             "",
         ),
         (

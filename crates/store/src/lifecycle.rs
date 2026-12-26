@@ -196,8 +196,8 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
     }
     tx.execute(
         &format!(
-            "INSERT INTO lineage ({LINEAGE_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO lineage ({LINEAGE_COLUMNS}, counted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)
              ON CONFLICT (swarm_id, member_id, generation) DO UPDATE SET
                state = excluded.state, activated_at = excluded.activated_at,
                activated_epoch = excluded.activated_epoch,
@@ -711,6 +711,19 @@ pub(crate) fn commit_in(
             params![h.swarm.to_string(), h.member_id.as_str(), int(h.at.0)?],
         )
         .map_err(|e| sql_err(&e))?;
+        // Both say it, so that neither can be lost alone without a word (SPEC §15.11).
+        let counted = tx
+            .execute(
+                "UPDATE lineage SET counted = 1
+                 WHERE swarm_id = ?1 AND member_id = ?2 AND admitted_at = ?3
+                   AND generation = (SELECT max(generation) FROM lineage
+                     WHERE swarm_id = ?1 AND member_id = ?2)",
+                params![h.swarm.to_string(), h.member_id.as_str(), int(h.at.0)?],
+            )
+            .map_err(|e| sql_err(&e))?;
+        if counted != 1 {
+            return Err(StoreError::Conflict);
+        }
     }
     for u in &w.intents {
         if u.intent.swarm != w.swarm {
@@ -867,8 +880,8 @@ impl SqliteStore {
         {
             let mut insert = tx
                 .prepare(&format!(
-                    "INSERT INTO lineage ({LINEAGE_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                    "INSERT INTO lineage ({LINEAGE_COLUMNS}, counted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)"
                 ))
                 .map_err(|e| sql_err(&e))?;
             for m in members {
@@ -1401,9 +1414,7 @@ impl LifecycleStore for SqliteStore {
                     // (SPEC §15.11).
                     concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
                        WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
-                         AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
-                           WHERE h.swarm_id = m.swarm_id AND h.at = m.admitted_at
-                             AND h.member_id = m.member_id)
+                         AND counted = 0
                          AND NOT EXISTS (SELECT 1 FROM intents AS i
                            WHERE i.swarm_id = m.swarm_id AND i.member_id = m.member_id
                              AND i.generation = m.generation AND i.kind = 'create')
@@ -1427,12 +1438,22 @@ impl LifecycleStore for SqliteStore {
                 }
                 let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
                 if left > 0 {
+                    // The rows that the statement after it removes.
+                    const OLD: &str = concat!("SELECT rowid FROM spawn_history
+                        WHERE at < ?1 AND ", served!("swarm_id", "?3"), " ORDER BY rowid LIMIT ?2");
+                    let old = params![int(history_before.0)?, left, left_out];
+                    tx.execute(
+                        &format!(
+                            "UPDATE lineage SET counted = 0
+                             WHERE (swarm_id, member_id, admitted_at) IN (
+                               SELECT swarm_id, member_id, at FROM spawn_history
+                               WHERE rowid IN ({OLD}))"
+                        ),
+                        old,
+                    )
+                    .map_err(|e| sql_err(&e))?;
                     let n = tx
-                        .execute(
-                            concat!("DELETE FROM spawn_history WHERE rowid IN (SELECT rowid FROM spawn_history
-                               WHERE at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
-                            params![int(history_before.0)?, left, left_out],
-                        )
+                        .execute(&format!("DELETE FROM spawn_history WHERE rowid IN ({OLD})"), old)
                         .map_err(|e| sql_err(&e))?;
                     removed = removed.saturating_add(n);
                 }

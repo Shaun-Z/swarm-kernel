@@ -362,6 +362,7 @@ CREATE TABLE lineage (
     terminated_at INTEGER,
     terminated_reason TEXT,
     terminated_by TEXT,
+    counted INTEGER NOT NULL CHECK (counted IN (0, 1)),
     PRIMARY KEY (swarm_id, member_id, generation)
 ) STRICT;
 CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)

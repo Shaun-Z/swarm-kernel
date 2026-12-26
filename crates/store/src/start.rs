@@ -414,6 +414,7 @@ impl SqliteStore {
         self.members_as_answered(Look::Ledger)?;
         self.members_as_asked(Look::Ledger)?;
         self.spawns_as_admitted(Look::Ledger)?;
+        self.parents_with_rows(Look::Ledger)?;
         self.launches_as_approved(Look::Ledger)?;
         self.creates_as_approved(Look::Ledger)?;
         self.launches_as_bound()?;
@@ -484,6 +485,7 @@ impl SqliteStore {
         self.members_as_answered(look)?;
         self.members_as_asked(look)?;
         self.spawns_as_admitted(look)?;
+        self.parents_with_rows(look)?;
         self.launches_as_approved(look)?;
         self.creates_as_approved(look)?;
         self.credentials_of_sessions(&swarms, look)?;
@@ -1217,32 +1219,90 @@ impl SqliteStore {
         })
     }
 
-    /// Records the Swarms with a spawn that counts for the rate and has no member that was
-    /// admitted at its time: the spawn wrote both, and retention removes the member last.
+    /// Records the Swarms in which the spawns that count for the rate are not the members whose
+    /// admission says that it counts. One transaction writes both and one ends both, so a clock
+    /// has no part in it.
     fn spawns_as_admitted(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Spawn = (String, String, i64);
-        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Spawn> {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        let of = |sql: &str| -> Result<BTreeSet<Spawn>, OpenError> {
+            let mut out = BTreeSet::new();
+            self.each(sql, |row| {
+                // What does not read here was marked by `rows_as_read`.
+                if let (Ok(swarm), Ok(member), Ok(at)) = (row.get(0), row.get(1), row.get(2)) {
+                    out.insert((swarm, member, at));
+                }
+                Ok(())
+            })?;
+            Ok(out)
         };
-        let mut spawns: BTreeSet<Spawn> = BTreeSet::new();
-        let sql = format!(
+        let spawns = of(&format!(
             "SELECT swarm_id, member_id, at FROM spawn_history NOT INDEXED WHERE {}",
             look.of("spawn_history")
-        );
-        self.each(&sql, |row| {
-            spawns.extend(of(row).ok());
-            Ok(())
-        })?;
-        let sql = "SELECT swarm_id, member_id, admitted_at FROM lineage NOT INDEXED";
-        self.each(sql, |row| {
-            if let Ok(member) = of(row) {
-                spawns.remove(&member);
-            }
-            Ok(())
-        })?;
-        for (swarm, ..) in spawns {
+        ))?;
+        let counted = of(&format!(
+            "SELECT swarm_id, member_id, admitted_at FROM lineage NOT INDEXED
+             WHERE counted <> 0 AND {}",
+            look.of("lineage")
+        ))?;
+        for (swarm, ..) in spawns.symmetric_difference(&counted) {
             let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
             self.damaged(Some(swarm), "spawn history or lineage");
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with the authority `kernel` in which the row of a generated member is
+    /// gone while a live member is below it. The end of a member above it would not reach
+    /// those below. Retention keeps the row as long as there is a live child. A member that
+    /// nobody asked for was brought by a policy only, and needs no row.
+    fn parents_with_rows(&self, look: Look<'_>) -> Result<(), OpenError> {
+        type Name = (String, String);
+        let of = |sql: &str| -> Result<BTreeSet<Name>, OpenError> {
+            let mut out = BTreeSet::new();
+            self.each(sql, |row| {
+                if let (Ok(swarm), Ok(member)) = (row.get(0), row.get(1)) {
+                    out.insert((swarm, member));
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        };
+        let mut known = of(&format!(
+            "SELECT t.swarm_id, CASE WHEN m.type = 'object'
+                 THEN json_extract(m.value, '$.member_id') END
+             FROM policies AS t NOT INDEXED,
+                 json_each(CASE WHEN json_valid(CAST(t.policy AS TEXT))
+                     THEN CAST(t.policy AS TEXT) ELSE '{{}}' END, '$.members') AS m
+             WHERE {}",
+            look.of("policies")
+        ))?;
+        known.extend(of(&format!(
+            "SELECT swarm_id, member_id FROM lineage NOT INDEXED WHERE {}",
+            look.of("lineage")
+        ))?);
+        known.extend(of(&format!(
+            "SELECT swarm_id, member_id FROM used_members NOT INDEXED
+             WHERE asked_by = '[]' AND {}",
+            look.of("used_members")
+        ))?);
+        let named = of(&format!(
+            "SELECT swarm_id, parent_member_id FROM lineage NOT INDEXED WHERE {}",
+            look.of("lineage") + " AND " + &unsettled("lineage")
+        ))?;
+        let mut kernel: BTreeSet<String> = BTreeSet::new();
+        let sql = format!(
+            "SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE authority = '{}'",
+            Authority::Kernel.as_str()
+        );
+        self.each(&sql, |row| {
+            kernel.extend(row.get::<_, String>(0).ok());
+            Ok(())
+        })?;
+        for (swarm, _) in named.difference(&known) {
+            if kernel.contains(swarm) {
+                let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "lineage member");
+            }
         }
         Ok(())
     }
@@ -2431,7 +2491,7 @@ mod tests {
         format!(
             "INSERT INTO used_members VALUES ('{S}', '{name}', NULL, NULL);
              INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p',
-                 CAST('null' AS BLOB), 1, '{state}', '{NODE}', 1, 1, 1, {over});"
+                 CAST('null' AS BLOB), 1, '{state}', '{NODE}', 1, 1, 1, {over}, 0);"
         )
     }
 
@@ -2475,7 +2535,10 @@ mod tests {
             for broken in ["", "no name"] {
                 let fill = one_swarm()
                     + &generated("kid", "lead", "terminated")
-                    + &format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);");
+                    + &format!(
+                        "UPDATE lineage SET counted = 1;
+                         INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);"
+                    );
                 let dir = ledger_at(&format!("spawn-{n}-{}", broken.len()), &fill);
                 change(&dir, &format!("UPDATE {table} SET member_id = '{broken}'"));
                 let s = serve(&dir).unwrap();

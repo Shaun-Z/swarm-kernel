@@ -8,6 +8,7 @@ mod tests {
     use swarm_kernel_core::asked::AskedBy;
     use swarm_kernel_core::credential::{Leaked, SpawnedMember};
     use swarm_kernel_core::ids::{MemberId, SwarmId};
+    use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{
@@ -1128,30 +1129,34 @@ mod tests {
         std::fs::remove_dir_all(copy).expect("remove");
     }
 
-    /// A kernel before schema 22 could remove the row of an ended parent while its child was
-    /// alive. No start serves that Swarm. The repair that SPEC §15.11 names lets the child end.
+    /// The row of a parent is gone, by damage. An end of whoever is above it would not reach the
+    /// child, so no start serves that Swarm, whether or not a session still names the parent.
+    /// The repair that SPEC §15.11 names lets the child end.
     #[test]
     fn a_ledger_that_lost_the_row_of_a_parent_is_repaired_by_hand() {
-        let mut w = World::<SqliteStore>::imported(false);
-        damage(&w, "DELETE FROM lineage WHERE member_id = 'up'", 2);
-        damage(&w, "DELETE FROM spawn_history WHERE member_id = 'up'", 1);
-        // As if the kernel had never seen a session of it, or the start would know the parent.
-        damage(&w, "DELETE FROM sessions WHERE member = 'up'", 1);
-        let served = |w: &World<SqliteStore>| w.h.service.is_served(&swarm());
-        w.h = w.h.restart().expect("restart");
-        assert!(!served(&w));
-        let notes = w.h.service.take_notes();
-        assert!(notes[0].contains(" lineage row is damaged"), "{notes:?}");
-        let sql = "UPDATE lineage SET parent_member_id = 'lead'
-            WHERE member_id = 'down' AND state <> 'terminated'";
-        damage(&w, sql, 1);
-        w = w.restarted();
-        assert!(served(&w));
-        w.remove("down");
-        for m in BELOW {
-            assert_eq!(w.lineage(m), LineageState::Terminated);
+        for session in [true, false] {
+            let w = World::<SqliteStore>::imported(false);
+            damage(&w, "DELETE FROM lineage WHERE member_id = 'up'", 2);
+            damage(&w, "DELETE FROM spawn_history WHERE member_id = 'up'", 1);
+            if !session {
+                damage(&w, "DELETE FROM sessions WHERE member = 'up'", 1);
+            }
+            let (mut w, notes) = unserved(w);
+            assert!(
+                notes[0].contains(" lineage member row is damaged"),
+                "{notes:?}"
+            );
+            let sql = "UPDATE lineage SET parent_member_id = 'lead'
+                WHERE member_id = 'down' AND state <> 'terminated'";
+            damage(&w, sql, 1);
+            w = w.restarted();
+            assert!(served(&w));
+            w.remove("down");
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Terminated);
+            }
+            assert!(served(&w.restarted()));
         }
-        assert!(served(&w.restarted()));
     }
 
     fn served(w: &World<SqliteStore>) -> bool {
@@ -1164,6 +1169,54 @@ mod tests {
         assert!(!served(&w));
         let notes = w.h.service.take_notes();
         (w, notes)
+    }
+
+    /// Under a running kernel nothing looks for a lost row. An end of whoever is above the lost
+    /// parent passes over the child, and the next timer pass ends it.
+    #[test]
+    fn a_child_whose_parent_row_is_lost_ends_with_the_next_pass() {
+        let mut w = World::<SqliteStore>::imported(true);
+        damage(&w, "DELETE FROM lineage WHERE member_id = 'down'", 2);
+        w.remove("up");
+        assert_ne!(w.lineage("sub"), LineageState::Terminated);
+        w.h.tick().expect("tick");
+        assert_eq!(w.lineage("sub"), LineageState::Terminated);
+    }
+
+    /// A spawn that counts for the rate is written twice. Neither of the two can be lost alone:
+    /// the member below that limit would get one more.
+    #[test]
+    fn a_start_marks_a_swarm_that_lost_a_counted_spawn() {
+        let all = "DELETE FROM spawn_history";
+        for (sql, rows) in [
+            (all, 2),
+            ("DELETE FROM spawn_history WHERE member_id = 'kid'", 1),
+            ("UPDATE lineage SET counted = 0 WHERE member_id = 'kid'", 1),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            let kid = w.member("a", LEAD, "kid", "b");
+            w.member("b", &kid, "sub", "b");
+            w = w.restarted();
+            assert!(served(&w));
+            damage(&w, sql, rows);
+            let (_, notes) = unserved(w);
+            assert!(
+                notes[0].contains(" spawn history or lineage row is damaged"),
+                "{notes:?}"
+            );
+        }
+        // Retention ends both in one step, also when it does not get to all of them at once.
+        let mut w = World::<SqliteStore>::new();
+        let kid = w.member("a", LEAD, "kid", "b");
+        w.member("b", &kid, "sub", "b");
+        for left in [1, 0] {
+            let store = w.h.service.store_mut();
+            let late = WallMs(NOW + 1);
+            assert_eq!(store.prune_lifecycle(WallMs(0), late, 1), Ok(1));
+            assert_eq!(store.spawns_since(&swarm(), WallMs(0)), Ok(left));
+            w = w.restarted();
+            assert!(served(&w));
+        }
     }
 
     /// The list of a member that a switch brought has at least the drivers of its parent, as
