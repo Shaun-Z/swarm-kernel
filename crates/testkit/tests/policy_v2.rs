@@ -1,9 +1,8 @@
-//! Policy format 2 (SPEC §15.6, §15.7; task H1-1) through the step runner, on both
+//! The policy of 0.4 (SPEC §15.6, §15.7; task H1-1) through the step runner, on both
 //! store backends, without Paseo: pools, an optional display-only Orchestrator,
 //! `swarm.terminate`, `contact_members` and extension capabilities, as
 //! `policy.commit`, `capability.check`, `message.send`, `member.terminate`,
-//! `member.spawn` and `driver.lease` see them. Until the 0.4 wire (H1-7) these run on
-//! the 0.3 wire, which accepts `format: 2` on `kernel` Swarms.
+//! `member.spawn` and `driver.lease` see them.
 
 #[cfg(test)]
 mod tests {
@@ -152,9 +151,9 @@ mod tests {
 
     /// SPEC §15.6: omitted grants imply the core capabilities but not `swarm.spawn`,
     /// `swarm.terminate` or any extension capability; extension capabilities match
-    /// scopes exactly; format 1's names are not part of format 2; `purpose` is opaque.
+    /// scopes exactly; the names of the removed format 1 do not exist; `purpose` is opaque.
     #[test]
-    fn capability_check_follows_the_format_2_presence_rule() {
+    fn capability_check_follows_the_presence_rule() {
         let steps = json!([
             attach(),
             check("bob_shell", BOB, "shell", None),
@@ -208,13 +207,13 @@ mod tests {
         );
     }
 
-    /// SPEC §14.11 "Order and audit" (BUG_REPORT #84): a name outside the policy's
-    /// format is a shape error. It is refused before the budget, spends no token, and
+    /// SPEC §14.11 "Order and audit" (BUG_REPORT #84): a name that does not
+    /// exist is a shape error. It is refused before the budget, spends no token, and
     /// is still `invalid_params` when the budget is exhausted. A refused check reads
     /// no lineage row: the membership is loaded only after a token is taken
     /// (verifier-critical #104 item 7).
     #[test]
-    fn capability_names_outside_the_format_spend_no_budget() {
+    fn unknown_capability_names_spend_no_budget() {
         let mut f = fixture();
         f["config"] = json!({"capability_check_burst": 1, "capability_check_per_minute": 1});
         let steps = json!([
@@ -341,10 +340,10 @@ mod tests {
         );
     }
 
-    /// SPEC §15.10: on a `native` Swarm format 2 needs the `ext.paseo` echo of a 0.4
-    /// session, which the 0.3 wire cannot give; format 1 is unchanged.
+    /// SPEC §15.10, §15.12: a policy on a `native` Swarm needs the `ext.paseo` echo. Format 1
+    /// is refused before anything else, with and without it.
     #[test]
-    fn format_2_on_a_native_swarm_needs_the_echo() {
+    fn a_policy_on_a_native_swarm_needs_the_echo_and_format_1_is_refused() {
         let mut f = fixture();
         f["authority"] =
             json!({SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 0}});
@@ -374,17 +373,13 @@ mod tests {
         plain["principals"]["operator"]["capabilities"] = json!([]);
         for (f, format, expected) in [
             (&f, policy(), json!({"result_fields": {"revision": 1}})),
-            (&f, v1.clone(), json!({"result_fields": {"revision": 1}})),
+            (&f, v1.clone(), json!({"error_code": "invalid_params"})),
             (
                 &plain,
                 policy(),
                 json!({"error_code": "conflict", "error_reason": "not_kernel_authority"}),
             ),
-            (
-                &plain,
-                v1,
-                json!({"error_code": "conflict", "error_reason": "not_kernel_authority"}),
-            ),
+            (&plain, v1, json!({"error_code": "invalid_params"})),
         ] {
             let mut expected = expected;
             expected["name"] = json!("commit");
@@ -395,73 +390,32 @@ mod tests {
         }
     }
 
-    /// A format-1 policy in format 2: `provider` → `pool`, `per_provider` → `pools`,
-    /// `allowed_providers` → `allowed_pools`, `paseo.read` / `swarm.propose` →
-    /// `paseo:read` / `paseo:swarm.propose`. Members whose provider has no cap lose
-    /// their pool when `drop_uncapped`: a member without a pool is uncapped.
-    fn to_format_2(policy: &mut Value, drop_uncapped: bool) {
-        if policy["format"] != json!(1) {
-            return;
-        }
-        policy["format"] = json!(2);
-        let caps = policy["concurrency"]
-            .as_object_mut()
-            .unwrap()
-            .remove("per_provider")
-            .unwrap();
-        for m in policy["members"].as_array_mut().unwrap() {
-            let provider = m.as_object_mut().unwrap().remove("provider").unwrap();
-            let capped = caps.get(provider.as_str().unwrap()).is_some();
-            if capped || !drop_uncapped {
-                m["pool"] = provider;
-            }
-        }
-        policy["concurrency"]["pools"] = caps;
-        for role in policy["roles"].as_array_mut().unwrap() {
-            let grants = role.get_mut("grants").and_then(Value::as_array_mut);
-            for grant in grants.into_iter().flatten() {
-                match grant["capability"].as_str() {
-                    Some("paseo.read") => grant["capability"] = json!("paseo:read"),
-                    Some("swarm.propose") => grant["capability"] = json!("paseo:swarm.propose"),
-                    _ => {}
-                }
-            }
-        }
-        if let Some(spawn) = policy.get_mut("spawn_policy") {
-            let allowed = spawn
-                .as_object_mut()
-                .unwrap()
-                .remove("allowed_providers")
-                .unwrap();
-            spawn["allowed_pools"] = allowed;
-        }
-    }
-
-    fn convert_policies(value: &mut Value, drop_uncapped: bool) {
+    /// Takes the pool of every member whose pool has no cap out of every `policy` in `value`.
+    fn drop_uncapped(value: &mut Value) {
         match value {
             Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
                     if key == "policy" && v.is_object() {
-                        to_format_2(v, drop_uncapped);
+                        let caps = v["concurrency"]["pools"].clone();
+                        for m in v["members"].as_array_mut().unwrap() {
+                            if caps.get(m["pool"].as_str().unwrap()).is_none() {
+                                m.as_object_mut().unwrap().remove("pool");
+                            }
+                        }
                     } else {
-                        convert_policies(v, drop_uncapped);
+                        drop_uncapped(v);
                     }
                 }
             }
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|v| convert_policies(v, drop_uncapped)),
+            Value::Array(items) => items.iter_mut().for_each(drop_uncapped),
             _ => {}
         }
     }
 
-    /// SPEC §15.6: pools follow the §7.1 lease concurrency rule exactly as providers
-    /// did, and a member without a pool is uncapped. Every lease-concurrency vector of
-    /// the 0.3 suite passes with its policy converted to format 2, with and without
-    /// the pools of uncapped members. None of these vectors depends on an
-    /// Orchestrator power (their fixtures send only between configured members).
+    /// SPEC §15.6: a member without a pool is uncapped, as one whose pool has no cap. Every
+    /// lease-concurrency vector passes without the pools that have none, too.
     #[test]
-    fn lease_concurrency_vectors_pass_with_pools() {
+    fn lease_concurrency_vectors_pass_without_uncapped_pools() {
         let ids = [
             "lease-provider-cap-and-occupancy",
             "lease-provider-cap-run-and-hold",
@@ -475,17 +429,10 @@ mod tests {
             let path = vectors_dir().join("driver").join(format!("{file}.json"));
             let text = std::fs::read_to_string(Path::new(&path)).unwrap();
             let vector: Value = serde_json::from_str(&text).unwrap();
-            for drop_uncapped in [false, true] {
-                let mut input = vector["input"].clone();
-                convert_policies(&mut input, drop_uncapped);
-                assert!(!input.to_string().contains("per_provider"), "{file}");
-                run_vector(
-                    vector["id"].as_str().unwrap(),
-                    "driver",
-                    input,
-                    vector["expected"].clone(),
-                );
-            }
+            let mut input = vector["input"].clone();
+            drop_uncapped(&mut input);
+            let id = vector["id"].as_str().unwrap();
+            run_vector(id, "driver", input, vector["expected"].clone());
         }
     }
 }

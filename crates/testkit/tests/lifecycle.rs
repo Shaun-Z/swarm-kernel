@@ -64,7 +64,7 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -72,13 +72,13 @@ mod tests {
                     {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
@@ -352,7 +352,7 @@ mod tests {
     fn an_out_of_policy_spawn_is_refused_with_every_reason_and_stores_nothing() {
         let mut limited = with_lineage(fixture());
         limited["policy"]["spawn_policy"] = json!({"auto_approve": false, "max_generated_members": 2,
-            "max_depth": 1, "allowed_providers": [],
+            "max_depth": 1, "allowed_pools": [],
             "rate": {"window_minutes": 10, "max_spawns": 0}});
         let mut absent = fixture();
         absent["policy"]
@@ -360,7 +360,7 @@ mod tests {
             .unwrap()
             .remove("spawn_policy");
         let mut explicit = fixture();
-        explicit["policy"]["spawn_policy"]["allowed_providers"] = json!([]);
+        explicit["policy"]["spawn_policy"]["allowed_pools"] = json!([]);
         explicit["policy"]["spawn_policy"]["out_of_policy"] = json!("refuse");
         for (f, parent, reasons, revision) in [
             (
@@ -795,7 +795,7 @@ mod tests {
         generated["members"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"member_id": "gen", "role_id": "worker", "provider": "codex", "parent_member_id": "lead"}));
+            .push(json!({"member_id": "gen", "role_id": "worker", "pool": "codex", "parent_member_id": "lead"}));
         // `ak` descends from the configured member `alice`, which the new policy
         // removes; the lineage under `lead` stays.
         f["lineage"]
@@ -1202,7 +1202,7 @@ mod tests {
         let mut next = f["policy"].clone();
         let members = next["members"].as_array_mut().unwrap();
         members.retain(|m| m["member_id"] != "bob");
-        members.push(json!({"member_id": "carol", "role_id": "worker", "provider": "codex"}));
+        members.push(json!({"member_id": "carol", "role_id": "worker", "pool": "codex"}));
         let create = |m: &str| {
             json!({"action": "create", "member_id": m,
             "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": format!("rk-c-{m}")})

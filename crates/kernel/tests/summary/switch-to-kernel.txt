@@ -13,7 +13,6 @@ Approve this kernel request?
   last_native_seq: 41; messages are numbered after it, or after the kernel's own last number when that is higher
   From the commit on the kernel enforces this policy:
   new policy:     sha256:cc5b7781d02742695f55f20cf6b948b546c36e18b41fd10ab672716edb8d9bfd
-  policy format:  2
   members:        2
     "bob" role "plain" pool (none: uncapped) grants: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
     "lead" role "lead" pool "fast" grants: "swarm.spawn" unscoped; "web.search" unscoped; "team.message" unscoped

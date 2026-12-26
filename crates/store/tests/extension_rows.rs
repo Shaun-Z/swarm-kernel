@@ -29,11 +29,11 @@ mod tests {
         let switched = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss",
                     "grants": [{"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "p"}],
-                "concurrency": {"per_provider": {"p": 1}, "expiry_minutes": 30}},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "p"}],
+                "concurrency": {"pools": {"p": 1}, "expiry_minutes": 30}},
             "authority": {SWARM: switched, OTHER: switched,
                 CREATED: {"origin": "created", "authority": "kernel", "native_mode": "off"}},
             "principals": {

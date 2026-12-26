@@ -127,16 +127,16 @@ mod tests {
             let members: Vec<Value> = ["lead", "bob", "carol", "dave"]
                 .iter()
                 .chain(more)
-                .map(|m| json!({"member_id": m, "role_id": "w", "provider": "codex"}))
+                .map(|m| json!({"member_id": m, "role_id": "w", "pool": "codex"}))
                 .collect();
-            json!({"format": 1, "orchestrator_member_id": "lead",
+            json!({"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "w",
                     "grants": [{"capability": "team.message", "scope": "*"},
                         {"capability": "swarm.spawn"}]}],
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 16,
-                    "max_depth": 3, "allowed_providers": ["codex"], "out_of_policy": "propose"},
+                    "max_depth": 3, "allowed_pools": ["codex"], "out_of_policy": "propose"},
                 "members": members,
-                "concurrency": {"per_provider": {"codex": 32}, "expiry_minutes": 30}})
+                "concurrency": {"pools": {"codex": 32}, "expiry_minutes": 30}})
         }
 
         fn op(&mut self) -> String {
@@ -420,7 +420,7 @@ mod tests {
         fn host_commits(&mut self, more: &[(&str, Option<&str>)]) {
             let mut with = Self::policy(&[]);
             for (name, parent) in more {
-                let mut m = json!({"member_id": name, "role_id": "w", "provider": "codex"});
+                let mut m = json!({"member_id": name, "role_id": "w", "pool": "codex"});
                 if let Some(parent) = parent {
                     m["parent_member_id"] = json!(parent);
                 }

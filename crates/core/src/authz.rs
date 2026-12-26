@@ -1,24 +1,13 @@
 //! `authorize()` (ADR 034149 §3, SPEC §15.6, §15.7): default deny.
 //!
-//! The rules depend on the policy format ([`PolicyFormat`]):
-//!
-//! - **Format 2** (SPEC §15.6): harness-neutral. Omitted grants imply every core
-//!   capability except `swarm.spawn` and `swarm.terminate`, and no extension
-//!   capability. `swarm.terminate` along the chain terminates generated members; the
-//!   topology exception reaches the direct parent and `contact_members`. The
-//!   Orchestrator is display-only and no rule reads it.
-//! - **Format 1** (0.3, removed in H1-7): the plugin rules mirrored from
-//!   `shared/swarm-grants.ts` and `server/swarm-spawn.ts`. Omitted grants allow
-//!   everything but `swarm.spawn` and delegate anything; the Orchestrator terminates
-//!   without `swarm.spawn`, is a target of the topology exception, and ends the
-//!   chain of a parentless generated member. Its guide rules are in
-//!   [`crate::ext_paseo`].
+//! The rules are harness-neutral. Omitted grants imply every core capability except
+//! `swarm.spawn` and `swarm.terminate`, and no extension capability. `swarm.terminate`
+//! along the chain terminates generated members; the topology exception reaches the
+//! direct parent and `contact_members`. No rule reads the Orchestrator of a policy.
 //!
 //! The actor chain of a member is the member itself, then each generated parent up to
 //! and including the first configured ancestor. Every member reached through parent
-//! links must be live (currently bound). In format 1 a generated member without a
-//! recorded parent ends its chain with the Orchestrator, which is not checked for
-//! liveness, as in the plugin; format 2 refuses such members.
+//! links must be live (currently bound).
 //!
 //! A session credential's `ceiling` (SPEC §15.7) counts as one more chain link with
 //! explicit grants: [`authorize_with_ceiling`].
@@ -26,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::MemberId;
-use crate::policy::{Grant, MessageScope, PolicyFormat};
+use crate::policy::{Grant, MessageScope};
 
 /// One member as authorization sees it: a committed policy member (its Role's
 /// grants) or, on a `kernel` Swarm, a lineage member (its own stored grants, SPEC
@@ -34,8 +23,7 @@ use crate::policy::{Grant, MessageScope, PolicyFormat};
 #[derive(Clone, Copy, Debug)]
 pub struct Entry<'a> {
     pub id: &'a MemberId,
-    /// The generated member's parent (`None` for configured members and for
-    /// historical generated members without a recorded parent).
+    /// The generated member's parent (`None` for configured members).
     pub parent: Option<&'a MemberId>,
     pub generated: bool,
     /// `None`: omitted grants (the Role's defaults).
@@ -46,11 +34,7 @@ pub struct Entry<'a> {
 /// effective membership of a `kernel` Swarm
 /// ([`crate::lineage::Effective`]).
 pub trait Membership {
-    /// The format of the committed policy, which selects the rule set.
-    fn format(&self) -> PolicyFormat;
-    /// The Orchestrator. Only format 1 rules read it.
-    fn orchestrator(&self) -> Option<&MemberId>;
-    /// Whether `id` is listed in `contact_members` (format 2).
+    /// Whether `id` is listed in `contact_members`.
     fn is_contact(&self, id: &MemberId) -> bool;
     fn entry(&self, id: &MemberId) -> Option<Entry<'_>>;
 }
@@ -154,10 +138,9 @@ pub fn ceiling_delegable(
     ceiling: &[Grant],
 ) -> Decision {
     let check = || {
-        let format = policy.format();
         let sender = policy.entry(member).ok_or(DenyReason::UnknownPrincipal)?;
         let chain = actor_chain(policy, liveness, member)?;
-        let delegable = |entry: &Grant| within_chain(format, &chain, std::slice::from_ref(entry));
+        let delegable = |entry: &Grant| within_chain(&chain, std::slice::from_ref(entry));
         let reached = |to: &MemberId| {
             let alone = Grant::TeamMessage {
                 scope: MessageScope::Members(BTreeSet::from([to.clone()])),
@@ -188,9 +171,8 @@ pub fn effective_grants(
     member: &MemberId,
     ceiling: Option<&[Grant]>,
 ) -> Result<Option<Vec<Grant>>, DenyReason> {
-    let format = policy.format();
     let mut chain = actor_chain(policy, liveness, member)?;
-    push_ceiling(&mut chain, member, ceiling);
+    push_ceiling(&mut chain, ceiling);
     let mut explicit = chain.iter().filter_map(|l| l.grants);
     let Some(first) = explicit.next() else {
         return Ok(None);
@@ -212,7 +194,7 @@ pub fn effective_grants(
         });
     }
     if chain.iter().any(|l| l.grants.is_none()) {
-        held.retain(|kind, _| holds(None, format, kind, None));
+        held.retain(|kind, _| holds(None, kind, None));
     }
     let mut out = Vec::new();
     for (grant, scope) in held.into_values() {
@@ -254,7 +236,6 @@ fn decide(
     action: Action<'_>,
     ceiling: Option<&[Grant]>,
 ) -> Result<(), DenyReason> {
-    let format = policy.format();
     let sender = policy
         .entry(principal)
         .ok_or(DenyReason::UnknownPrincipal)?;
@@ -264,11 +245,10 @@ fn decide(
             require(policy.entry(to).is_some(), DenyReason::UnknownTarget)?;
             let mut chain = actor_chain(policy, liveness, principal)?;
             let ceiling_allows =
-                ceiling.is_none_or(|c| holds(Some(c), format, "team.message", Some(to.as_str())));
+                ceiling.is_none_or(|c| holds(Some(c), "team.message", Some(to.as_str())));
             if !sender.generated {
                 return require(
-                    holds(sender.grants, format, "team.message", Some(to.as_str()))
-                        && ceiling_allows,
+                    holds(sender.grants, "team.message", Some(to.as_str())) && ceiling_allows,
                     DenyReason::NotGranted,
                 );
             }
@@ -276,33 +256,28 @@ fn decide(
             if let Some(explicit) = by_topology(policy, &sender, to) {
                 return require(explicit && ceiling_allows, DenyReason::NotGranted);
             }
-            push_ceiling(&mut chain, principal, ceiling);
+            push_ceiling(&mut chain, ceiling);
             require(
                 chain
                     .iter()
-                    .all(|link| holds(link.grants, format, "team.message", Some(to.as_str()))),
+                    .all(|link| holds(link.grants, "team.message", Some(to.as_str()))),
                 DenyReason::NotGranted,
             )
         }
         Action::MemberSpawn { grants } => {
             let mut chain = actor_chain(policy, liveness, principal)?;
-            push_ceiling(&mut chain, principal, ceiling);
+            push_ceiling(&mut chain, ceiling);
             require(
-                chain
-                    .iter()
-                    .all(|l| holds(l.grants, format, "swarm.spawn", None)),
+                chain.iter().all(|l| holds(l.grants, "swarm.spawn", None)),
                 DenyReason::NotGranted,
             )?;
-            require(
-                within_chain(format, &chain, grants),
-                DenyReason::DelegationExceeds,
-            )
+            require(within_chain(&chain, grants), DenyReason::DelegationExceeds)
         }
         Action::Capability { kind, scope } => {
             let mut chain = actor_chain(policy, liveness, principal)?;
-            push_ceiling(&mut chain, principal, ceiling);
+            push_ceiling(&mut chain, ceiling);
             require(
-                chain.iter().all(|l| holds(l.grants, format, kind, scope)),
+                chain.iter().all(|l| holds(l.grants, kind, scope)),
                 DenyReason::NotGranted,
             )
         }
@@ -313,29 +288,18 @@ fn decide(
             // `policy.commit` (rule 3, SPEC §15.6).
             require(target_member.generated, DenyReason::ConfiguredTarget)?;
             let mut chain = actor_chain(policy, liveness, principal)?;
-            // Format 1, rule 3: the Orchestrator needs no swarm.spawn grant. A ceiling
-            // is never relaxed by it.
-            if format == PolicyFormat::V1
-                && ceiling.is_none()
-                && policy.orchestrator() == Some(principal)
-            {
-                return Ok(());
-            }
-            push_ceiling(&mut chain, principal, ceiling);
-            // Format 2: `swarm.terminate` on every link reaches any generated member.
-            if format == PolicyFormat::V2
-                && chain
-                    .iter()
-                    .all(|l| holds(l.grants, format, "swarm.terminate", None))
+            push_ceiling(&mut chain, ceiling);
+            // `swarm.terminate` on every link reaches any generated member.
+            if chain
+                .iter()
+                .all(|l| holds(l.grants, "swarm.terminate", None))
             {
                 return Ok(());
             }
             // Otherwise the ancestor rule: every link holds swarm.spawn and the actor
             // is an ancestor of the target.
             require(
-                chain
-                    .iter()
-                    .all(|l| holds(l.grants, format, "swarm.spawn", None)),
+                chain.iter().all(|l| holds(l.grants, "swarm.spawn", None)),
                 DenyReason::NotGranted,
             )?;
             require(
@@ -348,19 +312,13 @@ fn decide(
 
 /// The topology exception (rule 4, SPEC §15.6), the one place that knows it: `None` when
 /// `to` is not a target of it, else whether `sender` may use it. The targets of a generated
-/// member are its direct parent, and in format 2 `contact_members` or in format 1 the
-/// Orchestrator. Using it takes a `team.message` grant among the member's own explicit
-/// grants, and a live chain, which the caller checks.
+/// member are its direct parent and `contact_members`. Using it takes a `team.message` grant
+/// among the member's own explicit grants, and a live chain, which the caller checks.
 fn by_topology(policy: &dyn Membership, sender: &Entry<'_>, to: &MemberId) -> Option<bool> {
-    let parent = sender.parent;
     let target = sender.generated
         && to != sender.id
         && policy.entry(to).is_some()
-        && (parent == Some(to)
-            || match policy.format() {
-                PolicyFormat::V2 => policy.is_contact(to),
-                PolicyFormat::V1 => parent.is_some() && policy.orchestrator() == Some(to),
-            });
+        && (sender.parent == Some(to) || policy.is_contact(to));
     target.then(|| {
         sender
             .grants
@@ -368,25 +326,19 @@ fn by_topology(policy: &dyn Membership, sender: &Entry<'_>, to: &MemberId) -> Op
     })
 }
 
-pub(crate) struct ChainLink<'p> {
-    pub(crate) member: &'p MemberId,
-    pub(crate) grants: Option<&'p [Grant]>,
+struct ChainLink<'p> {
+    grants: Option<&'p [Grant]>,
 }
 
-fn push_ceiling<'p>(
-    chain: &mut Vec<ChainLink<'p>>,
-    principal: &'p MemberId,
-    ceiling: Option<&'p [Grant]>,
-) {
+fn push_ceiling<'p>(chain: &mut Vec<ChainLink<'p>>, ceiling: Option<&'p [Grant]>) {
     if let Some(grants) = ceiling {
         chain.push(ChainLink {
-            member: principal,
             grants: Some(grants),
         });
     }
 }
 
-pub(crate) fn actor_chain<'p>(
+fn actor_chain<'p>(
     policy: &'p dyn Membership,
     liveness: &dyn Liveness,
     principal: &MemberId,
@@ -403,48 +355,23 @@ pub(crate) fn actor_chain<'p>(
             DenyReason::NotLive(current.id.clone()),
         )?;
         chain.push(ChainLink {
-            member: current.id,
             grants: current.grants,
         });
         if !current.generated {
             return Ok(chain);
         }
-        match current.parent {
-            Some(parent) => {
-                current = policy.entry(parent).ok_or(DenyReason::InvalidChain)?;
-            }
-            // Format 1 only: the Orchestrator ends a parentless chain. Format 2 has
-            // no parentless members (SPEC §15.6).
-            None if policy.format() == PolicyFormat::V1 => {
-                let orchestrator = policy
-                    .orchestrator()
-                    .and_then(|o| policy.entry(o))
-                    .ok_or(DenyReason::InvalidChain)?;
-                chain.push(ChainLink {
-                    member: orchestrator.id,
-                    grants: orchestrator.grants,
-                });
-                return Ok(chain);
-            }
-            None => return Err(DenyReason::InvalidChain),
-        }
+        // A generated member without a parent has no chain (SPEC §15.6).
+        let parent = current.parent.ok_or(DenyReason::InvalidChain)?;
+        current = policy.entry(parent).ok_or(DenyReason::InvalidChain)?;
     }
 }
 
 /// The presence rule (SPEC §15.6): whether `grants` hold `kind` with `scope`.
 /// Omitted grants (`None`) imply every core capability except `swarm.spawn` and
-/// `swarm.terminate` in format 2, and everything but `swarm.spawn` in format 1.
-pub(crate) fn holds(
-    grants: Option<&[Grant]>,
-    format: PolicyFormat,
-    kind: &str,
-    scope: Option<&str>,
-) -> bool {
+/// `swarm.terminate`.
+fn holds(grants: Option<&[Grant]>, kind: &str, scope: Option<&str>) -> bool {
     match grants {
-        None => match format {
-            PolicyFormat::V2 => crate::policy::IMPLIED_BY_OMITTED.contains(&kind),
-            PolicyFormat::V1 => kind != "swarm.spawn",
-        },
+        None => crate::policy::IMPLIED_BY_OMITTED.contains(&kind),
         Some(grants) => grants.iter().any(|grant| {
             grant.kind() == kind
                 && match scope {
@@ -460,15 +387,13 @@ pub(crate) fn holds(
 
 /// Whether every requested grant is delegable through every link (SPEC §15.6
 /// "Delegation only narrows"). A link with omitted grants delegates exactly what it
-/// implies in format 2; in format 1 it delegates anything (0.3).
-fn within_chain(format: PolicyFormat, chain: &[ChainLink<'_>], requested: &[Grant]) -> bool {
+/// implies.
+fn within_chain(chain: &[ChainLink<'_>], requested: &[Grant]) -> bool {
     let implied = Grant::implied_by_omitted();
     requested.iter().all(|grant| {
-        chain.iter().all(|link| match (link.grants, format) {
-            (Some(parent), _) => allows_delegation(grant, parent),
-            (None, PolicyFormat::V2) => allows_delegation(grant, &implied),
-            (None, PolicyFormat::V1) => true,
-        })
+        chain
+            .iter()
+            .all(|link| allows_delegation(grant, link.grants.unwrap_or(&implied)))
     })
 }
 
@@ -513,7 +438,7 @@ pub(crate) mod tests {
     use crate::ids::{PoolId, RoleId};
     use crate::policy::{
         Concurrency, ExtensionCapability, Member, MemberOrigin, MessageScope, Policy, PolicyError,
-        PolicyFormat, PolicyParts, Role,
+        PolicyParts, Role,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -537,10 +462,13 @@ pub(crate) mod tests {
         }
     }
 
-    fn generated(parent: Option<&str>) -> MemberOrigin {
-        MemberOrigin::Generated {
-            parent: parent.map(id),
-        }
+    fn generated(parent: &str) -> MemberOrigin {
+        MemberOrigin::Generated { parent: id(parent) }
+    }
+
+    /// The default rules and `more`, as an explicit list (SPEC §15.6).
+    fn default_and(more: Vec<Grant>) -> Option<Vec<Grant>> {
+        Some([Grant::implied_by_omitted(), more].concat())
     }
 
     fn msg(scope: MessageScope) -> Grant {
@@ -569,19 +497,17 @@ pub(crate) mod tests {
         Live(policy.members().map(|m| m.id.clone()).collect())
     }
 
-    /// lead (orchestrator, default grants), dev (default), mute (empty grants),
+    /// lead (the default rules and `swarm.terminate`; the one contact member, as a Paseo
+    /// Orchestrator is projected), dev (default), mute (empty grants),
     /// narrow (team.message to lead only), spawner (spawn + message *),
     /// child (generated under spawner, explicit message to verifier),
     /// quiet (generated under spawner, no grants at all),
-    /// grandchild (generated under child, message *), orphan (generated, no parent).
-    /// The 0.3 sample, in format 1. Its `paseo.read` and `swarm.propose` grants are
-    /// the extension capabilities `paseo:read` and `paseo:swarm.propose`, as the wire
-    /// decodes them.
+    /// grandchild (generated under child, message *), other (generated under lead).
     pub(crate) fn sample() -> Policy {
         Policy::new(PolicyParts {
-            format: PolicyFormat::V1,
             orchestrator: Some(id("lead")),
             roles: vec![
+                role("boss", default_and(vec![Grant::SwarmTerminate])),
                 role("default", None),
                 role("empty", Some(vec![])),
                 role("narrow", Some(vec![msg(only(&["lead"]))])),
@@ -598,16 +524,16 @@ pub(crate) mod tests {
                 role("proposer", Some(vec![ext("paseo:swarm.propose", None)])),
             ],
             members: vec![
-                member("lead", "default", MemberOrigin::Configured),
+                member("lead", "boss", MemberOrigin::Configured),
                 member("dev", "default", MemberOrigin::Configured),
                 member("verifier", "default", MemberOrigin::Configured),
                 member("mute", "empty", MemberOrigin::Configured),
                 member("narrow", "narrow", MemberOrigin::Configured),
                 member("spawner", "spawner", MemberOrigin::Configured),
-                member("child", "child", generated(Some("spawner"))),
-                member("quiet", "empty", generated(Some("spawner"))),
-                member("grandchild", "open", generated(Some("child"))),
-                member("orphan", "open", generated(None)),
+                member("child", "child", generated("spawner")),
+                member("quiet", "empty", generated("spawner")),
+                member("grandchild", "open", generated("child")),
+                member("other", "open", generated("lead")),
                 member("reader", "reader", MemberOrigin::Configured),
                 member("proposer", "proposer", MemberOrigin::Configured),
             ],
@@ -616,7 +542,7 @@ pub(crate) mod tests {
                 expiry_minutes: 30,
             },
             spawn_policy: None,
-            contact_members: vec![],
+            contact_members: vec![id("lead")],
         })
         .unwrap()
     }
@@ -638,7 +564,6 @@ pub(crate) mod tests {
             send(&p, &live, "mute", "lead"),
             Decision::Deny(DenyReason::NotGranted)
         );
-        // The guide rules of format 1 are tested in `crate::ext_paseo`.
     }
 
     #[test]
@@ -665,7 +590,7 @@ pub(crate) mod tests {
     }
 
     /// `capability.check`'s generic rule (SPEC §14.11, P3-11b): omitted grants allow
-    /// every kind but `swarm.spawn`; explicit grants need the kind and, with a
+    /// the core kinds that they imply; explicit grants need the kind and, with a
     /// scope, an unscoped grant or an exact entry; every chain link must allow.
     #[test]
     fn capability_rule_follows_kinds_scopes_and_the_chain() {
@@ -674,7 +599,7 @@ pub(crate) mod tests {
         let can = |who: &str, kind: &str, scope: Option<&str>| {
             authorize(&p, &live, &id(who), Action::Capability { kind, scope })
         };
-        // Omitted grants: everything but swarm.spawn, any scope.
+        // Omitted grants: what they imply, any scope.
         assert!(can("dev", "files.read", Some("/repo/a.md")).is_allowed());
         assert!(can("dev", "shell", None).is_allowed());
         assert_eq!(
@@ -683,7 +608,7 @@ pub(crate) mod tests {
         );
         // Empty grants: nothing.
         assert!(!can("mute", "files.read", None).is_allowed());
-        // Scoped paseo.read (`paseo:read` in core): wire tool names, exact.
+        // A scoped extension capability: exact.
         assert!(can("reader", "paseo:read", None).is_allowed());
         assert!(can("reader", "paseo:read", Some("list_models")).is_allowed());
         assert!(!can("reader", "paseo:read", Some("list_providers")).is_allowed());
@@ -730,10 +655,10 @@ pub(crate) mod tests {
                 },
             )
         };
-        // The Orchestrator needs no swarm.spawn.
+        // swarm.terminate needs no swarm.spawn and no ancestry.
         assert!(term("lead", "child").is_allowed());
-        assert!(term("lead", "orphan").is_allowed());
-        // Nobody terminates configured members, not even the Orchestrator.
+        assert!(term("lead", "other").is_allowed());
+        // Nobody terminates configured members, not even with swarm.terminate.
         assert_eq!(
             term("lead", "dev"),
             Decision::Deny(DenyReason::ConfiguredTarget)
@@ -746,7 +671,7 @@ pub(crate) mod tests {
         assert!(term("spawner", "child").is_allowed());
         assert!(term("spawner", "grandchild").is_allowed());
         assert_eq!(
-            term("spawner", "orphan"),
+            term("spawner", "other"),
             Decision::Deny(DenyReason::NotAncestor)
         );
         assert_eq!(term("dev", "child"), Decision::Deny(DenyReason::NotGranted));
@@ -761,7 +686,7 @@ pub(crate) mod tests {
         let p = sample();
         let live = all_live(&p);
         // child has an explicit team.message grant (scoped to verifier only), yet may
-        // reach its direct parent and the Orchestrator.
+        // reach its direct parent and the contact member.
         assert!(send(&p, &live, "child", "spawner").is_allowed());
         assert!(send(&p, &live, "child", "lead").is_allowed());
         // Other destinations need every chain link: child's own scope allows verifier,
@@ -817,16 +742,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// No policy and no lineage holds a generated member without a parent. A member set that
+    /// names one all the same gives it nothing: no other member ends its chain.
     #[test]
-    fn parentless_generated_members_use_the_orchestrator_in_their_chain() {
+    fn a_generated_member_without_a_parent_may_do_nothing() {
+        struct Parentless(Policy);
+        impl Membership for Parentless {
+            fn is_contact(&self, id: &MemberId) -> bool {
+                self.0.is_contact(id)
+            }
+            fn entry(&self, id: &MemberId) -> Option<Entry<'_>> {
+                let mut entry = Policy::entry(&self.0, id)?;
+                if id.as_str() == "other" {
+                    entry.parent = None;
+                }
+                Some(entry)
+            }
+        }
         let p = sample();
         let live = all_live(&p);
-        // orphan (message *) + Orchestrator (default rules) both allow.
-        assert!(send(&p, &live, "orphan", "dev").is_allowed());
-        // The Orchestrator appended to the chain is not liveness-checked (plugin parity).
-        let mut live = all_live(&p);
-        live.0.remove(&id("lead"));
-        assert!(send(&p, &live, "orphan", "dev").is_allowed());
+        assert!(send(&p, &live, "other", "dev").is_allowed());
+        let p = Parentless(p);
+        let other = id("other");
+        let (dev, lead, child) = (id("dev"), id("lead"), id("child"));
+        for action in [
+            Action::MessageSend { to: &dev },
+            Action::MessageSend { to: &lead },
+            Action::MemberSpawn { grants: &[] },
+            Action::MemberTerminate { target: &child },
+            Action::Capability {
+                kind: "team.message",
+                scope: None,
+            },
+        ] {
+            let got = authorize(&p, &live, &other, action);
+            assert_eq!(got, Decision::Deny(DenyReason::InvalidChain), "{action:?}");
+        }
+        assert!(!ceiling_delegable(&p, &live, &other, &[]).is_allowed());
+        assert!(effective_grants(&p, &live, &other, None).is_err());
     }
 
     #[test]
@@ -871,25 +824,28 @@ pub(crate) mod tests {
         use crate::lineage::{Effective, LineageEntry, LineageState};
         let parts = |with_generated: bool| {
             let mut members = vec![
-                member("lead", "default", MemberOrigin::Configured),
+                member("lead", "boss", MemberOrigin::Configured),
                 member("dev", "default", MemberOrigin::Configured),
                 member("mute", "empty", MemberOrigin::Configured),
             ];
             if with_generated {
-                members.push(member("kid", "default", generated(Some("lead"))));
-                members.push(member("grandkid", "default", generated(Some("kid"))));
+                members.push(member("kid", "default", generated("lead")));
+                members.push(member("grandkid", "default", generated("kid")));
             }
             Policy::new(PolicyParts {
-                format: PolicyFormat::V1,
                 orchestrator: Some(id("lead")),
-                roles: vec![role("default", None), role("empty", Some(vec![]))],
+                roles: vec![
+                    role("boss", default_and(vec![Grant::SwarmTerminate])),
+                    role("default", None),
+                    role("empty", Some(vec![])),
+                ],
                 members,
                 concurrency: Concurrency {
                     pools: BTreeMap::new(),
                     expiry_minutes: 30,
                 },
                 spawn_policy: None,
-                contact_members: vec![],
+                contact_members: vec![id("lead")],
             })
             .unwrap()
         };
@@ -931,8 +887,7 @@ pub(crate) mod tests {
                 checked += 1;
             }
         }
-        // 5 actors x (1 spawn + 5 sends + 5 terminations); the guide answers are
-        // compared in `crate::ext_paseo`.
+        // 5 actors x (1 spawn + 5 sends + 5 terminations).
         assert_eq!(checked, 55);
         // The default rules really apply: kid messages anyone and proposes nothing.
         assert!(
@@ -946,13 +901,10 @@ pub(crate) mod tests {
         );
     }
 
-    // ------------------------------------------------------------ format 2
-
     fn parts_v2(contacts: &[&str]) -> PolicyParts {
         let mut boss = member("boss", "terminator", MemberOrigin::Configured);
         boss.pool = None;
         PolicyParts {
-            format: PolicyFormat::V2,
             orchestrator: Some(id("lead")),
             roles: vec![
                 role("default", None),
@@ -980,10 +932,10 @@ pub(crate) mod tests {
                 boss,
                 member("reader", "reader", MemberOrigin::Configured),
                 member("equiv", "equivalent", MemberOrigin::Configured),
-                member("child", "child", generated(Some("spawner"))),
-                member("quiet", "empty", generated(Some("spawner"))),
-                member("grandchild", "open", generated(Some("child"))),
-                member("tkid", "terminator", generated(Some("spawner"))),
+                member("child", "child", generated("spawner")),
+                member("quiet", "empty", generated("spawner")),
+                member("grandchild", "open", generated("child")),
+                member("tkid", "terminator", generated("spawner")),
             ],
             concurrency: Concurrency {
                 pools: [(PoolId::parse("fast").unwrap(), 2)].into(),
@@ -994,7 +946,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Format 2: lead is a display-only Orchestrator, desk the one contact member,
+    /// lead is a display-only Orchestrator, desk the one contact member,
     /// boss holds `swarm.terminate` and has no pool, tkid holds it under a spawner
     /// that does not.
     fn sample_v2() -> Policy {
@@ -1002,7 +954,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_omitted_grants_imply_core_capabilities_but_not_spawn_terminate_or_extensions() {
+    fn omitted_grants_imply_core_capabilities_but_not_spawn_terminate_or_extensions() {
         let p = sample_v2();
         let live = all_live(&p);
         let can = |who: &str, kind: &str, scope: Option<&str>| {
@@ -1023,20 +975,6 @@ pub(crate) mod tests {
         assert!(!can("dev", "swarm.terminate", None));
         assert!(!can("dev", "acme:read", None));
         assert!(!can("dev", "paseo:read", None));
-        // Format 1 differs: omitted grants allow every kind but swarm.spawn.
-        let v1 = sample();
-        let live1 = all_live(&v1);
-        let can1 = |kind: &str| {
-            authorize(
-                &v1,
-                &live1,
-                &id("dev"),
-                Action::Capability { kind, scope: None },
-            )
-            .is_allowed()
-        };
-        assert!(can1("paseo:read"));
-        assert!(!can1("swarm.spawn"));
         // An explicit list of the implied capabilities answers the same.
         for kind in crate::policy::CORE_CAPABILITIES {
             assert_eq!(can("dev", kind, None), can("equiv", kind, None), "{kind}");
@@ -1053,7 +991,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_extension_capabilities_need_an_explicit_grant_and_match_scopes_exactly() {
+    fn extension_capabilities_need_an_explicit_grant_and_match_scopes_exactly() {
         let p = sample_v2();
         let live = all_live(&p);
         let can = |who: &str, kind: &str, scope: Option<&str>| {
@@ -1071,7 +1009,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_the_orchestrator_has_no_powers() {
+    fn the_orchestrator_has_no_powers() {
         let p = sample_v2();
         let live = all_live(&p);
         let term = |by: &str, target: &str| {
@@ -1097,7 +1035,6 @@ pub(crate) mod tests {
         );
         assert!(send(&p, &live, "child", "spawner").is_allowed());
         assert!(send(&p, &live, "child", "desk").is_allowed());
-        // The guide rules do not exist in format 2 (crate::ext_paseo).
         // Without an Orchestrator every answer is the same.
         let mut parts = parts_v2(&["desk"]);
         parts.orchestrator = None;
@@ -1130,7 +1067,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_swarm_terminate_reaches_generated_members_only_and_needs_every_link() {
+    fn swarm_terminate_reaches_generated_members_only_and_needs_every_link() {
         let p = sample_v2();
         let live = all_live(&p);
         let term = |by: &str, target: &str| {
@@ -1182,7 +1119,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_contact_members_exception_needs_an_explicit_grant_and_a_live_chain() {
+    fn contact_members_exception_needs_an_explicit_grant_and_a_live_chain() {
         let p = sample_v2();
         let live = all_live(&p);
         assert!(send(&p, &live, "child", "desk").is_allowed());
@@ -1223,7 +1160,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_policy_validation() {
+    fn policy_validation() {
         assert!(Policy::new(parts_v2(&[])).is_ok());
         assert_eq!(
             Policy::new(parts_v2(&["ghost"])).unwrap_err(),
@@ -1250,15 +1187,6 @@ pub(crate) mod tests {
         );
         many.contact_members.pop();
         assert!(Policy::new(many).is_ok());
-        // A generated member without a parent.
-        let mut orphan = parts_v2(&[]);
-        orphan
-            .members
-            .push(member("orphan", "open", generated(None)));
-        assert_eq!(
-            Policy::new(orphan).unwrap_err(),
-            PolicyError::ParentlessMember(id("orphan"))
-        );
         // An absent Orchestrator is fine; an unknown one is not.
         let mut absent = parts_v2(&[]);
         absent.orchestrator = None;
@@ -1275,31 +1203,14 @@ pub(crate) mod tests {
             .pools
             .insert(PoolId::parse("slow").unwrap(), 0);
         assert_eq!(Policy::new(zero).unwrap_err(), PolicyError::Concurrency);
-        // A member without a pool is fine in format 2 and refused in format 1.
-        let mut v1 = sample().to_parts();
-        v1.members[0].pool = None;
-        let first = v1.members[0].id.clone();
-        assert_eq!(
-            Policy::new(v1).unwrap_err(),
-            PolicyError::MissingPool(first)
-        );
-        let mut v1 = sample().to_parts();
-        v1.orchestrator = None;
-        assert_eq!(
-            Policy::new(v1).unwrap_err(),
-            PolicyError::MissingOrchestrator
-        );
-        let mut v1 = sample().to_parts();
-        v1.contact_members = vec![id("dev")];
-        assert_eq!(Policy::new(v1).unwrap_err(), PolicyError::ContactInFormat1);
+        // A member without a pool is fine.
         let p = sample_v2();
         assert_eq!(p.member(&id("boss")).unwrap().pool, None);
-        assert_eq!(p.format(), PolicyFormat::V2);
         assert_eq!(Policy::new(p.to_parts()).unwrap(), p);
     }
 
     #[test]
-    fn v2_spawn_needs_spawn_on_every_link_and_delegation_only_narrows() {
+    fn spawn_needs_spawn_on_every_link_and_delegation_only_narrows() {
         let p = sample_v2();
         let live = all_live(&p);
         let spawn = |by: &str, grants: &[Grant]| {
@@ -1321,7 +1232,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v2_omitted_links_delegate_exactly_what_they_imply() {
+    fn omitted_links_delegate_exactly_what_they_imply() {
         let p = sample_v2();
         let live = all_live(&p);
         let delegable =
@@ -1360,11 +1271,6 @@ pub(crate) mod tests {
                 "{grant:?}"
             );
         }
-        // Format 1: an omitted link delegated anything (0.3).
-        let v1 = sample();
-        assert!(
-            ceiling_delegable(&v1, &all_live(&v1), &id("dev"), &[Grant::SwarmSpawn]).is_allowed()
-        );
         // Through a chain: child (verifier only) under spawner.
         assert!(delegable("child", &[msg(only(&["verifier"]))]).is_allowed());
         assert_eq!(
@@ -1384,15 +1290,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// SPEC §15.3 check 8, for every pair of both formats and both states of the chain: a
+    /// SPEC §15.3 check 8, for every pair of two policies and both states of the chain: a
     /// ceiling may name exactly what is delegable, and beyond that exactly the recipients
     /// that the topology exception lets the member reach. What it names works as long as
     /// nothing changes.
     #[test]
     fn a_ceiling_names_what_is_delegable_or_reached_by_the_topology_exception() {
         let mut beyond = BTreeSet::new();
-        for p in [sample(), sample_v2()] {
-            let format = p.format();
+        for (name, p) in [("first", sample()), ("second", sample_v2())] {
             let names: Vec<MemberId> = p.members().map(|m| m.id.clone()).collect();
             let mut missing = vec![None];
             missing.extend(names.iter().map(Some));
@@ -1404,11 +1309,8 @@ pub(crate) mod tests {
                 for from in &names {
                     let chain = actor_chain(&p, &live, from);
                     let allowed = |c: &[Grant]| ceiling_delegable(&p, &live, from, c).is_allowed();
-                    let before = |c: &[Grant]| {
-                        chain
-                            .as_ref()
-                            .is_ok_and(|chain| within_chain(format, chain, c))
-                    };
+                    let before =
+                        |c: &[Grant]| chain.as_ref().is_ok_and(|chain| within_chain(chain, c));
                     let sends = |to: &MemberId, ceiling: Option<&[Grant]>| {
                         let send = Action::MessageSend { to };
                         authorize_with_ceiling(&p, &live, from, send, ceiling).is_allowed()
@@ -1422,12 +1324,12 @@ pub(crate) mod tests {
                         ext("acme:read", Some(&["lead"])),
                     ] {
                         let c = [other];
-                        assert_eq!(allowed(&c), before(&c), "{format:?} {from} {c:?}");
+                        assert_eq!(allowed(&c), before(&c), "{name} {from} {c:?}");
                     }
                     let mut may = BTreeSet::new();
                     let nobody = id("nobody");
                     for to in names.iter().chain([&nobody]) {
-                        let case = format!("{format:?} {from} -> {to}, gone {gone:?}");
+                        let case = format!("{name} {from} -> {to}, gone {gone:?}");
                         let c = [msg(MessageScope::Members(BTreeSet::from([to.clone()])))];
                         let entry = p.entry(from).unwrap();
                         // The exception, asked of the send itself: it goes through, and a
@@ -1437,7 +1339,7 @@ pub(crate) mod tests {
                         if excepted {
                             assert!(entry.generated, "{case}");
                             assert!(sends(to, Some(&c)), "{case}");
-                            beyond.insert(format!("{format:?} {from} {to}"));
+                            beyond.insert(format!("{name} {from} {to}"));
                         }
                         if allowed(&c) {
                             may.insert(to.clone());
@@ -1455,9 +1357,9 @@ pub(crate) mod tests {
                 }
             }
         }
-        // The test has seen the exception in both formats.
-        for format in ["V1", "V2"] {
-            assert!(beyond.iter().any(|b| b.starts_with(format)), "{beyond:?}");
+        // The test has seen the exception in both.
+        for name in ["first", "second"] {
+            assert!(beyond.iter().any(|b| b.starts_with(name)), "{beyond:?}");
         }
     }
 
@@ -1517,7 +1419,7 @@ pub(crate) mod tests {
                                     .is_allowed();
                             let displayed = effective
                                 .as_ref()
-                                .is_ok_and(|e| holds(e.as_deref(), p.format(), kind, Some(scope)));
+                                .is_ok_and(|e| holds(e.as_deref(), kind, Some(scope)));
                             assert_eq!(displayed, decided, "{} {kind} {scope} {c:?}", m.id);
                             shown = shown.saturating_add(usize::from(displayed));
                         }
@@ -1625,14 +1527,6 @@ pub(crate) mod tests {
                 to_verifier,
                 Some(&[msg(MessageScope::Any)])
             ),
-            Decision::Deny(DenyReason::NotGranted)
-        );
-        // Format 1: a ceiling disables the Orchestrator's terminate shortcut.
-        let v1 = sample();
-        let live1 = all_live(&v1);
-        assert!(authorize(&v1, &live1, &id("lead"), term_child).is_allowed());
-        assert_eq!(
-            authorize_with_ceiling(&v1, &live1, &id("lead"), term_child, Some(&[])),
             Decision::Deny(DenyReason::NotGranted)
         );
     }

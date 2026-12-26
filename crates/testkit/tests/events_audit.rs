@@ -42,14 +42,14 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"},
                     {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM], "operator": OP,

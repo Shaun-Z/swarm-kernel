@@ -83,7 +83,7 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -91,13 +91,13 @@ mod tests {
                     {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
@@ -637,7 +637,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"member_id": "kid",
-            "role_id": "wide", "provider": "codex", "parent_member_id": "lead"}));
+            "role_id": "wide", "pool": "codex", "parent_member_id": "lead"}));
             let mut resulting = f["policy"].clone();
             resulting["members"]
                 .as_array_mut()

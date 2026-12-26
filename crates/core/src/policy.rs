@@ -1,30 +1,13 @@
 //! The kernel-held policy snapshot (ADR 034149 §3, SPEC §7.1 `policy.commit`,
-//! SPEC §15.6 policy format 2).
+//! SPEC §15.6).
 //!
 //! A [`Policy`] can only be built through [`Policy::new`], which enforces the
 //! structural rules, so authorization never sees an inconsistent snapshot.
-//!
-//! Two formats coexist until the 0.4 wire replaces the 0.3 wire (task H1-7):
-//! [`PolicyFormat::V2`] is the harness-neutral format of SPEC §15.6, and
-//! [`PolicyFormat::V1`] keeps the 0.3 semantics for policies committed in format 1.
-//! The grant vocabulary is the same for both. What format 1 adds (Orchestrator
-//! powers, the guide rules) is decided in [`crate::authz`] and
-//! [`crate::ext_paseo`] from [`Policy::format`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ids::{MemberId, PoolId, RoleId};
-
-/// The policy format (`policy.format`). Format 1 is removed with the 0.3 wire (H1-7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PolicyFormat {
-    /// `format: 1` (SPEC §7.1, §14): a required Orchestrator with the 0.3 powers.
-    V1,
-    /// `format: 2` (SPEC §15.6): pools, an optional display-only Orchestrator,
-    /// neutral and extension capabilities.
-    V2,
-}
 
 /// Scope of a `team.message` grant. Omitted and `"*"` both mean any member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +69,7 @@ pub enum Grant {
         scope: MessageScope,
     },
     SwarmSpawn,
-    /// Terminate generated members along the chain (SPEC §15.6); format 2 only.
+    /// Terminate generated members along the chain (SPEC §15.6).
     SwarmTerminate,
     FilesRead {
         scope: Option<Vec<String>>,
@@ -105,7 +88,7 @@ pub enum Grant {
     },
 }
 
-/// The core capability names that omitted grants imply in format 2 (SPEC §15.6):
+/// The core capability names that omitted grants imply (SPEC §15.6):
 /// every core capability except `swarm.spawn` and `swarm.terminate`, unscoped, and
 /// no extension capability.
 pub const IMPLIED_BY_OMITTED: [&str; 6] = [
@@ -117,7 +100,7 @@ pub const IMPLIED_BY_OMITTED: [&str; 6] = [
     "files.write",
 ];
 
-/// Every core capability name of format 2 (SPEC §15.6).
+/// Every core capability name (SPEC §15.6).
 pub const CORE_CAPABILITIES: [&str; 8] = [
     "team.message",
     "swarm.spawn",
@@ -201,7 +184,7 @@ impl Grant {
         })
     }
 
-    /// What omitted grants imply in format 2, as an explicit list (SPEC §15.6).
+    /// What omitted grants imply, as an explicit list (SPEC §15.6).
     pub fn implied_by_omitted() -> Vec<Grant> {
         IMPLIED_BY_OMITTED
             .iter()
@@ -222,19 +205,14 @@ pub struct Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemberOrigin {
     Configured,
-    /// `parent: None` is a historical generated member without a recorded parent
-    /// (format 1 only).
-    Generated {
-        parent: Option<MemberId>,
-    },
+    Generated { parent: MemberId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub id: MemberId,
     pub role: RoleId,
-    /// The concurrency pool; `None` is uncapped (format 2). Format 1 always has one
-    /// (read from the 0.3 wire field `provider`).
+    /// The concurrency pool; `None` is uncapped.
     pub pool: Option<PoolId>,
     pub origin: MemberOrigin,
 }
@@ -242,7 +220,7 @@ pub struct Member {
 impl Member {
     pub fn parent(&self) -> Option<&MemberId> {
         match &self.origin {
-            MemberOrigin::Generated { parent } => parent.as_ref(),
+            MemberOrigin::Generated { parent } => Some(parent),
             MemberOrigin::Configured => None,
         }
     }
@@ -262,15 +240,14 @@ pub struct Concurrency {
 /// Unvalidated parts, as decoded from the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyParts {
-    pub format: PolicyFormat,
-    /// Required in format 1; optional and display-only in format 2.
+    /// Optional and display-only: no rule reads it.
     pub orchestrator: Option<MemberId>,
     pub roles: Vec<Role>,
     pub members: Vec<Member>,
     pub concurrency: Concurrency,
     /// `spawn_policy` (SPEC §14.5); enforced only on `kernel`-authority Swarms.
     pub spawn_policy: Option<crate::lineage::SpawnPolicy>,
-    /// `contact_members` (SPEC §15.6, format 2 only; empty in format 1).
+    /// `contact_members` (SPEC §15.6).
     pub contact_members: Vec<MemberId>,
 }
 
@@ -288,32 +265,23 @@ pub enum PolicyError {
     UnknownRole { member: MemberId, role: RoleId },
     #[error("orchestrator_member_id {0} is not a member")]
     UnknownOrchestrator(MemberId),
-    #[error("format 1 requires orchestrator_member_id")]
-    MissingOrchestrator,
     #[error("member {member} has unknown parent {parent}")]
     UnknownParent { member: MemberId, parent: MemberId },
     #[error("the parent links of member {0} form a cycle")]
     ParentCycle(MemberId),
     #[error("concurrency values must be at least 1")]
     Concurrency,
-    #[error("member {0} has no pool, which format 1 requires")]
-    MissingPool(MemberId),
     #[error("contact_members lists {0} twice")]
     DuplicateContact(MemberId),
     #[error("contact_members has more than 16 entries")]
     TooManyContacts,
     #[error("contact_members entry {0} is not a configured member of the policy")]
     UnknownContact(MemberId),
-    #[error("contact_members exists only in format 2")]
-    ContactInFormat1,
-    #[error("generated member {0} has no parent, which format 2 refuses")]
-    ParentlessMember(MemberId),
 }
 
 /// A validated policy snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    format: PolicyFormat,
     orchestrator: Option<MemberId>,
     roles: BTreeMap<RoleId, Role>,
     members: BTreeMap<MemberId, Member>,
@@ -342,22 +310,12 @@ impl Policy {
                     role: member.role,
                 });
             }
-            if parts.format == PolicyFormat::V1 && member.pool.is_none() {
-                return Err(PolicyError::MissingPool(member.id));
-            }
-            if parts.format == PolicyFormat::V2
-                && matches!(member.origin, MemberOrigin::Generated { parent: None })
-            {
-                return Err(PolicyError::ParentlessMember(member.id));
-            }
             members.insert(member.id.clone(), member);
         }
-        match (&parts.orchestrator, parts.format) {
-            (None, PolicyFormat::V1) => return Err(PolicyError::MissingOrchestrator),
-            (Some(o), _) if !members.contains_key(o) => {
-                return Err(PolicyError::UnknownOrchestrator(o.clone()));
-            }
-            _ => {}
+        if let Some(o) = &parts.orchestrator
+            && !members.contains_key(o)
+        {
+            return Err(PolicyError::UnknownOrchestrator(o.clone()));
         }
         for member in members.values() {
             if let Some(parent) = member.parent()
@@ -385,9 +343,6 @@ impl Policy {
             return Err(PolicyError::Concurrency);
         }
         let mut contact_members = BTreeSet::new();
-        if parts.format == PolicyFormat::V1 && !parts.contact_members.is_empty() {
-            return Err(PolicyError::ContactInFormat1);
-        }
         if parts.contact_members.len() > MAX_CONTACT_MEMBERS {
             return Err(PolicyError::TooManyContacts);
         }
@@ -400,7 +355,6 @@ impl Policy {
             }
         }
         Ok(Self {
-            format: parts.format,
             orchestrator: parts.orchestrator,
             roles,
             members,
@@ -410,17 +364,12 @@ impl Policy {
         })
     }
 
-    pub fn format(&self) -> PolicyFormat {
-        self.format
-    }
-
-    /// The Orchestrator: always present in format 1; optional and display-only in
-    /// format 2, where no rule reads it (SPEC §15.6).
+    /// The Orchestrator: optional and display-only, no rule reads it (SPEC §15.6).
     pub fn orchestrator(&self) -> Option<&MemberId> {
         self.orchestrator.as_ref()
     }
 
-    /// `contact_members` (SPEC §15.6); empty in format 1.
+    /// `contact_members` (SPEC §15.6).
     pub fn contact_members(&self) -> &BTreeSet<MemberId> {
         &self.contact_members
     }
@@ -477,7 +426,6 @@ impl Policy {
     /// snapshot (the shadow lineage overlay), which [`Policy::new`] validates again.
     pub fn to_parts(&self) -> PolicyParts {
         PolicyParts {
-            format: self.format,
             orchestrator: self.orchestrator.clone(),
             roles: self.roles.values().cloned().collect(),
             members: self.members.values().cloned().collect(),
@@ -489,14 +437,6 @@ impl Policy {
 }
 
 impl crate::authz::Membership for Policy {
-    fn format(&self) -> PolicyFormat {
-        self.format
-    }
-
-    fn orchestrator(&self) -> Option<&MemberId> {
-        self.orchestrator.as_ref()
-    }
-
     fn is_contact(&self, id: &MemberId) -> bool {
         self.contact_members.contains(id)
     }

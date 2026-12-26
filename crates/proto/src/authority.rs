@@ -329,9 +329,7 @@ pub struct DriverAttachResult {
 // ------------------------------------------------------------ capability.check
 
 /// The capability asked about (`authority.json` `capability.check.params`, SPEC
-/// §15.6): a core name, one of format 1's names (`swarm.propose`, `paseo.read`), or
-/// an extension name `<ns>:<name>`. Which names a policy accepts is
-/// [`CheckedCapability::in_format`].
+/// §15.6): a core name, or an extension name `<ns>:<name>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckedCapability {
     FilesRead,
@@ -339,11 +337,9 @@ pub enum CheckedCapability {
     WebFetch,
     Shell,
     WebSearch,
-    SwarmPropose,
     SwarmSpawn,
     SwarmTerminate,
     TeamMessage,
-    PaseoRead,
     Extension(swarm_kernel_core::policy::ExtensionCapability),
 }
 
@@ -355,36 +351,11 @@ impl CheckedCapability {
             CheckedCapability::WebFetch => "web.fetch",
             CheckedCapability::Shell => "shell",
             CheckedCapability::WebSearch => "web.search",
-            CheckedCapability::SwarmPropose => "swarm.propose",
             CheckedCapability::SwarmSpawn => "swarm.spawn",
             CheckedCapability::SwarmTerminate => "swarm.terminate",
             CheckedCapability::TeamMessage => "team.message",
-            CheckedCapability::PaseoRead => "paseo.read",
             CheckedCapability::Extension(name) => name.as_str(),
         }
-    }
-
-    /// Whether a policy of `format` knows the name: format 1 has no
-    /// `swarm.terminate` and no extension names; format 2 has no `swarm.propose` and
-    /// no `paseo.read` (they are `paseo:swarm.propose` and `paseo:read` there).
-    pub fn in_format(&self, format: swarm_kernel_core::policy::PolicyFormat) -> bool {
-        use swarm_kernel_core::policy::PolicyFormat;
-        !matches!(
-            (self, format),
-            (
-                CheckedCapability::SwarmTerminate | CheckedCapability::Extension(_),
-                PolicyFormat::V1
-            ) | (
-                CheckedCapability::SwarmPropose | CheckedCapability::PaseoRead,
-                PolicyFormat::V2
-            )
-        )
-    }
-
-    /// The capability name core authorization reads (format 1's names in their
-    /// extension form).
-    pub fn core_kind(&self) -> &str {
-        swarm_kernel_core::ext_paseo::format1_capability(self.as_str())
     }
 }
 
@@ -397,11 +368,9 @@ impl std::str::FromStr for CheckedCapability {
             "web.fetch" => CheckedCapability::WebFetch,
             "shell" => CheckedCapability::Shell,
             "web.search" => CheckedCapability::WebSearch,
-            "swarm.propose" => CheckedCapability::SwarmPropose,
             "swarm.spawn" => CheckedCapability::SwarmSpawn,
             "swarm.terminate" => CheckedCapability::SwarmTerminate,
             "team.message" => CheckedCapability::TeamMessage,
-            "paseo.read" => CheckedCapability::PaseoRead,
             other => CheckedCapability::Extension(
                 swarm_kernel_core::policy::ExtensionCapability::parse(other).ok_or(InvalidName)?,
             ),
@@ -421,8 +390,7 @@ impl std::fmt::Display for CheckedCapability {
 pub struct InvalidName;
 
 /// Why the caller asks: an opaque string, recorded only (SPEC §14.11, §15.6):
-/// 1–64 bytes of `^[A-Za-z0-9._:/+-]+$` (`common.json` `purpose`). The 0.3 values
-/// `model_guide.read`, `model_guide.propose` and `other` are such strings.
+/// 1–64 bytes of `^[A-Za-z0-9._:/+-]+$` (`common.json` `purpose`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckPurpose(String);
 
@@ -602,26 +570,23 @@ mod tests {
     /// SPEC §15.6: `capability.check` names and an opaque `purpose`.
     #[test]
     fn capability_check_names_and_purpose() {
-        use swarm_kernel_core::policy::PolicyFormat;
         let name = |s: &str| s.parse::<CheckedCapability>();
         for core in ["files.read", "shell", "swarm.terminate", "team.message"] {
             assert_eq!(name(core).unwrap().as_str(), core);
         }
         let ext = name("acme:read").unwrap();
         assert!(matches!(ext, CheckedCapability::Extension(_)));
-        assert!(ext.in_format(PolicyFormat::V2));
-        assert!(!ext.in_format(PolicyFormat::V1));
-        assert!(!name("swarm.terminate").unwrap().in_format(PolicyFormat::V1));
-        assert!(!name("paseo.read").unwrap().in_format(PolicyFormat::V2));
-        assert!(!name("swarm.propose").unwrap().in_format(PolicyFormat::V2));
-        assert!(name("shell").unwrap().in_format(PolicyFormat::V1));
-        assert_eq!(name("paseo.read").unwrap().core_kind(), "paseo:read");
-        assert_eq!(
-            name("swarm.propose").unwrap().core_kind(),
-            "paseo:swarm.propose"
-        );
-        assert_eq!(name("acme:read").unwrap().core_kind(), "acme:read");
-        for bad in ["", "files.delete", "Shell", "acme", "acme:", "a:b:c"] {
+        // The first two are the names that the removed format 1 had for the model guide.
+        for bad in [
+            "paseo.read",
+            "swarm.propose",
+            "",
+            "files.delete",
+            "Shell",
+            "acme",
+            "acme:",
+            "a:b:c",
+        ] {
             assert!(name(bad).is_err(), "{bad:?}");
         }
         let purpose = |s: &str| s.parse::<CheckPurpose>();

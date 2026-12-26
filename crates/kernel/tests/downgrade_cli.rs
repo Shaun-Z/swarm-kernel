@@ -152,11 +152,11 @@ mod tests {
     fn harness() -> Harness<SqliteStore> {
         let fixture = json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
-                "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+                "members": [{"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}}

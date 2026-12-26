@@ -120,10 +120,10 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "worker"}],
-            "members": [{"member_id": "lead", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     /// This needs an approval on every Swarm, whoever calls.

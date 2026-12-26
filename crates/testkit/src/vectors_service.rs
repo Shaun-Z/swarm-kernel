@@ -593,11 +593,11 @@ fn case_steps<S: FixtureStore>(v: &Vector) -> R {
 fn policy_with(members: &[Value]) -> Value {
     let members: Vec<Value> = members
         .iter()
-        .map(|m| json!({"member_id": m, "role_id": "worker", "provider": "codex"}))
+        .map(|m| json!({"member_id": m, "role_id": "worker", "pool": "codex"}))
         .collect();
-    json!({"format": 1, "orchestrator_member_id": members.first().and_then(|m| m.get("member_id")).cloned().unwrap_or(json!("lead")),
+    json!({"format": 2, "orchestrator_member_id": members.first().and_then(|m| m.get("member_id")).cloned().unwrap_or(json!("lead")),
         "roles": [{"role_id": "worker"}], "members": members,
-        "concurrency": {"per_provider": {"codex": 1}, "expiry_minutes": 30}})
+        "concurrency": {"pools": {"codex": 1}, "expiry_minutes": 30}})
 }
 
 fn commit_params<S: FixtureStore>(

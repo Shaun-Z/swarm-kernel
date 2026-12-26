@@ -50,12 +50,12 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "bob", "role_id": "orchestrator", "provider": "claude"}],
-            "concurrency": {"per_provider": {"claude": 2}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "bob", "role_id": "orchestrator", "pool": "claude"}],
+            "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}})
     }
 
     fn to_native() -> Value {

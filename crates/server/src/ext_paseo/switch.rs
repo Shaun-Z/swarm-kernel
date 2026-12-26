@@ -321,7 +321,7 @@ impl<S: Store> Service<S> {
             }
             // The commit gives every generation a pool. Without one it could only refuse,
             // with the approval already spent.
-            if m.provider.is_none() && m.pool.is_none() {
+            if m.pool.is_none() {
                 return Err(invalid("an imported member has no pool"));
             }
         }
@@ -1013,12 +1013,11 @@ impl<S: Store> Service<S> {
                 member_id: id.clone(),
                 generation,
                 parent: parent.0.clone(),
-                // A lineage generation always has a pool: format 1's provider, or
-                // format 2's pool (a format-2 member without one cannot be imported).
+                // A lineage generation always has a pool: a member without one cannot be
+                // imported.
                 pool: m
-                    .provider
+                    .pool
                     .as_ref()
-                    .or(m.pool.as_ref())
                     .ok_or_else(|| invalid("an imported member has no pool"))?
                     .0
                     .clone(),

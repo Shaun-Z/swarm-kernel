@@ -5,7 +5,7 @@
 
 use swarm_kernel_core::authz::{Action, Decision as CoreDecision, DenyReason, Liveness, authorize};
 use swarm_kernel_core::ext_paseo::shadow::{CapturePoint, WindowScope};
-use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
+use swarm_kernel_core::ext_paseo::{PROPOSE, READ};
 use swarm_kernel_core::ids::MemberId;
 use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{Grant, Policy};
@@ -170,19 +170,6 @@ fn authz(
     actor: &str,
     action: Action<'_>,
 ) -> Draft {
-    decide_with(facts, before, actor, |live, actor| {
-        authorize(policy, live, actor, action)
-    })
-}
-
-/// The shared frame of [`authz`] and the guide rules: liveness from the facts, and
-/// `facts_missing` when one was unknown.
-fn decide_with(
-    facts: &dyn Facts,
-    before: &CapturePoint,
-    actor: &str,
-    decide: impl FnOnce(&dyn Liveness, &MemberId) -> CoreDecision,
-) -> Draft {
     let Ok(actor) = MemberId::parse(actor) else {
         return Draft::unavailable("facts_missing");
     };
@@ -191,7 +178,7 @@ fn decide_with(
         before,
         unknown: std::cell::RefCell::new(Vec::new()),
     };
-    let decision = decide(&live, &actor);
+    let decision = authorize(policy, &live, &actor, action);
     let unknown = !live.unknown.borrow().is_empty();
     let mut draft = if decision.is_allowed() {
         Draft::decided(KernelOutcome::Allow, None)
@@ -386,13 +373,17 @@ fn model_guide(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &ModelG
     let Some(actor) = member(&d.actor_member_id) else {
         return Draft::unavailable("member_missing");
     };
-    let action = match d.action {
-        ModelGuideAction::Read | ModelGuideAction::List => GuideAction::Read,
-        ModelGuideAction::Propose | ModelGuideAction::Review => GuideAction::Propose,
+    let kind = match d.action {
+        ModelGuideAction::Read | ModelGuideAction::List => READ,
+        ModelGuideAction::Propose | ModelGuideAction::Review => PROPOSE,
     };
-    decide_with(facts, at, actor.as_str(), |live, actor| {
-        authorize_guide(policy, live, actor, action)
-    })
+    authz(
+        policy,
+        facts,
+        at,
+        actor.as_str(),
+        Action::Capability { kind, scope: None },
+    )
 }
 
 fn apply(facts: &dyn Facts, stage: StageName, d: &Apply) -> Draft {
@@ -510,7 +501,7 @@ fn projection(
 
 /// The status provider counts (SPEC §13.5, a3d3ac2): a live member outside the
 /// window's policy makes the stage `incomplete` / `policy_stale`; then the provider
-/// set (per_provider keys and the providers of live-bound policy members, as the
+/// set (the policy's pools and the providers of live-bound policy members, as the
 /// native set counts only live sessions; an extra queued-only row is accepted and
 /// ignored, SPEC 66d1814), each cap, then the running members (bound
 /// occupancy `running` or `awaiting_permission`, the native `running` count). A
@@ -542,10 +533,10 @@ fn pool_counts(
         .map(|m| (m, facts.member(m.id.as_str(), at)))
         .filter(|(_, f)| f.live == Some(true))
         .collect();
-    // Shadow comparison runs on format-1 policies, whose members all have a pool
-    // (their provider); `pools` is the extension's `pool_counts` key set.
-    let per_provider = &policy.concurrency().pools;
-    let mut expected: BTreeSet<&str> = per_provider.keys().map(|p| p.as_str()).collect();
+    // A pool is the native provider here, and natively every member has one. The row of a
+    // live member without a pool is therefore outside the set below: a difference.
+    let pools = &policy.concurrency().pools;
+    let mut expected: BTreeSet<&str> = pools.keys().map(|p| p.as_str()).collect();
     expected.extend(
         live.iter()
             .filter_map(|(m, _)| m.pool.as_ref().map(|p| p.as_str())),
@@ -570,7 +561,7 @@ fn pool_counts(
     // policy does not have.
     let cap_differs = counts
         .iter()
-        .any(|c| c.cap.map(|v| v.get()) != per_provider.get(&c.provider.0).map(|v| u64::from(*v)));
+        .any(|c| c.cap.map(|v| v.get()) != pools.get(&c.provider.0).map(|v| u64::from(*v)));
     if cap_differs {
         draft.differs = Some("cap_differs");
         return;
@@ -907,13 +898,13 @@ mod tests {
     #[test]
     fn an_incomplete_overlay_makes_every_generated_endpoint_lineage_unknown() {
         let policy: Policy = serde_json::from_value::<PolicyWire>(json!({
-            "format": 1, "orchestrator_member_id": "lead",
+            "format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "r"}],
             "members": [
-                {"member_id": "lead", "role_id": "r", "provider": "codex"},
-                {"member_id": "bob", "role_id": "r", "provider": "codex"},
-                {"member_id": "g0", "role_id": "r", "provider": "codex", "parent_member_id": "lead"}],
-            "concurrency": {"per_provider": {}, "expiry_minutes": 30}}))
+                {"member_id": "lead", "role_id": "r", "pool": "codex"},
+                {"member_id": "bob", "role_id": "r", "pool": "codex"},
+                {"member_id": "g0", "role_id": "r", "pool": "codex", "parent_member_id": "lead"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30}}))
         .unwrap()
         .to_core()
         .unwrap();
@@ -1094,13 +1085,13 @@ mod tests {
         // lead → g0 (generated, may spawn).
         let policy = |spawn_policy: Option<serde_json::Value>| -> Policy {
             let mut p = json!({
-                "format": 1, "orchestrator_member_id": "lead",
+                "format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "r", "grants": [{"capability": "swarm.spawn"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "r", "provider": "codex"},
-                    {"member_id": "g0", "role_id": "r", "provider": "codex",
+                    {"member_id": "lead", "role_id": "r", "pool": "codex"},
+                    {"member_id": "g0", "role_id": "r", "pool": "codex",
                         "parent_member_id": "lead"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}});
+                "concurrency": {"pools": {}, "expiry_minutes": 30}});
             if let Some(s) = spawn_policy {
                 p["spawn_policy"] = s;
             }
@@ -1111,7 +1102,7 @@ mod tests {
         };
         let limits = |change: serde_json::Value| {
             let mut s = json!({"auto_approve": true, "max_generated_members": 2, "max_depth": 2,
-                "allowed_providers": ["codex"]});
+                "allowed_pools": ["codex"]});
             for (k, v) in change.as_object().unwrap() {
                 s[k] = v.clone();
             }
@@ -1175,7 +1166,7 @@ mod tests {
             ),
             // Several reasons: the first in order is the cause.
             (
-                json!({"max_depth": 0, "allowed_providers": []}),
+                json!({"max_depth": 0, "allowed_pools": []}),
                 json!({}),
                 "depth",
             ),

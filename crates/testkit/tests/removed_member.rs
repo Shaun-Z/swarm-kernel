@@ -43,15 +43,15 @@ mod tests {
     fn policy(members: &[&str]) -> Value {
         let members: Vec<Value> = members
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "boss", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "boss", "pool": "codex"}))
             .collect();
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                 {"capability": "team.message", "scope": "*"}]}],
             "members": members,
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                "allowed_providers": ["codex"]}})
+                "allowed_pools": ["codex"]}})
     }
 
     /// `driver` owns the sessions of lead and alice.

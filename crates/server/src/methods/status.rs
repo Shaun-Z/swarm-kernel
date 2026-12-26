@@ -9,7 +9,6 @@ use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
 use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
 use swarm_kernel_core::policy::{Grant, MemberOrigin as PolicyOrigin};
@@ -116,7 +115,6 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.kernel_record(&swarm)?;
         self.check_attached(caller, &record)?;
-        self.check_shape(&swarm, &p.capability.0, p.scope.as_ref())?;
         self.take_check(CheckKey::Driver(caller.principal, swarm))?;
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
@@ -152,7 +150,6 @@ impl<S: Store> Service<S> {
     ) -> Outcome {
         let own = self.own_credential(caller)?;
         let record = self.kernel_record(&own.swarm)?;
-        self.check_shape(&own.swarm, &p.capability.0, p.scope.as_ref())?;
         self.take_check(CheckKey::Member(own.swarm, own.member.clone()))?;
         let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
         let who = format!(
@@ -177,31 +174,6 @@ impl<S: Store> Service<S> {
         )
     }
 
-    /// The shape rules of a question that need the policy's format.
-    fn check_shape(
-        &mut self,
-        swarm: &SwarmId,
-        capability: &CheckedCapability,
-        scope: Option<&ScopeEntry>,
-    ) -> Result<(), KernelError> {
-        // Rule (a), format 1: the guide-proposal capability takes no scope.
-        if *capability == CheckedCapability::SwarmPropose && scope.is_some() {
-            return Err(invalid("swarm.propose takes no scope"));
-        }
-        // Each policy format knows its own names (SPEC §15.6): format 1 has no
-        // `swarm.terminate` and no extension names, format 2 no `swarm.propose` and no
-        // `paseo.read`. This is part of the shape, so it comes before the budget
-        // (§14.11 "Order and audit"): a name outside the format spends no token.
-        // The format comes from the cached policy alone; the effective membership
-        // (live lineage, grant lists) is loaded only after a token is taken, so a
-        // refused check does no lineage work (verifier-critical #104 item 7).
-        let format = self.policy(swarm)?.ok_or_else(not_found)?.format();
-        if !capability.in_format(format) {
-            return Err(invalid("the capability is not part of the policy's format"));
-        }
-        Ok(())
-    }
-
     /// One token of `key`'s budget, or `busy`.
     fn take_check(&mut self, key: CheckKey) -> Result<(), KernelError> {
         let mono = self.mono();
@@ -222,10 +194,8 @@ impl<S: Store> Service<S> {
     ) -> Outcome {
         let swarm = record.swarm;
         let live = self.live(&swarm)?;
-        // Rules (a)–(c), format 1: the guide rules keep the plugin's Orchestrator/
-        // explicit-grant semantics (`canProposeModelGuide`, `canReadModelGuide`,
-        // `ext_paseo`). Format 2 drops them (SPEC §15.6): every question, extension
-        // capabilities included, uses the generic presence rule.
+        // Every question, extension capabilities included, uses the generic presence rule
+        // (SPEC §15.6), with one exception:
         // `team.message` with a recipient scope is `message.send`'s own decision
         // (Lead ruling #1720): the same function, rule-4 topology exception
         // included. A scope that is not a member ID names no recipient.
@@ -238,18 +208,12 @@ impl<S: Store> Service<S> {
                     Err(_) => Decision::Deny(DenyReason::UnknownTarget),
                 }
             }
-            (CheckedCapability::SwarmPropose, _) => {
-                authorize_guide(&members.effective(), &live, q.member, GuideAction::Propose)
-            }
-            (CheckedCapability::PaseoRead, None) => {
-                authorize_guide(&members.effective(), &live, q.member, GuideAction::Read)
-            }
             (capability, scope) => authorize_with_ceiling(
                 &members.effective(),
                 &live,
                 q.member,
                 Action::Capability {
-                    kind: capability.core_kind(),
+                    kind: capability.as_str(),
                     scope: scope.map(ScopeEntry::as_str),
                 },
                 q.ceiling,

@@ -57,18 +57,18 @@ fn fixture() -> Value {
     json!({
         "clock": {"now_utc_ms": NOW},
         "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator"},
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         },
         "principals": {
             "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},

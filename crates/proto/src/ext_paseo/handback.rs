@@ -499,10 +499,10 @@ mod tests {
                 "last_origin_seq": 2,
                 "policy_digest": format!("sha256:{}", "ab".repeat(32))
             },
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator", "grants": [{"capability": "shell"}]}],
-                "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {"claude": 1}, "expiry_minutes": 30}},
+                "members": [{"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {"claude": 1}, "expiry_minutes": 30}},
             "lineage": [
                 {"member_id": "kid", "generation": 1, "parent_member_id": "lead",
                     "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],

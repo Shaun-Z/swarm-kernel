@@ -106,10 +106,10 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}],
-            "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "orchestrator", "pool": "claude"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     /// A `kernel` Swarm whose operator is scoped to `ITEMS` further Swarms.
@@ -493,7 +493,7 @@ mod tests {
                 "expected_session": {"session_id": boss, "epoch": 1}}]});
         let mut f = full_swarm("boss", "policy.commit", &commit);
         let members = f["policy"]["members"].as_array_mut().unwrap();
-        members.push(json!({"member_id": "boss", "role_id": "orchestrator", "provider": "claude"}));
+        members.push(json!({"member_id": "boss", "role_id": "orchestrator", "pool": "claude"}));
         f["sessions"]
             .as_array_mut()
             .unwrap()

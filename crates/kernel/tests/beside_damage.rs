@@ -29,11 +29,11 @@ mod tests {
     fn harness() -> Harness<SqliteStore> {
         let h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
                 "members": [{"member_id": "lead", "role_id": "orchestrator",
-                    "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+                    "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}}

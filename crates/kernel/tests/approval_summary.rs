@@ -602,24 +602,29 @@ mod tests {
         assert_eq!(got, want.lines().collect::<Vec<_>>(), "{shown}");
     }
 
-    /// The first policy of a Swarm on the native path, in the old format, and the change from
-    /// it to the new one. There are no generated members and no plan.
+    /// The first policy of a Swarm on the native path, and one that takes its Orchestrator
+    /// away. There are no generated members and no plan.
     #[test]
-    fn a_commit_on_a_native_swarm_in_the_old_format() {
-        let v1 = |lead: Value| {
-            json!({"format": 1, "orchestrator_member_id": "lead",
+    fn a_commit_on_a_native_swarm() {
+        let with_lead = |lead: Value| {
+            json!({"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "o", "grants": lead}, {"role_id": "r"}],
-                "members": [{"member_id": "lead", "role_id": "o", "provider": "claude"},
-                    {"member_id": "bob", "role_id": "r", "provider": "codex"}],
-                "concurrency": {"per_provider": {"claude": 2}, "expiry_minutes": 30}})
+                "members": [{"member_id": "lead", "role_id": "o", "pool": "claude"},
+                    {"member_id": "bob", "role_id": "r", "pool": "codex"}],
+                "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}})
         };
-        let v2 = json!({"format": 2, "roles": [role("r", json!([]))],
+        let second = json!({"format": 2, "roles": [role("r", json!([]))],
             "members": [{"member_id": "bob", "role_id": "r", "pool": "codex"}],
             "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}});
-        let first = v1(json!([{"capability": "team.message"}]));
+        let first = with_lead(json!([{"capability": "team.message"}]));
         for (revision, before, next, want) in [
             (0, Value::Null, &first, include_str!("summary/first.txt")),
-            (1, first.clone(), &v2, include_str!("summary/format-2.txt")),
+            (
+                1,
+                first.clone(),
+                &second,
+                include_str!("summary/second.txt"),
+            ),
         ] {
             let h: Harness<SqliteStore> = authority_harness(&json!({
                 "clock": {"now_utc_ms": NOW}, "policy": before,
@@ -770,11 +775,11 @@ mod tests {
         let without = |gone: &str| {
             let all = ["lead", "bob", "carol"].into_iter().filter(|m| *m != gone);
             let members: Vec<Value> = all
-                .map(|m| json!({"member_id": m, "role_id": "r", "provider": "codex"}))
+                .map(|m| json!({"member_id": m, "role_id": "r", "pool": "codex"}))
                 .collect();
-            json!({"format": 1, "orchestrator_member_id": "lead",
+            json!({"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "r", "grants": []}], "members": members,
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}})
+                "concurrency": {"pools": {}, "expiry_minutes": 30}})
         };
         let mut h: Harness<SqliteStore> = authority_harness(&json!({
             "clock": {"now_utc_ms": NOW}, "policy": without("none"),

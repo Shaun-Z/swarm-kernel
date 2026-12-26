@@ -6,18 +6,17 @@ Approve this kernel request?
   swarm:          swarm_0123456789ABCDEFGHJKMNPQRS title (none recorded)
   authority:      native
   revision:       0 -> 1
-  policy format:  1
   removed:        0
   changed:        0
   coming back:    0
   adopted:        0
   added:          2
-    "bob" role "r" pool "codex" grants: default rules: every capability except swarm.spawn (unscoped)
+    "bob" role "r" pool "codex" grants: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
     "lead" role "o" pool "claude" grants: "team.message" unscoped
   unchanged:      0 members
   other Roles:    unchanged
   contact_members: (none)
-  orchestrator:   "lead"
+  orchestrator:   "lead" (display only)
   pool caps:      "claude" 2 (any other pool is uncapped)
   expiry_minutes: 30
   spawn_policy:   (absent: defaults) auto_approve false max_generated_members 6 max_depth 2 allowed_pools [] rate (none) out_of_policy refuse

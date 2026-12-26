@@ -6,7 +6,6 @@ Approve this kernel request?
   swarm:          swarm_0123456789ABCDEFGHJKMNPQRS title "Release"
   authority:      kernel
   revision:       1 -> 2
-  policy format:  2
   removed:        1
     "lead" role "spawner" pool (none: uncapped) grants: "swarm.spawn" unscoped; "web.search" unscoped
   ended with them, and everything below them when the change is made:

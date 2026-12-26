@@ -240,7 +240,7 @@
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
           },
           "maxItems": 32
         },
@@ -309,7 +309,7 @@
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
           },
           "maxItems": 32
         },
@@ -362,7 +362,7 @@
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
           },
           "maxItems": 32
         },
@@ -561,7 +561,7 @@
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
           },
           "maxItems": 32
         },

@@ -11,9 +11,9 @@ mod tests {
     use swarm_kernel_testkit::vectors::authority_harness;
 
     fn policy(expiry: u64) -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead", "roles": [{"role_id": "r"}],
-            "members": [{"member_id": "lead", "role_id": "r", "provider": "codex"}],
-            "concurrency": {"per_provider": {}, "expiry_minutes": expiry}})
+        json!({"format": 2, "orchestrator_member_id": "lead", "roles": [{"role_id": "r"}],
+            "members": [{"member_id": "lead", "role_id": "r", "pool": "codex"}],
+            "concurrency": {"pools": {}, "expiry_minutes": expiry}})
     }
 
     const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";

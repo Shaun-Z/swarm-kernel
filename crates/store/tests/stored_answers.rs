@@ -56,11 +56,11 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss",
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
-            "members": [{"member_id": "lead", "role_id": "boss", "provider": "p"}],
-            "concurrency": {"per_provider": {"p": 1}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "boss", "pool": "p"}],
+            "concurrency": {"pools": {"p": 1}, "expiry_minutes": 30}})
     }
 
     fn host() -> Value {

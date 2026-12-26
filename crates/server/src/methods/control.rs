@@ -6,7 +6,6 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::error::Reason;
 use swarm_kernel_core::ids::{ProjectId, SwarmId};
 use swarm_kernel_core::lineage::LifecycleWrite;
-use swarm_kernel_core::policy::PolicyFormat;
 use swarm_kernel_core::traits::{NewSwarm, PrincipalRef};
 use swarm_kernel_core::traits::{PolicyRecord, SwarmRecord};
 use swarm_kernel_proto::envelope::Method;
@@ -70,9 +69,6 @@ impl<S: Store> Service<S> {
             .policy
             .to_core()
             .map_err(|_| invalid("the policy is not valid"))?;
-        if next.format() != PolicyFormat::V2 {
-            return Err(invalid("swarm.create takes policy format 2"));
-        }
         if next.has_generated_members() {
             return Err(refused(Reason::GeneratedMemberInPolicy));
         }

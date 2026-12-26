@@ -1378,7 +1378,7 @@
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
             },
             "policy": {
-              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
+              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy_v0_4"
             }
           },
           "required": [
@@ -1595,7 +1595,7 @@
               "$ref": "#/$defs/handback_header"
             },
             "policy": {
-              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
+              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy_v0_4"
             },
             "lineage": {
               "type": "array",
@@ -2909,7 +2909,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
         },
         "candidate": {
-          "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy",
+          "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy_v0_4",
           "description": "The candidate the plugin validated, when it fits in 16 KiB; otherwise the comparison is incomplete (candidate_missing)."
         },
         "validation": {
@@ -5185,7 +5185,7 @@
       "type": "array",
       "maxItems": 32,
       "items": {
-        "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+        "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
       },
       "description": "Normalized grant list as in policy.json."
     },

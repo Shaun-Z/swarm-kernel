@@ -49,14 +49,8 @@ fn ceiling_text(ceiling: Option<&[GrantWire]>) -> Result<String, KernelError> {
     }
 }
 
-/// The entries as grants, each part of the policy's format (SPEC §15.7).
-fn ceiling_grants(members: &Members, entries: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
-    let format = members.policy.format();
-    if !entries.iter().all(|g| g.in_format(format)) {
-        return Err(invalid(
-            "a ceiling entry is not part of the policy's format",
-        ));
-    }
+/// The entries as grants (SPEC §15.7).
+fn ceiling_grants(entries: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
     entries
         .iter()
         .map(grant_to_core)
@@ -311,7 +305,7 @@ impl<S: Store> Service<S> {
         member: &MemberId,
         entries: &[GrantWire],
     ) -> Result<(), KernelError> {
-        let grants = ceiling_grants(members, entries)?;
+        let grants = ceiling_grants(entries)?;
         let live = self.live(swarm)?;
         match ceiling_delegable(&members.effective(), &live, member, &grants) {
             Decision::Allow => {
@@ -332,7 +326,7 @@ impl<S: Store> Service<S> {
         member: &MemberId,
         entries: &[GrantWire],
     ) -> Result<Vec<ReliedSession>, KernelError> {
-        let grants = ceiling_grants(members, entries)?;
+        let grants = ceiling_grants(entries)?;
         let live = self.live(swarm)?.assuming(member);
         let mut lineage = members.entries.clone();
         if let Some(e) = lineage.get_mut(member) {

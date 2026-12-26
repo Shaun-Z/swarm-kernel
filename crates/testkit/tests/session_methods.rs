@@ -436,8 +436,8 @@ mod tests {
         h.service.store_mut().seed_policy(record).expect("seed");
     }
 
-    /// Every credential of the member spends one budget, a malformed or format-1-only
-    /// question spends none, and the audit names the credential.
+    /// Every credential of the member spends one budget, a question about a
+    /// name that does not exist spends none, and the audit names the credential.
     fn check_budget<S: FixtureStore>() {
         let mut h = harness::<S>();
         let first = credential(&mut h, ALICE, None);
@@ -699,33 +699,6 @@ mod tests {
         }
     }
 
-    /// Under a format-1 policy, whose drivers may ask about `swarm.propose` and
-    /// `paseo.read`, a session still may not: their rules know no ceiling.
-    fn format_1_names<S: FixtureStore>() {
-        let mut f = fixture();
-        f["policy"] = json!({"format": 1, "orchestrator_member_id": "lead",
-            "roles": [{"role_id": "plain"}],
-            "members": [
-                {"member_id": "lead", "role_id": "plain", "provider": "claude"},
-                {"member_id": "alice", "role_id": "plain", "provider": "claude"},
-                {"member_id": "bob", "role_id": "plain", "provider": "claude"}],
-            "concurrency": {"per_provider": {"claude": 1}, "expiry_minutes": 30}});
-        let mut h = attached::<S>(&f);
-        let c = credential(&mut h, LEAD, None);
-        for name in ["swarm.propose", "paseo.read"] {
-            let q = json!({"capability": name, "purpose": "p"});
-            let r = act(&mut h, &c, "capability.check", &q);
-            assert_eq!(r.code(), Some("invalid_params"), "{name}");
-            let q = with(
-                with(q, "swarm_id", json!(SWARM)),
-                "actor",
-                json!({"session_id": LEAD, "epoch": 1}),
-            );
-            let r = call(&mut h, "driver_a", "capability.check", &q);
-            assert!(r.ok().is_some(), "{name}: {r:?}");
-        }
-    }
-
     /// The admission gate of an open switch holds for a session, whose request names
     /// no Swarm; reads go on.
     fn open_switch<S: FixtureStore>() {
@@ -789,11 +762,6 @@ mod tests {
     #[test]
     fn a_replaced_session_and_a_removed_member_are_refused() {
         both!(ended_without_a_revocation);
-    }
-
-    #[test]
-    fn a_session_may_not_ask_the_format_1_names() {
-        both!(format_1_names);
     }
 
     #[test]

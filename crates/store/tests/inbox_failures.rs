@@ -74,7 +74,7 @@ mod tests {
             .collect();
         let members: Vec<Value> = MEMBERS
             .iter()
-            .map(|m| json!({"member_id": m, "role_id": "w", "provider": "codex"}))
+            .map(|m| json!({"member_id": m, "role_id": "w", "pool": "codex"}))
             .collect();
         json!({
             "clock": {"now_utc_ms": NOW},
@@ -89,11 +89,11 @@ mod tests {
     }
 
     fn policy(members: &[Value]) -> Value {
-        json!({"format": 1, "orchestrator_member_id": "carol",
+        json!({"format": 2, "orchestrator_member_id": "carol",
             "roles": [{"role_id": "w",
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
             "members": members,
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     fn harness(f: &Value) -> H {
@@ -177,7 +177,7 @@ mod tests {
         f["messages"][2]["from_member_id"] = json!("dave");
         let mute = json!({"role_id": "mute", "grants": []});
         f["policy"]["roles"].as_array_mut().unwrap().push(mute);
-        let dave = json!({"member_id": "dave", "role_id": "mute", "provider": "codex"});
+        let dave = json!({"member_id": "dave", "role_id": "mute", "pool": "codex"});
         f["policy"]["members"].as_array_mut().unwrap().push(dave);
         let mut h = harness(&f);
         let who = bob(&mut h);

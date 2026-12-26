@@ -6,12 +6,11 @@ Approve this kernel request?
   swarm:          swarm_0123456789ABCDEFGHJKMNPQRS title (none recorded)
   authority:      native
   revision:       1 -> 2
-  policy format:  1 -> 2
   removed:        1
     "lead" role "o" pool "claude" grants: "team.message" unscoped
   changed:        1
     "bob"
-      grants before: default rules: every capability except swarm.spawn (unscoped)
+      grants before: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
       grants after: none
   coming back:    0
   adopted:        0
@@ -20,7 +19,7 @@ Approve this kernel request?
   other Roles:    unchanged
   contact_members: unchanged
   orchestrator:   changed
-    before: "lead"
+    before: "lead" (display only)
     after:  (none) (display only)
   pool caps:      unchanged
   expiry_minutes: unchanged

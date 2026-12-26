@@ -2353,7 +2353,7 @@ mod tests {
         const SWARM: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
         const NODE: &str = "node_2123456789ABCDEFGHJKMNPQRS";
         let faults = || std::sync::Arc::new(NoFaults);
-        let policy = r#"{"format":1,"members":[]}"#;
+        let policy = r#"{"format":2,"members":[]}"#;
         for empty in [false, true] {
             let dir = ledger_at(if empty { "sound-empty" } else { "sound" }, "");
             let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
@@ -2631,7 +2631,7 @@ mod tests {
     /// Statements for a ledger with one Swarm, whose policy has `lead`.
     #[cfg(unix)]
     fn one_swarm() -> String {
-        let policy = r#"{"format":1,"members":[{"member_id":"lead"}]}"#;
+        let policy = r#"{"format":2,"members":[{"member_id":"lead"}]}"#;
         format!(
             "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
              INSERT INTO swarm_authority (swarm_id, authority, driver_epoch,

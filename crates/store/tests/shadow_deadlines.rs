@@ -19,10 +19,10 @@ mod tests {
 
     fn harness() -> H {
         H::from_fixture(&json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker"}],
-                "members": [{"member_id": "lead", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}},
+                "members": [{"member_id": "lead", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}},
             "policy_revision": 1,
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},

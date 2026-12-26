@@ -75,12 +75,12 @@ mod tests {
         };
         json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "alice",
+            "policy": {"format": 2, "orchestrator_member_id": "alice",
                 "roles": [{"role_id": "w",
                     "grants": [{"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "alice", "role_id": "w", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "w", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                "members": [{"member_id": "alice", "role_id": "w", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "w", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": driver(DRV), "stranger": driver(OTHER_DRV)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",

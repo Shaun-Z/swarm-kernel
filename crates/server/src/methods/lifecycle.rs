@@ -30,7 +30,7 @@ use swarm_kernel_core::lineage::{
     ProposalState, SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow, SpawnPolicy,
     SpawnReason, TerminateScope, TerminationReason, exempt_gate_closed,
 };
-use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
+use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{
     OpenRows, PolicyRecord, SessionRecord, SessionsOf, UsedId, WallMs, policy_digest,
 };
@@ -544,12 +544,7 @@ impl<S: Store> Service<S> {
         if self.is_used(&swarm, &member_id)? {
             return Err(refused(Reason::MemberExists));
         }
-        // 3. Chain authorization and delegation. The requested grants use the
-        // vocabulary of the policy's format (SPEC §15.6).
-        let format = members.policy.format();
-        if !p.grants.iter().all(|g| g.in_format(format)) {
-            return Err(invalid("a grant is not part of the policy's format"));
-        }
+        // 3. Chain authorization and delegation.
         let grants = core_grants(&p.grants)?;
         let live = self.live(&swarm)?;
         check(authorize(
@@ -1487,11 +1482,6 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
         let record = self.authority_of(swarm)?;
         if !record.is_kernel() {
-            // Format 2 on a `native` Swarm needs the `ext.paseo` echo (SPEC §15.10,
-            // §15.12).
-            if next.format() == PolicyFormat::V2 && !caller.extension {
-                return Err(refused(Reason::NotKernelAuthority));
-            }
             // The plan exists only on `kernel` Swarms (§14.8).
             if p.has_plan_fields() {
                 return Err(invalid("plan is refused on a native Swarm"));

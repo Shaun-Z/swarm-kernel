@@ -16,7 +16,7 @@ use swarm_kernel_core::authz::{Liveness, effective_grants};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{BindingKind, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, ProposalState};
-use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
+use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{SessionRecord, UsedId};
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::lifecycle::{PlanEntryWire, ResolveAction};
@@ -40,9 +40,8 @@ pub struct Adopted {
 #[derive(Clone, Debug)]
 pub struct RightsBefore {
     pub pool: PoolId,
-    /// What it and everybody above it hold; `None` stands for the default rules of `format`.
+    /// What it and everybody above it hold; `None` stands for the default rules.
     pub grants: Option<Vec<Grant>>,
-    pub format: PolicyFormat,
 }
 
 /// A member keeps its rights while it or a member above it has no session.
@@ -223,7 +222,6 @@ impl<S: Store> Service<S> {
             Some(policy) if !adopted.is_empty() => Arc::new(policy),
             _ => return Ok(Vec::new()),
         };
-        let format = policy.format();
         let members = self.members_under(swarm, policy)?;
         let effective = members.effective();
         let mut rights = Vec::new();
@@ -235,7 +233,6 @@ impl<S: Store> Service<S> {
                 pool: live.pool,
                 grants: effective_grants(&effective, &Everybody, &a.member, None)
                     .unwrap_or_else(|_| Some(Vec::new())),
-                format,
             });
         }
         Ok(rights)

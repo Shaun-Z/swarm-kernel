@@ -45,17 +45,17 @@ mod tests {
         let mut scope: Vec<String> = (0..15).map(|_| "a".repeat(1_000)).collect();
         scope.push("b".repeat(tail));
         json!({
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator", "grants": [{"capability": "team.message", "scope": "*"}]},
                 {"role_id": "wide", "grants": [{"capability": "files.read", "scope": scope}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "wide", "provider": "codex"}
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "wide", "pool": "codex"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         })
     }
 

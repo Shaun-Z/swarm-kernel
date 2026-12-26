@@ -79,7 +79,7 @@ mod tests {
         json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator", "grants": [
@@ -87,14 +87,14 @@ mod tests {
                     {"role_id": "worker", "grants": grants}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "carol", "role_id": "worker", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "carol", "role_id": "worker", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                    "allowed_providers": ["codex"]}
+                    "allowed_pools": ["codex"]}
             },
             "authority": {SWARM: kernel, OTHER: kernel},
             "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
@@ -1714,9 +1714,9 @@ mod tests {
         f["config"] = json!({"max_frame": 16_384});
         let caps: serde_json::Map<String, Value> =
             (0..64).map(|i| (long("p", i), json!(1))).collect();
-        f["policy"]["concurrency"]["per_provider"] = Value::Object(caps);
+        f["policy"]["concurrency"]["pools"] = Value::Object(caps);
         for m in f["policy"]["members"].as_array_mut().unwrap() {
-            m["provider"] = json!(long("p", 0));
+            m["pool"] = json!(long("p", 0));
         }
         let member = long("a", 0);
         f["policy"]["members"][1]["member_id"] = json!(member);

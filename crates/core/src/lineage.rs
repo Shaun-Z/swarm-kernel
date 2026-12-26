@@ -665,14 +665,6 @@ impl<'a> Effective<'a> {
 }
 
 impl Membership for Effective<'_> {
-    fn format(&self) -> crate::policy::PolicyFormat {
-        self.policy.format()
-    }
-
-    fn orchestrator(&self) -> Option<&MemberId> {
-        self.policy.orchestrator()
-    }
-
     fn is_contact(&self, id: &MemberId) -> bool {
         self.policy.contact_members().contains(id)
     }

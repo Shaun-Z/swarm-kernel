@@ -64,13 +64,13 @@ mod tests {
         };
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}},
+                    "max_depth": 2, "allowed_pools": ["codex"]}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -340,10 +340,10 @@ mod tests {
             };
             let mut h = authority_harness::<SqliteStore>(&json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [{"role_id": "boss"}],
-                    "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                    "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                    "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                    "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
                 "principals": {
                     "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, SWARM2]},
                     "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM, SWARM2],
@@ -553,12 +553,12 @@ mod tests {
         let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}},
+                    "max_depth": 2, "allowed_pools": ["codex"]}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, ELSEWHERE]},
                 "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM, ELSEWHERE],

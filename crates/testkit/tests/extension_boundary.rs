@@ -457,11 +457,6 @@ mod tests {
         ),
         (
             "proto/src/authority.rs",
-            "H1-7",
-            &[("format1_capability", 1), ("paseo", 12)],
-        ),
-        (
-            "proto/src/authority.rs",
             "stays: one Rust type for an answer with and without the echo; `ext_paseo/visible.rs` takes the fields of the extension out",
             &[
                 ("NativeMode", 3),
@@ -470,6 +465,7 @@ mod tests {
                 ("TransitionView", 3),
                 ("mode_revision", 5),
                 ("native_mode", 4),
+                ("paseo", 5),
                 ("placement", 4),
                 ("registration", 1),
                 ("registration_revision", 1),
@@ -487,7 +483,6 @@ mod tests {
             "stays: the revision of the core `placement`",
             &[("placement_revision", 3)],
         ),
-        ("proto/src/credential.rs", "H1-7", &[("paseo", 1)]),
         (
             "proto/src/envelope.rs",
             "stays: a request of the extension can name its Swarm by a window",
@@ -539,11 +534,7 @@ mod tests {
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[("paseo", 1), ("serves_extension", 2)],
         ),
-        (
-            "proto/src/wire.rs",
-            "H1-7",
-            &[("PROPOSE", 1), ("paseo", 21)],
-        ),
+        ("proto/src/wire.rs", "H1-7", &[("paseo", 7)]),
         (
             "proto/src/wire.rs",
             "stays: `placement` of `swarm.create` is one opaque text",
@@ -754,11 +745,6 @@ mod tests {
             "server/src/methods/operator.rs",
             "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
             &[("was_switched", 1)],
-        ),
-        (
-            "server/src/methods/status.rs",
-            "H1-7",
-            &[("GuideAction", 3), ("authorize_guide", 3), ("paseo", 2)],
         ),
         (
             "server/src/service.rs",

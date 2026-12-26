@@ -23,14 +23,14 @@ macro_rules! service_tests {
     const NOW: u64 = 1_700_000_000_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                {"member_id": "carol", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}})
     }
 
     fn msg(seq: u64, from: &str, to: &str) -> Value {
@@ -997,7 +997,7 @@ macro_rules! service_tests {
     #[test]
     fn a_handoff_holds_the_slot_until_the_next_occupancy_report() {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         // D1 alice→bob and D2 alice→carol: different recipients, one codex slot.
         fx["messages"][1] = msg(2, "alice", "carol");
         let mut h = Harness::<S>::from_fixture(&fx).unwrap();
@@ -1024,7 +1024,7 @@ macro_rules! service_tests {
     /// D1 alice→bob and D2 carol→bob queued, one codex slot.
     fn capped_at_one() -> Harness<S> {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         Harness::<S>::from_fixture(&fx).unwrap()
     }
 
@@ -1187,7 +1187,7 @@ macro_rules! service_tests {
     #[test]
     fn a_failed_reconcile_leaves_occupancy_unchanged() {
         let mut fx = fixture(false);
-        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        fx["policy"]["concurrency"]["pools"]["codex"] = json!(1);
         fx["messages"][1] = msg(2, "alice", "carol");
         let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         let d = h.caller("driver").unwrap();

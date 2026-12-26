@@ -18,15 +18,15 @@ macro_rules! shadow_tests {
     const NOW: u64 = 1_700_000_000_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                "allowed_providers": ["codex"], "out_of_policy": "propose"}})
+                "allowed_pools": ["codex"], "out_of_policy": "propose"}})
     }
 
     fn fixture() -> Value {
@@ -692,7 +692,7 @@ macro_rules! shadow_tests {
                 with(json!({"provider": "claude", "running": 0, "queued": 2, "cap": 2}))),
             projection("s-empty", 6, "status",
                 with(json!({"provider": "claude", "running": 0, "queued": 0}))),
-            // codex is expected (per_provider) but missing; the extra row alone
+            // codex is expected (a pool of the policy) but missing; the extra row alone
             // does not stand in for it.
             projection("s-missing", 7, "status", json!({"pool_counts": [
                 {"provider": "claude", "running": 0, "queued": 2}]})),
@@ -956,6 +956,37 @@ macro_rules! shadow_tests {
         );
     }
 
+    /// Each action on the model guide asks for its own capability of the extension.
+    #[test]
+    fn a_model_guide_action_is_compared_with_its_own_capability() {
+        let mut h = harness();
+        let mut policy = policy();
+        policy["roles"] = json!([
+            {"role_id": "orchestrator", "grants": [{"capability": "paseo:read"}]},
+            {"role_id": "worker", "grants": [{"capability": "paseo:swarm.propose"}]}]);
+        let params = json!({"swarm_id": SWARM, "expected_revision": 1,
+            "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy,
+            "operation_id": "c1"});
+        let o = who(&h, "operator");
+        h.call(&o, "policy.commit", &params).ok().unwrap();
+        let w = open(&mut h, "w1", 2);
+        // A member without a session may do nothing.
+        let facts = vec![bound("f1", 1, "lead"), bound("f2", 2, "alice")];
+        recorded(&submit(&mut h, "observer", &w, facts));
+        let mut ordinal = 2;
+        for (action, reads) in [("read", true), ("list", true), ("propose", false), ("review", false)] {
+            for (member, reader) in [("lead", true), ("alice", false)] {
+                ordinal += 1;
+                let id = format!("g-{action}-{member}");
+                let data = json!({"actor_member_id": member, "action": action});
+                let seen = stage(&id, ordinal, &format!("a-{id}"), "model_guide", "submit", "allow", data);
+                recorded(&submit(&mut h, "observer", &w, vec![seen]));
+                let want = if reads == reader { "allow" } else { "deny" };
+                let kernel = classification(&mut h, &w, &id).1; assert_eq!(kernel["outcome"], want, "{id} {kernel}");
+            }
+        }
+    }
+
     #[test]
     fn an_unknown_data_member_rejects_the_whole_call() {
         let mut h = harness();
@@ -1156,7 +1187,7 @@ macro_rules! shadow_tests {
 
     /// The Orchestrator may spawn; `g0` is a baseline generated member under it.
     fn lineage_policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator", "grants": [
                     {"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
@@ -1164,13 +1195,13 @@ macro_rules! shadow_tests {
                 {"role_id": "gen-g0", "grants": [
                     {"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                {"member_id": "g0", "role_id": "gen-g0", "provider": "codex", "parent_member_id": "lead"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                {"member_id": "g0", "role_id": "gen-g0", "pool": "codex", "parent_member_id": "lead"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30},
             "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
-                "allowed_providers": ["codex"], "out_of_policy": "propose"}})
+                "allowed_pools": ["codex"], "out_of_policy": "propose"}})
     }
 
     fn lineage_commit(h: &mut Harness<S>) {

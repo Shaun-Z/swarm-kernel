@@ -186,8 +186,8 @@ mod tests {
         let mut format1 = params("op-f1", "t1", json!([]));
         format1["policy"] = json!({"format": 1, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "r", "grants": []}],
-            "members": [{"member_id": "lead", "role_id": "r", "provider": "claude"}],
-            "concurrency": {"per_provider": {"claude": 1}, "expiry_minutes": 30}});
+            "members": [{"member_id": "lead", "role_id": "r", "pool": "claude"}],
+            "concurrency": {"pools": {"claude": 1}, "expiry_minutes": 30}});
         let mut generated = params("op-g", "t2", json!([]));
         generated["policy"]["members"]
             .as_array_mut()

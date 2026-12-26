@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::binding::Binding;
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ext_paseo;
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, Epoch, Handle, IdempotencyKey, MemberId, MessageId, NodeId,
     OperationId, PoolId, ProjectId, RoleId, Seq, SessionId, SwarmId, TeamId, ThreadId,
@@ -16,7 +15,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{
     Concurrency, ExtensionCapability, Grant, Member, MemberOrigin, MessageScope, Policy,
-    PolicyError, PolicyFormat, PolicyParts, Role,
+    PolicyError, PolicyParts, Role,
 };
 
 use crate::text::{
@@ -289,16 +288,7 @@ pub enum MessageScopeWire {
     Members(Vec<Str<MemberId>>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PaseoReadToolWire {
-    ListProviders,
-    ListModels,
-    InspectProvider,
-}
-
-/// One core grant; the `capability` member selects the variant. `swarm.propose` and
-/// `paseo.read` exist only in format 1, `swarm.terminate` only in format 2.
+/// One core grant; the `capability` member selects the variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "capability", deny_unknown_fields)]
 pub enum CoreGrantWire {
@@ -333,8 +323,6 @@ pub enum CoreGrantWire {
     Shell {},
     #[serde(rename = "web.search")]
     WebSearch {},
-    #[serde(rename = "swarm.propose")]
-    SwarmPropose {},
     #[serde(rename = "swarm.spawn")]
     SwarmSpawn {},
     #[serde(rename = "swarm.terminate")]
@@ -348,19 +336,9 @@ pub enum CoreGrantWire {
         )]
         scope: Option<MessageScopeWire>,
     },
-    #[serde(rename = "paseo.read")]
-    PaseoRead {
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        scope: Option<Vec<PaseoReadToolWire>>,
-    },
 }
 
-/// An extension capability grant `{capability: "<ns>:<name>", scope?}` (SPEC §15.6;
-/// format 2 only).
+/// An extension capability grant `{capability: "<ns>:<name>", scope?}` (SPEC §15.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionGrantWire {
@@ -398,22 +376,6 @@ impl<'de> Deserialize<'de> for GrantWire {
     }
 }
 
-impl GrantWire {
-    /// Whether the grant belongs to the vocabulary of `format` (SPEC §15.6).
-    pub fn in_format(&self, format: PolicyFormat) -> bool {
-        !matches!(
-            (self, format),
-            (
-                GrantWire::Core(CoreGrantWire::SwarmTerminate {}) | GrantWire::Extension(_),
-                PolicyFormat::V1
-            ) | (
-                GrantWire::Core(CoreGrantWire::SwarmPropose {} | CoreGrantWire::PaseoRead { .. }),
-                PolicyFormat::V2
-            )
-        )
-    }
-}
-
 /// A harness scope entry (glob or host): 1–1024 bytes, no controls. Carried, not
 /// interpreted, in 0.1.
 pub type ScopeText = crate::text::ScopeEntry;
@@ -436,14 +398,7 @@ pub struct RoleWire {
 pub struct MemberWire {
     pub member_id: Str<MemberId>,
     pub role_id: Str<RoleId>,
-    /// Format 1 (required there): the member's provider, read as its pool.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub provider: Option<Str<PoolId>>,
-    /// Format 2 (optional): the member's pool; absent is uncapped.
+    /// The member's pool; absent is uncapped.
     #[serde(
         default,
         deserialize_with = "present",
@@ -461,48 +416,26 @@ pub struct MemberWire {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConcurrencyWire {
-    /// Format 1 (required there).
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub per_provider: Option<BTreeMap<Str<PoolId>, u32>>,
-    /// Format 2 (required there).
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub pools: Option<BTreeMap<Str<PoolId>, u32>>,
+    pub pools: BTreeMap<Str<PoolId>, u32>,
     pub expiry_minutes: u32,
 }
 
-impl ConcurrencyWire {
-    /// The caps of the format's field, or `None` when the format's field is missing
-    /// or the other format's field is present.
-    pub fn caps(&self, format: PolicyFormat) -> Option<&BTreeMap<Str<PoolId>, u32>> {
-        match (format, &self.per_provider, &self.pools) {
-            (PolicyFormat::V1, Some(caps), None) | (PolicyFormat::V2, None, Some(caps)) => {
-                Some(caps)
-            }
-            _ => None,
-        }
-    }
-}
+/// The one policy format of 0.4 (SPEC §15.6).
+pub const POLICY_FORMAT: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyWire {
+    /// Always [`POLICY_FORMAT`].
     pub format: u8,
-    /// Required in format 1; optional and display-only in format 2 (SPEC §15.6).
+    /// Optional and display-only (SPEC §15.6).
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub orchestrator_member_id: Option<Str<MemberId>>,
-    /// Format 2 only (SPEC §15.6): 0–16 distinct configured members.
+    /// SPEC §15.6: 0–16 distinct configured members.
     #[serde(
         default,
         deserialize_with = "present",
@@ -536,20 +469,7 @@ pub struct SpawnPolicyWire {
     pub auto_approve: bool,
     pub max_generated_members: u32,
     pub max_depth: u32,
-    /// Format 1 (required there).
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub allowed_providers: Option<Vec<Str<PoolId>>>,
-    /// Format 2 (required there).
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub allowed_pools: Option<Vec<Str<PoolId>>>,
+    pub allowed_pools: Vec<Str<PoolId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -566,23 +486,11 @@ pub struct SpawnPolicyWire {
 }
 
 impl SpawnPolicyWire {
-    /// The allowed pools of the format's field (`allowed_providers` in format 1,
-    /// `allowed_pools` in format 2); the other format's field is refused.
-    pub fn pools(&self, format: PolicyFormat) -> Result<&[Str<PoolId>], PolicyWireError> {
-        match (format, &self.allowed_providers, &self.allowed_pools) {
-            (PolicyFormat::V1, Some(list), None) | (PolicyFormat::V2, None, Some(list)) => Ok(list),
-            _ => Err(PolicyWireError::FormatField),
-        }
-    }
-
-    pub fn to_core(
-        &self,
-        format: PolicyFormat,
-    ) -> Result<swarm_kernel_core::lineage::SpawnPolicy, PolicyWireError> {
+    pub fn to_core(&self) -> Result<swarm_kernel_core::lineage::SpawnPolicy, PolicyWireError> {
         if self.max_generated_members > 256 || self.max_depth > 16 {
             return Err(PolicyWireError::Range);
         }
-        let pools = self.pools(format)?;
+        let pools = &self.allowed_pools;
         if pools.len() > 64 {
             return Err(PolicyWireError::Size);
         }
@@ -617,8 +525,6 @@ impl SpawnPolicyWire {
 pub enum PolicyWireError {
     #[error("unsupported policy format")]
     Format,
-    #[error("a field is missing, or belongs to the other policy format")]
-    FormatField,
     #[error("a list exceeds its size limit or is empty")]
     Size,
     #[error("a scope list contains duplicates")]
@@ -645,10 +551,7 @@ pub fn grant_from_core(grant: &Grant) -> Option<GrantWire> {
     serde_json::from_value(wire).ok()
 }
 
-/// The core grant of a wire grant. Format 1's `paseo.read` and `swarm.propose` become
-/// the extension capabilities `paseo:read` and `paseo:swarm.propose` (SPEC §15.12),
-/// with `paseo.read`'s tool names as scope strings. Whether the grant belongs to a
-/// policy's format is [`GrantWire::in_format`].
+/// The core grant of a wire grant.
 pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
     let strings = |scope: &Option<Vec<ScopeText>>| -> Result<Option<Vec<String>>, PolicyWireError> {
         match scope {
@@ -656,11 +559,6 @@ pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
             Some(list) if list.is_empty() || list.len() > 256 => Err(PolicyWireError::Size),
             Some(list) => Ok(Some(list.iter().map(|s| s.as_str().to_owned()).collect())),
         }
-    };
-    let extension = |name: &str, scope| {
-        ExtensionCapability::parse(name)
-            .map(|capability| Grant::Extension { capability, scope })
-            .ok_or(PolicyWireError::FormatField)
     };
     let core = match grant {
         GrantWire::Extension(e) => {
@@ -683,7 +581,6 @@ pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
         },
         CoreGrantWire::Shell {} => Grant::Shell,
         CoreGrantWire::WebSearch {} => Grant::WebSearch,
-        CoreGrantWire::SwarmPropose {} => extension(ext_paseo::PROPOSE, None)?,
         CoreGrantWire::SwarmSpawn {} => Grant::SwarmSpawn,
         CoreGrantWire::SwarmTerminate {} => Grant::SwarmTerminate,
         CoreGrantWire::TeamMessage {
@@ -704,44 +601,16 @@ pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
                 scope: MessageScope::Members(members.iter().map(|m| m.0.clone()).collect()),
             }
         }
-        CoreGrantWire::PaseoRead { scope: None } => extension(ext_paseo::READ, None)?,
-        CoreGrantWire::PaseoRead { scope: Some(tools) } => {
-            if tools.is_empty() {
-                return Err(PolicyWireError::Size);
-            }
-            if !unique(tools) {
-                return Err(PolicyWireError::Duplicates);
-            }
-            let tools = tools
-                .iter()
-                .map(|t| {
-                    match t {
-                        PaseoReadToolWire::ListProviders => "list_providers",
-                        PaseoReadToolWire::ListModels => "list_models",
-                        PaseoReadToolWire::InspectProvider => "inspect_provider",
-                    }
-                    .to_owned()
-                })
-                .collect();
-            extension(ext_paseo::READ, Some(tools))?
-        }
     })
 }
 
 impl PolicyWire {
-    /// The policy's format: 1 or 2.
-    pub fn policy_format(&self) -> Result<PolicyFormat, PolicyWireError> {
-        match self.format {
-            1 => Ok(PolicyFormat::V1),
-            2 => Ok(PolicyFormat::V2),
-            _ => Err(PolicyWireError::Format),
-        }
-    }
-
-    /// Validates sizes and structure and builds the core policy (SPEC §7.1; format 2:
-    /// SPEC §15.6). Each format accepts only its own fields and grant vocabulary.
+    /// Validates sizes and structure and builds the core policy (SPEC §7.1,
+    /// §15.6).
     pub fn to_core(&self) -> Result<Policy, PolicyWireError> {
-        let format = self.policy_format()?;
+        if self.format != POLICY_FORMAT {
+            return Err(PolicyWireError::Format);
+        }
         if self.roles.is_empty()
             || self.roles.len() > 256
             || self.members.is_empty()
@@ -750,42 +619,28 @@ impl PolicyWire {
             return Err(PolicyWireError::Size);
         }
         let c = &self.concurrency;
-        let caps = c.caps(format).ok_or(PolicyWireError::FormatField)?;
+        let caps = &c.pools;
         if !(1..=swarm_kernel_core::availability::EXPIRY_MAX_MINUTES).contains(&c.expiry_minutes)
             || caps.len() > 64
             || caps.values().any(|v| !(1..=1024).contains(v))
         {
             return Err(PolicyWireError::Range);
         }
-        match format {
-            PolicyFormat::V1 => {
-                if self.orchestrator_member_id.is_none() || self.contact_members.is_some() {
-                    return Err(PolicyWireError::FormatField);
-                }
-            }
-            PolicyFormat::V2 => {
-                if let Some(contacts) = &self.contact_members
-                    && contacts.len() > swarm_kernel_core::policy::MAX_CONTACT_MEMBERS
-                {
-                    return Err(PolicyWireError::Size);
-                }
-            }
+        if let Some(contacts) = &self.contact_members
+            && contacts.len() > swarm_kernel_core::policy::MAX_CONTACT_MEMBERS
+        {
+            return Err(PolicyWireError::Size);
         }
         let mut roles = Vec::with_capacity(self.roles.len());
         for role in &self.roles {
             let grants = match &role.grants {
                 None => None,
                 Some(list) if list.len() > 32 => return Err(PolicyWireError::Size),
-                Some(list) => {
-                    if !list.iter().all(|g| g.in_format(format)) {
-                        return Err(PolicyWireError::FormatField);
-                    }
-                    Some(
-                        list.iter()
-                            .map(grant_to_core)
-                            .collect::<Result<Vec<_>, _>>()?,
-                    )
-                }
+                Some(list) => Some(
+                    list.iter()
+                        .map(grant_to_core)
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
             };
             roles.push(Role {
                 id: role.role_id.0.clone(),
@@ -794,18 +649,13 @@ impl PolicyWire {
         }
         let mut members = Vec::with_capacity(self.members.len());
         for m in &self.members {
-            let pool = match (format, &m.provider, &m.pool) {
-                (PolicyFormat::V1, Some(provider), None) => Some(provider.0.clone()),
-                (PolicyFormat::V2, None, pool) => pool.as_ref().map(|p| p.0.clone()),
-                _ => return Err(PolicyWireError::FormatField),
-            };
             members.push(Member {
                 id: m.member_id.0.clone(),
                 role: m.role_id.0.clone(),
-                pool,
+                pool: m.pool.as_ref().map(|p| p.0.clone()),
                 origin: match &m.parent_member_id {
                     Some(parent) => MemberOrigin::Generated {
-                        parent: Some(parent.0.clone()),
+                        parent: parent.0.clone(),
                     },
                     None => MemberOrigin::Configured,
                 },
@@ -818,10 +668,9 @@ impl PolicyWire {
         let spawn_policy = self
             .spawn_policy
             .as_ref()
-            .map(|s| s.to_core(format))
+            .map(SpawnPolicyWire::to_core)
             .transpose()?;
         Ok(Policy::new(PolicyParts {
-            format,
             orchestrator: self.orchestrator_member_id.as_ref().map(|o| o.0.clone()),
             roles,
             members,
@@ -1448,7 +1297,7 @@ mod tests {
 
     fn policy_json() -> &'static str {
         r#"{
-          "format": 1,
+          "format": 2,
           "orchestrator_member_id": "lead",
           "roles": [
             {"role_id": "lead"},
@@ -1456,17 +1305,17 @@ mod tests {
             {"role_id": "child", "grants": [
               {"capability": "team.message", "scope": ["lead", "future-member"]},
               {"capability": "team.message", "scope": "*"},
-              {"capability": "paseo.read", "scope": ["list_models"]},
+              {"capability": "paseo:read", "scope": ["list_models"]},
               {"capability": "files.read", "scope": ["src/**"]},
               {"capability": "shell"}
             ]}
           ],
           "members": [
-            {"member_id": "lead", "role_id": "lead", "provider": "claude"},
-            {"member_id": "dev", "role_id": "dev", "provider": "codex"},
-            {"member_id": "kid", "role_id": "child", "provider": "claude", "parent_member_id": "lead"}
+            {"member_id": "lead", "role_id": "lead", "pool": "claude"},
+            {"member_id": "dev", "role_id": "dev", "pool": "codex"},
+            {"member_id": "kid", "role_id": "child", "pool": "claude", "parent_member_id": "lead"}
           ],
-          "concurrency": {"per_provider": {"claude": 2}, "expiry_minutes": 30}
+          "concurrency": {"pools": {"claude": 2}, "expiry_minutes": 30}
         }"#
     }
 
@@ -1497,7 +1346,7 @@ mod tests {
                 .and_then(|w| w.to_core().map(|_| ()).map_err(|_| ()))
         };
         assert!(mutate(&|_| {}).is_ok());
-        assert!(mutate(&|v| v["format"] = 2.into()).is_err());
+        assert!(mutate(&|v| v["format"] = 1.into()).is_err());
         assert!(
             mutate(&|v| v["roles"][0]["grants"] = serde_json::Value::Null).is_err(),
             "null is not absent"
@@ -1531,7 +1380,7 @@ mod tests {
         assert!(mutate(&|v| v["members"][2]["parent_member_id"] = "ghost".into()).is_err());
         assert!(mutate(&|v| v["members"][1]["role_id"] = "ghost".into()).is_err());
         assert!(mutate(&|v| v["concurrency"]["expiry_minutes"] = 0.into()).is_err());
-        assert!(mutate(&|v| v["concurrency"]["per_provider"]["claude"] = 0.into()).is_err());
+        assert!(mutate(&|v| v["concurrency"]["pools"]["claude"] = 0.into()).is_err());
         assert!(
             mutate(&|v| v["members"][1]["member_id"] = "lead".into()).is_err(),
             "duplicate member"
@@ -1574,12 +1423,11 @@ mod tests {
             .and_then(|w| w.to_core().map_err(|e| format!("core: {e}")))
     }
 
-    /// SPEC §15.6: format 2 decodes pools, a member without a pool, no
-    /// Orchestrator, contact members, `swarm.terminate` and extension grants.
+    /// SPEC §15.6: pools, a member without a pool, no
+    /// Orchestrator, contact members, `swarm.terminate` and extension grants decode.
     #[test]
-    fn policy_format_2_decodes() {
+    fn everything_optional_decodes() {
         let p = v2(&|_| {}).unwrap();
-        assert_eq!(p.format(), PolicyFormat::V2);
         assert_eq!(p.orchestrator(), None);
         let id = |s: &str| MemberId::parse(s).unwrap();
         assert!(p.contact_members().contains(&id("desk")));
@@ -1605,50 +1453,43 @@ mod tests {
             ["swarm.terminate", "swarm.spawn", "acme:read", "paseo:read"]
         );
         assert_eq!(boss[2].scope_values(), Some(vec!["x".into(), "y".into()]));
-        // The wire round-trips without adding format-1 fields.
+        // The wire round-trips without adding a field.
         let wire: PolicyWire = serde_json::from_value(policy_v2_json()).unwrap();
-        let text = serde_json::to_string(&wire).unwrap();
-        for absent in [
-            "per_provider",
-            "provider",
-            "allowed_providers",
-            "orchestrator",
-        ] {
-            assert!(!text.contains(absent), "{absent} in {text}");
-        }
+        assert_eq!(serde_json::to_value(&wire).unwrap(), policy_v2_json());
         assert!(v2(&|v| v["orchestrator_member_id"] = "lead".into()).is_ok());
     }
 
-    /// Each format accepts only its own fields and grant names.
+    /// Nothing of the removed format 1 is read, and nothing outside its rule.
     #[test]
-    fn policy_formats_refuse_each_others_fields() {
+    fn what_a_policy_may_not_say() {
         use serde_json::json;
         let bad: Vec<Mutation> = vec![
+            ("format 1", Box::new(|v| v["format"] = 1.into())),
             ("format 3", Box::new(|v| v["format"] = 3.into())),
             (
-                "per_provider in 2",
+                "per_provider",
                 Box::new(|v| {
                     v["concurrency"]["per_provider"] = json!({"fast": 1});
                 }),
             ),
             (
-                "no pools in 2",
+                "no pools",
                 Box::new(|v| {
                     v["concurrency"].as_object_mut().unwrap().remove("pools");
                 }),
             ),
             (
-                "provider in 2",
+                "provider",
                 Box::new(|v| v["members"][1]["provider"] = "x".into()),
             ),
             (
-                "allowed_providers in 2",
+                "allowed_providers",
                 Box::new(|v| {
                     v["spawn_policy"]["allowed_providers"] = json!([]);
                 }),
             ),
             (
-                "no allowed_pools in 2",
+                "no allowed_pools",
                 Box::new(|v| {
                     v["spawn_policy"]
                         .as_object_mut()
@@ -1657,13 +1498,13 @@ mod tests {
                 }),
             ),
             (
-                "paseo.read in 2",
+                "paseo.read",
                 Box::new(|v| {
                     v["roles"][1]["grants"] = json!([{"capability": "paseo.read"}]);
                 }),
             ),
             (
-                "swarm.propose in 2",
+                "swarm.propose",
                 Box::new(|v| {
                     v["roles"][1]["grants"] = json!([{"capability": "swarm.propose"}]);
                 }),
@@ -1729,81 +1570,6 @@ mod tests {
         for (name, f) in &bad {
             assert!(v2(f.as_ref()).is_err(), "{name}");
         }
-        // Format 1 refuses format-2 fields and names.
-        let base: serde_json::Value = serde_json::from_str(policy_json()).unwrap();
-        let v1 = |f: &dyn Fn(&mut serde_json::Value)| {
-            let mut v = base.clone();
-            f(&mut v);
-            serde_json::from_value::<PolicyWire>(v)
-                .map_err(|_| ())
-                .and_then(|w| w.to_core().map(|_| ()).map_err(|_| ()))
-        };
-        assert!(v1(&|_| {}).is_ok());
-        let bad1: Vec<Mutation> = vec![
-            (
-                "no orchestrator",
-                Box::new(|v| {
-                    v.as_object_mut().unwrap().remove("orchestrator_member_id");
-                }),
-            ),
-            (
-                "contact_members",
-                Box::new(|v| v["contact_members"] = json!([])),
-            ),
-            ("pools", Box::new(|v| v["concurrency"]["pools"] = json!({}))),
-            ("pool", Box::new(|v| v["members"][0]["pool"] = "x".into())),
-            (
-                "no provider",
-                Box::new(|v| {
-                    v["members"][0].as_object_mut().unwrap().remove("provider");
-                }),
-            ),
-            (
-                "swarm.terminate",
-                Box::new(|v| {
-                    v["roles"][1]["grants"] = json!([{"capability": "swarm.terminate"}]);
-                }),
-            ),
-            (
-                "extension",
-                Box::new(|v| {
-                    v["roles"][1]["grants"] = json!([{"capability": "acme:read"}]);
-                }),
-            ),
-            (
-                "paseo:read",
-                Box::new(|v| {
-                    v["roles"][1]["grants"] = json!([{"capability": "paseo:read"}]);
-                }),
-            ),
-        ];
-        for (name, f) in &bad1 {
-            assert!(v1(f.as_ref()).is_err(), "{name}");
-        }
-    }
-
-    /// `paseo.read` and `swarm.propose` of format 1 are the extension capabilities
-    /// `paseo:read` and `paseo:swarm.propose` in core.
-    #[test]
-    fn format_1_guide_grants_map_to_extension_capabilities() {
-        let wire: PolicyWire = serde_json::from_str(policy_json()).unwrap();
-        let p = wire.to_core().unwrap();
-        let kid = p
-            .member_role(&MemberId::parse("kid").unwrap())
-            .unwrap()
-            .grants
-            .clone()
-            .unwrap();
-        let read = kid.iter().find(|g| g.kind() == "paseo:read").unwrap();
-        assert_eq!(read.scope_values(), Some(vec!["list_models".to_owned()]));
-        let propose: GrantWire =
-            serde_json::from_value(serde_json::json!({"capability": "swarm.propose"})).unwrap();
-        assert_eq!(
-            grant_to_core(&propose).unwrap().kind(),
-            "paseo:swarm.propose"
-        );
-        assert!(propose.in_format(PolicyFormat::V1));
-        assert!(!propose.in_format(PolicyFormat::V2));
     }
 
     #[test]
@@ -1811,8 +1577,8 @@ mod tests {
         let a: PolicyWire = serde_json::from_str(policy_json()).unwrap();
         // Same content, different key order and whitespace on input.
         let reordered = policy_json().replace(
-            "\"format\": 1,\n          \"orchestrator_member_id\": \"lead\",",
-            "\"orchestrator_member_id\": \"lead\", \"format\": 1,",
+            "\"format\": 2,\n          \"orchestrator_member_id\": \"lead\",",
+            "\"orchestrator_member_id\": \"lead\", \"format\": 2,",
         );
         let b: PolicyWire = serde_json::from_str(&reordered).unwrap();
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());

@@ -265,9 +265,7 @@ impl Overlay {
                             id,
                             role,
                             pool: Some(provider),
-                            origin: MemberOrigin::Generated {
-                                parent: Some(parent),
-                            },
+                            origin: MemberOrigin::Generated { parent },
                         },
                     );
                 }
@@ -452,7 +450,6 @@ mod tests {
             origin,
         };
         Policy::new(PolicyParts {
-            format: swarm_kernel_core::policy::PolicyFormat::V1,
             orchestrator: Some(id("lead")),
             roles: vec![
                 role("orchestrator", Some(vec![Grant::SwarmSpawn])),
@@ -462,12 +459,7 @@ mod tests {
             ],
             members: vec![
                 member("lead", MemberOrigin::Configured),
-                member(
-                    "g0",
-                    MemberOrigin::Generated {
-                        parent: Some(id("lead")),
-                    },
-                ),
+                member("g0", MemberOrigin::Generated { parent: id("lead") }),
             ],
             concurrency: Concurrency {
                 pools: BTreeMap::new(),

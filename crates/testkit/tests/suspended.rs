@@ -656,12 +656,12 @@ mod tests {
         };
         let mut h = authority_harness::<S>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "w", "grants": [
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "w", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "w", "provider": "codex"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+                "members": [{"member_id": "lead", "role_id": "w", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "w", "pool": "codex"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "native", "native_mode": "off",
                 "mode_revision": 0}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},

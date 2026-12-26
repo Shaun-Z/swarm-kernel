@@ -58,15 +58,15 @@ mod tests {
             capabilities.push("idempotent_lifecycle");
         }
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "boss", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "boss", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                    {"member_id": "lead", "role_id": "boss", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "boss", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}},
+                    "max_depth": 2, "allowed_pools": ["codex"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
@@ -330,10 +330,11 @@ mod tests {
             let resulting: PolicyWire = serde_json::from_value(policy.clone()).unwrap();
             let mut generated = policy.clone();
             for id in import {
-                generated["members"].as_array_mut().unwrap().push(
-                    json!({"member_id": id, "role_id": "boss", "provider": "codex",
-                        "parent_member_id": "lead"}),
-                );
+                generated["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"member_id": id, "role_id": "boss", "pool": "codex",
+                        "parent_member_id": "lead"}));
             }
             let n = self.now();
             self.operator_granted(
@@ -645,7 +646,7 @@ mod tests {
             policy["members"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"member_id": "bob", "role_id": "boss", "provider": "codex"}));
+                .push(json!({"member_id": "bob", "role_id": "boss", "pool": "codex"}));
             plan = json!([{"action": "create", "member_id": "bob", "replay_key": "rk-bob",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         }
@@ -945,7 +946,7 @@ mod tests {
         f["policy"]["members"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"member_id": "bob", "role_id": "boss", "provider": "codex"}));
+            .push(json!({"member_id": "bob", "role_id": "boss", "pool": "codex"}));
         let intents = OLD.iter().map(|(id, kind, member, key)| {
             let mut i = uncertain(pinned(id, kind, "terminate", key));
             i["member_id"] = json!(member);

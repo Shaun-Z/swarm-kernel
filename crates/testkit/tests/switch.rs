@@ -41,7 +41,7 @@ mod tests {
 
     fn policy() -> Value {
         json!({
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator", "grants": [
@@ -49,12 +49,12 @@ mod tests {
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "kid", "role_id": "worker", "provider": "codex",
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "kid", "role_id": "worker", "pool": "codex",
                     "parent_member_id": "lead"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         })
     }
 
@@ -259,6 +259,27 @@ mod tests {
                 "operation_auth": [{"caller": "operator", "method": "paseo.swarm.mode.begin",
                     "operation_id": "op-b", "auth_method": "token+passphrase"}],
                 "audit_counts": {"swarm.mode.begin": 1}
+            }),
+        );
+    }
+
+    /// A generated member without a pool cannot be imported: `begin` says so, and not the
+    /// commit, after the drain.
+    #[test]
+    fn an_import_without_a_pool_is_refused_at_begin() {
+        let mut f = fixture();
+        f["policy"]["members"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("pool")
+            .unwrap();
+        let p = begin_params("op-b", json!(["kid"]), &manifest_of(&manifest()), 2);
+        grant(&mut f, "operator", &p);
+        run(
+            json!({"fixture": f, "steps": [step("b", "operator", "paseo.swarm.mode.begin", p)]}),
+            json!({
+                "step_expectations": [{"name": "b", "error_code": "invalid_params"}],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 0}}
             }),
         );
     }

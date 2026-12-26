@@ -48,10 +48,10 @@ mod tests {
     const DRAIN: u64 = 60_000;
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "boss"}],
-            "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-            "concurrency": {"per_provider": {}, "expiry_minutes": 30}})
+            "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30}})
     }
 
     /// The `paseo.swarm.mode.begin` that leaves `authority`.
@@ -704,7 +704,7 @@ mod tests {
         f["policy"]["members"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"member_id": "alice", "role_id": "boss", "provider": "claude"}));
+            .push(json!({"member_id": "alice", "role_id": "boss", "pool": "claude"}));
         f["grants"] = json!([]);
         f["sessions"] = json!([
             {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},

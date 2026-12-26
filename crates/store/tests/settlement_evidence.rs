@@ -58,11 +58,11 @@ mod tests {
         let grants = json!([{"capability": "team.message", "scope": "*"}]);
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "plain", "grants": grants}],
-                "members": [{"member_id": "lead", "role_id": "plain", "provider": "codex"},
-                    {"member_id": "alice", "role_id": "plain", "provider": "codex"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+                "members": [{"member_id": "lead", "role_id": "plain", "pool": "codex"},
+                    {"member_id": "alice", "role_id": "plain", "pool": "codex"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,

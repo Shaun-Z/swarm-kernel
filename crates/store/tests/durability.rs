@@ -32,14 +32,14 @@ mod tests {
     const D3: &str = "dlv_2123456789ABCDEFGHJKMNPQRS";
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-                {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+                {"member_id": "carol", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 8}, "expiry_minutes": 30}})
     }
 
     fn msg(seq: u64, from: &str, to: &str) -> Value {

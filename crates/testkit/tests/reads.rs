@@ -48,22 +48,23 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [
                     {"role_id": "orchestrator"},
                     {"role_id": "worker", "grants": [
                         {"capability": "team.message", "scope": ["lead", "bob"]},
                         {"capability": "files.read", "scope": ["/repo/a.md"]},
-                        {"capability": "paseo.read", "scope": ["list_models"]}]},
+                        {"capability": "paseo:read", "scope": ["list_models"]},
+                        {"capability": "paseo:swarm.propose"}]},
                     {"role_id": "plain"}
                 ],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "plain", "provider": "codex"}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "plain", "pool": "codex"}
                 ],
-                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+                "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
             },
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
@@ -123,26 +124,27 @@ mod tests {
         json!({"name": name, "error_code": code, "error_reason": reason})
     }
 
-    /// SPEC §14.11 rules (a)–(c) (P3-11b): the guide capabilities keep the plugin's
-    /// Orchestrator/explicit-grant rules; every other question uses the grant rule
-    /// over the live actor chain, with scopes matched exactly. One audit row per
+    /// SPEC §14.11 (P3-11b): one grant rule over the live actor chain, with scopes matched
+    /// exactly. A capability of an extension has only who was given it: neither the
+    /// Orchestrator nor omitted grants have the model guide. One audit row per
     /// evaluated call, holding the scope's SHA-256 and never the scope.
     #[test]
     fn capability_check_answers_from_effective_grants() {
         let steps = json!([
             attach("w"),
-            // (a) swarm.propose: Orchestrator default yes, another default member no.
-            check_step("lead_propose", LEAD, "swarm.propose", None),
-            check_step("bob_propose", BOB, "swarm.propose", None),
-            check_step("alice_propose", ALICE, "swarm.propose", None),
-            check_step("propose_scoped", LEAD, "swarm.propose", Some("x")),
-            // (b) paseo.read without scope = guide read.
-            check_step("lead_guide_read", LEAD, "paseo.read", None),
-            check_step("bob_guide_read", BOB, "paseo.read", None),
-            check_step("alice_guide_read", ALICE, "paseo.read", None),
-            // (c) the generic rule.
-            check_step("alice_tool", ALICE, "paseo.read", Some("list_models")),
-            check_step("alice_tool_other", ALICE, "paseo.read", Some("list_providers")),
+            check_step("lead_propose", LEAD, "paseo:swarm.propose", None),
+            check_step("bob_propose", BOB, "paseo:swarm.propose", None),
+            check_step("alice_propose", ALICE, "paseo:swarm.propose", None),
+            check_step("propose_scoped", ALICE, "paseo:swarm.propose", Some("x")),
+            // The names of the removed format 1.
+            check_step("old_propose", ALICE, "swarm.propose", None),
+            check_step("old_read", ALICE, "paseo.read", None),
+            // Without a scope: may the member use it at all.
+            check_step("lead_guide_read", LEAD, "paseo:read", None),
+            check_step("bob_guide_read", BOB, "paseo:read", None),
+            check_step("alice_guide_read", ALICE, "paseo:read", None),
+            check_step("alice_tool", ALICE, "paseo:read", Some("list_models")),
+            check_step("alice_tool_other", ALICE, "paseo:read", Some("list_providers")),
             check_step("alice_file", ALICE, "files.read", Some("/repo/a.md")),
             check_step("alice_file_other", ALICE, "files.read", Some("/repo/b.md")),
             check_step("alice_file_glob", ALICE, "files.read", Some("/repo/*")),
@@ -168,11 +170,13 @@ mod tests {
             json!({"fixture": fixture(), "steps": steps}),
             json!({
                 "step_expectations": [
-                    allowed("lead_propose", true),
+                    allowed("lead_propose", false),
                     allowed("bob_propose", false),
-                    allowed("alice_propose", false),
-                    {"name": "propose_scoped", "error_code": "invalid_params"},
-                    allowed("lead_guide_read", true),
+                    allowed("alice_propose", true),
+                    allowed("propose_scoped", true),
+                    {"name": "old_propose", "error_code": "invalid_params"},
+                    {"name": "old_read", "error_code": "invalid_params"},
+                    allowed("lead_guide_read", false),
                     allowed("bob_guide_read", false),
                     allowed("alice_guide_read", true),
                     allowed("alice_tool", true),
@@ -190,9 +194,9 @@ mod tests {
                     refused("stale_actor", "forbidden", "not_live"),
                     refused("unattached", "conflict", "not_attached")
                 ],
-                "audit_counts": {"capability.checked": 17},
+                "audit_counts": {"capability.checked": 18},
                 "audit_details": {"capability.checked": {
-                    "count": 17,
+                    "count": 18,
                     "includes": ["capability ", "purpose ", "scope_sha256 ", "allowed "],
                     "excludes": ["/repo/", "list_models", "list_providers", "/anything"],
                     "max_detail_bytes": 400
@@ -289,7 +293,7 @@ mod tests {
         let session = "sess_4123456789ABCDEFGHJKMNPQRS";
         let mut f = fixture();
         if let Some(members) = f["policy"]["members"].as_array_mut() {
-            members.push(json!({"member_id": long, "role_id": "plain", "provider": "codex"}));
+            members.push(json!({"member_id": long, "role_id": "plain", "pool": "codex"}));
         }
         if let Some(sessions) = f["sessions"].as_array_mut() {
             sessions.push(
@@ -417,10 +421,10 @@ mod tests {
         f.as_object_mut().map(|o| o.remove("deliveries"));
         f.as_object_mut().map(|o| o.remove("messages"));
         let mut members = vec![json!({"member_id": "lead", "role_id": "orchestrator",
-            "provider": "claude"})];
+            "pool": "claude"})];
         for i in 0..255 {
             members.push(json!({"member_id": format!("m{i:03}"), "role_id": "plain",
-                "provider": "codex"}));
+                "pool": "codex"}));
         }
         f["policy"]["members"] = json!(members);
         f["sessions"] = json!([{"session_id": LEAD, "member_id": "lead", "driver_id": DRV,
@@ -915,7 +919,7 @@ mod tests {
                 {"capability": "web.fetch", "scope": ["https://example.com/*"]}]}));
         }
         if let Some(ms) = f["policy"]["members"].as_array_mut() {
-            ms.push(json!({"member_id": "globber", "role_id": "globber", "provider": "codex"}));
+            ms.push(json!({"member_id": "globber", "role_id": "globber", "pool": "codex"}));
         }
         const GLOB: &str = "sess_5223456789ABCDEFGHJKMNPQRS";
         if let Some(ss) = f["sessions"].as_array_mut() {

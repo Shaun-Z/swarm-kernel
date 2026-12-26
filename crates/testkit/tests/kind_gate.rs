@@ -77,13 +77,13 @@ mod tests {
     }
 
     fn policy() -> Value {
-        let member = |id: &str| json!({"member_id": id, "role_id": "worker", "provider": "codex"});
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        let member = |id: &str| json!({"member_id": id, "role_id": "worker", "pool": "codex"});
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "worker", "grants": [
                 {"capability": "team.message", "scope": "*"}]}],
             "members": [member("lead"), member("alice"), member("bob"), member("carol"),
                 member("dave")],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     /// `policy.commit` of the unchanged policy with `plan`.

@@ -124,23 +124,26 @@ mod tests {
 
         /// The Swarm with its two sessions, before anybody did anything.
         fn empty(authority: &Value) -> Self {
-            let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "provider": "p"});
+            let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "pool": "p"});
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["lifecycle"]})
             };
             let mut f = json!({
                 "clock": {"now_utc_ms": NOW},
-                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
                     "roles": [
+                        {"role_id": "orchestrator", "grants": [{"capability": "swarm.spawn"},
+                            {"capability": "swarm.terminate"},
+                            {"capability": "team.message", "scope": "*"}]},
                         {"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                             {"capability": "team.message", "scope": "*"}]},
                         {"role_id": "worker",
                             "grants": [{"capability": "team.message", "scope": "*"}]}],
-                    "members": [member("lead", "boss"), member("bob", "worker")],
-                    "concurrency": {"per_provider": {"p": 9}, "expiry_minutes": 30},
+                    "members": [member("lead", "orchestrator"), member("bob", "worker")],
+                    "concurrency": {"pools": {"p": 9}, "expiry_minutes": 30},
                     "spawn_policy": {"auto_approve": true, "max_generated_members": 9,
-                        "max_depth": 2, "allowed_providers": ["p"]}},
+                        "max_depth": 2, "allowed_pools": ["p"]}},
                 "authority": {SWARM: authority},
                 "principals": {
                     "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
@@ -297,7 +300,7 @@ mod tests {
         /// The operator brings `name` back with a policy: the same member (SPEC §14.3), as a
         /// configured one without a session, and a `create` for one.
         fn bring_back(&mut self, name: &str) {
-            let m = json!({"member_id": name, "role_id": "worker", "provider": "p"});
+            let m = json!({"member_id": name, "role_id": "worker", "pool": "p"});
             let plan = self.plan("create", name, None);
             self.commit(&[m], "", Some(plan)).unwrap();
         }
@@ -605,7 +608,7 @@ mod tests {
     const LEAD_BACK: (&str, &str, &str) = ("lead", A, "agent-lead");
 
     fn generated_x() -> Value {
-        json!({"member_id": "x", "role_id": "worker", "provider": "p", "parent_member_id": "lead"})
+        json!({"member_id": "x", "role_id": "worker", "pool": "p", "parent_member_id": "lead"})
     }
 
     /// `x` of the kernel period is over. Its agent now works for the configured `y`, and the
@@ -620,7 +623,7 @@ mod tests {
         let mut w = World::new();
         let old = w.latest("x");
         w.hand_back(how);
-        let y = json!({"member_id": "y", "role_id": "worker", "provider": "p"});
+        let y = json!({"member_id": "y", "role_id": "worker", "pool": "p"});
         w.commit(&[y], "", None).unwrap();
         w.take_over(&[], &[LEAD_BACK, ("y", A, "agent-x")]).unwrap();
         (w, old)
@@ -1065,7 +1068,7 @@ mod tests {
             for (import, agent) in [(false, "agent-bob"), (true, "agent-x")] {
                 let mut w = World::new();
                 w.hand_back(how);
-                let y = json!({"member_id": "y", "role_id": "worker", "provider": "p"});
+                let y = json!({"member_id": "y", "role_id": "worker", "pool": "p"});
                 let mut add = vec![y];
                 if import {
                     add.push(generated_x());
@@ -1594,7 +1597,7 @@ mod tests {
                         let sql = "UPDATE sessions SET swarm_id = ?1 WHERE session_id = ?2";
                         assert_eq!(w.db().execute(sql, [to, BOB]).unwrap(), 1);
                     };
-                    let bob = json!({"member_id": "bob", "role_id": "worker", "provider": "p"});
+                    let bob = json!({"member_id": "bob", "role_id": "worker", "pool": "p"});
                     if damaged {
                         set(&w, "x");
                         let before = w.h.service.store().snapshot().unwrap();

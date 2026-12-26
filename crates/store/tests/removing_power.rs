@@ -56,13 +56,13 @@ mod tests {
         };
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}},
+                    "max_depth": 2, "allowed_pools": ["codex"]}},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -376,7 +376,7 @@ mod tests {
                 serde_json::from_str(&one(h, "SELECT CAST(policy AS TEXT) FROM policies").unwrap())
                     .unwrap();
             for m in more {
-                let member = json!({"member_id": m, "role_id": "boss", "provider": "claude"});
+                let member = json!({"member_id": m, "role_id": "boss", "pool": "claude"});
                 policy["members"].as_array_mut().unwrap().push(member);
             }
             let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy,

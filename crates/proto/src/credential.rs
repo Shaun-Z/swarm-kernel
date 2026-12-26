@@ -282,13 +282,8 @@ pub struct SessionCapabilityCheckParams {
 }
 
 impl Limits for SessionCapabilityCheckParams {
-    /// The two 0.3 names that only format 1 has are not in this schema, and their
-    /// rules know no ceiling.
     fn within_limits(&self) -> bool {
-        !matches!(
-            self.capability.0,
-            CheckedCapability::SwarmPropose | CheckedCapability::PaseoRead
-        )
+        true
     }
 }
 
