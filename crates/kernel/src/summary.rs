@@ -503,6 +503,7 @@ fn plan_line(e: &PlanEntryWire) -> String {
 /// What a policy says about one member, with the rights of its Role.
 struct Seat<'a> {
     member: &'a Member,
+    caps: &'a BTreeMap<PoolId, u32>,
     grants: Option<&'a [Grant]>,
 }
 
@@ -513,7 +514,11 @@ impl<'a> Seat<'a> {
             // A policy with a missing Role is not valid; no rights all the same.
             None => Some(&[][..]),
         };
-        Self { member, grants }
+        Self {
+            member,
+            caps: &policy.concurrency().pools,
+            grants,
+        }
     }
 
     fn name(&self) -> String {
@@ -525,7 +530,7 @@ impl<'a> Seat<'a> {
     }
 
     fn pool(&self) -> String {
-        pool_text(self.member.pool.as_ref())
+        pool_text(self.member.pool.as_ref(), self.caps)
     }
 
     /// Only the policy of a `native` Swarm names generated members.
@@ -851,6 +856,9 @@ fn commit_lines<S: Store>(
         back.push(text);
     }
     let mut taken = Vec::new();
+    let no_caps = BTreeMap::new();
+    let caps = committed.as_ref().map(|c| &c.concurrency().pools);
+    let caps = caps.unwrap_or(&no_caps);
     let rights = service.rights_before(&swarm, adopted).map_err(unreadable)?;
     let below = service.staying_below(&swarm, &next, adopted);
     let below = below.map_err(unreadable)?;
@@ -861,7 +869,14 @@ fn commit_lines<S: Store>(
         let Some(seat) = seat(&a.member) else {
             continue;
         };
-        taken.push(adopted_text(store, &swarm, a, before, &seat, below)?);
+        taken.push(adopted_text(
+            store,
+            &swarm,
+            a,
+            (before, caps),
+            &seat,
+            below,
+        )?);
     }
     let known = |id: &MemberId| {
         committed.as_ref().is_some_and(|c| c.member(id).is_some())
@@ -1009,7 +1024,7 @@ fn adopted_text<S: Store>(
     store: &S,
     swarm: &SwarmId,
     a: &Adopted,
-    before: &RightsBefore,
+    (before, caps): (&RightsBefore, &BTreeMap<PoolId, u32>),
     seat: &Seat<'_>,
     below: &[MemberId],
 ) -> Result<String, String> {
@@ -1022,7 +1037,7 @@ fn adopted_text<S: Store>(
         ),
         format!(
             "      until now: pool {} grants: {}",
-            pool_text(before.pool.as_ref()),
+            pool_text(before.pool.as_ref(), caps),
             grants_text(before.grants.as_deref())
         ),
     ];
@@ -1132,6 +1147,8 @@ fn approve_lines<S: Store>(service: &Service<S>, p: MemberApproveParams) -> Resu
     let grants: Result<Vec<Grant>, _> = grants.iter().map(grant_to_core).collect();
     let grants = grants.map_err(unreadable)?;
     let minutes = left.div_ceil(60_000);
+    let policy = service.committed_policy(&swarm_id.0).map_err(unreadable)?;
+    let policy = policy.ok_or("this Swarm has no policy")?;
     Ok(vec![
         swarm_line(&record),
         field("proposal", proposal_id),
@@ -1143,7 +1160,10 @@ fn approve_lines<S: Store>(service: &Service<S>, p: MemberApproveParams) -> Resu
                 quoted(parent.as_str())
             ),
         ),
-        field("pool", pool_text(pool.as_ref())),
+        field(
+            "pool",
+            pool_text(pool.as_ref(), &policy.concurrency().pools),
+        ),
         field("binding kind", quoted(binding_kind.as_str())),
         field("grants", grants_text(Some(&grants))),
         field("launch", launch_text(&launch)),
@@ -1645,7 +1665,7 @@ fn begin_lines<S: Store>(
     }
     let mut taken = Vec::new();
     for i in &imported {
-        taken.push(import_text(store, &swarm, i)?);
+        taken.push(import_text(store, &swarm, i, &policy.concurrency().pools)?);
     }
     lines.extend(split(counted("import", taken)));
     lines.push(field(
@@ -1772,15 +1792,23 @@ fn open_text(open: &OpenNow) -> String {
     )
 }
 
-fn pool_text(pool: Option<&PoolId>) -> String {
+/// The pool of a member, and whether nothing limits it: `caps` are those of the policy that
+/// the member lives under (SPEC §15.6).
+fn pool_text(pool: Option<&PoolId>, caps: &BTreeMap<PoolId, u32>) -> String {
     match pool {
-        Some(p) => quoted(p.as_str()),
+        Some(p) if caps.contains_key(p) => quoted(p.as_str()),
+        Some(p) => format!("{} (no cap: uncapped)", quoted(p.as_str())),
         None => "(none: uncapped)".to_owned(),
     }
 }
 
 /// A generated member of the native path, as it goes on under the kernel.
-fn import_text<S: Store>(store: &S, swarm: &SwarmId, i: &Imported) -> Result<String, String> {
+fn import_text<S: Store>(
+    store: &S,
+    swarm: &SwarmId,
+    i: &Imported,
+    caps: &BTreeMap<PoolId, u32>,
+) -> Result<String, String> {
     let Imported {
         member,
         grants,
@@ -1791,7 +1819,7 @@ fn import_text<S: Store>(store: &S, swarm: &SwarmId, i: &Imported) -> Result<Str
         quoted(member.member_id.as_str()),
         quoted(member.parent.as_str()),
         member.depth,
-        pool_text(member.pool.as_ref()),
+        pool_text(member.pool.as_ref(), caps),
         grants_text(grants.as_deref())
     )];
     if let Some(b) = before {

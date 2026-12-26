@@ -59,6 +59,11 @@ mod tests {
 
     /// The same, where `parent` asked for `asked`.
     fn asked_by(parent: &str) -> Harness<SqliteStore> {
+        // A pool that has a cap in the next policy only.
+        let in_slow = |mut m: Value| {
+            m["pool"] = json!("slow");
+            m
+        };
         let spawned = |id: &str, parent: &str, state: &str, depth: u8| {
             json!({"member_id": id, "parent_member_id": parent, "state": state, "depth": depth,
                 "pool": "fast", "grants": [{"capability": "web.search"}, {"capability": "shell"}],
@@ -91,7 +96,7 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
-            "lineage": [spawned("kid", "lead", "active", 1), spawned("wait", "lead", "admitted", 1),
+            "lineage": [in_slow(spawned("kid", "lead", "active", 1)), spawned("wait", "lead", "admitted", 1),
                 spawned("grandkid", "kid", "active", 2), spawned("old", "lead", "terminated", 1)],
             "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": parent,
                 "member_id": "asked", "binding_kind": "paseo", "pool": "slow", "replay_key": "rk-asked",

@@ -2270,4 +2270,33 @@ mod tests {
             }),
         );
     }
+
+    /// SPEC §15.8: a bind uses the kind of its intent. A driver that serves two kinds does not
+    /// turn a member that was admitted for one into a session of the other.
+    #[test]
+    fn a_driver_of_two_kinds_binds_the_kind_of_the_intent() {
+        let attach = json!({"name": "attach", "connection": "w", "caller": "driver_a",
+            "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo", "acme.chat"], "operation_id": "op-attach"}});
+        let bind = |name: &str, kind: &str| {
+            json!({"name": name, "connection": "w", "caller": "driver_a", "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "kid", "operation_id": format!("op-{name}"),
+                    "binding": {"kind": kind, "handle": "h-1"},
+                    "use_results": {"intent_id": "s.intent_id"}}})
+        };
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach,
+                spawn("s", LEAD, "kid"),
+                lease("open"),
+                bind("other", "acme.chat"),
+                bind("bound", "paseo"),
+            ]}),
+            json!({"step_expectations": [
+                {"name": "s", "result_fields": {"outcome": "admitted"}},
+                {"name": "other", "error_code": "conflict", "error_reason": "intent_stale"},
+                {"name": "bound", "result_has": ["session"]},
+            ], "lineage": {"kid": {"state": "active"}}}),
+        );
+    }
 }

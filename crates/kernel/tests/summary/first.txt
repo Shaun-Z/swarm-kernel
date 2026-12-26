@@ -11,7 +11,7 @@ Approve this kernel request?
   coming back:    0
   adopted:        0
   added:          2
-    "bob" role "r" pool "codex" grants: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
+    "bob" role "r" pool "codex" (no cap: uncapped) grants: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
     "lead" role "o" pool "claude" grants: "team.message" unscoped
   unchanged:      0 members
   other Roles:    unchanged

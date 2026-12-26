@@ -1382,16 +1382,17 @@ impl SqliteStore {
     /// `approve`, and it gives both rows one time.
     fn launches_as_approved(&self, look: Look<'_>) -> Result<(), OpenError> {
         type Issued = (String, String, i64);
-        type Launch = (Vec<u8>, Vec<u8>);
+        type Launch = (Vec<u8>, Vec<u8>, String);
         let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Issued, Launch)> {
             Ok((
                 (row.get(0)?, row.get(1)?, row.get(2)?),
-                (row.get(3)?, row.get(4)?),
+                (row.get(3)?, row.get(4)?, row.get(5)?),
             ))
         };
         // What does not read here was marked by `rows_as_read`.
         let mut approved: BTreeMap<Issued, BTreeSet<Launch>> = BTreeMap::new();
-        let sql = "SELECT swarm_id, member_id, decided_at, launch_digest, prompt_digest
+        let sql = "SELECT swarm_id, member_id, decided_at, launch_digest, prompt_digest,
+                          binding_kind
                    FROM proposals NOT INDEXED WHERE state = 'approved'";
         self.each(sql, |row| {
             if let Ok((issued, launch)) = of(row) {
@@ -1399,7 +1400,8 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        let sql = "SELECT swarm_id, member_id, issued_at, launch_digest, prompt_digest
+        let sql = "SELECT swarm_id, member_id, issued_at, launch_digest, prompt_digest,
+                          binding_kind
                    FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve' AND ";
         self.each(&format!("{sql}{}", look.at("intents")), |row| {
             if let Ok((issued, launch)) = of(row)
