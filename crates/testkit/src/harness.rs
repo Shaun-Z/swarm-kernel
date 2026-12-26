@@ -738,8 +738,10 @@ impl<S: FixtureStore> Harness<S> {
                 let reply = self.service.handle(caller, method, params);
                 let raw = conn.complete(id, &reply).unwrap_or_default();
                 let response = decode_response(raw, reply.events, false);
-                if let (Some(before), Some(_)) = (before, response.ok()) {
-                    self.says_how_authorized(method, before);
+                if let (Some(before), Some(result)) = (before, response.ok()) {
+                    let found = method.as_str() == "paseo.swarm.register"
+                        && result.get("created") == Some(&Value::Bool(false));
+                    self.says_how_authorized(method, before, found);
                 }
                 response
             }
@@ -754,8 +756,9 @@ impl<S: FixtureStore> Harness<S> {
 
     /// Every test that makes a gated operation looks in the audit events that it wrote for how
     /// it was authorized, with the grant that it used (SPEC §12.4 "Recording"). The answer to
-    /// a repeated call writes none.
-    fn says_how_authorized(&self, method: Method, before: usize) {
+    /// a repeated call writes none and uses no grant. A registration that `found` its Swarm
+    /// uses one and changes nothing, so only the event of the grant tells of it.
+    fn says_how_authorized(&self, method: Method, before: usize, found: bool) {
         let all = self.service.store().audit_details();
         let (used, own): (Vec<_>, Vec<_>) = all
             .iter()
@@ -767,7 +770,8 @@ impl<S: FixtureStore> Harness<S> {
             |g| format!(" auth_method token+passphrase grant {g}"),
         );
         assert!(
-            own.is_empty() || own.iter().any(|(_, d)| d.contains(&want)),
+            (own.is_empty() && (found || used.is_empty()))
+                || own.iter().any(|(_, d)| d.contains(&want)),
             "no audit event of {} has{want}: {own:?}",
             method.as_str()
         );
