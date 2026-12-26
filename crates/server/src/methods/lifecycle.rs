@@ -192,7 +192,7 @@ pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, Unreadable> {
         request_digest: Digest::sha256(&p.request_digest),
         launch_digest: Digest::sha256(&p.launch.launch),
         prompt_digest: Digest::sha256(&p.launch.prompt),
-        replay_key: Str(p.replay_key.clone()),
+        replay_key: Some(Str(p.replay_key.clone())),
         reasons: p.reasons.iter().map(|r| Str(*r)).collect(),
         proposal_digest: Digest::sha256(&p.proposal_digest),
         state: Str(p.state),
@@ -1848,7 +1848,12 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = self.decoded(&swarm, "proposal", proposal_wire(row))?;
+            let mut wire = self.decoded(&swarm, "proposal", proposal_wire(row))?;
+            // It names a native object (SPEC §14.7). The driver that asked chose it, and no
+            // other driver has a use for it.
+            if caller.operator_id().is_none() {
+                wire.replay_key = None;
+            }
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;

@@ -98,7 +98,13 @@ pub struct ProposalWire {
     pub request_digest: Digest,
     pub launch_digest: Digest,
     pub prompt_digest: Digest,
-    pub replay_key: Str<ReplayKey>,
+    /// Absent in what a driver reads with `member.proposals` (SPEC §14.7).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replay_key: Option<Str<ReplayKey>>,
     pub reasons: Vec<Str<SpawnReason>>,
     pub proposal_digest: Digest,
     pub state: Str<ProposalState>,

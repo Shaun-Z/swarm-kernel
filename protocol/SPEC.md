@@ -1202,7 +1202,7 @@ The plugin archives native sessions only by leasing the archive intents. An arch
 **Reads** (operator and driver; not gated; no message content):
 
 - `lineage.get`: params `swarm_id`. Result: `{policy_revision, lineage_revision, members}` with the non-terminated lineage members (at most 256).
-- `member.proposals`: params `swarm_id`, `state?`, `cursor?`, `limit?` (default 50, at most 200). Result: proposals newest first, with `next_cursor` as for `message.list`.
+- `member.proposals`: params `swarm_id`, `state?`, `cursor?`, `limit?` (default 50, at most 200). Result: proposals newest first, with `next_cursor` as for `message.list`. A Driver gets them without `replay_key` (§14.7).
 
 ### 14.7 Lifecycle intents
 
@@ -1216,7 +1216,7 @@ The plugin archives native sessions only by leasing the archive intents. An arch
 
 **`replay_key`.** 1–128 printable ASCII characters, unique among the Swarm's non-terminal intents (`conflict` / `replay_key_in_use`), supplied by the issuing request (the plugin's reserved native create key) and stable across leases. Before acting on an intent with `outcome_unknown`, the Driver MUST look up the native object by `replay_key` and act only on what it finds.
 
-**Who sees the key.** `driver.intents` always gives it. `intent.list` gives it to an operator, and to the Driver that has or last had the lease: a key names a native object, and nobody else has a use for it. A Driver that never leased an intent gets the row without `replay_key`. `lease_epoch` above 1 says that an earlier lease existed.
+**Who sees the key.** `driver.intents` always gives it. `intent.list` gives it to an operator, and to the Driver that has or last had the lease: a key names a native object, and nobody else has a use for it. A Driver that never leased an intent gets the row without `replay_key`. `member.proposals` gives the key of a proposal to an operator and to no Driver: the Driver that asked chose it, and gets it with the lease of the `create`. The answer to a `member.spawn`, also to a repeated one, has it, because the caller sent it. `lease_epoch` above 1 says that an earlier lease existed.
 
 **An object that the Driver did not start.** An object under the key proves nothing: the holder of a stolen Driver token can have started it, with a lease or without one. For a `create`, a `reset` or a `workspace` a Driver therefore MUST do this:
 
@@ -1402,7 +1402,7 @@ A downgrade is `swarm.mode.begin` with `to: native` followed by `swarm.mode.comm
 
 ### 14.11 Capability checks, status, provenance and the Feed view proof
 
-**Provenance (`as_of`).** Results of `message.get`, `message.list`, `swarm.status`, `lineage.get`, `intent.list`, `capability.check` and `swarm.mode.manifest` for a Swarm carry `as_of`: `{mode_revision, policy_revision, lineage_revision, placement_revision, driver_epoch, attach_epoch?, read_at_ms}`, all read in the same transaction as the result. `mode_revision` is there only with the `ext.paseo` echo (§15.12). Each page carries its own `as_of`; a client that caches pages keeps them per `as_of`. `attach_epoch` is there only for an attached Driver and is that of its own attachment: when it is not the one from its `driver.attach`, another connection has taken over.
+**Provenance (`as_of`).** Results of `message.get`, `message.list`, `swarm.status`, `lineage.get`, `intent.list`, `capability.check` and `swarm.mode.manifest` for a Swarm carry `as_of`: `{mode_revision, policy_revision, lineage_revision, placement_revision, driver_epoch, attach_epoch?, read_at_ms}`, all read in the same transaction as the result. `mode_revision` is there only with the `ext.paseo` echo (§15.12). Each page carries its own `as_of`; a client that caches pages keeps them per `as_of`. `attach_epoch` is there only for an attached Driver and is that of its own attachment. When it is missing after a `driver.attach`, another connection has taken over or the attachment has ended.
 
 **`capability.check`** (driver). Params: `swarm_id`, `actor` (`session_ref`), `capability` (a grant capability, `schema/policy.json`), `scope?` (one string, 1–1,024 bytes as `string_scope` items), `purpose` (`model_guide.read`, `model_guide.propose`, `other`; recorded only). The actor must be current and belong to a policy member or an `active` lineage member (`forbidden` / `not_live`). The kernel evaluates the actor's effective grants (§14.3) for the capability and scope under the current revisions. Result: `{allowed, actor_epoch, as_of}`; `allowed: false` carries no reason on the wire (the reason is recorded only in the audit event). Read-only apart from one audit event per evaluated call (actor, capability, purpose, SHA-256 of `scope`, outcome). The plugin uses it for model-guide reads and proposals (ADR §6.5) and repeats it immediately before each effect it gates, comparing `as_of`; the human's guide review stays host-local (ADR §6.7 item 5).
 

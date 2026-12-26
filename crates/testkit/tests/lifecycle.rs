@@ -310,6 +310,40 @@ mod tests {
         );
     }
 
+    /// SPEC §14.7: the key of a proposal is for an operator. No driver reads it there, also not
+    /// the one that chose it; the answers to its own spawn have it.
+    #[test]
+    fn a_driver_reads_proposals_without_their_key() {
+        let list = |name: &str, conn: &str, who: &str| {
+            json!({"name": name, "connection": conn, "caller": who, "method": "member.proposals",
+                "params": {"swarm_id": SWARM}})
+        };
+        let with_key =
+            |name: &str, at: &str| json!({"name": name, "result_fields": {at: "rk-kid"}});
+        let without = |name: &str| {
+            json!({"name": name, "result_fields": {"proposals.0.member_id": "kid"},
+                "result_absent": ["proposals.0.replay_key"]})
+        };
+        run(
+            json!({"fixture": proposing(auto_approve(fixture(), false)), "steps": [
+                attach(),
+                spawn("p", LEAD, "kid"),
+                {"name": "repeat", "connection": "w", "caller": "driver_a", "method": "member.spawn",
+                    "params": spawn_params(LEAD, "kid", "rk-kid", "op-repeat")},
+                list("operator", "o", "operator"),
+                list("who_asked", "w", "driver_a"),
+                list("another", "x", "driver_plain")
+            ]}),
+            json!({"step_expectations": [
+                with_key("p", "proposal.replay_key"),
+                with_key("repeat", "proposal.replay_key"),
+                with_key("operator", "proposals.0.replay_key"),
+                without("who_asked"),
+                without("another")
+            ]}),
+        );
+    }
+
     #[test]
     fn reasons_route_to_proposals_which_repeat_conflict_and_close() {
         let f = proposing(auto_approve(fixture(), false));

@@ -191,6 +191,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "replay_key": {
+          "description": "Absent in what a driver reads with member.proposals (SPEC §14.7).",
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/replay_key"
         },
         "reasons": {
@@ -248,7 +249,6 @@
         "request_digest",
         "launch_digest",
         "prompt_digest",
-        "replay_key",
         "reasons",
         "proposal_digest",
         "state",
