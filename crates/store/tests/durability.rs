@@ -1969,6 +1969,11 @@ mod tests {
         w.lineage = one_step.service.store().all_lineage(&swarm).unwrap();
         w.lineage.retain(|m| m.state == LineageState::Terminated);
         assert_eq!(w.lineage.len(), 250);
+        let driver: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        for m in &w.lineage {
+            w.asked
+                .insert(m.member_id.clone(), Some([driver].into_iter().collect()));
+        }
         one_by_one.service.store_mut().commit_lifecycle(w).unwrap();
 
         assert_eq!(rows(&one_step, SQL), rows(&one_by_one, SQL));

@@ -246,6 +246,9 @@ pub(crate) enum Look<'a> {
     Open(&'a SwarmId),
 }
 
+/// How many used IDs without a record a start names for each Swarm.
+const NAMED_AT_START: usize = 10;
+
 /// The tables whose rows name members and wait for something.
 const MEMBER_ROWS: [&str; 5] = ["deliveries", "intents", "lineage", "proposals", "sessions"];
 
@@ -420,8 +423,9 @@ impl SqliteStore {
         self.creates_as_approved(Look::Ledger)?;
         self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms, Look::Ledger)?;
-        self.names_as_used(&swarms, Look::Ledger)?;
+        self.names_as_used(&swarms, Look::Ledger, &mut notes)?;
         self.message_numbers(&swarms)?;
+        self.open_deliveries_as_indexed(&swarms, &mut notes)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
         self.operation_keys(&mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
@@ -490,7 +494,7 @@ impl SqliteStore {
         self.launches_as_approved(look)?;
         self.creates_as_approved(look)?;
         self.credentials_of_sessions(&swarms, look)?;
-        self.names_as_used(&swarms, look)?;
+        self.names_as_used(&swarms, look, &mut Vec::new())?;
         // It may be the record of any ID.
         let sql = format!(
             "SELECT {}, asked_by FROM used_members NOT INDEXED WHERE {}",
@@ -499,8 +503,8 @@ impl SqliteStore {
         );
         let kind = table("used_members")?.kind;
         self.each(&sql, |row| {
-            let list = row.get::<_, Option<String>>(1);
-            let list = list.is_ok_and(|l| l.is_none_or(|l| asked::from_text(&l).is_some()));
+            let list = row.get::<_, String>(1);
+            let list = list.is_ok_and(|l| asked::from_text(&l).is_some());
             if !list || row.get(0) != Ok(true) {
                 self.damaged(Some(*swarm), kind);
             }
@@ -535,10 +539,16 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Records the Swarms with an unsettled delivery, proposal or generated member whose
-    /// sender, recipient or parent the Swarm has never had: the name was changed into another
-    /// one (SPEC §15.11). Whoever ended keeps its place among the used IDs.
-    fn names_as_used(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
+    /// Records the Swarms with a row that names a member without a record of its ID, whatever
+    /// the state of the row: the ID was changed into another one, or its record is lost (SPEC
+    /// §15.11). An ID is recorded with the first row that names it, and nothing removes the
+    /// record. The start adds none: nobody could say who asked for the member.
+    fn names_as_used(
+        &self,
+        swarms: &Swarms,
+        look: Look<'_>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
         let mut used: BTreeSet<(String, String)> = BTreeSet::new();
         let sql = format!(
             "SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE {}",
@@ -554,26 +564,67 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        for (table, swarm, [one, other]) in crate::used::NAMING_ROWS {
-            let sql = format!(
-                "SELECT DISTINCT {swarm}, {one}, {other} FROM {table} NOT INDEXED
-                 WHERE {} AND {}",
-                look.of(table),
-                unsettled(table)
-            );
-            let kind = self::table(table)?.kind;
-            self.each(&sql, |row| {
-                let id = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-                for at in [1, 2] {
-                    // A name that does not read was marked by `rows_as_read`.
-                    if let Some(name) = readable::<MemberId>(row, at)
-                        && !used.contains(&(id.to_string(), name.to_string()))
-                    {
-                        self.damaged(Some(id), kind);
-                    }
-                }
+        // The IDs without a record, with a row that names each.
+        let mut missing: BTreeMap<(SwarmId, String), (&'static str, i64)> = BTreeMap::new();
+        let mut names = |swarm: Option<SwarmId>, name: Option<MemberId>, table, row| {
+            // A name that does not read was marked by `rows_as_read`.
+            if let (Some(swarm), Some(name)) = (swarm, name.map(|n| n.to_string()))
+                && !used.contains(&(swarm.to_string(), name.clone()))
+            {
+                missing.entry((swarm, name)).or_insert((table, row));
+            }
+        };
+        for (table, owner, columns) in crate::used::NAMING_ROWS {
+            if !look.takes(table) {
+                continue;
+            }
+            for column in columns {
+                let sql = format!(
+                    "SELECT {owner}, {column}, min(rowid) FROM {table} NOT INDEXED
+                     WHERE {} GROUP BY 1, 2",
+                    look.at(table)
+                );
+                self.each(&sql, |row| {
+                    let id = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                    let at = row.get(2).map_err(|e| open_err(&e))?;
+                    names(Some(id), readable::<MemberId>(row, 1), table, at);
+                    Ok(())
+                })?;
+            }
+        }
+        if matches!(look, Look::Ledger) {
+            let sql = "SELECT t.swarm_id, CASE WHEN m.type = 'object'
+                         THEN json_extract(m.value, '$.member_id') END, t.rowid
+                     FROM policies AS t NOT INDEXED,
+                         json_each(CASE WHEN json_valid(CAST(t.policy AS TEXT))
+                             THEN CAST(t.policy AS TEXT) ELSE '{}' END, '$.members') AS m";
+            self.each(sql, |row| {
+                let at = row.get(2).map_err(|e| open_err(&e))?;
+                let swarm = swarms.registered_at(row, 0);
+                names(swarm, readable::<MemberId>(row, 1), "policies", at);
                 Ok(())
             })?;
+        }
+        let kind = self::table("used_members")?.kind;
+        let mut of: BTreeMap<SwarmId, Vec<String>> = BTreeMap::new();
+        for ((swarm, name), (table, row)) in missing {
+            self.damaged(Some(swarm), kind);
+            of.entry(swarm)
+                .or_default()
+                .push(format!("{name:?} (named by row {row} of {table})"));
+        }
+        for (swarm, names) in of {
+            let more = names.len().saturating_sub(NAMED_AT_START);
+            let mut shown = names;
+            shown.truncate(NAMED_AT_START);
+            let mut line = format!(
+                "swarm {swarm}: used_members has no row for {}",
+                shown.join(", ")
+            );
+            if more > 0 {
+                line.push_str(&format!(" and {more} more"));
+            }
+            notes.push(line);
         }
         Ok(())
     }
@@ -592,8 +643,9 @@ impl SqliteStore {
         tables().into_iter().filter(named).map(|t| t.name).collect()
     }
 
-    /// What the check of the start passed over without marking a Swarm: one line for
-    /// each principal and each kind of row, never the content of a row.
+    /// What the check of the start passed over without marking a Swarm: one line for each
+    /// principal and each kind of row, never the content of a row. And for each Swarm that it
+    /// marked because used member IDs have no record: which IDs, and a row that names each.
     pub fn take_start_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.start_notes)
     }
@@ -1145,7 +1197,7 @@ impl SqliteStore {
         })?;
         let sql = format!(
             "SELECT swarm_id, parent_member_id, asked_by FROM proposals NOT INDEXED
-             WHERE {} AND state = 'pending' AND asked_by IS NOT NULL",
+             WHERE {} AND state = 'pending'",
             look.of("proposals")
         );
         self.each(&sql, |row| {
@@ -1624,6 +1676,52 @@ impl SqliteStore {
                 }
                 Ok(())
             })?;
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms for which the index `deliveries_open` and its table do not have the
+    /// same open deliveries (SPEC §15.11). The kernel finds them by the index: one that it
+    /// lost would wait for ever, and no limit would count it. Equal numbers prove nothing,
+    /// because a stale entry can stand in for a lost one.
+    fn open_deliveries_as_indexed(
+        &self,
+        swarms: &Swarms,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
+        type Entry = (Option<String>, Option<i64>);
+        let entry = |row: &rusqlite::Row<'_>| -> Entry { (row.get(1).ok(), row.get(2).ok()) };
+        let mut of: BTreeSet<SwarmId> = BTreeSet::new();
+        let mut open: BTreeMap<i64, Entry> = BTreeMap::new();
+        let rows = concat!(
+            "SELECT rowid, swarm, admission_order FROM deliveries NOT INDEXED WHERE ",
+            crate::schema::not_settled!()
+        );
+        self.each(rows, |row| {
+            open.insert(row.get(0).map_err(|e| open_err(&e))?, entry(row));
+            Ok(())
+        })?;
+        // SQLite answers this from the entries alone and reads no row for it.
+        let entries = rows.replace("NOT INDEXED", "INDEXED BY deliveries_open");
+        self.each(&entries, |row| {
+            let at: i64 = row.get(0).map_err(|e| open_err(&e))?;
+            if open.get(&at) == Some(&entry(row)) {
+                open.remove(&at);
+            } else {
+                of.insert(swarms.registered_at(row, 1).ok_or(OpenError::Corrupt)?);
+            }
+            Ok(())
+        })?;
+        for (swarm, _) in open.into_values() {
+            let swarm = swarm.and_then(|s| s.parse().ok());
+            of.insert(swarm.ok_or(OpenError::Corrupt)?);
+        }
+        for swarm in of {
+            self.damaged(Some(swarm), "delivery");
+            notes.push(format!(
+                "swarm {swarm}: the index deliveries_open does not have the open rows of \
+                 deliveries"
+            ));
         }
         Ok(())
     }
@@ -2293,7 +2391,7 @@ mod tests {
                 ))
                 .unwrap();
                 let used =
-                    "INSERT INTO used_members (swarm_id, member_id) VALUES (?1, 'a'), (?1, 'b')";
+                    "INSERT INTO used_members VALUES (?1, 'a', '[]', NULL), (?1, 'b', '[]', NULL)";
                 c.execute(used, [SWARM]).unwrap();
                 c.execute("INSERT INTO meta VALUES ('node_id', ?1)", [NODE])
                     .unwrap();
@@ -2581,7 +2679,7 @@ mod tests {
             "NULL, NULL, NULL"
         };
         format!(
-            "INSERT INTO used_members VALUES ('{S}', '{name}', NULL, NULL);
+            "INSERT INTO used_members VALUES ('{S}', '{name}', '[\"drv_2123456789ABCDEFGHJKMNPQRS\"]', NULL);
              INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p',
                  CAST('null' AS BLOB), 1, '{state}', '{NODE}', 1, 1, 1, {over}, 0);"
         )
@@ -2597,7 +2695,7 @@ mod tests {
         format!(
             "INSERT INTO proposals VALUES ('prop_2123456789ABCDEFGHJKMNPQRS', '{S}', '{parent}',
                  '{name}', 'p', CAST('null' AS BLOB), 1, zeroblob(32), zeroblob(32), zeroblob(32),
-                 'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL, NULL);",
+                 'r', 'count', zeroblob(32), '{state}', 0, {}, {over}, NULL, NULL, '[\"drv_2123456789ABCDEFGHJKMNPQRS\"]');",
             PROPOSAL_LIFETIME_MS
         )
     }
@@ -2655,50 +2753,219 @@ mod tests {
         }
     }
 
-    /// A name in an open row that the Swarm never used marks it. The start does not record the
-    /// name first, neither this one nor the next.
+    /// The Swarms that a start marks, and its notes on used IDs and open deliveries.
+    #[cfg(unix)]
+    fn started(dir: &std::path::Path) -> (Vec<&'static str>, Vec<String>) {
+        let mut s = serve(dir).unwrap();
+        let mut notes = s.take_start_notes();
+        notes.retain(|n| n.contains("used_members") || n.contains("deliveries_open"));
+        let marks = s.damage.into_inner();
+        (marks.iter().map(|d| d.kind).collect(), notes)
+    }
+
+    /// A name that the Swarm never used marks it, in whichever table and also in a row that is
+    /// settled. The start names it with the row, and does not record it, neither at this start
+    /// nor at the next. So does a name whose record is lost.
     #[cfg(unix)]
     #[test]
     fn a_name_that_nobody_had_is_damage() {
-        for (n, (table, column, open)) in [
-            ("deliveries", "sender", delivery("lead", "lead", "queued")),
-            (
-                "deliveries",
-                "recipient",
-                delivery("lead", "lead", "dispatching"),
-            ),
-            (
-                "proposals",
-                "parent_member_id",
-                proposal("wish", "lead", "pending"),
-            ),
-            (
-                "lineage",
-                "parent_member_id",
-                generated("kid", "lead", "active"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let dir = ledger_at(&format!("nobody-{n}"), &(one_swarm() + &open));
-            let marked = || {
-                let marked = serve(&dir).unwrap().damage.into_inner();
-                !marked.is_empty()
-            };
-            assert!(!marked(), "{table}");
+        let over = one_swarm()
+            + &delivery("lead", "lead", "consumed")
+            + &proposal("wish", "lead", "rejected")
+            + &generated("kid", "lead", "terminated")
+            + &format!(
+                "INSERT INTO lanes VALUES ('{S}', 'lead', 'lead', 1);
+                 INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);
+                 UPDATE lineage SET counted = 1;
+                 INSERT INTO sessions VALUES ('sess_2123456789ABCDEFGHJKMNPQRS', '{S}', 'lead', 1,
+                     'drv_2123456789ABCDEFGHJKMNPQRS',
+                     CAST('{{\"kind\":\"paseo\",\"handle\":\"h\"}}' AS BLOB), 'ended', 2, 'exited', NULL, 0);
+                 INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
+                     depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                     expires_at, settled_at, reason, exempt, binding_kind, placement, has_part)
+                   VALUES ('int_2123456789ABCDEFGHJKMNPQRS', '{S}', 1, 'create', 'lead', 1, 'apply',
+                     '', 'r', 'cancelled', 0, 0, 1, 2, 2, 'superseded', 0, 'paseo', '', 0);"
+            );
+        let open = [
+            one_swarm() + &delivery("lead", "lead", "queued"),
+            one_swarm() + &proposal("wish", "lead", "pending"),
+            one_swarm() + &generated("kid", "lead", "active"),
+        ];
+        let settled = crate::used::NAMING_ROWS.map(|(table, _, columns)| (table, columns, &over));
+        let [delivery, proposal, lineage] = &open;
+        let waiting = [
+            ("deliveries", &["sender", "recipient"][..], delivery),
+            ("proposals", &["parent_member_id"][..], proposal),
+            ("lineage", &["member_id", "parent_member_id"][..], lineage),
+        ];
+        for (n, (table, columns, fill)) in settled.into_iter().chain(waiting).enumerate() {
+            let dir = ledger_at(&format!("nobody-{n}"), fill);
+            assert_eq!(started(&dir), (vec![], vec![]), "{table}");
             let before = used_in(&dir);
             let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
-            let set = |name: &str| {
-                let sql = format!("UPDATE {table} SET {column} = '{name}'");
-                assert_eq!(c.execute(&sql, []).unwrap(), 1);
-            };
-            set("zed");
-            assert!(marked() && marked(), "{table} {column}");
-            assert_eq!(used_in(&dir), before);
-            set("lead");
-            assert!(!marked(), "{table} {column}");
+            for column in columns {
+                let name = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+                let was = name(&format!("SELECT {column} FROM {table}"));
+                let set = |name: &str| {
+                    let sql = format!("UPDATE {table} SET {column} = '{name}'");
+                    assert_eq!(c.execute(&sql, []).unwrap(), 1);
+                };
+                set("zed");
+                let note = format!(
+                    "swarm {S}: used_members has no row for \"zed\" (named by row 1 of {table})"
+                );
+                for _ in 0..2 {
+                    let (marks, notes) = started(&dir);
+                    assert!(!marks.is_empty(), "{table} {column}");
+                    assert_eq!(notes, std::slice::from_ref(&note), "{table} {column}");
+                }
+                assert_eq!(used_in(&dir), before);
+                set(&was);
+                assert_eq!(started(&dir), (vec![], vec![]), "{table} {column}");
+                // The record of the name is lost instead.
+                let kept: String = name(&format!(
+                    "SELECT asked_by FROM used_members WHERE member_id = '{was}'"
+                ));
+                c.execute("DELETE FROM used_members WHERE member_id = ?1", [&was])
+                    .unwrap();
+                let (marks, notes) = started(&dir);
+                assert!(!marks.is_empty() && notes.len() == 1, "{table} {column}");
+                assert!(
+                    notes
+                        .concat()
+                        .contains(&format!("{was:?} (named by row 1 of "))
+                );
+                c.execute(
+                    "INSERT INTO used_members VALUES (?1, ?2, ?3, NULL)",
+                    [S, &was, &kept],
+                )
+                .unwrap();
+                assert_eq!(started(&dir), (vec![], vec![]), "{table} {column}");
+            }
             drop(c);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A start names ten IDs of a Swarm and counts the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_counts_the_names_beyond_ten() {
+        for lost in [10, 12] {
+            let rows: Vec<String> = (0..lost)
+                .map(|n| format!("INSERT INTO spawn_history VALUES ('{S}', 'kid{n:02}', 1);"))
+                .collect();
+            let dir = ledger_at(&format!("many-{lost}"), &(one_swarm() + &rows.concat()));
+            let (_, notes) = started(&dir);
+            let [note] = &notes[..] else {
+                panic!("{notes:?}");
+            };
+            assert_eq!(note.matches("named by row").count(), 10, "{note}");
+            assert_eq!(note.ends_with(" and 2 more"), lost == 12, "{note}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The index of the open deliveries lost entries, has a stale one, or both (N33). Each marks
+    /// the Swarm, and `REINDEX` repairs it. A stale entry of no Swarm refuses the start.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_index_of_the_open_deliveries_is_damage() {
+        const OTHER: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
+        let id = |n: usize| format!("dlv_{n}123456789ABCDEFGHJKMNPQRS");
+        const NOBODY: &str = "swarm_4123456789ABCDEFGHJKMNPQRS";
+        // Two open deliveries and a settled one, and a Swarm beside them.
+        let beside = one_swarm()
+            .replace(S, OTHER)
+            .replace("'l', 't'", "'m', 't'")
+            .replace("INSERT INTO meta", "REPLACE INTO meta");
+        let mut fill = one_swarm() + &beside;
+        fill += &format!("INSERT INTO seqs VALUES ('{S}', '{NODE}', 3), ('{OTHER}', '{NODE}', 3);");
+        for (n, state) in [(1, "queued"), (2, "queued"), (3, "consumed")] {
+            let of = delivery("lead", "lead", state)
+                .replace(&id(2), &id(n))
+                .replace(&format!("'{NODE}', 1,"), &format!("'{NODE}', {n},"))
+                .replace(" 9, 3,", &format!(" 9, {n},"));
+            let own = |l: &&str| !l.contains("INTO seqs");
+            fill += &of.lines().filter(own).collect::<Vec<_>>().join("\n");
+        }
+        // After `first`, rebuilds the index with other entries than its text says, and runs
+        // `then` beside it.
+        let index = |dir: &std::path::Path, first: &str, entries: &str, then: &str| {
+            let open = || {
+                let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+                c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                c
+            };
+            let find = "SELECT sql FROM sqlite_schema WHERE name = 'deliveries_open'";
+            let text: String = open().query_row(find, [], |r| r.get(0)).unwrap();
+            let (head, _) = text.split_once("WHERE").unwrap();
+            let says = |sql: &str| {
+                let c = open();
+                c.execute_batch("PRAGMA writable_schema = ON").unwrap();
+                let set = "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'deliveries_open'";
+                assert_eq!(c.execute(set, [sql]).unwrap(), 1);
+            };
+            open().execute_batch(first).unwrap();
+            if !entries.is_empty() {
+                says(&format!("{head}WHERE {entries}"));
+                open().execute_batch("REINDEX deliveries_open").unwrap();
+            }
+            says(&format!("{head}WHERE delivery_id = ''"));
+            open().execute_batch(then).unwrap();
+            says(&text);
+        };
+        let (a, b, c) = (id(1), id(2), id(3));
+        let to = |swarm: &str| {
+            format!("UPDATE deliveries SET swarm = '{swarm}' WHERE delivery_id = '{a}'")
+        };
+        let gone = format!("DELETE FROM deliveries WHERE delivery_id = '{a}'");
+        let one_for_one = format!("delivery_id IN ('{a}', '{c}')");
+        // What it is, `first`, the entries, `then`, and the marked Swarms or no start.
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a [&'a str]>);
+        let cases: [Case<'_>; 8] = [
+            ("as it is", "", "", "", Some(&[])),
+            ("all gone", "", "delivery_id = ''", "", Some(&[S])),
+            (
+                "one gone",
+                "",
+                &format!("delivery_id = '{b}'"),
+                "",
+                Some(&[S]),
+            ),
+            ("one stale", "", "delivery_id <> ''", "", Some(&[S])),
+            ("one gone, one stale", "", &one_for_one, "", Some(&[S])),
+            ("one without a row", "", "", &gone, Some(&[S])),
+            (
+                "one of the other Swarm",
+                "",
+                "",
+                &to(OTHER),
+                Some(&[S, OTHER]),
+            ),
+            ("one of no Swarm", &to(NOBODY), "", &to(S), None),
+        ];
+        for (n, (what, first, entries, then, whose)) in cases.into_iter().enumerate() {
+            let dir = ledger_at(&format!("index-{n}"), &fill);
+            index(&dir, first, entries, then);
+            if let Some(whose) = whose {
+                let (marks, notes) = started(&dir);
+                assert_eq!(marks, vec!["delivery"; whose.len()], "{what}: {notes:?}");
+                let note = |s: &&str| {
+                    format!(
+                        "swarm {s}: the index deliveries_open does not have the open rows of \
+                         deliveries"
+                    )
+                };
+                assert_eq!(notes, whose.iter().map(note).collect::<Vec<_>>(), "{what}");
+            } else {
+                assert!(matches!(serve(&dir), Err(OpenError::Corrupt)), "{what}");
+            }
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+            c.execute_batch("REINDEX deliveries_open").unwrap();
+            drop(c);
+            let after = started(&dir).1;
+            assert_eq!(after, [""; 0], "{what}");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

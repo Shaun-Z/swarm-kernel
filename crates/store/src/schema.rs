@@ -196,7 +196,7 @@ CREATE TABLE policies (
 CREATE TABLE used_members (
     swarm_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
-    asked_by TEXT,
+    asked_by TEXT NOT NULL,
     restored INTEGER CHECK (restored >= 0)
 ) STRICT;
 
@@ -410,7 +410,7 @@ CREATE TABLE proposals (
     decided_by TEXT,
     decision_auth TEXT,
     decision_grant TEXT,
-    asked_by TEXT
+    asked_by TEXT NOT NULL
 ) STRICT;
 CREATE INDEX proposals_swarm ON proposals (swarm_id, created_at);
 CREATE INDEX proposals_pending ON proposals (swarm_id, created_at, proposal_id)
@@ -490,37 +490,4 @@ macro_rules! is_member_id {
     };
 }
 
-/// SQL for every member ID that a Swarm of the ledger has used, as far as the other rows
-/// still tell (SPEC §14.3): whoever is or was a policy member or a generated member, or has a
-/// session, an intent or a message. A message is read from its delivery row, which is written
-/// and deleted with it. A parent was a member when its child was admitted or proposed, also one
-/// that never bound. An ID that was only proposed is not used.
-/// A name that cannot be read is left out.
-macro_rules! names_in_rows {
-    () => {
-        concat!(
-            "SELECT swarm_id, member_id FROM (
-                SELECT p.swarm_id AS swarm_id,
-                    CASE WHEN m.type = 'object' THEN json_extract(m.value, '$.member_id') END
-                        AS member_id
-                FROM policies AS p NOT INDEXED,
-                    json_each(CASE WHEN json_valid(CAST(p.policy AS TEXT))
-                        THEN CAST(p.policy AS TEXT) ELSE '{}' END, '$.members') AS m
-                UNION SELECT swarm_id, member_id FROM lineage NOT INDEXED
-                UNION SELECT swarm_id, parent_member_id FROM lineage NOT INDEXED
-                UNION SELECT swarm_id, parent_member_id FROM proposals NOT INDEXED
-                UNION SELECT swarm_id, member_id FROM spawn_history NOT INDEXED
-                UNION SELECT swarm_id, member_id FROM intents NOT INDEXED
-                UNION SELECT swarm_id, member FROM sessions NOT INDEXED
-                UNION SELECT swarm, sender FROM deliveries NOT INDEXED
-                UNION SELECT swarm, recipient FROM deliveries NOT INDEXED
-                UNION SELECT swarm, sender FROM lanes NOT INDEXED
-                UNION SELECT swarm, recipient FROM lanes NOT INDEXED)
-             WHERE ",
-            crate::schema::is_member_id!("member_id"),
-            "
-                AND swarm_id IN (SELECT swarm_id FROM swarms NOT INDEXED)"
-        )
-    };
-}
-pub(crate) use {is_member_id, names_in_rows};
+pub(crate) use is_member_id;

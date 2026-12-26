@@ -327,6 +327,82 @@ mod tests {
         }
     }
 
+    /// A member ends also when its record as a used ID, or that of its parent, is lost. The
+    /// record does not come back with it: the next start marks the Swarm.
+    #[test]
+    fn a_member_without_its_record_ends() {
+        for lost in ["'kid'", "'lead'", "'kid', 'lead', 'pal'"] {
+            for (p, ended) in [
+                (remove_kid(), vec!["kid"]),
+                (stop_all(), vec!["kid", "pal"]),
+            ] {
+                let mut h = harness();
+                let sql = format!("DELETE FROM used_members WHERE member_id IN ({lost})");
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0);
+                let r = ok(&call(&mut h, "operator", "member.terminate", &p));
+                assert_eq!(listed(&r, "terminated"), ended, "{lost}");
+                assert!(!works(&mut h, 1) && !works(&mut h, 2), "{lost}");
+                assert_eq!(end_of(&h, KID).as_deref(), Some("terminated"), "{lost}");
+                let mut h = h.restart().unwrap();
+                let r = call(
+                    &mut h,
+                    "operator",
+                    "swarm.status",
+                    &json!({"swarm_id": SWARM}),
+                );
+                assert_eq!(r.code(), Some("corrupt_store"), "{lost}");
+            }
+        }
+    }
+
+    /// The record of a member of the policy that is lost while the kernel runs is not written
+    /// again: the new one would say that no driver asked for the member. Nobody comes in below
+    /// such a member.
+    #[test]
+    fn a_lost_record_is_not_written_again() {
+        let commit = |h: &mut H, more: &[&str]| {
+            let mut policy: Value =
+                serde_json::from_str(&one(h, "SELECT CAST(policy AS TEXT) FROM policies").unwrap())
+                    .unwrap();
+            for m in more {
+                let member = json!({"member_id": m, "role_id": "boss", "provider": "claude"});
+                policy["members"].as_array_mut().unwrap().push(member);
+            }
+            let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy,
+                "digest": format!("sha256:{}", "dd".repeat(32)), "plan": [], "operation_id": "c"});
+            // An approval that the damage already refuses cannot be given either.
+            let _ = h.approve("operator", "policy.commit", &p);
+            call(h, "operator", "policy.commit", &p)
+        };
+        let spawn = |h: &mut H, name: &str| {
+            let digest = |b: &str| format!("sha256:{}", b.repeat(32));
+            let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
+                "member_id": name, "grants": [], "request_digest": digest("aa"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": name, "provider": "codex", "operation_id": "s"});
+            call(h, "driver_a", "member.spawn", &p)
+        };
+        let lost = || {
+            let h = harness();
+            let sql = "DELETE FROM used_members WHERE member_id = 'lead'";
+            assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+            h
+        };
+        let records = "SELECT group_concat(member_id) FROM used_members";
+        for more in [&[][..], &["new"]] {
+            let mut h = lost();
+            let r = commit(&mut h, more);
+            assert_eq!(r.code(), Some("corrupt_store"), "{more:?}");
+            assert_eq!(one(&h, records).as_deref(), Some("kid,pal"));
+        }
+        let mut h = lost();
+        assert_eq!(spawn(&mut h, "new").code(), Some("corrupt_store"));
+        assert_eq!(one(&h, records).as_deref(), Some("kid,pal"));
+        let mut h = harness();
+        ok(&spawn(&mut h, "new"));
+        ok(&commit(&mut h, &["other"]));
+    }
+
     /// Nobody has to end a native session where there is none, or where it can be archived.
     /// The row of its session no longer says whose it is, or is not there. The member ends,
     /// the row stays, and the operator learns that a native session may still run.
@@ -371,7 +447,9 @@ mod tests {
             ("member = CAST(x'ff' AS TEXT)", true),
             // Sound: its own session, which gets its archive.
             ("member = member", false),
-            // Readable, and of no member: a hand-back can leave it.
+            // A name that the Swarm never had.
+            ("member = 'nobody'", true),
+            // Of somebody who was a member: a hand-back can leave it.
             ("member = 'earlier'", false),
             // Damaged, but of somebody else.
             ("member = 'earlier', epoch = -1", false),
@@ -392,6 +470,7 @@ mod tests {
                 let db = raw(&h);
                 db.execute_batch(&format!(
                     "PRAGMA foreign_keys = OFF;
+                     INSERT INTO used_members VALUES ('{SWARM}', 'earlier', '[]', NULL);
                      UPDATE sessions SET state = 'ended', ended_at = 5, end_reason = 'exited'
                      WHERE session_id = '{KID}';
                      INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)

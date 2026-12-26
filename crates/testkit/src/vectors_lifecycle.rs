@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use swarm_kernel_core::asked::AskedBy;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::{EffectDomain, intent_may_have_run};
 use swarm_kernel_core::ext_paseo::plan::IntentPart;
@@ -45,6 +46,7 @@ use swarm_kernel_proto::wire::GrantWire;
 use crate::backend::FixtureStore;
 use crate::harness::{Harness, parse};
 use crate::vectors::R;
+use crate::vectors_authority::fixture_drivers;
 
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
@@ -151,6 +153,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     let node = h.node;
     let default = h.swarm;
     let store = h.service.store_mut();
+    // A fixture does not say who asked for a member: any of its drivers.
+    let every_driver: AskedBy = Some(fixture_drivers(fixture)?.into_iter().collect());
     for m in items(fixture, "lineage") {
         let swarm = swarm_of(m, default)?;
         ensure(&mut writes, store, swarm, now)?;
@@ -195,6 +199,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             terminated_by: (state == LineageState::Terminated).then(|| "fixture".to_owned()),
         };
         let w = writes.get_mut(&swarm).ok_or("lineage write")?;
+        w.asked
+            .insert(member.member_id.clone(), every_driver.clone());
         w.lineage.push(member);
     }
     for p in items(fixture, "proposals") {
@@ -247,7 +253,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                 .and_then(Value::as_str)
                 .and_then(AuthMethod::parse),
             decision_grant: None,
-            asked_by: None,
+            asked_by: every_driver.clone(),
         };
         proposal.proposal_digest = swarm_kernel_proto::lifecycle::proposal_digest(swarm, &proposal)
             .ok_or("proposal digest")?;
@@ -260,6 +266,9 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     for i in items(fixture, "intents") {
         let swarm = swarm_of(i, default)?;
         ensure(&mut writes, store, swarm, now)?;
+        if let Some(member) = i.get("member_id").and_then(Value::as_str) {
+            store.seed_used(&swarm, &parse(member)?)?;
+        }
         let next = {
             let existing = store.all_intents(&swarm)?;
             let base = existing.iter().map(|x| x.seq).max().unwrap_or(0);

@@ -41,7 +41,10 @@ pub trait FixtureStore: Store + Sized {
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String>;
     /// What is stored with a used member ID.
     fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String>;
-    /// Nobody can say who asked for the member, as after an upgrade that could not prove it.
+    /// Records a member that a fixture names, unless it has a record: any driver of the store
+    /// may have asked for it.
+    fn seed_used(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
+    /// Nobody can say who asked for the member, as when its list was lost.
     fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
     /// Inserts a shadow window record exactly as given, closing nothing.
     fn seed_window(
@@ -317,6 +320,10 @@ impl FixtureStore for MemoryStore {
         MemoryStore::forget_askers(self, swarm, member);
         Ok(())
     }
+    fn seed_used(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String> {
+        MemoryStore::seed_used(self, (*swarm, member.clone()));
+        Ok(())
+    }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         MemoryStore::seed_session(self, s);
         Ok(())
@@ -505,6 +512,9 @@ impl FixtureStore for SqliteStore {
     }
     fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String> {
         SqliteStore::forget_askers(self, swarm, member).map_err(err)
+    }
+    fn seed_used(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String> {
+        SqliteStore::seed_used(self, swarm, member).map_err(err)
     }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         SqliteStore::seed_session(self, &s).map_err(err)

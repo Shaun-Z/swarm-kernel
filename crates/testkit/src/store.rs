@@ -4,6 +4,7 @@
 //! replaces the original only on success), admission is idempotent per (swarm, sender,
 //! key), and delivery changes are compare-and-set with their audit event.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -344,7 +345,7 @@ impl MemoryStore {
     pub fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) {
         for m in members {
             let id = (m.swarm, m.member_id.clone());
-            self.t.used.entry(id).or_default();
+            self.seed_used(id);
             self.t
                 .lineage
                 .insert((m.swarm, m.member_id.clone(), m.generation), m);
@@ -370,8 +371,7 @@ impl MemoryStore {
     ) {
         let id = delivery.message_id;
         for name in [&delivery.sender, &delivery.recipient] {
-            let id = (id.swarm, name.clone());
-            self.t.used.entry(id).or_default();
+            self.seed_used((id.swarm, name.clone()));
         }
         let seq = self
             .t
@@ -393,6 +393,20 @@ impl MemoryStore {
         self.t.deliveries.insert(delivery.delivery_id, delivery);
     }
 
+    /// Records a member that a fixture names, unless it has a record: every driver that the
+    /// store has may have asked for it.
+    pub fn seed_used(&mut self, member: (SwarmId, MemberId)) {
+        let drivers = self.t.principals.keys().filter_map(|p| match p {
+            PrincipalRef::Driver(d) => Some(*d),
+            _ => None,
+        });
+        let every = Used {
+            asked_by: Some(drivers.collect()),
+            restored: None,
+        };
+        self.t.used.entry(member).or_insert(every);
+    }
+
     /// Replaces a delivery record as a fixture (state, lease, holder).
     pub fn seed_delivery(&mut self, delivery: DeliveryRecord) {
         self.t.deliveries.insert(delivery.delivery_id, delivery);
@@ -401,7 +415,7 @@ impl MemoryStore {
     /// Inserts a session as a fixture; it becomes current if its epoch is the highest.
     pub fn seed_session(&mut self, session: SessionRecord) {
         let key = (session.swarm, session.member.clone());
-        self.t.used.entry(key.clone()).or_default();
+        self.seed_used(key.clone());
         let newer = match self
             .t
             .current
@@ -3068,11 +3082,17 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         let askers = w.asked.get(&m.member_id).cloned().flatten();
         let parent = t.used.get(&(m.swarm, m.parent.clone()));
         let asked_by = asked::below(&askers, parent);
-        let used = t.used.entry((m.swarm, m.member_id.clone()));
-        used.or_insert(Used {
-            asked_by,
-            restored: None,
-        });
+        if let Entry::Vacant(new) = t.used.entry((m.swarm, m.member_id.clone())) {
+            // Nobody comes in below a member that nobody can say this of. An end goes on.
+            if asked_by.is_some() {
+                new.insert(Used {
+                    asked_by,
+                    restored: None,
+                });
+            } else if m.state != LineageState::Terminated {
+                return Err(StoreError::corrupt());
+            }
+        }
         t.lineage
             .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
     }
@@ -3091,6 +3111,9 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         let mut p = p.clone();
         if p.state == ProposalState::Pending {
             p.asked_by = asked::below(&p.asked_by, t.used.get(&(p.swarm, p.parent.clone())));
+            if p.asked_by.is_none() {
+                return Err(StoreError::corrupt());
+            }
         }
         t.proposals.insert(p.proposal_id, p);
     }

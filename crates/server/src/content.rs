@@ -43,9 +43,7 @@ pub struct StoredContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<Tag>,
     pub body: Body,
-    /// Absent on messages stored before session credentials existed: `driver`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sender_auth: Option<AuthKind>,
+    sender_auth: AuthKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attested_by: Option<Str<DriverId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +64,7 @@ impl StoredContent {
             summary: p.summary.clone(),
             tag: p.tag,
             body: p.body.clone(),
-            sender_auth: Some(kind),
+            sender_auth: kind,
             attested_by,
             credential_id,
         }
@@ -76,8 +74,8 @@ impl StoredContent {
     /// `sender_auth` does not say is an integrity failure.
     pub fn sender_auth(&self) -> Result<SenderAuth, Unreadable> {
         match (self.sender_auth, &self.attested_by, &self.credential_id) {
-            (None | Some(AuthKind::Driver), Some(d), None) => Ok(SenderAuth::Driver(d.0)),
-            (Some(AuthKind::Session), None, Some(c)) => Ok(SenderAuth::Session(c.0)),
+            (AuthKind::Driver, Some(d), None) => Ok(SenderAuth::Driver(d.0)),
+            (AuthKind::Session, None, Some(c)) => Ok(SenderAuth::Session(c.0)),
             _ => Err(Unreadable),
         }
     }
@@ -158,8 +156,6 @@ mod tests {
     #[test]
     fn stored_content_names_exactly_the_authority_that_vouched() {
         let driver = Ok(SenderAuth::Driver(DRIVER.parse().unwrap()));
-        // Stored before session credentials existed.
-        assert_eq!(decode(serde_json::json!({"attested_by": DRIVER})), driver);
         assert_eq!(
             decode(serde_json::json!({"sender_auth": "driver", "attested_by": DRIVER})),
             driver
@@ -170,6 +166,7 @@ mod tests {
         );
         for bad in [
             serde_json::json!({}),
+            serde_json::json!({"attested_by": DRIVER}),
             serde_json::json!({"credential_id": CREDENTIAL}),
             serde_json::json!({"attested_by": DRIVER, "credential_id": CREDENTIAL}),
             serde_json::json!({"sender_auth": "driver", "credential_id": CREDENTIAL}),

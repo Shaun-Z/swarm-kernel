@@ -597,6 +597,7 @@ impl<S: FixtureStore> Harness<S> {
                 "thread_id": field(m, "thread_id")?,
                 "summary": field(m, "summary")?,
                 "body": field(m, "body")?,
+                "sender_auth": "driver",
                 "attested_by": attested_by.to_string(),
             });
             if let Some(obj) = content.as_object_mut() {

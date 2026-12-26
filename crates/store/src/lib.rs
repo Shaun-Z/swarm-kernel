@@ -577,7 +577,6 @@ impl SqliteStore {
     pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
         let mut store = Self::unchecked(dir, faults, true)?;
         store.check_to_serve()?;
-        store.add_used().map_err(OpenError::from)?;
         Ok(store)
     }
 
@@ -1988,6 +1987,44 @@ fn open_sessions_in(
         .collect()
 }
 
+/// The open sessions of `swarm` whose member it never had: the name was changed into another
+/// one, or its record is lost. Whose they are nobody can say.
+fn open_sessions_without_record(
+    c: &Connection,
+    swarm: &SwarmId,
+) -> Result<Vec<DamagedSession>, StoreError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT s.rowid, s.session_id, s.epoch, s.driver, s.member
+             FROM sessions AS s NOT INDEXED
+             WHERE s.swarm_id = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
+                     WHERE u.swarm_id = s.swarm_id AND u.member_id = s.member)",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let text = |r: &rusqlite::Row<'_>, at: usize| r.get::<_, String>(at).ok();
+    let rows = stmt
+        .query_map([swarm.to_string()], |r| {
+            // The caller has the row already when its name cannot be read.
+            let named = text(r, 4).is_some_and(|m| m.parse::<MemberId>().is_ok());
+            let epoch = r.get::<_, i64>(2).ok().and_then(|e| u64::try_from(e).ok());
+            Ok(named.then_some(DamagedSession {
+                row: r.get(0)?,
+                session_id: text(r, 1).and_then(|s| s.parse().ok()),
+                member: None,
+                epoch: epoch.and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
+                owner: text(r, 3).and_then(|o| SessionOwner::parse(&o)),
+            }))
+        })
+        .map_err(|e| sql_err(&e))?;
+    let rows: Result<Vec<_>, _> = rows.collect();
+    Ok(rows
+        .map_err(|e| sql_err(&e))?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
 /// The rows of `sessions` (as `s`) that `filter` selects, that are their member's latest or
 /// were never replaced, that have no readable end and that cannot be read. With them,
 /// whether one that `filter` selects can be read and is its member's latest.
@@ -2460,9 +2497,12 @@ impl ControlStore for SqliteStore {
         let rows: Vec<DamagedSession> = self.read_for(swarm, "session", |c| {
             let (rows, _) = damaged_open_sessions(c, filter, &[&swarm.to_string(), &key])?;
             let rows = rows.into_iter().map(|r| r.session);
-            Ok(rows
-                .filter(|s| !matches!(of, SessionsOf::Nobody) || s.member.is_none())
-                .collect())
+            if !matches!(of, SessionsOf::Nobody) {
+                return Ok(rows.collect());
+            }
+            let mut rows: Vec<_> = rows.filter(|s| s.member.is_none()).collect();
+            rows.extend(open_sessions_without_record(c, swarm)?);
+            Ok(rows)
         })?;
         if !rows.is_empty() {
             self.damaged(Some(*swarm), "session");
@@ -2823,6 +2863,10 @@ pub(crate) fn commit_policy_in(
         return Err(StoreError::Conflict);
     }
     faults.check(points::POLICY_AFTER_CAS)?;
+    // The policy of Stop All names nobody new. It is written whatever is damaged.
+    if !keep_committer {
+        used::record_policy_in(tx, &policy.swarm, &policy.policy)?;
+    }
     tx.execute(
         "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
            committed_by)
@@ -2843,7 +2887,6 @@ pub(crate) fn commit_policy_in(
         ],
     )
     .map_err(|e| sql_err(&e))?;
-    used::record_policy_in(tx, &policy.swarm, &policy.policy)?;
     push_audit(
         tx,
         AuditCtx {
@@ -3715,6 +3758,8 @@ impl SqliteStore {
     }
 
     pub fn seed_policy(&mut self, p: &PolicyRecord) -> Result<(), StoreError> {
+        // A fixture may plant a policy that cannot be read; it names nobody.
+        let _ = used::record_policy_in(&self.conn, &p.swarm, &p.policy);
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
@@ -3723,13 +3768,17 @@ impl SqliteStore {
                 params![p.swarm.to_string(), int(p.revision)?, p.digest, p.policy_digest, p.policy, int(p.committed_at.0)?],
             )
             .map_err(|e| sql_err(&e))?;
-        // A fixture may plant a policy that cannot be read; it names nobody.
-        let _ = used::record_policy_in(&self.conn, &p.swarm, &p.policy);
         Ok(())
     }
 
+    /// Records a member that a fixture names, unless it has a record: any driver of the store
+    /// may have asked for it.
+    pub fn seed_used(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), StoreError> {
+        used::record_in(&self.conn, swarm, member, &used::every_driver(&self.conn)?)
+    }
+
     pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
-        used::record_in(&self.conn, &s.swarm, &s.member, &None)?;
+        self.seed_used(&s.swarm, &s.member)?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
@@ -3865,8 +3914,9 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         let m = d.message_id;
-        used::record_in(&tx, &m.swarm, &d.sender, &None)?;
-        used::record_in(&tx, &m.swarm, &d.recipient, &None)?;
+        let askers = used::every_driver(&tx)?;
+        used::record_in(&tx, &m.swarm, &d.sender, &askers)?;
+        used::record_in(&tx, &m.swarm, &d.recipient, &askers)?;
         tx.execute(
             "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
              ON CONFLICT (swarm, node) DO UPDATE SET last = MAX(last, excluded.last)",

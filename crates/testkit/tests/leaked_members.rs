@@ -1582,23 +1582,35 @@ mod tests {
         assert_eq!(w.asked("kid"), (by(&[DRV_A]), false));
     }
 
+    /// The list of a member is lost while the kernel runs. The member goes on, and nobody comes
+    /// in below it: nobody could say who asked for the new one.
     fn unknown<S: FixtureStore>() {
-        let mut w = World::<S>::new();
-        let own = w.member("b", BOB, "own", "b");
-        let store = w.h.service.store_mut();
-        store.forget_askers(&swarm(), &name("own")).expect("forget");
-        w.member("b", &own, "below", "b");
-        let asked = w.spawn("b", &own, "asked", "other");
-        let open = w.spawn("b", &own, "open", "other");
-        w.approve(&asked);
-        for member in ["own", "below", "asked"] {
-            assert_eq!(w.asked(member), (None, false), "{member}");
+        for with in ["codex", "other"] {
+            let mut w = World::<S>::new();
+            w.spawn("b", BOB, "own", "codex");
+            let store = w.h.service.store_mut();
+            store.forget_askers(&swarm(), &name("own")).expect("forget");
+            let own = w.bind("own", "b");
+            let p = json!({"swarm_id": SWARM, "parent": {"session_id": own, "epoch": 1},
+                "member_id": "below", "provider": with,
+                "grants": [{"capability": "team.message", "scope": "*"}],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": "rk-below",
+                "operation_id": w.op()});
+            let refused = w.ask("b", "member.spawn", &p).expect_err("refused");
+            assert!(refused.contains("corrupt_store"), "{with}: {refused}");
+            let store = w.h.service.store();
+            assert!(
+                store
+                    .used_row(&swarm(), &name("below"))
+                    .expect("read")
+                    .is_none()
+            );
+            assert!(store.all_proposals(&swarm()).expect("read").is_empty());
+            // It counts for every driver, and `lead` is suspended too.
+            assert_eq!(w.asked("own"), (None, false));
+            assert_eq!(w.rotate_only().total.sessions_suspended, 2);
         }
-        let done = w.rotate();
-        // `asked` has no session yet, and `lead` is suspended too.
-        assert_eq!(done.total.sessions_suspended, 3);
-        assert_eq!(done.total.members_terminated, 1);
-        assert_eq!(w.proposal(&open), (None, "rejected"));
     }
 
     /// A list that does not fit its member would spare what the driver asked for.
@@ -1613,14 +1625,14 @@ mod tests {
                 "UPDATE used_members SET restored = restored".to_owned(),
                 true,
             ),
-            (list("own", "NULL"), true),
+            (list("own", "''"), false),
             // More than its parent has can be right: A may have asked first.
             (list("own", &format!("'[\"{DRV_A}\",\"{DRV_B}\"]'")), true),
             // Nobody asked for a member that no switch brought.
             (list("own", "'[]'"), false),
             (list("own", "'x'"), false),
             (
-                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', NULL, NULL)"),
+                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', {b}, NULL)"),
                 false,
             ),
             // A request that waits.
@@ -1637,20 +1649,20 @@ mod tests {
                 false,
             ),
             (
-                "UPDATE proposals SET asked_by = NULL WHERE state = 'pending'".to_owned(),
-                true,
+                "UPDATE proposals SET asked_by = '' WHERE state = 'pending'".to_owned(),
+                false,
             ),
             // Not those of its parent, or of the proposal.
             (list("below", &b), false),
             (list("asked", &a), false),
-            (list("kid", "NULL"), false),
+            (list("kid", "''"), false),
             (list("kid", &b), true),
             (format!("UPDATE proposals SET asked_by = {a}"), true),
-            ("UPDATE proposals SET asked_by = NULL".to_owned(), false),
-            // The start records it again, and nobody can say who asked.
+            ("UPDATE proposals SET asked_by = ''".to_owned(), false),
+            // Nobody could say who asked, so the start does not record it again.
             (
                 "DELETE FROM used_members WHERE member_id = 'own'".to_owned(),
-                true,
+                false,
             ),
         ] {
             let mut w = World::<SqliteStore>::new();
@@ -1752,7 +1764,6 @@ mod tests {
         let list =
             |by: &str| format!("UPDATE used_members SET asked_by = {by} WHERE member_id = 'own'");
         for (sql, rows, spared) in [
-            (list("NULL"), 1, false),
             (list("'['"), 1, false),
             (list("''"), 1, false),
             (list(&format!("'[\"{DRV_B}\",\"{DRV_A}\"]'")), 1, false),

@@ -696,7 +696,8 @@ pub enum SessionsOf<'a> {
     One(&'a SessionId),
     Member(&'a MemberId),
     Owner(&'a crate::binding::SessionOwner),
-    /// Of nobody that can be read, and not replaced.
+    /// Of nobody that can be read, and not replaced. An open one whose member the Swarm never
+    /// had is one of them.
     Nobody,
     /// Of everybody, and of nobody that can be read.
     All,

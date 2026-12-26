@@ -5,9 +5,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::lineage::{
-        IntentState, IntentUpsert, LifecycleWrite, LineageMember, LineageState,
-    };
+    use swarm_kernel_core::lineage::{IntentState, LineageMember, LineageState};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -373,55 +371,6 @@ mod tests {
             }
         }
 
-        /// In a ledger of an older kernel a member can have a launch from an earlier time in
-        /// the policy besides the one of its generation. The later one counts.
-        pub fn the_later_of_two_launches_counts<S: FixtureStore>() {
-            let with = ["lead", "alice", "bob", "kid"];
-            let mut w = World::<S>::new();
-            w.commit(&with, CODEX, &[("create", "kid")]).unwrap();
-            w.lease();
-            w.bind("create", "kid", "agent-one").unwrap();
-            w.commit(&ALL, CODEX, &[("archive", "kid")]).unwrap();
-            w.archived("kid");
-            // An older kernel admitted a spawn of the name.
-            w.spawn("other").unwrap();
-            let (id, ..) = w.intent("create", "other");
-            let swarm = w.h.swarm;
-            let store = w.h.service.store();
-            let mut m = w.lineage("other");
-            let mut i = store.intent(&id.parse().unwrap()).unwrap().unwrap();
-            let record = store.authority(&swarm).unwrap().unwrap();
-            m.member_id = "kid".parse().unwrap();
-            i.member = Some(m.member_id.clone());
-            i.intent_id = "int_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-            i.seq = i.seq.saturating_add(1);
-            i.replay_key = "again".parse().unwrap();
-            let mut write = LifecycleWrite::new(swarm, w.h.clock.wall(), record.lineage_revision);
-            write.raise_lineage().unwrap();
-            write.lineage.push(m);
-            write.intents.push(IntentUpsert {
-                intent: i,
-                expected: None,
-            });
-            w.h.service.store_mut().commit_lifecycle(write).unwrap();
-            // The upgrade from the older kernel could not say who asked for it.
-            let store = w.h.service.store_mut();
-            store
-                .forget_askers(&swarm, &"kid".parse().unwrap())
-                .unwrap();
-            w.commit(&with, CODEX, &[]).unwrap();
-            w.lease();
-            w.bind("create", "kid", "agent-two").unwrap();
-            reset(&mut w, "ee");
-            // The operator archives the session and plans another launch.
-            w.commit(&with, CODEX, &[("archive", "kid")]).unwrap();
-            w.archived("kid");
-            w.commit(&with, CODEX, &[("create", "kid")]).unwrap();
-            w.lease();
-            w.bind("create", "kid", "agent-three").unwrap();
-            reset(&mut w, "bb");
-        }
-
         /// `kid` gets a new session with the launch that it was bound with.
         fn reset<S: FixtureStore>(w: &mut World<S>, launch: &str) {
             let p = json!({"swarm_id": SWARM, "member_id": "kid", "replay_key": w.op(),
@@ -663,7 +612,6 @@ mod tests {
         a_leaked_token_ends_an_adopted_member_without_a_session,
         an_adopted_member_keeps_its_launch,
         an_adopted_member_keeps_its_launch_past_retention,
-        the_later_of_two_launches_counts,
         a_bind_saves_its_object,
         a_bind_leaves_the_object_of_another_driver,
         no_archive_is_leased_for_an_object_in_use,

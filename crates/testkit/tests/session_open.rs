@@ -12,7 +12,7 @@ mod tests {
     use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
     use swarm_kernel_core::credential::{Credential, CredentialState, NewCredential};
     use swarm_kernel_core::delivery::DeliveryState;
-    use swarm_kernel_core::ids::{CredentialId, OperatorId};
+    use swarm_kernel_core::ids::{CredentialId, DriverId, OperatorId};
     use swarm_kernel_core::lineage::{
         IntentKind, IntentState, LifecycleWrite, LineageMember, LineageState, SettlementReason,
     };
@@ -289,6 +289,11 @@ mod tests {
                 terminated_reason: None,
                 terminated_by: None,
             });
+        }
+        let driver: DriverId = DRV.parse().expect("driver");
+        for m in &w.lineage {
+            w.asked
+                .insert(m.member_id.clone(), Some([driver].into_iter().collect()));
         }
         store.commit_lifecycle(w).expect("members");
         let model = SessionRecord {

@@ -442,7 +442,12 @@ mod tests {
                 let mut h = with_generated();
                 let dir = h.service.store().dir().unwrap().to_owned();
                 let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
-                let stored = (!list.is_null()).then(|| list.to_string());
+                // A list that is lost is damage, and a running kernel may not have seen it.
+                let stored = if list.is_null() {
+                    String::new()
+                } else {
+                    list.to_string()
+                };
                 let sql = "UPDATE used_members SET asked_by = ?1, restored = ?2
                            WHERE member_id = 'grandkid'";
                 assert_eq!(db.execute(sql, (&stored, restored)), Ok(1));

@@ -289,7 +289,7 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
         r.get::<_, Option<String>>(17)?,
         r.get::<_, Option<String>>(18)?,
         r.get::<_, Option<String>>(19)?,
-        r.get::<_, Option<String>>(20)?,
+        r.get::<_, String>(20)?,
     );
     Ok((|| {
         let reasons: Vec<SpawnReason> = rest
@@ -340,11 +340,7 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
                 .as_deref()
                 .map(|t| GrantId::parse(t).ok_or_else(corrupt))
                 .transpose()?,
-            asked_by: rest
-                .10
-                .as_deref()
-                .map(|t| asked::from_text(t).ok_or_else(corrupt))
-                .transpose()?,
+            asked_by: Some(asked::from_text(&rest.10).ok_or_else(corrupt)?),
         })
     })())
 }
@@ -381,7 +377,7 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
             p.decided_by.map(|o| o.to_string()),
             p.decision_auth.map(AuthMethod::as_str),
             p.decision_grant.map(|g| g.to_string()),
-            p.asked_by.as_ref().map(asked::to_text),
+            crate::used::to_store(&p.asked_by)?,
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -696,7 +692,12 @@ pub(crate) fn commit_in(
         upsert_lineage(tx, m)?;
         // One that nobody asked for here has its row since the policy that named it.
         let askers = w.asked.get(&m.member_id).cloned().flatten();
-        crate::used::record_member_in(tx, m, &askers)?;
+        match crate::used::record_member_in(tx, m, &askers) {
+            // Its record is lost, and an end takes power away whatever else is damaged. The
+            // next start finds the ID without a record.
+            Err(StoreError::Corrupt(_)) if m.state == LineageState::Terminated => {}
+            done => done?,
+        }
     }
     for member in &w.restored {
         crate::used::restore_in(tx, &w.swarm, member)?;
@@ -902,11 +903,13 @@ impl SqliteStore {
                     .map_err(|e| sql_err(&e))?;
             }
         }
+        let every = crate::used::to_store(&crate::used::every_driver(&tx)?)?;
         tx.execute(
-            "INSERT INTO used_members (swarm_id, member_id)
-             SELECT swarm_id, member_id FROM lineage NOT INDEXED WHERE state = 'terminated' EXCEPT
-             SELECT swarm_id, member_id FROM used_members NOT INDEXED",
-            [],
+            "INSERT INTO used_members (swarm_id, member_id, asked_by)
+             SELECT swarm_id, member_id, ?1 FROM (SELECT swarm_id, member_id
+                     FROM lineage NOT INDEXED WHERE state = 'terminated'
+                 EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)",
+            [every],
         )
         .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))
@@ -921,10 +924,9 @@ impl SqliteStore {
         crate::used::of(&self.conn, swarm, member)
     }
 
-    /// Nobody can say who asked for the member, as after an upgrade that could not prove it:
-    /// fixtures only.
+    /// Nobody can say who asked for the member, as when its list was lost: fixtures only.
     pub fn forget_askers(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), StoreError> {
-        let sql = "UPDATE used_members SET asked_by = NULL, restored = NULL
+        let sql = "UPDATE used_members SET asked_by = '', restored = NULL
                    WHERE swarm_id = ?1 AND member_id = ?2";
         let of = [swarm.to_string(), member.to_string()];
         self.conn
