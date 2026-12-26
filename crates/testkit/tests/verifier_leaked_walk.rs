@@ -845,6 +845,28 @@ mod tests {
             }
         }
 
+        fn send_to(&mut self, from: &str, to: &str) {
+            let s = self.session(from).expect("a session");
+            let who = if s.of_a { "a" } else { "b" };
+            let p = json!({"swarm_id": SWARM,
+                "from": {"session_id": s.id, "epoch": s.epoch}, "to": to, "thread_id": "t",
+                "summary": "s", "body": "x", "idempotency_key": self.op()});
+            let r = self.done(who, "message.send", &p);
+            self.mail.push(Mail {
+                id: text(&r["delivery_id"]),
+                from: from.to_owned(),
+                by_a: s.of_a,
+                touched: false,
+            });
+        }
+
+        fn deliver_as(&mut self, who: &str, how: &str) {
+            let l = self.done(who, "driver.lease", &json!({"max": 1}))["leases"][0].clone();
+            let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+                "outcome": {"kind": how}});
+            self.done(who, "driver.report", &p);
+        }
+
         fn deliver(&mut self) {
             for who in self.drivers().iter().copied() {
                 let got = self.done(who, "driver.lease", &json!({"max": 16}));
@@ -2031,6 +2053,51 @@ mod tests {
     fn a_native_swarm_has_nobody_that_ends_with_its_parent() {
         nobody_ends_with_a_parent_in_a_native_swarm::<SqliteStore>();
         nobody_ends_with_a_parent_in_a_native_swarm::<MemoryStore>();
+    }
+
+    /// A driver had leased a message and an intent, and one of each was finished. Then its grant
+    /// is lost and put back as SPEC §15.11 says. The next attachment gets a number that no row
+    /// has, and what was leased before is no more its own than after a plain restart.
+    #[test]
+    fn a_grant_put_back_revives_no_lease() {
+        let after = |lost: bool| -> [String; 3] {
+            let mut w = World::<SqliteStore>::with_kid();
+            w.send_to("carol", "bob");
+            w.deliver_as("b", "handed_off");
+            w.send_to("carol", "bob");
+            let delivery = w.done("b", "driver.lease", &json!({"max": 1}))["leases"][0].clone();
+            w.spawn_below("carol", "late", "codex");
+            let got = w.done("b", "driver.intents", &json!({"swarm_id": SWARM}));
+            let intent = got["intents"][0].clone();
+            let above = w.attached;
+            let db = w.db();
+            if lost {
+                let sql = "DELETE FROM grants WHERE principal = ?1 AND swarm_id = ?2";
+                assert_eq!(db.execute(sql, [DRV_B, SWARM]), Ok(1));
+                assert!(!w.start().is_empty(), "open leases without a grant");
+                let sql = "INSERT INTO grants (principal, swarm_id, attach_epoch,
+                               worker_generation, kinds) VALUES (?1, ?2, 0, 0, '')";
+                assert_eq!(db.execute(sql, [DRV_B, SWARM]), Ok(1));
+            }
+            assert_eq!(w.start(), [""; 0]);
+            w.attach();
+            assert!(w.attached > above);
+            let report = json!({"delivery_id": delivery["delivery_id"],
+                "lease_epoch": delivery["lease_epoch"], "outcome": {"kind": "handed_off"}});
+            let first = w.ask("b", "driver.report", &report);
+            let done = json!({"intent_id": intent["intent_id"],
+                "lease_epoch": intent["lease_epoch"], "outcome": {"kind": "uncertain"}});
+            let second = w.ask("b", "driver.intent_report", &done);
+            let mail = w.seen().mail.into_values();
+            let mut mail: Vec<_> = mail.map(|m| format!("{m:?}")).collect();
+            mail.sort();
+            [
+                format!("{:?}", first.is_ok()),
+                format!("{:?}", second.is_ok()),
+                mail.join(" "),
+            ]
+        };
+        assert_eq!(after(true), after(false));
     }
 
     /// Nothing is damaged here. `kid` ended long ago, so retention deleted its generation, and
