@@ -62,6 +62,18 @@ impl Registry {
         })
     }
 
+    /// The schemas as a client reads them that knows nothing of the extension: without its
+    /// document, and without each shape that stands there.
+    pub fn core() -> &'static Self {
+        static CORE: OnceLock<Registry> = OnceLock::new();
+        CORE.get_or_init(|| {
+            let mut docs = Self::get().docs.clone();
+            docs.retain(|id, _| !of_extension(id));
+            docs.values_mut().for_each(without_extension);
+            Self { docs }
+        })
+    }
+
     fn load(dir: &Path) -> Result<Self, String> {
         let mut docs = BTreeMap::new();
         for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -430,14 +442,40 @@ impl Registry {
 /// `ext.paseo` extension (SPEC §15.12). What stands there is only for a connection with
 /// the echo.
 fn into_extension(from: &str, to: &str) -> bool {
-    let extension = |doc: &str| doc.ends_with(":ext-paseo");
-    extension(to) && !extension(from)
+    of_extension(to) && !of_extension(from)
+}
+
+fn of_extension(doc: &str) -> bool {
+    doc.ends_with(":ext-paseo")
+}
+
+fn without_extension(schema: &mut Value) {
+    let own = |s: &Value| {
+        let to = s.get("$ref").and_then(Value::as_str).unwrap_or_default();
+        !to.split('#').next().is_some_and(of_extension)
+    };
+    match schema {
+        Value::Object(fields) => {
+            for key in ["oneOf", "anyOf"] {
+                if let Some(Value::Array(shapes)) = fields.get_mut(key) {
+                    shapes.retain(own);
+                }
+            }
+            fields.values_mut().for_each(without_extension);
+        }
+        Value::Array(all) => all.iter_mut().for_each(without_extension),
+        _ => {}
+    }
 }
 
 /// What is wrong, by the schemas, with an answer that `caller` got to `payload`, with the
 /// params if the call succeeded, and with the events that came with it.
 pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Event]) -> Vec<String> {
-    let r = Registry::get();
+    let r = if caller.extension {
+        Registry::get()
+    } else {
+        Registry::core()
+    };
     let mut out = Vec::new();
     for event in events {
         if let Event::MessageState { params, .. } = event {
@@ -701,6 +739,48 @@ mod tests {
     fn the_registry_uses_only_what_the_check_knows() {
         let unknown = Registry::get().unknown_keywords();
         assert!(unknown.is_empty(), "{unknown:#?}");
+    }
+
+    /// A client that knows nothing of the extension works with the schemas of the core alone:
+    /// each shape of the extension has one of the core beside it. Every answer on a connection
+    /// without the extension is held to these schemas, see [`answer_faults`].
+    #[test]
+    fn the_core_stands_without_the_extension() {
+        fn look(schema: &Value, at: &str, refs: &mut usize, out: &mut Vec<String>) {
+            match schema {
+                Value::Object(fields) => {
+                    if let Some(to) = fields.get("$ref").and_then(Value::as_str) {
+                        *refs += 1;
+                        if to.contains("ext-paseo") {
+                            out.push(format!("{at} leads into the extension"));
+                        }
+                    }
+                    for key in ["oneOf", "anyOf"] {
+                        let shapes = fields.get(key).and_then(Value::as_array);
+                        if shapes.is_some_and(Vec::is_empty) {
+                            out.push(format!("{at} has no shape in the core"));
+                        }
+                    }
+                    for (key, below) in fields {
+                        look(below, &format!("{at}/{key}"), refs, out);
+                    }
+                }
+                Value::Array(all) => {
+                    for (n, below) in all.iter().enumerate() {
+                        look(below, &format!("{at}/{n}"), refs, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let core = Registry::core();
+        assert_eq!(core.docs.len() + 1, Registry::get().docs.len());
+        let (mut refs, mut out) = (0, Vec::new());
+        for (id, doc) in &core.docs {
+            look(doc, id, &mut refs, &mut out);
+        }
+        assert!(refs > 100, "only {refs} references read");
+        assert!(out.is_empty(), "{out:#?}");
     }
 
     #[test]
