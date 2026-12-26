@@ -17617,7 +17617,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         let short: String = raw.chars().take(90).collect();
                         wrong.push(format!("{who} {method} marked {marked} {notes:?} {short}"));
                     }
-                    if marked || !notes.is_empty() {
+                    // `message.inbox` marks what it lists as exposed, and later reads show it.
+                    if marked || !notes.is_empty() || *method == "message.inbox" {
                         h = fresh();
                     }
                 }

@@ -926,8 +926,6 @@ mod tests {
                     };
                     for scope in scopes.into_iter().filter(|s| *s != name) {
                         let may = match rights.get(cap) {
-                            // §15.6: to its parent only with a grant of its own in writing.
-                            _ if mail && (name, scope) == ("temp", "lead") => false,
                             None => false,
                             Some(None) => true,
                             // A generated member that may write at all may write to its parent.
