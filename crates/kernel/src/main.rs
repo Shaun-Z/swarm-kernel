@@ -118,7 +118,7 @@ fn run(inv: Invocation) -> Result<(), String> {
             // (SPEC §15.4 "Damaged records").
             let mut service = local_service(store);
             let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
-                KernelError::NotFound => admin(AdminError::NotFound),
+                KernelError::NotFound => NOBODY_TO_REVOKE.to_owned(),
                 KernelError::Conflict(_) => {
                     "the store refused the change: a session changed meanwhile; try again"
                         .to_owned()
@@ -868,6 +868,11 @@ fn deliver(
         }
     }
 }
+
+/// A principal that is revoked already is no error, so its row is not there. The row that a
+/// repair puts back has the old token.
+const NOBODY_TO_REVOKE: &str = "No principal has this ID in the ledger, so nothing is revoked. \
+    If its row was lost, run this command again after the repair and before the kernel starts.";
 
 fn admin(e: AdminError) -> String {
     match e {

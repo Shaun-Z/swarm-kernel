@@ -1068,6 +1068,38 @@ mod tests {
             assert!(err.contains(words), "{words}: {err}");
         }
         assert!(!err.contains("need the new token"), "{err}");
+        assert!(!err.contains("principal rotate"), "{err}");
+    }
+
+    /// The revocation ends the credentials of the principal, so the number that follows is of
+    /// others; and a row that is not there may come back with a repair (N38).
+    #[test]
+    fn a_revocation_says_what_it_ended_and_whom_it_did_not_find() {
+        let home = damaged(&credentials(SWARM, DRV, 1..4));
+        let (done, _, err) = home.run(&["principal", "revoke", "--leaked", "--id", DRV]);
+        assert!(done, "{err}");
+        let words = format!(
+            "The revocation ended the credentials that {DRV} issued. 0 more that were left are \
+             ended now."
+        );
+        assert!(err.contains(&words), "{err}");
+        assert!(list(&home, &[]).is_empty());
+        home.sql(&format!(
+            "DELETE FROM principals WHERE principal_id = '{DRV}'"
+        ));
+        for args in [
+            &["principal", "revoke", "--id", DRV][..],
+            &["principal", "revoke", "--leaked", "--id", DRV],
+        ] {
+            let (done, out, err) = home.run(args);
+            assert!(!done && out.is_empty(), "{args:?}: {out}");
+            for words in [
+                "No principal has this ID",
+                "after the repair and before the kernel starts",
+            ] {
+                assert!(err.contains(words), "{args:?}: {err}");
+            }
+        }
     }
 
     /// The end is committed before the output: without a stdout the words say so.

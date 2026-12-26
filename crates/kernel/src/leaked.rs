@@ -125,10 +125,19 @@ pub fn advice_revoked(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
 }
 
 fn steps(id: &PrincipalRef, done: &Leaked, revoked: bool) -> Vec<String> {
-    let mut out = vec![format!(
-        "{} credential(s) that {id} issued are ended, in {} Swarm(s).",
-        done.issued, done.swarm_count
-    )];
+    // The revocation has just ended those that it could name, and this counts the rest.
+    let mut out = vec![if revoked {
+        format!(
+            "The revocation ended the credentials that {id} issued. {} more that were left are \
+             ended now.",
+            done.issued
+        )
+    } else {
+        format!(
+            "{} credential(s) that {id} issued are ended, in {} Swarm(s).",
+            done.issued, done.swarm_count
+        )
+    }];
     if done.unknown_issuer > 0 {
         out.push(format!(
             "{} more are ended because nobody can say who issued them. The kernel refused them \
@@ -157,17 +166,18 @@ fn steps(id: &PrincipalRef, done: &Leaked, revoked: bool) -> Vec<String> {
                 "{more} more that the output lists without an ID or not at all"
             ));
         }
+        // Those of a revoked operator are revoked too, and the rotation refuses them.
+        let command = if revoked { "revoke" } else { "rotate" };
         out.push(format!(
             "NOT covered: the drivers and observers under {id}, and what they issued: {}. If the \
-             token of one may have leaked too, run for it: swarm-kernel principal rotate --leaked \
-             --id <principal_id>",
+             token of one may have leaked too, run for it: swarm-kernel principal {command} \
+             --leaked --id <principal_id>",
             names.join(", ")
         ));
         if revoked {
             out.push(
                 "These are all that are stored under it, also those that were revoked before it: \
-                 the ledger does not keep when. For one that is revoked, the command is: \
-                 swarm-kernel principal revoke --leaked --id <principal_id>"
+                 the ledger does not keep when."
                     .to_owned(),
             );
         }
