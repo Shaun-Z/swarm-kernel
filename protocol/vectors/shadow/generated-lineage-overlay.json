@@ -58,8 +58,11 @@
         }
       ],
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -70,6 +73,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -93,417 +99,417 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "g0",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           },
           {
             "member_id": "g01",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           },
           {
             "member_id": "g02",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g01"
           },
           {
             "member_id": "g03",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g02"
           },
           {
             "member_id": "g04",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g03"
           },
           {
             "member_id": "g05",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g04"
           },
           {
             "member_id": "g06",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g05"
           },
           {
             "member_id": "g07",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g06"
           },
           {
             "member_id": "g08",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g07"
           },
           {
             "member_id": "g09",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g08"
           },
           {
             "member_id": "g10",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g09"
           },
           {
             "member_id": "g11",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g10"
           },
           {
             "member_id": "g12",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g11"
           },
           {
             "member_id": "g13",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g12"
           },
           {
             "member_id": "g14",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g13"
           },
           {
             "member_id": "g15",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g14"
           },
           {
             "member_id": "g16",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g15"
           },
           {
             "member_id": "g17",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g16"
           },
           {
             "member_id": "g18",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g17"
           },
           {
             "member_id": "g19",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g18"
           },
           {
             "member_id": "g20",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g19"
           },
           {
             "member_id": "g21",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g20"
           },
           {
             "member_id": "g22",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g21"
           },
           {
             "member_id": "g23",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g22"
           },
           {
             "member_id": "g24",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g23"
           },
           {
             "member_id": "g25",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g24"
           },
           {
             "member_id": "g26",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g25"
           },
           {
             "member_id": "g27",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g26"
           },
           {
             "member_id": "g28",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g27"
           },
           {
             "member_id": "g29",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g28"
           },
           {
             "member_id": "g30",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g29"
           },
           {
             "member_id": "g31",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g30"
           },
           {
             "member_id": "g32",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g31"
           },
           {
             "member_id": "g33",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g32"
           },
           {
             "member_id": "g34",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g33"
           },
           {
             "member_id": "g35",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g34"
           },
           {
             "member_id": "g36",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g35"
           },
           {
             "member_id": "g37",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g36"
           },
           {
             "member_id": "g38",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g37"
           },
           {
             "member_id": "g39",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g38"
           },
           {
             "member_id": "g40",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g39"
           },
           {
             "member_id": "g41",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g40"
           },
           {
             "member_id": "g42",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g41"
           },
           {
             "member_id": "g43",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g42"
           },
           {
             "member_id": "g44",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g43"
           },
           {
             "member_id": "g45",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g44"
           },
           {
             "member_id": "g46",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g45"
           },
           {
             "member_id": "g47",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g46"
           },
           {
             "member_id": "g48",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g47"
           },
           {
             "member_id": "g49",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g48"
           },
           {
             "member_id": "g50",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g49"
           },
           {
             "member_id": "g51",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g50"
           },
           {
             "member_id": "g52",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g51"
           },
           {
             "member_id": "g53",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g52"
           },
           {
             "member_id": "g54",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g53"
           },
           {
             "member_id": "g55",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g54"
           },
           {
             "member_id": "g56",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g55"
           },
           {
             "member_id": "g57",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g56"
           },
           {
             "member_id": "g58",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g57"
           },
           {
             "member_id": "g59",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g58"
           },
           {
             "member_id": "g60",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g59"
           },
           {
             "member_id": "g61",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g60"
           },
           {
             "member_id": "g62",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g61"
           },
           {
             "member_id": "g63",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g62"
           },
           {
             "member_id": "g64",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g63"
           },
           {
             "member_id": "g65",
             "role_id": "gen-g0",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "g64"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "codex": 8
           },
           "expiry_minutes": 30
@@ -512,7 +518,7 @@
           "auto_approve": true,
           "max_generated_members": 6,
           "max_depth": 2,
-          "allowed_providers": [
+          "allowed_pools": [
             "codex"
           ],
           "out_of_policy": "propose"

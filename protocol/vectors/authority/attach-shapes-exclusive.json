@@ -9,7 +9,7 @@
         "now_utc_ms": 1700000000000
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -20,11 +20,11 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1
           },
           "expiry_minutes": 30

@@ -16,7 +16,7 @@
           "expected_revision": 0,
           "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
               {
@@ -38,16 +38,16 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 1
               },
@@ -86,7 +86,7 @@
           "expected_revision": 1,
           "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
               {
@@ -108,21 +108,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "future-helper",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 2
               },

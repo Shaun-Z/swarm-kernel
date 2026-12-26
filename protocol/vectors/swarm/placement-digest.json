@@ -6,7 +6,7 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -23,11 +23,11 @@
           {
             "member_id": "lead",
             "role_id": "boss",
-            "provider": "p"
+            "pool": "p"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "p": 1
           },
           "expiry_minutes": 30
