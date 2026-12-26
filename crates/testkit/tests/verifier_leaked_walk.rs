@@ -74,6 +74,8 @@ mod tests {
     struct Past {
         /// A, or an agent that was there because of A, asked for the member.
         of_a: bool,
+        /// Some driver asked for the member. Otherwise the ledger does not note a new agent.
+        asked: bool,
         /// How much mail there was when an operator started a new agent for it.
         new_agent: Option<usize>,
     }
@@ -144,6 +146,8 @@ mod tests {
         trace: Vec<String>,
         /// Whether more than the test says can happen: only in a random history.
         random: bool,
+        /// A is revoked. A leak of its token then only ends what is left.
+        gone: bool,
     }
 
     impl<S: FixtureStore + 'static> World<S> {
@@ -192,6 +196,7 @@ mod tests {
                 did: BTreeMap::new(),
                 trace: Vec::new(),
                 random: false,
+                gone: false,
             };
             w.attach();
             w
@@ -240,10 +245,57 @@ mod tests {
             self.ask("operator", m, p)
         }
 
+        /// Those that have a token.
+        fn drivers(&self) -> &'static [&'static str] {
+            if self.gone { &["b"] } else { &["a", "b"] }
+        }
+
+        /// A plain revocation of A. All that it set in motion goes on.
+        fn revoke(&mut self) {
+            let who = self.h().principal_ref("a").expect("principal");
+            let before = self.seen();
+            let mine: BTreeSet<String> = before
+                .sessions
+                .keys()
+                .filter(|m| self.session(m).is_some_and(|s| s.of_a))
+                .cloned()
+                .collect();
+            let done = self.h().service.revoke_principal(&who);
+            done.expect("revoke");
+            self.gone = true;
+            self.held.retain(|(who, _)| *who == "b");
+            self.note("revoke", "");
+            let after = self.seen();
+            for (m, s) in &before.sessions {
+                let want = (!mine.contains(m)).then_some(s);
+                assert_eq!(after.sessions.get(m), want, "{m}\n{:#?}", self.trace);
+            }
+            assert_eq!(before.lineage, after.lineage, "{:#?}", self.trace);
+            assert_eq!(before.proposals, after.proposals, "{:#?}", self.trace);
+        }
+
+        /// The rotation of the leaked token or, once A is revoked, the rest of it.
+        fn end_what_a_left(&mut self, token: [u8; 32]) -> Leaked {
+            let who = self.h().principal_ref("a").expect("principal");
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let now = self.h().clock.wall();
+            let gone = self.gone;
+            let store = self.h().service.store_mut();
+            let done = if gone {
+                store.end_leaked(&who, now, &forms)
+            } else {
+                store.rotate_leaked(&who, token, now, &forms)
+            };
+            if gone {
+                self.note("leak after the revocation", "");
+            }
+            done.expect("end").expect("stored")
+        }
+
         fn attach(&mut self) {
             self.connections = self.connections.saturating_add(1);
             self.held.clear();
-            for who in ["a", "b"] {
+            for who in self.drivers() {
                 let p = json!({"swarm_id": SWARM, "worker_generation": self.connections,
                     "binding_kinds": ["paseo"], "operation_id": self.op()});
                 self.done(who, "driver.attach", &p);
@@ -421,6 +473,7 @@ mod tests {
             if r["outcome"] == "admitted" {
                 let past = Past {
                     of_a,
+                    asked: true,
                     new_agent: None,
                 };
                 self.past.insert(name.to_owned(), past);
@@ -471,6 +524,7 @@ mod tests {
             if self.gated("member.approve", &p).is_ok() {
                 let past = Past {
                     of_a: asked.of_a,
+                    asked: true,
                     new_agent: None,
                 };
                 self.past.insert(asked.name.clone(), past);
@@ -510,7 +564,9 @@ mod tests {
             let mail = self.mail.len();
             for m in creates {
                 let p = self.past.get_mut(m).expect("known");
-                p.new_agent.get_or_insert(mail);
+                if p.asked {
+                    p.new_agent.get_or_insert(mail);
+                }
             }
             self.configured.clone_from(next);
             true
@@ -635,7 +691,7 @@ mod tests {
 
         /// The drivers take work and finish some of it. A takes little that is not its own.
         fn work(&mut self) {
-            for who in ["a", "b"] {
+            for who in self.drivers().iter().copied() {
                 if who == "a" && !self.dice.one_in(4) {
                     continue;
                 }
@@ -692,7 +748,7 @@ mod tests {
         }
 
         fn deliver(&mut self) {
-            for who in ["a", "b"] {
+            for who in self.drivers().iter().copied() {
                 let got = self.done(who, "driver.lease", &json!({"max": 16}));
                 for l in got["leases"].as_array().expect("leases") {
                     let id = text(&l["delivery_id"]);
@@ -798,8 +854,10 @@ mod tests {
                 // Before or after its parent in the order of the names.
                 let order = if self.dice.one_in(2) { "a" } else { "z" };
                 let name = format!("{order}{}", self.names);
-                self.host.insert(name.clone(), parent.clone());
-                self.parents.insert(name, parent);
+                self.host.insert(name, parent);
+            }
+            if self.random {
+                self.host_moves();
             }
             // Without a parent that is there, or too deep, nobody can import it.
             loop {
@@ -828,20 +886,56 @@ mod tests {
             }
             let next = self.configured.clone();
             assert!(self.commit(&next, &[]), "{:#?}", self.trace);
-            // Whose the new ones are: the host spawned them for the agent above.
-            let mut new: Vec<String> = self.host.keys().cloned().collect();
-            new.retain(|m| !self.past.contains_key(m));
-            while !new.is_empty() {
-                let known = |m: &String| self.past.contains_key(&self.host[m]);
-                let at = new.iter().position(known).expect("a chain");
-                let m = new.remove(at);
-                let of_a = self.past(&self.host[&m]).guilty();
-                self.note("host spawns", &format!("{m} below {}", self.host[&m]));
-                let past = Past {
-                    of_a,
-                    new_agent: None,
+            // Whose they are, from the top down: the host has them for the agent above, in
+            // addition to whoever asked before.
+            let mut left: Vec<String> = self.host.keys().cloned().collect();
+            let mut seen = self.configured.clone();
+            while !left.is_empty() {
+                let below = |m: &String| seen.contains(&self.host[m]);
+                let at = left.iter().position(below).expect("a chain");
+                let m = left.remove(at);
+                let parent = self.host[&m].clone();
+                let above = self.past(&parent);
+                let before = self.parents.insert(m.clone(), parent.clone());
+                if self.past.contains_key(&m) {
+                    if before.as_ref() != Some(&parent) {
+                        self.note("host moves", &format!("{m} below {parent}"));
+                    }
+                } else {
+                    self.note("host spawns", &format!("{m} below {parent}"));
+                }
+                let was = self.past.entry(m.clone()).or_default();
+                let guilty = was.guilty();
+                was.of_a |= above.guilty();
+                was.asked |= above.asked && above.new_agent.is_none();
+                if !guilty && was.guilty() && before.is_some() {
+                    self.note("gets the drivers of its parent", &m);
+                }
+                seen.insert(m);
+            }
+        }
+
+        /// The host puts members that had their ID before below others: its own, those of the
+        /// policy, and those that have ended. Some get a place of their own.
+        fn host_moves(&mut self) {
+            for _ in 0..self.dice.below(4) {
+                let mut names: Vec<String> = self.past.keys().cloned().collect();
+                names.retain(|m| m != "lead" && m != "carol");
+                let mut there: Vec<String> = self.configured.iter().cloned().collect();
+                there.extend(self.host.keys().cloned());
+                let Some(m) = self.dice.of(&names) else {
+                    return;
                 };
-                self.past.insert(m, past);
+                there.retain(|p| *p != m);
+                if self.dice.one_in(4) {
+                    self.host.remove(&m);
+                    self.note("host lifts", &m);
+                    self.configured.insert(m);
+                } else {
+                    let parent = self.dice.of(&there).expect("lead is there");
+                    self.configured.remove(&m);
+                    self.host.insert(m, parent);
+                }
             }
         }
 
@@ -871,7 +965,8 @@ mod tests {
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                 "import": import, "parentless_generated": [],
                 "resulting_policy_digest": without.digest().expect("digest").as_str(),
-                "confirmed_differences": [], "drivers": [DRV_A, DRV_B],
+                "confirmed_differences": [],
+                "drivers": if self.gone { json!([DRV_B]) } else { json!([DRV_A, DRV_B]) },
                 "last_native_seq": 0});
             let begun = self.gated("paseo.swarm.mode.begin", &p);
             let begun = begun.unwrap_or_else(|e| panic!("begin {e}\n{:#?}", self.trace));
@@ -886,6 +981,7 @@ mod tests {
                     continue;
                 }
                 let of_a = m == "lead" || (m != "carol" && self.dice.one_in(8));
+                let of_a = of_a && !self.gone;
                 bindings.push(json!({"member_id": m,
                     "driver_id": if of_a { DRV_A } else { DRV_B },
                     "binding": {"kind": "paseo",
@@ -903,20 +999,13 @@ mod tests {
         // -------------------------------------------------------- the rotation
 
         fn leak_raw(&mut self) {
-            let who = self.h().principal_ref("a").expect("principal");
-            let forms = swarm_kernel_testkit::fakes::forms();
-            let now = self.h().clock.wall();
             let before = self.seen();
             let owners: BTreeMap<String, bool> = self
                 .past
                 .keys()
                 .filter_map(|m| self.session(m).map(|s| (m.clone(), s.of_a)))
                 .collect();
-            let store = self.h().service.store_mut();
-            store
-                .rotate_leaked(&who, [252; 32], now, &forms)
-                .expect("rotate")
-                .expect("stored");
+            self.end_what_a_left([252; 32]);
             let after = self.seen();
             let ends = self.left_behind();
             let wrong = self.judge(&before, &after, &owners, &ends);
@@ -931,16 +1020,9 @@ mod tests {
                 .keys()
                 .filter_map(|m| self.session(m).map(|s| (m.clone(), s.of_a)))
                 .collect();
-            let who = self.h().principal_ref("a").expect("principal");
-            let forms = swarm_kernel_testkit::fakes::forms();
-            let now = self.h().clock.wall();
             let token =
                 [u8::try_from(self.ops.checked_rem(251).expect("not 0")).expect("small"); 32];
-            let store = self.h().service.store_mut();
-            let done: Leaked = store
-                .rotate_leaked(&who, token, now, &forms)
-                .expect("rotate")
-                .expect("stored");
+            let done = self.end_what_a_left(token);
             let after = self.seen();
             let ends = self.left_behind();
             let mut wrong = self.judge(&before, &after, &owners, &ends);
@@ -970,9 +1052,7 @@ mod tests {
                     self.attach();
                 }
             }
-            if self.kernel {
-                self.accept(&BTreeSet::new());
-            }
+            self.accept(&BTreeSet::new());
         }
 
         /// The members below one that the rotation ended: they act no more, and the next tick or start ends exactly them. When an operator starts a new
@@ -1326,7 +1406,12 @@ mod tests {
             let mut w = World::<S>::new(seed, asks);
             w.trace.push(format!("seed {seed}"));
             w.random = true;
-            for _ in 0..80 {
+            // In half of the histories A is revoked, and what it left goes on for a while.
+            let end = w.dice.below(160);
+            for n in 0..80 {
+                if n == end {
+                    w.revoke();
+                }
                 w.step();
             }
             if !w.kernel {
@@ -1352,12 +1437,16 @@ mod tests {
             "create",
             "deliver",
             "hand back",
+            "host lifts",
+            "host moves",
             "host spawns",
             "leak",
+            "leak after the revocation",
             "propose",
             "reject",
             "remove",
             "reset",
+            "revoke",
             "send",
             "session ends",
             "spawn",
@@ -1368,6 +1457,8 @@ mod tests {
         for what in all {
             assert!(did.contains_key(what), "no {what}");
         }
+        let grows = did.contains_key("gets the drivers of its parent");
+        assert_eq!(grows, asks, "{did:?}");
     }
 
     /// A asks for nobody: a rotation of its token changes only what is its own.
@@ -1820,6 +1911,48 @@ mod tests {
         both_asked::<MemoryStore>();
     }
 
+    /// Two Swarms have members with the same names. What the host of one moves changes nobody in
+    /// the other.
+    fn a_move_stays_in_its_swarm<S: FixtureStore + 'static>() {
+        let mut w = World::<S>::new(1, true);
+        w.spawn_below("lead", "kid", "codex");
+        let names = ["lead", "kid", "own"];
+        let members = names.map(|m| json!({"member_id": m, "role_id": "w", "pool": "p"}));
+        let p = json!({"operation_id": w.op(),
+            "registration": {"locator": "loc-2", "team_id": "team-2", "title": "T",
+                "placement": "proj-2"},
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "w", "grants": []}], "members": members,
+                "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30}},
+            "plan": []});
+        let made = w.gated("swarm.create", &p).expect("create");
+        let other: SwarmId = text(&made["swarm_id"]).parse().expect("id");
+        w.hand_back();
+        for parent in ["bob", "kid"] {
+            w.host = [("kid", "lead"), ("own", parent)]
+                .map(|(m, p)| (m.to_owned(), p.to_owned()))
+                .into();
+            let next = w.configured.clone();
+            assert!(w.commit(&next, &[]));
+        }
+        let asked = |of: &SwarmId, m: &str| {
+            let row = w.store().used_row(of, &member(m)).expect("read");
+            let list = row.expect("a row").asked_by.expect("a list");
+            list.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&swarm(), "own"), [DRV_A]);
+        assert_eq!(asked(&swarm(), "kid"), [DRV_A]);
+        for m in names {
+            assert!(asked(&other, m).is_empty(), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_move_of_the_host_stays_in_its_swarm() {
+        a_move_stays_in_its_swarm::<SqliteStore>();
+        a_move_stays_in_its_swarm::<MemoryStore>();
+    }
+
     /// Every history has members below one that the rotation ends; then random requests.
     fn between_leak_and_pass<S: FixtureStore + 'static>() {
         let mut did: BTreeMap<&str, u64> = BTreeMap::new();
@@ -1842,9 +1975,12 @@ mod tests {
             .map(|(m, p)| (m.to_owned(), p.to_owned()))
             .into();
             for (m, p) in w.host.clone() {
+                // The host can have given it a place of its own.
+                w.configured.remove(&m);
                 w.parents.insert(m.clone(), p);
                 w.past.entry(m).or_insert(Past {
                     of_a: true,
+                    asked: true,
                     new_agent: None,
                 });
             }
