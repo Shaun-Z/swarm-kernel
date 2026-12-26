@@ -138,11 +138,6 @@ tests/visibility.rs twins
             "restore",
             "A comparison window can say it, and no test makes it.",
         ),
-        (
-            "paseo.swarm.mode.commit.result/settled/kind",
-            "proposal",
-            "The commit counts messages and intents.",
-        ),
     ];
 
     #[test]
@@ -178,6 +173,9 @@ tests/visibility.rs twins
         let known = |place: &str, v: &str| all.get(place).is_some_and(|s| s.contains(v));
         for (place, value) in &elsewhere {
             assert!(known(place, value), "{place} {value}");
+        }
+        for (place, value, _) in NEVER {
+            assert!(known(place, value), "{place} {value} is not in the schemas");
         }
         for line in ELSEWHERE.lines().filter(|l| !l.starts_with(' ')).skip(1) {
             let (file, test) = line.split_once(' ').unwrap();
