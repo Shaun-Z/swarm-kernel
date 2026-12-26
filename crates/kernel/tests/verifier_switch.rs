@@ -1717,7 +1717,7 @@ mod tests {
         }
         let kept = w.rows(
             "SELECT CAST(begin_params AS TEXT) FROM paseo_swarm_transitions
-             WHERE begin_params IS NOT NULL",
+             WHERE to_authority = 'native'",
         );
         let kept: Value = serde_json::from_str(&kept[0]).unwrap();
         assert_eq!(kept["expected_lineage_revision"], lineage);

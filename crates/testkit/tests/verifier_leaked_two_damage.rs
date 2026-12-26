@@ -1191,7 +1191,8 @@ mod tests {
                 "state = 'dispatching'",
                 "state = 'zz'",
                 "lease_epoch = 1",
-                "lease_driver = 'zz'",
+                "lease_driver = 'zz', lease_driver_epoch = 1, lease_idempotent = 0,
+                 lease_attach_epoch = 1",
                 "settled_at = 1",
             ] {
                 assert_eq!(set(sets), "failed", "{sets}");
@@ -1306,8 +1307,10 @@ mod tests {
                     };
                     let sql = "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id,
                             operation_id, from_authority, to_authority, phase, started_at,
-                            drain_deadline, committed_at, begin_params, mode_revision)
-                        VALUES (?1, ?2, 'op', 'native', 'kernel', 'committed', 1, 1, ?3, ?4, ?5)";
+                            drain_deadline, committed_at, begin_params, mode_revision, principal,
+                            policy_revision, lineage_revision, placement_revision, closed_at)
+                        VALUES (?1, ?2, 'op', 'native', 'kernel', 'committed', 1, 1, ?3, ?4, ?5,
+                            'op_0123456789ABCDEFGHJKMNPQRS', 0, 0, 0, 1)";
                     let n = i64::try_from(n).unwrap();
                     let id = format!("trn_{n}123456789ABCDEFGHJKMNPQRS");
                     let values =

@@ -166,11 +166,11 @@ mod tests {
              INSERT INTO paseo_shadow_windows (window_id, swarm_id, observer, operator, state, opened_at,
                  closed_at, policy_revision, control_revision, mode_revision, trust,
                  baseline_trusted, control_rollback, comparator_version, policy, open_operation,
-                 observations, facts, simulated_seq)
+                 observations, facts, simulated_seq, scope_project, scope_workspace)
                VALUES ('{window}', '{BAD}', 'obs_2123456789ABCDEFGHJKMNPQRS', '{OP}', 'closed', {NOW},
                  {NOW}, 1, 0, 0, CAST('{{\"host\":\"unknown\",\"members_sandboxed\":false,
                      \"operator_approved_baseline\":false}}' AS BLOB),
-                 0, 0, 'v', x'7b7d', 'open', 0, 0, 0);
+                 0, 0, 'v', x'7b7d', 'open', 0, 0, 0, '', '');
              INSERT INTO paseo_shadow_attempts VALUES ('{window}', 'a',
                  CAST('{{\"operation\":\"direct_send\",\"recorded\":[],\"pending\":[]}}' AS BLOB),
                  {NOW});",
@@ -530,8 +530,11 @@ mod tests {
         let transition = |from: &str| {
             format!(
                 "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
-                     from_authority, to_authority, phase, started_at, drain_deadline)
-                 VALUES ('{t}', '{BAD}', 'op', '{from}', 'native', 'draining_out', 1, {NOW});
+                     from_authority, to_authority, phase, started_at, drain_deadline, principal,
+                     begin_params, mode_revision, policy_revision, lineage_revision,
+                     placement_revision, begin_policy_digest)
+                 VALUES ('{t}', '{BAD}', 'op', '{from}', 'native', 'draining_out', 1, {NOW}, '{OP}',
+                     x'7b7d', 1, 1, 0, 0, 'none');
                  INSERT INTO paseo_switch_manifest VALUES ('{t}', '{d}', 'delivery', 'queued', 0)",
                 t = id("tr", BAD, 1),
                 d = id("dlv", BAD, 3),
@@ -3501,8 +3504,9 @@ mod tests {
         // Without a driver nobody may do anything, and the leases are those of nobody.
         db.execute_batch(
             "DELETE FROM grants;
-             UPDATE deliveries SET holder_attach_epoch = NULL;
-             UPDATE intents SET lease_attach_epoch = NULL",
+             UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL;
+             UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
+                 lease_driver_epoch = NULL, lease_idempotent = NULL",
         )
         .unwrap();
         let stretched = i64::try_from(NOW + 60_000).unwrap();
@@ -6064,8 +6068,11 @@ mod tests {
             raw(&h)
                 .execute_batch(&format!(
                     "DELETE FROM grants WHERE swarm_id = '{BAD}';
-                     UPDATE deliveries SET holder_attach_epoch = NULL WHERE swarm = '{BAD}';
-                     UPDATE intents SET lease_attach_epoch = NULL WHERE swarm_id = '{BAD}'"
+                     UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL
+                       WHERE swarm = '{BAD}';
+                     UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
+                         lease_driver_epoch = NULL, lease_idempotent = NULL
+                       WHERE swarm_id = '{BAD}'"
                 ))
                 .unwrap();
             h.restart().unwrap()
@@ -6627,7 +6634,7 @@ mod tests {
                 ))
                 .unwrap();
             };
-            let index = "name = 'sqlite_autoindex_shadow_windows_1'";
+            let index = "name = 'sqlite_autoindex_paseo_shadow_windows_1'";
             let page: i64 = raw(&h)
                 .query_row(
                     &format!("SELECT rootpage FROM sqlite_schema WHERE {index}"),
@@ -6651,7 +6658,7 @@ mod tests {
             schema(&format!(
                 "UPDATE sqlite_schema SET sql = replace(sql, 'window_id TEXT',
                      'window_id TEXT PRIMARY KEY') WHERE name = 'paseo_shadow_windows';
-                 INSERT INTO sqlite_schema VALUES ('index', 'sqlite_autoindex_shadow_windows_1',
+                 INSERT INTO sqlite_schema VALUES ('index', 'sqlite_autoindex_paseo_shadow_windows_1',
                      'paseo_shadow_windows', {page}, NULL)"
             ));
             let quick: String = raw(&h)
@@ -6713,7 +6720,8 @@ mod tests {
             let epoch = |n: u8| {
                 format!("UPDATE swarm_authority SET driver_epoch = {n} WHERE swarm_id = '{BAD}'")
             };
-            let no_delivery = "UPDATE deliveries SET holder_attach_epoch = NULL";
+            let no_delivery =
+                "UPDATE deliveries SET holder_attach_epoch = NULL, holder_driver_epoch = NULL";
             let no_intent = "UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
                 lease_driver_epoch = NULL, lease_idempotent = NULL";
             let again = format!(
@@ -7173,8 +7181,11 @@ mod tests {
                 (format!("expires_at = {last}"), true),
                 (format!("expires_at = {}", last + 1), false),
                 (format!("expires_at = {}", NOW + (1 << 42)), false),
-                (format!("expires_at = {last}, hard_end = {last}"), true),
-                (format!("hard_end = {}", last + 1), false),
+                (
+                    format!("expires_at = {last}, hard_end = {last}, hold = 'released'"),
+                    true,
+                ),
+                (format!("hard_end = {}, hold = 'released'", last + 1), false),
             ] {
                 // Every open one; the fifth is settled, and 40 days old.
                 for n in 1..=5 {
@@ -7194,7 +7205,7 @@ mod tests {
             change(
                 &h,
                 &format!(
-                    "UPDATE deliveries SET expires_at = {}, hard_end = {last}
+                    "UPDATE deliveries SET expires_at = {}, hard_end = {last}, hold = 'released'
                      WHERE swarm = '{BAD}' AND seq = 3",
                     last + 1
                 ),
@@ -7637,19 +7648,53 @@ mod tests {
             }
         }
 
-        /// A switch of a kernel before schema 9 says no revision and no time of its end, so
-        /// nothing follows from it.
+        /// `BAD` loses `column` in every row of `table` that has it, and the next start marks
+        /// it.
+        #[track_caller]
+        fn lost(world: fn() -> H, table: &str, column: &str, kind: &str) {
+            let h = world();
+            let owner = if table == "deliveries" {
+                "swarm"
+            } else {
+                "swarm_id"
+            };
+            let sql = format!(
+                "UPDATE {table} SET {column} = NULL
+                 WHERE {owner} = '{BAD}' AND {column} IS NOT NULL"
+            );
+            assert!(super::start::execute_loose(&h, table, &sql), "{sql}");
+            assert_eq!(restarted(h), (false, true), "{table}.{column} {kind}");
+        }
+
+        /// Every value of a switch, of a hand-back and of a lease that is there once and is not
+        /// there later is damage: a row says itself which of them it has.
         #[test]
-        fn f2_f8_what_older_kernels_wrote_is_sound() {
-            for authority in ["kernel", "native"] {
-                let h = harness();
-                raw(&h)
-                    .execute_batch(&format!(
-                        "UPDATE paseo_swarm_transitions SET mode_revision = NULL, closed_at = NULL;
-                         UPDATE swarm_authority SET authority = '{authority}'"
-                    ))
-                    .unwrap();
-                assert_eq!(restarted(h), (true, true), "{authority}");
+        fn a_value_that_is_lost_is_not_one_that_never_was() {
+            for column in [
+                "principal",
+                "begin_params",
+                "mode_revision",
+                "policy_revision",
+                "lineage_revision",
+                "placement_revision",
+                "committed_at",
+                "closed_at",
+                "begin_policy_digest",
+            ] {
+                lost(handed_back, "paseo_swarm_transitions", column, "transition");
+            }
+            for column in [
+                "holder",
+                "holder_driver_epoch",
+                "holder_attach_epoch",
+                "domain_driver",
+                "domain_kind",
+                "domain_handle",
+                "lease_session_id",
+                "lease_session_epoch",
+                "hold",
+            ] {
+                lost(harness, "deliveries", column, "delivery");
             }
         }
 
@@ -7767,12 +7812,14 @@ mod tests {
                        WHERE swarm_id = $BAD AND phase = 'draining_out'";
             found(to_native, sql, "transition");
             // Without its revision a switch would say nothing about the authority.
-            let sql = "UPDATE paseo_swarm_transitions SET mode_revision = NULL
-                       WHERE swarm_id = $BAD AND operation_id = 'op-begin'";
-            found(to_native, sql, "transition");
-            let h = handed_back();
-            change(&h, &sql.replace("$BAD", &format!("'{BAD}'")));
-            assert_eq!(restarted(h), (false, true));
+            for world in [to_native, handed_back] {
+                lost(
+                    world,
+                    "paseo_swarm_transitions",
+                    "mode_revision",
+                    "transition",
+                );
+            }
         }
 
         #[test]
@@ -7898,7 +7945,8 @@ mod tests {
                 marked(h, kind);
             }
             let consumed = format!(
-                "UPDATE paseo_handbacks SET consumed_at = {NOW}, consumer_operation_id = 'x',
+                "UPDATE paseo_handbacks SET state = 'consumed', consumed_at = {NOW},
+                     consumer_operation_id = 'x',
                      consumer = 'operator:{OP}'"
             );
             let h = handed_back();
@@ -16920,16 +16968,28 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 ),
                 (
                     delivery(
-                        &format!("expires_at = {week}, hard_end = {week}, held_remaining = 1"),
+                        &format!(
+                            "expires_at = {week}, hard_end = {week}, held_remaining = 1,
+                             hold = 'held'"
+                        ),
                         4,
                     ),
                     true,
                 ),
                 // One that was held and waits again: only its hard end is too late.
-                (delivery(&format!("hard_end = {week}"), 4), true),
-                (delivery(&format!("hard_end = {}", week + 1), 4), false),
                 (
-                    delivery(&format!("hard_end = {}, held_remaining = 1", week + 1), 4),
+                    delivery(&format!("hard_end = {week}, hold = 'released'"), 4),
+                    true,
+                ),
+                (
+                    delivery(&format!("hard_end = {}, hold = 'released'", week + 1), 4),
+                    false,
+                ),
+                (
+                    delivery(
+                        &format!("hard_end = {}, held_remaining = 1, hold = 'held'", week + 1),
+                        4,
+                    ),
                     false,
                 ),
                 // A settled one waits for nothing.

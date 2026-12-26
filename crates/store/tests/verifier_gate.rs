@@ -618,8 +618,8 @@ mod tests {
                         let case = format!("{how:?} consumed {consumed} {restart} {index:?}");
                         let mut w = back(how, true);
                         if consumed {
-                            let sql = "UPDATE paseo_handbacks SET consumed_at = created_at,
-                                consumer_operation_id = 'c', consumer = 'human'";
+                            let sql = "UPDATE paseo_handbacks SET state = 'consumed',
+                                consumed_at = created_at, consumer_operation_id = 'c', consumer = 'human'";
                             assert_eq!(raw(&w.h).execute(sql, []).unwrap(), 1, "{case}");
                         }
                         if let Some((table, index)) = &index {
@@ -919,9 +919,9 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The same for a member that the policy adopted: its next bind removes the launch of its
-    /// generation. SQLite deletes no row that its index has lost, so then the bind is refused
-    /// and the Swarm is marked. Nothing starts the launch that was replaced.
+    /// The same for a member that the policy adopted: its next bind replaces the launch of its
+    /// generation, also in a row that the index has lost. Nothing starts the launch that was
+    /// replaced.
     #[test]
     fn an_adopted_member_never_starts_its_first_launch_again() {
         for lost in [false, true] {
@@ -938,16 +938,8 @@ mod tests {
             let mut plan = w.plan("reset", "x", Some(&session));
             plan[0]["launch_digest"] = json!(digest("e2"));
             w.commit(&[], "", Some(plan)).unwrap();
-            let bound = w.bind("a", "x", "agent-x2").map(drop);
-            let started = w.reset("x");
-            if lost {
-                assert_eq!(bound.unwrap_err().0, "corrupt_store");
-                assert_eq!(started.unwrap_err().0, "corrupt_store");
-                assert!(!w.served());
-            } else {
-                bound.unwrap();
-                assert_eq!(started.unwrap(), "e2".repeat(32));
-            }
+            w.bind("a", "x", "agent-x2").unwrap();
+            assert_eq!(w.reset("x").unwrap(), "e2".repeat(32), "lost {lost}");
         }
     }
 
