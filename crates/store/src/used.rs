@@ -87,7 +87,8 @@ pub(crate) fn record_member_in(
     record_in(tx, &m.swarm, &m.member_id, &asked_by)
 }
 
-/// Records the members of the canonical JSON `policy` as used.
+/// Records the members of the canonical JSON `policy` as used, and adds to the lists of those
+/// that it puts below another member.
 pub(crate) fn record_policy_in(
     tx: &Connection,
     swarm: &SwarmId,
@@ -126,7 +127,20 @@ pub(crate) fn record_policy_in(
         }
     }
     for (member, asked_by) in asked::of_policy(&members, |id| used.get(id).cloned()) {
-        record_in(tx, swarm, &member, &asked_by)?;
+        if used.contains_key(&member) {
+            tx.execute(
+                "UPDATE used_members NOT INDEXED SET asked_by = ?3
+                 WHERE swarm_id = ?1 AND member_id = ?2",
+                params![
+                    swarm.to_string(),
+                    member.as_str(),
+                    asked_by.as_ref().map(asked::to_text)
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+        } else {
+            record_in(tx, swarm, &member, &asked_by)?;
+        }
     }
     Ok(())
 }

@@ -1147,7 +1147,8 @@ impl SqliteStore {
     /// Records the Swarms with a live generated member or a pending proposal that the list of
     /// who asked for it does not fit (SPEC §12.2 "A leaked token"): it has the drivers that
     /// asked, and those of its parent. One that the extension brought keeps the list that its ID
-    /// had, whatever parent the policy gives it now.
+    /// had, whatever parent the policy gives it now. A parent can gain drivers while its Swarm is
+    /// `native`, so only a live member of a `kernel` Swarm is compared with it.
     fn members_as_asked(&self, look: Look<'_>) -> Result<(), OpenError> {
         let mut used: BTreeMap<(String, String), Used> = BTreeMap::new();
         let sql = format!(
@@ -1199,8 +1200,12 @@ impl SqliteStore {
             Ok(())
         })?;
         let sql = format!(
-            "SELECT swarm_id, member_id, admitted_at, parent_member_id FROM lineage AS t NOT INDEXED
-             WHERE {} AND NOT {EXT_BROUGHT}",
+            "SELECT swarm_id, member_id, admitted_at, parent_member_id,
+                 {} AND EXISTS (SELECT 1 FROM swarm_authority NOT INDEXED
+                     WHERE swarm_authority.swarm_id = t.swarm_id AND authority = '{}')
+             FROM lineage AS t NOT INDEXED WHERE {} AND NOT {EXT_BROUGHT}",
+            unsettled("lineage"),
+            Authority::Kernel.as_str(),
             look.at("lineage")
         );
         self.each(&sql, |row| {
@@ -1223,7 +1228,8 @@ impl SqliteStore {
             let holds = |askers: &AskedBy| askers.as_ref().is_some_and(|a| a.is_subset(list));
             let above = used.get(&(swarm.clone(), parent));
             // The parent can have come back since.
-            let below = above.is_some_and(|p| p.restored.is_some() || holds(&p.asked_by));
+            let below = row.get(4) != Ok(true)
+                || above.is_some_and(|p| p.restored.is_some() || holds(&p.asked_by));
             let proposal = approved.get(&(swarm.clone(), member, at));
             if list.is_empty() || !below || !proposal.is_none_or(holds) {
                 let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;

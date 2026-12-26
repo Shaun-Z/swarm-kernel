@@ -67,6 +67,8 @@ mod tests {
         whoever_stands_below_a_member_that_the_rotation_ended_ends_too => left_below;
         whoever_gets_its_parent_back_in_time_stays => back_in_time;
         whoever_the_policy_names_stays_with_those_below => adopted_below;
+        a_parent_that_the_host_names_late_counts => late_parent;
+        a_member_that_the_host_moves_keeps_its_drivers_and_gets_more => moved;
     }
 
     struct World<S: FixtureStore> {
@@ -346,50 +348,77 @@ mod tests {
 
         /// The Swarm goes to the native host and comes back with `up` below lead, `down` below
         /// it and `sub` below that. Only `up` has no session. A asked for `up`, and B for
-        /// `sub`. `down` counts as A's when it stood below `up` before; otherwise it stood below
-        /// bob, and only the host moved it.
+        /// `sub`. Both count as A's, because `down` stands below `up`. Otherwise an operator had
+        /// given `down` a new agent before the host moved it there.
         fn imported(counts: bool) -> Self {
             let mut w = Self::new();
             let up = w.member("a", LEAD, "up", "b");
-            let down = w.member("b", if counts { &up } else { BOB }, "down", "b");
-            w.member("b", &down, "sub", "b");
-            let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "to": "native",
-                "native_mode": "off", "drain_timeout_ms": DRAIN, "host": host()});
-            w.switch(p, &json!({}));
-            let mut with = Self::policy(&[]);
-            for (name, parent) in [("up", "lead"), ("down", "up"), ("sub", "down")] {
-                with["members"]
-                    .as_array_mut()
-                    .expect("members")
-                    .push(json!({"member_id": name,
-                    "role_id": "w", "provider": "codex", "parent_member_id": parent}));
+            if counts {
+                let down = w.member("b", &up, "down", "b");
+                w.member("b", &down, "sub", "b");
+            } else {
+                let down = w.member("b", BOB, "down", "b");
+                w.commit(&["down"], &json!([]));
+                w.end("b", &down, 1);
+                w.commit(&["down"], &create("down"));
+                let down = w.bind("down", "b");
+                w.spawn_at("b", &down, 2, "sub", "codex");
+                w.bind("sub", "b");
             }
-            w.commit_policy(&with, None);
+            w.hand_back();
+            w.host_commits(&[
+                ("up", Some("lead")),
+                ("down", Some("up")),
+                ("sub", Some("down")),
+            ]);
+            w.switch_back(&["down", "sub", "up"], &["down", "sub"]);
+            w
+        }
+
+        fn hand_back(&mut self) {
+            let p = json!({"swarm_id": SWARM, "operation_id": self.op(), "to": "native",
+                "native_mode": "off", "drain_timeout_ms": DRAIN, "host": host()});
+            self.switch(p, &json!({}));
+        }
+
+        /// The policy of the native host, with these members and their parents.
+        fn host_commits(&mut self, more: &[(&str, Option<&str>)]) {
+            let mut with = Self::policy(&[]);
+            for (name, parent) in more {
+                let mut m = json!({"member_id": name, "role_id": "w", "provider": "codex"});
+                if let Some(parent) = parent {
+                    m["parent_member_id"] = json!(parent);
+                }
+                with["members"].as_array_mut().expect("members").push(m);
+            }
+            self.commit_policy(&with, None);
+        }
+
+        /// The Swarm comes back with the generated members `import`. B runs `bound` of them.
+        fn switch_back(&mut self, import: &[&str], bound: &[&str]) {
             let after: PolicyWire = serde_json::from_value(Self::policy(&[])).expect("policy");
             let none: [(&str, _); 0] = [];
-            let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "to": "kernel",
+            let p = json!({"swarm_id": SWARM, "operation_id": self.op(), "to": "kernel",
                 "drain_timeout_ms": DRAIN, "host": host(),
                 "manifest_digest": manifest_digest(none).expect("digest").as_str(),
-                "manifest_count": 0, "import": ["down", "sub", "up"],
+                "manifest_count": 0, "import": import,
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                 "parentless_generated": [], "confirmed_differences": [],
                 "resulting_policy_digest": after.digest().expect("digest").as_str(),
                 "drivers": [DRV_A, DRV_B], "last_native_seq": 0});
-            let bound = |(m, d): (&str, &str)| {
-                json!({"member_id": m, "driver_id": d,
-                    "binding": {"kind": "paseo", "agent_id": format!("back-{m}")}})
-            };
-            let all = [
-                ("lead", DRV_A),
-                ("bob", DRV_B),
-                ("down", DRV_B),
-                ("sub", DRV_B),
-            ];
-            w.switch(p, &json!({"bindings": all.map(bound)}));
+            let theirs = bound.iter().map(|m| (*m, DRV_B));
+            let bindings: Vec<Value> = [("lead", DRV_A), ("bob", DRV_B)]
+                .into_iter()
+                .chain(theirs)
+                .map(|(m, d)| {
+                    json!({"member_id": m, "driver_id": d,
+                        "binding": {"kind": "paseo", "agent_id": format!("back-{m}")}})
+                })
+                .collect();
+            self.switch(p, &json!({"bindings": bindings}));
             for who in ["a", "b"] {
-                w.attach(who);
+                self.attach(who);
             }
-            w
         }
 
         fn switch(&mut self, mut begin: Value, commit: &Value) {
@@ -729,6 +758,86 @@ mod tests {
                 assert_eq!(w.lineage(m), LineageState::Active, "{m}");
             }
         }
+    }
+
+    /// The host names `sub` first without its parent, or below another one, and `low` below it.
+    fn late_parent<S: FixtureStore>() {
+        for first in [&[][..], &[None], &[Some("bob")], &[Some("bob"), None]] {
+            let mut w = World::<S>::new();
+            w.member("a", LEAD, "kid", "b");
+            w.hand_back();
+            let kid = ("kid", Some("lead"));
+            for parent in first {
+                w.host_commits(&[kid, ("sub", *parent), ("low", Some("sub"))]);
+                assert_eq!(w.asked("sub"), (by(&[]), false));
+            }
+            w.host_commits(&[kid, ("sub", Some("kid")), ("low", Some("sub"))]);
+            // A later policy takes nothing back.
+            w.host_commits(&[kid, ("sub", Some("bob")), ("low", None)]);
+            w.host_commits(&[kid, ("sub", Some("kid")), ("low", Some("sub"))]);
+            w.switch_back(&["kid", "sub", "low"], &["kid", "sub", "low"]);
+            for m in ["kid", "sub", "low"] {
+                assert_eq!(w.asked(m), (by(&[DRV_A]), false), "{m}");
+            }
+            let at = id(&w.now("sub")["session_id"]);
+            let mail = w.send("b", &at, "carol", "1");
+            let done = w.rotate();
+            assert_eq!(done.spawned_count, 3);
+            for m in ["kid", "sub", "low"] {
+                assert!(w.seen(m).is_some(), "{m} is suspended");
+                assert_eq!(w.acts(m), [false; 4], "{m}");
+            }
+            assert_eq!(w.state(&mail).0, "expired");
+            w = w.restarted();
+            assert!(w.h.service.is_served(&swarm()));
+        }
+    }
+
+    /// The host puts `own` and `back` below kid. An operator had given `back` a new agent. `left`
+    /// stood below `own` and is in no policy, so its row has a parent with more drivers now.
+    fn moved<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        w.member("a", LEAD, "kid", "b");
+        let own = w.member("b", BOB, "own", "b");
+        w.member("b", &own, "left", "b");
+        let back = w.member("b", BOB, "back", "b");
+        w.commit(&["back"], &json!([]));
+        w.end("b", &back, 1);
+        w.commit(&["back"], &create("back"));
+        w.bind("back", "b");
+        w.hand_back();
+        let chain = [
+            ("kid", Some("lead")),
+            ("own", Some("kid")),
+            ("back", Some("kid")),
+            ("of_back", Some("back")),
+        ];
+        w.host_commits(&chain);
+        let lists = |w: &World<S>| {
+            assert_eq!(w.asked("own"), (by(&[DRV_A, DRV_B]), false));
+            assert_eq!(w.asked("left"), (by(&[DRV_B]), false));
+            assert_eq!(w.asked("back"), (by(&[DRV_A, DRV_B]), true));
+            assert_eq!(w.asked("of_back"), (by(&[]), false));
+            assert!(w.h.service.is_served(&swarm()));
+        };
+        lists(&w);
+        w.h = w.h.restart().expect("restart");
+        lists(&w);
+        let names = chain.map(|m| m.0);
+        w.switch_back(&names, &names);
+        // Its parent has the longer list.
+        let own = w.now("own");
+        let epoch = own["epoch"].as_u64().expect("epoch");
+        w.spawn_at("b", &id(&own["session_id"]), epoch, "later", "codex");
+        assert_eq!(w.asked("later"), (by(&[DRV_A, DRV_B]), false));
+        w = w.restarted();
+        lists(&w);
+        w.rotate();
+        assert_eq!(
+            names.map(|m| w.seen(m).is_some()),
+            [true, true, false, false]
+        );
+        assert!(w.restarted().h.service.is_served(&swarm()));
     }
 
     /// A kernel before schema 22 could remove the row of an ended parent while its child was

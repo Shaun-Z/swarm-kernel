@@ -1854,7 +1854,7 @@ fn commit_policy_in(
     Ok(())
 }
 
-/// Records the members of `policy` as used IDs.
+/// Records the members of `policy` as used IDs, with the lists that it gives them.
 fn record_used(t: &mut Tables, policy: &PolicyRecord) {
     let value: serde_json::Value = serde_json::from_slice(&policy.policy).unwrap_or_default();
     let id = |m: &serde_json::Value, name: &str| m.get(name)?.as_str()?.parse::<MemberId>().ok();
@@ -1863,11 +1863,8 @@ fn record_used(t: &mut Tables, policy: &PolicyRecord) {
     let members = members.filter_map(|m| Some((id(m, "member_id")?, id(m, "parent_member_id"))));
     let used = |id: &MemberId| t.used.get(&(policy.swarm, id.clone())).cloned();
     for (member, asked_by) in asked::of_policy(&members.collect(), used) {
-        let row = Used {
-            asked_by,
-            restored: None,
-        };
-        t.used.insert((policy.swarm, member), row);
+        // What an operator brought back stays so.
+        t.used.entry((policy.swarm, member)).or_default().asked_by = asked_by;
     }
 }
 

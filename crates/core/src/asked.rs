@@ -1,6 +1,7 @@
 //! Who asked for a member (SPEC §12.2 "A leaked token"). A member ID names one member of its
 //! Swarm for good (SPEC §14.3), so this is a lasting fact about the ID. It is written with the
-//! ID, and nothing that ends, moves or removes the member changes it.
+//! ID, and nothing that ends or removes the member changes it. A `native` host that moves the
+//! member below another one adds to it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,54 +38,51 @@ pub fn below(askers: &AskedBy, parent: Option<&Used>) -> AskedBy {
     Some(askers.as_ref()?.union(&above).copied().collect())
 }
 
-/// The lists of the members of a policy whose IDs are new, by ID. Only the policy of a
-/// `native` Swarm has members with a parent; it says who that is, and not who asked.
+/// The lists that a policy gives its members, by ID: of each whose ID is new, and of each
+/// used one whose list grows. Only the policy of a `native` Swarm has members with a parent; it
+/// says who that is, and not who asked. A member gets the list of its parent in addition to its
+/// own, from the top down, so no list loses a name.
 pub fn of_policy(
     members: &BTreeMap<MemberId, Option<MemberId>>,
     used: impl Fn(&MemberId) -> Option<Used>,
 ) -> BTreeMap<MemberId, AskedBy> {
+    // What is known of the members that were looked at, and of parents outside of the policy.
     let mut known: BTreeMap<&MemberId, Option<Used>> = BTreeMap::new();
-    for (id, parent) in members {
-        for id in [Some(id), parent.as_ref()].into_iter().flatten() {
-            known.entry(id).or_insert_with(|| used(id));
-        }
-    }
-    let mut new = BTreeMap::new();
+    let mut lists = BTreeMap::new();
+    let mut waiting: Vec<(&MemberId, Option<&MemberId>)> =
+        members.iter().map(|(id, p)| (id, p.as_ref())).collect();
     loop {
-        let mut found = false;
-        for (id, parent) in members {
-            if known.get(id).is_some_and(Option::is_some) {
-                continue;
-            }
-            let nobody = Some(BTreeSet::new());
+        let before = waiting.len();
+        waiting.retain(|(id, parent)| {
+            let had = used(id);
+            let own = match &had {
+                Some(u) => u.asked_by.clone(),
+                None => Some(BTreeSet::new()),
+            };
             let asked_by = match parent {
-                None => nobody,
-                Some(p) => match known.get(p) {
-                    Some(Some(above)) => below(&nobody, Some(above)),
-                    // It waits for its parent, which is new too.
-                    _ if members.contains_key(p) => continue,
-                    _ => None,
-                },
+                None => own.clone(),
+                Some(p) => {
+                    if members.contains_key(p) && !known.contains_key(p) {
+                        return true;
+                    }
+                    let above = known.entry(p).or_insert_with(|| used(p));
+                    below(&own, above.as_ref())
+                }
             };
-            new.insert(id.clone(), asked_by.clone());
-            let row = Used {
-                asked_by,
-                restored: None,
-            };
-            known.insert(id, Some(row));
-            found = true;
-        }
-        if !found {
+            if had.is_none() || asked_by != own {
+                lists.insert((*id).clone(), asked_by.clone());
+            }
+            let restored = had.and_then(|u| u.restored);
+            known.insert(id, Some(Used { asked_by, restored }));
+            false
+        });
+        if waiting.len() == before {
             break;
         }
     }
-    // Members in a circle, which no policy has.
-    for id in members.keys() {
-        if known.get(id).is_some_and(Option::is_none) {
-            new.insert(id.clone(), None);
-        }
-    }
-    new
+    // Members in a circle and those below one, which no policy has.
+    lists.extend(waiting.into_iter().map(|(id, _)| (id.clone(), None)));
+    lists
 }
 
 /// The stored form: a JSON list of the IDs, sorted, each once.
@@ -166,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_gives_new_members_the_list_of_their_parent() {
+    fn a_policy_adds_the_list_of_the_parent() {
         let id = |m: &str| MemberId::parse(m).unwrap();
         let members = [
             // The parent sorts after the child.
@@ -179,12 +177,27 @@ mod tests {
             ("lost", Some("nobody")),
             ("x", Some("y")),
             ("y", Some("x")),
+            // Used before: a list grows, and never loses a name.
+            ("late", Some("kid")),
+            ("lower", Some("late")),
+            ("moved", Some("kid")),
+            ("same", Some("kid")),
+            ("top", None),
+            ("dim", Some("dark")),
+            ("fresh", Some("kid")),
+            ("below_fresh", Some("fresh")),
         ];
         let members = members.map(|(m, p)| (id(m), p.map(id))).into();
         let stored = |m: &MemberId| match m.as_str() {
             "kid" => Some(used(Some(&[A]), None)),
             "dark" => Some(used(None, None)),
             "home" => Some(used(Some(&[A]), Some(3))),
+            "late" | "lower" => Some(used(Some(&[]), None)),
+            "moved" => Some(used(Some(&[B]), None)),
+            "same" => Some(used(Some(&[A, B]), None)),
+            "top" | "dim" => Some(used(Some(&[B]), None)),
+            // An operator brought it back. It stays so, and nothing goes on to those below.
+            "fresh" => Some(used(Some(&[B]), Some(5))),
             _ => None,
         };
         let want: BTreeMap<MemberId, AskedBy> = [
@@ -196,6 +209,12 @@ mod tests {
             ("lost", None),
             ("x", None),
             ("y", None),
+            ("late", Some(&[A])),
+            ("lower", Some(&[A])),
+            ("moved", Some(&[A, B])),
+            ("dim", None),
+            ("fresh", Some(&[A, B])),
+            ("below_fresh", Some(&[])),
         ]
         .map(|(m, list)| (id(m), list.map(set)))
         .into();
