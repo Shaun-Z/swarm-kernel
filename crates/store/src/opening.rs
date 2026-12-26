@@ -69,6 +69,16 @@ impl std::fmt::Display for OldLedger {
         if swarms.named.is_empty() && swarms.unreadable == 0 {
             return f.write_str(". The ledger has no swarm");
         }
+        if swarms.named.is_empty() {
+            let (n, s) = (
+                swarms.unreadable,
+                if swarms.unreadable == 1 { "" } else { "s" },
+            );
+            return write!(
+                f,
+                ". The ledger has {n} swarm{s} without a readable ID. {BEFORE_LEAVING}"
+            );
+        }
         f.write_str(". The ledger has these swarms: ")?;
         for (n, s) in swarms.named.iter().take(NAMED).enumerate() {
             let state = match (s.authority, s.created) {

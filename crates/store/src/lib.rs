@@ -341,7 +341,10 @@ impl std::fmt::Display for OpenError {
             OpenError::Missing => f.write_str("there is no ledger"),
             OpenError::UnsafeDirectory(why) => write!(f, "unsafe store directory: {why}"),
             OpenError::UnsafeFile(why) => write!(f, "unsafe database file: {why}"),
-            OpenError::NewerVersion(v) => write!(f, "database schema version {v} is newer"),
+            OpenError::NewerVersion(v) => write!(
+                f,
+                "the ledger has schema version {v}, which is newer than that of this kernel"
+            ),
             OpenError::NeedsMigration(v) => write!(
                 f,
                 "the ledger has schema version {v}, which is older than that of this kernel"

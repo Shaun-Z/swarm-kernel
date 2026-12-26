@@ -7294,7 +7294,10 @@ mod tests {
                 let mut h = marked(h, "attachment");
                 let mut p = attach(3);
                 p["swarm_id"] = json!(BAD);
-                assert!(call(&mut h, "driver", "driver.attach", &p).code().is_some());
+                assert_eq!(
+                    call(&mut h, "driver", "driver.attach", &p).code(),
+                    Some("corrupt_store")
+                );
             }
             // The mark of a revocation without the rest of it.
             let h = harness();
@@ -16238,6 +16241,71 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("a return", super::gains::returned),
         ];
 
+        /// The values that no world above has.
+        fn rare() -> H {
+            let h = super::gains::plain();
+            raw(&h)
+                .execute_batch(&format!(
+                    "INSERT OR REPLACE INTO availability
+                         SELECT swarm, recipient, 1, 'probing', 'overloaded', 'r', zeroblob(32), {NOW},
+                             {NOW}, NULL, NULL, delivery_id
+                         FROM deliveries WHERE swarm = '{BAD}' AND state = 'queued' LIMIT 1;
+                     UPDATE deliveries SET hold = 'held', hard_end = expires_at,
+                         held_remaining = 1000
+                         WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
+                             WHERE swarm = '{BAD}' AND state = 'queued');
+                     UPDATE deliveries SET hold = 'released', hard_end = expires_at
+                         WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
+                             WHERE swarm = '{GOOD}' AND state = 'queued');
+                     UPDATE intents SET kind = 'archive', origin = 'terminate',
+                         launch_digest = NULL, prompt_digest = NULL, binding =
+                             (SELECT binding FROM sessions WHERE swarm_id = '{BAD}' LIMIT 1)
+                         WHERE intent_id = (SELECT min(intent_id) FROM intents WHERE swarm_id = '{BAD}');
+                     UPDATE operator_attempts SET failures = 4, next_attempt_at = {NOW};
+                     UPDATE used_members SET restored = 1 WHERE asked_by <> '[]';"
+                ))
+                .unwrap();
+            h
+        }
+
+        /// A hand-back that somebody has taken over.
+        fn taken_over() -> H {
+            let h = handed_back();
+            let sql = "UPDATE paseo_handbacks SET state = 'consumed', consumed_at = created_at,
+                           consumer = 'x', consumer_operation_id = 'o'";
+            assert!(raw(&h).execute(sql, []).unwrap() > 0);
+            h
+        }
+
+        /// One comparison window is closed and one discarded.
+        fn compared() -> H {
+            let h = super::native_and_login::native(None);
+            for (swarm, set) in [
+                (
+                    BAD,
+                    "state = 'closed', closed_at = opened_at, close_operation = 'c'",
+                ),
+                (
+                    GOOD,
+                    "state = 'discarded', closed_at = opened_at, discarded_at = opened_at,
+                         discard_operation = 'd'",
+                ),
+            ] {
+                let sql = format!(
+                    "UPDATE paseo_shadow_windows SET {set}, observed_from = opened_at
+                     WHERE swarm_id = '{swarm}'"
+                );
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{swarm}");
+            }
+            h
+        }
+
+        const RARE: [(&str, World); 3] = [
+            ("rare values", rare),
+            ("taken over", taken_over),
+            ("compared", compared),
+        ];
+
         /// The fixture writes rows without what the kernel counts beside them.
         fn sound(begin: fn() -> H) -> H {
             let mut h = begin();
@@ -16419,10 +16487,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// Values that no start misses when they are lost, of every row or of those in one
         /// state, and what the loss gives.
-        const UNSEEN_NONE: [(&str, &str); 24] = [
-            ("availability.wait_end", "the member waits for a report"),
+        const UNSEEN_NONE: [(&str, &str); 28] = [
+            ("availability.probe", "one message more is tried"),
             ("intents.reason", "a report"),
             ("lineage.activated_at terminated", "history"),
+            // It is read for a session that is still live, which is damage as well.
             ("lineage.activated_epoch terminated", "history"),
             ("lineage.terminated_by terminated", "history"),
             // No approval outlives a start, and one without its request approves none.
@@ -16437,6 +16506,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("paseo_shadow_observations.member", "a measurement"),
             ("paseo_shadow_observations.operation", "a measurement"),
             ("paseo_shadow_observations.stage", "a measurement"),
+            ("paseo_shadow_windows.close_operation", "a report"),
+            ("paseo_shadow_windows.discard_operation", "a report"),
+            ("paseo_shadow_windows.observed_from", "a measurement"),
             ("paseo_swarm_transitions.abort_reason", "a report"),
             ("paseo_swarm_transitions.auth_method", "a report"),
             ("paseo_swarm_transitions.grant_id", "a report"),
@@ -16446,6 +16518,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("proposals.decision_grant", "a report"),
             // The epoch says which session is the current one.
             ("sessions.replaced_at ended", "it has ended"),
+            // After a leaked token the messages of the operator's agent end too.
+            ("used_members.restored", "more is ended"),
         ];
 
         /// A value that can be none is lost: once for each kind of row that has it. The start
@@ -16454,7 +16528,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         fn a_lost_value_is_found_or_gives_nothing() {
             let mut cells = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
-            for (name, begin) in WORLDS {
+            let mut columns = std::collections::BTreeSet::new();
+            for (name, begin) in WORLDS.into_iter().chain(RARE) {
                 let db = raw(&sound(begin));
                 let list = |sql: &str| -> Vec<String> {
                     let mut s = db.prepare(sql).unwrap();
@@ -16471,6 +16546,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let [t, column, kind] = c.split(' ').collect::<Vec<_>>()[..] else {
                         panic!("{c}")
                     };
+                    columns.insert(format!("{t}.{column}"));
                     let rows = list(&format!(
                         "SELECT min(rowid) || ' ' || {kind} FROM {t} WHERE {column} IS NOT NULL
                          GROUP BY {kind}"
@@ -16485,6 +16561,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     }
                 }
             }
+            for (t, column, _) in &seen {
+                columns.remove(&format!("{t}.{column}"));
+            }
+            assert!(columns.is_empty(), "no world has a value: {columns:?}");
             let unseen = Mutex::new(std::collections::BTreeSet::new());
             sweep(&cells, |(_, begin, table, of, sql)| {
                 let h = sound(*begin);
@@ -16513,16 +16593,16 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 unseen.iter().filter_map(|of| allowed(of)).collect();
             let listed = UNSEEN_NONE.iter().map(|(k, _)| *k).collect();
             assert_eq!(still, listed, "one of them is found now");
-            assert!(cells.len() > 150, "{}", cells.len());
+            assert!(cells.len() > 170, "{}", cells.len());
         }
 
         /// Every sound world starts and serves both Swarms.
         #[test]
         fn a_sound_ledger_of_every_kind_starts() {
-            for (world, begin) in WORLDS {
+            for (world, begin) in WORLDS.into_iter().chain(RARE) {
                 let mut h = sound(begin).restart().expect(world);
-                assert!(served(&h, BAD) && served(&h, GOOD), "{world}");
                 let notes = h.service.take_notes();
+                assert!(served(&h, BAD) && served(&h, GOOD), "{world} {notes:?}");
                 assert!(notes.is_empty(), "{world} {notes:?}");
             }
         }

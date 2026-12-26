@@ -924,6 +924,7 @@ fn opening(e: OpenError) -> String {
     match e {
         OpenError::Incompatible(_) => format!("ledger_incompatible: {e}"),
         OpenError::WrongNumber(_) => format!("corrupt_store: {e}"),
+        OpenError::NewerVersion(_) => format!("ledger_newer: {e}"),
         e => e.to_string(),
     }
 }
@@ -932,7 +933,9 @@ fn opening(e: OpenError) -> String {
 #[cfg(unix)]
 fn not_opened(e: OpenError) -> String {
     match e {
-        OpenError::Incompatible(_) | OpenError::WrongNumber(_) => opening(e),
+        OpenError::Incompatible(_) | OpenError::WrongNumber(_) | OpenError::NewerVersion(_) => {
+            opening(e)
+        }
         e => format!("store: {e}"),
     }
 }

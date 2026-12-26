@@ -775,6 +775,23 @@ mod tests {
         // A command that writes says the same and writes nothing either.
         home.read(&["principal", "list"])
             .refused("ledger_incompatible");
+        for (sql, text) in [
+            ("", "4 swarms without a readable ID. Hand"),
+            (
+                "DELETE FROM swarms WHERE rowid > (SELECT min(rowid) FROM swarms)",
+                "The ledger has 1 swarm without a readable ID. Hand",
+            ),
+        ] {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = 0; PRAGMA ignore_check_constraints = 1")
+                .unwrap();
+            c.execute_batch(&format!("{sql}; UPDATE swarms SET swarm_id = 'x' || rowid"))
+                .unwrap();
+            drop(c);
+            let out = home.show();
+            let said = out.refused("ledger_incompatible");
+            assert!(said.contains(text), "{said}");
+        }
     }
 
     #[test]
@@ -794,6 +811,9 @@ mod tests {
         home.both_refused("ledger_newer");
         damage(&home);
         home.both_refused("ledger_newer");
+        for command in [&["serve"][..], &["principal", "list"]] {
+            home.read(command).refused("ledger_newer");
+        }
     }
 
     /// A managed native Swarm without the record that made it native: damaged rows that

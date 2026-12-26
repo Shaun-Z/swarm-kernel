@@ -1756,6 +1756,62 @@ mod tests {
         assert_eq!(db.execute(sql, []), Ok(rows), "{sql}");
     }
 
+    /// The operator gives a member of the policy a new agent. When nobody can say after which
+    /// messages that was, the commit does nothing: with 0, what the member of the leaked
+    /// driver sent would count as the operator's.
+    #[test]
+    fn a_new_agent_is_not_restored_without_the_counter() {
+        let lost = "DELETE FROM counters WHERE name = 'admission_order'";
+        let below = "UPDATE counters SET value = -1 WHERE name = 'admission_order'";
+        for sql in [lost, below] {
+            let mut w = World::<SqliteStore>::new();
+            w.member("a", LEAD, "kid", "b");
+            w.remove("kid");
+            let p = json!({"swarm_id": SWARM, "expected_revision":
+                    w.done("operator", "policy.get", &json!({"swarm_id": SWARM}))["revision"],
+                "digest": digest("dd"), "policy": World::<SqliteStore>::policy(&["kid"]),
+                "operation_id": w.op(), "plan": create("kid")});
+            w.h.approve("operator", "policy.commit", &p).expect("grant");
+            damage(&w, sql, 1);
+            let refused = w
+                .ask("operator", "policy.commit", &p)
+                .expect_err("no counter");
+            assert!(refused.contains("corrupt_store"), "{sql}: {refused}");
+            assert_eq!(w.asked("kid"), (by(&[DRV_A]), false), "{sql}");
+        }
+    }
+
+    /// An archive without its session would be no work, and a generated agent without its
+    /// launch one that nobody approved. The driver gets neither.
+    #[test]
+    fn an_intent_without_its_basis_is_given_to_no_driver() {
+        for (sql, archive) in [
+            (
+                "UPDATE intents SET binding = NULL WHERE kind = 'archive'",
+                true,
+            ),
+            (
+                "UPDATE intents SET launch_digest = NULL, prompt_digest = NULL
+                 WHERE kind = 'create' AND origin = 'spawn' AND state = 'pending'",
+                false,
+            ),
+        ] {
+            let mut w = World::<SqliteStore>::new();
+            if archive {
+                w.member("a", LEAD, "kid", "b");
+                let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+                    "operation_id": w.op()});
+                w.done("operator", "member.terminate", &p);
+            } else {
+                w.spawn("a", LEAD, "kid", "codex");
+            }
+            damage(&w, sql, 1);
+            let p = json!({"swarm_id": SWARM});
+            let refused = w.ask("b", "driver.intents", &p).expect_err("no basis");
+            assert!(refused.contains("corrupt_store"), "{sql}: {refused}");
+        }
+    }
+
     /// A value that cannot be read spares nothing: a repair could show the holder's member.
     #[test]
     fn a_member_nobody_can_place_counts_as_the_drivers() {

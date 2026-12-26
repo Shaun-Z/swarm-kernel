@@ -456,7 +456,9 @@ CREATE TABLE intents (
     CHECK (pin_driver IS NOT NULL OR (outcome_unknown = 0 AND kind <> 'cleanup')),
     CHECK ((expected_session IS NULL) = (expected_epoch IS NULL)),
     CHECK (expected_session IS NOT NULL OR kind NOT IN ('archive', 'reset', 'rebind')),
-    CHECK (generation IS NOT NULL OR origin NOT IN ('spawn', 'approve'))
+    CHECK (generation IS NOT NULL OR origin NOT IN ('spawn', 'approve')),
+    CHECK (binding IS NOT NULL OR kind <> 'archive'),
+    CHECK (launch_digest IS NOT NULL OR kind <> 'create' OR origin NOT IN ('spawn', 'approve'))
 ) STRICT;
 CREATE UNIQUE INDEX intents_seq ON intents (swarm_id, seq);
 CREATE INDEX intents_open ON intents (swarm_id, seq)

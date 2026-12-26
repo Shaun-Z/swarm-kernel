@@ -691,7 +691,8 @@ fn archive_fixture(rebound: bool) -> Value {
     }
     if rebound && let Some(sessions) = f.get_mut("sessions").and_then(Value::as_array_mut) {
         sessions.push(json!({"session_id": S_ALICE_2, "member_id": "alice",
-            "driver_id": DRV_A, "epoch": 2}));
+            "driver_id": DRV_A, "epoch": 2,
+            "binding": {"kind": "paseo", "agent_id": "alice-2"}}));
     }
     f
 }

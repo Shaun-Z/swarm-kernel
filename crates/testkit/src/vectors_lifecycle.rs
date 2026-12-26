@@ -16,6 +16,7 @@
 //! - `intents`, in issue order: `{intent_id, kind, member_id?, generation?, origin,
 //!   replay_key, state = "pending", lease_epoch = 0, outcome_unknown = false,
 //!   launch_digest?, prompt_digest?, expected_session?: {session_id, epoch},
+//!   binding? (an `archive`: by default the handle of its session),
 //!   issued_at_ms, expires_at_ms = issued + 15 min, project_ref?, driver_epoch?, idempotent?,
 //!   exempt = false}`. A lease (`driver_epoch`) is recorded as issued to the driver
 //!   principal labelled `leased_by`, by default the first fixture driver with the
@@ -292,6 +293,18 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             }),
             _ => None,
         };
+        // As in the kernel, an `archive` names the native handle of its session.
+        let binding = match (i.get("binding"), &expected_session) {
+            (Some(b), _) if !b.is_null() => Some(serde_json::to_vec(b).map_err(|e| e.to_string())?),
+            (_, Some(pin)) if i.get("kind").and_then(Value::as_str) == Some("archive") => {
+                let session = store.session(&pin.session_id).map_err(|e| e.to_string())?;
+                Some(match session {
+                    Some(s) => s.binding,
+                    None => br#"{"kind":"paseo","agent_id":"fixture-agent-gone"}"#.to_vec(),
+                })
+            }
+            _ => None,
+        };
         let state = match i.get("state").and_then(Value::as_str) {
             Some(s) => IntentState::parse(s).ok_or("intent state")?,
             None => IntentState::Pending,
@@ -345,11 +358,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             generation: opt_u64(i, "generation"),
             origin: IntentOrigin::parse(text(i, "origin")?).ok_or("intent origin")?,
             expected_session,
-            binding: i
-                .get("binding")
-                .filter(|b| !b.is_null())
-                .map(|b| serde_json::to_vec(b).map_err(|e| e.to_string()))
-                .transpose()?,
+            binding,
             launch,
             placement: None,
             ext: IntentPart {

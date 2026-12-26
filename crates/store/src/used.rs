@@ -4,14 +4,14 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::asked::{self, AskedBy, Used};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
 use swarm_kernel_core::lineage::LineageMember;
 use swarm_kernel_core::traits::{StoreError, UsedId};
 
 use crate::SqliteStore;
-use crate::codec::{parse, sql_err, uint};
+use crate::codec::{corrupt, parse, sql_err, uint};
 use crate::schema::is_member_id;
 
 /// What is stored with `member`. `None`: it has no row, or it has two.
@@ -195,12 +195,22 @@ pub(crate) fn restore_in(
     swarm: &SwarmId,
     member: &MemberId,
 ) -> Result<(), StoreError> {
+    // Without the counter nobody knows when that was, and 0 would give the messages of a thief
+    // to the operator's agent.
+    let now: Option<i64> = tx
+        .query_row(
+            "SELECT value FROM counters WHERE name = 'admission_order'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let now = now.filter(|n| *n >= 0).ok_or_else(corrupt)?;
     tx.execute(
-        "UPDATE used_members NOT INDEXED SET restored =
-             coalesce((SELECT value FROM counters WHERE name = 'admission_order'), 0)
+        "UPDATE used_members NOT INDEXED SET restored = ?3
          WHERE swarm_id = ?1 AND member_id = ?2 AND restored IS NULL
              AND asked_by IS NOT '[]'",
-        params![swarm.to_string(), member.as_str()],
+        params![swarm.to_string(), member.as_str(), now],
     )
     .map_err(|e| sql_err(&e))
     .map(drop)

@@ -557,9 +557,12 @@ pub(crate) fn intent_row(r: &Row<'_>) -> rusqlite::Result<Result<(Intent, bool),
         );
         let may_have_run = intent.outcome_unknown || intent.kind == IntentKind::Cleanup;
         let generated = matches!(intent.origin, IntentOrigin::Spawn | IntentOrigin::Approve);
+        let archives = intent.kind == IntentKind::Archive;
         if (replaces && intent.expected_session.is_none())
             || (may_have_run && intent.pin.is_none())
             || (generated && intent.generation.is_none())
+            || (generated && intent.kind == IntentKind::Create && intent.launch.is_none())
+            || (archives && intent.binding.is_none())
         {
             return Err(corrupt());
         }
