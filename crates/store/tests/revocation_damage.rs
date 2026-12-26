@@ -57,14 +57,14 @@ mod tests {
                 "operator": {"kind": "operator", "id": OP, "scopes": scopes},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B),
                 "driver_c": driver(DRV_C)},
-            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": "fixture-agent"}},
+                    "binding": {"kind": "paseo", "handle": "fixture-agent"}},
                 {"session_id": CAROL, "member_id": "carol", "driver_id": DRV_B, "epoch": 1,
                     "swarm_id": SWARM2}],
             "grants": []

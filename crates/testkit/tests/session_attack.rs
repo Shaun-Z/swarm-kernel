@@ -80,7 +80,7 @@ mod tests {
                     "max_depth": 2, "allowed_pools": ["codex"]}});
             f["sessions"].as_array_mut().unwrap().push(
                 json!({"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": "fixture-agent"}}),
+                    "binding": {"kind": "paseo", "handle": "fixture-agent"}}),
             );
         }
         f
@@ -344,7 +344,7 @@ mod tests {
     fn topology<S: FixtureStore>() {
         let mut f = fixture(1);
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "alice",
-            "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
+            "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
             "grants": [{"capability": "team.message", "scope": ["bob"]},
                 {"capability": "web.search"}]}]);
         let mut h = attached::<S>(&f);

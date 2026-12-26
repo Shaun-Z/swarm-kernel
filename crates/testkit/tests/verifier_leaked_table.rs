@@ -16,8 +16,8 @@ mod tests {
     use swarm_kernel_core::credential::Leaked;
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{
-        BindingKind, CredentialId, DeliveryId, DriverId, Epoch, IntentId, MemberId, OperatorId,
-        ProposalId, ReplayKey, SessionId, SwarmId,
+        CredentialId, DeliveryId, DriverId, Epoch, IntentId, MemberId, OperatorId, ProposalId,
+        ReplayKey, SessionId, SwarmId,
     };
     use swarm_kernel_core::leaked::{
         Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, Placed,
@@ -584,7 +584,7 @@ mod tests {
             member,
             generation: Some(generation),
             replay_key: ReplayKey::parse(&replay_key).ok(),
-            binding_kind: Some(BindingKind::paseo()),
+            binding_kind: Some("paseo".parse().unwrap()),
             session: None,
             depends_on: Some(depends_on),
             placed,
@@ -1042,7 +1042,7 @@ mod tests {
                 member: Some(name(KID)),
                 generation: Some(None),
                 replay_key: ReplayKey::parse(&format!("key-{n}")).ok(),
-                binding_kind: Some(BindingKind::paseo()),
+                binding_kind: Some("paseo".parse().unwrap()),
                 session: None,
                 depends_on: Some(Vec::new()),
                 placed: Placed::Nowhere,

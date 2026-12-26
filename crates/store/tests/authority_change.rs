@@ -47,7 +47,7 @@ mod tests {
     }
 
     fn binding(member: &str) -> Value {
-        json!({"kind": "paseo", "agent_id": format!("agent-{member}")})
+        json!({"kind": "paseo", "handle": format!("agent-{member}")})
     }
 
     /// What the model knows of a member.
@@ -451,7 +451,7 @@ mod tests {
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": op, "provider": "p"});
+                "prompt_digest": digest("cc"), "replay_key": op, "binding_kind": "paseo", "pool": "p"});
             // A name that somebody had before names the same member for good (MEMBER-ID). Only
             // the ledger of an older kernel has it a second time.
             let used = format!(
@@ -586,7 +586,7 @@ mod tests {
                 return false;
             }
             let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
-            let plan = json!([{"action": "create", "member_id": "dora", "replay_key": self.op(),
+            let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "dora", "replay_key": self.op(),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             self.commit(&[dora], "", &plan)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", self.what));
@@ -631,7 +631,7 @@ mod tests {
             else {
                 return false;
             };
-            let plan = json!([{"action": "create", "member_id": name, "replay_key": self.op(),
+            let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": name, "replay_key": self.op(),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             self.commit(&[], "", &plan)
                 .unwrap_or_else(|e| panic!("{}: {name} {e:?}", self.what));
@@ -1932,7 +1932,7 @@ mod tests {
             json!({"swarm_id": SWARM, "operation_id": op, "parent": lead,
                 "member_id": name, "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": op, "provider": provider})
+                "prompt_digest": digest("cc"), "replay_key": op, "binding_kind": "paseo", "pool": provider})
         }
 
         /// The name is known: no request of an agent gets it, and none changes anything.
@@ -2255,7 +2255,7 @@ mod tests {
             assert_eq!(w.done("a", "member.spawn", &p), first);
             assert_eq!(w.gated("member.approve", &a).unwrap(), approved);
             let mut other = p.clone();
-            other["provider"] = json!("q");
+            other["pool"] = json!("q");
             assert_eq!(
                 w.call("a", "member.spawn", &other),
                 Err(refused_as("conflict", "operation_conflict"))
@@ -2297,7 +2297,7 @@ mod tests {
             }
         }
         w.is_taken("x");
-        let plan = json!([{"action": "create", "member_id": "x", "replay_key": "back",
+        let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "x", "replay_key": "back",
             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         let member = json!({"member_id": "x", "role_id": "boss", "pool": "p"});
         w.commit(&[member], "", &plan).unwrap();
@@ -2368,7 +2368,7 @@ mod tests {
         }
         let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
             "intent_id": create["intent_id"],
-            "binding": {"kind": "paseo", "agent_id": handle}});
+            "binding": {"kind": "paseo", "handle": handle}});
         w.done(owner, "session.bind", &p);
         if state != "pending" {
             let id = w
@@ -2408,7 +2408,7 @@ mod tests {
                     WHERE kind = 'archive' AND member_id = 'dora'";
                 assert_eq!(w.rows(of), ["cancelled superseded"], "{}", w.what);
                 let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
-                let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "dora-2",
+                let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "dora", "replay_key": "dora-2",
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
                 let r = w.commit(&[dora], "", &plan);
                 assert!(r.is_ok(), "{}: {r:?}", w.what);
@@ -2424,8 +2424,8 @@ mod tests {
     #[test]
     fn an_archive_is_compared_by_value() {
         for (text, out) in [
-            (r#"{ "agent_id" : "agent-dora", "kind":"paseo" }"#, false),
-            (r#"{"kind":"paseo","agent_id":"agent-dorb"}"#, true),
+            (r#"{ "handle" : "agent-dora", "kind":"paseo" }"#, false),
+            (r#"{"kind":"paseo","handle":"agent-dorb"}"#, true),
         ] {
             let mut w = World::new();
             w.what = text.to_owned();
@@ -2558,7 +2558,7 @@ mod tests {
                 w.h.service.revoke_principal(&id).unwrap();
             }
             let dora = json!({"member_id": "dora", "role_id": "boss", "pool": "p"});
-            let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "again",
+            let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "dora", "replay_key": "again",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             let r = w.commit(std::slice::from_ref(&dora), "", &plan);
             assert_eq!(r, Err(refused_as("conflict", "member_busy")), "{state}");
@@ -2644,7 +2644,7 @@ mod tests {
                             "operation_id": w.op()});
                         w.gated("intent.resolve", &p).unwrap();
                     }
-                    let plan = json!([{"action": "create", "member_id": "z",
+                    let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "z",
                         "replay_key": "again", "launch_digest": digest("bb"),
                         "prompt_digest": digest("cc")}]);
                     let r = w.commit(&[], "", &plan);

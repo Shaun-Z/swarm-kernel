@@ -152,7 +152,7 @@ mod tests {
             (
                 "session.bind",
                 json!({"swarm_id": sw, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": "x"}, "operation_id": w.op()}),
+                "binding": {"kind": "paseo", "handle": "x"}, "operation_id": w.op()}),
                 NOT,
             ),
             (
@@ -223,7 +223,7 @@ mod tests {
             (
                 "member.spawn",
                 json!({"swarm_id": sw, "parent": alice, "member_id": "kid",
-                "provider": "p", "grants": [], "request_digest": digest, "launch_digest": digest,
+                "binding_kind": "paseo", "pool": "p", "grants": [], "request_digest": digest, "launch_digest": digest,
                 "prompt_digest": digest, "replay_key": "k", "operation_id": w.op()}),
                 NOT,
             ),

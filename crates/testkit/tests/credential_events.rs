@@ -54,14 +54,14 @@ mod tests {
                 "driver_b": {"kind": "driver", "id": DRV_B, "scopes": scopes, "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
-            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1,
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": "fixture-agent"}},
+                    "binding": {"kind": "paseo", "handle": "fixture-agent"}},
                 {"session_id": CAROL, "member_id": "carol", "driver_id": DRV_B, "epoch": 1,
                     "swarm_id": SWARM2}],
             "grants": []
@@ -414,7 +414,7 @@ mod tests {
         f["intents"] = json!([{"intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
             "kind": "archive", "member_id": "alice", "origin": "apply", "replay_key": "rk-a",
             "expected_session": {"session_id": ALICE, "epoch": 1}, "exempt": true,
-            "binding": {"kind": "paseo", "agent_id": "fixture-agent-alice"}}]);
+            "binding": {"kind": "paseo", "handle": "fixture-agent-alice"}}]);
         let mut k = kit_of::<S>(&f);
         k.attach();
         k.archive_done(by_evidence);
@@ -442,7 +442,7 @@ mod tests {
         remove_alice(&mut k).unwrap();
         k.archive_done(false);
         let digest = |b: &str| format!("sha256:{}", b.repeat(32));
-        let plan = json!([{"action": "create", "member_id": "alice", "replay_key": "rk-again",
+        let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "alice", "replay_key": "rk-again",
             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         k.policy(2, &plan, |_| ()).unwrap();
         assert_eq!(

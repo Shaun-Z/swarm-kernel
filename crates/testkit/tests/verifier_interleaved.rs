@@ -107,7 +107,7 @@ mod tests {
         (
             "It also gives the member another session",
             &[MoveDone],
-            &[("agent_id", "driver.lease")],
+            &[("handle", "driver.lease")],
         ),
         (
             "No other driver gets the member's deliveries",
@@ -157,7 +157,7 @@ mod tests {
             &[AwayAndBackWithImport],
             &[
                 ("grants", "lineage.get"),
-                ("provider", "lineage.get"),
+                ("pool", "lineage.get"),
                 ("admitted_at_ms", "lineage.get"),
                 ("activated_at_ms", "lineage.get"),
                 ("state", "lineage.get"),
@@ -575,7 +575,7 @@ mod tests {
             let i = self.leased.get(key).map_or(never, |(_, i)| i.clone());
             let p = json!({"swarm_id": SWARM, "member_id": member,
                 "operation_id": format!("op-bind-{member}"), "intent_id": i["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{member}")}});
+                "binding": {"kind": "paseo", "handle": format!("agent-{member}")}});
             self.act("driver", "session.bind", &p);
         }
 
@@ -653,7 +653,7 @@ mod tests {
                     // The second one waits for an approval.
                     for (member, pool) in [("kid", "p2"), ("late", "p1")] {
                         let p = json!({"swarm_id": SWARM, "parent": self.session("lead"),
-                            "member_id": member, "provider": pool, "grants": [],
+                            "member_id": member, "binding_kind": "paseo", "pool": pool, "grants": [],
                             "request_digest": digest("aa"), "launch_digest": digest("bb"),
                             "prompt_digest": digest("cc"), "replay_key": format!("rk-{member}"),
                             "operation_id": format!("op-spawn-{member}")});
@@ -817,7 +817,7 @@ mod tests {
                 .iter()
                 .map(|m| {
                     json!({"member_id": m, "driver_id": driver,
-                        "binding": {"kind": "paseo", "agent_id": m}})
+                        "binding": {"kind": "paseo", "handle": m}})
                 })
                 .collect();
             let p = json!({"operation_id": "op-back", "transition_id": id, "bindings": bindings});
@@ -922,7 +922,7 @@ mod tests {
                 }
                 if matches!(step, MoveDone | MoveByAnother) {
                     let p = json!({"swarm_id": SWARM, "member_id": "rob", "operation_id": "op-moved",
-                        "intent_id": i["intent_id"], "binding": {"kind": "paseo", "agent_id": "moved"}});
+                        "intent_id": i["intent_id"], "binding": {"kind": "paseo", "handle": "moved"}});
                     self.ext(who, "session.bind", &p);
                 }
             }
@@ -1322,7 +1322,7 @@ mod tests {
             if member == "alice" {
                 let p = json!({"swarm_id": SWARM, "member_id": member,
                     "operation_id": "op-moved", "intent_id": i["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "moved"}});
+                    "binding": {"kind": "paseo", "handle": "moved"}});
                 w.ext("driver", "session.bind", &p);
             }
         }
@@ -1342,7 +1342,7 @@ mod tests {
             w.script(n);
         }
         let p = json!({"swarm_id": SWARM, "parent": w.session("lead"), "member_id": "more",
-            "provider": "p1", "grants": [], "request_digest": digest("aa"),
+            "binding_kind": "paseo", "pool": "p1", "grants": [], "request_digest": digest("aa"),
             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
             "replay_key": "rk-more", "operation_id": "op-spawn-more"});
         let r = w.ext("driver", "member.spawn", &p);
@@ -1475,7 +1475,7 @@ mod tests {
             (
                 "member.spawn",
                 json!({"swarm_id": SWARM, "parent": s, "member_id": "new",
-                "provider": "p2", "grants": [], "request_digest": digest("aa"),
+                "binding_kind": "paseo", "pool": "p2", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": "rk-new", "operation_id": "op-act"}),
             ),
@@ -1565,7 +1565,7 @@ mod tests {
                     let i = w.work(by, true)[0].clone();
                     let p = json!({"swarm_id": SWARM, "member_id": member,
                         "operation_id": "op-moved", "intent_id": i["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": "moved"}});
+                        "binding": {"kind": "paseo", "handle": "moved"}});
                     w.ext(by, "session.bind", &p);
                 }
             }

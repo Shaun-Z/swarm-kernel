@@ -111,12 +111,12 @@ mod tests {
             "availability": {"carol": {"state": "unavailable", "retry_after_ms": 60_000,
                 "wait_end_ms": NOW + 60_000}},
             "lineage": [
-                {"member_id": "gone", "parent_member_id": "alice", "provider": "codex",
+                {"member_id": "gone", "parent_member_id": "alice", "pool": "codex",
                     "state": "terminated", "activated_epoch": 1},
-                {"member_id": "kid", "parent_member_id": "alice", "provider": "codex",
+                {"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                     "state": "admitted", "admitted_at_ms": old}],
             "proposals": [{"proposal_id": id("prop", BAD, 1), "parent_member_id": "alice",
-                "member_id": "asked", "provider": "codex", "request_digest": digest("aa"),
+                "member_id": "asked", "binding_kind": "paseo", "pool": "codex", "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": "rp", "reasons": ["disabled"], "expires_at_ms": NOW + 60_000}],
             "intents": [{"intent_id": id("int", BAD, 1), "kind": "reset", "member_id": "alice",
@@ -2116,7 +2116,7 @@ mod tests {
             "replay_key": "rk-reset", "operation_id": format!("reset-{swarm}")});
         let spawn = json!({"swarm_id": swarm, "parent": who("lead"), "member_id": "new",
             "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
-            "prompt_digest": digest("cc"), "replay_key": "rk-spawn", "provider": "codex",
+            "prompt_digest": digest("cc"), "replay_key": "rk-spawn", "binding_kind": "paseo", "pool": "codex",
             "operation_id": format!("spawn-{swarm}")});
         vec![
             call(h, "operator", "member.reset", &reset),
@@ -2709,7 +2709,7 @@ mod tests {
                 with(
                     &operation,
                     json!({"member_id": "alice", "intent_id": x.intent,
-                        "binding": {"kind": "paseo", "agent_id": "a"}}),
+                        "binding": {"kind": "paseo", "handle": "a"}}),
                 ),
             ),
             (
@@ -2727,7 +2727,7 @@ mod tests {
                     &operation,
                     json!({"parent": who, "member_id": "new", "grants": [],
                         "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                        "prompt_digest": digest("cc"), "replay_key": "rk", "provider": "codex"}),
+                        "prompt_digest": digest("cc"), "replay_key": "rk", "binding_kind": "paseo", "pool": "codex"}),
                 ),
             ),
             (
@@ -4380,7 +4380,7 @@ mod tests {
                     .extend(more.as_object().unwrap().clone());
                 p
             };
-            let binding = json!({"kind": "paseo", "agent_id": "elsewhere"});
+            let binding = json!({"kind": "paseo", "handle": "elsewhere"});
             let window = id("win", BAD, 1);
             let intent = id("int", BAD, 1);
             let mut out: Vec<Probe> = vec![
@@ -4433,7 +4433,7 @@ mod tests {
                     "member.spawn",
                     with(json!({"parent": who("lead"), "member_id": "new",
                 "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": "f-spawn", "provider": "codex",
+                "prompt_digest": digest("cc"), "replay_key": "f-spawn", "binding_kind": "paseo", "pool": "codex",
                 "operation_id": "f-spawn"})),
                 ),
                 (
@@ -6991,7 +6991,7 @@ mod tests {
                 &h,
                 "proposals_pending",
                 &format!(
-                    "UPDATE proposals SET provider = iif(swarm_id = '{BAD}', 'claude', provider),
+                    "UPDATE proposals SET pool = iif(swarm_id = '{BAD}', 'claude', pool),
                          state = iif(swarm_id = '{BAD}', 'pending', 'rejected'),
                          decided_at = iif(swarm_id = '{BAD}', NULL, 1)"
                 ),
@@ -7070,7 +7070,7 @@ mod tests {
                 "",
                 &format!("grants = CAST({all} AS BLOB)"),
                 "grants = x'7b'",
-                "provider = 'claude'",
+                "pool = 'claude'",
                 "member_id = 'other'",
                 "parent_member_id = 'bob'",
                 "depth = depth + 1",
@@ -7109,7 +7109,7 @@ mod tests {
                 let h = harness_of(&f);
                 change(
                     &h,
-                    "UPDATE proposals SET state = 'rejected', decided_at = 1, provider = 'claude'",
+                    "UPDATE proposals SET state = 'rejected', decided_at = 1, pool = 'claude'",
                 );
                 let h = h.restart().unwrap();
                 assert!(served(&h, BAD) && served(&h, GOOD));
@@ -7124,7 +7124,7 @@ mod tests {
             let p = reviewed(&h);
             change(
                 &h,
-                &format!("UPDATE proposals SET provider = 'claude' WHERE swarm_id = '{BAD}'"),
+                &format!("UPDATE proposals SET pool = 'claude' WHERE swarm_id = '{BAD}'"),
             );
             let dir = h.service.store().dir().unwrap().to_owned();
             let faults = Arc::new(Failpoints::new());
@@ -8379,7 +8379,7 @@ mod tests {
             assert_eq!(restarted(approved()), (true, true));
             for set in [
                 "parent_member_id = 'lead'",
-                "provider = 'claude'",
+                "pool = 'claude'",
                 "grants = CAST('[{\"capability\":\"swarm.spawn\"}]' AS BLOB)",
                 "grants = CAST('null' AS BLOB)",
             ] {
@@ -8423,7 +8423,7 @@ mod tests {
             let p = json!({"swarm_id": BAD,
                 "parent": {"session_id": session(BAD, "lead"), "epoch": 1}, "member_id": "auto",
                 "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": "rk-auto", "provider": "codex",
+                "prompt_digest": digest("cc"), "replay_key": "rk-auto", "binding_kind": "paseo", "pool": "codex",
                 "operation_id": "spawn"});
             ok(&call(&mut h, "driver", "member.spawn", &p));
             assert_eq!(bind_all(&mut h, "first"), ["alice", "asked", "auto"]);
@@ -8574,7 +8574,7 @@ mod tests {
                         "parent": {"session_id": session(BAD, "lead"), "epoch": 1},
                         "member_id": member, "grants": [], "request_digest": digest("aa"),
                         "launch_digest": digest(&format!("b{n}")), "prompt_digest": digest("cc"),
-                        "replay_key": format!("rk-{member}"), "provider": "claude",
+                        "replay_key": format!("rk-{member}"), "binding_kind": "paseo", "pool": "claude",
                         "operation_id": format!("ask-{member}")});
                     ok(&call(&mut h, "driver", "member.spawn", &p));
                     let pending = h.service.store().pending_proposals(&BAD.parse().unwrap());
@@ -8699,7 +8699,7 @@ mod tests {
                 for member in ["asked", "auto"] {
                     for set in [
                         "parent_member_id = 'bob'",
-                        "provider = 'claude'",
+                        "pool = 'claude'",
                         "depth = depth - 1",
                         "grants = CAST('[{\"capability\":\"swarm.spawn\"}]' AS BLOB)",
                         "admitted_at = admitted_at + 1",
@@ -8886,7 +8886,7 @@ mod tests {
                             let revision = one(&h, revision, &[&BAD]).unwrap()["epoch"].clone();
                             let p = json!({"swarm_id": BAD, "expected_revision": revision,
                                 "digest": policy_digest, "policy": policy, "operation_id": op,
-                                "plan": [{"action": "reset", "member_id": member,
+                                "plan": [{"action": "reset", "binding_kind": "paseo", "member_id": member,
                                     "replay_key": op, "expected_session": current,
                                     "launch_digest": launch(below(200)),
                                     "prompt_digest": launch(below(200))}]});
@@ -8908,7 +8908,7 @@ mod tests {
                                 "request_digest": digest("aa"), "replay_key": op,
                                 "launch_digest": launch(below(200)),
                                 "prompt_digest": launch(below(200)),
-                                "provider": provider, "operation_id": op});
+                                "binding_kind": "paseo", "pool": provider, "operation_id": op});
                             let r = call(&mut h, "driver", "member.spawn", &p);
                             let good = r.code().is_none();
                             let open = h.service.store().pending_proposals(&BAD.parse().unwrap());
@@ -9049,7 +9049,7 @@ mod tests {
             let p = json!({"swarm_id": BAD, "operation_id": operation, "parent": parent,
                 "member_id": name, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": operation, "provider": "codex"});
+                "replay_key": operation, "binding_kind": "paseo", "pool": "codex"});
             spawned_as_by_an_older_kernel(h, &d, &p);
         }
 
@@ -9076,7 +9076,7 @@ mod tests {
             let d = caller(h, "driver");
             let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{name}-{agent}"),
                 "member_id": name, "intent_id": create["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": agent}});
+                "binding": {"kind": "paseo", "handle": agent}});
             done(h, &d, "session.bind", &p)["session"].clone()
         }
 
@@ -9235,7 +9235,7 @@ mod tests {
             policy(&mut h, "with-y", Some(y), "");
             let resulting = stored(&mut h);
             let y = json!([{"member_id": "y", "driver_id": DRV,
-                "binding": {"kind": "paseo", "agent_id": "agent-1"}}]);
+                "binding": {"kind": "paseo", "handle": "agent-1"}}]);
             take_over(&mut h, &resulting, &json!([]), &y);
             spawn(&mut h, "second", "x", &who(5, 1));
             h
@@ -9501,7 +9501,7 @@ mod tests {
         /// holder never bound, works with an agent of its own, or did so before.
         pub(super) fn left_over(n: usize) -> (&'static str, H) {
             let own = json!([{"member_id": "x", "driver_id": DRV,
-                "binding": {"kind": "paseo", "agent_id": "agent-2"}}]);
+                "binding": {"kind": "paseo", "handle": "agent-2"}}]);
             let (name, mut h) = match n {
                 0 | 3 | 6 => ("x", agent_of_another()),
                 1 => ("x", imported()),
@@ -9885,7 +9885,7 @@ mod tests {
                             ok(&tell(&mut h, "driver", "driver.attach", &p));
                             let m = json!({"member_id": name, "role_id": "worker",
                                 "pool": "codex"});
-                            let plan = json!([{"action": "create", "member_id": name,
+                            let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": name,
                                 "replay_key": "back", "launch_digest": digest("bb"),
                                 "prompt_digest": digest("cc")}]);
                             policy_with(&mut h, "back", Some(m), "", &plan);
@@ -10068,7 +10068,7 @@ mod tests {
                 let p = json!({"swarm_id": BAD, "operation_id": name, "parent": who(1, 1),
                     "member_id": name, "grants": [{"capability": "swarm.spawn"}],
                     "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                    "prompt_digest": digest("cc"), "replay_key": name, "provider": "codex"});
+                    "prompt_digest": digest("cc"), "replay_key": name, "binding_kind": "paseo", "pool": "codex"});
                 assert_eq!(
                     ok(&tell(&mut h, "driver", "member.spawn", &p))["outcome"],
                     "admitted"
@@ -10085,7 +10085,7 @@ mod tests {
                 let all = r["intents"].as_array().unwrap();
                 let create = all.iter().find(|i| i["member_id"] == name).unwrap();
                 let p = json!({"swarm_id": BAD, "operation_id": "bind", "member_id": name,
-                    "intent_id": create["intent_id"], "binding": {"kind": "paseo", "agent_id": "g"}});
+                    "intent_id": create["intent_id"], "binding": {"kind": "paseo", "handle": "g"}});
                 ok(&tell(&mut h, "driver", "session.bind", &p));
                 let p = json!({"swarm_id": BAD, "operation_id": "end", "scope": "remove",
                     "target_member_id": name});
@@ -10460,7 +10460,7 @@ mod tests {
                     let p = json!({"swarm_id": BAD, "operation_id": "s", "parent": who(1, 1),
                         "member_id": asked, "grants": [], "request_digest": digest("aa"),
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                        "replay_key": "s", "provider": "codex"});
+                        "replay_key": "s", "binding_kind": "paseo", "pool": "codex"});
                     tell(&mut h, "driver", "member.spawn", &p)
                 };
                 let text = String::from_utf8_lossy(&r.raw).into_owned();
@@ -10670,7 +10670,7 @@ mod tests {
                 "grants": [{"capability": "team.message", "scope": ["lead"]},
                     {"capability": "swarm.spawn"}],
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": format!("sp-{name}"), "provider": "codex"});
+                "replay_key": format!("sp-{name}"), "binding_kind": "paseo", "pool": "codex"});
             assert_eq!(done(h, &d, "member.spawn", &p)["outcome"], "admitted");
         }
 
@@ -10694,7 +10694,7 @@ mod tests {
             let create = all.iter().find(of).unwrap();
             let p = json!({"swarm_id": BAD, "operation_id": operation, "member_id": name,
                 "intent_id": create["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}});
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")}});
             done(h, &d, "session.bind", &p)["session"].clone()
         }
 
@@ -11490,7 +11490,7 @@ mod tests {
                 let reset = all.iter().find(|i| i["kind"] == "reset").unwrap();
                 let p = json!({"swarm_id": BAD, "operation_id": "bind-2", "member_id": who_has,
                     "intent_id": reset["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "agent-2"}});
+                    "binding": {"kind": "paseo", "handle": "agent-2"}});
                 done(&mut h, &d, "session.bind", &p);
             }
             if past == "reopened" {
@@ -11682,7 +11682,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 done(h, &d, "driver.intent_report", &p);
             }
             let new = json!({"member_id": member, "role_id": "boss", "pool": "codex"});
-            let plan = json!([{"action": "create", "member_id": member, "replay_key": "named",
+            let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": member, "replay_key": "named",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
             let r = commit(h, "named", "", Some(new), &plan);
             assert!(r.contains("\"result\""), "{case}: {r}");
@@ -11853,7 +11853,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     powerless(&mut h, "dora", &who(5, 1), false, &case);
                     continue;
                 };
-                let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "back",
+                let plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "dora", "replay_key": "back",
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
                 let r = commit(&mut h, "back", "dora", Some(dora.clone()), &plan);
                 assert!(r.contains("\"result\""), "{case}: {r}");
@@ -12122,7 +12122,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             self.open();
                             let sql = format!(
                                 "UPDATE sessions SET driver = '{DRV}', binding = CAST(
-                                     '{{\"kind\":\"paseo\",\"agent_id\":\"agent-{}\"}}' AS BLOB)
+                                     '{{\"kind\":\"paseo\",\"handle\":\"agent-{}\"}}' AS BLOB)
                                  WHERE swarm_id = '{BAD}' AND member = '{}' AND ended_at IS NULL
                                      AND replaced_at IS NULL",
                                 self.n, self.who
@@ -12163,7 +12163,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             let agent = format!("agent-{}", self.n);
                             let bound = |m: &str, a: &str| {
                                 json!({"member_id": m, "driver_id": DRV,
-                                    "binding": {"kind": "paseo", "agent_id": a}})
+                                    "binding": {"kind": "paseo", "handle": a}})
                             };
                             // `dora` and `lead` take part in every history.
                             let bindings = json!([
@@ -12193,7 +12193,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
 
                 fn create(&mut self) -> Value {
-                    json!([{"action": "create", "member_id": self.who, "replay_key": self.op("rk"),
+                    json!([{"action": "create", "binding_kind": "paseo", "member_id": self.who, "replay_key": self.op("rk"),
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc")}])
                 }
 
@@ -12215,7 +12215,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         "grants": [{"capability": "team.message", "scope": ["lead"]},
                             {"capability": "swarm.spawn"}],
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                        "replay_key": operation, "provider": "codex"});
+                        "replay_key": operation, "binding_kind": "paseo", "pool": "codex"});
                     spawned_as_by_an_older_kernel(&mut self.h, &d, &p);
                 }
 
@@ -12236,7 +12236,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let (op, key) = (self.op("reset"), self.op("rk"));
                     let of = self.session();
                     if self.configured {
-                        let plan = json!([{"action": "reset", "member_id": self.who,
+                        let plan = json!([{"action": "reset", "binding_kind": "paseo", "member_id": self.who,
                             "expected_session": of, "replay_key": key,
                             "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
                         fine(&commit(&mut self.h, &op, "", None, &plan));
@@ -12251,7 +12251,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let reset = all.iter().find(|i| i["kind"] == "reset").unwrap();
                     let p = json!({"swarm_id": BAD, "operation_id": self.op("bind"),
                         "member_id": self.who, "intent_id": reset["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": "agent-reset"}});
+                        "binding": {"kind": "paseo", "handle": "agent-reset"}});
                     let d = caller(&self.h, "driver");
                     done(&mut self.h, &d, "session.bind", &p);
                 }
@@ -12841,7 +12841,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                                 if let Some(create) = all.iter().find(of) {
                                     let p = json!({"swarm_id": BAD, "operation_id": w.op("bind"),
                                     "member_id": w.who, "intent_id": create["intent_id"],
-                                    "binding": {"kind": "paseo", "agent_id": "agent-new"}});
+                                    "binding": {"kind": "paseo", "handle": "agent-new"}});
                                     let d = caller(&w.h, "driver");
                                     answer(&mut w.h, &d, "session.bind", &p);
                                 }
@@ -12987,9 +12987,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 members.push(member("eve", "worker"));
             }
             f["lineage"] = json!([
-                {"member_id": "gone", "parent_member_id": "lead", "provider": "codex",
+                {"member_id": "gone", "parent_member_id": "lead", "pool": "codex",
                     "state": "terminated", "activated_epoch": 1},
-                {"member_id": "gen", "parent_member_id": "lead", "provider": "codex",
+                {"member_id": "gen", "parent_member_id": "lead", "pool": "codex",
                     "state": "active", "activated_epoch": 1}]);
             f["proposals"][0]["parent_member_id"] = json!("lead");
             let h = harness_of(&f);
@@ -13155,7 +13155,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             json!({"swarm_id": BAD, "operation_id": format!("op-{new}"), "parent": parent,
                 "member_id": new, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": format!("rk-{new}"), "provider": provider})
+                "replay_key": format!("rk-{new}"), "binding_kind": "paseo", "pool": provider})
         }
 
         /// What the Swarm did before. The kernel itself writes all of it, so whatever the
@@ -13246,7 +13246,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 } else if let Some(name @ ("made" | "agreed")) = i["member_id"].as_str() {
                     let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{name}"),
                         "member_id": name, "intent_id": i["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}});
+                        "binding": {"kind": "paseo", "handle": format!("agent-{name}")}});
                     done(h, &d, "session.bind", &p);
                 }
             }
@@ -13847,7 +13847,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         "parent": {"session_id": id("sess", BAD, n), "epoch": epoch},
                         "member_id": new, "grants": [], "request_digest": digest("aa"),
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                        "replay_key": format!("rk-{new}"), "provider": provider});
+                        "replay_key": format!("rk-{new}"), "binding_kind": "paseo", "pool": provider});
                     self.ask(h, &d, "member.spawn", &p)
                         .is_some_and(|r| r["outcome"] == "admitted")
                 };
@@ -13884,7 +13884,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         let m = &r["member"];
                         self.add(format!(
                             "approved: {} under {} of {} with {}",
-                            m["member_id"], m["parent_member_id"], m["provider"], m["grants"]
+                            m["member_id"], m["parent_member_id"], m["pool"], m["grants"]
                         ));
                     }
                 }
@@ -15347,7 +15347,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             format!("UPDATE deliveries SET recipient = 'bob' {SENT}"),
                             false,
                         ),
-                        (first("proposals", "provider = 'claude'"), true),
+                        (first("proposals", "pool = 'claude'"), true),
                     ],
                 ),
                 1 => (
@@ -15682,13 +15682,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let p = json!({"swarm_id": BAD, "operation_id": "op-x", "parent": who(1, 1),
                 "member_id": "x", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "rk-x", "provider": "codex"});
+                "replay_key": "rk-x", "binding_kind": "paseo", "pool": "codex"});
             let r = done(&mut h, &d, "member.spawn", &p);
             assert_eq!(r["outcome"], "admitted", "{r}");
             let r = done(&mut h, &d, "driver.intents", &json!({"swarm_id": BAD}));
             for i in r["intents"].as_array().unwrap() {
                 let p = json!({"swarm_id": BAD, "operation_id": "bind-x", "member_id": "x",
-                    "intent_id": i["intent_id"], "binding": {"kind": "paseo", "agent_id": "x"}});
+                    "intent_id": i["intent_id"], "binding": {"kind": "paseo", "handle": "x"}});
                 done(&mut h, &d, "session.bind", &p);
             }
             // The clock goes back only over a restart.
@@ -15937,7 +15937,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     "parent": parent, "member_id": name, "grants": [],
                     "request_digest": digest("aa"), "launch_digest": digest("bb"),
                     "prompt_digest": digest("cc"), "replay_key": format!("rk-{operation}"),
-                    "provider": "codex"});
+                    "binding_kind": "paseo", "pool": "codex"});
                 spawned_as_by_an_older_kernel(h, &d, &p);
             }
 
@@ -15960,7 +15960,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let i = open.iter().find(|i| i["member_id"] == name).unwrap();
                 let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{agent}"),
                     "member_id": name, "intent_id": i["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": agent}});
+                    "binding": {"kind": "paseo", "handle": agent}});
                 done(h, &d, "session.bind", &p);
             }
 
@@ -16034,7 +16034,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 );
                 let bound = |m: &str, agent: &str| {
                     json!({"member_id": m, "driver_id": DRV,
-                    "binding": {"kind": "paseo", "agent_id": agent}})
+                    "binding": {"kind": "paseo", "handle": agent}})
                 };
                 let mut bindings = vec![bound("pat", "agent-pat"), bound("par", "agent-par")];
                 if past == Past::Given {
@@ -17127,7 +17127,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let grants = r#"[{"capability":"team.message","scope":"*"}]"#;
             for set in [
                 format!("grants = CAST('{grants}' AS BLOB)"),
-                "provider = 'claude'".into(),
+                "pool = 'claude'".into(),
                 "parent_member_id = 'alice'".into(),
                 "member_id = 'other'".into(),
                 "depth = 0".into(),
@@ -17518,11 +17518,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "intents.member_id",
             "intents.replay_key",
             "lineage.parent_member_id",
-            "lineage.provider",
+            "lineage.pool",
             "paseo_intents.project_ref",
             "proposals.member_id",
             "proposals.parent_member_id",
-            "proposals.provider",
+            "proposals.pool",
             "proposals.replay_key",
             "paseo_shadow_aggregates.code",
             "paseo_shadow_captures.run_id",
@@ -17996,7 +17996,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         json!({"parent": who(1, 1), "member_id": "fresh", "grants": [],
                         "request_digest": digest("aa"), "launch_digest": digest("bb"),
                         "prompt_digest": digest("cc"), "replay_key": "rk-fresh",
-                        "provider": "codex"}),
+                        "binding_kind": "paseo", "pool": "codex"}),
                     ),
                 ),
                 "paseo.swarm.mode.begin" => (
@@ -18220,7 +18220,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let p = json!({"swarm_id": BAD, "operation_id": "op", "parent": who(1, 1),
                 "member_id": "gen", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "rk-gen", "provider": "codex"});
+                "replay_key": "rk-gen", "binding_kind": "paseo", "pool": "codex"});
             let r = call(&mut h, "driver", "member.spawn", &p);
             assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
             assert_eq!(live(&h), before);
@@ -18387,7 +18387,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let spawn = json!({"swarm_id": BAD, "operation_id": "later-spawn", "parent": who(1, 1),
                 "member_id": "later", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "rk-later", "provider": "codex"});
+                "replay_key": "rk-later", "binding_kind": "paseo", "pool": "codex"});
             say("spawn", &call(&mut h, "driver", "member.spawn", &spawn));
             for minutes in [31, 32] {
                 let get = json!({"swarm_id": BAD});
@@ -18906,7 +18906,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let now = code(call(h, "operator", "policy.get", &json!({"swarm_id": BAD})))?;
             let p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
                 "digest": digest("dd"), "policy": now["policy"], "operation_id": format!("p{n}"),
-                "plan": [{"action": "create", "member_id": "alice", "launch_digest": digest("bb"),
+                "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "alice", "launch_digest": digest("bb"),
                     "prompt_digest": digest("cc"), "replay_key": format!("rk-{n}")}]});
             approve(h, "policy.commit", &p, n.saturating_add(500));
             code(call(h, "operator", "policy.commit", &p))?;
@@ -19163,7 +19163,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     run(format!(
                         "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
                          SELECT '{new}', swarm_id, member, epoch + 1, driver, 'open', 0,
-                             CAST(json_set(CAST(binding AS TEXT), '$.agent_id', 'later') AS BLOB)
+                             CAST(json_set(CAST(binding AS TEXT), '$.handle', 'later') AS BLOB)
                          FROM sessions WHERE rowid = {row}"
                     ));
                     if lost {
@@ -19267,7 +19267,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         use std::collections::{BTreeMap, BTreeSet};
 
         fn binding(name: &str) -> Value {
-            json!({"kind": "paseo", "agent_id": format!("agent-{name}")})
+            json!({"kind": "paseo", "handle": format!("agent-{name}")})
         }
 
         fn intents(h: &mut H) -> Vec<Value> {
@@ -19284,7 +19284,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut p = json!({"swarm_id": BAD, "operation_id": operation, "parent": parent,
                 "member_id": name, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": operation, "provider": "codex"});
+                "replay_key": operation, "binding_kind": "paseo", "pool": "codex"});
             p.as_object_mut()
                 .unwrap()
                 .extend(more.as_object().unwrap().clone());
@@ -19299,7 +19299,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             // The fixture gives everybody the native session of `lead`.
             raw(&h)
                 .execute_batch(&format!(
-                    "UPDATE sessions SET binding = CAST('{{\"kind\":\"paseo\",\"agent_id\":\"agent-'
+                    "UPDATE sessions SET binding = CAST('{{\"kind\":\"paseo\",\"handle\":\"agent-'
                          || member || '\"}}' AS BLOB) WHERE swarm_id = '{BAD}'"
                 ))
                 .unwrap();
@@ -19316,7 +19316,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             policy["concurrency"] = json!({"pools": {"codex": 90}, "expiry_minutes": 30});
             let p = json!({"swarm_id": BAD, "expected_revision": 1, "digest": digest("dd"),
                 "policy": policy, "operation_id": "wide",
-                "plan": [{"action": "reset", "member_id": "dora", "expected_session": who(5, 1),
+                "plan": [{"action": "reset", "binding_kind": "paseo", "member_id": "dora", "expected_session": who(5, 1),
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                     "replay_key": "r-dora"}]});
             approve(&mut h, "policy.commit", &p, 1);
@@ -19332,13 +19332,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             spawn(&mut h, "s-runs", "runs", &top, &json!({}));
             assert!(intents(&mut h).iter().any(|i| i["member_id"] == "runs"));
             spawn(&mut h, "s-waits", "waits", &top, &json!({}));
-            spawn(
-                &mut h,
-                "s-asked",
-                "new",
-                &top,
-                &json!({"provider": "claude"}),
-            );
+            spawn(&mut h, "s-asked", "new", &top, &json!({"pool": "claude"}));
             // The first session of `alice` and of the generated `again` has ended, and another
             // one is open: then an older one tells something about the epochs (D6 of #832).
             spawn(
@@ -19359,7 +19353,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     "operation_id": format!("exit-{name}")});
                 ok(&call(&mut h, "driver", "session.end", &p));
             }
-            let create = json!([{"action": "create", "member_id": "alice",
+            let create = json!([{"action": "create", "binding_kind": "paseo", "member_id": "alice",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": "r-alice"}]);
             commit(&mut h, "alice-2", "", None, &create).unwrap();
@@ -19561,7 +19555,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             raw(h).execute(sql, [BAD]).unwrap();
             let mut words = what.split(' ');
             let (how, name) = (words.next().unwrap(), words.next().unwrap());
-            let create = json!([{"action": "create", "member_id": name, "launch_digest": digest("bb"),
+            let create = json!([{"action": "create", "binding_kind": "paseo", "member_id": name, "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": "then"}]);
             let done = match how {
                 // A live child keeps its session or its `create`.
@@ -19589,7 +19583,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             "member_id": name, "request_digest": digest("aa"),
                             "grants": [{"capability": "team.message", "scope": "*"}],
                             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                            "replay_key": "then", "provider": "codex"});
+                            "replay_key": "then", "binding_kind": "paseo", "pool": "codex"});
                         last = answered(&call(h, "driver", "member.spawn", &p));
                         let taken = |e: &String| e.contains("\"member_exists\"");
                         if last.is_ok() || last.as_ref().is_err_and(taken) {
@@ -19818,7 +19812,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let now = ok(&now);
                 let p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
                     "digest": digest("dd"), "policy": now["policy"], "operation_id": "back",
-                    "plan": [{"action": "create", "member_id": "bob", "launch_digest": digest("bb"),
+                    "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "bob", "launch_digest": digest("bb"),
                         "prompt_digest": digest("cc"), "replay_key": "back"}]});
                 approve(h, "policy.commit", &p, 800);
                 call(h, "operator", "policy.commit", &p);
@@ -19826,7 +19820,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let p = json!({"swarm_id": BAD, "operation_id": "back-top", "parent": who(1, 1),
                 "member_id": "top", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "back-top", "provider": "codex"});
+                "replay_key": "back-top", "binding_kind": "paseo", "pool": "codex"});
             call(h, "driver", "member.spawn", &p);
             for i in work(h, &mut out, "second") {
                 let name = i["member_id"].as_str().unwrap_or("-").to_owned();

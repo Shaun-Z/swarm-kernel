@@ -82,7 +82,7 @@ mod tests {
             "intents": [{"intent_id": INTENT, "kind": "create", "member_id": "erin",
                 "origin": "apply", "replay_key": "rk", "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc")}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "first_epoch": 1, "admitted_at_ms": NOW,
                 "grants": [{"capability": "team.message", "scope": "*"}]}]
         }))
@@ -695,7 +695,7 @@ mod tests {
                 "session.bind",
                 points::LIFECYCLE,
                 json!({"swarm_id": SWARM, "member_id": "erin", "intent_id": INTENT,
-                    "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "bind"}),
+                    "binding": {"kind": "paseo", "handle": "new"}, "operation_id": "bind"}),
             ),
             (
                 "session.end",

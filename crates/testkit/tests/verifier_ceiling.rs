@@ -46,7 +46,7 @@ mod tests {
     /// to nobody.
     fn world<S: FixtureStore>(contact: &str, grants: Value) -> Harness<S> {
         let born = |member: &str, parent: &str, depth: u64, grants: Value| {
-            json!({"member_id": member, "parent_member_id": parent, "provider": "codex",
+            json!({"member_id": member, "parent_member_id": parent, "pool": "codex",
                 "depth": depth, "state": "active", "activated_epoch": 1, "grants": grants})
         };
         let to_alice = message(&json!(["alice"]));
@@ -199,7 +199,7 @@ mod tests {
             let d = |c: &str| format!("sha256:{}", c.repeat(64));
             let spawn = json!({"swarm_id": SWARM,
                 "parent": {"session_id": session("kid"), "epoch": 1}, "member_id": "new",
-                "provider": "codex", "grants": message(&json!([scope])),
+                "binding_kind": "paseo", "pool": "codex", "grants": message(&json!([scope])),
                 "request_digest": d("a"), "launch_digest": d("b"), "prompt_digest": d("c"),
                 "replay_key": "rk", "operation_id": "spawn"});
             let v = json_of(&call(&mut h, "driver", "member.spawn", &spawn));

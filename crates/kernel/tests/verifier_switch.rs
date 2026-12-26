@@ -89,7 +89,7 @@ mod tests {
             };
             let session = |id: &str, name: &str| {
                 json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
+                    "binding": {"kind": "paseo", "handle": format!("agent-{name}")}})
             };
             let h = authority_harness(&json!({
             "clock": {"now_utc_ms": NOW}, "policy": policy,
@@ -265,7 +265,7 @@ mod tests {
         fn spawn(&mut self, parent: &str, name: &str, pool: &str) {
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "parent": self.session(parent), "member_id": name,
-                "provider": pool, "grants": [], "request_digest": digest("aa"),
+                "binding_kind": "paseo", "pool": pool, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("ee"), "prompt_digest": digest("cc"),
                 "replay_key": op, "operation_id": op});
             self.done("driver", "member.spawn", &p);
@@ -277,7 +277,7 @@ mod tests {
             let i = all.iter().find(|i| i["member_id"] == name).unwrap();
             let p = json!({"swarm_id": SWARM, "operation_id": self.op(), "member_id": name,
                 "intent_id": i["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}});
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")}});
             self.done("driver", "session.bind", &p);
         }
 
@@ -367,7 +367,7 @@ mod tests {
                 .iter()
                 .map(|(m, d)| {
                     json!({"member_id": m, "driver_id": d,
-                        "binding": {"kind": "paseo", "agent_id": format!("again-{m}")}})
+                        "binding": {"kind": "paseo", "handle": format!("again-{m}")}})
                 })
                 .collect();
             let p = json!({"operation_id": self.op(), "transition_id": begun["transition_id"],
@@ -472,7 +472,7 @@ mod tests {
             }),
             ("driver", "session.bind", |w| {
                 json!({"swarm_id": SWARM, "member_id": "bob", "operation_id": w.op(),
-                    "binding": {"kind": "paseo", "agent_id": "bob-1"}})
+                    "binding": {"kind": "paseo", "handle": "bob-1"}})
             }),
             ("driver", "message.send", |w| {
                 json!({"swarm_id": SWARM, "from": w.session("lead"), "to": "bob", "thread_id": "t",
@@ -522,7 +522,7 @@ mod tests {
             ("driver", "member.spawn", |w| {
                 let op = w.op();
                 json!({"swarm_id": SWARM, "parent": w.session("lead"), "member_id": "new",
-                    "provider": "fast", "grants": [], "request_digest": digest("aa"),
+                    "binding_kind": "paseo", "pool": "fast", "grants": [], "request_digest": digest("aa"),
                     "launch_digest": digest("ee"), "prompt_digest": digest("cc"),
                     "replay_key": op, "operation_id": op})
             }),
@@ -946,7 +946,7 @@ mod tests {
                     continue;
                 }
                 let sql = format!(
-                    "SELECT parent_member_id || ' ' || depth || ' ' || provider || ' ' || generation
+                    "SELECT parent_member_id || ' ' || depth || ' ' || pool || ' ' || generation
                      FROM lineage WHERE member_id = '{name}' AND state <> 'terminated'"
                 );
                 let next = before.get(name).map_or(1, |g| g + 1);
@@ -1256,7 +1256,7 @@ mod tests {
                     let mut p = json!({"transition_id": t, "operation_id": self.op()});
                     if self.rows("SELECT authority FROM swarm_authority")[0] == "native" {
                         p["bindings"] = json!([{"member_id": "lead", "driver_id": DRV,
-                            "binding": {"kind": "paseo", "agent_id": "again-lead"}}]);
+                            "binding": {"kind": "paseo", "handle": "again-lead"}}]);
                     }
                     ("paseo.swarm.mode.commit", p)
                 }
@@ -1630,7 +1630,7 @@ mod tests {
             ),
             (
                 "member.spawn",
-                json!({"parent": pin, "member_id": "new", "provider": "fast",
+                json!({"parent": pin, "member_id": "new", "binding_kind": "paseo", "pool": "fast",
                 "grants": [], "request_digest": digest("aa"), "launch_digest": digest("ee"),
                 "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op}),
             ),
@@ -1853,7 +1853,7 @@ mod tests {
             let mut p = w.host_commit(&base());
             p["plan"] = json!([{"action": "create", "member_id": "bob", "binding_kind": "paseo",
                 "launch_digest": digest("ee"), "prompt_digest": digest("cc"), "replay_key": w.op()}]);
-            p["publication"] = json!({"binding_kind": "paseo", "publication_digest": digest("ab"),
+            p["publication"] = json!({ "binding_kind": "paseo", "publication_digest": digest("ab"),
                 "replay_key": w.op()});
             w.asked("policy.commit", &p);
             let mut p = w.host_commit(&base());
@@ -1870,7 +1870,7 @@ mod tests {
             if how == "done" && ["create", "reset", "rebind"].contains(&kind) {
                 let p = json!({"swarm_id": SWARM, "operation_id": self.op(),
                     "member_id": i["member_id"], "intent_id": i["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": format!("new-{}", i["member_id"].as_str().unwrap())}});
+                    "binding": {"kind": "paseo", "handle": format!("new-{}", i["member_id"].as_str().unwrap())}});
                 return self.call("driver", "session.bind", &p);
             }
             if how.starts_with("evidence") {

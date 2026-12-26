@@ -122,7 +122,7 @@ mod tests {
         fn on(authority: &Value) -> Self {
             let session = |id: &str, name: &str| {
                 json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
+                    "binding": {"kind": "paseo", "handle": format!("agent-{name}")}})
             };
             let mut h = authority_harness::<SqliteStore>(&json!({
                 "clock": {"now_utc_ms": NOW},
@@ -303,7 +303,7 @@ mod tests {
         fn spawn_from(&mut self, parent: &str, name: &str, provider: &str) -> Value {
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "parent": self.session(parent).unwrap(),
-                "member_id": name, "provider": provider,
+                "member_id": name, "binding_kind": "paseo", "pool": provider,
                 "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("ee"),
@@ -327,7 +327,7 @@ mod tests {
             let (intent, _) = self.lease("create", name);
             let p = json!({"swarm_id": SWARM, "operation_id": self.op(), "member_id": name,
                 "intent_id": intent,
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}});
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")}});
             self.done("driver", "session.bind", &p);
         }
 
@@ -906,7 +906,7 @@ mod tests {
                     break;
                 }
                 let p = json!({"swarm_id": SWARM, "parent": w.session("alice").unwrap(),
-                    "member_id": name, "provider": "codex", "grants": [],
+                    "member_id": name, "binding_kind": "paseo", "pool": "codex", "grants": [],
                     "request_digest": digest("aa"), "launch_digest": digest("ee"),
                     "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op});
                 let e = w.call("driver", "member.spawn", &p).unwrap_err();
@@ -1088,7 +1088,7 @@ mod tests {
                     let p = w.commit_with(&ALL, &[]);
                     w.gated("policy.commit", &p).unwrap();
                     let p = json!({"swarm_id": SWARM, "parent": w.session("lead").unwrap(),
-                        "member_id": "kid", "provider": "codex",
+                        "member_id": "kid", "binding_kind": "paseo", "pool": "codex",
                         "grants": [{"capability": "files.read", "scope": [text]}],
                         "request_digest": digest("aa"), "launch_digest": digest("ee"),
                         "prompt_digest": digest("cc"), "replay_key": op, "operation_id": op});
@@ -1464,7 +1464,9 @@ mod tests {
                 e["action"] = json!("create");
                 e["launch_digest"] = json!(digest("ab"));
                 e["prompt_digest"] = json!(digest("cd"));
-                e.as_object_mut().unwrap().remove("expected_session");
+                let e = e.as_object_mut().unwrap();
+                e.entry("binding_kind").or_insert(json!("paseo"));
+                e.remove("expected_session");
             }
         };
         for (method, both, places) in [
@@ -2002,7 +2004,7 @@ mod tests {
         let mut w = World::new();
         w.columns = Some(500);
         let p = json!({"swarm_id": SWARM, "parent": w.session("alice").unwrap(),
-            "member_id": "asked", "provider": "elsewhere",
+            "member_id": "asked", "binding_kind": "paseo", "pool": "elsewhere",
             "grants": [{"capability": "files.read", "scope": ["src/one", "src/two"]},
                 {"capability": "team.message", "scope": ["bob"]}],
             "request_digest": digest("a1"), "launch_digest": digest("a2"),
@@ -2172,7 +2174,7 @@ mod tests {
     fn vc_a_member_that_comes_back_with_a_session_is_shown_with_it() {
         let session = |id: &str, name: &str| {
             json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
-                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
+                "binding": {"kind": "paseo", "handle": format!("agent-{name}")}})
         };
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},

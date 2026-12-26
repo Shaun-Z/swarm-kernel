@@ -48,7 +48,7 @@ mod tests {
             {"capability": "swarm.spawn"}, {"capability": "swarm.terminate"}]);
         let session = |id: &str, member: &str, driver: &str| json!({"session_id": id, "member_id": member, "driver_id": driver, "epoch": 1});
         let child = |id: &str, parent: &str, depth: u8| {
-            json!({"member_id": id, "parent_member_id": parent, "provider": "codex",
+            json!({"member_id": id, "parent_member_id": parent, "pool": "codex",
                 "depth": depth, "state": "active", "activated_epoch": 1, "grants": all})
         };
         authority_harness::<SqliteStore>(&json!({
@@ -71,9 +71,9 @@ mod tests {
                 session(GRANDKID, "grandkid", DRV_A), session(LAST, "last", DRV_A),
                 session(SIBLING, "sibling", DRV_SIB), session(BOB, "bob", DRV_A)],
             "proposals": [{"proposal_id": PROP, "parent_member_id": "grandkid",
-                "member_id": "p1", "provider": "claude", "grants": [], "depth": 3,
+                "member_id": "p1", "binding_kind": "paseo", "pool": "claude", "grants": [], "depth": 3,
                 "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                "replay_key": "rk-p1", "reasons": ["provider"], "state": "pending",
+                "replay_key": "rk-p1", "reasons": ["pool"], "state": "pending",
                 "created_at_ms": NOW}],
             "passphrases": ["operator"],
             "grants": grants
@@ -226,7 +226,7 @@ mod tests {
                 false,
                 points::LIFECYCLE,
                 json!({"swarm_id": SWARM, "parent": actor, "member_id": "new",
-                    "provider": "codex", "grants": [], "request_digest": d("aa"),
+                    "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": d("aa"),
                     "launch_digest": d("bb"), "prompt_digest": d("cc"),
                     "replay_key": "rk-new", "operation_id": "op-s"}),
                 not_live,

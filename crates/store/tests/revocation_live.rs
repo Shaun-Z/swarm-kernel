@@ -54,7 +54,7 @@ mod tests {
 
     fn recovery() -> Value {
         json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
-            "policy": policy(), "plan": [{"action": "create", "member_id": "alice",
+            "policy": policy(), "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "alice",
                 "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": "rk-new"}],
             "operation_id": "op-recover"})
     }
@@ -83,7 +83,7 @@ mod tests {
                 session(ALICE, "alice", DRV_A, SWARM), session(BOB, "bob", DRV_B, SWARM),
                 session(LEAD2, "lead", DRV_B, HEALTHY), session(BOB2, "bob", DRV_B, HEALTHY),
                 session(ALICE2, "alice", DRV_A, HEALTHY)],
-            "lineage": [{"member_id": "gone", "parent_member_id": "alice", "provider": "codex",
+            "lineage": [{"member_id": "gone", "parent_member_id": "alice", "pool": "codex",
                 "depth": 1, "state": "terminated", "activated_epoch": 1, "grants": []}],
             "intents": [{"intent_id": RESET, "kind": "reset", "member_id": "alice",
                 "origin": "apply", "replay_key": "rk-old", "launch_digest": d("bb"),

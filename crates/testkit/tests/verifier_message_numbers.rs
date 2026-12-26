@@ -108,7 +108,7 @@ mod tests {
         let mut p = json!({"operation_id": op,
             "use_results": {"transition_id": format!("{of}.transition_id")}});
         if bind {
-            let bound = |m: &str| json!({"member_id": m, "driver_id": DRV, "binding": {"kind": "paseo", "agent_id": m}});
+            let bound = |m: &str| json!({"member_id": m, "driver_id": DRV, "binding": {"kind": "paseo", "handle": m}});
             p["bindings"] = json!([bound("lead"), bound("alice")]);
         }
         step(name, "paseo.swarm.mode.commit", p)
@@ -117,7 +117,7 @@ mod tests {
     fn attach(mode: u64) -> Value {
         json!({"name": format!("attach-{mode}"), "caller": "driver", "connection": "w",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": mode,
-                "expected_mode_revision": mode, "operation_id": format!("op-attach-{mode}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{mode}")}})
     }
 
     fn send(name: &str, of: &str) -> Value {

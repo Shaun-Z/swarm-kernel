@@ -21,8 +21,7 @@ mod tests {
     use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
     use swarm_kernel_core::ext_paseo::plan::IntentPart;
     use swarm_kernel_core::ids::{
-        BindingKind, DeliveryId, DriverId, IntentId, MemberId, NodeId, ReplayKey, SessionId,
-        SwarmId,
+        DeliveryId, DriverId, IntentId, MemberId, NodeId, ReplayKey, SessionId, SwarmId,
     };
     use swarm_kernel_core::lineage::{
         Intent, IntentKind, IntentOrigin, IntentState, IntentUpsert, LifecycleStore,
@@ -256,7 +255,7 @@ mod tests {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            binding_kind: BindingKind::paseo(),
+            binding_kind: "paseo".parse().unwrap(),
             pin: None,
             issued_at: WallMs(NOW),
             expires_at: WallMs(NOW + 900_000),

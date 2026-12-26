@@ -142,7 +142,7 @@ mod tests {
             self.driver("b", "driver.intents", &json!({"swarm_id": SWARM}));
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": new["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": name}, "operation_id": op});
+                "binding": {"kind": "paseo", "handle": name}, "operation_id": op});
             let bound = self.driver("b", "session.bind", &p);
             bound["session"]["session_id"].as_str().unwrap().to_owned()
         }
@@ -167,7 +167,7 @@ mod tests {
             let op = self.op();
             let p = json!({"swarm_id": SWARMS[swarm],
                 "parent": {"session_id": parent, "epoch": epoch},
-                "member_id": name, "provider": provider,
+                "member_id": name, "binding_kind": "paseo", "pool": provider,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -237,7 +237,7 @@ mod tests {
             for (m, (member, owner)) in MEMBERS.iter().enumerate() {
                 sessions.push(json!({"session_id": session(s, m), "member_id": member,
                     "swarm_id": swarm, "driver_id": owner, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": format!("h-{s}-{member}")}}));
+                    "binding": {"kind": "paseo", "handle": format!("h-{s}-{member}")}}));
             }
         }
         let members: Vec<Value> = (MEMBERS.iter().map(|m| m.0).chain(["dave", "erin", "frank"]))
@@ -350,7 +350,7 @@ mod tests {
                 "session.bind",
                 &json!({"swarm_id": SWARM,
                 "member_id": name("active"), "intent_id": first["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": name("active")}, "operation_id": op}),
+                "binding": {"kind": "paseo", "handle": name("active")}, "operation_id": op}),
             );
             w.spawn(label, 0, parent, &name("direct"), "codex");
             let asked = w.spawn(label, 0, parent, &name("approved"), "other");
@@ -862,7 +862,7 @@ mod tests {
                         };
                         let op = w.op();
                         let p = json!({"swarm_id": of, "member_id": member, "intent_id": id,
-                            "binding": {"kind": "paseo", "agent_id": "late"}, "operation_id": op});
+                            "binding": {"kind": "paseo", "handle": "late"}, "operation_id": op});
                         let conn = ConnectionId(if label == "a" { 1 } else { 2 });
                         let c = w.h.caller(label).unwrap().on(conn);
                         let r = w.h.call(&c, "session.bind", &p);

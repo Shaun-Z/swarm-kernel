@@ -173,7 +173,7 @@ mod tests {
             let session = |n: u8, member: &str, driver: &str| {
                 json!({"session_id": format!("sess_{n}123456789ABCDEFGHJKMNPQRS"),
                     "member_id": member, "driver_id": driver, "epoch": 1,
-                    "binding": {"kind": "paseo", "agent_id": format!("first-{member}")}})
+                    "binding": {"kind": "paseo", "handle": format!("first-{member}")}})
             };
             let base = ["lead", "bob", "carol"];
             let configured: BTreeSet<String> = base.map(str::to_owned).into();
@@ -489,7 +489,7 @@ mod tests {
             let who = if s.of_a { "a" } else { "b" };
             let p = json!({"swarm_id": SWARM,
                 "parent": {"session_id": s.id, "epoch": s.epoch}, "member_id": name,
-                "provider": provider, "grants": [{"capability": "team.message", "scope": "*"},
+                "binding_kind": "paseo", "pool": provider, "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": format!("rk-{name}"),
@@ -573,9 +573,11 @@ mod tests {
                 }
             }
             for m in creates {
-                plan.push(json!({"action": "create", "member_id": m,
+                plan.push(
+                    json!({"action": "create", "binding_kind": "paseo", "member_id": m,
                     "replay_key": format!("new-{m}-{}", self.ops),
-                    "launch_digest": digest("ee"), "prompt_digest": digest("ee")}));
+                    "launch_digest": digest("ee"), "prompt_digest": digest("ee")}),
+                );
             }
             let mut p = json!({"swarm_id": SWARM, "digest": digest("dd"),
                 "policy": policy(next, &self.host), "operation_id": self.op()});
@@ -742,7 +744,7 @@ mod tests {
                     let name = text(&i["member_id"]);
                     let p = json!({"swarm_id": SWARM, "member_id": name,
                         "intent_id": i["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": text(&i["intent_id"])},
+                        "binding": {"kind": "paseo", "handle": text(&i["intent_id"])},
                         "operation_id": self.op()});
                     if self.ask(who, "session.bind", &p).is_ok() {
                         self.note("bind", &format!("{name} at {who}"));
@@ -1207,7 +1209,7 @@ mod tests {
                 bindings.push(json!({"member_id": m,
                     "driver_id": if of_a { DRV_A } else { DRV_B },
                     "binding": {"kind": "paseo",
-                        "agent_id": format!("switched-{m}-{}", self.ops)}}));
+                        "handle": format!("switched-{m}-{}", self.ops)}}));
             }
             let p = json!({"operation_id": self.op(), "transition_id": begun["transition_id"],
                 "bindings": bindings});
@@ -1755,7 +1757,7 @@ mod tests {
                 if matches!(i["kind"].as_str(), Some("create" | "reset")) {
                     let p = json!({"swarm_id": SWARM, "member_id": i["member_id"],
                         "intent_id": i["intent_id"],
-                        "binding": {"kind": "paseo", "agent_id": text(&i["intent_id"])},
+                        "binding": {"kind": "paseo", "handle": text(&i["intent_id"])},
                         "operation_id": self.op()});
                     self.done(who, "session.bind", &p);
                 } else {
@@ -1936,7 +1938,7 @@ mod tests {
                 "summary": "s", "body": "x", "idempotency_key": w.op()});
             w.ask(who, "message.send", &send).expect_err("sent");
             let spawn = json!({"swarm_id": SWARM, "parent": from, "member_id": format!("of-{m}"),
-                "provider": "codex", "grants": [], "request_digest": digest("aa"),
+                "binding_kind": "paseo", "pool": "codex", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": format!("rk-{m}"), "operation_id": w.op()});
             w.ask(who, "member.spawn", &spawn).expect_err("spawned");

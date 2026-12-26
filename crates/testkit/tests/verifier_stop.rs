@@ -45,13 +45,13 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1}],
             "proposals": [{"proposal_id": PROP, "parent_member_id": "lead",
-                "member_id": "kid2", "provider": "codex", "grants": [], "depth": 1,
+                "member_id": "kid2", "binding_kind": "paseo", "pool": "codex", "grants": [], "depth": 1,
                 "state": "pending", "request_digest": digest("aa"), "launch_digest": digest("aa"),
                 "prompt_digest": digest("bb"), "replay_key": "rk-prop-1",
-                "reasons": ["provider"], "created_at_ms": NOW}],
+                "reasons": ["pool"], "created_at_ms": NOW}],
             "grants": []
         })
     }

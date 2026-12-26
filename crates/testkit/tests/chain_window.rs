@@ -52,7 +52,7 @@ mod tests {
             {"capability": "swarm.spawn"}, {"capability": "web.search"}]);
         let session = |id: &str, member: &str, driver: &str| json!({"session_id": id, "member_id": member, "driver_id": driver, "epoch": 1});
         let child = |id: &str, parent: &str, depth: u8| {
-            json!({"member_id": id, "parent_member_id": parent, "provider": "codex",
+            json!({"member_id": id, "parent_member_id": parent, "pool": "codex",
                 "depth": depth, "state": "active", "activated_epoch": 1, "grants": grants})
         };
         let mut h = authority_harness::<SqliteStore>(&json!({

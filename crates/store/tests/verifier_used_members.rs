@@ -228,7 +228,7 @@ mod tests {
             json!({"swarm_id": swarm, "operation_id": op, "parent": lead(swarm),
                 "member_id": name, "grants": [{"capability": "team.message", "scope": "*"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": op, "provider": provider})
+                "prompt_digest": digest("cc"), "replay_key": op, "binding_kind": "paseo", "pool": provider})
         }
 
         fn spawn(&mut self, swarm: &str, name: &str) -> Result<Value, Refused> {
@@ -304,7 +304,7 @@ mod tests {
                         let op = self.op();
                         let p = json!({"swarm_id": SWARM, "operation_id": op,
                             "member_id": i["member_id"], "intent_id": i["intent_id"],
-                            "binding": {"kind": "paseo", "agent_id": format!("agent-{op}")}});
+                            "binding": {"kind": "paseo", "handle": format!("agent-{op}")}});
                         self.done("a", "session.bind", &p);
                     }
                 }
@@ -329,7 +329,8 @@ mod tests {
         /// The operator plans `action` with the launch `byte` for the member `name`.
         fn launch(&mut self, name: &str, action: &str, byte: &str, change: fn(&mut Value)) {
             let mut entry = json!({"action": action, "member_id": name, "replay_key": self.op(),
-                "launch_digest": digest(byte), "prompt_digest": digest("cc")});
+                "launch_digest": digest(byte), "prompt_digest": digest("cc"),
+                "binding_kind": "paseo"});
             if action == "reset" {
                 entry["expected_session"] = self.session(name);
             }
@@ -427,7 +428,7 @@ mod tests {
         let of = |i: &&Value| i["kind"] == "create" && i["member_id"] == "late";
         let create = all.iter().find(of).unwrap()["intent_id"].clone();
         let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "late",
-            "intent_id": create, "binding": {"kind": "paseo", "agent_id": "agent-late"}});
+            "intent_id": create, "binding": {"kind": "paseo", "handle": "agent-late"}});
         w.done("a", "session.bind", &p);
         for (n, sends) in [(1, false), (2, true)] {
             let sql =
@@ -891,7 +892,7 @@ mod tests {
                 &format!("pin_driver = '{A}', pin_kind = 'paseo'"),
                 "kind = 'create' AND state = 'pending'",
             ),
-            of("lineage", "provider = 'z'", "member_id = 'asked'"),
+            of("lineage", "pool = 'z'", "member_id = 'asked'"),
             of("lineage", "parent_member_id = 'bob'", "member_id = 'asked'"),
             of(
                 "intents",

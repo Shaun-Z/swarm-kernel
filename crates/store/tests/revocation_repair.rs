@@ -57,7 +57,7 @@ mod tests {
     /// `cleanup` of the reset that may have run, SPEC §14.7.)
     fn recovery(op: &str) -> Value {
         json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
-            "policy": policy(), "plan": [{"action": "create", "member_id": "alice",
+            "policy": policy(), "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "alice",
                 "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": "rk-new"}],
             "operation_id": op})
     }

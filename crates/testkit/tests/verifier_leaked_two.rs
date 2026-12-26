@@ -467,7 +467,7 @@ mod tests {
             h,
             "member.spawn",
             json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": name, "provider": provider,
+                "member_id": name, "binding_kind": "paseo", "pool": provider,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -499,7 +499,7 @@ mod tests {
             &mut h,
             "session.bind",
             json!({"swarm_id": SWARM, "member_id": "active", "intent_id": active["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": "h-active"}, "operation_id": op}),
+                "binding": {"kind": "paseo", "handle": "h-active"}, "operation_id": op}),
         );
         let mut proposals = Vec::new();
         for (d, parent, who) in [(&mut a, LEAD, "a"), (&mut b, BOB, "b")] {
@@ -543,7 +543,7 @@ mod tests {
         }
         let op = a.operation();
         let again = json!({"swarm_id": SWARM, "parent": {"session_id": BOB, "epoch": 1},
-            "member_id": "a-direct", "provider": "codex", "grants": [],
+            "member_id": "a-direct", "binding_kind": "paseo", "pool": "codex", "grants": [],
             "request_digest": format!("sha256:{}", "aa".repeat(32)),
             "launch_digest": format!("sha256:{}", "bb".repeat(32)),
             "prompt_digest": format!("sha256:{}", "cc".repeat(32)),
@@ -879,7 +879,7 @@ mod tests {
                 &mut h,
                 "session.bind",
                 json!({"swarm_id": SWARM, "member_id": "kid", "intent_id": kid["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "h-kid"}, "operation_id": op}),
+                    "binding": {"kind": "paseo", "handle": "h-kid"}, "operation_id": op}),
             );
             let session = bound["session"]["session_id"].as_str().expect("id");
             let id = b.send(&mut h, session, "bob", "of the kid");
@@ -919,7 +919,7 @@ mod tests {
             assert_eq!(b.work(&mut h).len(), 1);
             let op = b.operation();
             let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": new["intent_id"],
-                "binding": {"kind": "paseo", "agent_id": format!("h-{name}")},
+                "binding": {"kind": "paseo", "handle": format!("h-{name}")},
                 "operation_id": op});
             b.ok(&mut h, "session.bind", p);
             asked.push(new["intent_id"].as_str().expect("id").to_owned());
@@ -954,7 +954,7 @@ mod tests {
                 &mut h,
                 "session.bind",
                 json!({"swarm_id": SWARM, "member_id": "kid", "intent_id": kid["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "h-kid"}, "operation_id": op}),
+                    "binding": {"kind": "paseo", "handle": "h-kid"}, "operation_id": op}),
             );
             let session = bound["session"]["session_id"].as_str().expect("id");
             let honest = b.send(&mut h, CAROL, "bob", "honest");
@@ -1006,7 +1006,7 @@ mod tests {
             assert_eq!(b.work(h).len(), 1);
             let op = b.operation();
             let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": of,
-                "binding": {"kind": "paseo", "agent_id": format!("h-{name}")},
+                "binding": {"kind": "paseo", "handle": format!("h-{name}")},
                 "operation_id": op});
             let bound = b.ok(h, "session.bind", p);
             bound["session"]["session_id"]

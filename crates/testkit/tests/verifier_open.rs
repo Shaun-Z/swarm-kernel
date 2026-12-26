@@ -72,7 +72,7 @@ mod tests {
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "admitted_at_ms": NOW,
                 "grants": [{"capability": "team.message", "scope": "*"}]}],
             "grants": []
@@ -493,7 +493,7 @@ mod tests {
             ));
             let i = &w["intents"][0];
             assert_eq!(i["kind"], "reset", "{w}");
-            let b = json!({"swarm_id": SWARM, "member_id": "bob", "binding": {"kind": "paseo", "agent_id": "nb"},
+            let b = json!({"swarm_id": SWARM, "member_id": "bob", "binding": {"kind": "paseo", "handle": "nb"},
                 "operation_id": "b", "intent_id": i["intent_id"]});
             ok(&call(&mut h, "driver", "session.bind", &b));
             assert!(matches!(
@@ -636,7 +636,7 @@ mod tests {
                 .expect("bob");
             assert!(row.get("occupancy").is_none(), "{row}");
             let sp = json!({"swarm_id": SWARM, "parent": bob, "member_id": "kid2", "grants": [], "request_digest": digest("aa"),
-                "provider": "codex", "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "binding_kind": "paseo", "pool": "codex", "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": "rk2", "operation_id": "sp"});
             assert_eq!(
                 error(&call(&mut h, "driver", "member.spawn", &sp)).0,
@@ -858,7 +858,7 @@ mod tests {
             ok(&call(&mut h, "operator", "member.terminate", &p));
             assert!(current(&h, "kid").is_none_or(|s| s.ended.is_some()));
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
-                "member_id": "kid", "provider": "codex",
+                "member_id": "kid", "binding_kind": "paseo", "pool": "codex",
                 "grants": [{"capability": "team.message", "scope": "*"}],
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "request_digest": digest("aa"), "replay_key": "rk2",

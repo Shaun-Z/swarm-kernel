@@ -136,7 +136,7 @@ mod tests {
         fn request(&mut self, by: &Caller, parent: &str, name: &str, provider: &str) -> Value {
             let op = self.op();
             let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                "member_id": name, "provider": provider,
+                "member_id": name, "binding_kind": "paseo", "pool": provider,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
@@ -178,7 +178,7 @@ mod tests {
         }
 
         fn create(member: &str, key: &str) -> Value {
-            json!({"action": "create", "member_id": member, "replay_key": key,
+            json!({"action": "create", "binding_kind": "paseo", "member_id": member, "replay_key": key,
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")})
         }
 

@@ -128,7 +128,7 @@ mod tests {
             who,
             "driver.attach",
             json!({"swarm_id": swarm, "worker_generation": generation,
-                "expected_mode_revision": 1, "operation_id": format!("op-{name}")}),
+                "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")}),
         )
     }
 
@@ -266,7 +266,7 @@ mod tests {
             1,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": "op-a1"}),
+                "binding_kinds": ["paseo"], "operation_id": "op-a1"}),
         );
         assert!(a1.get("result").is_some(), "{a1}");
 
@@ -285,7 +285,7 @@ mod tests {
             1,
             "session.bind",
             &json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I3,
-                "binding": {"kind": "paseo", "agent_id": "agent-alice-rebound"},
+                "binding": {"kind": "paseo", "handle": "agent-alice-rebound"},
                 "operation_id": "op-bind-rebound"}),
         );
         assert_eq!(bind["result"]["session"]["epoch"], json!(2), "{bind}");
@@ -310,7 +310,7 @@ mod tests {
             2,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
-                "expected_mode_revision": 1, "operation_id": "op-a2"}),
+                "binding_kinds": ["paseo"], "operation_id": "op-a2"}),
         );
         assert_eq!(a2["result"]["driver_epoch"], json!(2), "{a2}");
 
@@ -355,7 +355,7 @@ mod tests {
             .unwrap();
         assert_eq!(sess.epoch.get(), 2);
         let binding: Value = serde_json::from_slice(&sess.binding).unwrap();
-        assert_eq!(binding["agent_id"], json!("agent-alice-rebound"));
+        assert_eq!(binding["handle"], json!("agent-alice-rebound"));
     }
 
     /// Case 2/14: Member rebound from `ALICE` to a new session while an `archive` intent

@@ -114,7 +114,7 @@ mod tests {
             })
             .collect();
         let child = |member: &str, parent: &str| {
-            json!({"member_id": member, "parent_member_id": parent, "provider": "codex",
+            json!({"member_id": member, "parent_member_id": parent, "pool": "codex",
                 "depth": 1, "state": "active", "admitted_at_ms": NOW,
                 "grants": [{"capability": "team.message", "scope": "*"}]})
         };
@@ -459,7 +459,7 @@ mod tests {
         let mut h = harness::<St>(true, &rows);
         ok(&commit(&mut h, 1, 1, &policy(&["lead", "alice", "carol"])));
         let p = json!({"swarm_id": SWARM, "parent": session("lead"), "member_id": "bob",
-            "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+            "binding_kind": "paseo", "pool": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
             "request_digest": digest("aa"), "launch_digest": digest("bb"),
             "prompt_digest": digest("cc"), "replay_key": "rk", "operation_id": "spawn"});
         // The ID names the same member for good (MEMBER-ID): only the operator brings it back.
@@ -480,7 +480,7 @@ mod tests {
         }
         let p = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": digest("ab"),
             "policy": policy(&["lead", "alice", "bob", "carol"]),
-            "plan": [{"action": "create", "member_id": "bob", "launch_digest": digest("bb"),
+            "plan": [{"action": "create", "binding_kind": "paseo", "member_id": "bob", "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": "rk"}],
             "operation_id": "back"});
         ok(&approved(&mut h, 2, "policy.commit", &p));
@@ -497,7 +497,7 @@ mod tests {
             .find(|i| i["kind"] == "create")
             .unwrap_or_else(|| panic!("{i}"));
         let p = json!({"swarm_id": SWARM, "member_id": "bob", "operation_id": "bind",
-            "binding": {"kind": "paseo", "agent_id": "new-bob"}, "intent_id": create["intent_id"]});
+            "binding": {"kind": "paseo", "handle": "new-bob"}, "intent_id": create["intent_id"]});
         let new = ok(&call(&mut h, "second", "session.bind", &p))["session"].clone();
         let idle = |h: &mut Harness<St>| {
             let all: Vec<Value> = [session("lead"), session("alice")]
