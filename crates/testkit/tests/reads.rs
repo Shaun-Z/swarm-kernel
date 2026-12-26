@@ -824,11 +824,9 @@ mod tests {
                 {"name": "member_id", "error_code": "invalid_params"},
                 {"name": "agent_id", "error_code": "invalid_params"},
                 {"name": "plugin_field", "error_code": "invalid_params"},
-                // A `viewer` makes the read attached-only on a `kernel` Swarm, and
-                // the 0.3 gate runs before the method's shape check: an operator
-                // (never attached) is refused there.
-                {"name": "operator_viewer", "error_code": "conflict",
-                    "error_reason": "not_attached"},
+                // An operator must not send `viewer` (SPEC §7.1). Only a driver's read
+                // with one needs an attachment.
+                {"name": "operator_viewer", "error_code": "invalid_params"},
                 {"name": "extra_param", "error_code": "invalid_params"}
             ]}),
         );

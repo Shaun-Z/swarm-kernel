@@ -640,9 +640,9 @@ impl<S: Store> Service<S> {
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Dispatching
-                    && !i.lease.is_some_and(|l| {
-                        self.issued_to_current(swarm, l.principal, Some(l.attach_epoch))
-                    })
+                    && !i
+                        .lease
+                        .is_some_and(|l| self.issued_to_current(swarm, l.principal, l.attach_epoch))
             })
             .collect();
         if stale.is_empty() {
@@ -770,9 +770,10 @@ impl<S: Store> Service<S> {
         }
         // Issued to this attachment, which still declares the intent's kind (a reattach
         // that dropped the kind lapsed the lease, SPEC §15.4 "Kinds").
-        if !i.lease.is_some_and(|l| {
-            self.issued_to_caller(caller, &i.swarm, l.principal, Some(l.attach_epoch))
-        }) || !self.may_act_pinned(caller, &i)
+        if !i
+            .lease
+            .is_some_and(|l| self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch))
+            || !self.may_act_pinned(caller, &i)
         {
             return Err(refused(Reason::EpochAdvanced));
         }
@@ -864,7 +865,7 @@ impl<S: Store> Service<S> {
                 && self.may_act_pinned(caller, &i)
                 && match i.state {
                     IntentState::Dispatching => i.lease.is_some_and(|l| {
-                        self.issued_to_caller(caller, &i.swarm, l.principal, Some(l.attach_epoch))
+                        self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch)
                     }),
                     // Only a Driver that can lease intents can have evidence for one.
                     IntentState::Uncertain => caller.lifecycle,

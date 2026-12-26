@@ -2185,7 +2185,7 @@ impl<S: Store> Service<S> {
             && intent.member.as_ref() == Some(&member)
             && its_own(intent.generation)
             && intent.lease.is_some_and(|l| {
-                self.issued_to_caller(caller, &swarm, l.principal, Some(l.attach_epoch))
+                self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
             })
             // The bind uses the intent's kind, from its pinned domain (SPEC §15.8).
             && intent_kind(&intent) == p.binding.kind

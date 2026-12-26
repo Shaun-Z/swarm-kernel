@@ -123,17 +123,13 @@ impl Row {
         let holder: Option<String> = r.get(10).map_err(g)?;
         let holder = match (holder, optional(14)?, optional(17)?) {
             (None, None, None) => None,
-            // Both epochs, or neither for a lease of a `native` Swarm (SPEC §14.2).
-            (Some(h), driver_epoch, attach_epoch)
-                if driver_epoch.is_some() == attach_epoch.is_some() =>
-            {
-                Some(DriverRef {
-                    driver: parse::<DriverId>(&h)?,
-                    idempotent_deliver: flag(11)?,
-                    driver_epoch,
-                    attach_epoch,
-                })
-            }
+            (Some(h), Some(driver_epoch), Some(attach_epoch)) => Some(DriverRef {
+                driver: parse::<DriverId>(&h)?,
+                idempotent_deliver: flag(11)?,
+                driver_epoch,
+                attach_epoch,
+            }),
+            // Without its attachment no revocation would end the lease (SPEC §14.2).
             _ => return Err(StoreError::corrupt()),
         };
         let hold = match (optional(15)?, optional(16)?) {
@@ -200,12 +196,16 @@ impl Row {
             withdrawn: flag(25)?,
         };
         // An open lease was issued (epoch above 0) and has not returned to `queued`,
-        // which closes it (`lease_open_after`). It has its holder and its domain.
-        let lease_consistent = !record.lease_open
-            || (record.lease_epoch > 0
+        // which closes it (`lease_open_after`). It has its holder and its domain. A
+        // `dispatching` delivery has an open lease, or nothing would end it.
+        let lease_consistent = if record.lease_open {
+            record.lease_epoch > 0
                 && record.status.state != DeliveryState::Queued
                 && record.lease_holder.is_some()
-                && record.domain.domain.is_some());
+                && record.domain.domain.is_some()
+        } else {
+            record.status.state != DeliveryState::Dispatching
+        };
         // Whatever was leased or acknowledged was exposed (SPEC §15.9).
         let exposure_consistent = record.exposed
             || (record.lease_epoch == 0 && record.status.state != DeliveryState::Consumed);

@@ -350,8 +350,8 @@ mod tests {
             "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
     }
 
-    /// Operator and driver principals, a registered swarm with a policy, and both
-    /// members bound through the driver.
+    /// Operator and driver principals, a Swarm with a policy, and the session of `alice`
+    /// if the kernel has the Swarm.
     struct Setup {
         op: Client,
         drv: Client,
@@ -363,7 +363,8 @@ mod tests {
         driver_id: String,
     }
 
-    fn setup(home: &Home) -> Setup {
+    /// A Swarm that its host has: the kernel knows its policy only.
+    fn registered(home: &Home) -> Setup {
         let (op_id, op_token) = home.principal("operator", None);
         let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
         let mut op = Client::connect_at(home, "operator", &op_token, "0.4").unwrap();
@@ -378,19 +379,58 @@ mod tests {
             "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy(), "operation_id": "p1"}))
             .unwrap();
         // swarm.register granted the swarm to the operator's driver too (SPEC §12.2).
-        let mut drv = Client::connect(home, "driver", &driver_token).unwrap();
-        let mut bind = |member: &str| {
-            drv.call(
-                "session.bind",
-                json!({"swarm_id": swarm, "member_id": member,
-                "binding": {"kind": "paseo", "agent_id": format!("ag-{member}")},
-                "operation_id": format!("b-{member}")}),
-            )
-            .unwrap()["session"]
-                .clone()
+        let drv = Client::connect(home, "driver", &driver_token).unwrap();
+        Setup {
+            op,
+            drv,
+            swarm,
+            alice: Value::Null,
+            driver_token,
+            op_token,
+            op_id,
+            driver_id,
+        }
+    }
+
+    /// A Swarm of the kernel, with a session of each member that the driver bound.
+    fn setup(home: &Home) -> Setup {
+        let (op_id, op_token) = home.principal("operator", None);
+        let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
+        passphrase(home, &op_id);
+        let mut op = Client::connect_at(home, "operator", &op_token, "0.4").unwrap();
+        let of = |c: &str| format!("sha256:{}", c.repeat(64));
+        let work = |m: &str| {
+            json!({"action": "create", "member_id": m, "binding_kind": "paseo",
+                "launch_digest": of("b"), "prompt_digest": of("c"), "replay_key": m})
         };
-        let alice = bind("alice");
-        bind("bob");
+        let member = |m: &str| json!({"member_id": m, "role_id": "worker", "pool": "codex"});
+        let create = json!({"operation_id": "create",
+            "registration": {"locator": "loc", "team_id": SWARM_TEAM},
+            "policy": {"format": 2, "roles": [{"role_id": "worker"}],
+                "members": [member("alice"), member("bob")],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
+            "plan": [work("alice"), work("bob")]});
+        let (created, _) = approved(home, &mut op, &op_id, "swarm.create", &create);
+        let swarm = text(&created["swarm_id"]).to_owned();
+        let mut drv = Client::connect_at(home, "driver", &driver_token, "0.4").unwrap();
+        let attach = json!({"swarm_id": swarm, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "attach"});
+        drv.call("driver.attach", attach).unwrap();
+        let work = drv
+            .call("driver.intents", json!({"swarm_id": swarm}))
+            .unwrap();
+        let mut alice = Value::Null;
+        for i in work["intents"].as_array().unwrap() {
+            let member = text(&i["member_id"]);
+            let bind = json!({"swarm_id": swarm, "member_id": member,
+                "intent_id": i["intent_id"], "operation_id": format!("b-{member}"),
+                "binding": {"kind": "paseo", "agent_id": format!("ag-{member}")}});
+            let bound = drv.call("session.bind", bind).unwrap();
+            if member == "alice" {
+                alice = bound["session"].clone();
+            }
+        }
+        assert!(alice.is_object(), "{work:?}");
         Setup {
             op,
             drv,
@@ -621,8 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn sigkill_then_restart_cleans_stale_files_keeps_state_and_applies_grace() {
-        let home = Home::new(Some(json!({"format": 1, "restart_grace_ms": 500})));
+    fn sigkill_then_restart_cleans_stale_files_keeps_state_and_ends_the_leases() {
+        let home = Home::new(None);
         let kernel = home.serve();
         let mut s = setup(&home);
         let sent = send(&mut s, "k1");
@@ -640,10 +680,12 @@ mod tests {
                 .unwrap()["message"]["delivery"]["state"]
                 .clone()
         };
-        // Inside the grace period the lease from before the crash is untouched.
-        assert_eq!(get(&mut op), json!("dispatching"));
-        std::thread::sleep(Duration::from_millis(900));
-        // After it, the lapse rule applies (the driver declared no idempotent_deliver).
+        // The first timer pass ends the lease from before the crash. The driver declared
+        // no `idempotent_deliver`.
+        let end = Instant::now() + Duration::from_secs(10);
+        while get(&mut op) == json!("dispatching") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(get(&mut op), json!("uncertain"));
         drop(kernel);
     }
@@ -721,7 +763,8 @@ mod tests {
             let mut s = setup(&home);
             send(&mut s, "k1");
             let reg = json!({"locator": "loc2", "team_id": "t2", "operation_id": "r2"});
-            let other = s.op.call("paseo.swarm.register", reg).unwrap()["swarm_id"].clone();
+            let (other, _) = approved(&home, &mut s.op, &s.op_id, "paseo.swarm.register", &reg);
+            let other = other["swarm_id"].clone();
             kernel.signal("TERM");
             assert!(kernel.wait().0);
             let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
@@ -1106,7 +1149,7 @@ mod tests {
     fn an_observer_shadows_a_send_without_touching_delivery_state() {
         let home = Home::new(None);
         let _kernel = home.serve();
-        let mut s = setup(&home);
+        let mut s = registered(&home);
         let (obs_id, obs_token) = home.principal("observer", Some(&s.op_id));
         assert!(obs_id.starts_with("obs_"));
         // Without the extension there is neither the observer role nor the shadow methods.
@@ -1614,7 +1657,7 @@ mod tests {
     fn offline_adoption_needs_the_kernel_stopped() {
         let home = Home::new(None);
         let kernel = home.serve();
-        let s = setup(&home);
+        let s = registered(&home);
         let run = |args: &[&str]| {
             let out = Command::new(BIN)
                 .arg("--home")
@@ -1784,7 +1827,7 @@ mod tests {
 
     impl Moved {
         fn new(home: Home) -> Self {
-            let s = setup(&home);
+            let s = registered(&home);
             passphrase(&home, &s.op_id);
             Self { home, s, n: 0 }
         }
@@ -2034,7 +2077,7 @@ mod tests {
     fn the_echo_and_a_created_swarm_with_the_real_program() {
         let home = Home::new(None);
         let kernel = home.serve();
-        let s = setup(&home);
+        let s = registered(&home);
         let (_, observer) = home.principal("observer", Some(&s.op_id));
         let of = json!({"swarm_id": s.swarm});
         for (role, token) in [("operator", &s.op_token), ("driver", &s.driver_token)] {

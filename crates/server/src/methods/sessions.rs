@@ -163,16 +163,7 @@ impl<S: Store> Service<S> {
         if self.is_damaged(&swarm) {
             return Ok((result, Vec::new()));
         }
-        let events = match self.revoke_leases(&swarm) {
-            Ok(events) => events,
-            Err(e) => {
-                self.notes.push(format!(
-                    "lease revocation for {swarm} failed ({}); retried by the timer",
-                    e.code()
-                ));
-                Vec::new()
-            }
-        };
+        let events = self.revoke_leases(&swarm);
         Ok((result, events))
     }
 
@@ -231,13 +222,7 @@ impl<S: Store> Service<S> {
         self.attachments.by_swarm.retain(|_, m| !m.is_empty());
         let mut events = self.stranded_events(&stranded);
         for swarm in swarms {
-            match self.revoke_leases(&swarm) {
-                Ok(e) => events.extend(e),
-                Err(e) => self.notes.push(format!(
-                    "lease revocation for {swarm} failed ({}); retried by the timer",
-                    e.code()
-                )),
-            }
+            events.extend(self.revoke_leases(&swarm));
         }
         Ok((revocation, events))
     }

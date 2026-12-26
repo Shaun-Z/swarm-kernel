@@ -633,13 +633,12 @@ mod tests {
         both!(withdraws_once);
     }
 
-    /// On a `native` Swarm the holder may have replaced the session of another driver's member.
-    /// The rotation ends it and names the member, and its own driver binds it again (SPEC
-    /// §12.2, step 1).
+    /// The rotation ends the sessions of the driver on a `native` Swarm too, and names each
+    /// member (SPEC §12.2, step 1).
     fn on_native<S: FixtureStore>() {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
-                "capabilities": ["ack"]})
+                "capabilities": ["ack", "lifecycle"]})
         };
         let mut h = authority_harness::<S>(&json!({
             "clock": {"now_utc_ms": NOW},
@@ -655,23 +654,10 @@ mod tests {
                 "a": driver(DRV_A), "b": driver(DRV_B)},
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
-                {"session_id": BOB, "member_id": "bob", "driver_id": DRV_B, "epoch": 1}],
+                {"session_id": BOB, "member_id": "bob", "driver_id": DRV_A, "epoch": 1}],
             "grants": []
         }))
         .expect("harness");
-        let bind = |h: &mut Harness<S>, who: &str, handle: &str| {
-            let c = h.caller(who).expect("caller").on(ConnectionId(1));
-            let p = json!({"swarm_id": SWARM, "member_id": "bob",
-                "binding": {"kind": "paseo", "agent_id": handle}, "operation_id": handle});
-            let r = h.call(&c, "session.bind", &p);
-            assert_eq!(
-                r.code(),
-                None,
-                "{handle}: {}",
-                String::from_utf8_lossy(&r.raw)
-            );
-        };
-        bind(&mut h, "a", "of-the-holder");
         let id = PrincipalRef::Driver(DRV_A.parse().expect("driver"));
         let forms = swarm_kernel_testkit::fakes::forms();
         let store = h.service.store_mut();
@@ -686,18 +672,14 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["bob", "lead"]);
-        bind(&mut h, "b", "honest");
-        let now = h
-            .service
-            .store()
-            .current_session(&h.swarm, &"bob".parse().expect("id"));
-        let now = now.expect("read").expect("session");
-        assert!(now.in_force());
-        assert_eq!(now.owner.to_string(), DRV_B);
+        for member in ["bob", "lead"] {
+            let now = (h.service.store()).current_session(&h.swarm, &member.parse().expect("id"));
+            assert_eq!(now.expect("read"), None, "{member}");
+        }
     }
 
     #[test]
-    fn a_native_swarm_binds_again_and_each_member_is_named() {
+    fn each_member_of_a_native_swarm_whose_session_ended_is_named() {
         both!(on_native);
     }
 

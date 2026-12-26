@@ -62,7 +62,6 @@ pub mod points {
     pub const AUDIT: &str = "store.audit";
     pub const REGISTER_SWARM: &str = "store.register_swarm";
     pub const COMMIT_POLICY: &str = "store.commit_policy";
-    pub const BIND_SESSION: &str = "store.bind_session";
     pub const PRUNE: &str = "store.prune";
     pub const PRINCIPAL: &str = "store.principal";
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
@@ -94,13 +93,12 @@ pub mod points {
     pub const AUTHORITY: [&str; 3] = [REGISTER_SWARM, ATTACH, AUTHORITY_AUDIT];
     /// The shadow write points (SPEC §13).
     pub const SHADOW: [&str; 3] = [SHADOW_WINDOW, SHADOW_RECORD, SHADOW_PRUNE];
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 7] = [
         ADMIT,
         APPLY,
         AUDIT,
         REGISTER_SWARM,
         COMMIT_POLICY,
-        BIND_SESSION,
         PRUNE,
         PRINCIPAL,
     ];
@@ -1683,19 +1681,6 @@ impl ControlStore for MemoryStore {
             .and_then(|id| t.sessions.get(id))
             .cloned();
         Ok(self.counted(row.into_iter().collect()).pop())
-    }
-
-    fn bind_session(
-        &mut self,
-        session: SessionRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError> {
-        self.write(points::BIND_SESSION, |t| {
-            let swarm = session.swarm;
-            bind_in(t, session, false, operation.at)?;
-            settle_credentials(t, &swarm, operation.at)?;
-            record_operation(t, operation)
-        })
     }
 }
 
@@ -3928,8 +3913,8 @@ mod tests {
         DriverRef {
             driver: DriverId::from_u128(7),
             idempotent_deliver: false,
-            driver_epoch: None,
-            attach_epoch: None,
+            driver_epoch: 1,
+            attach_epoch: 1,
         }
     }
 

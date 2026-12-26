@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession, SessionOwner};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
@@ -23,6 +24,7 @@ use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::handshake::AuthResult;
 use swarm_kernel_proto::preauth::TokenVerifier;
 use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
+use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
 use swarm_kernel_server::{Caller, Config, Event, Service};
@@ -282,8 +284,10 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
 
 impl<S: FixtureStore> Harness<S> {
     /// Builds the service from `fixture`. `dispatching` deliveries are live leases
-    /// issued at `clock.monotonic_ms` (TTL applies); with `restarted: true` they get
-    /// the restart grace period instead (SPEC §8). Occupancy is reported through
+    /// issued at `clock.monotonic_ms` (TTL applies); with `attached: true` the kernel has
+    /// the Swarms, and each driver is attached to its own on a connection of its own, before
+    /// its leases were issued; with `restarted: true` the kernel
+    /// started again since then, and its timers have not run yet. Occupancy is reported through
     /// `driver.occupancy` by the driver that bound each session.
     pub fn from_fixture(fixture: &Value) -> Result<Self, String> {
         Self::from_fixture_with(fixture, |_| {})
@@ -348,7 +352,7 @@ impl<S: FixtureStore> Harness<S> {
                 .unwrap_or(0),
         );
 
-        let mut principals = BTreeMap::new();
+        let mut principals: BTreeMap<String, Caller> = BTreeMap::new();
         if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
             for (label, p) in map {
                 principals.insert(label.clone(), principal(label, p)?);
@@ -421,7 +425,6 @@ impl<S: FixtureStore> Harness<S> {
             let ms = |k: &str, d: u64| c.get(k).and_then(Value::as_u64).unwrap_or(d);
             config.busy_retry_after_ms = ms("retry_after_ms", config.busy_retry_after_ms);
             config.lease_ttl_ms = ms("lease_ttl_ms", config.lease_ttl_ms);
-            config.restart_grace_ms = ms("restart_grace_ms", config.restart_grace_ms);
             if let Some(m) = c.get("max_frame").and_then(Value::as_u64) {
                 config.max_frame = usize::try_from(m).map_err(|_| "max_frame")?;
             }
@@ -562,153 +565,23 @@ impl<S: FixtureStore> Harness<S> {
             })?;
         }
 
-        let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
-            .iter()
-            .map(|d| Ok((message_id(field(d, "message_id")?)?, d)))
-            .collect::<Result<_, String>>()?;
-        let any_driver = principals.values().find_map(Caller::driver_id);
-        // Local admission order is the `deliveries` array order (REPORT.md); messages
-        // without a fixture delivery follow, in their own order.
-        let delivery_rank: BTreeMap<MessageId, usize> = list(fixture, "deliveries")
-            .iter()
-            .enumerate()
-            .map(|(i, d)| Ok((message_id(field(d, "message_id")?)?, i)))
-            .collect::<Result<_, String>>()?;
-        let mut messages: Vec<(usize, &Value)> = Vec::new();
-        for m in list(fixture, "messages") {
-            let id = message_id(field(m, "message_id")?)?;
-            messages.push((delivery_rank.get(&id).copied().unwrap_or(usize::MAX), m));
-        }
-        messages.sort_by_key(|(rank, _)| *rank); // stable: ties keep message order
-        for (_, m) in messages {
-            let id = message_id(field(m, "message_id")?)?;
-            let from = text(m, "from_member_id")?;
-            let attested_by = session_driver
-                .get(from)
-                .copied()
-                .or(any_driver)
-                .ok_or("fixture: no driver to attest messages")?;
-            let mut content = json!({
-                "thread_id": field(m, "thread_id")?,
-                "summary": field(m, "summary")?,
-                "body": field(m, "body")?,
-                "sender_auth": "driver",
-                "attested_by": attested_by.to_string(),
-            });
-            if let Some(obj) = content.as_object_mut() {
-                for k in ["thread_title", "reply_to", "tag"] {
-                    if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
-                        obj.insert(k.into(), v.clone());
-                    }
-                }
+        let attached = fixture.get("attached") == Some(&json!(true));
+        let restarted = fixture.get("restarted") == Some(&json!(true));
+        if attached {
+            for s in &swarms {
+                store.seed_authority(crate::vectors_authority::record(
+                    *s,
+                    &json!({"authority": "kernel", "mode_revision": 1}),
+                )?)?;
             }
-            let admitted_at = WallMs(uint(m, "admitted_at_utc_ms")?);
-            // A message without a fixture delivery is delivered (terminal, so it
-            // occupies no queue capacity).
-            let record = match deliveries.get(&id) {
-                Some(d) => {
-                    let open = d
-                        .get("lease_open")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let holder = match d.get("lease_holder").and_then(Value::as_str) {
-                        Some(label) => Some(
-                            principals
-                                .get(label)
-                                .ok_or(format!("fixture: unknown lease_holder {label}"))?,
-                        ),
-                        // An open lease has a holder: the first driver when none is named.
-                        None if open => principals.values().find(|c| c.driver_id().is_some()),
-                        None => None,
-                    };
-                    let holder = match holder {
-                        Some(c) => {
-                            Some(DriverRef {
-                                driver: c.driver_id().ok_or("lease_holder is not a driver")?,
-                                idempotent_deliver: c.idempotent_deliver,
-                                // A lease of a `kernel` Swarm records its attachment
-                                // epoch (0.3 fixtures).
-                                driver_epoch: d.get("driver_epoch").and_then(Value::as_u64),
-                                // One 0.3 driver: `attach_epoch` equals `driver_epoch`
-                                // (the fixture seeds the attachment records so).
-                                attach_epoch: d
-                                    .get("attach_epoch")
-                                    .or_else(|| d.get("driver_epoch"))
-                                    .and_then(Value::as_u64),
-                            })
-                        }
-                        None => None,
-                    };
-                    let state = DeliveryState::parse(text(d, "state")?).ok_or("fixture state")?;
-                    DeliveryRecord {
-                        delivery_id: parse(text(d, "delivery_id")?)?,
-                        message_id: id,
-                        sender: parse(from)?,
-                        recipient: parse(text(m, "to_member_id")?)?,
-                        status: DeliveryStatus::new(
-                            state,
-                            d.get("outcome_unknown")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        ),
-                        withdrawn: false,
-                        exposed: d
-                            .get("exposed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(state == DeliveryState::Consumed)
-                            || d.get("lease_epoch")
-                                .and_then(Value::as_u64)
-                                .is_some_and(|e| e > 0),
-                        lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
-                        lease_open: open,
-                        lease_holder: holder,
-                        admission_order: 0, // assigned by seed_message
-                        expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
-                        hold: hold(d)?,
-                        domain: fixture_domain(
-                            fixture,
-                            d,
-                            id.swarm,
-                            text(m, "to_member_id")?,
-                            holder.map(|h| h.driver),
-                        )?,
-                    }
-                }
-                None => {
-                    let recipient = text(m, "to_member_id")?;
-                    let domain =
-                        fixture_domain(fixture, &json!({}), id.swarm, recipient, any_driver)?;
-                    DeliveryRecord {
-                        delivery_id: DeliveryId::from_u128(
-                            u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
-                        ),
-                        message_id: id,
-                        sender: parse(from)?,
-                        recipient: parse(recipient)?,
-                        status: DeliveryStatus::new(DeliveryState::HandedOff, false),
-                        withdrawn: false,
-                        exposed: true,
-                        lease_epoch: 1,
-                        // An open lease has a holder and a domain.
-                        lease_open: any_driver.is_some() && domain.domain.is_some(),
-                        lease_holder: any_driver.map(|driver| DriverRef {
-                            driver,
-                            idempotent_deliver: false,
-                            driver_epoch: None,
-                            attach_epoch: None,
-                        }),
-                        admission_order: 0, // assigned by seed_message
-                        expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
-                        hold: None,
-                        domain,
-                    }
-                }
-            };
-            let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
-            store.seed_message(record, admitted_at, bytes)?;
-        }
-        if deliveries.len() > list(fixture, "messages").len() {
-            return Err("fixture: a delivery has no message".into());
+        } else {
+            seed_messages(
+                &mut store,
+                fixture,
+                &principals,
+                &session_driver,
+                &BTreeMap::new(),
+            )?;
         }
 
         let service = Service::to_serve(
@@ -720,9 +593,14 @@ impl<S: FixtureStore> Harness<S> {
         )
         .map_err(|e| format!("service start: {e}"))?;
         let mut service = service;
+        if attached {
+            let epochs = attach_drivers(&mut service, &mut principals, "fixture-attach")?;
+            let store = service.store_mut();
+            seed_messages(store, fixture, &principals, &session_driver, &epochs)?;
+        }
         // Fixture `dispatching` deliveries are live leases issued at the fixture clock;
-        // only `restarted: true` models a restart with its grace period (REPORT.md).
-        if fixture.get("restarted").and_then(Value::as_bool) != Some(true) {
+        // only `restarted: true` models a restart (REPORT.md).
+        if !restarted {
             let issued = clock_fx
                 .get("monotonic_ms")
                 .and_then(Value::as_u64)
@@ -756,7 +634,7 @@ impl<S: FixtureStore> Harness<S> {
             let r = h.call(&caller, "driver.occupancy", &params);
             r.ok().ok_or("fixture occupancy was refused")?;
         }
-        Ok(h)
+        if restarted { h.restart() } else { Ok(h) }
     }
 
     /// The principal labelled `label`.
@@ -872,8 +750,48 @@ impl<S: FixtureStore> Harness<S> {
             .flatten()
     }
 
-    /// Restarts the service over the same store and clock: volatile state is lost and
-    /// `dispatching` deliveries get the grace period.
+    /// The kernel has the Swarm from here on, until [`Self::to_host`] takes what this answers.
+    ///
+    /// So a test makes the messages, leases and sessions of a `native` Swarm. No kernel
+    /// writes them there (SPEC §14.2): what the tests show with them holds beside a
+    /// ledger that somebody changed.
+    pub fn to_kernel(&mut self) -> Result<AuthorityRecord, String> {
+        let kernel = json!({"authority": "kernel", "mode_revision": 1});
+        let kernel = crate::vectors_authority::record(self.swarm, &kernel)?;
+        let native = self.authority()?;
+        let mut now = native.clone();
+        (now.authority, now.ext) = (kernel.authority, kernel.ext);
+        self.service.store_mut().seed_authority(now)?;
+        Ok(native)
+    }
+
+    /// The host has the Swarm again, as if the kernel had never had it. Only the numbers of
+    /// the attachments stay as far as they came.
+    pub fn to_host(&mut self, mut native: AuthorityRecord) -> Result<(), String> {
+        let now = self.authority()?;
+        native.driver_epoch = now.driver_epoch;
+        native.worker_generation = now.worker_generation;
+        self.service.store_mut().seed_authority(native)
+    }
+
+    fn authority(&self) -> Result<AuthorityRecord, String> {
+        let store = self.service.store();
+        let record = swarm_kernel_core::traits::AuthorityStore::authority(store, &self.swarm);
+        record
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no authority".into())
+    }
+
+    /// Attaches every driver again, as a driver does after a restart of the kernel. That
+    /// lapses what was leased before.
+    pub fn attach(&mut self) -> Result<(), String> {
+        self.next_id = self.next_id.saturating_add(1);
+        let op = format!("attach-{}", self.next_id);
+        attach_drivers(&mut self.service, &mut self.principals, &op).map(drop)
+    }
+
+    /// Restarts the service over the same store and clock: volatile state is lost, and
+    /// every lease with its attachment, at the latest with the next [`Self::tick`].
     pub fn restart(self) -> Result<Self, String> {
         self.restart_with(|_| {})
     }
@@ -1059,6 +977,193 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
         events,
         closed,
     }
+}
+
+/// `(Swarm, driver)` to the number of the attachment.
+type Attached = BTreeMap<(SwarmId, DriverId), u64>;
+
+/// Attaches every driver of a fixture to its Swarms, on a connection of its own.
+fn attach_drivers<S: FixtureStore>(
+    service: &mut Service<S>,
+    principals: &mut BTreeMap<String, Caller>,
+    op: &str,
+) -> Result<Attached, String> {
+    let mut out = Attached::new();
+    let drivers = principals.values_mut().filter(|c| c.driver_id().is_some());
+    for (n, c) in drivers.enumerate() {
+        let n = u64::try_from(n).map_err(|e| e.to_string())?;
+        *c = c.clone().on(ConnectionId(n.saturating_add(1_000_000)));
+        let driver = c.driver_id().ok_or("fixture driver")?;
+        for swarm in c.scopes.clone() {
+            let params = json!({"swarm_id": swarm.to_string(), "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": op});
+            let params = params.as_object().cloned().ok_or("params")?;
+            let method = Method::DriverAttach;
+            let params =
+                envelope::parse_params_as(c.role(), method, params).map_err(|e| e.to_string())?;
+            let r = service.handle(c, method, params).result;
+            let r = r.map_err(|e| format!("fixture attach: {e}"))?;
+            let r = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+            out.insert((swarm, driver), uint(&r, "driver_epoch")?);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores the `messages` of `fixture` with their `deliveries`.
+fn seed_messages<S: FixtureStore>(
+    store: &mut S,
+    fixture: &Value,
+    principals: &BTreeMap<String, Caller>,
+    session_driver: &BTreeMap<String, DriverId>,
+    epochs: &Attached,
+) -> Result<(), String> {
+    let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
+        .iter()
+        .map(|d| Ok((message_id(field(d, "message_id")?)?, d)))
+        .collect::<Result<_, String>>()?;
+    let any_driver = principals.values().find_map(Caller::driver_id);
+    // Local admission order is the `deliveries` array order (REPORT.md); messages
+    // without a fixture delivery follow, in their own order.
+    let delivery_rank: BTreeMap<MessageId, usize> = list(fixture, "deliveries")
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Ok((message_id(field(d, "message_id")?)?, i)))
+        .collect::<Result<_, String>>()?;
+    let mut messages: Vec<(usize, &Value)> = Vec::new();
+    for m in list(fixture, "messages") {
+        let id = message_id(field(m, "message_id")?)?;
+        messages.push((delivery_rank.get(&id).copied().unwrap_or(usize::MAX), m));
+    }
+    messages.sort_by_key(|(rank, _)| *rank); // stable: ties keep message order
+    for (_, m) in messages {
+        let id = message_id(field(m, "message_id")?)?;
+        let from = text(m, "from_member_id")?;
+        let attested_by = session_driver
+            .get(from)
+            .copied()
+            .or(any_driver)
+            .ok_or("fixture: no driver to attest messages")?;
+        let mut content = json!({
+            "thread_id": field(m, "thread_id")?,
+            "summary": field(m, "summary")?,
+            "body": field(m, "body")?,
+            "sender_auth": "driver",
+            "attested_by": attested_by.to_string(),
+        });
+        if let Some(obj) = content.as_object_mut() {
+            for k in ["thread_title", "reply_to", "tag"] {
+                if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                    obj.insert(k.into(), v.clone());
+                }
+            }
+        }
+        let admitted_at = WallMs(uint(m, "admitted_at_utc_ms")?);
+        // A message without a fixture delivery is delivered (terminal, so it
+        // occupies no queue capacity).
+        let record = match deliveries.get(&id) {
+            Some(d) => {
+                let open = d
+                    .get("lease_open")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let holder = match d.get("lease_holder").and_then(Value::as_str) {
+                    Some(label) => Some(
+                        principals
+                            .get(label)
+                            .ok_or(format!("fixture: unknown lease_holder {label}"))?,
+                    ),
+                    // An open lease has a holder: the first driver when none is named.
+                    None if open => principals.values().find(|c| c.driver_id().is_some()),
+                    None => None,
+                };
+                let holder = match holder {
+                    Some(c) => {
+                        let driver = c.driver_id().ok_or("lease_holder is not a driver")?;
+                        // With one driver, `attach_epoch` equals `driver_epoch`.
+                        let given = |k: &str| d.get(k).and_then(Value::as_u64);
+                        let now = epochs.get(&(id.swarm, driver)).copied();
+                        let driver_epoch = given("driver_epoch").or(now).unwrap_or(1);
+                        Some(DriverRef {
+                            driver,
+                            idempotent_deliver: c.idempotent_deliver,
+                            driver_epoch,
+                            attach_epoch: given("attach_epoch").unwrap_or(driver_epoch),
+                        })
+                    }
+                    None => None,
+                };
+                let state = DeliveryState::parse(text(d, "state")?).ok_or("fixture state")?;
+                DeliveryRecord {
+                    delivery_id: parse(text(d, "delivery_id")?)?,
+                    message_id: id,
+                    sender: parse(from)?,
+                    recipient: parse(text(m, "to_member_id")?)?,
+                    status: DeliveryStatus::new(
+                        state,
+                        d.get("outcome_unknown")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                    withdrawn: false,
+                    exposed: d
+                        .get("exposed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(state == DeliveryState::Consumed)
+                        || d.get("lease_epoch")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|e| e > 0),
+                    lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
+                    lease_open: open,
+                    lease_holder: holder,
+                    admission_order: 0, // assigned by seed_message
+                    expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
+                    hold: hold(d)?,
+                    domain: fixture_domain(
+                        fixture,
+                        d,
+                        id.swarm,
+                        text(m, "to_member_id")?,
+                        holder.map(|h| h.driver),
+                    )?,
+                }
+            }
+            None => {
+                let recipient = text(m, "to_member_id")?;
+                let domain = fixture_domain(fixture, &json!({}), id.swarm, recipient, any_driver)?;
+                DeliveryRecord {
+                    delivery_id: DeliveryId::from_u128(
+                        u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
+                    ),
+                    message_id: id,
+                    sender: parse(from)?,
+                    recipient: parse(recipient)?,
+                    status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                    withdrawn: false,
+                    exposed: true,
+                    lease_epoch: 1,
+                    // An open lease has a holder and a domain.
+                    lease_open: any_driver.is_some() && domain.domain.is_some(),
+                    lease_holder: any_driver.map(|driver| DriverRef {
+                        driver,
+                        idempotent_deliver: false,
+                        driver_epoch: epochs.get(&(id.swarm, driver)).copied().unwrap_or(1),
+                        attach_epoch: epochs.get(&(id.swarm, driver)).copied().unwrap_or(1),
+                    }),
+                    admission_order: 0, // assigned by seed_message
+                    expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
+                    hold: None,
+                    domain,
+                }
+            }
+        };
+        let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
+        store.seed_message(record, admitted_at, bytes)?;
+    }
+    if deliveries.len() > list(fixture, "messages").len() {
+        return Err("fixture: a delivery has no message".into());
+    }
+    Ok(())
 }
 
 /// Stores every fixture driver that names no operator: in a real ledger only a stored driver

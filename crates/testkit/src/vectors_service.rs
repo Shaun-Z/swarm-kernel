@@ -275,6 +275,21 @@ struct Ctx<'a> {
 /// Runs one step. Forms: `{method, params}`; a member send `{caller: <member>, to}`;
 /// an idempotency send `{from_member, overrides}` on `base_params`. Params may use
 /// `use_cursor_from` and `from.use_session_from` to reference earlier results.
+/// Puts the session that an earlier step answered in the place of each
+/// `{"use_session_from": "<step>"}`.
+fn fill_sessions(params: &mut Value, results: &BTreeMap<String, Map<String, Value>>) -> R {
+    if let Some(name) = params.get("use_session_from").and_then(Value::as_str) {
+        let session = results.get(name).and_then(|r| r.get("session"));
+        *params = session.cloned().ok_or(format!("no session from {name}"))?;
+        return Ok(());
+    }
+    match params {
+        Value::Object(o) => o.values_mut().try_for_each(|v| fill_sessions(v, results)),
+        Value::Array(a) => a.iter_mut().try_for_each(|v| fill_sessions(v, results)),
+        _ => Ok(()),
+    }
+}
+
 fn run_step<S: FixtureStore>(
     h: &mut Harness<S>,
     step: &Value,
@@ -333,8 +348,31 @@ fn run_step<S: FixtureStore>(
             .ok_or("next_cursor")?;
         p.insert("cursor".into(), cursor);
     }
+    fill_sessions(&mut params, results)?;
     let caller = caller_of(h, step, ctx.caller)?;
-    Ok(h.call(&caller, text(step, "method")?, &params))
+    let method = text(step, "method")?;
+    // The operator approved exactly this request.
+    if step.get("approved") == Some(&json!(true)) {
+        h.approve("operator", method, &params)?;
+    }
+    // Lifecycle work of this kind, under the `intent_id` of the params, that the caller
+    // leases before it binds.
+    if let Some(kind) = step.get("intent") {
+        let member = text(&params, "member_id")?;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut intent = json!({"intent_id": field(&params, "intent_id")?, "kind": kind,
+            "member_id": member, "origin": "apply", "replay_key": format!("rk-{index}"),
+            "launch_digest": digest, "prompt_digest": digest});
+        if kind == "reset" {
+            let of = h.session_of(member)?;
+            let intent = intent.as_object_mut().ok_or("intent")?;
+            intent.insert("expected_session".into(), of);
+        }
+        h.seed_intents(&json!({"intents": [intent]}))?;
+        let work = json!({"swarm_id": h.swarm.to_string()});
+        ok(&h.call(&caller, "driver.intents", &work), "driver.intents")?;
+    }
+    Ok(h.call(&caller, method, &params))
 }
 
 /// Checks one step expectation against its response.
@@ -1226,23 +1264,15 @@ fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
             Some(ops) => ops.clone(),
             None => vec![case.clone()],
         };
-        let driver = h.by_role("driver")?;
         let mut last = None;
         for op in &ops {
             match op.get("op").and_then(Value::as_str) {
-                Some("grace_period_60000ms_elapsed") => {
-                    if let (Some(id), Some(s)) = (target, ce.str("during_grace_state")) {
-                        check(
-                            &format!("{name}: during grace"),
-                            h.status(&id).map(|x| x.state),
-                            Some(state(s)?),
-                        )?;
-                    }
-                    h.clock.advance_monotonic(60_000);
-                    h.tick()?;
-                }
+                Some("attach") => h.attach()?,
                 Some(other) => return Err(format!("unknown op `{other}`")),
-                None => last = Some(h.call(&driver, text(op, "method")?, field(op, "params")?)),
+                None => {
+                    let driver = h.by_role("driver")?;
+                    last = Some(h.call(&driver, text(op, "method")?, field(op, "params")?));
+                }
             }
         }
         if let Some(c) = ce.str("error_code") {
@@ -1264,7 +1294,6 @@ fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
                 )?;
             }
         }
-        ce.ignore(&["during_grace_state"]);
         ce.finish().map_err(|m| format!("{name}: {m}"))?;
     }
     check("all_cases_match", exp.bool("all_cases_match"), Some(true))?;

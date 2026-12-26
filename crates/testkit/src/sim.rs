@@ -57,8 +57,9 @@ pub enum SimOp {
     Deadline,
     AuthorizationLost,
     LeaseLapsed,
-    GraceExpired,
-    RestartWithinGrace,
+    /// The kernel starts again and runs its first timer pass: the attachment of every
+    /// lease is over (SPEC §14.2).
+    Restart,
 }
 
 /// Why a step was refused.
@@ -78,6 +79,8 @@ pub struct DeliverySim {
     pub driver: DriverTraits,
     /// The current lease is open (SPEC §7.1), kept as data as a store would.
     pub lease_open: bool,
+    /// Leases up to this epoch were issued to an attachment that is over.
+    revoked_to: u64,
     pub history: Vec<DeliveryState>,
     pub audit_events: usize,
 }
@@ -93,6 +96,7 @@ impl DeliverySim {
                     status.state,
                     DeliveryState::Admitted | DeliveryState::Queued
                 ),
+            revoked_to: 0,
             history: vec![status.state],
             audit_events: 0,
         }
@@ -145,6 +149,9 @@ impl DeliverySim {
                 if !by_holder || self.lease_epoch == 0 {
                     return Err(SimError::Code(ErrorCode::NotFound)); // never leased to the caller
                 }
+                if lease_epoch != 0 && lease_epoch <= self.revoked_to {
+                    return Err(SimError::Code(ErrorCode::Conflict)); // `epoch_advanced`
+                }
                 let context = ReportContext {
                     status: self.status,
                     lease_epoch: self.lease_epoch,
@@ -186,12 +193,12 @@ impl DeliverySim {
             }
             SimOp::Deadline => self.apply_event(DeliveryEvent::Deadline),
             SimOp::AuthorizationLost => self.apply_event(DeliveryEvent::AuthorizationLost),
-            SimOp::LeaseLapsed | SimOp::GraceExpired if state != DeliveryState::Dispatching => {
-                Ok(())
-            }
+            SimOp::LeaseLapsed if state != DeliveryState::Dispatching => Ok(()),
             SimOp::LeaseLapsed => self.apply_event(DeliveryEvent::LeaseLapsed),
-            SimOp::GraceExpired => self.apply_event(DeliveryEvent::GraceExpired),
-            SimOp::RestartWithinGrace => Ok(()),
+            SimOp::Restart => {
+                self.revoked_to = self.lease_epoch;
+                self.apply(SimOp::LeaseLapsed)
+            }
         }
     }
 }

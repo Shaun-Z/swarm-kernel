@@ -2,20 +2,19 @@
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::authority::{AuthorityRecord, CreatedRegistration};
-use swarm_kernel_core::binding::SessionOwner;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::error::Reason;
-use swarm_kernel_core::ids::{Epoch, ProjectId, SessionId, SwarmId};
+use swarm_kernel_core::ids::{ProjectId, SwarmId};
 use swarm_kernel_core::lineage::LifecycleWrite;
 use swarm_kernel_core::policy::PolicyFormat;
 use swarm_kernel_core::traits::{NewSwarm, PrincipalRef};
-use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SwarmRecord};
+use swarm_kernel_core::traits::{PolicyRecord, SwarmRecord};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::lifecycle::PlanAction;
 use swarm_kernel_proto::text::{Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
     PolicyCommitParams, PolicyCommitResult, PolicyGetParams, PolicyGetResult, PolicyWire,
-    SessionBindParams, SessionBindResult, SessionRef, SwarmCreateParams, SwarmCreateResult,
+    SessionBindParams, SwarmCreateParams, SwarmCreateResult,
 };
 
 use super::intents::PlanRequest;
@@ -257,61 +256,18 @@ impl<S: Store> Service<S> {
     pub(crate) fn session_bind(&mut self, caller: &Caller, p: SessionBindParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
-        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::SessionBind, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
-        // `kernel` Swarms bind only by completing a lifecycle intent (SPEC §14.3).
+        // The host of a `native` Swarm binds its members. A `kernel` Swarm binds only by
+        // completing a lifecycle intent (SPEC §14.3).
         let authority = self.authority_of(&swarm)?;
-        if authority.is_kernel() {
-            return self.kernel_session_bind(caller, p, authority, key, digest);
+        if !authority.is_kernel() {
+            return Err(refused(Reason::NotKernelPrimary));
         }
-        if p.intent_id.is_some() {
-            return Err(invalid("intent_id applies only to kernel Swarms"));
-        }
-        let member = p.member_id.0.clone();
-        let policy = self.policy(&swarm)?.ok_or_else(not_found)?;
-        if policy.member(&member).is_none() {
-            return Err(not_found());
-        }
-        let previous = self.store.current_session(&swarm, &member)?;
-        // The next epoch follows the latest session, also an ended one (SPEC §15.4).
-        let epoch = match self.store.latest_session(&swarm, &member)? {
-            None => Epoch::FIRST,
-            Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
-        };
-        let session_id = SessionId::generate(self.random.as_ref()).map_err(random_error)?;
-        let reference = |id: SessionId, epoch: Epoch| -> Result<SessionRef, KernelError> {
-            Ok(SessionRef {
-                session_id: Str(id),
-                epoch: Positive::try_from(epoch.get()).map_err(|_| KernelError::Internal)?,
-            })
-        };
-        let result = to_object(&SessionBindResult {
-            session: reference(session_id, epoch)?,
-            revoked: previous
-                .as_ref()
-                .map(|prev| reference(prev.session_id, prev.epoch))
-                .transpose()?,
-        })?;
-        let record = SessionRecord {
-            session_id,
-            swarm,
-            member,
-            epoch,
-            owner: SessionOwner::Driver(driver),
-            binding: serde_json::to_vec(&p.binding).map_err(|_| KernelError::Internal)?,
-            ended: None,
-            suspended: None,
-        };
-        let op = self.operation(key, digest, &result)?;
-        self.store.bind_session(record, op)?;
-        self.committed()?;
-        // The member's queued work is now leasable through this driver.
-        self.mark_available_for(driver, &swarm);
-        Ok((result, Vec::new()))
+        self.kernel_session_bind(caller, p, authority, key, digest)
     }
 }
 

@@ -242,7 +242,7 @@ fn transition(v: &Value) -> Result<TransitionRecord, String> {
 /// An authority record from its fixture form: the `authority_record` wire fields
 /// plus `registration`, `registration_revision`, `registered_at_ms` and
 /// `lineage_revision`. Omitted values are those of a never-switched Swarm.
-fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
+pub(crate) fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
     let mut r =
         AuthorityRecord::registered(swarm, WallMs(opt_uint(v, "registered_at_ms", 0)), None);
     if let Some(a) = v.get("authority").and_then(Value::as_str) {

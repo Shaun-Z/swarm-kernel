@@ -1042,8 +1042,7 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
             "deadline_elapsed" => SimOp::Deadline,
             "authorization_lost" => SimOp::AuthorizationLost,
             "lease_lapsed" | "lease_ttl_elapsed" => SimOp::LeaseLapsed,
-            "kernel_restart_and_grace_elapsed" => SimOp::GraceExpired,
-            "kernel_restart_within_grace" => SimOp::RestartWithinGrace,
+            "kernel_restart" => SimOp::Restart,
             // 39b6938 implements this path as reconcile evidence `refused`.
             "reconcile_failed_per_adr_034151" => SimOp::Reconcile {
                 lease_epoch: epoch,

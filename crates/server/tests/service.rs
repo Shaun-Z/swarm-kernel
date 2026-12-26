@@ -6,7 +6,9 @@
 macro_rules! service_tests {
     ($store:ty) => {
     use serde_json::{Value, json};
+    use swarm_kernel_core::authority::Authority;
     use swarm_kernel_core::delivery::DeliveryState;
+    use swarm_kernel_core::traits::AuthorityStore as _;
     use swarm_kernel_core::ids::DeliveryId;
     use swarm_kernel_server::Event;
     use swarm_kernel_server::conn::{Connection, Step};
@@ -52,12 +54,12 @@ macro_rules! service_tests {
     /// alice, bob and carol bound through `driver`; D1 alice→bob and D2 carol→bob queued.
     fn fixture(idempotent: bool) -> Value {
         let caps = if idempotent {
-            json!(["ack", "idempotent_deliver"])
+            json!(["ack", "lifecycle", "idempotent_deliver"])
         } else {
-            json!(["ack"])
+            json!(["ack", "lifecycle"])
         };
         json!({
-            "policy": policy(), "policy_revision": 1,
+            "attached": true, "policy": policy(), "policy_revision": 1,
             "principals": {
                 "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": caps}},
@@ -74,6 +76,33 @@ macro_rules! service_tests {
 
     fn harness() -> Harness<S> {
         Harness::<S>::from_fixture(&fixture(false)).unwrap()
+    }
+
+    /// The driver leases an intent to bind `member`, whose session it is to replace if there is
+    /// one, and gets the params of that bind.
+    fn to_bind(h: &mut Harness<S>, member: &str) -> Value {
+        let intent = "int_0123456789ABCDEFGHJKMNPQRS";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut i = json!({"intent_id": intent, "kind": "create", "member_id": member,
+            "origin": "apply", "replay_key": "rk", "launch_digest": digest,
+            "prompt_digest": digest});
+        if let Ok(session) = h.session_of(member) {
+            i["kind"] = json!("reset");
+            i["expected_session"] = session;
+        }
+        h.seed_intents(&json!({"intents": [i]})).unwrap();
+        let d = h.caller("driver").unwrap();
+        let work = h.call(&d, "driver.intents", &json!({"swarm_id": SWARM}));
+        assert_eq!(work.result.unwrap()["intents"][0]["intent_id"], json!(intent));
+        json!({"swarm_id": SWARM, "member_id": member, "intent_id": intent,
+            "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "bind"})
+    }
+
+    /// The host of this Swarm still has it, so a policy needs no approval.
+    fn native() -> Harness<S> {
+        let mut f = fixture(false);
+        f["attached"] = json!(false);
+        Harness::<S>::from_fixture(&f).unwrap()
     }
 
     fn send(
@@ -105,7 +134,11 @@ macro_rules! service_tests {
         point: &'static str,
         op: impl Fn(&mut Harness<S>) -> swarm_kernel_testkit::harness::Response,
     ) {
-        let mut h = harness();
+        let policy = point == points::COMMIT_POLICY;
+        let mut h = if policy { native() } else { harness() };
+        if point == points::LIFECYCLE {
+            to_bind(&mut h, "lead");
+        }
         let before = h.service.store().snapshot_text();
         h.faults.arm(point, 1);
         let r = op(&mut h);
@@ -135,12 +168,13 @@ macro_rules! service_tests {
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         });
-        atomic(points::BIND_SESSION, |h| {
+        atomic(points::LIFECYCLE, |h| {
             let d = h.caller("driver").unwrap();
             h.call(
                 &d,
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
+                "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
                 "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
             )
         });
@@ -170,7 +204,7 @@ macro_rules! service_tests {
 
     #[test]
     fn a_fault_after_commit_loses_only_the_response() {
-        let mut h = harness();
+        let mut h = native();
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(commit(&mut h, 1, "op-1").code(), Some("internal"));
         // The change is durable, and the retry returns the original result.
@@ -267,6 +301,8 @@ macro_rules! service_tests {
         let big_id = big.ok().unwrap()["message_id"].clone();
         let big_dlv: DeliveryId = big.ok().unwrap()["delivery_id"].as_str().unwrap().parse().unwrap();
         let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let o = h.caller("operator").unwrap();
         let get = h.call(&o, "message.get", &json!({"message_id": big_id}));
         assert_eq!(get.code(), Some("internal"));
@@ -317,6 +353,8 @@ macro_rules! service_tests {
         h.clock.advance(600_000);
         let behind = send(&mut h, "alice", "carol", "behind").ok().unwrap()["delivery_id"].clone();
         let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let lease = |h: &mut Harness<S>, max: u64| -> Vec<Value> {
             h.call(&d, "driver.lease", &json!({"max": max})).ok().unwrap()["leases"]
                 .as_array().unwrap().iter().map(|l| l["delivery_id"].clone()).collect()
@@ -760,26 +798,100 @@ macro_rules! service_tests {
         // A newer alice → bob message is queued behind; carol was served least recently.
         send(&mut h, "alice", "bob", "again").ok().unwrap();
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
+        let d = h.caller("driver").unwrap();
         let next = h.call(&d, "driver.lease", &json!({"max": 1}));
         assert_eq!(next.ok().unwrap()["leases"][0]["delivery_id"], json!(D2));
     }
 
+    /// Two leases from before a restart: D1 of `driver`, which declared no
+    /// `idempotent_deliver`, and D3 of `sure`, which did.
+    fn leased_by_two() -> Harness<S> {
+        let mut f = fixture(false);
+        f["principals"]["sure"] = json!({"kind": "driver", "id": SURE, "scopes": [SWARM],
+            "capabilities": ["ack", "lifecycle", "idempotent_deliver"]});
+        f["sessions"][2]["driver_id"] = json!(SURE);
+        f["deliveries"][0] = dlv(D1, 1, "dispatching", 1, false);
+        f["deliveries"][2] = dlv(D3, 3, "dispatching", 1, false);
+        f["deliveries"][2]["lease_holder"] = json!("sure");
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
+        h.tick().unwrap();
+        for d in [D1, D3] {
+            assert_eq!(h.status(&id(d)).unwrap().state, DeliveryState::Dispatching);
+        }
+        h.restart().unwrap()
+    }
+
+    const SURE: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+
+    fn is(h: &Harness<S>, d: &str, state: DeliveryState, unknown: bool) {
+        let s = h.status(&id(d)).unwrap();
+        assert_eq!((s.state, s.outcome_unknown), (state, unknown), "{d}");
+    }
+
+    /// SPEC §14.2: a restart ends every attachment, so every lease from before it
+    /// lapses by its recorded capability, at the latest with the first timer pass.
     #[test]
-    fn restart_grace_then_lapse_rule() {
-        let mut h = harness();
-        let d = h.caller("driver").unwrap();
-        h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
+    fn the_first_timer_pass_after_a_restart_lapses_every_lease() {
+        let mut h = leased_by_two();
+        h.tick().unwrap();
+        is(&h, D1, DeliveryState::Uncertain, true);
+        is(&h, D3, DeliveryState::Queued, true);
+    }
+
+    /// A driver may be back before the first timer pass. Its attach does the same, and
+    /// what it leases again is the same delivery.
+    #[test]
+    fn an_attach_before_the_first_timer_pass_lapses_every_lease() {
+        let mut h = leased_by_two();
+        h.attach().unwrap();
+        is(&h, D1, DeliveryState::Uncertain, true);
+        is(&h, D3, DeliveryState::Queued, true);
+        let d = h.caller("sure").unwrap();
+        let again = h.call(&d, "driver.lease", &json!({"max": 16})).result.unwrap();
+        assert_eq!(again["leases"][0]["delivery_id"], json!(D3), "{again:?}");
+        assert_eq!(again["leases"][0]["lease_epoch"], json!(2));
+        is(&h, D3, DeliveryState::Dispatching, true);
+        assert_eq!(again["leases"].as_array().unwrap().len(), 1);
+    }
+
+    /// After a restart only `driver.reconcile` brings late evidence.
+    #[test]
+    fn late_evidence_after_a_restart_comes_by_reconcile_only() {
+        for (evidence, state, unknown) in [
+            ("handed_off", DeliveryState::HandedOff, true),
+            ("not_attempted", DeliveryState::Uncertain, true),
+            ("unknown", DeliveryState::Uncertain, true),
+        ] {
+            let mut h = leased_by_two();
+            h.attach().unwrap();
+            let d = h.caller("driver").unwrap();
+            let report = json!({"delivery_id": D1, "lease_epoch": 1,
+                "outcome": {"kind": "handed_off"}});
+            let r = h.call(&d, "driver.report", &report);
+            assert_eq!(r.code(), Some("conflict"));
+            let body: Value = serde_json::from_slice(&r.raw).unwrap();
+            assert_eq!(body["error"]["data"]["reason"], json!("epoch_advanced"));
+            is(&h, D1, DeliveryState::Uncertain, true);
+            let entry = json!({"delivery_id": D1, "lease_epoch": 1, "evidence": evidence});
+            let r = h.call(&d, "driver.reconcile", &json!({"sessions": [], "deliveries": [entry]}));
+            assert!(r.ok().is_some(), "{evidence}: {:?}", r.code());
+            is(&h, D1, state, unknown);
+        }
+    }
+
+    /// The revocation asks for no authority: nothing else would end such a lease.
+    #[test]
+    fn a_lease_of_a_swarm_that_is_not_of_the_kernel_lapses_too() {
+        let mut f = fixture(true);
+        f["deliveries"][0] = dlv(D1, 1, "dispatching", 1, false);
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
+        let mut native = h.service.store().authority(&h.swarm).unwrap().unwrap();
+        native.authority = Authority::Native;
+        FixtureStore::seed_authority(h.service.store_mut(), native).unwrap();
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(59_999);
         h.tick().unwrap();
-        assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Dispatching);
-        h.clock.advance_monotonic(1);
-        h.tick().unwrap();
-        let s = h.status(&id(D1)).unwrap();
-        assert_eq!(
-            (s.state, s.outcome_unknown),
-            (DeliveryState::Uncertain, true)
-        );
+        is(&h, D1, DeliveryState::Queued, true);
     }
 
     #[test]
@@ -853,10 +965,9 @@ macro_rules! service_tests {
         let mut h = harness();
         let d = h.caller("driver").unwrap();
         // alice rebinds (epoch 2) after D1 was admitted.
-        let bind = json!({"swarm_id": SWARM, "member_id": "alice",
-            "binding": {"kind": "paseo", "agent_id": "new"}, "operation_id": "rebind"});
+        let bind = to_bind(&mut h, "alice");
         assert_eq!(
-            h.call(&d, "session.bind", &bind).ok().unwrap()["session"]["epoch"],
+            h.call(&d, "session.bind", &bind).result.unwrap()["session"]["epoch"],
             json!(2)
         );
         let lease = h.call(&d, "driver.lease", &json!({"max": 1}));
@@ -999,32 +1110,20 @@ macro_rules! service_tests {
     }
 
     #[test]
-    fn a_failed_grace_write_is_retried_and_keeps_the_others() {
+    fn a_failed_revocation_is_retried_and_keeps_the_others() {
         let mut h = harness();
         let d = h.caller("driver").unwrap();
         h.call(&d, "driver.lease", &json!({"max": 16}))
             .ok()
             .unwrap();
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(60_000);
-        // The first lapse write fails; the second delivery still lapses.
-        h.faults.arm(points::APPLY, 1);
+        // The write of both fails, and then the one of the first alone.
+        h.faults.arm(points::APPLY, 2);
         h.tick().unwrap();
-        let states = |h: &Harness<S>| {
-            (
-                h.status(&id(D1)).unwrap().state,
-                h.status(&id(D2)).unwrap().state,
-            )
-        };
-        assert_eq!(
-            states(&h),
-            (DeliveryState::Dispatching, DeliveryState::Uncertain)
-        );
+        is(&h, D1, DeliveryState::Dispatching, false);
+        is(&h, D2, DeliveryState::Uncertain, true);
         h.tick().unwrap();
-        assert_eq!(
-            states(&h),
-            (DeliveryState::Uncertain, DeliveryState::Uncertain)
-        );
+        is(&h, D1, DeliveryState::Uncertain, true);
     }
 
     #[test]
@@ -1093,7 +1192,9 @@ macro_rules! service_tests {
     #[test]
     fn the_capability_recorded_with_a_lease_governs_its_transitions() {
         // Leased by a driver without idempotent_deliver...
-        let mut h = harness();
+        let mut f = fixture(false);
+        f["passphrases"] = json!(["operator"]);
+        let mut h = Harness::<S>::from_fixture(&f).unwrap();
         let d = h.caller("driver").unwrap();
         h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
         h.clock.advance_monotonic(120_000);
@@ -1101,6 +1202,7 @@ macro_rules! service_tests {
         let resolve = json!({"swarm_id": SWARM, "delivery_id": D1, "action": "requeue",
             "accept_duplicate": true, "operation_id": "rq"});
         let op = h.caller("operator").unwrap();
+        h.approve("operator", "delivery.resolve", &resolve).unwrap();
         h.call(&op, "delivery.resolve", &resolve).ok().unwrap();
         h.call(&d, "driver.lease", &json!({"max": 16}))
             .ok()

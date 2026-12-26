@@ -696,7 +696,6 @@ fn delivery_available_is_paced_per_driver() {
     let mut f = with(fixture(), "authority", kernel(1));
     f["principals"]["operator"]["scopes"] = json!([SWARM, OTHER]);
     f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
-    let policy = f["policy"].clone();
     run(
         json!({"fixture": f, "steps": [
             attach("a", "w", 1, 1),
@@ -704,13 +703,6 @@ fn delivery_available_is_paced_per_driver() {
             send_on("k2", Some("w")),
             {"name": "k3", "advance_ms": 100, "connection": "w", "caller": "driver_a",
                 "method": "message.send", "params": send_on("k3", None)["params"]},
-            {"name": "policy", "caller": "operator", "method": "policy.commit", "params": {
-                "swarm_id": OTHER, "expected_revision": 0,
-                "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy,
-                "operation_id": "pc-other"}},
-            {"name": "bind", "caller": "driver_a", "method": "session.bind", "params": {
-                "swarm_id": OTHER, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": "agent-o"}, "operation_id": "b-other"}},
             {"name": "k4", "advance_ms": 100, "connection": "w", "caller": "driver_a",
                 "method": "message.send", "params": send_on("k4", None)["params"]}
         ]}),
@@ -720,7 +712,6 @@ fn delivery_available_is_paced_per_driver() {
             {"name": "k2", "events": ["message.state"]},
             {"name": "k3", "events":
                 ["message.state", "delivery.available", "inbox.available"]},
-            {"name": "bind", "events": []},
             {"name": "k4", "events":
                 ["message.state", "delivery.available", "inbox.available"]}
         ]}),

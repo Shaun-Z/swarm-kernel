@@ -134,9 +134,7 @@ pub mod points {
     pub const COMMIT_POLICY: &str = "store.commit_policy";
     pub const POLICY_AFTER_CAS: &str = "store.commit_policy.after_cas";
     pub const POLICY_COMMIT: &str = "store.commit_policy.commit";
-    pub const BIND_SESSION: &str = "store.bind_session";
     pub const BIND_AFTER_EPOCH: &str = "store.bind_session.after_epoch";
-    pub const BIND_COMMIT: &str = "store.bind_session.commit";
     pub const PRUNE: &str = "store.prune";
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
     pub const PRINCIPAL: &str = "store.principal";
@@ -203,7 +201,7 @@ pub mod points {
     pub const READ: &str = "store.read";
 
     /// Every point inside a write transaction, for crash matrices.
-    pub const WRITE_POINTS: [&str; 22] = [
+    pub const WRITE_POINTS: [&str; 20] = [
         ADMIT,
         ADMIT_AFTER_SEQ,
         ADMIT_AFTER_MESSAGE,
@@ -222,9 +220,7 @@ pub mod points {
         COMMIT_POLICY,
         POLICY_AFTER_CAS,
         POLICY_COMMIT,
-        BIND_SESSION,
         BIND_AFTER_EPOCH,
-        BIND_COMMIT,
         PRUNE,
     ];
 
@@ -1235,13 +1231,13 @@ fn insert_delivery(
             int(d.expires_at.0)?,
             int(d.admission_order)?,
             d.lease_holder
-                .and_then(|h| h.driver_epoch)
+                .map(|h| h.driver_epoch)
                 .map(int)
                 .transpose()?,
             d.hold.and_then(|h| h.remaining_ms).map(int).transpose()?,
             d.hold.map(|h| int(h.hard_end.0)).transpose()?,
             d.lease_holder
-                .and_then(|h| h.attach_epoch)
+                .map(|h| h.attach_epoch)
                 .map(int)
                 .transpose()?,
             d.domain.domain.as_ref().map(|x| x.principal.to_string()),
@@ -2744,23 +2740,6 @@ impl ControlStore for SqliteStore {
         self.count_rows(rows.len());
         Ok(rows)
     }
-
-    fn bind_session(
-        &mut self,
-        session: SessionRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError> {
-        self.write(
-            points::BIND_SESSION,
-            points::BIND_COMMIT,
-            Of::Swarm(&session.swarm, "session, delivery or credential"),
-            |tx, faults| {
-                bind_session_in(tx, faults, &session, false, operation.at)?;
-                credential::settle_in(tx, &session.swarm, operation.at, &BTreeSet::new(), false)?;
-                record_operation(tx, &operation)
-            },
-        )
-    }
 }
 
 /// Writes a delivery's deduplication domain and stranded mark (SPEC §15.9). The
@@ -2837,8 +2816,8 @@ pub(crate) fn apply_transitions(
                 holder.map(|h| h.driver.to_string()),
                 holder.is_some_and(|h| h.idempotent_deliver),
                 terminal_at.map(|t| int(t.0)).transpose()?,
-                holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
-                holder.and_then(|h| h.attach_epoch).map(int).transpose()?,
+                holder.map(|h| h.driver_epoch).map(int).transpose()?,
+                holder.map(|h| h.attach_epoch).map(int).transpose()?,
                 record.exposed || w.exposes(),
             ],
         )
@@ -2975,7 +2954,7 @@ pub(crate) fn end_session_in(
     }
 }
 
-/// The compare-and-set epoch write of [`ControlStore::bind_session`], inside a
+/// The compare-and-set epoch write of a bind (`LifecycleWrite::session`), inside a
 /// caller's transaction (also used by intent-completing binds).
 /// Refuses with [`StoreError::Revoked`] when `driver` is a stored principal that is
 /// revoked (Lead #224 B3): `principal revoke` runs in another process and may have

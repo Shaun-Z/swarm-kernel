@@ -39,7 +39,7 @@ fn run(input: Value, expected: Value, what: &str) {
 }
 
 /// `alice` may message `bob` unless `denied`; the `lead` may message everybody.
-fn fixture(authority: &str, denied: bool) -> Value {
+fn fixture(denied: bool) -> Value {
     let rows = [
         (FIRST, "alice", "bob", "queued", MINUTE),
         (SECOND, "alice", "bob", "queued", 30 * MINUTE),
@@ -63,8 +63,6 @@ fn fixture(authority: &str, denied: bool) -> Value {
         );
     }
     let scope = if denied { json!(["lead"]) } else { json!("*") };
-    // A `native` Swarm leases only while no switch was ever started (SPEC §14.2).
-    let revision = u64::from(authority == "kernel");
     json!({
         "clock": {"now_utc_ms": NOW},
         "policy": {
@@ -82,7 +80,7 @@ fn fixture(authority: &str, denied: bool) -> Value {
             ],
             "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         },
-        "authority": {SWARM: {"authority": authority, "native_mode": "off", "mode_revision": revision}},
+        "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
         "principals": {"driver": {"kind": "driver", "id": DRV, "scopes": [SWARM],
             "capabilities": ["ack"]}},
         "sessions": [
@@ -96,13 +94,11 @@ fn fixture(authority: &str, denied: bool) -> Value {
     })
 }
 
-/// The lease of every kind of session: a `native` Swarm and a `kernel`
-/// Swarm, whose Driver must be attached.
-fn sessions() -> Vec<(&'static str, Vec<Value>)> {
-    let attach = json!({"name": "attach", "connection": "w", "caller": "driver",
+/// The Driver must be attached before it leases.
+fn attach() -> Value {
+    json!({"name": "attach", "connection": "w", "caller": "driver",
         "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
-            "expected_mode_revision": 1, "operation_id": "op-attach"}});
-    vec![("native", Vec::new()), ("kernel", vec![attach])]
+            "expected_mode_revision": 1, "operation_id": "op-attach"}})
 }
 
 fn lease(advance_ms: u64) -> Value {
@@ -114,61 +110,55 @@ fn lease(advance_ms: u64) -> Value {
 /// its pair waits behind it, and the next timer pass settles it and frees the pair.
 #[test]
 fn a_message_whose_time_is_over_goes_to_nobody() {
-    for (authority, first) in sessions() {
-        let what = authority;
-        let steps = |rest: Vec<Value>| [first.clone(), rest].concat();
-
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
+    let steps = |rest: Vec<Value>| [vec![attach()], rest].concat();
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
                 vec![lease(MINUTE - 1)])}),
-            json!({"step_expectations": [
+        json!({"step_expectations": [
                     {"name": "lease", "leases": [FIRST, OTHER_SENDER]}]}),
-            &format!("{what}, before"),
-        );
-        // No timer pass ran: the lease changed neither the message nor the one that
-        // was already handed to the Driver.
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
+        "before",
+    );
+    // No timer pass ran: the lease changed neither the message nor the one that
+    // was already handed to the Driver.
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
                 vec![lease(MINUTE)])}),
-            json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
+        json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                 "delivery_states": {
                     FIRST: {"state": "queued", "lease_epoch": 0},
                     SECOND: {"state": "queued", "lease_epoch": 0},
                     RUNNING: {"state": "dispatching", "lease_epoch": 1}},
                 "audit_counts": {"delivery.deadline": 0}}),
-            &format!("{what}, at the deadline"),
-        );
-        let mut again = lease(0);
-        again["name"] = json!("again");
-        run(
-            json!({"fixture": fixture(authority, false), "steps": steps(
+        "at the deadline",
+    );
+    let mut again = lease(0);
+    again["name"] = json!("again");
+    run(
+        json!({"fixture": fixture(false), "steps": steps(
                 vec![lease(MINUTE), json!({"name": "pass", "tick": true}), again])}),
-            json!({"step_expectations": [
+        json!({"step_expectations": [
                     {"name": "lease", "leases": [OTHER_SENDER]},
                     {"name": "again", "leases": [SECOND]}],
                 "delivery_states": {
                     FIRST: {"state": "expired", "lease_epoch": 0},
                     RUNNING: {"state": "uncertain", "lease_epoch": 1}},
                 "audit_counts": {"delivery.deadline": 2}}),
-            &format!("{what}, after the pass"),
-        );
-    }
+        "after the pass",
+    );
 }
 
 /// The deadline comes before the authorization: a lease does not settle the message as
 /// one whose sender lost the permission.
 #[test]
 fn the_deadline_is_checked_before_the_authorization() {
-    for (authority, first) in sessions() {
-        let steps = |advance: u64| [first.clone(), vec![lease(advance)]].concat();
-        for (advance, state, lost) in [(MINUTE - 1, "expired", 2), (MINUTE, "queued", 0)] {
-            run(
-                json!({"fixture": fixture(authority, true), "steps": steps(advance)}),
-                json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
+    let steps = |advance: u64| vec![attach(), lease(advance)];
+    for (advance, state, lost) in [(MINUTE - 1, "expired", 2), (MINUTE, "queued", 0)] {
+        run(
+            json!({"fixture": fixture(true), "steps": steps(advance)}),
+            json!({"step_expectations": [{"name": "lease", "leases": [OTHER_SENDER]}],
                     "delivery_states": {FIRST: {"state": state, "lease_epoch": 0}},
                     "audit_counts": {"delivery.authorization_lost": lost}}),
-                &format!("{authority}, {advance} ms"),
-            );
-        }
+            &format!("{advance} ms"),
+        );
     }
 }

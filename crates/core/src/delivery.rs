@@ -104,8 +104,6 @@ pub enum DeliveryEvent {
     ReportUncertain,
     /// The lease TTL lapsed without a report.
     LeaseLapsed,
-    /// The restart grace period ended with the delivery still `dispatching`.
-    GraceExpired,
     /// The persisted `expires_at` passed.
     Deadline,
     /// The sender lost authorization before dispatch.
@@ -178,7 +176,7 @@ impl DeliveryEvent {
     }
 
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 23] = [
+    pub const ALL: [DeliveryEvent; 22] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -186,7 +184,6 @@ impl DeliveryEvent {
         DeliveryEvent::ReportRefused { retryable: false },
         DeliveryEvent::ReportUncertain,
         DeliveryEvent::LeaseLapsed,
-        DeliveryEvent::GraceExpired,
         DeliveryEvent::Deadline,
         DeliveryEvent::AuthorizationLost,
         DeliveryEvent::AuthorizationLoss {
@@ -303,9 +300,7 @@ pub fn transition(
         (S::Dispatching, E::ReportRefused { retryable: false } | E::ReconcileRefused) => {
             Ok(Transition::to(S::Failed, unknown))
         }
-        (S::Dispatching, E::ReportUncertain | E::LeaseLapsed | E::GraceExpired) => {
-            Ok(unknown_outcome)
-        }
+        (S::Dispatching, E::ReportUncertain | E::LeaseLapsed) => Ok(unknown_outcome),
         // In flight: a deadline never yields `expired` (ADR 034151 §3).
         (S::Dispatching, E::Deadline) => Ok(Transition::to(S::Uncertain, true)),
         // SPEC §7.1: the evidence covers only the current lease, so the flag is kept.
@@ -589,7 +584,6 @@ mod tests {
             ),
             (S::Dispatching, None, E::ReportUncertain, None, lapse),
             (S::Dispatching, None, E::LeaseLapsed, None, lapse),
-            (S::Dispatching, None, E::GraceExpired, None, lapse),
             (
                 S::Dispatching,
                 None,

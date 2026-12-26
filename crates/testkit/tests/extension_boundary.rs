@@ -614,8 +614,8 @@ mod tests {
         ),
         (
             "server/src/methods/authority.rs",
-            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
-            &[("open_phase", 1), ("was_switched", 1)],
+            "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open",
+            &[("open_phase", 1)],
         ),
         (
             "server/src/methods/availability.rs",

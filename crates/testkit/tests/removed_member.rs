@@ -72,9 +72,7 @@ mod tests {
         }))
         .expect("harness");
         if authority == "kernel" {
-            let p = json!({"swarm_id": SWARM, "worker_generation": 1,
-                "binding_kinds": ["paseo"], "operation_id": "att"});
-            ok(&call(&mut h, "driver", "driver.attach", &p));
+            attach(&mut h);
         }
         h
     }
@@ -209,28 +207,43 @@ mod tests {
     /// One delivery in every open state to or from alice, and two that are not hers.
     fn waiting<S: FixtureStore>(authority: &str) -> Harness<S> {
         let mut h = harness::<S>(authority);
+        if authority == "kernel" {
+            mail(&mut h);
+            spawn(&mut h, LEAD, "kid");
+            send(&mut h, LEAD, "kid", "other-kid");
+            return h;
+        }
+        let host = h.to_kernel().expect("kernel");
+        attach(&mut h);
+        mail(&mut h);
+        h.to_host(host).expect("host");
+        h
+    }
+
+    fn attach<S: FixtureStore>(h: &mut Harness<S>) {
+        let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "att"});
+        ok(&call(h, "driver", "driver.attach", &p));
+    }
+
+    fn mail<S: FixtureStore>(h: &mut Harness<S>) {
         let lease = |h: &mut Harness<S>, id: &str| {
             let r = ok(&call(h, "driver", "driver.lease", &json!({"max": 1})));
             assert_eq!(r["leases"][0]["delivery_id"], *id, "{r}");
         };
-        let unknown = send(&mut h, LEAD, "alice", "to-unknown");
-        lease(&mut h, &unknown);
+        let unknown = send(h, LEAD, "alice", "to-unknown");
+        lease(h, &unknown);
         let p = json!({"delivery_id": unknown, "lease_epoch": 1,
             "outcome": {"kind": "uncertain"}});
-        ok(&call(&mut h, "driver", "driver.report", &p));
-        let leased = send(&mut h, ALICE, "lead", "from-dispatching");
-        lease(&mut h, &leased);
+        ok(&call(h, "driver", "driver.report", &p));
+        let leased = send(h, ALICE, "lead", "from-dispatching");
+        lease(h, &leased);
         let p = json!({"swarm_id": SWARM, "delivery_id": unknown, "action": "requeue",
             "accept_duplicate": true, "operation_id": "requeue"});
-        ok(&approved(&mut h, "delivery.resolve", &p, 90));
-        send(&mut h, LEAD, "alice", "to-queued");
-        send(&mut h, ALICE, "bob", "from-queued");
-        send(&mut h, LEAD, "bob", "other");
-        if authority == "kernel" {
-            spawn(&mut h, LEAD, "kid");
-            send(&mut h, LEAD, "kid", "other-kid");
-        }
-        h
+        ok(&approved(h, "delivery.resolve", &p, 90));
+        send(h, LEAD, "alice", "to-queued");
+        send(h, ALICE, "bob", "from-queued");
+        send(h, LEAD, "bob", "other");
     }
 
     /// A policy commit with an `archive` for each of `ended`.
@@ -399,9 +412,9 @@ mod tests {
             assert_eq!(states(&mut h), want);
         }
 
-        /// A member that is removed on a `native` Swarm and comes back is another one: the
-        /// epoch goes on, and nothing of her first session works.
-        pub fn a_member_that_comes_back_on_native_has_another_session<S: FixtureStore>() {
+        /// A member that is removed on a `native` Swarm and comes back is another one: nothing
+        /// of her first session works.
+        pub fn a_member_that_comes_back_on_native_has_no_session<S: FixtureStore>() {
             let mut h = harness::<S>("native");
             let old = session_of(&h, "alice").expect("session");
             let id = |s: &Value| s["session_id"].as_str().expect("id").parse().expect("id");
@@ -423,10 +436,12 @@ mod tests {
             assert_eq!(end(&h, &old), Some(SessionEndReason::Terminated));
             let p = json!({"swarm_id": SWARM, "member_id": "alice", "operation_id": "again",
                 "binding": {"kind": "paseo", "agent_id": "alice-2"}});
-            let new = ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone();
-            let next = old["epoch"].as_u64().and_then(|e| e.checked_add(1));
-            assert_eq!(new["epoch"].as_u64(), next);
-            assert_eq!(session_of(&h, "alice"), Some(new));
+            // The host decides who runs her. The kernel takes no session of her there.
+            assert_eq!(
+                call(&mut h, "driver", "session.bind", &p).code(),
+                Some("conflict")
+            );
+            assert_eq!(session_of(&h, "alice"), None);
             // Her first session sends nothing and says nothing about her.
             let p = json!({"swarm_id": SWARM, "from": old, "to": "lead", "thread_id": "t",
                 "summary": "s", "body": "b", "idempotency_key": "late"});
@@ -526,7 +541,7 @@ mod tests {
                 "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 41,
                 "expected_mode_revision": 0, "expected_policy_revision": 2,
                 "expected_lineage_revision": 0, "expected_placement_revision": 0,
-                "expected_driver_epoch": 0});
+                "expected_driver_epoch": 1});
             let begun = ok(&approved(&mut h, "paseo.swarm.mode.begin", &p, 7));
             let p = json!({"operation_id": "end", "transition_id": begun["transition_id"],
                 "bindings": [{"member_id": "lead", "driver_id": DRV,
@@ -557,7 +572,7 @@ mod tests {
         an_adopted_member_keeps_its_deliveries,
         a_removed_parent_and_its_child,
         a_native_commit_ends_the_session_and_settles_nothing,
-        a_member_that_comes_back_on_native_has_another_session,
+        a_member_that_comes_back_on_native_has_no_session,
     );
 
     /// A commit that fails, at whichever step, changes no delivery.

@@ -24,7 +24,7 @@ mod tests {
     use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
     use swarm_kernel_server::caller::Caller;
     use swarm_kernel_store::SqliteStore;
-    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::backend::{FixtureStore, bind_session};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -247,10 +247,7 @@ mod tests {
         issue(&mut h, 2, "alice", ALICE, DRV_B);
         issue(&mut h, 3, "lead", LEAD, DRV_A);
         let next = session("sess_7123456789ABCDEFGHJKMNPQRS", "alice", 2);
-        h.service
-            .store_mut()
-            .bind_session(next, operation(1))
-            .expect("bind");
+        bind_session(h.service.store_mut(), next, operation(1)).expect("bind");
         for n in [1, 2] {
             assert_eq!(state(&h, n), ended(NOW + 1, EndCause::SessionEnded), "{n}");
         }
@@ -417,10 +414,12 @@ mod tests {
             issue_at(&mut h, e, ("alice", &current, epoch), DRV_A, NOW).expect("issue");
             current =
                 swarm_kernel_core::ids::SessionId::from_u128(1_000 + u128::from(e)).to_string();
-            h.service
-                .store_mut()
-                .bind_session(session(&current, "alice", epoch + 1), operation(e))
-                .expect("bind");
+            bind_session(
+                h.service.store_mut(),
+                session(&current, "alice", epoch + 1),
+                operation(e),
+            )
+            .expect("bind");
         }
         assert!((1..=30).all(|n| state(&h, n) != CredentialState::Live));
     }
@@ -432,10 +431,7 @@ mod tests {
         issue_at(&mut h, 1, ("alice", ALICE, 1), DRV_A, NOW - TTL).expect("issue");
         issue_at(&mut h, 2, ("lead", LEAD, 1), DRV_A, NOW - TTL).expect("issue");
         let next = session("sess_7123456789ABCDEFGHJKMNPQRS", "alice", 2);
-        h.service
-            .store_mut()
-            .bind_session(next, operation(1))
-            .expect("bind");
+        bind_session(h.service.store_mut(), next, operation(1)).expect("bind");
         assert_eq!(
             state(&h, 1),
             CredentialState::Expired {
@@ -491,7 +487,7 @@ mod tests {
             .seed_operation(other)
             .expect("operation");
         let next = session("sess_7123456789ABCDEFGHJKMNPQRS", "alice", 2);
-        let r = h.service.store_mut().bind_session(next, operation(1));
+        let r = bind_session(h.service.store_mut(), next, operation(1));
         assert!(r.is_err(), "{r:?}");
         assert_eq!(state(&h, 1), CredentialState::Live);
         assert!(events(&h).is_empty());
@@ -544,7 +540,7 @@ mod tests {
         issue(&mut h, 1, "alice", ALICE, DRV_A);
         damage_policy(&mut h);
         let next = session("sess_7123456789ABCDEFGHJKMNPQRS", "alice", 2);
-        let r = h.service.store_mut().bind_session(next, operation(1));
+        let r = bind_session(h.service.store_mut(), next, operation(1));
         assert!(r.is_err(), "{r:?}");
         assert_eq!(state(&h, 1), CredentialState::Live);
         assert!(events(&h).is_empty());

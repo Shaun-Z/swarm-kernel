@@ -23,7 +23,7 @@ pub struct Settings {
     pub max_frame: u32,
 }
 
-const MEMBERS: [&str; 23] = [
+const MEMBERS: [&str; 22] = [
     "format",
     "per_sender",
     "per_recipient",
@@ -31,7 +31,6 @@ const MEMBERS: [&str; 23] = [
     "per_kernel",
     "retry_after_ms",
     "lease_ttl_ms",
-    "restart_grace_ms",
     "idempotency_window_days",
     "retention_days",
     "handshake_deadline_ms",
@@ -155,9 +154,6 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
     if let Some(v) = num("lease_ttl_ms")? {
         config.lease_ttl_ms = v;
     }
-    if let Some(v) = num("restart_grace_ms")? {
-        config.restart_grace_ms = v;
-    }
     if let Some(days) = num("idempotency_window_days")? {
         let window = days.saturating_mul(DAY_MS);
         if window < MIN_WINDOW_MS {
@@ -272,6 +268,12 @@ mod tests {
     fn refuses_unknown_members_formats_and_bad_values() {
         assert!(p(serde_json::json!({"format": 2})).is_err());
         assert!(p(serde_json::json!({"format": 1, "colour": "red"})).is_err());
+        // It went with the restart grace period (ADR 261208-034151, section 5): no alias.
+        let old = p(serde_json::json!({"format": 1, "restart_grace_ms": 60_000}));
+        assert_eq!(
+            old.unwrap_err(),
+            "config.json: unknown member restart_grace_ms"
+        );
         assert!(p(serde_json::json!({"per_sender": 5})).is_err());
         assert!(p(serde_json::json!({"format": 1, "per_sender": 0})).is_err());
         assert!(p(serde_json::json!({"format": 1, "idempotency_window_days": 3})).is_err());

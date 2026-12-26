@@ -3,7 +3,7 @@
 //!
 //! Durable state lives only in the store; every state change is one store call that
 //! also writes its audit event and, for methods with `operation_id`, the operation
-//! record. Volatile state here (lease timers, the restart grace set, occupancy, the
+//! record. Volatile state here (lease timers, occupancy, the
 //! policy cache, event pacing) is rebuilt or safely reset on restart; the lease service
 //! order for fairness is persisted by the store.
 
@@ -210,8 +210,6 @@ pub struct Service<S: Store> {
     wall: EffectiveWall,
     /// Lease timers: delivery → (lease epoch, monotonic deadline).
     pub(crate) leases: BTreeMap<DeliveryId, (u64, MonoMs)>,
-    /// Deliveries `dispatching` at start, and when their grace period ends.
-    grace: Option<(MonoMs, BTreeMap<DeliveryId, u64>)>,
     pub(crate) occupancy: BTreeMap<SessionId, Occupancy>,
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and what is pending.
@@ -402,8 +400,8 @@ impl Liveness for Live {
 }
 
 impl<S: Store> Service<S> {
-    /// Starts the service over `store`. Deliveries still `dispatching` from before the
-    /// start get the restart grace period (SPEC §8); their lease timers are gone.
+    /// Starts the service over `store`. No lease from before the start belongs to a
+    /// current attachment, so the first timer pass lapses it (SPEC §14.2).
     pub fn new(
         store: S,
         clock: Arc<dyn Clock>,
@@ -411,17 +409,15 @@ impl<S: Store> Service<S> {
         faults: Arc<dyn FaultInjector>,
         config: Config,
     ) -> Result<Self, KernelError> {
-        let mut service = Self::without_leases(store, clock, random, faults, config);
-        let mut pending = BTreeMap::new();
+        let service = Self::without_leases(store, clock, random, faults, config);
         for swarm in service.store.swarms()? {
-            pending.extend(service.leased_before(&swarm.swarm_id)?);
+            service.leased_before(&swarm.swarm_id)?;
         }
-        service.grant_grace(pending);
         Ok(service)
     }
 
     /// As [`Self::new`], for a kernel that will serve: a Swarm whose leases cannot be
-    /// read is marked, and the others get their grace period (SPEC §15.11).
+    /// read is marked (SPEC §15.11).
     pub fn to_serve(
         store: S,
         clock: Arc<dyn Clock>,
@@ -430,8 +426,7 @@ impl<S: Store> Service<S> {
         config: Config,
     ) -> Result<Self, KernelError> {
         let mut service = Self::without_leases(store, clock, random, faults, config);
-        let pending = service.leased_at_start()?;
-        service.grant_grace(pending);
+        service.leased_at_start()?;
         Ok(service)
     }
 
@@ -457,15 +452,9 @@ impl<S: Store> Service<S> {
             .collect())
     }
 
-    fn grant_grace(&mut self, pending: BTreeMap<DeliveryId, u64>) {
-        let now = self.clock.monotonic().0;
-        let end = MonoMs(now.saturating_add(self.config.restart_grace_ms));
-        self.grace = Some((end, pending));
-    }
-
     /// A service for one offline act that neither leases nor settles a lease, such as
     /// `principal revoke`. It reads nothing at the start, so no damaged delivery or
-    /// Swarm stops the act (Lead #399), and it gives no lease the restart grace period.
+    /// Swarm stops the act (Lead #399).
     pub fn without_leases(
         store: S,
         clock: Arc<dyn Clock>,
@@ -482,7 +471,6 @@ impl<S: Store> Service<S> {
             config,
             wall,
             leases: BTreeMap::new(),
-            grace: None,
             occupancy: BTreeMap::new(),
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
@@ -509,16 +497,13 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// Treats every delivery that was `dispatching` at start as a live lease issued by
-    /// this process at `issued_at`, instead of giving it the restart grace period: its
-    /// lease TTL runs from `issued_at`. For a store handed over in-process without a
-    /// restart (tests, fixtures); a real start keeps the grace period (SPEC §8).
+    /// Treats every delivery that is `dispatching` in the store as a live lease issued by
+    /// this process at `issued_at`: its lease TTL runs from `issued_at`. For a store
+    /// handed over in-process without a restart (tests, fixtures).
     pub fn adopt_leases(&mut self, issued_at: MonoMs) {
-        if let Some((_, pending)) = self.grace.take() {
-            let deadline = MonoMs(issued_at.0.saturating_add(self.config.lease_ttl_ms));
-            for (id, epoch) in pending {
-                self.leases.insert(id, (epoch, deadline));
-            }
+        let deadline = MonoMs(issued_at.0.saturating_add(self.config.lease_ttl_ms));
+        for (id, epoch) in self.leased_at_start().unwrap_or_default() {
+            self.leases.insert(id, (epoch, deadline));
         }
     }
 
@@ -1550,37 +1535,23 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timers
 
-    /// Runs due timers: lease lapses, the end of the restart grace period, message
-    /// deadlines, and paced `delivery.available` events. Call it periodically; it
+    /// Runs due timers: lease lapses, message deadlines, and paced `delivery.available` events. Call it periodically; it
     /// never sleeps. Errors leave the affected delivery for the next tick.
     pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
         let now = self.now();
         let mono = self.mono();
         // Timers stay registered until their change commits, so a failed read or
         // write is retried on the next tick instead of being lost.
-        enum Timer {
-            Lease,
-            Grace,
-        }
-        let mut due: Vec<(Timer, DeliveryId, u64, DeliveryEvent)> = self
+        let due: Vec<(DeliveryId, u64)> = self
             .leases
             .iter()
             .filter(|(_, (_, deadline))| mono >= *deadline)
-            .map(|(id, (epoch, _))| (Timer::Lease, *id, *epoch, DeliveryEvent::LeaseLapsed))
+            .map(|(id, (epoch, _))| (*id, *epoch))
             .collect();
-        if let Some((end, pending)) = &self.grace
-            && mono >= *end
-        {
-            due.extend(
-                pending
-                    .iter()
-                    .map(|(id, epoch)| (Timer::Grace, *id, *epoch, DeliveryEvent::GraceExpired)),
-            );
-        }
         let mut events = Vec::new();
         let mut lapsed = BTreeSet::new();
-        for (timer, id, epoch, event) in due {
-            let done = match self.lapse(&id, epoch, event) {
+        for (id, epoch) in due {
+            let done = match self.lapse(&id, epoch) {
                 // The lease already ended another way: the timer is spent.
                 Ok(None) => true,
                 Ok(Some(w)) => {
@@ -1594,7 +1565,7 @@ impl<S: Store> Service<S> {
                     ok
                 }
                 // Spent as well: nothing settles a delivery of a Swarm that is not
-                // served, and a restart gives the lease its grace period.
+                // served, and once it is served again its lease is revoked.
                 Err(KernelError::CorruptStore(_)) => {
                     self.contain_damage();
                     true
@@ -1602,20 +1573,8 @@ impl<S: Store> Service<S> {
                 Err(_) => false,
             };
             if done {
-                match timer {
-                    Timer::Lease => {
-                        self.leases.remove(&id);
-                    }
-                    Timer::Grace => {
-                        if let Some((_, pending)) = &mut self.grace {
-                            pending.remove(&id);
-                        }
-                    }
-                }
+                self.leases.remove(&id);
             }
-        }
-        if self.grace.as_ref().is_some_and(|(_, p)| p.is_empty()) {
-            self.grace = None;
         }
 
         let due = match self.store.deliveries_due(now) {
@@ -1710,20 +1669,15 @@ impl<S: Store> Service<S> {
 
     /// The lapse rule for a lease that ended without a report, if the delivery is
     /// still `dispatching` under that lease.
-    fn lapse(
-        &self,
-        id: &DeliveryId,
-        epoch: u64,
-        event: DeliveryEvent,
-    ) -> Result<Option<TransitionWrite>, KernelError> {
+    fn lapse(&self, id: &DeliveryId, epoch: u64) -> Result<Option<TransitionWrite>, KernelError> {
         let Some(d) = self.store.delivery(id)? else {
             return Ok(None);
         };
         if d.status.state != DeliveryState::Dispatching || d.lease_epoch != epoch {
             return Ok(None);
         }
-        // Nothing is settled in a Swarm that is not served. A restart gives the lease
-        // its grace period.
+        // Nothing is settled in a Swarm that is not served. Once it is served again, its
+        // lease is revoked.
         if self.is_damaged(&d.message_id.swarm) {
             return Ok(None);
         }
@@ -1732,7 +1686,7 @@ impl<S: Store> Service<S> {
         };
         self.plan(
             &d,
-            event,
+            DeliveryEvent::LeaseLapsed,
             driver,
             audit("delivery.lapsed", d.delivery_id.to_string()),
         )

@@ -93,6 +93,18 @@ mod tests {
                 "mode_revision": 0}))
         }
 
+        /// [`Self::native`] with a message for `bob` that its driver `a` has leased.
+        fn native_with_a_lease() -> Self {
+            let mut w = Self::native();
+            let host = w.h.to_kernel().unwrap();
+            w.attach("a");
+            w.send("a", "lead", "bob").unwrap();
+            assert_eq!(w.lease("a").len(), 1);
+            w.send("a", "bob", "lead").unwrap();
+            w.h.to_host(host).unwrap();
+            w
+        }
+
         fn with(authority: &Value) -> Self {
             let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "provider": "p"});
             let driver = |id: &str| {
@@ -1150,14 +1162,11 @@ mod tests {
         }
     }
 
-    /// The first switch of a Swarm of a 0.2 client, with one message in the hands of its
+    /// The first switch of a Swarm, with one message in the hands of its
     /// driver and one that nobody has taken. The same native session is bound again.
     #[test]
     fn a_first_switch_strands_what_a_driver_still_holds() {
-        let mut w = World::native();
-        w.send("a", "lead", "bob").unwrap();
-        assert_eq!(w.lease("a").len(), 1);
-        w.send("a", "bob", "lead").unwrap();
+        let mut w = World::native_with_a_lease();
         let r = w
             .take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
             .unwrap();
@@ -1188,9 +1197,7 @@ mod tests {
             ("not_attempted", "uncertain stranded"),
             ("unknown", "uncertain stranded"),
         ] {
-            let mut w = World::native();
-            w.send("a", "lead", "bob").unwrap();
-            assert_eq!(w.lease("a").len(), 1);
+            let mut w = World::native_with_a_lease();
             w.take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
                 .unwrap();
             let (id, _) = w.uncertain("bob");
@@ -1666,6 +1673,45 @@ mod tests {
         let mut w = World::native();
         w.db().execute_batch(no_passphrase).unwrap();
         commit(&mut w).unwrap();
+    }
+
+    /// The same Swarm without its row of the extension: whoever reads its authority learns
+    /// that it is damaged, never what holds for one that was never switched.
+    #[test]
+    fn a_handed_back_swarm_without_its_row_is_damaged_for_every_request() {
+        let one = json!({"swarm_id": SWARM});
+        let attach = json!({"swarm_id": SWARM, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "attach"});
+        let send = json!({"swarm_id": SWARM, "to": "bob", "thread_id": "t", "summary": "s",
+            "from": {"session_id": LEAD, "epoch": 1}, "body": "b",
+            "idempotency_key": "k"});
+        for how in BACK {
+            for (who, method, params) in [
+                ("operator", "swarm.status", Some(&one)),
+                ("operator", "paseo.swarm.mode.get", Some(&one)),
+                ("operator", "policy.commit", None),
+                ("a", "driver.attach", Some(&attach)),
+                ("a", "driver.intents", Some(&one)),
+                ("a", "message.send", Some(&send)),
+            ] {
+                let mut w = World::new();
+                w.hand_back(how);
+                let (policy, revision) = w.policy();
+                let commit = json!({"swarm_id": SWARM, "expected_revision": revision,
+                    "digest": digest("dd"), "policy": policy, "operation_id": "commit"});
+                let params = params.unwrap_or(&commit);
+                let gone = "DELETE FROM paseo_swarms";
+                assert_eq!(w.db().execute(gone, []).unwrap(), 1);
+                // The first request marks the Swarm, the second one meets the mark.
+                for n in 0..2 {
+                    let got = w.call(who, method, params).map(drop);
+                    let want = Err(("corrupt_store".to_owned(), String::new()));
+                    assert_eq!(got, want, "{how:?} {method} {n}");
+                    let swarm = SWARM.parse().unwrap();
+                    assert!(!w.h.service.is_served(&swarm), "{how:?} {method}");
+                }
+            }
+        }
     }
 
     /// Every attach takes the new `driver_epoch` of the Swarm as its number (SPEC §15.4). So no

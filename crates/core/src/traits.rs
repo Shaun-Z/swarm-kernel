@@ -516,12 +516,10 @@ pub trait OutboxStore {
 pub struct DriverRef {
     pub driver: DriverId,
     pub idempotent_deliver: bool,
-    /// The Swarm's `driver_epoch` the lease was issued under, for leases of a
-    /// `kernel` Swarm (SPEC §14.2); `None` for every other lease.
-    pub driver_epoch: Option<u64>,
-    /// The leasing principal's `attach_epoch` (SPEC §15.4), exactly when `driver_epoch`
-    /// is set.
-    pub attach_epoch: Option<u64>,
+    /// The Swarm's `driver_epoch` the lease was issued under (SPEC §14.2).
+    pub driver_epoch: u64,
+    /// The leasing principal's `attach_epoch` (SPEC §15.4).
+    pub attach_epoch: u64,
 }
 
 /// A message as stored: its delivery plus the opaque content given at admission.
@@ -941,14 +939,6 @@ pub trait ControlStore {
     /// How many [`Self::open_sessions`] returns, without reading them one by one. A row that
     /// cannot be read may be counted.
     fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError>;
-    /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
-    /// none), ended or not; the earlier session stays readable but is no longer
-    /// current.
-    fn bind_session(
-        &mut self,
-        session: SessionRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError>;
 }
 
 /// An accepted `driver.attach` (SPEC §14.2): a compare-and-set on the authority

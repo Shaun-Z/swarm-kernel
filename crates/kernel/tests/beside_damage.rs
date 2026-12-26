@@ -48,11 +48,12 @@ mod tests {
                  INSERT INTO swarms SELECT * FROM one;
                  INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient, state,
                     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent,
-                    expires_at, admission_order, domain_driver, domain_kind, domain_handle)
+                    expires_at, admission_order, domain_driver, domain_kind, domain_handle,
+                    holder_driver_epoch, holder_attach_epoch)
                  VALUES ('dlv_0123456789ABCDEFGHJKMNPQRS', '{OTHER}',
                     'node_0123456789ABCDEFGHJKMNPQRS', 1, 'not a member', 'lead',
                     'dispatching', 0, 1, 1, 'drv_0123456789ABCDEFGHJKMNPQRS', 0,
-                    {NOW}, 1, 'drv_0123456789ABCDEFGHJKMNPQRS', 'paseo', 'a')"
+                    {NOW}, 1, 'drv_0123456789ABCDEFGHJKMNPQRS', 'paseo', 'a', 1, 1)"
             ))
             .unwrap();
         h
@@ -424,10 +425,11 @@ mod tests {
                  'dlv_1123456789ABCDEFGHJKMNPQRS', {NOW}, X'00');
              INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient, state,
                  outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent,
-                 expires_at, admission_order, domain_driver, domain_kind, domain_handle)
+                 expires_at, admission_order, domain_driver, domain_kind, domain_handle,
+                    holder_driver_epoch, holder_attach_epoch)
              VALUES ('dlv_1123456789ABCDEFGHJKMNPQRS', '{SWARM}',
                  'node_0123456789ABCDEFGHJKMNPQRS', 1, 'not a member', 'lead', 'dispatching',
-                 0, 1, 1, '{DRV}', 0, {NOW}, 2, '{DRV}', 'paseo', 'a');
+                 0, 1, 1, '{DRV}', 0, {NOW}, 2, '{DRV}', 'paseo', 'a', 1, 1);
              UPDATE counters SET value = 2 WHERE name = 'admission_order';
              INSERT INTO seqs VALUES ('{SWARM}', 'node_0123456789ABCDEFGHJKMNPQRS', 1)"
         );

@@ -368,7 +368,7 @@ impl<S: Store> Service<S> {
             let record = &l.record;
             // Each lease records the capability and, for a `kernel` Swarm, the
             // attachment epoch it was issued under (SPEC §14.2).
-            let access = self.driver_access(caller, &record.message_id.swarm, true);
+            let access = self.driver_access(caller, &record.message_id.swarm);
             let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
             let holder =
                 Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
@@ -512,7 +512,7 @@ impl<S: Store> Service<S> {
             // Only Swarms this session may lease from (SPEC §14.1, §14.2): never a
             // `kernel` Swarm in a lower session or from an unattached connection,
             // never a managed `native` one, and nothing from an unreadable record.
-            let access = self.driver_access(caller, &swarm, true);
+            let access = self.driver_access(caller, &swarm);
             if let DriverAccess::Refused(r) = &access {
                 if matches!(r, DriverRefusal::Unread(_)) {
                     self.notes.push(format!(
@@ -1048,7 +1048,7 @@ impl<S: Store> Service<S> {
             && !self.kind_undeclared(caller, &s.swarm, &s)
             && self.scoped(caller, &s.swarm)?
             && !matches!(
-                self.driver_access(caller, &s.swarm, false),
+                self.driver_access(caller, &s.swarm),
                 DriverAccess::Refused(_)
             );
         if !may_act {

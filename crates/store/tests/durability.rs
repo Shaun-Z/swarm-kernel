@@ -58,10 +58,10 @@ mod tests {
 
     fn fixture() -> Value {
         json!({
-            "policy": policy(), "policy_revision": 1,
+            "attached": true, "policy": policy(), "policy_revision": 1,
             "principals": {
                 "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
-                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]}},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack", "lifecycle"]}},
             "sessions": [
                 {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
                 {"member_id": "bob", "session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
@@ -73,8 +73,35 @@ mod tests {
     }
 
     fn harness() -> H {
-        H::from_fixture(&fixture()).unwrap()
+        let mut h = H::from_fixture(&fixture()).unwrap();
+        // A restart would add it, and the rows are compared across one.
+        h.service.store_mut().seed_switches().unwrap();
+        h
     }
+
+    /// The host has this Swarm, so a policy needs no approval and an observer may watch.
+    fn on_native() -> Value {
+        let mut f = fixture();
+        f["attached"] = json!(false);
+        for of_the_kernel in ["messages", "deliveries"] {
+            f[of_the_kernel] = json!([]);
+        }
+        f
+    }
+
+    /// The driver leases the work to bind `lead`.
+    fn to_bind(h: &mut H) {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let intent = json!({"intent_id": INTENT, "kind": "create", "member_id": "lead",
+            "origin": "apply", "replay_key": "rk", "launch_digest": digest,
+            "prompt_digest": digest});
+        h.seed_intents(&json!({"intents": [intent]})).unwrap();
+        let d = h.caller("driver").unwrap();
+        let work = h.call(&d, "driver.intents", &json!({"swarm_id": SWARM}));
+        assert_eq!(work.code(), None);
+    }
+
+    const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
 
     fn send(h: &mut H, from: &str, to: &str, key: &str) -> Response {
         let params = json!({"swarm_id": SWARM, "from": h.session_of(from).unwrap(), "to": to,
@@ -548,6 +575,7 @@ mod tests {
                 &d,
                 "session.bind",
                 &json!({"swarm_id": SWARM, "member_id": "lead",
+                "intent_id": INTENT,
                 "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
             )
         }
@@ -573,11 +601,18 @@ mod tests {
                 continue; // covered by the retention test
             }
             let op = op_for(point);
-            let h = harness();
+            let mut h = if point.starts_with("store.commit_policy") {
+                H::from_fixture(&on_native()).unwrap()
+            } else {
+                harness()
+            };
+            let binds = point.starts_with("store.bind_session");
+            if binds {
+                to_bind(&mut h);
+            }
             let before_rows = h.service.store().snapshot_text();
             let before = states(&db(&h));
             h.faults.arm(point, 1);
-            let mut h = h;
             let r = op(&mut h);
             // The terminal-conflict audit answers `internal` too: the audit is part of
             // the refusal and must not be lost silently.
@@ -590,8 +625,14 @@ mod tests {
                 "{point}: partial state"
             );
             check_invariants(&db(&h), Some(&before));
+            // A restart ends the attachment and what was leased under it (SPEC §14.2).
+            if !point.starts_with("store.commit_policy") {
+                h.attach().unwrap();
+            }
             let again = op(&mut h);
-            let expected_ok = !point.starts_with("store.audit");
+            // The lease of the work to bind ended with the restart, and the agent may be
+            // there: the driver cannot just bind it again (§14.7).
+            let expected_ok = !point.starts_with("store.audit") && !binds;
             assert_eq!(
                 again.ok().is_some(),
                 expected_ok,
@@ -788,6 +829,7 @@ mod tests {
             fx["deliveries"][0]["outcome_unknown"] = json!(true);
             fx["deliveries"][0]["lease_epoch"] = json!(1);
             let mut h = H::from_fixture(&fx).unwrap();
+            h.service.store_mut().seed_switches().unwrap();
             let record = AttachmentRecord {
                 attach_epoch: 1,
                 worker_generation: 1,
@@ -900,7 +942,7 @@ mod tests {
     #[test]
     fn every_shadow_crash_point_rolls_back_completely() {
         const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
-        let mut fx = fixture();
+        let mut fx = on_native();
         fx["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
             "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]});
         let open = |h: &mut H, op: &str| {
@@ -1000,8 +1042,8 @@ mod tests {
         open(&mut h, "w1").ok().unwrap();
         submit(&mut h).ok().unwrap();
         close(&mut h).ok().unwrap();
-        // Unrelated tick work (the queued deliveries expire) happens first, while the
-        // closed window is still inside retention.
+        // Unrelated tick work happens first, while the closed window is still inside
+        // retention.
         h.clock.advance_monotonic(2_000_000);
         h.tick().unwrap();
         h.clock.set_wall(WallMs(NOW + 10_000));
@@ -1040,25 +1082,26 @@ mod tests {
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(send(&mut h, "alice", "carol", "k").code(), Some("internal"));
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
         let retry = send(&mut h, "alice", "carol", "k");
         assert_eq!(retry.ok().unwrap()["duplicate"], json!(true));
         assert_eq!(retry.ok().unwrap()["message_id"]["origin_seq"], json!(4));
 
-        h.faults.arm(AFTER_COMMIT, 1);
+        let mut native = H::from_fixture(&on_native()).unwrap();
+        native.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(
-            op_for("store.commit_policy")(&mut h).code(),
+            op_for("store.commit_policy")(&mut native).code(),
             Some("internal")
         );
-        let mut h = h.restart().unwrap();
-        let again = op_for("store.commit_policy")(&mut h);
+        let mut native = native.restart().unwrap();
+        let again = op_for("store.commit_policy")(&mut native);
         assert_eq!(again.ok().unwrap()["revision"], json!(2));
 
-        // A lease committed before a crash: after the restart grace it lapses.
+        // A lease committed before a crash: the first timer pass ends it.
         h.faults.arm(AFTER_COMMIT, 1);
         assert_eq!(op_for("store.apply")(&mut h).code(), Some("internal"));
         let before = states(&db(&h));
         let mut h = h.restart().unwrap();
-        h.clock.advance_monotonic(60_000);
         h.tick().unwrap();
         let after = states(&db(&h));
         for (dlv, (state, ..)) in &before {
@@ -1077,6 +1120,7 @@ mod tests {
         h.faults.arm(points::ADMIT_AFTER_SEQ, 1);
         assert_eq!(send(&mut h, "alice", "carol", "b").code(), Some("internal"));
         let mut h = h.restart().unwrap();
+        h.attach().unwrap();
         let r = send(&mut h, "alice", "carol", "b");
         assert_eq!(r.ok().unwrap()["message_id"]["origin_seq"], json!(5));
     }
@@ -1470,6 +1514,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            h.attach().unwrap();
             let r = send(&mut h, "alice", "carol", "after-crash");
             let ok = r
                 .ok()
@@ -1795,6 +1840,8 @@ mod tests {
                 "PRAGMA ignore_check_constraints = ON;
                  UPDATE deliveries SET state = '{state}', lease_epoch = {epoch},
                      lease_open = {open}, holder = {holder}, exposed = {epoch} > 0,
+                     holder_driver_epoch = iif({holder} IS NULL, NULL, 1),
+                     holder_attach_epoch = iif({holder} IS NULL, NULL, 1),
                      domain_driver = {holder}, domain_kind = iif({holder} IS NULL, NULL, 'paseo'),
                      domain_handle = iif({holder} IS NULL, NULL, 'a')"
             ))
@@ -1803,11 +1850,14 @@ mod tests {
         let drv = format!("'{}'", swarm_kernel_core::ids::DriverId::from_u128(7));
         set("dispatching", 1, 1, &drv);
         assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
-        set("dispatching", 1, 0, &drv);
+        set("uncertain", 1, 0, &drv);
         assert!(!h.service.store().delivery(&id).unwrap().unwrap().lease_open);
         set("uncertain", 1, 1, &drv);
         assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
         for (state, epoch, open, holder) in [
+            // Nothing would end it: a revocation asks for the attachment of its lease.
+            ("dispatching", 1, 0, drv.as_str()),
+            ("dispatching", 0, 0, "NULL"),
             ("dispatching", 1, 2, drv.as_str()),
             ("dispatching", 1, -1, drv.as_str()),
             ("dispatching", 0, 1, drv.as_str()),
@@ -1821,6 +1871,50 @@ mod tests {
                 "{state} {epoch} {open} {holder}"
             );
         }
+        // The attachment of a lease is there whole, whatever became of the delivery.
+        for state in ["dispatching", "uncertain"] {
+            for lost in [
+                "holder_driver_epoch = NULL",
+                "holder_attach_epoch = NULL",
+                "holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            ] {
+                set(state, 1, 1, &drv);
+                assert!(h.service.store().delivery(&id).is_ok(), "{state}");
+                let db = Connection::open(&path).unwrap();
+                let sql = format!("UPDATE deliveries SET {lost}");
+                assert!(db.execute(&sql, []).is_err(), "the table refuses {lost}");
+                db.execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}"))
+                    .unwrap();
+                assert_eq!(
+                    h.service.store().delivery(&id).err(),
+                    Some(StoreError::corrupt()),
+                    "{state}: {lost}"
+                );
+            }
+        }
+    }
+
+    /// A start that meets a lease without its attachment does not serve the Swarm, so the
+    /// delivery does not stay `dispatching` unseen (SPEC §14.2, §15.11).
+    #[test]
+    fn a_lease_without_its_attachment_is_damage_at_the_start() {
+        for lost in [
+            "holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            "holder = NULL, holder_driver_epoch = NULL, holder_attach_epoch = NULL",
+            "lease_open = 0",
+        ] {
+            let mut h = harness();
+            let d = h.caller("driver").unwrap();
+            h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
+            let c = Connection::open(db(&h)).unwrap();
+            let off = "PRAGMA ignore_check_constraints = ON";
+            let sql = format!("{off}; UPDATE deliveries SET {lost} WHERE state = 'dispatching'");
+            c.execute_batch(&sql).unwrap();
+            let mut h = h.restart().unwrap();
+            h.tick().unwrap();
+            assert!(!h.service.is_served(&h.swarm), "{lost}");
+            assert_eq!(states(&db(&h))[D1].0, "dispatching", "{lost}");
+        }
     }
 
     /// Stranding takes a delivery out of `queued` and `dispatching` for good (SPEC
@@ -1830,6 +1924,8 @@ mod tests {
         use swarm_kernel_core::traits::{OutboxStore, StoreError};
         let h = harness();
         let c = Connection::open(db(&h)).unwrap();
+        c.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
         for (state, reads) in [
             ("queued", false),
             ("dispatching", false),

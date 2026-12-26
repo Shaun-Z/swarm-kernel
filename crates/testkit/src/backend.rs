@@ -9,16 +9,30 @@ use swarm_kernel_core::asked::Used;
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, SwarmId, TransitionId};
-use swarm_kernel_core::lineage::{Intent, LineageMember, Proposal};
+use swarm_kernel_core::lineage::{Intent, LifecycleWrite, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
-    SwarmRecord, WallMs,
+    StoreError, SwarmRecord, WallMs,
 };
 use swarm_kernel_server::Store;
 use swarm_kernel_store::{DB_FILE, SqliteStore, points as sql_points};
 
 use crate::fakes::Failpoints;
 use crate::store::MemoryStore;
+
+/// Binds `session` at the epoch after its member's latest one, as the bind of an intent does.
+pub fn bind_session<S: Store>(
+    store: &mut S,
+    session: SessionRecord,
+    operation: OperationRecord,
+) -> Result<(), StoreError> {
+    let authority = store.authority(&session.swarm)?;
+    let revision = authority.ok_or(StoreError::Conflict)?.lineage_revision;
+    let mut write = LifecycleWrite::new(session.swarm, operation.at, revision);
+    write.session = Some(session);
+    write.operation = Some(operation);
+    store.commit_lifecycle(write)
+}
 
 /// Fixture seeding and inspection that bypass the protocol, for tests.
 pub trait FixtureStore: Store + Sized {

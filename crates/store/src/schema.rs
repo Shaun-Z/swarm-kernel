@@ -317,9 +317,10 @@ CREATE TABLE deliveries (
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0, 1)),
     hold TEXT NOT NULL DEFAULT 'never',
     UNIQUE (swarm, node, seq),
-    CHECK ((holder_driver_epoch IS NULL) = (holder_attach_epoch IS NULL)
-        AND (holder IS NOT NULL OR holder_driver_epoch IS NULL)),
+    CHECK ((holder IS NULL) = (holder_driver_epoch IS NULL)
+        AND (holder IS NULL) = (holder_attach_epoch IS NULL)),
     CHECK (lease_open = 0 OR (holder IS NOT NULL AND domain_driver IS NOT NULL)),
+    CHECK (state <> 'dispatching' OR lease_open = 1),
     CHECK (CASE hold
         WHEN 'never' THEN hard_end IS NULL AND held_remaining IS NULL
         WHEN 'held' THEN hard_end IS NOT NULL AND held_remaining IS NOT NULL
