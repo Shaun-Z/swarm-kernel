@@ -1772,8 +1772,8 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   capability grant (unscoped or scope containing the asked string exactly, no
   glob/prefix); delegation only narrows (same capability; link unscoped or
   requested scope subset) at `member.spawn`, `member.approve`, extension
-  imports and credential ceilings; a link with omitted grants delegates core
-  capabilities as in 0.3 and no extension capability. The kernel never
+  imports and credential ceilings; a link with omitted grants delegates exactly
+  what it implies and nothing else. The kernel never
   interprets an extension capability. The Orchestrator is optional, recorded
   for display only, and no rule reads it; its old powers are explicit:
   `swarm.terminate` on every link of the actor's chain, `contact_members`
