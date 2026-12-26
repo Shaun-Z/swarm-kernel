@@ -54,6 +54,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {

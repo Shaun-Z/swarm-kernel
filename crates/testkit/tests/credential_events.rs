@@ -11,7 +11,6 @@ mod tests {
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
@@ -172,7 +171,7 @@ mod tests {
 
         fn call(&mut self, who: &str, method: &str, params: &Value) -> Result<Value, Value> {
             let caller = self.h.caller(who).unwrap().on(ConnectionId(1));
-            let r = self.h.call_at(&caller, Version::V0_3, method, params);
+            let r = self.h.call(&caller, method, params);
             r.ok()
                 .map(|m| Value::Object(m.clone()))
                 .ok_or_else(|| serde_json::from_slice::<Value>(&r.raw).unwrap()["error"].clone())

@@ -8,7 +8,6 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -241,12 +240,8 @@ mod tests {
         method: &str,
         params: &Value,
     ) -> Value {
-        let caller = h
-            .caller(who)
-            .unwrap()
-            .on(ConnectionId(conn_id))
-            .at(Version::V0_3);
-        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        let caller = h.caller(who).unwrap().on(ConnectionId(conn_id));
+        let mut conn = Connection::authenticated(caller.clone());
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)

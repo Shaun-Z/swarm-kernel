@@ -8,7 +8,6 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::operator::gate_kind;
     use swarm_kernel_core::traits::Clock as _;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -111,7 +110,7 @@ mod tests {
             };
             let connection = ConnectionId(connection);
             let c = self.h.caller(who).unwrap().on(connection);
-            let c = c.at(Version::V0_3).with_extension(echo);
+            let c = c.with_extension(echo);
             self.h.call(&c, method, p)
         }
 

@@ -13,7 +13,6 @@ mod tests {
     };
     use swarm_kernel_core::ids::CredentialId;
     use swarm_kernel_core::traits::{NoFaults, PrincipalRef, PrincipalStore as _, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{Shown, SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -398,7 +397,7 @@ mod tests {
         let mut c = h.caller(who).unwrap().on(ConnectionId(1));
         // As the handshake does: the epoch that the token had then.
         c.credential_epoch = Some(1);
-        let r = h.call_at(&c, Version::V0_3, method, p);
+        let r = h.call(&c, method, p);
         serde_json::from_slice(&r.raw).unwrap()
     }
 
@@ -503,7 +502,7 @@ mod tests {
             assert_eq!(r["error"]["code"], "unauthenticated", "{case}: {r}");
             let mut c = h.caller("a").unwrap().on(ConnectionId(3));
             c.credential_epoch = Some(2);
-            let r = h.call_at(&c, Version::V0_3, "driver.attach", &again);
+            let r = h.call(&c, "driver.attach", &again);
             let r: Value = serde_json::from_slice(&r.raw).unwrap();
             assert!(r.get("error").is_none(), "{case}: {r}");
         }

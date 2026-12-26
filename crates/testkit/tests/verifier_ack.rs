@@ -160,7 +160,7 @@ mod tests {
 
     fn call<St: FixtureStore>(h: &mut Harness<St>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -184,7 +184,7 @@ mod tests {
 
     fn ack<St: FixtureStore>(h: &mut Harness<St>, who: &Caller, ids: &[Value]) -> Response {
         let p = json!({"message_ids": ids});
-        h.call_at(who, "0.4".parse().unwrap(), "message.ack", &p)
+        h.call(who, "message.ack", &p)
     }
 
     fn answers(r: &Response, ids: &[Value]) -> Vec<String> {

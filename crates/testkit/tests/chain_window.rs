@@ -13,7 +13,6 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::DeliveryId;
     use swarm_kernel_core::traits::{DeliveryRecord, NoFaults, PrincipalRef};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_server::{Config, Service};
@@ -94,7 +93,7 @@ mod tests {
     fn raw(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
         let connection = ConnectionId(if who == "driver_a" { 1 } else { 2 });
         let c = h.caller(who).unwrap().on(connection);
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     fn call(h: &mut H, method: &str, p: &Value) -> Value {
@@ -244,7 +243,7 @@ mod tests {
         let mut bob = Caller::session(id, SWARM.parse().unwrap());
         bob.credential_epoch = Some(1);
         let p = json!({"message_id": message});
-        let r = h.call_at(&bob, Version::V0_3, "message.get", &p);
+        let r = h.call(&bob, "message.get", &p);
         assert_eq!(r.code(), Some("not_found"), "{r:?}");
 
         // The driver hears of it again without any new message.
@@ -369,7 +368,7 @@ mod tests {
             When::Before => revocation(&h, ends)(),
             When::AtTheWrite => at_the_write(&h, points::AUTHORITY_AUDIT, &[ends]),
         }
-        let ask = |h: &mut H| ok(&h.call_at(&c, Version::V0_3, "capability.check", &p));
+        let ask = |h: &mut H| ok(&h.call(&c, "capability.check", &p));
         let (answer, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
         assert!(n > 0, "the write ran");
         let id = p["actor"]["session_id"]
@@ -413,7 +412,7 @@ mod tests {
             let (c, mut p) = question(&mut h, credential);
             p["capability"] = json!("files.read");
             at_the_write(&h, points::AUTHORITY_AUDIT, &[DRV_FAR]);
-            let ask = |h: &mut H| ok(&h.call_at(&c, Version::V0_3, "capability.check", &p));
+            let ask = |h: &mut H| ok(&h.call(&c, "capability.check", &p));
             let (answer, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
             assert_eq!(n, 1, "{credential}: written once");
             assert_eq!(answer["allowed"], json!(false), "{credential} {answer}");
@@ -432,7 +431,7 @@ mod tests {
             let mut h = build();
             let (c, p) = question(&mut h, credential);
             at_the_write(&h, points::AUTHORITY_AUDIT, &[DRV_FAR, DRV_A]);
-            let ask = |h: &mut H| h.call_at(&c, Version::V0_3, "capability.check", &p);
+            let ask = |h: &mut H| h.call(&c, "capability.check", &p);
             let (r, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
             assert_eq!(n, 2, "{credential}");
             assert_eq!(r.code(), Some("unauthenticated"), "{credential} {r:?}");

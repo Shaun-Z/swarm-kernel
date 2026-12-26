@@ -32,7 +32,6 @@ mod tests {
         AuditEvent, AuthorityStore, ControlStore, NoFaults, OutboxStore, PrincipalRef,
         PrincipalStore, StoreError, TransitionWrite, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
@@ -169,9 +168,8 @@ mod tests {
 
     fn attach(h: &mut H, who: &str, op: &str) -> swarm_kernel_testkit::harness::Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(
+        h.call(
             &c,
-            Version::V0_3,
             "driver.attach",
             &json!({"swarm_id": SWARM, "worker_generation": 1,
             "binding_kinds": ["paseo"], "operation_id": op}),
@@ -180,9 +178,8 @@ mod tests {
 
     fn bind_carol(h: &mut H) -> swarm_kernel_testkit::harness::Response {
         let c = h.caller("driver_b").unwrap().on(ConnectionId(1));
-        h.call_at(
+        h.call(
             &c,
-            Version::V0_3,
             "session.bind",
             &json!({"swarm_id": SWARM, "member_id": "carol",
             "binding": {"kind": "paseo", "handle": "h-carol"}, "operation_id": "op-bind",
@@ -195,12 +192,7 @@ mod tests {
         let a = attach(h, "driver_b", "op-a");
         assert!(a.ok().is_some(), "{a:?}");
         let c = h.caller("driver_b").unwrap().on(ConnectionId(1));
-        let l = h.call_at(
-            &c,
-            Version::V0_3,
-            "driver.intents",
-            &json!({"swarm_id": SWARM}),
-        );
+        let l = h.call(&c, "driver.intents", &json!({"swarm_id": SWARM}));
         assert_eq!(l.ok().unwrap()["intents"][0]["intent_id"], json!(CREATE));
     }
 

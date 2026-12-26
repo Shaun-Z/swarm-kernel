@@ -144,7 +144,7 @@ mod tests {
         let labels = ["driver", "stranger", "operator"];
         let n = (1..).zip(labels).find(|(_, l)| *l == who).unwrap().0;
         let c = h.caller(who).unwrap().on(ConnectionId(n));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]

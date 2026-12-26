@@ -15,7 +15,6 @@ mod tests {
     use swarm_kernel_core::operator::gate_kind;
     use swarm_kernel_core::traits::Clock;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
@@ -378,9 +377,7 @@ mod tests {
                 self.h.approve(who, method, p).unwrap();
             }
             let c = self.h.caller(who).unwrap().on(ConnectionId(1));
-            let r = self
-                .h
-                .call(&c.at(Version::V0_3).with_extension(echo), method, p);
+            let r = self.h.call(&c.with_extension(echo), method, p);
             let answer = match &r.result {
                 Ok(result) => json!({"result": result}),
                 Err(_) => {
@@ -1541,7 +1538,7 @@ mod tests {
             let old = w.ext("driver", "session.credential.issue", &p)["credential_id"].clone();
             let swarm = SWARM.parse().unwrap();
             let old = Caller::session(old.as_str().unwrap().parse().unwrap(), swarm);
-            let old = old.on(ConnectionId(2)).at(Version::V0_3);
+            let old = old.on(ConnectionId(2));
             let by = if how == Moved::Rebind {
                 "driver"
             } else {

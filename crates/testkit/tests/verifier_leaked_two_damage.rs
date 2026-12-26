@@ -19,7 +19,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::config::Config;
@@ -73,8 +72,8 @@ mod tests {
     }
 
     impl World {
-        fn call(&mut self, who: &Caller, v: Version, method: &str, p: &Value) -> Value {
-            let r = self.h.call_at(who, v, method, p);
+        fn call(&mut self, who: &Caller, method: &str, p: &Value) -> Value {
+            let r = self.h.call(who, method, p);
             match r.ok() {
                 Some(ok) => Value::Object(ok.clone()),
                 None => panic!("{method} {p}: {}", String::from_utf8_lossy(&r.raw)),
@@ -84,7 +83,7 @@ mod tests {
         fn driver(&mut self, label: &str, method: &str, p: &Value) -> Value {
             let conn = if label == "a" { 1 } else { 2 };
             let c = self.h.caller(label).unwrap().on(ConnectionId(conn));
-            self.call(&c, Version::V0_3, method, p)
+            self.call(&c, method, p)
         }
 
         fn op(&mut self) -> String {
@@ -181,7 +180,7 @@ mod tests {
                 "proposal_digest": x["proposal_digest"], "operation_id": x["member_id"]});
             self.h.approve("operator", "member.approve", &p).unwrap();
             let c = self.h.caller("operator").unwrap();
-            self.call(&c, Version::V0_3, "member.approve", &p);
+            self.call(&c, "member.approve", &p);
         }
 
         fn credential(&mut self, n: u8, swarm: usize, member: usize, issuer: &str) -> Caller {
@@ -336,7 +335,7 @@ mod tests {
             if n <= 3 {
                 let p = json!({"to": "carol", "thread_id": "t", "summary": "s",
                     "body": format!("by credential {n}"), "idempotency_key": format!("k{n}")});
-                w.call(&c, Version::V0_4, "message.send", &p);
+                w.call(&c, "message.send", &p);
             }
         }
         for (label, parent) in [("a", 0), ("b", 2)] {
@@ -388,14 +387,14 @@ mod tests {
         let mut members = members.to_vec();
         members.push(json!({"member_id": "adopted", "role_id": "w", "provider": "codex"}));
         let c = w.h.caller("operator").unwrap();
-        let now = w.call(&c, Version::V0_3, "policy.get", &json!({"swarm_id": SWARM}));
+        let now = w.call(&c, "policy.get", &json!({"swarm_id": SWARM}));
         let mut policy = now["policy"].clone();
         policy["members"] = json!(members);
         let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"], "plan": [],
             "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy,
             "operation_id": "adopts"});
         w.h.approve("operator", "policy.commit", &p).unwrap();
-        w.call(&c, Version::V0_3, "policy.commit", &p);
+        w.call(&c, "policy.commit", &p);
         for (s, label, n, next) in [(0, "a", 3, 4), (1, "b", 5, 6)] {
             let id = |n: u8| format!("int_{n}123456789ABCDEFGHJKMNPQRS");
             let digest = |b: &str| format!("sha256:{}", b.repeat(32));
@@ -864,7 +863,7 @@ mod tests {
                             "binding": {"kind": "paseo", "agent_id": "late"}, "operation_id": op});
                         let conn = ConnectionId(if label == "a" { 1 } else { 2 });
                         let c = w.h.caller(label).unwrap().on(conn);
-                        let r = w.h.call_at(&c, Version::V0_3, "session.bind", &p);
+                        let r = w.h.call(&c, "session.bind", &p);
                         if r.code().is_none() {
                             wrong
                                 .lock()
@@ -953,7 +952,7 @@ mod tests {
             "to": "bob", "thread_id": "t", "summary": "s", "body": "HOLDER",
             "idempotency_key": "late"});
         let c = w.h.caller("b").unwrap().on(ConnectionId(2));
-        let r = w.h.call_at(&c, Version::V0_3, "message.send", &p);
+        let r = w.h.call(&c, "message.send", &p);
         r.code().is_none().then(|| "sent".to_owned())
     }
 

@@ -180,7 +180,7 @@ mod tests {
         fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, Refused> {
             let on = ConnectionId(if who == "a" { 1 } else { 2 });
             let c = self.h.caller(who).unwrap().on(on);
-            let r = self.h.call_at(&c, "0.4".parse().unwrap(), method, p);
+            let r = self.h.call(&c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }

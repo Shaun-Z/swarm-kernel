@@ -2,7 +2,7 @@
   "id": "operator-gating-and-consumption",
   "spec_section": "12.4",
   "applies_to": "kernel",
-  "description": "SPEC \u00a712.4 \u2014 a passphrase operator needs a grant on a never-switched native Swarm; 0.2 gets bare forbidden; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
+  "description": "SPEC §12.4 — a passphrase operator needs a grant on a never-switched native Swarm; 0.2 gets bare forbidden; a committed retry replays without a new grant; a passphrase-less operator is unaffected. [ATK-025, ATK-036]",
   "input": {
     "fixture": {
       "clock": {
@@ -142,18 +142,6 @@
         }
       },
       {
-        "name": "low",
-        "version": "0.2",
-        "caller": "operator",
-        "method": "delivery.resolve",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-          "action": "abandon",
-          "operation_id": "res-0"
-        }
-      },
-      {
         "name": "with",
         "caller": "operator",
         "method": "delivery.resolve",
@@ -191,11 +179,6 @@
         "name": "without",
         "error_code": "forbidden",
         "error_reason": "approval_required"
-      },
-      {
-        "name": "low",
-        "error_code": "forbidden",
-        "error_data_absent": true
       },
       {
         "name": "with",

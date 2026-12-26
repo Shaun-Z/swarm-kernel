@@ -55,7 +55,7 @@ mod tests {
         let p = json!({"swarm_id": SWARM, "expected_revision": 1, "operation_id": "op-1",
             "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy()});
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, "0.3".parse().unwrap(), "policy.commit", &p);
+        let r = h.call(&c, "policy.commit", &p);
         let raw: Value = serde_json::from_slice(&r.raw).unwrap();
         Some(raw.get("error")?["code"].as_str().unwrap().to_owned())
     }

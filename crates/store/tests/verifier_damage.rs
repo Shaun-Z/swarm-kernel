@@ -14,7 +14,6 @@ mod tests {
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{PrincipalRef, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -150,7 +149,7 @@ mod tests {
     }
 
     fn call(h: &mut H, c: &Caller, method: &str, p: &Value) -> Result<Value, String> {
-        let r = h.call_at(c, Version::V0_3, method, p);
+        let r = h.call(c, method, p);
         r.ok()
             .map(|m| Value::Object(m.clone()))
             .ok_or_else(|| r.code().unwrap_or("none").to_owned())

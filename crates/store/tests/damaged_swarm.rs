@@ -282,7 +282,7 @@ mod tests {
         let connection = ConnectionId(if who == "driver" { 1 } else { 2 });
         let mut c = h.caller(who).unwrap().on(connection);
         c.credential_epoch = Some(1);
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -837,12 +837,7 @@ mod tests {
         stranger.principal =
             PrincipalRef::Operator("op_3123456789ABCDEFGHJKMNPQRS".parse().unwrap());
         stranger.scopes.clear();
-        let r = h.call_at(
-            &stranger,
-            "0.4".parse().unwrap(),
-            "swarm.status",
-            &json!({"swarm_id": BAD}),
-        );
+        let r = h.call(&stranger, "swarm.status", &json!({"swarm_id": BAD}));
         assert_eq!(r.code(), Some("not_found"));
     }
 
@@ -1059,7 +1054,7 @@ mod tests {
         let mut agent =
             Caller::session(id("cred", BAD, 3).parse().unwrap(), swarm).on(ConnectionId(9));
         agent.credential_epoch = Some(1);
-        let r = h.call_at(&agent, "0.4".parse().unwrap(), "session.info", &json!({}));
+        let r = h.call(&agent, "session.info", &json!({}));
         assert_eq!(r.code(), Some("unauthenticated"));
         assert!(!h.service.is_served(&swarm));
         let mut h = damaged("intents", "kind = 'x'");
@@ -1112,7 +1107,7 @@ mod tests {
         let mut agent = Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap())
             .on(ConnectionId(9));
         agent.credential_epoch = Some(1);
-        let r = h.call_at(&agent, "0.4".parse().unwrap(), "message.inbox", &json!({}));
+        let r = h.call(&agent, "message.inbox", &json!({}));
         assert_eq!(r.code(), Some("corrupt_store"));
         assert!(!h.service.is_served(&BAD.parse().unwrap()));
         assert!(h.service.is_served(&GOOD.parse().unwrap()));
@@ -1358,13 +1353,10 @@ mod tests {
     fn reply(h: &mut H, who: &str, method: &str, p: &Value) -> swarm_kernel_server::Reply {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
-        let v = "0.4".parse().unwrap();
         let c = h.caller(who).unwrap();
-        let mut c = c
-            .on(ConnectionId(if who == "driver" { 1 } else { 2 }))
-            .at(v);
+        let mut c = c.on(ConnectionId(if who == "driver" { 1 } else { 2 }));
         c.credential_epoch = Some(1);
-        let mut conn = Connection::authenticated_at(c.clone(), v);
+        let mut conn = Connection::authenticated(c.clone());
         let payload = json!({"id": 1, "method": method, "params": p}).to_string();
         let step = conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens);
         let Step::Execute { method, params, .. } = step else {
@@ -1596,14 +1588,13 @@ mod tests {
     /// What clients of the healthy Swarm get after the pass: the code or `ok` of each call.
     fn clients(h: &mut H, swarm: &str) -> Vec<String> {
         let who = |m: &str| json!({"session_id": session(swarm, m), "epoch": 1});
-        let v04 = "0.4".parse().unwrap();
         let mut out = Vec::new();
         // One credential from the operator and one from the driver.
         for n in [3, 4] {
             let cred = id("cred", swarm, n).parse().unwrap();
             let mut agent = Caller::session(cred, swarm.parse().unwrap()).on(ConnectionId(9));
             agent.credential_epoch = Some(1);
-            let r = h.call_at(&agent, v04, "session.info", &json!({}));
+            let r = h.call(&agent, "session.info", &json!({}));
             out.push(format!("session.info {:?}", r.code()));
         }
         for (from, method, p) in [
@@ -2160,9 +2151,8 @@ mod tests {
             if damaged {
                 let sql = format!("UPDATE lanes SET position = -1 WHERE swarm = '{BAD}'");
                 raw(&h).execute(&sql, []).unwrap();
-                h.call_at(
+                h.call(
                     &h.caller("operator").unwrap(),
-                    "0.4".parse().unwrap(),
                     "swarm.status",
                     &json!({"swarm_id": BAD}),
                 );
@@ -2182,12 +2172,11 @@ mod tests {
     #[test]
     fn a_waiting_hint_is_not_sent_for_a_marked_swarm() {
         for (busy, damaged, native, want) in [
-            (&[BAD][..], false, false, Some("0.3")),
-            (&[BAD], true, false, None),
-            (&[BAD, GOOD], true, false, Some("0.3")),
-            // The marked Swarm was the only one that older connections could lease from.
-            (&[BAD, GOOD], false, true, Some("0.1")),
-            (&[BAD, GOOD], true, true, Some("0.3")),
+            (&[BAD][..], false, false, 1),
+            (&[BAD], true, false, 0),
+            (&[BAD, GOOD], true, false, 1),
+            (&[BAD, GOOD], false, true, 1),
+            (&[BAD, GOOD], true, true, 1),
         ] {
             let mut h = harness();
             // Room for new messages after the copied ones.
@@ -2209,10 +2198,9 @@ mod tests {
                 let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
                     "from": {"session_id": session(swarm, "alice"), "epoch": 1},
                     "summary": "s", "body": "b", "idempotency_key": key});
-                let version = if native && swarm == BAD { "0.1" } else { "0.4" };
                 let mut caller = h.caller("driver").unwrap().on(ConnectionId(1));
                 caller.credential_epoch = Some(1);
-                h.call_at(&caller, version.parse().unwrap(), "message.send", &p)
+                h.call(&caller, "message.send", &p)
             };
             // The first message is announced at once, the others wait for the interval.
             for (n, swarm) in [GOOD].iter().chain(busy).chain(busy).enumerate() {
@@ -2228,12 +2216,10 @@ mod tests {
             let events = h.tick().unwrap();
             // Every Swarm's own member has a hint for its inbox (SPEC §15.9).
             let mut inboxes: Vec<String> = Vec::new();
-            let mut hints: Vec<String> = Vec::new();
+            let mut hints = 0;
             for e in &events {
                 match e {
-                    Event::DeliveryAvailable { min_version, .. } => {
-                        hints.push(min_version.to_string());
-                    }
+                    Event::DeliveryAvailable { .. } => hints += 1,
                     Event::InboxAvailable { swarm, .. } => inboxes.push(swarm.to_string()),
                     _ => {}
                 }
@@ -2241,7 +2227,6 @@ mod tests {
             let served = |s: &&&str| !(damaged && **s == BAD);
             let waiting: Vec<&str> = busy.iter().filter(served).copied().collect();
             assert_eq!(inboxes, waiting, "{busy:?} damaged {damaged}");
-            let want: Vec<String> = want.into_iter().map(str::to_owned).collect();
             assert_eq!(hints, want, "{busy:?} damaged {damaged} native {native}");
         }
     }
@@ -2379,7 +2364,7 @@ mod tests {
             let mut h = harness();
             let caller = caller_of(&h, "operator", access);
             let list = |h: &mut H| {
-                let r = h.call_at(&caller, caller.version, "swarm.list", &json!({}));
+                let r = h.call(&caller, "swarm.list", &json!({}));
                 String::from_utf8_lossy(&r.raw).contains("\"error\"")
             };
             raw(&h)
@@ -2409,7 +2394,7 @@ mod tests {
                     .note_queue_share_drops(WATCHER.parse().unwrap(), window, 1);
             } else {
                 let caller = caller_of(&h, "operator", false);
-                h.call_at(&caller, caller.version, "swarm.list", &json!({}));
+                h.call(&caller, "swarm.list", &json!({}));
             }
             assert!(h.service.is_served(&BAD.parse().unwrap()));
             h.clock.advance(LATER);
@@ -2898,8 +2883,6 @@ mod tests {
                 .on(ConnectionId(if who == "driver" { 1 } else { 2 })),
         };
         c.credential_epoch = (who != "observer").then_some(1);
-        let v = "0.4".parse().unwrap();
-        c = c.at(v);
         if !access {
             c.scopes.retain(|s| s.to_string() == GOOD);
         }
@@ -2910,7 +2893,7 @@ mod tests {
     fn answer(h: &mut H, c: &Caller, method: &str, p: &Value) -> (String, Vec<String>, usize) {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
-        let mut conn = Connection::authenticated_at(c.clone(), c.version);
+        let mut conn = Connection::authenticated(c.clone());
         let payload = json!({"id": 1, "method": method, "params": p}).to_string();
         match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
@@ -3165,7 +3148,6 @@ mod tests {
             assert_eq!(raw(&h).execute(set, args).unwrap(), 1);
             let mut agent =
                 Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap());
-            agent = agent.at("0.4".parse().unwrap());
             agent.credential_epoch = Some(1);
             assert!(verify(&h));
             raw(&h).execute(&sql, []).unwrap();
@@ -4161,13 +4143,12 @@ mod tests {
                 let h = begin();
                 assert!(execute_loose(&h, "principals", &sql), "{sql}");
                 let mut h = h.restart().unwrap();
-                let v04 = "0.4".parse().unwrap();
                 for (n, want) in [(3, None), (4, Some("unauthenticated"))] {
                     let cred = id("cred", GOOD, n).parse().unwrap();
                     let mut agent =
                         Caller::session(cred, GOOD.parse().unwrap()).on(ConnectionId(9));
                     agent.credential_epoch = Some(1);
-                    let r = h.call_at(&agent, v04, "session.info", &json!({}));
+                    let r = h.call(&agent, "session.info", &json!({}));
                     assert_eq!(r.code(), want, "{sql} {n}");
                 }
                 let list = json!({"swarm_id": GOOD});
@@ -4270,16 +4251,12 @@ mod tests {
                 let all = [
                     (
                         "operator",
-                        Caller::operator(op.parse().unwrap(), [scope])
-                            .at(swarm_kernel_proto::handshake::Version::V0_3)
-                            .with_extension(true),
+                        Caller::operator(op.parse().unwrap(), [scope]).with_extension(true),
                     ),
                     ("driver", driver),
                     (
                         "observer",
-                        Caller::observer(obs.parse().unwrap(), [scope])
-                            .at(swarm_kernel_proto::handshake::Version::V0_3)
-                            .with_extension(true),
+                        Caller::observer(obs.parse().unwrap(), [scope]).with_extension(true),
                     ),
                     (
                         "session",
@@ -4315,8 +4292,8 @@ mod tests {
         ) -> (String, Vec<String>) {
             use swarm_kernel_server::conn::{Connection, Step};
             use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
-            let who = who.clone().at("0.4".parse().unwrap());
-            let mut conn = Connection::authenticated_at(who.clone(), who.version);
+            let who = who.clone();
+            let mut conn = Connection::authenticated(who.clone());
             let payload = json!({"id": 1, "method": method, "params": p}).to_string();
             match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
                 Step::Execute { id, method, params } => {
@@ -5253,7 +5230,7 @@ mod tests {
                 let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
                     "from": {"session_id": session(swarm, "alice"), "epoch": 1},
                     "summary": "s", "body": "b", "idempotency_key": "waits"});
-                ok(&h.call_at(&caller, "0.4".parse().unwrap(), "message.send", &p));
+                ok(&h.call(&caller, "message.send", &p));
                 let window = id("win", swarm, 1).parse().unwrap();
                 h.service
                     .note_queue_share_drops(WATCHER.parse().unwrap(), window, 7);
@@ -5424,16 +5401,12 @@ mod tests {
             let mut all = vec![
                 (
                     "operator",
-                    Caller::operator(OP3.parse().unwrap(), [])
-                        .at(swarm_kernel_proto::handshake::Version::V0_3)
-                        .with_extension(true),
+                    Caller::operator(OP3.parse().unwrap(), []).with_extension(true),
                 ),
                 ("driver", driver),
                 (
                     "observer",
-                    Caller::observer(OBS3.parse().unwrap(), [])
-                        .at(swarm_kernel_proto::handshake::Version::V0_3)
-                        .with_extension(true),
+                    Caller::observer(OBS3.parse().unwrap(), []).with_extension(true),
                 ),
             ];
             for (n, (_, c)) in all.iter_mut().enumerate() {
@@ -7387,8 +7360,7 @@ mod tests {
                         let mut agent =
                             Caller::session(cred, GOOD.parse().unwrap()).on(ConnectionId(9));
                         agent.credential_epoch = Some(1);
-                        h.call_at(&agent, "0.4".parse().unwrap(), "session.info", &json!({}))
-                            .code()
+                        h.call(&agent, "session.info", &json!({})).code()
                     };
                     let mut h = h;
                     assert_eq!(info(&mut h), None);
@@ -9798,7 +9770,7 @@ mod tests {
         /// A request on the connection that this module attaches.
         fn tell(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
             let c = caller(h, who);
-            h.call_at(&c, "0.4".parse().unwrap(), method, p)
+            h.call(&c, method, p)
         }
 
         /// The own session of a member that ends is not found, with or without the session of
@@ -10046,7 +10018,7 @@ mod tests {
 
         fn tell(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
             let c = caller(h, who);
-            h.call_at(&c, "0.4".parse().unwrap(), method, p)
+            h.call(&c, method, p)
         }
 
         /// `once` ended after it had a session; `soon` is admitted and waits for its first one.
@@ -13175,8 +13147,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             });
             let mut bob =
                 Caller::session(id("cred", BAD, 2).parse().unwrap(), BAD.parse().unwrap())
-                    .on(ConnectionId(77))
-                    .at("0.4".parse().unwrap());
+                    .on(ConnectionId(77));
             bob.credential_epoch = Some(2);
             let inbox = done(h, &bob, "message.inbox", &json!({}));
             let read = inbox["items"].as_array().unwrap().iter();
@@ -13374,7 +13345,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             c.scopes = [BAD.parse().unwrap()].into();
             c = c.on(ConnectionId(if who == "driver" { 41 } else { 42 }));
             c.credential_epoch = Some(1);
-            c.at("0.4".parse().unwrap())
+            c
         }
 
         struct Seen {
@@ -13436,8 +13407,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     };
                     let cred = id("cred", BAD, usize::from(n));
                     let mut c = Caller::session(cred.parse().unwrap(), BAD.parse().unwrap())
-                        .on(ConnectionId(50 + u64::from(n)))
-                        .at("0.4".parse().unwrap());
+                        .on(ConnectionId(50 + u64::from(n)));
                     if known {
                         self.add(format!("token {n} logs in"));
                         c.credential_epoch = epoch;
@@ -15591,7 +15561,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             h.clock.advance(HOUR);
             let o = caller(&h, "operator");
             let p = json!({"operation_id": "ended", "transition_id": t});
-            let r = h.call_at(&o, "0.4".parse().unwrap(), "paseo.swarm.mode.commit", &p);
+            let r = h.call(&o, "paseo.swarm.mode.commit", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert!(!h.service.is_served(&BAD.parse().unwrap()));
             assert!(h.service.is_served(&GOOD.parse().unwrap()));
@@ -15792,8 +15762,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             }
             let mut bob =
                 Caller::session(id("cred", BAD, 2).parse().unwrap(), BAD.parse().unwrap())
-                    .on(ConnectionId(77))
-                    .at("0.4".parse().unwrap());
+                    .on(ConnectionId(77));
             bob.credential_epoch = Some(2);
             let p = json!({"to": "lead", "thread_id": "own", "summary": "s", "body": "from a session",
                 "tag": "report", "idempotency_key": "own"});
@@ -16732,8 +16701,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             assert!(!served(h, BAD), "{case}: served after the start");
             // A member with a token, which needs no driver.
             let mut c = Caller::session(id("cred", BAD, 2).parse().unwrap(), BAD.parse().unwrap())
-                .on(ConnectionId(9))
-                .at("0.4".parse().unwrap());
+                .on(ConnectionId(9));
             c.credential_epoch = Some(2);
             let mut p = json!({"to": "lead", "thread_id": "t", "summary": "s", "body": "b",
                 "idempotency_key": "first"});
@@ -17009,8 +16977,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 raw(&h).execute(&sql, []).unwrap();
                 let mut c =
                     Caller::session(id("cred", BAD, 2).parse().unwrap(), BAD.parse().unwrap())
-                        .on(ConnectionId(9))
-                        .at("0.4".parse().unwrap());
+                        .on(ConnectionId(9));
                 c.credential_epoch = Some(2);
                 let raw = answer(&mut h, &c, "session.info", &json!({})).0;
                 assert_eq!(raw.contains("\"result\""), sound_row, "{ms} {raw}");
@@ -18098,8 +18065,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let back = call(&mut h, "operator", "policy.commit", &p);
                     let mut c =
                         Caller::session(id("cred", BAD, 7).parse().unwrap(), BAD.parse().unwrap())
-                            .on(ConnectionId(57))
-                            .at("0.4".parse().unwrap());
+                            .on(ConnectionId(57));
                     c.credential_epoch = Some(1);
                     let p = json!({"to": "lead", "thread_id": "t", "summary": "s", "body": "b",
                         "idempotency_key": "zz"});
@@ -18742,11 +18708,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let Ok(id) = id.parse() else {
                 return false;
             };
-            let mut c = Caller::session(id, BAD.parse().unwrap())
-                .on(ConnectionId(77))
-                .at("0.4".parse().unwrap());
+            let mut c = Caller::session(id, BAD.parse().unwrap()).on(ConnectionId(77));
             c.credential_epoch = u64::try_from(epoch).ok();
-            let r = h.call_at(&c, "0.4".parse().unwrap(), "session.info", &json!({}));
+            let r = h.call(&c, "session.info", &json!({}));
             r.code().is_none()
         }
 

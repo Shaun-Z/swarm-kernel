@@ -13,7 +13,6 @@ mod tests {
     };
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{AuditEvent, StoreError, WallMs};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
@@ -155,7 +154,7 @@ mod tests {
             method: &str,
             params: &Value,
         ) -> Result<Map<String, Value>, String> {
-            let r = h.call_at(&self.caller, Version::V0_3, method, params);
+            let r = h.call(&self.caller, method, params);
             r.ok()
                 .cloned()
                 .ok_or_else(|| r.code().unwrap_or("none").to_owned())
@@ -287,7 +286,7 @@ mod tests {
 
     /// The texts in the inbox of `who`.
     fn shown<S: FixtureStore>(h: &mut Harness<S>, who: &Caller) -> Vec<String> {
-        let r = h.call_at(who, Version::V0_4, "message.inbox", &json!({}));
+        let r = h.call(who, "message.inbox", &json!({}));
         let Some(ok) = r.ok() else {
             panic!("inbox: {:?}", r.code())
         };
@@ -489,7 +488,7 @@ mod tests {
             "operation_id": proposal["member_id"]});
         h.approve("operator", "member.approve", &p).expect("grant");
         let operator = h.caller("operator").expect("caller");
-        let r = h.call_at(&operator, Version::V0_3, "member.approve", &p);
+        let r = h.call(&operator, "member.approve", &p);
         assert_eq!(r.code(), None, "member.approve");
     }
 
@@ -568,7 +567,7 @@ mod tests {
         let id = &asked["proposal"]["proposal_id"];
         let p = json!({"swarm_id": SWARM, "proposal_id": id, "operation_id": "no"});
         let operator = h.caller("operator").expect("caller");
-        let r = h.call_at(&operator, Version::V0_3, "member.reject", &p);
+        let r = h.call(&operator, "member.reject", &p);
         assert_eq!(r.code(), None, "{}", String::from_utf8_lossy(&r.raw));
         spawn(&mut h, &mut a, LEAD, "twin", "codex");
         let id = id.as_str().expect("id").parse().expect("proposal");
@@ -975,7 +974,7 @@ mod tests {
                 let p = json!({"swarm_id": SWARM, "scope": "remove",
                     "target_member_id": "kid", "operation_id": "ends"});
                 let operator = h.caller("operator").expect("caller");
-                let r = h.call_at(&operator, Version::V0_3, "member.terminate", &p);
+                let r = h.call(&operator, "member.terminate", &p);
                 assert_eq!(r.code(), None);
             }
             assert_eq!(state(&h, &waits), (DeliveryState::Expired, false));
@@ -1025,7 +1024,7 @@ mod tests {
         }
         let p = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stops"});
         let operator = h.caller("operator").expect("caller");
-        let r = h.call_at(&operator, Version::V0_3, "member.terminate", &p);
+        let r = h.call(&operator, "member.terminate", &p);
         assert_eq!(r.code(), None);
         sent
     }
@@ -1065,7 +1064,7 @@ mod tests {
                     if again {
                         let who = h.caller("operator").expect("caller");
                         let of = json!({"swarm_id": SWARM});
-                        let r = h.call_at(&who, Version::V0_3, "policy.get", &of);
+                        let r = h.call(&who, "policy.get", &of);
                         let now = r.ok().expect("policy").clone();
                         let mut policy = now["policy"].clone();
                         let kid = json!({"member_id": "kid", "role_id": "w", "provider": "codex"});
@@ -1074,7 +1073,7 @@ mod tests {
                             "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy,
                             "plan": [], "operation_id": "again"});
                         h.approve("operator", "policy.commit", &p).expect("grant");
-                        let r = h.call_at(&who, Version::V0_3, "policy.commit", &p);
+                        let r = h.call(&who, "policy.commit", &p);
                         assert_eq!(r.code(), None, "policy.commit");
                     }
                     if pruned {
@@ -1338,12 +1337,7 @@ mod tests {
         rotate(&mut h, "driver_a");
         assert_eq!(shown(&mut h, &bob), ["honest"]);
         let operator = h.caller("operator").expect("caller");
-        let listed = h.call_at(
-            &operator,
-            Version::V0_3,
-            "message.list",
-            &json!({"swarm_id": SWARM}),
-        );
+        let listed = h.call(&operator, "message.list", &json!({"swarm_id": SWARM}));
         let listed = listed.ok().expect("list")["messages"].clone();
         let message = |d: &str| {
             let all = listed.as_array().expect("messages");
@@ -1354,16 +1348,11 @@ mod tests {
         };
         for (d, state) in [(&taken, "handed_off"), (&lost, "expired")] {
             let id = message(d);
-            let r = h.call_at(
-                &bob,
-                Version::V0_4,
-                "message.ack",
-                &json!({"message_ids": [id]}),
-            );
+            let r = h.call(&bob, "message.ack", &json!({"message_ids": [id]}));
             let raw = String::from_utf8_lossy(&r.raw).into_owned();
             assert!(raw.contains("\"result\":\"closed\""), "{state}: {raw}");
             let p = json!({"message_id": id});
-            let got = h.call_at(&operator, Version::V0_3, "message.get", &p);
+            let got = h.call(&operator, "message.get", &p);
             let got = got.ok().expect("get").clone();
             assert_eq!(json!(got)["message"]["delivery"]["state"], state, "{got:?}");
         }
@@ -1372,7 +1361,7 @@ mod tests {
             "operation_id": "again"});
         h.approve("operator", "delivery.resolve", &p)
             .expect("grant");
-        let r = h.call_at(&operator, Version::V0_3, "delivery.resolve", &p);
+        let r = h.call(&operator, "delivery.resolve", &p);
         assert_eq!(r.code(), Some("conflict"));
         assert_eq!(drain(&mut h, &[&b]), ["honest"]);
     }
@@ -1486,7 +1475,7 @@ mod tests {
                     let text = format!("{} {n}", if c < 2 { "holder" } else { "honest" });
                     let p = json!({"to": "carol", "thread_id": "t", "summary": "s",
                         "body": text, "idempotency_key": format!("c{n}")});
-                    let r = h.call_at(&creds[c], Version::V0_4, "message.send", &p);
+                    let r = h.call(&creds[c], "message.send", &p);
                     assert_eq!(r.code(), None);
                     if c == 2 {
                         honest.push(text);
@@ -1612,7 +1601,7 @@ mod tests {
         if !honest.is_empty() {
             let operator = h.caller("operator").expect("caller");
             let p = json!({"swarm_id": SWARM, "limit": 200});
-            let r = h.call_at(&operator, Version::V0_3, "message.list", &p);
+            let r = h.call(&operator, "message.list", &p);
             let all = r.ok().expect("list")["messages"].clone();
             for m in all.as_array().expect("messages") {
                 if honest.iter().any(|t| m["body"] == json!(t)) {

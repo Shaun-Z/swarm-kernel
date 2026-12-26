@@ -156,10 +156,7 @@ mod tests {
     fn call<St: FixtureStore>(h: &mut Harness<St>, who: &str, method: &str, p: &Value) -> Response {
         let on = if who == "second" { 2 } else { 1 };
         let c = h.caller(who).unwrap().on(ConnectionId(on));
-        // The lifecycle methods have their 0.3 form until H1-7.
-        let old = ["member.spawn", "session.bind"].contains(&method);
-        let version = if old { "0.3" } else { "0.4" };
-        h.call_at(&c, version.parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     fn ok(r: &Response) -> Value {

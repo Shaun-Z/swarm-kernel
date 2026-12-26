@@ -13,7 +13,6 @@ mod tests {
     use swarm_kernel_core::traits::{Clock as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::OfflineRequest;
     use swarm_kernel_server::caller::ConnectionId;
@@ -246,30 +245,20 @@ mod tests {
             out
         }
 
-        fn call_at(
-            &mut self,
-            version: &str,
-            who: &str,
-            method: &str,
-            p: &Value,
-        ) -> Result<Value, Refused> {
+        fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, Refused> {
             let on = ConnectionId(match who {
                 "a" => 1,
                 "b" => 2,
                 _ => 3,
             });
             let c = self.h.caller(who).unwrap().on(on);
-            let v: Version = version.parse().unwrap();
-            let r = self.h.call_at(&c, v, method, p);
+            let r = self.h.call(&c, method, p);
             let text = String::from_utf8_lossy(&r.raw).into_owned();
             let what = &self.what;
             assert!(
                 !text.contains("authority_changed"),
                 "{what} {method}: {text}"
             );
-            if version != "0.4" {
-                assert!(!text.contains("owner_changed"), "{what} {method}: {text}");
-            }
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }
@@ -279,10 +268,6 @@ mod tests {
                 e["code"].as_str().unwrap_or_default().to_owned(),
                 e["data"]["reason"].as_str().unwrap_or_default().to_owned(),
             ))
-        }
-
-        fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, Refused> {
-            self.call_at("0.4", who, method, p)
         }
 
         fn done(&mut self, who: &str, method: &str, p: &Value) -> Value {
@@ -856,7 +841,7 @@ mod tests {
         fn record(&mut self, id: &Value) {
             for part in ["header", "policy", "lineage", "intents", "deliveries"] {
                 let p = json!({"swarm_id": SWARM, "handback_id": id, "part": part});
-                let r = self.call_at("0.3", "operator", "paseo.swarm.handback.get", &p);
+                let r = self.call("operator", "paseo.swarm.handback.get", &p);
                 let r = r.unwrap_or_else(|e| panic!("{}: {part} {e:?}", self.what));
                 for d in r["deliveries"].as_array().into_iter().flatten() {
                     let reason = d["reason"].as_str().unwrap_or("switch_abandoned");
@@ -1235,7 +1220,7 @@ mod tests {
         fn finish(&mut self, last: &Last) -> Result<Value, String> {
             match last {
                 // As the plugin's 0.3 client asks for it.
-                Last::Commit(p) => (self.call_at("0.3", "operator", "paseo.swarm.mode.commit", p))
+                Last::Commit(p) => (self.call("operator", "paseo.swarm.mode.commit", p))
                     .map_err(|(code, reason)| format!("{code} {reason}")),
                 Last::Offline(r) => match self.h.service.offline_downgrade(r, 1) {
                     Ok(r) => Ok(serde_json::to_value(&r).unwrap()),
@@ -1665,10 +1650,8 @@ mod tests {
                 let pin = w.sessions[id].1.clone();
                 let p = json!({"swarm_id": SWARM, "from": pin, "to": "bob", "thread_id": "t",
                     "summary": "s", "body": "b", "idempotency_key": "native"});
-                for version in ["0.2", "0.3"] {
-                    let r = w.call_at(version, driver_of(name), "message.send", &p);
-                    assert!(r.is_err(), "{}: sends on native: {r:?}", w.what);
-                }
+                let r = w.call(driver_of(name), "message.send", &p);
+                assert!(r.is_err(), "{}: sends on native: {r:?}", w.what);
             }
             for next in ['n', 'k'] {
                 if (next == 'n') != (to == "x") {
@@ -2698,12 +2681,11 @@ mod tests {
                     let p = json!({"swarm_id": SWARM, "from": pins[from], "to": to,
                         "thread_id": format!("t{round}"), "summary": "s", "body": "b",
                         "idempotency_key": w.op()});
-                    w.call_at("0.2", driver_of(from), "message.send", &p)
-                        .unwrap();
+                    w.call(driver_of(from), "message.send", &p).unwrap();
                 }
                 if round < 2 {
                     for who in ["a", "b"] {
-                        let r = w.call_at("0.2", who, "driver.lease", &json!({"max": 8}));
+                        let r = w.call(who, "driver.lease", &json!({"max": 8}));
                         for l in r.unwrap()["leases"].as_array().unwrap() {
                             w.given
                                 .insert(l["delivery_id"].as_str().unwrap().to_owned());
@@ -2711,7 +2693,7 @@ mod tests {
                                 let p = json!({"delivery_id": l["delivery_id"],
                                     "lease_epoch": l["lease_epoch"], "outcome":
                                         {"kind": "uncertain", "reason": "turn_canceled"}});
-                                w.call_at("0.2", who, "driver.report", &p).unwrap();
+                                w.call(who, "driver.report", &p).unwrap();
                             }
                         }
                     }
@@ -2768,8 +2750,8 @@ mod tests {
                     let p = json!({"swarm_id": SWARM, "from": pin, "to": "bob",
                         "thread_id": "t", "summary": "s", "body": "b",
                         "idempotency_key": "one"});
-                    w.call_at("0.2", "a", "message.send", &p).unwrap();
-                    let r = w.call_at("0.2", "b", "driver.lease", &json!({"max": 1}));
+                    w.call("a", "message.send", &p).unwrap();
+                    let r = w.call("b", "driver.lease", &json!({"max": 1}));
                     let id = r.unwrap()["leases"][0]["delivery_id"].clone();
                     w.given.insert(id.as_str().unwrap().to_owned());
                 }

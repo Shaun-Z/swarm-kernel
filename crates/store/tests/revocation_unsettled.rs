@@ -169,7 +169,7 @@ mod tests {
         }
         let c = h.caller("other").unwrap().on(ConnectionId(1));
         let mut call = |method: &str, p: Value| {
-            let r = h.call_at(&c, "0.3".parse().unwrap(), method, &p);
+            let r = h.call(&c, method, &p);
             r.ok().cloned().unwrap_or_else(|| panic!("{method}: {r:?}"))
         };
         call(

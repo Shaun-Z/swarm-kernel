@@ -206,7 +206,7 @@ mod tests {
             };
             let hello = c.call(
                 "hello",
-                &json!({"versions": ["0.3"], "role": role, "capabilities": capabilities,
+                &json!({"versions": ["0.4"], "role": role, "capabilities": capabilities,
                     "client_nonce": b64::encode(&[1; 32])}),
             );
             assert!(hello.get("result").is_some(), "{hello}");

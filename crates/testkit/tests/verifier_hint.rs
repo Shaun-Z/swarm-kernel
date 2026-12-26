@@ -88,7 +88,7 @@ mod tests {
 
     fn call<St: FixtureStore>(h: &mut Harness<St>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     /// `p` by the operator, with the terminal approval that it needs.
@@ -315,8 +315,7 @@ mod tests {
                         approved(&mut h, step, "delivery.resolve", &p).events
                     }
                     "inbox" => {
-                        let r =
-                            h.call_at(&bob, "0.4".parse().unwrap(), "message.inbox", &json!({}));
+                        let r = h.call(&bob, "message.inbox", &json!({}));
                         assert!(r.ok().is_some(), "{:?}", r.code());
                         r.events
                     }
@@ -364,8 +363,7 @@ mod tests {
                         let id = mine[dice.roll(mine.len())].message_id;
                         let p = json!({"message_ids": [{"swarm_id": SWARM,
                             "origin_node": id.origin_node.to_string(), "origin_seq": id.origin_seq.get()}]});
-                        h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p)
-                            .events
+                        h.call(&bob, "message.ack", &p).events
                     }
                     _ => {
                         h.clock
@@ -493,13 +491,9 @@ mod tests {
                     let p = json!({"message_ids": [{"swarm_id": SWARM,
                         "origin_node": id.origin_node.to_string(),
                         "origin_seq": id.origin_seq.get()}]});
-                    h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p)
-                        .events
+                    h.call(&bob, "message.ack", &p).events
                 }
-                _ => {
-                    let v = "0.4".parse().unwrap();
-                    h.call_at(&bob, v, "message.inbox", &json!({})).events
-                }
+                _ => h.call(&bob, "message.inbox", &json!({})).events,
             };
             let after = match (way, unknown) {
                 ("late ack", true) => S::Consumed,

@@ -153,12 +153,7 @@ mod tests {
         }
 
         fn as_who(&mut self, c: &Caller, method: &str, p: &Value) -> Result<Value, String> {
-            let version = if method == "message.list" {
-                "0.3"
-            } else {
-                "0.4"
-            };
-            let r = self.h().call_at(c, version.parse().unwrap(), method, p);
+            let r = self.h().call(c, method, p);
             let raw = String::from_utf8_lossy(&r.raw).into_owned();
             let _ = writeln!(self.said, "{method} {p} -> {raw} {}", events(&r.events));
             r.ok().map(|m| Value::Object(m.clone())).ok_or(raw)
@@ -186,9 +181,7 @@ mod tests {
                 .caller(at(member))
                 .unwrap()
                 .on(ConnectionId(u64::from(at(member) == "b")));
-            let r = self
-                .h()
-                .call_at(&c, "0.4".parse().unwrap(), "session.credential.issue", &p);
+            let r = self.h().call(&c, "session.credential.issue", &p);
             let id = r.ok()?["credential_id"].as_str().unwrap().parse().unwrap();
             let mut s = Caller::session(id, SWARM.parse().unwrap()).on(ConnectionId(9));
             s.credential_epoch = Some(1);

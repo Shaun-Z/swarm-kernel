@@ -4,10 +4,8 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::Caller;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -24,10 +22,9 @@ mod tests {
     const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
-    /// How a connection can come: 0.1, 0.2, 0.3 with the echo, 0.3 without it.
-    const WITH: (Version, bool) = (Version::V0_3, true);
-    const WITHOUT: (Version, bool) = (Version::V0_3, false);
-    const OLDER: [(Version, bool); 2] = [(Version::V0_1, false), (Version::V0_2, false)];
+    /// How a connection can come: with the echo and without it.
+    const WITH: bool = true;
+    const WITHOUT: bool = false;
 
     fn policy(cap: u64) -> Value {
         json!({"format": 1, "orchestrator_member_id": "lead",
@@ -64,9 +61,9 @@ mod tests {
         authority_harness::<S>(&f).unwrap()
     }
 
-    fn who<S: FixtureStore>(h: &Harness<S>, role: &str, how: (Version, bool)) -> Caller {
+    fn who<S: FixtureStore>(h: &Harness<S>, role: &str, echo: bool) -> Caller {
         let caller = h.caller(role).unwrap();
-        caller.on(ConnectionId(3)).at(how.0).with_extension(how.1)
+        caller.on(ConnectionId(3)).with_extension(echo)
     }
 
     fn commit(swarm: &str, id: &str, expected: u64, cap: u64) -> Value {
@@ -79,126 +76,64 @@ mod tests {
         body["error"]["data"]["reason"].as_str().map(str::to_owned)
     }
 
-    /// The approval is missing. Sessions below 0.3 are not told the reason.
-    fn asks(r: &Response, version: Version) -> bool {
-        r.code() == Some("forbidden")
-            && (version < Version::V0_3 || reason(r).as_deref() == Some("approval_required"))
+    /// The approval is missing.
+    fn asks(r: &Response) -> bool {
+        r.code() == Some("forbidden") && reason(r).as_deref() == Some("approval_required")
     }
 
-    fn places(v: &Value, at: &str, out: &mut BTreeSet<String>) {
-        out.insert(at.to_owned());
-        match v {
-            Value::Object(o) => o
-                .iter()
-                .for_each(|(k, v)| places(v, &format!("{at}/{k}"), out)),
-            Value::Array(a) => a.iter().for_each(|v| places(v, &format!("{at}/*"), out)),
-            _ => {}
-        }
-    }
-
-    /// V1, V2, V3: each request on a ledger of its own, in every version. An older session gets
-    /// what 0.3 with the echo gets, or less: no success more, no field more, and it needs the
-    /// approval in the same cases.
-    fn an_older_session_opens_nothing<S: FixtureStore>() {
-        let requests = || {
-            let mut out = Vec::new();
-            for swarm in [SWARM, OUTSIDE, UNKNOWN] {
-                out.push(("policy.get", json!({"swarm_id": swarm})));
-                for (id, expected, cap) in [("new", 1, 9), ("same", 1, 4), ("stale", 0, 9)] {
-                    out.push(("policy.commit", commit(swarm, id, expected, cap)));
-                }
-            }
-            out
-        };
-        // Drivers and observers have neither method, on any Swarm.
+    /// V1: drivers and observers have neither policy method, on any Swarm.
+    fn only_operators_have_the_policy_methods<S: FixtureStore>() {
         let mut h = world::<S>(false, false);
         for role in ["driver", "observer"] {
-            for how in [OLDER[0], OLDER[1], WITH, WITHOUT] {
+            for how in [WITH, WITHOUT] {
                 let c = who(&h, role, how);
-                for (method, p) in requests() {
-                    let r = h.call(&c, method, &p);
-                    let case = format!("{role} {} {method}: {r:?}", how.0);
-                    assert_eq!((r.code(), reason(&r)), (Some("forbidden"), None), "{case}");
-                }
-            }
-        }
-        for (passphrase, switched) in [(true, true), (true, false), (false, true), (false, false)] {
-            // Only without an approval does a commit change the ledger, so the others share it.
-            let mut shared = world::<S>(passphrase, switched);
-            let mut succeeded = Vec::new();
-            for (method, p) in requests() {
-                let mut run = |how: (Version, bool)| {
-                    if !passphrase && !switched {
-                        shared = world::<S>(passphrase, switched);
+                for swarm in [SWARM, OUTSIDE, UNKNOWN] {
+                    for (method, p) in [
+                        ("policy.get", json!({"swarm_id": swarm})),
+                        ("policy.commit", commit(swarm, "new", 1, 9)),
+                        ("policy.commit", commit(swarm, "same", 1, 4)),
+                        ("policy.commit", commit(swarm, "stale", 0, 9)),
+                    ] {
+                        let r = h.call(&c, method, &p);
+                        let case = format!("{role} echo {how} {method}: {r:?}");
+                        assert_eq!((r.code(), reason(&r)), (Some("forbidden"), None), "{case}");
                     }
-                    let c = who(&shared, "operator", how);
-                    shared.call(&c, method, &p)
-                };
-                let new = run(WITH);
-                for how in OLDER {
-                    let old = run(how);
-                    let case = format!(
-                        "{} passphrase {passphrase} switched {switched} {method} {p}: {old:?} {new:?}",
-                        how.0
-                    );
-                    assert_eq!(asks(&old, how.0), asks(&new, WITH.0), "{case}");
-                    let Some(got) = old.ok() else {
-                        continue;
-                    };
-                    let want = new.ok().unwrap_or_else(|| panic!("{case}"));
-                    let (mut a, mut b) = (BTreeSet::new(), BTreeSet::new());
-                    places(&Value::Object(got.clone()), "", &mut a);
-                    places(&Value::Object(want.clone()), "", &mut b);
-                    assert!(a.is_subset(&b), "{case}");
-                    succeeded.push(case);
                 }
             }
-            // `get`; and where no approval is needed, the two commits that fit.
-            let want = if passphrase || switched { 2 } else { 6 };
-            assert_eq!(
-                succeeded.len(),
-                want,
-                "passphrase {passphrase} switched {switched}"
-            );
         }
     }
 
     /// V2, V4: three refusals without the echo write nothing. Then the approval works once,
-    /// for its own request only, whichever version uses it. The stored answer goes to every
+    /// for its own request only. The stored answer goes to every
     /// connection but the one without the echo.
     fn a_refusal_costs_nothing_and_an_approval_works_once<S: FixtureStore>() {
-        for first in [OLDER[0], OLDER[1], WITH] {
-            let mut h = world::<S>(true, true);
-            let p = commit(SWARM, "one", 1, 9);
-            h.approve("operator", "policy.commit", &p).unwrap();
-            let state = |h: &Harness<S>| {
-                let grants = h.service.store().all_grants().unwrap();
-                let open = grants.iter().filter(|g| g.consumed_at.is_none()).count();
-                (open, h.service.store().audit_len())
-            };
-            let before = state(&h);
-            let without = who(&h, "operator", WITHOUT);
-            for _ in 0..3 {
-                let r = h.call(&without, "policy.commit", &p);
-                assert_eq!(reason(&r).as_deref(), Some("not_kernel_authority"), "{r:?}");
-            }
-            assert_eq!(state(&h), before);
-            let c = who(&h, "operator", first);
-            let r = h.call(&c, "policy.commit", &commit(SWARM, "two", 1, 9));
-            assert!(asks(&r, first.0), "{r:?}");
-            let done = h.call(&c, "policy.commit", &p);
-            assert!(done.ok().is_some(), "{done:?}");
-            assert_eq!(state(&h).0.checked_add(1), Some(before.0));
-            for how in [OLDER[0], OLDER[1], WITH] {
-                let c = who(&h, "operator", how);
-                let r = h.call(&c, "policy.commit", &commit(SWARM, "three", 2, 5));
-                assert!(asks(&r, how.0), "{} {r:?}", how.0);
-                let r = h.call(&c, "policy.commit", &p);
-                assert!(r.ok().is_some(), "{} {r:?}", how.0);
-            }
+        let mut h = world::<S>(true, true);
+        let p = commit(SWARM, "one", 1, 9);
+        h.approve("operator", "policy.commit", &p).unwrap();
+        let state = |h: &Harness<S>| {
+            let grants = h.service.store().all_grants().unwrap();
+            let open = grants.iter().filter(|g| g.consumed_at.is_none()).count();
+            (open, h.service.store().audit_len())
+        };
+        let before = state(&h);
+        let without = who(&h, "operator", WITHOUT);
+        for _ in 0..3 {
             let r = h.call(&without, "policy.commit", &p);
             assert_eq!(reason(&r).as_deref(), Some("not_kernel_authority"), "{r:?}");
         }
+        assert_eq!(state(&h), before);
+        let c = who(&h, "operator", WITH);
+        let r = h.call(&c, "policy.commit", &commit(SWARM, "two", 1, 9));
+        assert!(asks(&r), "{r:?}");
+        let done = h.call(&c, "policy.commit", &p);
+        assert!(done.ok().is_some(), "{done:?}");
+        assert_eq!(state(&h).0.checked_add(1), Some(before.0));
+        let r = h.call(&c, "policy.commit", &commit(SWARM, "three", 2, 5));
+        assert!(asks(&r), "{r:?}");
+        let r = h.call(&c, "policy.commit", &p);
+        assert_eq!(r.ok(), done.ok(), "{r:?}");
+        let r = h.call(&without, "policy.commit", &p);
+        assert_eq!(reason(&r).as_deref(), Some("not_kernel_authority"), "{r:?}");
     }
 
     /// N2: the old name, alone or beside the new one, is no field. The whole batch is refused
@@ -253,7 +188,7 @@ mod tests {
     }
 
     on_both!(
-        an_older_session_opens_nothing,
+        only_operators_have_the_policy_methods,
         a_refusal_costs_nothing_and_an_approval_works_once,
         the_old_name_of_the_counts_is_no_field,
     );

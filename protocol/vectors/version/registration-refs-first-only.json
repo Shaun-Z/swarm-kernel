@@ -1,8 +1,8 @@
 {
-  "id": "version-registration-refs-0-3-only",
+  "id": "version-registration-refs-first-only",
   "spec_section": "14.2",
   "applies_to": "kernel",
-  "description": "SPEC \u00a714.2 \u2014 registration refs are 0.3-only (0.2 invalid_params); a natural-key hit does not change them. [ATK-002]",
+  "description": "SPEC §14.2 — registration refs are stored with the first registration; a natural-key hit does not change them. [ATK-002]",
   "input": {
     "fixture": {
       "policy": {
@@ -126,21 +126,6 @@
     },
     "steps": [
       {
-        "name": "low",
-        "version": "0.2",
-        "method": "paseo.swarm.register",
-        "params": {
-          "locator": "/p",
-          "team_id": "team-x",
-          "operation_id": "r0",
-          "registration": {
-            "project_ref": "proj-a",
-            "workspace_ref": "ws-1",
-            "team_title": "Team"
-          }
-        }
-      },
-      {
         "name": "reg",
         "method": "paseo.swarm.register",
         "params": {
@@ -188,10 +173,6 @@
   },
   "expected": {
     "step_expectations": [
-      {
-        "name": "low",
-        "error_code": "protocol_error"
-      },
       {
         "name": "reg",
         "result_fields": {

@@ -1,0 +1,104 @@
+{
+  "id": "handshake-v04-only-offered",
+  "spec_section": "5, 15.1",
+  "applies_to": "both",
+  "description": "SPEC §15.1 — a client offers every version it ever knew; the kernel, whose versions are those of this build, selects 0.4 and binds it in the proof. It offers no other version. [ATK-013]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.4"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
+      "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "max_frame": 1048576,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {
+            "kind": "operator",
+            "id": "op_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1",
+              "0.2",
+              "0.3",
+              "0.4"
+            ],
+            "role": "operator",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.4",
+            "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [],
+            "max_frame": 1048576,
+            "proof": "BnUqOuaodkhtkci5mT-zrJKOiGuh6gPhhz2E7RitqpU"
+          }
+        }
+      },
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 2,
+          "result": {
+            "principal": {
+              "kind": "operator",
+              "id": "op_0123456789ABCDEFGHJKMNPQRS"
+            },
+            "scopes": [
+              "swarm_0123456789ABCDEFGHJKMNPQRS"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": true,
+    "close_connection": false,
+    "proof": "BnUqOuaodkhtkci5mT-zrJKOiGuh6gPhhz2E7RitqpU",
+    "principal": {
+      "kind": "operator",
+      "id": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "scopes": [
+      "swarm_0123456789ABCDEFGHJKMNPQRS"
+    ]
+  }
+}

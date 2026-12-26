@@ -182,11 +182,7 @@ mod tests {
         }
 
         fn call_as(&mut self, c: &Caller, method: &str, p: &Value) -> Result<Value, String> {
-            let v = match method {
-                "session.open" | "driver.detach" | "message.inbox" | "message.ack" => "0.4",
-                _ => "0.3",
-            };
-            let r = self.h.call_at(c, v.parse().unwrap(), method, p);
+            let r = self.h.call(c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }

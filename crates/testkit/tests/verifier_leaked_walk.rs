@@ -14,7 +14,6 @@ mod tests {
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::Clock;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
@@ -243,12 +242,7 @@ mod tests {
             let n = if who == "a" { n } else { n.saturating_add(1) };
             let c = self.h().caller(who).expect("caller");
             let c = c.on(ConnectionId(n.saturating_add(1)));
-            let v = if matches!(m, "session.credential.issue" | "session.open") {
-                Version::V0_4
-            } else {
-                Version::V0_3
-            };
-            let r = self.h().call_at(&c, v, m, p);
+            let r = self.h().call(&c, m, p);
             r.ok()
                 .cloned()
                 .ok_or_else(|| String::from_utf8_lossy(&r.raw).into_owned())

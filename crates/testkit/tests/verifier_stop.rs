@@ -7,7 +7,6 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::traits::WallMs;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
@@ -82,8 +81,8 @@ mod tests {
             let mut caller = self.h.caller(who).unwrap();
             caller.credential_epoch = epoch;
             let connection = ConnectionId(if who == "driver" { 1 } else { 1_000 });
-            let caller = caller.on(connection).at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let caller = caller.on(connection);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": method, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -100,13 +99,8 @@ mod tests {
         }
 
         fn raw_step(&self, who: &str, method: &str, params: &Value) -> Step {
-            let caller = self
-                .h
-                .caller(who)
-                .unwrap()
-                .on(ConnectionId(1_000))
-                .at(Version::V0_3);
-            let mut conn = Connection::authenticated_at(caller, Version::V0_3);
+            let caller = self.h.caller(who).unwrap().on(ConnectionId(1_000));
+            let mut conn = Connection::authenticated(caller);
             let payload = json!({"id": 1, "method": method, "params": params}).to_string();
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         }

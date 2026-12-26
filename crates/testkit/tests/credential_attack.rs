@@ -17,7 +17,6 @@ mod tests {
     };
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::envelope::{Method, parse_params};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::preauth::TokenVerifier;
     use swarm_kernel_server::auth::PrincipalVerifier;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -98,7 +97,7 @@ mod tests {
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let conn = if who == "driver_b" { 2 } else { 1 };
         let c = h.caller(who).expect("caller").on(ConnectionId(conn));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     fn error(r: &Response) -> Value {
@@ -122,7 +121,7 @@ mod tests {
         token: &[u8; 32],
     ) -> (bool, bool) {
         let now = h.service.observe_wall();
-        let mut c = Caller::session(id, SWARM.parse().unwrap()).at(Version::V0_3);
+        let mut c = Caller::session(id, SWARM.parse().unwrap());
         c.credential_epoch = Some(1);
         (
             matches!(h.service.credential_current(&c), Ok(true)),
@@ -567,11 +566,7 @@ mod tests {
     fn a_concurrent_replay_of_one_issue_withholds_the_token() {
         let mut h = harness::<SqliteStore>();
         let p = issue_params(Some("op-1"), ALICE);
-        let c = h
-            .caller("operator")
-            .unwrap()
-            .on(ConnectionId(3))
-            .at(Version::V0_3);
+        let c = h.caller("operator").unwrap().on(ConnectionId(3));
         let p2 = p.clone();
         let slot = Arc::new(Mutex::new(Value::Null));
         let out = slot.clone();
@@ -598,11 +593,7 @@ mod tests {
         for _ in 0..3 {
             issue(&mut h, ALICE);
         }
-        let c = h
-            .caller("operator")
-            .unwrap()
-            .on(ConnectionId(3))
-            .at(Version::V0_3);
+        let c = h.caller("operator").unwrap().on(ConnectionId(3));
         let r = race(&mut h, "driver_a", &issue_params(None, ALICE), move |s| {
             let q = issue_params(Some("op-1"), ALICE);
             let q = parse_params(

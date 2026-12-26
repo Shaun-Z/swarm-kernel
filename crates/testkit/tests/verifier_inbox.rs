@@ -139,7 +139,7 @@ mod tests {
 
     fn call<St: FixtureStore>(h: &mut Harness<St>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn try_inbox<St: FixtureStore>(h: &mut Harness<St>, who: &Caller, p: &Value) -> Response {
-        h.call_at(who, "0.4".parse().unwrap(), "message.inbox", p)
+        h.call(who, "message.inbox", p)
     }
 
     /// The numbers of the messages in `r`, each with exactly what the schema has.
@@ -361,7 +361,7 @@ mod tests {
                 // Nor does a direct question tell.
                 for n in [1, 3, 4] {
                     let p = json!({"message_id": message(n)});
-                    let r = h.call_at(&bob, "0.4".parse().unwrap(), "message.get", &p);
+                    let r = h.call(&bob, "message.get", &p);
                     assert_eq!(r.code(), Some("not_found"));
                 }
                 answers.insert((limit, told));
@@ -543,7 +543,7 @@ mod tests {
                     "ack" => {
                         let n = dice.roll(12);
                         let p = json!({"message_ids": [message(n)]});
-                        let r = h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p);
+                        let r = h.call(&bob, "message.ack", &p);
                         if ok(&r)["results"][0]["result"] == "consumed" {
                             count(&mut met, "consumed", 1);
                         }
@@ -617,9 +617,9 @@ mod tests {
                     _ => {
                         let n = dice.roll(12);
                         let p = json!({"message_id": message(n)});
-                        let r = h.call_at(&bob, "0.4".parse().unwrap(), "message.get", &p);
+                        let r = h.call(&bob, "message.get", &p);
                         assert_eq!(r.code().is_none(), before[n].exposed, "{seed} {step}");
-                        let r = h.call_at(&carol, "0.4".parse().unwrap(), "message.get", &p);
+                        let r = h.call(&carol, "message.get", &p);
                         assert_eq!(r.code(), Some("not_found"));
                     }
                 }

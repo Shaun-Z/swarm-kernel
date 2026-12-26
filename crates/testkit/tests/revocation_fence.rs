@@ -38,7 +38,6 @@ mod tests {
         AuthorityStore, ControlStore, FaultInjector, OutboxStore, PrincipalRef, PrincipalStore,
         WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::{Event, Reply};
     use swarm_kernel_server::{Config, Service};
@@ -133,7 +132,7 @@ mod tests {
 
     fn call(h: &mut H, who: &str, method: &str, params: &Value) -> Response {
         let c = caller(h, who);
-        h.call_at(&c, Version::V0_3, method, params)
+        h.call(&c, method, params)
     }
 
     /// The kind of change another process commits while the request waits.
@@ -409,7 +408,7 @@ mod tests {
         let mut c = caller(&h, "driver_b");
         c.credential_epoch = Some(epoch);
         let done = change_while_blocked(&h, &[points::APPLY], Change::Rotate(DRV_B));
-        let l = h.call_at(&c, Version::V0_3, "driver.lease", &json!({"max": 8}));
+        let l = h.call(&c, "driver.lease", &json!({"max": 8}));
         assert_eq!(joined(&done), Ok(()));
         assert_eq!(l.code(), Some("unauthenticated"), "{l:?}");
         assert_eq!(state(&h), DeliveryState::Queued);
@@ -440,14 +439,14 @@ mod tests {
 
         let mut control = harness();
         let c = authenticated(&control);
-        let r = control.call_at(&c, Version::V0_3, "paseo.swarm.register", &register);
+        let r = control.call(&c, "paseo.swarm.register", &register);
         assert!(r.ok().is_some(), "{r:?}");
         assert_eq!(swarms(&control), 2);
 
         let mut h = harness();
         let c = authenticated(&h);
         let done = change_while_blocked(&h, &[points::REGISTER_SWARM], Change::RotateOperator);
-        let r = h.call_at(&c, Version::V0_3, "paseo.swarm.register", &register);
+        let r = h.call(&c, "paseo.swarm.register", &register);
         assert_eq!(joined(&done), Ok(()));
         assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
         assert_eq!(swarms(&h), 1);
@@ -506,7 +505,7 @@ mod tests {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::harness::NoTokens;
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(c.clone());
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         else {
@@ -569,7 +568,7 @@ mod tests {
                 .expect("the other connection holds the lock");
             *done3.lock().unwrap() = Some(handle);
         });
-        let c = caller(&h, "operator").at(Version::V0_3);
+        let c = caller(&h, "operator");
         let (unauthenticated, closed) = wire_call_closing(&mut h, &c, "member.terminate", &stop);
         assert_eq!(joined(&done), Ok(()));
         assert!(unauthenticated, "expected unauthenticated");
@@ -619,7 +618,7 @@ mod tests {
         let attached = attach(&mut h, "driver_a", "op-a");
         assert!(attached.ok().is_some(), "{attached:?}");
         let done = change_while_blocked(&h, &[points::LIFECYCLE], Change::Revoke(DRV_A));
-        let c = caller(&h, "driver_a").at(Version::V0_3);
+        let c = caller(&h, "driver_a");
         let (unauthenticated, closed) = wire_call_closing(&mut h, &c, "session.end", &end);
         assert_eq!(joined(&done), Ok(()));
         assert!(unauthenticated, "expected unauthenticated");
@@ -654,9 +653,9 @@ mod tests {
     fn wire(h: &mut H, c: &Caller, method: &str, params: &Value) -> Reply {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::harness::NoTokens;
-        let c = c.clone().at(Version::V0_3);
+        let c = c.clone();
         let payload = json!({"id": 1, "method": method, "params": params}).to_string();
-        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let mut conn = Connection::authenticated(c.clone());
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         else {

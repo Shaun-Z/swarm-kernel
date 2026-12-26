@@ -10,7 +10,6 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::traits::{ControlStore, NoFaults};
     use swarm_kernel_proto::envelope::{Method, parse_params};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
@@ -41,11 +40,7 @@ mod tests {
     /// `creator` commits a `swarm.create` at the first check of `at`, inside the
     /// `paseo.swarm.register` of `operator`. Returns the answer to the register, that of the
     /// create if it ran, and the harness.
-    fn run(
-        at: &'static str,
-        version: Version,
-        creator: &str,
-    ) -> (Response, Created, Harness<SqliteStore>) {
+    fn run(at: &'static str, creator: &str) -> (Response, Created, Harness<SqliteStore>) {
         let grant = |who: &str, method: &str, op: &str, p: Value| {
             json!({"operator": who, "kind": "operation", "method": method,
                 "operation_id": op, "request": {"method": method, "params": p}})
@@ -65,11 +60,7 @@ mod tests {
         let mut h = authority_harness::<SqliteStore>(&f).unwrap();
         let dir = h.service.store().dir().unwrap().to_owned();
         let (node, clock) = (h.node, h.clock.clone());
-        let c2 = h
-            .caller(creator)
-            .unwrap()
-            .on(ConnectionId(2))
-            .at(Version::V0_3);
+        let c2 = h.caller(creator).unwrap().on(ConnectionId(2));
         let created: Arc<Mutex<Created>> = Arc::default();
         let out = created.clone();
         h.faults.hook(at, move || {
@@ -91,14 +82,14 @@ mod tests {
             );
         });
         let c = h.caller("operator").unwrap().on(ConnectionId(1));
-        let r = h.call_at(&c, version, "paseo.swarm.register", &register_params());
+        let r = h.call(&c, "paseo.swarm.register", &register_params());
         let done = created.lock().unwrap().take();
         (r, done, h)
     }
 
     /// As [`run`], where the create ran and committed: the register's answer.
-    fn race(at: &'static str, version: Version, creator: &str) -> (Value, Harness<SqliteStore>) {
-        let (r, done, h) = run(at, version, creator);
+    fn race(at: &'static str, creator: &str) -> (Value, Harness<SqliteStore>) {
+        let (r, done, h) = run(at, creator);
         done.expect("the create ran").expect("the create committed");
         let answer: Value = serde_json::from_slice(&r.raw).unwrap();
         (answer, h)
@@ -106,9 +97,9 @@ mod tests {
 
     /// Nothing of the register stays: no operation record, and the created Swarm is
     /// still the only one besides the fixture's.
-    fn check(at: &'static str, version: Version, creator: &str, code: &str, reason: Option<&str>) {
-        let case = format!("{at} {version:?} created by {creator}");
-        let (answer, h) = race(at, version, creator);
+    fn check(at: &'static str, creator: &str, code: &str, reason: Option<&str>) {
+        let case = format!("{at} created by {creator}");
+        let (answer, h) = race(at, creator);
         let e = &answer["error"];
         assert_eq!(e["code"], json!(code), "{case}: {answer}");
         match reason {
@@ -138,50 +129,18 @@ mod tests {
 
     #[test]
     fn create_commits_while_the_register_write_waits() {
-        check(
-            points::REGISTER_SWARM,
-            Version::V0_3,
-            "operator",
-            "conflict",
-            NOT_EXT,
-        );
-    }
-
-    /// A 0.2 session has no `paseo.swarm.register` (SPEC §15.12): the method is unknown,
-    /// the connection closes and the write that the race waits for never happens.
-    fn unknown_in_a_lower_session(at: &'static str) {
-        let (r, created, h) = run(at, Version::V0_2, "operator");
-        assert_eq!(r.code(), Some("protocol_error"), "{at}");
-        assert!(r.closed, "{at}");
-        assert!(created.is_none(), "{at}: the register got as far as {at}");
-        assert_eq!(h.service.store().swarms().unwrap().len(), 1, "{at}");
-    }
-
-    #[test]
-    fn create_commits_while_the_register_write_waits_lower_session() {
-        unknown_in_a_lower_session(points::REGISTER_SWARM);
+        check(points::REGISTER_SWARM, "operator", "conflict", NOT_EXT);
     }
 
     #[test]
     fn create_commits_between_the_register_gate_and_its_first_look() {
-        check(
-            points::GRANT_CONSUME,
-            Version::V0_3,
-            "operator",
-            "conflict",
-            NOT_EXT,
-        );
-    }
-
-    #[test]
-    fn create_commits_between_the_register_gate_and_its_first_look_lower_session() {
-        unknown_in_a_lower_session(points::GRANT_CONSUME);
+        check(points::GRANT_CONSUME, "operator", "conflict", NOT_EXT);
     }
 
     #[test]
     fn a_create_by_another_operator_is_not_revealed() {
         for at in [points::REGISTER_SWARM, points::GRANT_CONSUME] {
-            check(at, Version::V0_3, "other", "not_found", None);
+            check(at, "other", "not_found", None);
         }
     }
 }

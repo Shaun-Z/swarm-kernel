@@ -26,7 +26,7 @@ mod tests {
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
         let on = ConnectionId(u64::from(who == "driver"));
         let c = h.caller(who).unwrap().on(on);
-        h.call_at(&c, "0.4".parse().unwrap(), method, p)
+        h.call(&c, method, p)
     }
 
     #[track_caller]
@@ -89,7 +89,7 @@ mod tests {
             let sql = format!("UPDATE {table} SET {column} = {value} WHERE swarm = '{OTHER}'");
             assert_eq!(open(&h).execute(&sql, []), Ok(1), "{what}");
             let p = json!({"message_ids": [id(OTHER, 2), id(SWARM, 1)]});
-            let r = h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p);
+            let r = h.call(&bob, "message.ack", &p);
             let want = json!({"results": [
                 {"message_id": id(OTHER, 2), "result": "not_found"},
                 {"message_id": id(SWARM, 1), "result": "consumed"}]});

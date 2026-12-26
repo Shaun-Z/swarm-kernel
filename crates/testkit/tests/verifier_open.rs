@@ -18,7 +18,6 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuthorityStore as _, NoFaults, OutboxStore as _, PrincipalRef, SessionRecord, WallMs,
     };
-    use swarm_kernel_proto::handshake::Version;
 
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::{Config, Service};
@@ -126,7 +125,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).expect("caller").on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     /// Approves exactly this call for `who`, as `operator approve` does.
@@ -236,7 +235,7 @@ mod tests {
     }
 
     fn act<S: FixtureStore>(h: &mut Harness<S>, c: &Caller, method: &str, p: &Value) -> Response {
-        h.call_at(c, Version::V0_3, method, p)
+        h.call(c, method, p)
     }
 
     fn send(to: &str, key: &str) -> Value {
@@ -814,10 +813,6 @@ mod tests {
                 "forbidden"
             );
             approve(&mut h, "operator", OPEN, &p, 2);
-            let c = h.caller("operator").expect("c").on(ConnectionId(1));
-            for v in [Version::V0_1, Version::V0_2] {
-                assert_eq!(error(&h.call_at(&c, v, OPEN, &p)).0, "protocol_error");
-            }
             assert!(current(&h, "carol").is_none());
         }
 

@@ -41,7 +41,7 @@ mod tests {
     }
 
     fn call(h: &mut H, c: &Caller, method: &str, p: &Value) -> Result<Value, String> {
-        let r = h.call_at(c, "0.3".parse().unwrap(), method, p);
+        let r = h.call(c, method, p);
         r.ok()
             .map(|m| Value::Object(m.clone()))
             .ok_or_else(|| r.code().unwrap_or("none").to_owned())

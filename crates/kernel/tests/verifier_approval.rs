@@ -39,16 +39,6 @@ mod tests {
         format!("sha256:{}", byte.repeat(32))
     }
 
-    /// The oldest version that has the method.
-    fn version(method: &str) -> swarm_kernel_proto::handshake::Version {
-        let v = if method == "session.open" {
-            "0.4"
-        } else {
-            "0.3"
-        };
-        v.parse().unwrap()
-    }
-
     struct Seq(AtomicU8);
     impl RandomSource for Seq {
         fn fill(&self, buf: &mut [u8]) -> Result<(), RandomError> {
@@ -172,7 +162,7 @@ mod tests {
         /// The answer, or `<code> <reason>` of a refusal.
         fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, String> {
             let c = self.h.caller(who).unwrap().on(ConnectionId(1));
-            let r = self.h.call_at(&c, version(method), method, p);
+            let r = self.h.call(&c, method, p);
             if let Some(ok) = r.ok() {
                 return Ok(Value::Object(ok.clone()));
             }
@@ -854,7 +844,7 @@ mod tests {
         fn without_grant(&mut self, method: &str, p: &Value) -> Value {
             let before = self.ledger();
             let c = self.h.caller("operator").unwrap().on(ConnectionId(1));
-            let r = self.h.call_at(&c, version(method), method, p);
+            let r = self.h.call(&c, method, p);
             assert!(r.ok().is_none(), "{method} {p}");
             assert_eq!(self.ledger(), before, "{method} {p}");
             let mut raw: Value = serde_json::from_slice(&r.raw).unwrap();

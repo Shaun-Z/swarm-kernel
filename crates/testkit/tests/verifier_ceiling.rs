@@ -6,7 +6,6 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::CredentialId;
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -90,7 +89,7 @@ mod tests {
 
     fn call<S: FixtureStore>(h: &mut Harness<S>, who: &str, method: &str, p: &Value) -> Response {
         let c = h.caller(who).unwrap().on(ConnectionId(1));
-        h.call_at(&c, Version::V0_3, method, p)
+        h.call(&c, method, p)
     }
 
     fn json_of(r: &Response) -> Value {
@@ -125,9 +124,7 @@ mod tests {
     fn sends<S: FixtureStore>(h: &mut Harness<S>, c: &Caller, to: &str, key: &str) -> bool {
         let p = json!({"to": to, "thread_id": "t", "summary": "s", "body": "b",
             "idempotency_key": key});
-        h.call_at(c, Version::V0_3, "message.send", &p)
-            .ok()
-            .is_some()
+        h.call(c, "message.send", &p).ok().is_some()
     }
 
     /// Whom `member` reaches, from the SPEC: its own grants within those above it, and for a

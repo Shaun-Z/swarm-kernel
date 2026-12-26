@@ -12,7 +12,6 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::traits::{NoFaults, OutboxStore, PrincipalRef};
-    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
@@ -87,7 +86,7 @@ mod tests {
     }
 
     fn call(h: &mut H, c: &Caller, method: &str, p: &Value) -> Result<Value, Value> {
-        let r = h.call_at(c, Version::V0_3, method, p);
+        let r = h.call(c, method, p);
         r.ok()
             .map(|m| Value::Object(m.clone()))
             .ok_or_else(|| serde_json::from_slice::<Value>(&r.raw).unwrap()["error"].clone())
