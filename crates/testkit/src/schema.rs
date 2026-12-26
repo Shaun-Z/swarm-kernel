@@ -692,6 +692,15 @@ mod tests {
         }
     }
 
+    /// A call with an answer that the schemas do not have ends the test that made it.
+    #[test]
+    #[should_panic(expected = "not as the schemas say")]
+    fn an_answer_of_another_shape_ends_the_test() {
+        let caller = Caller::operator("op_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(), []);
+        let request = br#"{"id":1,"method":"swarm.list","params":{}}"#;
+        hold(&caller, request, br#"{"id":1,"result":{"swarms":7}}"#, &[]);
+    }
+
     /// A connection without the echo sees the core shape only, one with the echo that of the
     /// extension only.
     #[test]

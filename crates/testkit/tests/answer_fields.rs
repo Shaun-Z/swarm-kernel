@@ -3,9 +3,15 @@
 //! where a Swarm comes from, and who sent a message.
 
 use serde_json::{Value, json};
+use swarm_kernel_core::authority::AttachmentRecord;
+use swarm_kernel_core::traits::{
+    AttachWrite, AuditEvent, AuthorityStore as _, OperationKey, OperationRecord, PrincipalRef,
+    StoreError, WallMs,
+};
 use swarm_kernel_store::SqliteStore;
+use swarm_kernel_testkit::backend::FixtureStore;
 use swarm_kernel_testkit::store::MemoryStore;
-use swarm_kernel_testkit::vectors::{Vector, Verdict, run_with};
+use swarm_kernel_testkit::vectors::{Vector, Verdict, authority_harness, run_with};
 
 const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
 const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
@@ -201,4 +207,57 @@ fn the_status_names_origin_drivers_and_owners() {
             {"name": "list", "result_fields": {"swarms.0.origin": "registered"}}
         ]}),
     );
+}
+
+/// Only a Swarm of the kernel takes an attachment, also when the numbers fit.
+fn attach_needs_the_kernel<S: FixtureStore>() {
+    for (authority, fits) in [("native", false), ("kernel", true)] {
+        let mut f = fixture();
+        f["authority"][SWARM]["authority"] = json!(authority);
+        f["sessions"] = json!([]);
+        f["messages"] = json!([]);
+        f["deliveries"] = json!([]);
+        f["intents"] = json!([]);
+        let mut h = authority_harness::<S>(&f).unwrap();
+        let at = WallMs(NOW);
+        let r = h.service.store_mut().attach(AttachWrite {
+            swarm: SWARM.parse().unwrap(),
+            expected_driver_epoch: 0,
+            expected_worker_generation: 0,
+            driver_epoch: 1,
+            worker_generation: 1,
+            driver: DRV_A.parse().unwrap(),
+            expected_attach_epoch: None,
+            attachment: AttachmentRecord {
+                attach_epoch: 1,
+                worker_generation: 1,
+                kinds: vec!["paseo".parse().unwrap()],
+            },
+            availability: Vec::new(),
+            audit: AuditEvent {
+                kind: "driver.attached",
+                detail: String::new(),
+            },
+            operation: OperationRecord {
+                key: OperationKey {
+                    principal: PrincipalRef::Driver(DRV_A.parse().unwrap()),
+                    method: "driver.attach".into(),
+                    operation_id: "op".parse().unwrap(),
+                },
+                params_digest: [0; 32],
+                request_digest: None,
+                result: b"{}".to_vec(),
+                at,
+                auth: None,
+            },
+        });
+        assert_eq!(r.is_ok(), fits, "{authority} {r:?}");
+        assert!(fits || matches!(r, Err(StoreError::Conflict)), "{r:?}");
+    }
+}
+
+#[test]
+fn a_native_swarm_takes_no_attachment() {
+    attach_needs_the_kernel::<MemoryStore>();
+    attach_needs_the_kernel::<SqliteStore>();
 }

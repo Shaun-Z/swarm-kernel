@@ -255,10 +255,7 @@ impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
 fn may_know_key(caller: &Caller, i: &Intent) -> bool {
     match caller.driver_id() {
         None => true,
-        Some(d) => {
-            i.lease.as_ref().is_some_and(|l| l.principal == d)
-                || i.pin.as_ref().is_some_and(|p| p.principal == d)
-        }
+        Some(d) => i.lease.as_ref().is_some_and(|l| l.principal == d),
     }
 }
 

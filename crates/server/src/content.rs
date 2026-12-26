@@ -163,6 +163,41 @@ mod tests {
         StoredContent::decode(v.to_string().as_bytes())?.sender_auth()
     }
 
+    /// No state change follows a withdrawal today; whoever adds one has the mark in the event.
+    #[test]
+    fn an_event_has_the_marks_of_its_delivery() {
+        use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+        use swarm_kernel_core::ids::{MessageId, Seq};
+        for (stranded, withdrawn) in [(false, false), (true, false), (false, true)] {
+            let message = MessageId {
+                swarm: "swarm_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+                origin_node: "node_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+                origin_seq: Seq::FIRST,
+            };
+            let d = swarm_kernel_core::traits::DeliveryRecord {
+                delivery_id: "dlv_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+                message_id: message,
+                sender: "a".parse().unwrap(),
+                recipient: "b".parse().unwrap(),
+                status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                exposed: true,
+                lease_epoch: 1,
+                lease_open: false,
+                lease_holder: None,
+                admission_order: 1,
+                expires_at: swarm_kernel_core::traits::WallMs(1),
+                hold: None,
+                domain: swarm_kernel_core::binding::DeliveryDomain {
+                    stranded,
+                    ..Default::default()
+                },
+                withdrawn,
+            };
+            let p = state_params(message, &d).unwrap();
+            assert_eq!((p.stranded, p.withdrawn), (stranded, withdrawn));
+        }
+    }
+
     #[test]
     fn stored_content_names_exactly_the_authority_that_vouched() {
         let driver = Ok(SenderAuth::Driver(DRIVER.parse().unwrap()));

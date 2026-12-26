@@ -451,9 +451,19 @@ mod tests {
                 })
                 .collect();
             self.switch(p, &json!({"bindings": bindings}));
+            // The connections are still there, but their attachments ended with the switch.
+            assert!(!self.lead_attached());
             for who in ["a", "b"] {
                 self.attach(who);
             }
+            assert!(self.lead_attached());
+        }
+
+        fn lead_attached(&mut self) -> bool {
+            let status = self.done("operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            let members = status["members"].as_array().expect("members");
+            let lead = members.iter().find(|m| m["member_id"] == "lead");
+            lead.expect("lead")["owner_attached"] == true
         }
 
         fn switch(&mut self, mut begin: Value, commit: &Value) {
@@ -1528,6 +1538,18 @@ mod tests {
         assert_eq!(w.rotate().total.messages_withdrawn, 2);
         let withdrawn: Vec<bool> = sent.iter().map(|id| w.state(id).1).collect();
         assert_eq!(withdrawn, [true, true, false, false]);
+        let list = w.done("operator", "message.list", &json!({"swarm_id": SWARM}));
+        let messages = list["messages"].as_array().expect("messages");
+        let shown: Vec<bool> = sent
+            .iter()
+            .map(|id| {
+                let m = messages
+                    .iter()
+                    .find(|m| m["delivery"]["delivery_id"] == **id);
+                m.expect("message")["delivery"]["withdrawn"] == true
+            })
+            .collect();
+        assert_eq!(shown, withdrawn);
     }
 
     /// Each ID gets the driver that asked, and those of its parent; nothing that ends the
