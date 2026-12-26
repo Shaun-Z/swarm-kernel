@@ -167,7 +167,7 @@ mod tests {
             "DELETE FROM operator_passphrase;
              DELETE FROM principals WHERE principal_id NOT IN ('{A}', '{A_DRIVER}');
              UPDATE principals SET revoked = 0, epoch = 1, token_hash = randomblob(32);
-             INSERT INTO operator_passphrase VALUES ('{A}', 'p', 'r', 1, 1, 1);
+             INSERT INTO operator_passphrase VALUES ('{A}', 'p', 'r', 1, 1, 1, 0, 0, NULL);
              INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
                      revoked, has_passphrase)
                  VALUES ('{GONE}', 'operator', NULL, 2, NULL, 1, 0)"
@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn phrase(db: &Connection, of: &str) {
-        let sql = "INSERT INTO operator_passphrase VALUES (?1, 'p', 'r', 1, 1, 1)";
+        let sql = "INSERT INTO operator_passphrase VALUES (?1, 'p', 'r', 1, 1, 1, 0, 0, NULL)";
         db.execute(sql, [of]).unwrap();
     }
 

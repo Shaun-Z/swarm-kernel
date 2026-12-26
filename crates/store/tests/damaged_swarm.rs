@@ -3891,8 +3891,9 @@ mod tests {
                      method, used, issued_at, expires_at)
                  VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', 0, 1, 2)"
             );
-            let phc =
-                format!("INSERT INTO operator_passphrase VALUES ('{OP}', NULL, 'r', 1, 1, 1)");
+            let phc = format!(
+                "INSERT INTO operator_passphrase VALUES ('{OP}', NULL, 'r', 1, 1, 1, 0, 0, NULL)"
+            );
             for (table, sql, line) in [
                 (
                     "audit",
@@ -4006,10 +4007,6 @@ mod tests {
                     "INSERT INTO counters VALUES ('c', NULL)".to_owned(),
                 ),
                 ("meta", "INSERT INTO meta VALUES ('m', NULL)".to_owned()),
-                (
-                    "operator_attempts",
-                    "INSERT OR REPLACE INTO operator_attempts VALUES (2, 1, 1)".to_owned(),
-                ),
                 (
                     "deliveries",
                     format!(
@@ -16237,7 +16234,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                          launch_digest = NULL, prompt_digest = NULL, binding =
                              (SELECT binding FROM sessions WHERE swarm_id = '{BAD}' LIMIT 1)
                          WHERE intent_id = (SELECT min(intent_id) FROM intents WHERE swarm_id = '{BAD}');
-                     UPDATE operator_attempts SET failures = 4, next_attempt_at = {NOW};
+                     INSERT INTO operator_passphrase
+                         SELECT principal_id, 'p', 'r', 1, 1, 1, 4, 5, {NOW} FROM principals
+                         WHERE kind = 'operator' AND revoked = 0;
+                     UPDATE principals SET has_passphrase = 1
+                         WHERE kind = 'operator' AND revoked = 0;
                      UPDATE used_members SET restored = 1 WHERE asked_by <> '[]';"
                 ))
                 .unwrap();
@@ -16370,14 +16371,15 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         fn a_key_that_cannot_be_read_is_not_a_row_that_is_not_there() {
             let world = |begin: World| {
                 let h = sound(begin);
-                let sql = "INSERT INTO operator_passphrase SELECT principal_id, 'p', 'r', 1, 1, 1
+                let sql = "INSERT INTO operator_passphrase SELECT principal_id, 'p', 'r', 1, 1, 1, 0, 0, NULL
                            FROM principals WHERE kind = 'operator' AND revoked = 0";
                 assert!(raw(&h).execute(sql, []).unwrap() > 0);
                 let sql = "UPDATE principals SET has_passphrase = 1
                            WHERE kind = 'operator' AND revoked = 0";
                 assert!(raw(&h).execute(sql, []).unwrap() > 0);
-                let sql = "UPDATE operator_attempts SET failures = 4, next_attempt_at = 1";
-                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+                let sql =
+                    "UPDATE operator_passphrase SET failures = 4, booked = 5, last_attempt_at = 1";
+                assert!(raw(&h).execute(sql, []).unwrap() > 0);
                 h
             };
             let start = |h: &H| {

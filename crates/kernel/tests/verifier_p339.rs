@@ -270,7 +270,7 @@ mod tests {
             &mut term,
             &parsed,
             &rcpt,
-            WallMs(NOW + 1000),
+            &|| WallMs(NOW + 1000),
             &mut |p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()),
         )
         .unwrap();
