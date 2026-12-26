@@ -102,7 +102,7 @@ impl<S: Store> Service<S> {
             spec.member = Some(member);
             spec.generation = generation;
             spec.expected_session = Some(pin(&session));
-            let by = Some(PlacementOrigin::Operator);
+            let by = PlacementOrigin::Operator;
             spec.placement = Some(PlacementRecord::Paseo(placement.clone(), by));
             // A rebind moves the session's own native object.
             spec.binding_kind = Some(self.decoded(&swarm, "session", session_kind(&session))?);
@@ -200,7 +200,7 @@ impl<S: Store> Service<S> {
         for d in self.store.open_intents(&i.swarm)? {
             if d.state == IntentState::Pending && d.depends_on.contains(&i.intent_id) {
                 let mut carried = d.clone();
-                carried.placement = Some(PlacementRecord::Paseo(placement.clone(), Some(by)));
+                carried.placement = Some(PlacementRecord::Paseo(placement.clone(), by));
                 write.intents.push(upsert(carried, &d));
             }
         }

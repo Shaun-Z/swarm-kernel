@@ -5,7 +5,8 @@
 //! with why it stays. The numbers there only go down: a new use fails, and so does an
 //! exception that is larger than what is left.
 //!
-//! Every table of a fresh ledger, every column of a kernel table, every method of
+//! No table of the kernel has a column for the extension. Every table of a fresh ledger, every
+//! column of a kernel table, every method of
 //! `AuthorityStore` and every method of the protocol is on the list of the kernel or on that
 //! of the extension. A new one fails until somebody says whose it is.
 //!
@@ -49,26 +50,24 @@ mod tests {
         "WindowId",
     ];
 
-    /// The tables of the extension, beside all `shadow_*`.
+    /// The tables of the extension, beside all `shadow_*` and `paseo_*`.
     const TABLES: &str =
         "handback_items handbacks swarm_transitions switch_manifest switch_settlements";
 
-    /// The tables of the kernel: the columns that are its own, and those of the extension.
+    /// The tables of the kernel with their columns. None of them is for the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
-    const KERNEL_TABLES: [(&str, &str, &str); 26] = [
-        ("audit", "id at swarm delivery_id kind detail", ""),
+    const KERNEL_TABLES: [(&str, &str); 26] = [
+        ("audit", "id at swarm delivery_id kind detail"),
         (
             "availability",
             "swarm_id member_id epoch state reason report_id report_digest \
              since reported_at retry_after wait_end probe",
-            "",
         ),
-        ("counters", "name value", ""),
+        ("counters", "name value"),
         (
             "credentials",
             "credential_id swarm_id member session_id epoch ceiling issued_by \
              issued_at expires_at token_hash state state_at end_cause",
-            "",
         ),
         (
             "deliveries",
@@ -78,17 +77,14 @@ mod tests {
              held_remaining hard_end holder_attach_epoch domain_driver \
              domain_kind domain_handle stranded lease_session_id \
              lease_session_epoch exposed",
-            "",
         ),
         (
             "grants",
             "principal swarm_id attach_epoch worker_generation kinds",
-            "",
         ),
         (
             "idempotency",
             "swarm sender key fingerprint node seq delivery_id admitted_at",
-            "",
         ),
         (
             "intents",
@@ -97,59 +93,46 @@ mod tests {
              prompt_digest depends_on replay_key state lease_epoch \
              outcome_unknown lease_driver_epoch lease_idempotent issued_at \
              expires_at settled_at reason exempt binding_kind lease_driver \
-             lease_attach_epoch pin_driver pin_kind placement placed_by",
-            "placement_project placement_workspace project_ref \
-             publication_digest",
+             lease_attach_epoch pin_driver pin_kind placement has_part",
         ),
-        ("lanes", "swarm recipient sender position", ""),
+        ("lanes", "swarm recipient sender position"),
         (
             "lineage",
             "swarm_id member_id generation parent_member_id provider grants \
              depth state origin_node admitted_at activated_at activated_epoch \
              terminated_at terminated_reason terminated_by counted",
-            "",
         ),
         (
             "member_launch",
             "swarm_id member_id generation launch_digest prompt_digest \
              binding_kind",
-            "",
         ),
-        (
-            "messages",
-            "swarm node seq delivery_id admitted_at content",
-            "",
-        ),
-        ("meta", "key value", ""),
+        ("messages", "swarm node seq delivery_id admitted_at content"),
+        ("meta", "key value"),
         (
             "operations",
             "principal method operation_id params_digest result at \
              request_digest auth_method grant_id",
-            "",
         ),
-        ("operator_attempts", "id failures next_attempt_at", ""),
+        ("operator_attempts", "id failures next_attempt_at"),
         (
             "operator_grants",
             "grant_id principal_id node_id instance_id kind method swarm_id \
              operation_id request_digest issued_at expires_at consumed_at \
              facts_digest used",
-            "",
         ),
         (
             "operator_passphrase",
             "principal_id phc recovery_phc format set_at changed_at",
-            "",
         ),
         (
             "policies",
             "swarm_id revision digest policy_digest policy committed_at \
              committed_by",
-            "",
         ),
         (
             "principals",
             "principal_id kind operator epoch token_hash revoked has_passphrase",
-            "",
         ),
         (
             "proposals",
@@ -157,26 +140,21 @@ mod tests {
              depth request_digest launch_digest prompt_digest replay_key \
              reasons proposal_digest state created_at expires_at decided_at \
              decided_by decision_auth decision_grant asked_by",
-            "",
         ),
-        ("seqs", "swarm node last", ""),
+        ("seqs", "swarm node last"),
         (
             "sessions",
             "session_id swarm_id member epoch driver binding ended_at \
              end_reason replaced_at state suspended",
-            "",
         ),
-        ("spawn_history", "swarm_id member_id at", ""),
+        ("spawn_history", "swarm_id member_id at"),
         (
             "swarm_authority",
             "swarm_id authority driver_epoch worker_generation registered_at \
-             lineage_revision origin created_title created_placement placed_by",
-            "native_mode mode_revision placement_revision placement_project \
-             placement_workspace registration_project registration_workspace \
-             registration_title registration_revision",
+             lineage_revision origin created_title created_placement placement_revision",
         ),
-        ("swarms", "swarm_id project_id locator team_id", ""),
-        ("used_members", "swarm_id member_id asked_by restored", ""),
+        ("swarms", "swarm_id project_id locator team_id"),
+        ("used_members", "swarm_id member_id asked_by restored"),
     ];
 
     /// The methods of `AuthorityStore`. Those of the extension are in `SwitchStore`.
@@ -248,6 +226,7 @@ mod tests {
                 ("is_sound", 1),
                 ("open_phase", 5),
                 ("paseo", 4),
+                ("placed_by", 1),
                 ("registration", 2),
                 ("switch", 1),
                 ("was_switched", 2),
@@ -813,33 +792,29 @@ mod tests {
         ),
         (
             "store/src/authority.rs",
-            "H1-7",
+            "H1-7: the 0.3 form of `driver.attach` names it",
+            &[("mode_revision", 1)],
+        ),
+        (
+            "store/src/authority.rs",
+            "stays: the record carries the part of the extension as one value, which the extension stores",
             &[
-                ("NativeMode", 2),
-                ("Placement", 2),
-                ("Registration", 2),
-                ("SwitchState", 2),
+                ("STATE_COLUMNS", 1),
+                ("SwitchState", 4),
                 ("TransitionRecord", 2),
                 ("insert_transition", 2),
-                ("mode_revision", 5),
-                ("native_mode", 4),
                 ("open_transition", 2),
-                ("paseo", 3),
-                ("placement", 5),
-                ("placement_project", 2),
-                ("placement_revision", 6),
-                ("placement_workspace", 2),
-                ("project_ref", 6),
-                ("registration", 3),
-                ("registration_project", 2),
-                ("registration_revision", 4),
-                ("registration_title", 2),
-                ("registration_workspace", 2),
+                ("paseo", 7),
+                ("state_from", 1),
                 ("swarm_transitions", 1),
                 ("switch", 3),
-                ("transition", 3),
-                ("workspace_ref", 6),
+                ("transition", 5),
             ],
+        ),
+        (
+            "store/src/authority.rs",
+            "stays: `placement` of `swarm.create` is one opaque text, and it has a revision",
+            &[("placement", 6), ("placement_revision", 5)],
         ),
         (
             "store/src/leaked.rs",
@@ -859,9 +834,6 @@ mod tests {
                 ("CaptureRow", 1),
                 ("GapRow", 1),
                 ("WindowId", 2),
-                ("mode_revision", 1),
-                ("native_mode", 1),
-                ("registration_revision", 1),
                 ("shadow", 2),
                 ("shadow_aggregates", 1),
                 ("shadow_aliases", 1),
@@ -883,27 +855,14 @@ mod tests {
             &[("Registration", 2), ("registration", 2)],
         ),
         (
-            "store/src/lib.rs",
-            "stays: the revision of the core `placement`",
-            &[("placement_revision", 1)],
-        ),
-        (
             "store/src/lifecycle.rs",
-            "H1-7",
-            &[
-                ("Placement", 1),
-                ("placement", 7),
-                ("placement_project", 4),
-                ("placement_workspace", 4),
-                ("project_ref", 3),
-                ("publication_digest", 2),
-                ("workspace_ref", 1),
-            ],
+            "stays: `placement` of `swarm.create` is one opaque text, and each intent has a copy",
+            &[("Placement", 1), ("placement", 13)],
         ),
         (
             "store/src/lifecycle.rs",
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
-            &[("paseo", 2), ("switch", 1)],
+            &[("paseo", 3), ("switch", 1)],
         ),
         (
             "store/src/lifecycle.rs",
@@ -918,11 +877,7 @@ mod tests {
         (
             "store/src/lifecycle.rs",
             "stays: the kernel hands the extension its part of a plan, a report or a row",
-            &[
-                ("part_from", 2),
-                ("placement_columns", 2),
-                ("placement_from", 2),
-            ],
+            &[("PART_COLUMNS", 2), ("part_from", 2), ("set_placement", 2)],
         ),
         (
             "store/src/lifecycle.rs",
@@ -931,26 +886,13 @@ mod tests {
         ),
         (
             "store/src/schema.rs",
-            "H1-7",
-            &[
-                ("mode_revision", 1),
-                ("native_mode", 1),
-                ("paseo", 1),
-                ("placement", 1),
-                ("placement_project", 2),
-                ("placement_workspace", 2),
-                ("project_ref", 1),
-                ("publication_digest", 1),
-                ("registration_project", 1),
-                ("registration_revision", 1),
-                ("registration_title", 1),
-                ("registration_workspace", 1),
-            ],
+            "stays: `placement` of `swarm.create` is one opaque text, and each intent has a copy",
+            &[("placement", 2), ("paseo", 1)],
         ),
         (
             "store/src/schema.rs",
             "stays: the revision of the core `placement`",
-            &[("placement_revision", 1)],
+            &[("placement_revision", 2)],
         ),
         (
             "store/src/schema.rs",
@@ -959,8 +901,8 @@ mod tests {
         ),
         (
             "store/src/start.rs",
-            "stays: the methods that a stored operation or approval can name",
-            &[("paseo", 1)],
+            "stays: the methods that a stored operation or approval can name, and the table with the state of a Swarm",
+            &[("paseo", 2)],
         ),
         (
             "store/src/start.rs",
@@ -974,6 +916,7 @@ mod tests {
                 ("EXT_WORDS", 2),
                 ("ext_contradictions", 2),
                 ("extension_as_switched", 1),
+                ("parts_as_marked", 1),
             ],
         ),
     ];
@@ -1148,16 +1091,20 @@ mod tests {
         let shadow: Vec<&str> = tables
             .keys()
             .map(String::as_str)
-            .filter(|t| t.starts_with("shadow_"))
+            .filter(|t| t.starts_with("shadow_") || t.starts_with("paseo_"))
             .collect();
         let ours = format!("{TABLES} {}", shadow.join(" "));
         let all = tables.keys().cloned().collect();
-        let kernel = KERNEL_TABLES.map(|(t, _, _)| t).join(" ");
+        let kernel = KERNEL_TABLES.map(|(t, _)| t).join(" ");
         whose("table", &all, &kernel, &ours);
         let mut out = set(&ours);
-        for (table, kernel, extension) in KERNEL_TABLES {
-            whose(table, &tables[table], kernel, extension);
-            out.extend(set(extension));
+        for (table, columns) in KERNEL_TABLES {
+            whose(table, &tables[table], columns, "");
+        }
+        // The values that stand beside a row of the kernel, under names of their own.
+        let kernel: BTreeSet<String> = KERNEL_TABLES.iter().flat_map(|(_, c)| set(c)).collect();
+        for beside in ["paseo_intents", "paseo_swarms"] {
+            out.extend(tables[beside].difference(&kernel).cloned());
         }
         let methods = |file: &str, name: &str| -> BTreeSet<String> {
             let body = read(file)

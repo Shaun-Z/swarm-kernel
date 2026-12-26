@@ -444,23 +444,27 @@ mod tests {
         let long = "x".repeat(300);
         for (table, columns) in [
             (
-                "intents",
-                ["placement_project", "placement_workspace", "launch_digest"],
+                "paseo_intents",
+                [
+                    "placement_project",
+                    "placement_workspace",
+                    "publication_digest",
+                ],
             ),
             (
-                "swarm_authority",
-                ["placement_project", "placement_workspace", "registered_at"],
+                "paseo_swarms",
+                ["placement_project", "placement_workspace", "mode_revision"],
             ),
         ] {
             let mut answers = Vec::new();
             for (n, column) in columns.into_iter().enumerate() {
-                for value in ["NULL", "'a b'", &format!("'{long}'"), "''"] {
+                for value in ["'a b'", &format!("'{long}'"), "''"] {
                     if n == 2 && value != "'a b'" {
                         continue;
                     }
                     let value = match column {
-                        "registered_at" => "-1",
-                        "launch_digest" => "x'00'",
+                        "mode_revision" => "-1",
+                        "publication_digest" => "x'00'",
                         _ => value,
                     };
                     for echo in [false, true] {
@@ -469,8 +473,11 @@ mod tests {
                         w.done("operator", true, "policy.commit", &p);
                         let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
                         let sql = format!("UPDATE {table} SET {column} = {value}");
-                        Connection::open(file).unwrap().execute_batch(&sql).unwrap();
-                        let method = if table == "intents" {
+                        let db = Connection::open(file).unwrap();
+                        db.execute_batch("PRAGMA ignore_check_constraints = 1")
+                            .unwrap();
+                        db.execute_batch(&sql).unwrap();
+                        let method = if table == "paseo_intents" {
                             "intent.list"
                         } else {
                             "swarm.status"

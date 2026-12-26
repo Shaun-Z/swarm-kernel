@@ -1643,7 +1643,7 @@ mod tests {
             w.db().execute_batch(no_passphrase).unwrap();
             let asked = commit(&mut w).map(drop);
             assert_eq!(asked, refused("forbidden", "approval_required"), "{how:?}");
-            let sql = "UPDATE swarm_authority SET mode_revision = 0";
+            let sql = "UPDATE paseo_swarms SET mode_revision = 0";
             assert_eq!(w.db().execute(sql, []).unwrap(), 1);
             let before = w.rows("SELECT CAST(max(revision) AS TEXT) FROM policies");
             // Before anything marks the Swarm. A read that needs no approval goes on.

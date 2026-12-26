@@ -26,7 +26,10 @@ use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
 use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
-use crate::ext_paseo::intents::{part_from, placement_columns, placement_from};
+use crate::ext_paseo::intents::{
+    PART_COLUMNS, columns as part_columns, part_from, some, with_parts, write as write_part,
+};
+use crate::ext_paseo::swarms::set_placement;
 use crate::ext_paseo::switch::last_authority_change;
 use crate::{
     ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
@@ -387,15 +390,37 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
 
 // ---------------------------------------------------------------- intents
 
+/// The columns of `intents` itself, which [`intent_row`] reads.
 pub(crate) const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
-    expected_session, expected_epoch, binding, launch_digest, prompt_digest, \
-    placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
+    expected_session, expected_epoch, binding, launch_digest, prompt_digest, depends_on, \
     replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
     issued_at, expires_at, settled_at, reason, exempt, binding_kind, lease_driver, \
-    lease_attach_epoch, pin_driver, pin_kind, placement, placed_by";
+    lease_attach_epoch, pin_driver, pin_kind, placement, has_part";
 
+/// `SELECT … FROM intents` with the part of each. `by`: how the table is read.
+fn select_intents(by: &str) -> String {
+    format!(
+        "SELECT {INTENT_COLUMNS}, {PART_COLUMNS} FROM intents {by}{}",
+        with_parts!()
+    )
+}
+
+/// An intent of [`select_intents`].
+fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+    let (mut intent, has) = match intent_row(r)? {
+        Ok(row) => row,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(part_from(r, 31, has)?.map(|(placement, part)| {
+        intent.placement = intent.placement.or(placement);
+        intent.ext = part;
+        intent
+    }))
+}
+
+/// An intent from its own columns, and whether it has a part in the table of the extension.
 #[allow(clippy::type_complexity)]
-pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+pub(crate) fn intent_row(r: &Row<'_>) -> rusqlite::Result<Result<(Intent, bool), StoreError>> {
     let a = (
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -411,34 +436,29 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
     let b = (
         r.get::<_, Option<Vec<u8>>>(10)?,
         r.get::<_, Option<Vec<u8>>>(11)?,
-        r.get::<_, Option<String>>(12)?,
-        r.get::<_, Option<String>>(13)?,
-        r.get::<_, Option<String>>(14)?,
-        r.get::<_, Option<Vec<u8>>>(15)?,
-        r.get::<_, String>(16)?,
-        r.get::<_, String>(17)?,
-        r.get::<_, String>(18)?,
+        r.get::<_, String>(12)?,
+        r.get::<_, String>(13)?,
+        r.get::<_, String>(14)?,
     );
     let c = (
+        r.get::<_, i64>(15)?,
+        r.get::<_, Flag>(16)?,
+        r.get::<_, Option<i64>>(17)?,
+        r.get::<_, Option<Flag>>(18)?,
         r.get::<_, i64>(19)?,
-        r.get::<_, Flag>(20)?,
+        r.get::<_, i64>(20)?,
         r.get::<_, Option<i64>>(21)?,
-        r.get::<_, Option<Flag>>(22)?,
-        r.get::<_, i64>(23)?,
-        r.get::<_, i64>(24)?,
-        r.get::<_, Option<i64>>(25)?,
-        r.get::<_, Option<String>>(26)?,
-        r.get::<_, Flag>(27)?,
+        r.get::<_, Option<String>>(22)?,
+        r.get::<_, Flag>(23)?,
     );
     let d = (
+        r.get::<_, String>(24)?,
+        r.get::<_, Option<String>>(25)?,
+        r.get::<_, Option<i64>>(26)?,
+        r.get::<_, Option<String>>(27)?,
         r.get::<_, Option<String>>(28)?,
-        r.get::<_, Option<String>>(29)?,
-        r.get::<_, Option<i64>>(30)?,
-        r.get::<_, Option<String>>(31)?,
-        r.get::<_, Option<String>>(32)?,
-        r.get::<_, Option<String>>(33)?,
-        r.get::<_, Option<String>>(34)?,
     );
+    let (placement, has) = (some(r.get(29)?), r.get::<_, Flag>(30)?.0);
     Ok((|| {
         let expected_session = match (a.7, a.8) {
             (Some(s), Some(e)) => Some(SessionPin {
@@ -456,7 +476,10 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             (None, None) => None,
             _ => return Err(corrupt()),
         };
-        let placement = placement_from(b.2, b.3, d.5, d.6)?;
+        // The pair of the extension and the opaque text exclude each other.
+        if has && placement.is_some() {
+            return Err(corrupt());
+        }
         // The leasing principal and its `attach_epoch` come together (both absent on
         // a lease from before store version 14), only with a lease, and an
         // `attach_epoch` is never 0 (Lead #141 item 2).
@@ -490,7 +513,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             (None, None) => None,
             _ => return Err(corrupt()),
         };
-        let depends_on: Vec<IntentId> = split(&b.6)?;
+        let depends_on: Vec<IntentId> = split(&b.2)?;
         if depends_on.len() > 2 {
             return Err(corrupt());
         }
@@ -499,7 +522,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
         if a.4.is_none() && !matches!(intent_kind, IntentKind::Publish | IntentKind::Workspace) {
             return Err(corrupt());
         }
-        let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
+        let state = IntentState::parse(&b.4).ok_or_else(corrupt)?;
         // Generations count from 1; a configured member has none.
         if a.5 == Some(0) {
             return Err(corrupt());
@@ -508,7 +531,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
         if c.6.is_some() != state.is_terminal() {
             return Err(corrupt());
         }
-        Ok(Intent {
+        let intent = Intent {
             intent_id: parse::<IntentId>(&a.0)?,
             swarm: parse::<SwarmId>(&a.1)?,
             seq: uint(a.2)?,
@@ -519,15 +542,15 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             expected_session,
             binding: a.9,
             launch,
-            placement,
-            ext: part_from(b.4, b.5)?,
+            placement: placement.map(swarm_kernel_core::authority::PlacementRecord::Opaque),
+            ext: Default::default(),
             depends_on,
-            replay_key: parse::<ReplayKey>(&b.7)?,
+            replay_key: parse::<ReplayKey>(&b.3)?,
             state,
             lease_epoch: uint(c.0)?,
             outcome_unknown: c.1.0,
             lease,
-            binding_kind: kind(d.0.as_deref().ok_or_else(corrupt)?)?,
+            binding_kind: kind(&d.0)?,
             pin,
             issued_at: WallMs(uint(c.4)?),
             expires_at: WallMs(uint(c.5)?),
@@ -538,33 +561,34 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
                 .map(|t| SettlementReason::parse(t).ok_or_else(corrupt))
                 .transpose()?,
             exempt: c.8.0,
-        })
+        };
+        Ok((intent, has))
     })())
 }
 
 pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
     let i = &u.intent;
-    let stored: Option<(String, i64)> = tx
+    let stored: Option<(String, i64, Flag)> = tx
         .query_row(
-            "SELECT state, lease_epoch FROM intents WHERE intent_id = ?1",
+            "SELECT state, lease_epoch, has_part FROM intents WHERE intent_id = ?1",
             [i.intent_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
+    let had = matches!(stored, Some((_, _, Flag(true))));
     match (&u.expected, stored) {
         (None, None) => {}
-        (Some((state, epoch)), Some((s, e)))
+        (Some((state, epoch)), Some((s, e, _)))
             if IntentState::parse(&s) == Some(*state) && uint(e)? == *epoch => {}
         _ => return Err(StoreError::Conflict),
     }
-    let [project, workspace, opaque, placed_by] = placement_columns(i.placement.as_ref());
+    let (has_part, placement) = part_columns(i);
     tx.execute(
         &format!(
             "INSERT INTO intents ({INTENT_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
-                     ?32, ?33, ?34, ?35)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
              ON CONFLICT (intent_id) DO UPDATE SET state = excluded.state,
                lease_epoch = excluded.lease_epoch, outcome_unknown = excluded.outcome_unknown,
                lease_driver_epoch = excluded.lease_driver_epoch,
@@ -573,9 +597,7 @@ pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), Sto
                reason = excluded.reason, lease_driver = excluded.lease_driver,
                lease_attach_epoch = excluded.lease_attach_epoch,
                pin_driver = excluded.pin_driver, pin_kind = excluded.pin_kind,
-               placement_project = excluded.placement_project,
-               placement_workspace = excluded.placement_workspace,
-               placed_by = excluded.placed_by"
+               has_part = excluded.has_part"
         ),
         params![
             i.intent_id.to_string(),
@@ -590,10 +612,6 @@ pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), Sto
             i.binding,
             i.launch.map(|l| l.launch.to_vec()),
             i.launch.map(|l| l.prompt.to_vec()),
-            project,
-            workspace,
-            i.ext.project_ref,
-            i.ext.publication_digest.map(|d| d.to_vec()),
             join(&i.depends_on),
             i.replay_key.as_str(),
             i.state.as_str(),
@@ -611,12 +629,12 @@ pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), Sto
             opt_int(i.lease.and_then(|l| l.attach_epoch))?,
             i.pin.as_ref().map(|p| p.principal.to_string()),
             i.pin.as_ref().map(|p| p.kind.as_str()),
-            opaque,
-            placed_by,
+            placement,
+            has_part,
         ],
     )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
+    .map_err(|e| sql_err(&e))?;
+    write_part(tx, i, had)
 }
 
 // ---------------------------------------------------------------- transaction
@@ -785,17 +803,11 @@ pub(crate) fn commit_in(
             return Err(StoreError::Conflict);
         }
         tx.execute(
-            "UPDATE swarm_authority SET placement_revision = ?2, placement_project = ?3,
-               placement_workspace = ?4, placed_by = ?5 WHERE swarm_id = ?1",
-            params![
-                w.swarm.to_string(),
-                int(next)?,
-                pw.placement.project_ref.as_str(),
-                pw.placement.workspace_ref.as_str(),
-                pw.by.to_string(),
-            ],
+            "UPDATE swarm_authority SET placement_revision = ?2 WHERE swarm_id = ?1",
+            params![w.swarm.to_string(), int(next)?],
         )
         .map_err(|e| sql_err(&e))?;
+        set_placement(tx, &w.swarm, &pw.placement, pw.by)?;
     }
     faults.check(points::LIFECYCLE_AFTER_ROWS)?;
     apply_transitions(tx, faults, &w.deliveries)?;
@@ -963,7 +975,8 @@ impl SqliteStore {
         self.read(Of::Swarm(swarm, "intent"), |c| {
             let mut stmt = c
                 .prepare(&format!(
-                    "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
+                    "{} WHERE swarm_id = ?1 ORDER BY seq",
+                    select_intents("")
                 ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
@@ -1229,10 +1242,9 @@ impl LifecycleStore for SqliteStore {
         self.intent_query(
             swarm,
             &format!(
-                "SELECT {INTENT_COLUMNS} FROM intents {}
-                 WHERE swarm_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
+                "{} WHERE swarm_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
                  ORDER BY seq",
-                self.by()
+                select_intents(self.by())
             ),
             &[&swarm.to_string()],
         )
@@ -1278,7 +1290,7 @@ impl LifecycleStore for SqliteStore {
         // `intents_by_member_state` (V12): every filter is an equality on the
         // index's leading columns, so non-matching retained rows are never read.
         let swarm_text = swarm.to_string();
-        let mut sql = format!("SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1");
+        let mut sql = format!("{} WHERE swarm_id = ?1", select_intents(""));
         let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm_text];
         if let Some(before) = &before {
             args.push(before);
@@ -1315,7 +1327,7 @@ impl LifecycleStore for SqliteStore {
             &id.to_string(),
             |c| {
                 c.query_row(
-                    &format!("SELECT {INTENT_COLUMNS} FROM intents WHERE intent_id = ?1"),
+                    &format!("{} WHERE intent_id = ?1", select_intents("")),
                     [id.to_string()],
                     intent_from,
                 )

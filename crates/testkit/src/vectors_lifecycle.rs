@@ -16,7 +16,7 @@
 //! - `intents`, in issue order: `{intent_id, kind, member_id?, generation?, origin,
 //!   replay_key, state = "pending", lease_epoch = 0, outcome_unknown = false,
 //!   launch_digest?, prompt_digest?, expected_session?: {session_id, epoch},
-//!   issued_at_ms, expires_at_ms = issued + 15 min, driver_epoch?, idempotent?,
+//!   issued_at_ms, expires_at_ms = issued + 15 min, project_ref?, driver_epoch?, idempotent?,
 //!   exempt = false}`. A lease (`driver_epoch`) is recorded as issued to the driver
 //!   principal labelled `leased_by`, by default the first fixture driver with the
 //!   `lifecycle` capability (else the first driver), at `attach_epoch` (default:
@@ -340,7 +340,10 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             launch,
             placement: None,
             ext: IntentPart {
-                project_ref: None,
+                project_ref: i
+                    .get("project_ref")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 publication_digest: opt_digest(i, "publication_digest")?,
             },
             depends_on: i

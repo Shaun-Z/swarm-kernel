@@ -9,9 +9,10 @@ use swarm_kernel_core::ext_paseo::switch::{
 use swarm_kernel_core::ids::{SwarmId, TransitionId};
 use swarm_kernel_core::traits::StoreError;
 
+use crate::codec::Flag;
 use crate::damage::Of;
 use crate::start::{
-    Decoded, Owner, SWARM_ID, Swarms, Table, Word, of_swarm, read, readable, table_rows, word,
+    Decoded, Look, Owner, SWARM_ID, Swarms, Table, Word, of_swarm, read, readable, table_rows, word,
 };
 use crate::{OpenError, SqliteStore};
 
@@ -27,6 +28,8 @@ pub(crate) const EXT_TABLES: &[Table] = &[
     of_swarm("handback_items", "handback item", HANDBACK),
     of_swarm("handbacks", "handback", SWARM_ID),
     of_swarm("shadow_aggregates", "shadow aggregate", WINDOW),
+    of_swarm("paseo_intents", "intent", SWARM_ID),
+    of_swarm("paseo_swarms", "authority", SWARM_ID),
     of_swarm("shadow_aliases", "shadow alias", WINDOW),
     of_swarm("shadow_attempts", "shadow attempt", WINDOW),
     of_swarm("shadow_captures", "shadow capture", WINDOW),
@@ -58,7 +61,7 @@ pub(crate) const EXT_WORDS: &[Word] = &[
         OPERATIONS.contains(&w)
     }),
     word("shadow_observations", "stage", |w| STAGES.contains(&w)),
-    word("swarm_authority", "native_mode", |w| {
+    word("paseo_swarms", "native_mode", |w| {
         NativeMode::parse(w).is_some()
     }),
     word("swarm_transitions", "phase", |w| {
@@ -181,8 +184,8 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
             .to_owned()
     };
     [
-        ("swarm_authority", "authority", "swarm_id", placed()),
-        ("intents", "intent", "swarm_id", placed()),
+        ("paseo_swarms", "authority", "swarm_id", placed()),
+        ("paseo_intents", "intent", "swarm_id", placed()),
         // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
         // `begin_params`; since then every switch has all it needs of them. The digest
         // came with the switch to `native`.
@@ -209,6 +212,65 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
 }
 
 impl SqliteStore {
+    /// Records the Swarms with an intent whose mark and row disagree on whether it has a part
+    /// here (SPEC §15.12), or whose part does not read. Both tables are read whole: a row that
+    /// has lost its index entry is found. `look`: at the unsettled intents of one Swarm, or
+    /// at all of them.
+    pub(crate) fn parts_as_marked(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
+        let mut found: BTreeMap<String, (SwarmId, bool)> = BTreeMap::new();
+        let sql = format!(
+            "SELECT intent_id, {} FROM paseo_intents NOT INDEXED WHERE {}",
+            super::intents::PART_COLUMNS,
+            look.of("paseo_intents")
+        );
+        self.each(&sql, |row| {
+            let swarm = swarms.registered_at(row, 1).ok_or(OpenError::Corrupt)?;
+            let reads = matches!(super::intents::part_from(row, 1, true), Ok(Ok(_)));
+            // Two rows for one intent are two rows for one key.
+            let other = match row.get::<_, String>(0) {
+                Ok(id) => found.insert(id, (swarm, reads)).map(|(other, _)| other),
+                Err(_) => Some(swarm),
+            };
+            if let Some(other) = other {
+                self.damaged(Some(other), "intent");
+                self.damaged(Some(swarm), "intent");
+            }
+            Ok(())
+        })?;
+        let sql = format!(
+            "SELECT intent_id, swarm_id, has_part, {} FROM intents NOT INDEXED WHERE {}",
+            look.at("intents"),
+            look.of("intents")
+        );
+        self.each(&sql, |row| {
+            let swarm = swarms.registered_at(row, 1).ok_or(OpenError::Corrupt)?;
+            let part = row
+                .get::<_, String>(0)
+                .ok()
+                .and_then(|id| found.remove(&id));
+            let sound = match (row.get::<_, Flag>(2), part) {
+                (Ok(Flag(true)), Some((of, reads))) => reads && of == swarm,
+                (Ok(Flag(false)), None) => true,
+                _ => false,
+            };
+            // Of one Swarm, the settled ones are no reason to refuse.
+            if !sound && row.get::<_, bool>(3).unwrap_or(true) {
+                self.damaged(Some(swarm), "intent");
+                if let Some((of, _)) = part {
+                    self.damaged(Some(of), "intent");
+                }
+            }
+            Ok(())
+        })?;
+        // Parts of no intent. Nothing reads one, so no request waits for its repair.
+        if matches!(look, Look::Ledger) {
+            for (swarm, _) in found.into_values() {
+                self.damaged(Some(swarm), "intent");
+            }
+        }
+        Ok(())
+    }
+
     /// What the last change of a Swarm's authority left, and the open one.
     pub(crate) fn extension_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         self.switches_as_begun(swarms)?;
@@ -335,8 +397,11 @@ impl SqliteStore {
         for swarm in offline.values() {
             self.damaged(Some(*swarm), "handback");
         }
-        let sql = "SELECT swarm_id, authority = 'kernel', mode_revision, origin = 'created'
-                   FROM swarm_authority NOT INDEXED";
+        // A row that is missing on one side is no number, and marks its Swarm.
+        let sql = "SELECT swarm_id, authority = 'kernel',
+                       iif(origin = 'created', 0, mode_revision), origin = 'created'
+                   FROM swarm_authority NOT INDEXED
+                   NATURAL LEFT JOIN paseo_swarms NOT INDEXED";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
             let (Ok(kernel), Ok(revision), Ok(created)) = (

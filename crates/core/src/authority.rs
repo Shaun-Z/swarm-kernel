@@ -136,14 +136,14 @@ pub struct CreatedRegistration {
 pub enum PlacementRecord {
     /// Only `swarm.create` gives it, so an operator did.
     Opaque(String),
-    /// With who set it. `None`: nobody can say.
-    Paseo(Placement, Option<PlacementOrigin>),
+    /// With who set it.
+    Paseo(Placement, PlacementOrigin),
 }
 
 impl PlacementRecord {
-    pub fn set_by(&self) -> Option<PlacementOrigin> {
+    pub fn set_by(&self) -> PlacementOrigin {
         match self {
-            Self::Opaque(_) => Some(PlacementOrigin::Operator),
+            Self::Opaque(_) => PlacementOrigin::Operator,
             Self::Paseo(_, by) => *by,
         }
     }
@@ -229,7 +229,7 @@ impl AuthorityRecord {
             SwarmOrigin::Created(c) => c.placement.clone().map(PlacementRecord::Opaque),
             SwarmOrigin::Registered => {
                 let place = self.ext.placement.clone()?;
-                Some(PlacementRecord::Paseo(place, self.ext.placed_by))
+                Some(PlacementRecord::Paseo(place, self.ext.placed_by?))
             }
         }
     }

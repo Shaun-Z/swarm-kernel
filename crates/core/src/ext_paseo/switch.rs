@@ -92,7 +92,7 @@ pub struct SwitchState {
     /// 0 for a Swarm that was never switched; above 0 marks a managed Swarm.
     pub mode_revision: u64,
     pub placement: Option<Placement>,
-    /// Who set the placement. `None` with a placement: nobody can say.
+    /// Who set the placement; there is one exactly if there is a placement.
     pub placed_by: Option<PlacementOrigin>,
     /// The open switch, if any; a closed one is never stored here.
     pub transition: Option<TransitionRecord>,
@@ -138,7 +138,7 @@ impl SwitchState {
         self.mode_revision <= MAX_SAFE_INTEGER
             && self.registration_revision <= MAX_SAFE_INTEGER
             && self.transition.as_ref().is_none_or(|t| t.phase.is_open())
-            && (self.placed_by.is_none() || self.placement.is_some())
+            && self.placed_by.is_some() == self.placement.is_some()
     }
 }
 

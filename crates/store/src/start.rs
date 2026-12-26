@@ -238,7 +238,7 @@ pub(crate) fn read<T>(row: rusqlite::Result<Result<T, StoreError>>) -> bool {
 
 /// The rows that a check looks at.
 #[derive(Clone, Copy)]
-enum Look<'a> {
+pub(crate) enum Look<'a> {
     /// All of them, at a start.
     Ledger,
     /// The unsettled ones of one Swarm, by the tables of [`MEMBER_ROWS`]. A row whose state
@@ -251,7 +251,7 @@ const MEMBER_ROWS: [&str; 5] = ["deliveries", "intents", "lineage", "proposals",
 
 impl Look<'_> {
     /// SQL for whether this looks at a row of `table`.
-    fn at(self, table: &str) -> String {
+    pub(crate) fn at(self, table: &str) -> String {
         match self {
             Self::Ledger => "TRUE".to_owned(),
             Self::Open(_) => format!("{} AND {}", self.of(table), unsettled(table)),
@@ -264,7 +264,7 @@ impl Look<'_> {
     }
 
     /// SQL for whether a row of `table` is of the Swarm that this looks at, unsettled or not.
-    fn of(self, table: &str) -> String {
+    pub(crate) fn of(self, table: &str) -> String {
         match self {
             Self::Ledger => "TRUE".to_owned(),
             Self::Open(swarm) => {
@@ -813,6 +813,7 @@ impl SqliteStore {
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
+        let authority = crate::authority::authority_columns();
         let tables: [Decoded<'_>; 9] = [
             (
                 "credentials AS t",
@@ -843,7 +844,7 @@ impl SqliteStore {
                 crate::lifecycle::INTENT_COLUMNS,
                 "intent",
                 1,
-                |r| read(crate::lifecycle::intent_from(r)),
+                |r| read(crate::lifecycle::intent_row(r)),
             ),
             (
                 "member_launch AS t",
@@ -860,10 +861,11 @@ impl SqliteStore {
                 |r| crate::availability::record(r).is_ok(),
             ),
             (
-                "swarm_authority AS t",
-                crate::authority::AUTHORITY_COLUMNS,
+                // Both tables whole: `swarm_id` is the only column that both have.
+                "swarm_authority AS t NOT INDEXED NATURAL LEFT JOIN paseo_swarms",
+                &authority,
                 "authority",
-                18,
+                crate::authority::AUTHORITY_SWARM,
                 crate::authority::authority_reads,
             ),
             ("deliveries AS t", &deliveries, "delivery", 1, |r| {
@@ -893,6 +895,7 @@ impl SqliteStore {
                 Ok(())
             })?;
         }
+        self.parts_as_marked(swarms, look)?;
         let sql = concat!(
             "SELECT swarm_id, ",
             crate::binding_parts!("binding"),
@@ -2267,10 +2270,12 @@ mod tests {
             } else {
                 c.execute_batch(&format!(
                     "INSERT INTO swarms VALUES ('{SWARM}', 'p', 'l', 't');
-                     INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
-                         driver_epoch, worker_generation, placement_revision,
-                         registration_revision, registered_at, lineage_revision)
-                       VALUES ('{SWARM}', 'native', 'off', 0, 0, 0, 0, 0, 1, 0);
+                     INSERT INTO swarm_authority (swarm_id, authority, driver_epoch,
+                         worker_generation, placement_revision, registered_at, lineage_revision,
+                         origin, created_title, created_placement)
+                       VALUES ('{SWARM}', 'native', 0, 0, 0, 1, 0, 'registered', '', '');
+                     INSERT INTO paseo_swarms VALUES
+                       ('{SWARM}', 'off', 0, '', '', '', '', '', '', 0);
                      INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy,
                          committed_at, committed_by)
                        VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
@@ -2532,10 +2537,12 @@ mod tests {
         let policy = r#"{"format":1,"members":[{"member_id":"lead"}]}"#;
         format!(
             "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
-             INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
-                 driver_epoch, worker_generation, placement_revision, registration_revision,
-                 registered_at, lineage_revision)
-               VALUES ('{S}', 'native', 'off', 0, 0, 0, 0, 0, 1, 0);
+             INSERT INTO swarm_authority (swarm_id, authority, driver_epoch,
+                 worker_generation, placement_revision, registered_at, lineage_revision,
+                 origin, created_title, created_placement)
+               VALUES ('{S}', 'native', 0, 0, 0, 1, 0, 'registered', '', '');
+             INSERT INTO paseo_swarms VALUES
+               ('{S}', 'off', 0, '', '', '', '', '', '', 0);
              INSERT INTO meta VALUES ('node_id', '{NODE}');
              REPLACE INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
              INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL);

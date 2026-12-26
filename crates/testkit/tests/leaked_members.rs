@@ -1679,33 +1679,30 @@ mod tests {
     #[test]
     fn a_start_marks_a_swarm_whose_placement_has_another_origin() {
         let ws = "int_7123456789ABCDEFGHJKMNPQRS";
+        let swarms = "paseo_swarms";
         for (table, set, sound) in [
+            (swarms, format!("placed_by = '{DRV_B} {ws}'"), true),
+            (swarms, format!("placed_by = '{DRV_A} {ws}'"), false),
+            (swarms, "placed_by = 'x'".to_owned(), false),
+            (swarms, "placed_by = ''".to_owned(), false),
             (
-                "swarm_authority",
-                format!("placed_by = '{DRV_B} {ws}'"),
-                true,
+                swarms,
+                "placement_project = '', placement_workspace = ''".to_owned(),
+                false,
             ),
-            ("swarm_authority", "placed_by = NULL".to_owned(), true),
             (
-                "swarm_authority",
+                "paseo_intents",
                 format!("placed_by = '{DRV_A} {ws}'"),
                 false,
             ),
-            ("swarm_authority", "placed_by = 'x'".to_owned(), false),
-            (
-                "swarm_authority",
-                "placement_project = NULL, placement_workspace = NULL".to_owned(),
-                false,
-            ),
-            ("intents", format!("placed_by = '{DRV_A} {ws}'"), false),
-            ("intents", "placed_by = 'x'".to_owned(), false),
+            ("paseo_intents", "placed_by = 'x'".to_owned(), false),
         ] {
             let mut w = World::<SqliteStore>::new();
             let (id, _) = w.restore();
             assert_eq!(id, ws);
             w.place("b", ws);
-            let rows = if table == "intents" {
-                " WHERE member_id = 'dave'"
+            let rows = if table == "paseo_intents" {
+                " WHERE intent_id = (SELECT intent_id FROM intents WHERE member_id = 'dave')"
             } else {
                 ""
             };
@@ -1715,8 +1712,14 @@ mod tests {
             let dir = w.h.service.store().dir().expect("dir").to_owned();
             let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
             let store = SqliteStore::open_to_serve(&dir, faults).expect("open");
-            let marked = store.damaged_tables();
-            assert_eq!(marked.contains(&table), !sound, "{table} {set} {marked:?}");
+            let marked = store.take_damage();
+            let kind = if table == swarms {
+                "authority"
+            } else {
+                "intent"
+            };
+            let found = marked.iter().any(|d| d.kind == kind);
+            assert_eq!(found, !sound, "{table} {set} {marked:?}");
         }
     }
 
@@ -1727,7 +1730,7 @@ mod tests {
                 committed_at, mode_revision)
              SELECT 'trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'o', 'native', 'kernel',
                 'committed', 1, 1, 1,
-                mode_revision - 1 FROM swarm_authority"
+                mode_revision - 1 FROM paseo_swarms"
         )
     }
 

@@ -24,7 +24,7 @@ use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreEr
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
 use crate::damage::Of;
-use crate::ext_paseo::intents::{PLACED_COLUMNS, placed};
+use crate::ext_paseo::intents::{PLACED_COLUMNS, placed, with_parts};
 use crate::{
     ALL_SESSIONS, AuditCtx, SqliteStore, lifecycle, parse_principal, points, push_audit,
     readably_ended, stored_principal,
@@ -463,10 +463,11 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
     each(
         tx,
         &format!(
-            "SELECT rowid, intent_id, swarm_id, kind, origin, state, outcome_unknown, lease_epoch,
+            "SELECT intents.rowid, intent_id, swarm_id, kind, origin, state, outcome_unknown, lease_epoch,
             lease_driver, pin_driver, pin_kind, member_id, generation, replay_key, binding_kind,
             depends_on, settled_at, seq, expected_session, {PLACED_COLUMNS}
-         FROM intents NOT INDEXED ORDER BY swarm_id, seq, rowid"
+         FROM intents NOT INDEXED {} ORDER BY swarm_id, seq, intents.rowid",
+            with_parts!()
         ),
         |r| {
             let text = |i: usize| r.get::<_, String>(i).ok();

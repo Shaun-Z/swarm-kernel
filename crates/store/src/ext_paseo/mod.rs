@@ -5,4 +5,5 @@ pub(crate) mod intents;
 pub(crate) mod schema;
 pub(crate) mod shadow;
 pub(crate) mod start;
+pub(crate) mod swarms;
 pub(crate) mod switch;

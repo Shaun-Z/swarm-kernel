@@ -171,23 +171,16 @@ CREATE TABLE swarms (
 CREATE TABLE swarm_authority (
     swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
     authority TEXT NOT NULL,
-    native_mode TEXT NOT NULL,
-    mode_revision INTEGER NOT NULL,
     driver_epoch INTEGER NOT NULL,
     worker_generation INTEGER NOT NULL,
     placement_revision INTEGER NOT NULL,
-    placement_project TEXT,
-    placement_workspace TEXT,
-    registration_project TEXT,
-    registration_workspace TEXT,
-    registration_title TEXT,
-    registration_revision INTEGER NOT NULL,
     registered_at INTEGER NOT NULL,
     lineage_revision INTEGER NOT NULL,
-    origin TEXT NOT NULL DEFAULT 'registered' CHECK (origin IN ('registered', 'created')),
-    created_title TEXT,
-    created_placement TEXT,
-    placed_by TEXT
+    origin TEXT NOT NULL CHECK (origin IN ('registered', 'created')),
+    created_title TEXT NOT NULL,
+    created_placement TEXT NOT NULL,
+    CHECK (origin = 'created' OR (created_title = '' AND created_placement = '')),
+    CHECK (origin = 'registered' OR (placement_revision = 0) = (created_placement = ''))
 ) STRICT;
 
 CREATE TABLE policies (
@@ -427,10 +420,6 @@ CREATE TABLE intents (
     binding BLOB,
     launch_digest BLOB,
     prompt_digest BLOB,
-    placement_project TEXT,
-    placement_workspace TEXT,
-    project_ref TEXT,
-    publication_digest BLOB,
     depends_on TEXT NOT NULL,
     replay_key TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -443,13 +432,14 @@ CREATE TABLE intents (
     settled_at INTEGER,
     reason TEXT,
     exempt INTEGER NOT NULL,
-    binding_kind TEXT,
+    binding_kind TEXT NOT NULL,
     lease_driver TEXT,
     lease_attach_epoch INTEGER,
     pin_driver TEXT,
     pin_kind TEXT,
-    placement TEXT,
-    placed_by TEXT
+    placement TEXT NOT NULL,
+    has_part INTEGER NOT NULL CHECK (has_part IN (0, 1)),
+    CHECK (has_part = 0 OR placement = '')
 ) STRICT;
 CREATE UNIQUE INDEX intents_seq ON intents (swarm_id, seq);
 CREATE INDEX intents_open ON intents (swarm_id, seq)

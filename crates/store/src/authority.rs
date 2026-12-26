@@ -6,12 +6,10 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
-    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, PlacementOrigin,
-    SwarmOrigin, validate_binding_kinds,
+    AttachmentRecord, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
+    validate_binding_kinds,
 };
-use swarm_kernel_core::ext_paseo::switch::{
-    NativeMode, Placement, Registration, SwitchState, TransitionRecord,
-};
+use swarm_kernel_core::ext_paseo::switch::{SwitchState, TransitionRecord};
 use swarm_kernel_core::ids::{BindingKind, DriverId, MAX_SAFE_INTEGER, SwarmId};
 use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
@@ -19,6 +17,8 @@ use swarm_kernel_core::traits::{
 
 use crate::codec::{corrupt, int, missing, sql_err, uint};
 use crate::damage::Of;
+use crate::ext_paseo::intents::some;
+use crate::ext_paseo::swarms;
 #[cfg(feature = "test-fixtures")]
 use crate::ext_paseo::switch::insert_transition;
 use crate::ext_paseo::switch::open_transition;
@@ -33,117 +33,56 @@ pub(crate) fn ranged(value: i64) -> Result<u64, StoreError> {
     }
 }
 
-/// Who set a placement, as its column says.
-pub(crate) fn origin_from(by: Option<String>) -> Result<Option<PlacementOrigin>, StoreError> {
-    by.map(|t| PlacementOrigin::parse(&t).ok_or_else(corrupt))
-        .transpose()
-}
-
-fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>, StoreError> {
-    match (a, b) {
-        (Some(a), Some(b)) => Ok(Some((a, b))),
-        (None, None) => Ok(None),
-        _ => Err(corrupt()),
-    }
-}
-
 /// Inserts the record of a newly registered Swarm (inside the registration
 /// transaction).
 pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreError> {
-    let (rp, rw, rt) = match &r.ext.registration {
-        Some(g) => (
-            Some(g.project_ref.as_str()),
-            Some(g.workspace_ref.as_str()),
-            Some(g.team_title.as_str()),
-        ),
-        None => (None, None, None),
-    };
-    let (pp, pw) = match &r.ext.placement {
-        Some(p) => (Some(p.project_ref.as_str()), Some(p.workspace_ref.as_str())),
-        None => (None, None),
-    };
-    let (ct, cp) = match &r.origin {
+    let (title, placement) = match &r.origin {
         SwarmOrigin::Created(c) => (c.title.as_deref(), c.placement.as_deref()),
         SwarmOrigin::Registered => (None, None),
     };
     tx.execute(
-        "INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
-            driver_epoch, worker_generation, placement_revision, placement_project,
-            placement_workspace, registration_project, registration_workspace,
-            registration_title, registration_revision, registered_at, lineage_revision,
-            origin, created_title, created_placement, placed_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19)",
+        &format!(
+            "INSERT INTO swarm_authority ({CORE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
         params![
-            r.swarm.to_string(),
             r.authority.as_str(),
-            r.ext.native_mode.as_str(),
-            int(r.ext.mode_revision)?,
             int(r.driver_epoch)?,
             int(r.worker_generation)?,
             int(r.placement_revision)?,
-            pp,
-            pw,
-            rp,
-            rw,
-            rt,
-            int(r.ext.registration_revision)?,
             int(r.registered_at.0)?,
             int(r.lineage_revision)?,
             r.origin.as_str(),
-            ct,
-            cp,
-            r.ext.placed_by.map(|by| by.to_string()),
+            title.unwrap_or_default(),
+            placement.unwrap_or_default(),
+            r.swarm.to_string(),
         ],
     )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
+    .map_err(|e| sql_err(&e))?;
+    // A created Swarm has the default, and no row.
+    if matches!(r.origin, SwarmOrigin::Registered) || r.ext != SwitchState::default() {
+        swarms::insert(tx, &r.swarm, &r.ext)?;
+    }
+    Ok(())
 }
 
-type AuthorityRow = (
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    i64,
-    [Option<String>; 5],
-    i64,
-    i64,
-    i64,
-    (String, [Option<String>; 3]),
-);
+/// The columns of `swarm_authority` itself; the Swarm is the last one.
+const CORE_COLUMNS: &str = "authority, driver_epoch, worker_generation, placement_revision, \
+    registered_at, lineage_revision, origin, created_title, created_placement, swarm_id";
 
-/// What [`authority_row`] reads; the Swarm is the last one.
-pub(crate) const AUTHORITY_COLUMNS: &str = "authority, native_mode, mode_revision, driver_epoch, \
-    worker_generation, placement_revision, placement_project, placement_workspace, \
-    registration_project, registration_workspace, registration_title, registration_revision, \
-    registered_at, lineage_revision, origin, created_title, created_placement, placed_by, \
-    swarm_id";
+/// Where the Swarm is in [`authority_columns`].
+pub(crate) const AUTHORITY_SWARM: usize = 9;
 
-fn authority_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityRow> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
-        r.get(11)?,
-        r.get(12)?,
-        r.get(13)?,
-        (r.get(14)?, [r.get(15)?, r.get(16)?, r.get(17)?]),
-    ))
+/// What [`authority_from`] reads, of the two tables joined.
+pub(crate) fn authority_columns() -> String {
+    format!("{CORE_COLUMNS}, {}", swarms::STATE_COLUMNS)
 }
 
 /// Whether a stored row reads, without the open switch of its Swarm.
 pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
-    let swarm = r.get::<_, String>(18).ok().and_then(|s| s.parse().ok());
-    match (swarm, authority_row(r)) {
-        (Some(swarm), Ok(row)) => authority_from(&swarm, row, None).is_ok(),
-        _ => false,
-    }
+    let swarm = r.get::<_, String>(AUTHORITY_SWARM);
+    let swarm = swarm.ok().and_then(|s| s.parse().ok());
+    swarm.is_some_and(|swarm| matches!(authority_from(&swarm, r, None), Ok(Ok(_))))
 }
 
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
@@ -160,82 +99,60 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
     if registered.is_none() {
         return Ok(None);
     }
-    let row: Option<AuthorityRow> = c
-        .query_row(
-            &format!("SELECT {AUTHORITY_COLUMNS} FROM swarm_authority WHERE swarm_id = ?1"),
-            [swarm.to_string()],
-            authority_row,
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    let row = row.ok_or_else(missing)?;
-    authority_from(swarm, row, open_transition(c, swarm)?).map(Some)
+    let transition = open_transition(c, swarm)?;
+    let sql = format!(
+        "SELECT {} FROM swarm_authority LEFT JOIN paseo_swarms USING (swarm_id)
+         WHERE swarm_id = ?1",
+        authority_columns()
+    );
+    c.query_row(&sql, [swarm.to_string()], |r| {
+        authority_from(swarm, r, transition)
+    })
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .ok_or_else(missing)?
+    .map(Some)
 }
 
 fn authority_from(
     swarm: &SwarmId,
-    row: AuthorityRow,
+    r: &rusqlite::Row<'_>,
     transition: Option<TransitionRecord>,
-) -> Result<AuthorityRecord, StoreError> {
-    let (
-        authority,
-        mode,
-        revision,
-        epoch,
-        generation,
-        placement_revision,
-        refs,
-        reg_rev,
-        at,
-        lin,
-        (origin, [title, created_placement, placed_by]),
-    ) = row;
-    let origin = match origin.as_str() {
-        "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
-        "created" => SwarmOrigin::Created(CreatedRegistration {
-            title,
-            placement: created_placement,
-        }),
-        _ => return Err(corrupt()),
-    };
-    let [pp, pw, rp, rw, rt] = refs;
-    let placement = pair(pp, pw)?.map(|(project_ref, workspace_ref)| Placement {
-        project_ref,
-        workspace_ref,
-    });
-    let registration = match (rp, rw, rt) {
-        (Some(project_ref), Some(workspace_ref), Some(team_title)) => Some(Registration {
-            project_ref,
-            workspace_ref,
-            team_title,
-        }),
-        (None, None, None) => None,
-        _ => return Err(corrupt()),
-    };
-    let record = AuthorityRecord {
-        swarm: *swarm,
-        origin,
-        authority: Authority::parse(&authority).ok_or_else(corrupt)?,
-        driver_epoch: ranged(epoch)?,
-        worker_generation: ranged(generation)?,
-        placement_revision: ranged(placement_revision)?,
-        registered_at: WallMs(ranged(at)?),
-        lineage_revision: ranged(lin)?,
-        ext: SwitchState {
-            native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
-            mode_revision: ranged(revision)?,
-            placement,
-            placed_by: origin_from(placed_by)?,
-            transition,
-            registration,
-            registration_revision: ranged(reg_rev)?,
-        },
-    };
-    if record.is_consistent() {
-        Ok(record)
-    } else {
-        Err(corrupt())
-    }
+) -> rusqlite::Result<Result<AuthorityRecord, StoreError>> {
+    let authority: String = r.get(0)?;
+    let numbers: [i64; 5] = [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?];
+    let origin: String = r.get(6)?;
+    let (title, placement) = (some(r.get(7)?), some(r.get(8)?));
+    let ext = swarms::state_from(r, AUTHORITY_SWARM.saturating_add(1))?;
+    Ok((|| {
+        let (origin, ext) = match (origin.as_str(), ext?) {
+            ("registered", Some(ext)) if title.is_none() && placement.is_none() => {
+                (SwarmOrigin::Registered, ext)
+            }
+            ("created", None) => {
+                let created = CreatedRegistration { title, placement };
+                (SwarmOrigin::Created(created), SwitchState::default())
+            }
+            _ => return Err(corrupt()),
+        };
+        let [epoch, generation, placement_revision, at, lineage] = numbers;
+        let record = AuthorityRecord {
+            swarm: *swarm,
+            origin,
+            authority: Authority::parse(&authority).ok_or_else(corrupt)?,
+            driver_epoch: ranged(epoch)?,
+            worker_generation: ranged(generation)?,
+            placement_revision: ranged(placement_revision)?,
+            registered_at: WallMs(ranged(at)?),
+            lineage_revision: ranged(lineage)?,
+            ext: SwitchState { transition, ..ext },
+        };
+        if record.is_consistent() {
+            Ok(record)
+        } else {
+            Err(corrupt())
+        }
+    })())
 }
 
 fn attach_in(
@@ -451,11 +368,13 @@ impl SqliteStore {
     /// (test-only: the only way a fixture gets a `kernel` Swarm before P3-10).
     pub fn seed_authority(&mut self, r: &AuthorityRecord) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
-        tx.execute(
-            "DELETE FROM swarm_authority WHERE swarm_id = ?1",
-            [r.swarm.to_string()],
-        )
-        .map_err(|e| sql_err(&e))?;
+        for table in ["paseo_swarms", "swarm_authority"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE swarm_id = ?1"),
+                [r.swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
         tx.execute(
             "DELETE FROM swarm_transitions WHERE swarm_id = ?1
                AND phase IN ('fencing_in', 'draining_out')",

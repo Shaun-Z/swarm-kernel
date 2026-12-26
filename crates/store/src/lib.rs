@@ -3688,16 +3688,19 @@ impl SqliteStore {
                 params![s.swarm_id.to_string(), s.project_id.to_string(), s.locator, s.team_id.as_str()],
             )
             .map_err(|e| sql_err(&e))?;
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO swarm_authority (swarm_id, authority, native_mode,
-                    mode_revision, driver_epoch, worker_generation, placement_revision,
-                    registration_revision, registered_at, lineage_revision)
-                 VALUES (?1, 'native', 'off', 0, 0, 0, 0, 0, 0, 0)",
+        let known: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM swarm_authority WHERE swarm_id = ?1)",
                 [s.swarm_id.to_string()],
+                |r| r.get(0),
             )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
+            .map_err(|e| sql_err(&e))?;
+        if known {
+            return Ok(());
+        }
+        let never_switched = AuthorityRecord::registered(s.swarm_id, WallMs(0), None);
+        authority::insert(&self.conn, &never_switched)
     }
 
     pub fn seed_policy(&mut self, p: &PolicyRecord) -> Result<(), StoreError> {

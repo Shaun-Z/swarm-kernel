@@ -147,7 +147,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{
-    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
+    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, CreatedRegistration, PlacementOrigin,
+    SwarmOrigin,
 };
 use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::error::KernelError;
@@ -266,6 +267,7 @@ fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
             project_ref: text(p, "project_ref")?.to_owned(),
             workspace_ref: text(p, "workspace_ref")?.to_owned(),
         });
+        r.ext.placed_by = Some(PlacementOrigin::Operator);
     }
     if let Some(g) = v.get("registration") {
         r.ext.registration = Some(Registration {

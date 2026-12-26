@@ -1487,10 +1487,10 @@ mod tests {
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
                      lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent,
                      issued_at, expires_at, exempt, binding_kind, lease_driver,
-                     lease_attach_epoch)
+                     lease_attach_epoch, placement, has_part)
                  VALUES ('{I1}', '{SWARM}', 1, 'create', 'alice', 1, 'apply', zeroblob(32),
                      zeroblob(32), '', 'rk', 'dispatching', 1, 0, 1, 0, {NOW}, {expires_at}, 0,
-                     'paseo', '{DRV}', 3);
+                     'paseo', '{DRV}', 3, '', 0);
                  INSERT INTO grants (swarm_id, principal, attach_epoch,
                      worker_generation, kinds)
                  VALUES ('{SWARM}', '{DRV}', 1, 1, 'paseo');"

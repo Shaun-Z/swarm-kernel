@@ -469,10 +469,11 @@ mod tests {
                         "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                              origin, expected_session, expected_epoch, binding, depends_on,
                              replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                             expires_at, settled_at, exempt, binding_kind)
+                             expires_at, settled_at, exempt, binding_kind, placement, has_part)
                          SELECT 'int_0123456789ABCDEFGHJKMNPQRS', swarm_id, 1, 'archive', member, 1,
                              'apply', session_id, epoch, binding, '', 'k', '{state}', 0, 0,
-                             {NOW}, {NOW} + 1000, iif('{state}' = 'done', {NOW}, NULL), 0, 'paseo'
+                             {NOW}, {NOW} + 1000, iif('{state}' = 'done', {NOW}, NULL), 0, 'paseo',
+                             '', 0
                          FROM sessions WHERE session_id = '{KID}'"
                     ))
                     .unwrap();
@@ -1107,9 +1108,9 @@ mod tests {
                     .execute_batch(&format!(
                         "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                              origin, replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                             expires_at, exempt, binding_kind, depends_on)
+                             expires_at, exempt, binding_kind, depends_on, placement, has_part)
                          VALUES ('int_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 1, 'archive', 'pal',
-                             1, 'remove', 'k', 'pending', 0, 0, {NOW}, {}, 1, 'paseo', '')",
+                             1, 'remove', 'k', 'pending', 0, 0, {NOW}, {}, 1, 'paseo', '', '', 0)",
                         NOW + 86_400_000
                     ))
                     .unwrap();

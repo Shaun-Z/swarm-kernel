@@ -93,7 +93,7 @@ pub enum Placed {
 
 impl From<Option<&PlacementRecord>> for Placed {
     fn from(p: Option<&PlacementRecord>) -> Self {
-        p.map_or(Self::Nowhere, |p| Self::By(p.set_by()))
+        p.map_or(Self::Nowhere, |p| Self::By(Some(p.set_by())))
     }
 }
 

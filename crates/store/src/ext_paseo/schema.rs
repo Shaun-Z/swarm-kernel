@@ -2,6 +2,38 @@
 
 /// They follow the tables of the core and refer to them.
 pub(crate) const EXT_SCHEMA: &str = r"
+CREATE TABLE paseo_swarms (
+    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
+    native_mode TEXT NOT NULL,
+    mode_revision INTEGER NOT NULL,
+    placement_project TEXT NOT NULL,
+    placement_workspace TEXT NOT NULL,
+    placed_by TEXT NOT NULL,
+    registration_project TEXT NOT NULL,
+    registration_workspace TEXT NOT NULL,
+    registration_title TEXT NOT NULL,
+    registration_revision INTEGER NOT NULL,
+    CHECK ((placed_by = '') = (placement_project = '')
+        AND (placed_by = '') = (placement_workspace = '')),
+    CHECK ((registration_revision = 0) = (registration_project = '')
+        AND (registration_revision = 0) = (registration_workspace = '')
+        AND (registration_revision = 0) = (registration_title = ''))
+) STRICT;
+
+CREATE TABLE paseo_intents (
+    intent_id TEXT PRIMARY KEY REFERENCES intents (intent_id) ON DELETE CASCADE,
+    swarm_id TEXT NOT NULL,
+    placement_project TEXT NOT NULL,
+    placement_workspace TEXT NOT NULL,
+    placed_by TEXT NOT NULL,
+    project_ref TEXT NOT NULL,
+    publication_digest BLOB NOT NULL,
+    CHECK ((placed_by = '') = (placement_project = '')
+        AND (placed_by = '') = (placement_workspace = '')),
+    CHECK (length(publication_digest) IN (0, 32)),
+    CHECK (placed_by <> '' OR project_ref <> '' OR publication_digest <> x'')
+) STRICT;
+
 CREATE TABLE swarm_transitions (
     transition_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),

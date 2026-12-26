@@ -399,15 +399,17 @@ mod tests {
     fn nothing_is_approved_for_a_damaged_swarm() {
         const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
         // The Swarm was created as a `kernel` one, so no switch has to be stored.
-        const SOUND: &str = "UPDATE swarm_authority SET origin = 'created', mode_revision = 0";
+        const SOUND: &str = "UPDATE swarm_authority SET origin = 'created';
+            DELETE FROM paseo_swarms";
         let intent = |kind: &str| {
             format!(
                 "{SOUND};
                  INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
-                     lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
+                     lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind,
+                     placement, has_part)
                  VALUES ('{INTENT}', '{SWARM}', 1, '{kind}', 'lead', 1, 'apply', zeroblob(32),
-                     zeroblob(32), '', 'k', 'pending', 0, 0, 1, 2, 0, 'paseo')"
+                     zeroblob(32), '', 'k', 'pending', 0, 0, 1, 2, 0, 'paseo', '', 0)"
             )
         };
         let authority = "UPDATE swarm_authority SET authority = 'x'";

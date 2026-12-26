@@ -20,6 +20,7 @@ use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 use crate::authority::{ranged, read};
 use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
+use crate::ext_paseo::swarms::set_mode;
 use crate::{AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation};
 
 type TransitionRow = (
@@ -45,9 +46,9 @@ pub(crate) fn placed(
     let mut out = BTreeMap::new();
     let mut stmt = tx
         .prepare(
-            "SELECT swarm_id, placed_by FROM swarm_authority NOT INDEXED
-             WHERE placement_project IS NOT NULL OR placement_workspace IS NOT NULL
-                 OR placed_by IS NOT NULL",
+            "SELECT swarm_id, placed_by FROM paseo_swarms NOT INDEXED
+             WHERE (placement_project = '' AND placement_workspace = '' AND placed_by = '')
+                 IS NOT TRUE",
         )
         .map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
@@ -461,17 +462,15 @@ fn commit_in(
     }
     counter_in(tx, &w.swarm, &c.counter)?;
     tx.execute(
-        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
-           driver_epoch = ?5 WHERE swarm_id = ?1",
+        "UPDATE swarm_authority SET authority = ?2, driver_epoch = ?3 WHERE swarm_id = ?1",
         params![
             w.swarm.to_string(),
             c.change.authority.as_str(),
-            c.change.native_mode.as_str(),
-            int(c.change.mode_revision)?,
             int(c.change.driver_epoch)?
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    set_mode(tx, &w.swarm, c.change.native_mode, c.change.mode_revision)?;
     if let Some(operation_id) = &c.close_window {
         tx.execute(
             "UPDATE shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
@@ -537,17 +536,15 @@ fn offline_in(
     crate::lifecycle::commit_in(tx, faults, &o.lifecycle)?;
     counter_in(tx, &w.swarm, &o.counter)?;
     tx.execute(
-        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
-           driver_epoch = ?5 WHERE swarm_id = ?1",
+        "UPDATE swarm_authority SET authority = ?2, driver_epoch = ?3 WHERE swarm_id = ?1",
         params![
             w.swarm.to_string(),
             o.change.authority.as_str(),
-            o.change.native_mode.as_str(),
-            int(o.change.mode_revision)?,
             int(o.change.driver_epoch)?
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    set_mode(tx, &w.swarm, o.change.native_mode, o.change.mode_revision)?;
     let h = &o.handback;
     if h.meta.swarm != w.swarm || h.meta.transition.is_some() {
         return Err(StoreError::Conflict);
@@ -1144,7 +1141,7 @@ impl SqliteStore {
                     0, iif(mode_revision > 0, 0, NULL),
                     -- Revision 0 is what a switch of an old schema would have left.
                     iif(mode_revision > 0, mode_revision - 1, NULL)
-                 FROM swarm_authority WHERE swarm_id = ?2 AND origin = 'registered'
+                 FROM swarm_authority JOIN paseo_swarms USING (swarm_id) WHERE swarm_id = ?2
                    AND (authority = 'kernel' OR mode_revision > 0)
                    AND swarm_id IN (SELECT swarm_id FROM swarms)
                    AND NOT EXISTS (SELECT 1 FROM swarm_transitions AS t
