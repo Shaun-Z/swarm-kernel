@@ -604,7 +604,7 @@ mod tests {
             );
             let open = self.rows(&format!("SELECT session_id FROM sessions WHERE {last}"));
             self.sql(&format!(
-                "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE {last}"
+                "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE {last}"
             ));
             for id in open {
                 let (name, pin, end) = self.sessions.get_mut(&id).unwrap();
@@ -1397,7 +1397,7 @@ mod tests {
         let mut w = World::new().step('b').unwrap();
         w.what = format!("old {how}:");
         w.sql(&format!(
-            "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE swarm_id = '{SWARM}'
+            "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE swarm_id = '{SWARM}'
              AND end_reason = 'authority_changed'"
         ));
         w
@@ -1765,9 +1765,12 @@ mod tests {
         ("member = '?'", false),
         ("member = ''", false),
         ("ended_at = -1", false),
-        ("ended_at = 5, end_reason = '?'", false),
+        ("state = 'ended', ended_at = 5, end_reason = '?'", false),
         ("member = '?', replaced_at = -1", false),
-        ("member = '?', ended_at = 5, end_reason = 'archived'", true),
+        (
+            "member = '?', state = 'ended', ended_at = 5, end_reason = 'archived'",
+            true,
+        ),
         ("member = '?', replaced_at = 5", true),
     ];
 
@@ -1779,7 +1782,7 @@ mod tests {
         let set = |to: &str| format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
         let lose = set(&format!("swarm_id = '{to}', {lost}"));
         let repair = set(&format!(
-            "swarm_id = '{of}', member = '{name}', ended_at = NULL, end_reason = NULL,
+            "swarm_id = '{of}', member = '{name}', state = 'open', ended_at = NULL, end_reason = NULL,
              replaced_at = NULL"
         ));
         let early = to == "x";
@@ -2316,7 +2319,7 @@ mod tests {
         if !elsewhere {
             // The other Swarm has the same native sessions.
             let sql = format!(
-                "UPDATE sessions SET ended_at = 1, end_reason = 'exited'
+                "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'exited'
                 WHERE swarm_id = '{OTHER}' AND member = 'dora'"
             );
             assert_eq!(w.sql(&sql), 1);
@@ -2504,7 +2507,7 @@ mod tests {
             let mut w = World::new();
             w.what = state.to_owned();
             let sql = format!(
-                "UPDATE sessions SET ended_at = 1, end_reason = 'exited'
+                "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'exited'
                 WHERE swarm_id = '{OTHER}' AND member = 'dora'"
             );
             assert_eq!(w.sql(&sql), 1);
@@ -2836,7 +2839,7 @@ mod tests {
             ));
             assert_eq!(bob.len(), 1);
             let sql = format!(
-                "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                  WHERE session_id = '{}'",
                 bob[0]
             );

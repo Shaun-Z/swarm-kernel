@@ -726,7 +726,7 @@ mod tests {
                     None => (by(&h, "driver_a"), name),
                 };
                 let db = raw(&h);
-                let tables = ["sessions", "credentials", "messages", "driver_attachments"];
+                let tables = ["sessions", "credentials", "messages", "grants"];
                 let rows = |db: &Connection| {
                     tables.map(|t| {
                         let all = columns(db, t).join("), quote(");

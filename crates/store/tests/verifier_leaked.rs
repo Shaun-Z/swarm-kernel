@@ -457,8 +457,8 @@ mod tests {
 
     /// `attach_epoch:worker_generation` of driver A and of driver B.
     fn numbers(h: &H) -> Vec<String> {
-        let all = "SELECT attach_epoch || ':' || worker_generation FROM driver_attachments
-            ORDER BY driver";
+        let all = "SELECT attach_epoch || ':' || worker_generation FROM grants
+            WHERE attach_epoch > 0 ORDER BY principal";
         texts(&raw(h), all)
     }
 
@@ -494,8 +494,8 @@ mod tests {
             };
             let case = format!("{point:?}: {r}");
             assert_eq!(r.get("error").is_some(), point.is_some(), "{case}");
-            let own = if point.is_some() { "1:0" } else { "2:0" };
-            assert_eq!(numbers(&h), [own, "1:5"], "{case}");
+            let own = if point.is_some() { "1:0" } else { "3:0" };
+            assert_eq!(numbers(&h), [own, "2:5"], "{case}");
             // The old token opens nothing with the number that is free again.
             let again = json!({"swarm_id": SWARM, "worker_generation": 0,
                 "binding_kinds": ["paseo"], "operation_id": "again"});
@@ -540,12 +540,12 @@ mod tests {
             attach(&mut h, "b", 5);
             raw(&h)
                 .execute_batch(&format!(
-                    "UPDATE driver_attachments SET worker_generation = {value}
-                     WHERE driver = '{A}'"
+                    "UPDATE grants SET worker_generation = {value}
+                     WHERE principal = '{A}'"
                 ))
                 .unwrap();
             assert_eq!(leaked(&mut h, A).issued, 1, "{value}");
-            assert_eq!(numbers(&h), ["1:0", "1:5"], "{value}");
+            assert_eq!(numbers(&h), ["1:0", "2:5"], "{value}");
             assert!(!works(&h, 1) && works(&h, 2), "{value}");
         }
     }

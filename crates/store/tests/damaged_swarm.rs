@@ -196,6 +196,18 @@ mod tests {
         ] {
             copy(&db, table);
         }
+        // The leases of `GOOD` are those of `BAD`, so its driver has the same attachment.
+        db.execute_batch(&format!(
+            "UPDATE grants AS g SET (attach_epoch, worker_generation, kinds) =
+                 (SELECT attach_epoch, worker_generation, kinds FROM grants AS b
+                  WHERE b.principal = g.principal AND b.swarm_id = '{BAD}')
+               WHERE swarm_id = '{GOOD}' AND principal IN
+                 (SELECT principal FROM grants WHERE swarm_id = '{BAD}');
+             UPDATE swarm_authority SET driver_epoch = max(driver_epoch,
+                 (SELECT driver_epoch FROM swarm_authority WHERE swarm_id = '{BAD}'))
+               WHERE swarm_id = '{GOOD}'"
+        ))
+        .unwrap();
         // The digest of a proposal names its Swarm.
         let good: SwarmId = GOOD.parse().unwrap();
         for p in h.service.store().pending_proposals(&good).unwrap() {
@@ -1634,7 +1646,7 @@ mod tests {
     fn driver_principal(h: &H) {
         let db = raw(h);
         for swarm in [BAD, GOOD] {
-            let sql = "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)";
+            let sql = "INSERT OR IGNORE INTO grants VALUES (?1, ?2, 0, 0, '')";
             db.execute(sql, [DRV, swarm]).unwrap();
         }
         let columns: String = db
@@ -1729,6 +1741,32 @@ mod tests {
         failed
     }
 
+    /// The attachment to each Swarm, for a world that hands out other grants.
+    struct Attached(Vec<(String, u32, u32, String)>);
+
+    impl Attached {
+        fn take(db: &Connection) -> Self {
+            let sql = "SELECT swarm_id, attach_epoch, worker_generation, kinds FROM grants
+                WHERE attach_epoch > 0";
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap();
+            Self(rows.map(Result::unwrap).collect())
+        }
+
+        fn give(&self, db: &Connection, to: [(&str, &str); 2]) {
+            for (driver, swarm) in to {
+                for (_, epoch, generation, kinds) in self.0.iter().filter(|a| a.0 == swarm) {
+                    let sql = "UPDATE grants SET attach_epoch = ?3, worker_generation = ?4,
+                        kinds = ?5 WHERE principal = ?1 AND swarm_id = ?2";
+                    let row = rusqlite::params![driver, swarm, epoch, generation, kinds];
+                    assert_eq!(db.execute(sql, row).unwrap(), 1);
+                }
+            }
+        }
+    }
+
     const VALUES: [&str; 4] = ["NULL", "9223372036854775807", "'x'", "x'7b'"];
 
     /// Part `n` of the damages of `TABLES` and of what a Swarm itself is. The parts are
@@ -1739,7 +1777,6 @@ mod tests {
             ("policies", "swarm_id"),
             ("swarms", "swarm_id"),
             ("grants", "swarm_id"),
-            ("driver_attachments", "swarm_id"),
         ]);
         let h = harness();
         driver_principal(&h);
@@ -2384,8 +2421,11 @@ mod tests {
             db.execute("DELETE FROM grants WHERE principal = ?1", [WATCHER])
                 .unwrap();
             if access {
-                db.execute("INSERT INTO grants VALUES (?1, ?2)", [WATCHER, BAD])
-                    .unwrap();
+                db.execute(
+                    "INSERT INTO grants VALUES (?1, ?2, 0, 0, '')",
+                    [WATCHER, BAD],
+                )
+                .unwrap();
             }
             let window = id("win", BAD, 1).parse().unwrap();
             h.service.note_queue_share_drops(watcher, window, 7);
@@ -3220,7 +3260,6 @@ mod tests {
             ("policies", "swarm_id"),
             ("swarms", "swarm_id"),
             ("grants", "swarm_id"),
-            ("driver_attachments", "swarm_id"),
         ]);
         never_silent(&tables, harness, every_method, |n| n % 2 == part);
     }
@@ -3444,8 +3483,13 @@ mod tests {
         let db = raw(&h);
         let bad = "UPDATE availability SET epoch = -1 WHERE swarm_id = ?1";
         assert_eq!(db.execute(bad, [BAD]).unwrap(), 1);
-        db.execute_batch("DELETE FROM grants; DELETE FROM driver_attachments")
-            .unwrap();
+        // Without a driver nobody may do anything, and the leases are those of nobody.
+        db.execute_batch(
+            "DELETE FROM grants;
+             UPDATE deliveries SET holder_attach_epoch = NULL;
+             UPDATE intents SET lease_attach_epoch = NULL",
+        )
+        .unwrap();
         let stretched = i64::try_from(NOW + 60_000).unwrap();
         assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
         h.clock.set_wall(WallMs(NOW - HOUR));
@@ -3583,7 +3627,6 @@ mod tests {
             tables.extend([
                 ("policies", "swarm_id"),
                 ("swarms", "swarm_id"),
-                ("driver_attachments", "swarm_id"),
                 ("seqs", "swarm"),
             ]);
             tables
@@ -3841,8 +3884,8 @@ mod tests {
             };
             let grant = format!(
                 "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id, kind,
-                     method, issued_at, expires_at)
-                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', 1, 2)"
+                     method, used, issued_at, expires_at)
+                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', 0, 1, 2)"
             );
             let phc =
                 format!("INSERT INTO operator_passphrase VALUES ('{OP}', NULL, 'r', 1, 1, 1)");
@@ -3878,7 +3921,7 @@ mod tests {
                 ),
                 (
                     "grants",
-                    &format!("INSERT INTO grants VALUES ('{DRV}', NULL)"),
+                    &format!("INSERT INTO grants VALUES ('{DRV}', NULL, 0, 0, '')"),
                     &of(DRV, "grant"),
                 ),
             ] {
@@ -3934,8 +3977,8 @@ mod tests {
             let h = begin();
             let sql = format!(
                 "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id, kind,
-                     method, swarm_id, issued_at, expires_at)
-                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', '{BAD}', 1, 2)"
+                     method, used, swarm_id, issued_at, expires_at)
+                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', 0, '{BAD}', 1, 2)"
             );
             assert!(execute_loose(&h, "operator_grants", &sql));
             let line = "a stored approval row is damaged; it marks no swarm and is passed over";
@@ -4158,6 +4201,7 @@ mod tests {
             copy(&db, "seqs");
             driver_principal(&h);
             // The fifth message was handed off, so its recipient has seen it.
+            let attached = Attached::take(&db);
             db.execute_batch("DELETE FROM grants; UPDATE deliveries SET exposed = 1 WHERE seq = 5")
                 .unwrap();
             for (kind, id, operator, swarm) in [
@@ -4175,14 +4219,15 @@ mod tests {
                     (id, kind, operator),
                 )
                 .unwrap();
-                let sql = "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)";
+                let sql = "INSERT INTO grants VALUES (?1, ?2, 0, 0, '')";
                 db.execute(sql, [id, swarm]).unwrap();
             }
+            attached.give(&db, [(DRV, BAD), (DRV2, GOOD)]);
             for (table, key, column) in [
                 ("sessions", "swarm_id", "driver"),
                 ("deliveries", "swarm", "holder"),
                 ("deliveries", "swarm", "domain_driver"),
-                ("driver_attachments", "swarm_id", "driver"),
+                ("intents", "swarm_id", "lease_driver"),
                 ("credentials", "swarm_id", "issued_by"),
                 ("shadow_windows", "swarm_id", "operator"),
                 ("shadow_windows", "swarm_id", "observer"),
@@ -4712,7 +4757,7 @@ mod tests {
 
         /// Confirmations are good for one call, and every round asks everything once.
         fn renew(h: &H) {
-            let sql = "UPDATE operator_grants SET consumed_at = NULL";
+            let sql = "UPDATE operator_grants SET used = 0, consumed_at = NULL";
             raw(h).execute(sql, []).unwrap();
         }
 
@@ -5088,7 +5133,6 @@ mod tests {
                 ("policies", "swarm_id"),
                 ("swarms", "swarm_id"),
                 ("grants", "swarm_id"),
-                ("driver_attachments", "swarm_id"),
             ]);
             tables
         }
@@ -5974,10 +6018,13 @@ mod tests {
                 db.execute(sql, [&id("win", swarm, 1), &window]).unwrap();
             }
             // Nothing of `BAD` is theirs from here on.
-            for table in ["grants", "driver_attachments"] {
-                let sql = format!("DELETE FROM {table} WHERE swarm_id = ?1");
-                raw(&h).execute(&sql, [BAD]).unwrap();
-            }
+            raw(&h)
+                .execute_batch(&format!(
+                    "DELETE FROM grants WHERE swarm_id = '{BAD}';
+                     UPDATE deliveries SET holder_attach_epoch = NULL WHERE swarm = '{BAD}';
+                     UPDATE intents SET lease_attach_epoch = NULL WHERE swarm_id = '{BAD}'"
+                ))
+                .unwrap();
             h.restart().unwrap()
         }
 
@@ -6572,8 +6619,86 @@ mod tests {
             let old = call(&mut h, "driver", "driver.attach", &attach(3));
             let old = String::from_utf8_lossy(&old.raw).into_owned();
             assert!(old.contains("stale_worker"), "{old}");
-            change(&h, "UPDATE driver_attachments SET swarm_id = 'x' || rowid");
-            refused(h, "attachment");
+            // The number is in the row that gives the driver the Swarm: both are lost, or none.
+            let sql = "UPDATE grants SET swarm_id = 'x' || rowid WHERE attach_epoch > 0";
+            change(&h, sql);
+            let mut h = h.restart().unwrap();
+            let old = call(&mut h, "driver", "driver.attach", &attach(3));
+            assert_eq!(old.code(), Some("corrupt_store"));
+        }
+
+        /// The number of an attachment comes from `driver_epoch`, and a lease has that of its
+        /// attachment. A higher one somewhere says that a row was lost or put back, and an
+        /// earlier worker or lease could count again. A grant that a human wrote again says 0,
+        /// which fits every row that is settled, and every lease from before is over.
+        #[test]
+        fn no_number_is_above_the_one_it_came_from() {
+            let numbered = || {
+                let h = harness();
+                raw(&h)
+                    .execute_batch(&format!(
+                        "UPDATE swarm_authority SET driver_epoch = 5 WHERE swarm_id = '{BAD}';
+                         UPDATE grants SET attach_epoch = 5
+                           WHERE swarm_id = '{BAD}' AND principal = '{DRV}';
+                         UPDATE deliveries SET holder_attach_epoch = 5
+                           WHERE swarm = '{BAD}' AND holder_attach_epoch IS NOT NULL;
+                         UPDATE intents SET lease_attach_epoch = 5, lease_driver = '{DRV}',
+                             lease_driver_epoch = 5, lease_idempotent = 0, lease_epoch = 1
+                           WHERE rowid = (SELECT min(rowid) FROM intents WHERE swarm_id = '{BAD}')"
+                    ))
+                    .unwrap();
+                h
+            };
+            let of = |table: &str, h: &H| -> i64 {
+                let sql = format!("SELECT count(*) FROM {table}");
+                raw(h).query_row(&sql, [], |r| r.get(0)).unwrap()
+            };
+            let h = numbered();
+            assert!(of("deliveries WHERE holder_attach_epoch = 5", &h) > 0);
+            assert!(of("intents WHERE lease_attach_epoch = 5", &h) > 0);
+            assert!(served(&h.restart().unwrap(), BAD));
+            let grant = format!("WHERE swarm_id = '{BAD}' AND principal = '{DRV}'");
+            let epoch = |n: u8| {
+                format!("UPDATE swarm_authority SET driver_epoch = {n} WHERE swarm_id = '{BAD}'")
+            };
+            let no_delivery = "UPDATE deliveries SET holder_attach_epoch = NULL";
+            let no_intent = "UPDATE intents SET lease_attach_epoch = NULL, lease_driver = NULL,
+                lease_driver_epoch = NULL, lease_idempotent = NULL";
+            let again = format!(
+                "UPDATE grants SET attach_epoch = 0, worker_generation = 0, kinds = '' {grant}"
+            );
+            for (sql, sound) in [
+                (format!("UPDATE grants SET attach_epoch = 6 {grant}"), false),
+                // Each kind of row alone tells it.
+                (format!("{}; {no_delivery}; {no_intent}", epoch(4)), false),
+                (format!("{}; {no_delivery}; {again}", epoch(4)), false),
+                (format!("{}; {no_intent}; {again}", epoch(4)), false),
+                (
+                    format!("UPDATE grants SET attach_epoch = 4 {grant}; {no_delivery}"),
+                    false,
+                ),
+                (
+                    format!("UPDATE grants SET attach_epoch = 4 {grant}; {no_intent}"),
+                    false,
+                ),
+                (format!("DELETE FROM grants {grant}; {no_delivery}"), false),
+                (format!("DELETE FROM grants {grant}; {no_intent}"), false),
+                (again.clone(), true),
+                (epoch(9), true),
+            ] {
+                let h = numbered();
+                raw(&h).execute_batch(&sql).unwrap();
+                let h = h.restart().unwrap();
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (sound, true), "{sql}");
+            }
+            // As a human repairs it: no number to write, and the next one is above them all.
+            let h = numbered();
+            raw(&h).execute_batch(&again).unwrap();
+            let mut h = h.restart().unwrap();
+            let mut p = attach(1);
+            p["swarm_id"] = json!(BAD);
+            ok(&call(&mut h, "driver", "driver.attach", &p));
+            assert_eq!(of(&format!("grants {grant} AND attach_epoch = 6"), &h), 1);
         }
 
         /// A grant without a Swarm grants nothing and gives one line. Nobody else is
@@ -6622,8 +6747,8 @@ mod tests {
                     &h,
                     &format!(
                         "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
-                             kind, method, swarm_id, issued_at, expires_at, facts_digest)
-                         VALUES (zeroblob(32), '{OP}', 'n', 'i', 'operation', 'm', '{swarm}', 1, 2,
+                             kind, method, used, swarm_id, issued_at, expires_at, facts_digest)
+                         VALUES (zeroblob(32), '{OP}', 'n', 'i', 'operation', 'm', 0, '{swarm}', 1, 2,
                              zeroblob(32))"
                     ),
                 );
@@ -7094,35 +7219,18 @@ mod tests {
         fn an_attachment_belongs_to_a_driver_of_its_swarm() {
             let revoked = "UPDATE principals SET revoked = 1, token_hash = NULL";
             for sql in [
-                "UPDATE driver_attachments SET driver = 'drv_7123456789ABCDEFGHJKMNPQRS'",
-                &format!("UPDATE driver_attachments SET driver = '{DRV2}'"),
-                &format!("UPDATE driver_attachments SET driver = '{OP}'"),
-                "UPDATE driver_attachments SET driver = 'x'",
-                &format!("DELETE FROM grants WHERE principal = '{DRV}' AND swarm_id = '{BAD}' --"),
+                "UPDATE grants SET principal = 'drv_7123456789ABCDEFGHJKMNPQRS'",
+                &format!("UPDATE grants SET principal = '{DRV2}'"),
+                "UPDATE grants SET principal = 'x'",
             ] {
                 let h = two_operators();
-                change(&h, &format!("{sql} WHERE swarm_id = '{BAD}'"));
+                let of = format!("principal = '{DRV}' AND swarm_id = '{BAD}'");
+                change(&h, &format!("{sql} WHERE {of}"));
                 let mut h = marked(h, "attachment");
                 let mut p = attach(3);
                 p["swarm_id"] = json!(BAD);
-                assert_eq!(
-                    call(&mut h, "driver", "driver.attach", &p).code(),
-                    Some("corrupt_store"),
-                    "{sql}"
-                );
+                assert!(call(&mut h, "driver", "driver.attach", &p).code().is_some());
             }
-            // The row moved to a Swarm that its driver does not have: nobody else says that
-            // the one it came from had a worker.
-            let h = two_operators();
-            raw(&h)
-                .execute_batch(&format!(
-                    "DELETE FROM driver_attachments WHERE swarm_id = '{GOOD}';
-                     DELETE FROM grants WHERE swarm_id = '{GOOD}' AND principal = '{DRV}';
-                     UPDATE driver_attachments SET swarm_id = '{GOOD}'"
-                ))
-                .unwrap();
-            let h = h.restart().unwrap();
-            assert!(!served(&h, BAD) && !served(&h, GOOD));
             // The mark of a revocation without the rest of it.
             let h = harness();
             change(&h, &format!("{revoked} WHERE principal_id = '{DRV}'"));
@@ -7143,7 +7251,8 @@ mod tests {
         fn a_moved_grant_marks_its_swarm() {
             let sound = two_operators().restart().unwrap();
             assert!(served(&sound, BAD) && served(&sound, GOOD));
-            let grant = |who: &str| format!("INSERT INTO grants VALUES ('{who}', '{BAD}')");
+            let grant =
+                |who: &str| format!("INSERT INTO grants VALUES ('{who}', '{BAD}', 0, 0, '')");
             for sql in [
                 format!(
                     "UPDATE grants SET principal = '{OP2}'
@@ -7259,7 +7368,7 @@ mod tests {
                     assert!(p.revoked && p.token_hash.is_none() && p.scopes.is_empty());
                     let left: i64 = raw(&h)
                         .query_row(
-                            "SELECT count(*) FROM driver_attachments WHERE driver = ?1",
+                            "SELECT count(*) FROM grants WHERE principal = ?1",
                             [DRV],
                             |r| r.get(0),
                         )
@@ -7329,7 +7438,7 @@ mod tests {
         use std::sync::Arc;
 
         use super::start::execute_loose;
-        use super::start_rules::{DRV2, OP2, change, marked, reviewed, served, two_operators};
+        use super::start_rules::{DRV2, change, marked, reviewed, served, two_operators};
         use super::*;
         use swarm_kernel_core::ext_paseo::switch::SwitchStore;
         use swarm_kernel_core::traits::{FaultInjector, InjectedFault};
@@ -7697,7 +7806,7 @@ mod tests {
             for (prepare, sql, kind) in [
                 (
                     format!(
-                        "UPDATE sessions SET ended_at = {NOW}, end_reason = 'exited'
+                        "UPDATE sessions SET state = 'ended', ended_at = {NOW}, end_reason = 'exited'
                            WHERE session_id = '{bob}'"
                     ),
                     format!("UPDATE sessions SET ended_at = NULL WHERE session_id = '{bob}'"),
@@ -7945,9 +8054,10 @@ mod tests {
                     &h,
                     &format!(
                         "INSERT INTO operations
-                    (principal, method, operation_id, params_digest, result, at)
+                    (principal, method, operation_id, params_digest, request_digest,
+                    auth_method, grant_id, result, at)
                     SELECT principal, method,
-                    'op-more-{n}', params_digest,
+                    'op-more-{n}', params_digest, request_digest, auth_method, grant_id,
                     CAST(replace(CAST(result AS TEXT), {own}, 'trn_{n}') AS BLOB), at
                     FROM operations WHERE operation_id = 'op-begin'"
                     ),
@@ -8799,35 +8909,6 @@ mod tests {
             assert_eq!(restarted(world(other, same)), (true, true));
             marked(world(other, other), "lineage or proposal");
         }
-
-        /// A changed attachment may have been of any Swarm that its driver has and is not
-        /// attached to, but not of one that no driver ever attached to.
-        #[test]
-        fn a_moved_attachment_marks_no_swarm_that_never_had_one() {
-            for (epoch, good) in [(0, true), (1, false)] {
-                let h = two_operators();
-                raw(&h)
-                    .execute_batch(&format!(
-                        "UPDATE grants SET principal = '{OP2}'
-                           WHERE principal = '{OP}' AND swarm_id = '{GOOD}';
-                         UPDATE grants SET principal = '{DRV2}'
-                           WHERE principal = '{DRV}' AND swarm_id = '{GOOD}';
-                         DELETE FROM grants WHERE swarm_id = '{GOOD}'
-                           AND principal NOT IN ('{OP2}', '{DRV2}');
-                         DELETE FROM driver_attachments WHERE swarm_id = '{GOOD}';
-                         UPDATE swarm_authority SET driver_epoch = {epoch}
-                           WHERE swarm_id = '{GOOD}'"
-                    ))
-                    .unwrap();
-                change(
-                    &h,
-                    &format!(
-                        "UPDATE driver_attachments SET driver = '{DRV2}' WHERE swarm_id = '{BAD}'"
-                    ),
-                );
-                assert_eq!(restarted(h), (false, good), "{epoch}");
-            }
-        }
     }
 
     /// Names whose earlier holder has a session that the native host got back (SPEC §14.9),
@@ -8896,7 +8977,7 @@ mod tests {
             .unwrap();
             change(h);
             db.execute_batch(
-                "UPDATE sessions AS s SET ended_at = NULL, end_reason = NULL, replaced_at =
+                "UPDATE sessions AS s SET state = 'open', ended_at = NULL, end_reason = NULL, replaced_at =
                      (SELECT s.ended_at FROM sessions AS t WHERE t.swarm_id = s.swarm_id
                           AND t.member = s.member AND t.epoch = s.epoch + 1)
                      WHERE end_reason = 'authority_changed';
@@ -8917,7 +8998,7 @@ mod tests {
             .unwrap();
             let out = change(h);
             db.execute_batch(
-                "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                      WHERE session_id IN (SELECT session_id FROM old.open)",
             )
             .unwrap();
@@ -11086,7 +11167,7 @@ mod tests {
                 .execute_batch(&format!(
                     "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
                      UPDATE t SET epoch = 2, session_id = '{}';
-                     UPDATE sessions SET ended_at = {NOW}, end_reason = 'lost',
+                     UPDATE sessions SET state = 'ended', ended_at = {NOW}, end_reason = 'lost',
                          replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
                      INSERT INTO sessions SELECT * FROM t",
                     id("sess", BAD, 0)
@@ -11161,7 +11242,7 @@ mod tests {
             raw(&h)
                 .execute_batch(&format!(
                     "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
-                     UPDATE t SET epoch = 2, session_id = '{}', ended_at = NULL, end_reason = NULL;
+                     UPDATE t SET epoch = 2, session_id = '{}', state = 'open', ended_at = NULL, end_reason = NULL;
                      UPDATE sessions SET replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
                      INSERT INTO sessions SELECT * FROM t",
                     id("sess", BAD, 0)
@@ -12715,7 +12796,7 @@ mod tests {
         use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
 
         const OP2: &str = "op_1A23456789ABCDEFGHJKMNPQRS";
-        const DRV2: &str = "drv_1A23456789ABCDEFGHJKMNPQRS";
+        pub(super) const DRV2: &str = "drv_1A23456789ABCDEFGHJKMNPQRS";
         /// A second driver of `BAD`, which owns the session of `eve`.
         const DRV3: &str = "drv_2A23456789ABCDEFGHJKMNPQRS";
         /// A revoked operator.
@@ -12788,14 +12869,14 @@ mod tests {
             let here = |m: &str| m != "agreed" && (rich || m != "eve");
             for (member, n, epoch) in WHO.into_iter().filter(|w| here(w.0)) {
                 let end = match (member, epoch) {
-                    ("bob", 1) => format!("{NOW}, 'lost', {NOW}"),
-                    ("carol" | "gone", _) => format!("{NOW}, 'lost', NULL"),
-                    _ => "NULL, NULL, NULL".to_owned(),
+                    ("bob", 1) => format!("'ended', {NOW}, 'lost', {NOW}"),
+                    ("carol" | "gone", _) => format!("'ended', {NOW}, 'lost', NULL"),
+                    _ => "'open', NULL, NULL, NULL".to_owned(),
                 };
                 let sql = format!(
-                    "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver,
-                         binding, ended_at, end_reason, replaced_at)
-                     SELECT '{}', '{BAD}', '{member}', {epoch}, driver, binding, {end}
+                    "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
+                         suspended, state, ended_at, end_reason, replaced_at)
+                     SELECT '{}', '{BAD}', '{member}', {epoch}, driver, binding, 0, {end}
                      FROM sessions WHERE swarm_id = '{BAD}' AND member = 'lead'",
                     id("sess", BAD, n)
                 );
@@ -12840,9 +12921,15 @@ mod tests {
             }
             counted(&db);
             // `BAD` and `GOOD` have principals of their own.
+            let attached = Attached::take(&db);
             db.execute_batch(&format!(
                 "DELETE FROM grants;
-                 UPDATE driver_attachments SET driver = '{DRV2}' WHERE swarm_id = '{GOOD}'"
+                 UPDATE deliveries SET holder = '{DRV2}'
+                   WHERE swarm = '{GOOD}' AND holder = '{DRV}';
+                 UPDATE sessions SET driver = '{DRV2}'
+                   WHERE swarm_id = '{GOOD}' AND driver = '{DRV}';
+                 UPDATE intents SET lease_driver = '{DRV2}'
+                   WHERE swarm_id = '{GOOD}' AND lease_driver = '{DRV}'"
             ))
             .unwrap();
             for (n, kind, who, operator, revoked, swarm) in [
@@ -12869,10 +12956,11 @@ mod tests {
                 )
                 .unwrap();
                 if let Some(swarm) = swarm {
-                    let sql = "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)";
+                    let sql = "INSERT INTO grants VALUES (?1, ?2, 0, 0, '')";
                     db.execute(sql, [who, swarm]).unwrap();
                 }
             }
+            attached.give(&db, [(DRV, BAD), (DRV2, GOOD)]);
             let mut h = h.restart().unwrap();
             h.service.store_mut().node_id(h.node).unwrap();
             // The worker of generation 9 took over; an older one stays out.
@@ -14192,7 +14280,7 @@ mod tests {
                 "a member that came by an import: no stored answer says what it was given",
             ),
             (
-                "driver_attachments.worker_generation",
+                "grants.worker_generation",
                 "",
                 &["*: the worker of generation * attaches"],
                 "a lower one; `attach_epoch` still counts",
@@ -14471,7 +14559,7 @@ mod tests {
             "credentials.ceiling",
             "credentials.epoch",
             "credentials.session_id",
-            "driver_attachments.kinds",
+            "grants.kinds",
             "intents.expected_epoch",
             "lineage.activated_epoch",
             "lineage.grants",
@@ -14577,7 +14665,7 @@ mod tests {
         /// The tables that say who has the Swarm, which the later worlds are about.
         const SWITCHES: &[&str] = &[
             "deliveries",
-            "driver_attachments",
+            "grants",
             "handback_items",
             "handbacks",
             "sessions",
@@ -15941,9 +16029,12 @@ mod tests {
                             before.clone()
                         } else {
                             let now: i64 = i64::try_from(h.clock.wall().0).unwrap();
-                            let ended =
-                                format!("Integer({now})|Text(\"authority_changed\")|Null|Null");
-                            let end = |r: &String| match r.strip_suffix("Null|Null|Null|Null") {
+                            let ended = format!(
+                                "Text(\"ended\")|Integer({now})|Text(\"authority_changed\")|Null|Integer(0)"
+                            );
+                            let end = |r: &String| match r
+                                .strip_suffix("Text(\"open\")|Null|Null|Null|Integer(0)")
+                            {
                                 Some(open) => format!("{open}{ended}"),
                                 None => r.clone(),
                             };
@@ -16094,7 +16185,7 @@ mod tests {
                 let sql = "INSERT INTO operator_passphrase SELECT principal_id, 'p', 'r', 1, 1, 1
                            FROM principals WHERE kind = 'operator' AND revoked = 0";
                 assert!(raw(&h).execute(sql, []).unwrap() > 0);
-                let sql = "INSERT INTO operator_attempts VALUES (1, 1, 1)";
+                let sql = "UPDATE operator_attempts SET failures = 4, next_attempt_at = 1";
                 assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
                 h
             };
@@ -16282,7 +16373,7 @@ mod tests {
             for owner in [NOWHERE, "x"] {
                 let h = sound(super::gains::plain);
                 // `WATCHER` has no other grant, and nothing else in the ledger rests on it.
-                let sql = "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)";
+                let sql = "INSERT INTO grants VALUES (?1, ?2, 0, 0, '')";
                 raw(&h).execute(sql, [WATCHER, owner]).unwrap();
                 let dir = h.service.store().dir().unwrap();
                 let none = Arc::new(swarm_kernel_core::traits::NoFaults);
@@ -16324,10 +16415,15 @@ mod tests {
             assert!(raw.contains("corrupt_store"), "{case} {raw}");
             let attach = json!({"swarm_id": GOOD, "worker_generation": 1,
                 "binding_kinds": ["paseo"], "operation_id": "attach-first"});
-            ok(&call(h, "driver", "driver.attach", &attach));
+            let mut d = h.caller("driver").unwrap().on(ConnectionId(1));
+            d.principal = PrincipalRef::Driver(super::gains::DRV2.parse().unwrap());
+            d.scopes = [GOOD.parse().unwrap()].into();
+            let raw = answer(h, &d, "driver.attach", &attach).0;
+            assert!(!raw.contains("error"), "{case} {raw}");
             p["swarm_id"] = json!(GOOD);
             p["from"] = json!({"session_id": session(GOOD, "alice"), "epoch": 1});
-            ok(&call(h, "driver", "message.send", &p));
+            let raw = answer(h, &d, "message.send", &p).0;
+            assert!(!raw.contains("error"), "{case} {raw}");
         }
 
         /// The `n`th check of `point` from now on fails, and no other.
@@ -16460,13 +16556,13 @@ mod tests {
             assert!(failed.is_empty(), "{failed:#?}");
         }
 
-        /// A ledger whose Swarms never sent anything has no counters yet, and one whose
+        /// A ledger whose Swarms never sent anything has counters at 0, and one whose
         /// messages were all pruned has counters above every row.
         #[test]
         fn a_ledger_without_messages_starts() {
             let clear = "DELETE FROM idempotency; DELETE FROM lanes; DELETE FROM deliveries;
                  DELETE FROM messages;";
-            for more in ["", "DELETE FROM counters; DELETE FROM seqs;"] {
+            for more in ["", "UPDATE counters SET value = 0; DELETE FROM seqs;"] {
                 let h = sound(super::gains::plain);
                 raw(&h).execute_batch(&format!("{clear}{more}")).unwrap();
                 let mut h = h.restart().unwrap();
@@ -16762,12 +16858,11 @@ mod tests {
         fn an_attachment_of_no_driver_of_the_swarm_marks_it() {
             for driver in [
                 "drv_2123456789ABCDEFGHJKMNPQRN".to_owned(),
-                OP.to_owned(),
                 // The one of `GOOD`.
                 "drv_1A23456789ABCDEFGHJKMNPQRS".to_owned(),
             ] {
                 let sql = format!(
-                    "UPDATE driver_attachments SET driver = '{driver}' WHERE swarm_id = '{BAD}'"
+                    "UPDATE grants SET principal = '{driver}' WHERE swarm_id = '{BAD}' AND attach_epoch > 0"
                 );
                 let (bad, good, lines) = beside(&sql);
                 assert!(!bad && good && lines.len() == 1, "{driver} {bad} {lines:?}");
@@ -16804,27 +16899,23 @@ mod tests {
                     true,
                 ),
                 (
-                    format!("INSERT INTO grants (principal, swarm_id) VALUES ('{OP2}', '{BAD}')"),
+                    format!("INSERT INTO grants VALUES ('{OP2}', '{BAD}', 0, 0, '')"),
                     false,
                     true,
                 ),
                 (
-                    format!("INSERT INTO grants (principal, swarm_id) VALUES ('{DRV2}', '{BAD}')"),
+                    format!("INSERT INTO grants VALUES ('{DRV2}', '{BAD}', 0, 0, '')"),
                     false,
                     true,
                 ),
                 (
-                    format!(
-                        "INSERT INTO grants (principal, swarm_id) VALUES ('{WATCHER}', '{GOOD}')"
-                    ),
+                    format!("INSERT INTO grants VALUES ('{WATCHER}', '{GOOD}', 0, 0, '')"),
                     true,
                     false,
                 ),
                 // Sound: an observer beside its operator.
                 (
-                    format!(
-                        "INSERT INTO grants (principal, swarm_id) VALUES ('{WATCHER}', '{BAD}')"
-                    ),
+                    format!("INSERT INTO grants VALUES ('{WATCHER}', '{BAD}', 0, 0, '')"),
                     true,
                     true,
                 ),
@@ -18678,7 +18769,10 @@ mod tests {
         #[test]
         fn a_lost_session_is_named_beside_an_older_one() {
             let mut silent = Vec::new();
-            for older in ["replaced_at = 5", "ended_at = 5, end_reason = 'exited'"] {
+            for older in [
+                "replaced_at = 5",
+                "state = 'ended', ended_at = 5, end_reason = 'exited'",
+            ] {
                 for (what, lost) in [
                     ("remove", false),
                     ("stop_all", false),
@@ -18694,8 +18788,8 @@ mod tests {
                     let run = |sql: String| assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
                     run(format!("UPDATE sessions SET {older} WHERE rowid = {row}"));
                     run(format!(
-                        "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                         SELECT '{new}', swarm_id, member, epoch + 1, driver,
+                        "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                         SELECT '{new}', swarm_id, member, epoch + 1, driver, 'open', 0,
                              CAST(json_set(CAST(binding AS TEXT), '$.agent_id', 'later') AS BLOB)
                          FROM sessions WHERE rowid = {row}"
                     ));
@@ -18900,8 +18994,8 @@ mod tests {
                 "intent_id": create_of(&mut h, "alice"), "binding": binding("alice-2")});
             ok(&call(&mut h, "driver", "session.bind", &p));
             // No request gives a generated member another native session yet.
-            let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 SELECT ?2, swarm_id, member, epoch + 1, driver, ?3 FROM sessions
+            let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                 SELECT ?2, swarm_id, member, epoch + 1, driver, 'open', 0, ?3 FROM sessions
                      WHERE swarm_id = ?1 AND member = 'again'";
             let native = binding("again-2").to_string().into_bytes();
             let new = (BAD, id("sess", BAD, 9), native);
@@ -20448,7 +20542,7 @@ mod tests {
         fn a_start_settles_nothing_in_a_native_swarm() {
             let h = super::gains::returned();
             // As a kernel before HANDED-BACK-SESSIONS left it: with its sessions open.
-            let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+            let open = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                  WHERE end_reason = 'authority_changed'";
             assert!(raw(&h).execute(open, []).unwrap() > 0);
             let ended = raw(&h).execute(

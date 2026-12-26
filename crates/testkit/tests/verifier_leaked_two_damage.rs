@@ -45,7 +45,7 @@ mod tests {
         ("bob", DRV_B),
         ("carol", DRV_B),
     ];
-    const TABLES: [&str; 16] = [
+    const TABLES: [&str; 15] = [
         "sessions",
         "deliveries",
         "messages",
@@ -60,7 +60,6 @@ mod tests {
         "policies",
         "swarms",
         "counters",
-        "driver_attachments",
         "swarm_transitions",
     ];
 
@@ -533,7 +532,7 @@ mod tests {
     const ALIVE: [(&str, &str); 6] = [
         (
             "sessions",
-            "ended_at IS NULL AND replaced_at IS NULL AND suspended IS NULL",
+            "ended_at IS NULL AND replaced_at IS NULL AND suspended = 0",
         ),
         (
             "deliveries",
@@ -1372,7 +1371,7 @@ mod tests {
         let sound = sound();
         rotate(&sound.dir).unwrap();
         let db = open(&sound.dir.join("ledger.sqlite3"));
-        let marks = "SELECT 'x' FROM sessions NOT INDEXED WHERE suspended IS NOT NULL";
+        let marks = "SELECT 'x' FROM sessions NOT INDEXED WHERE suspended > 0";
         // lead, alice, `a-active` and the three at driver B in the first Swarm, lead and alice
         // in the other one.
         assert_eq!(texts(&db, marks).len(), 8);
@@ -1453,7 +1452,7 @@ mod tests {
         let mut service = self::service(&dir).unwrap();
         assert_eq!(accept(&mut service), Ok((1, 0)));
         let open_ones = "SELECT member FROM sessions WHERE swarm_id = ?1 AND ended_at IS NULL
-                         AND replaced_at IS NULL AND suspended IS NULL ORDER BY member";
+                         AND replaced_at IS NULL AND suspended = 0 ORDER BY member";
         let db = open(&file);
         let mut q = db.prepare(open_ones).unwrap();
         let left: Vec<String> = q

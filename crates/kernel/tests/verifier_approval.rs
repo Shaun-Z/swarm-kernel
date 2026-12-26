@@ -2259,7 +2259,7 @@ mod tests {
             if members.len() == 2 {
                 let dir = w.h.service.store().temp_dir().unwrap();
                 let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
-                let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                let open = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
                     WHERE member = 'alice' AND end_reason = 'terminated'";
                 assert_eq!(db.execute(open, []).unwrap(), 1);
             }

@@ -1533,7 +1533,7 @@ mod tests {
                     "operation_id": w.op()});
                 w.done("operator", "member.terminate", &p);
                 for reopen in [
-                    "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE member = 'gone'",
+                    "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE member = 'gone'",
                     "UPDATE credentials SET state = 'live', state_at = NULL, end_cause = NULL
                      WHERE member = 'gone'",
                 ] {

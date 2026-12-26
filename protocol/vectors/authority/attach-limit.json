@@ -559,14 +559,14 @@
       "swarm_0123456789ABCDEFGHJKMNPQRS": {
         "drv_1623456789ABCDEFGHJKMNPQRS": null,
         "drv_0023456789ABCDEFGHJKMNPQRS": {
-          "attach_epoch": 2,
+          "attach_epoch": 17,
           "worker_generation": 1,
           "kinds": [
             "paseo"
           ]
         },
         "drv_0523456789ABCDEFGHJKMNPQRS": {
-          "attach_epoch": 2,
+          "attach_epoch": 18,
           "worker_generation": 1,
           "kinds": [
             "paseo"

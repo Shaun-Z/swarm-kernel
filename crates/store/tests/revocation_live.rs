@@ -415,7 +415,7 @@ mod tests {
             "SELECT COUNT(*) FROM principals WHERE revoked = 1",
             "SELECT COUNT(*) FROM sessions WHERE ended_at IS NOT NULL",
             "SELECT COUNT(*) FROM audit",
-            "SELECT COUNT(*) FROM driver_attachments",
+            "SELECT COUNT(*) FROM grants WHERE attach_epoch > 0",
         ]
         .iter()
         .map(|sql| db.query_row(sql, [], |r| r.get(0)).unwrap())

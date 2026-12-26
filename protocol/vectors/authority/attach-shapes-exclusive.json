@@ -155,7 +155,7 @@
           ]
         },
         "drv_1123456789ABCDEFGHJKMNPQRS": {
-          "attach_epoch": 1,
+          "attach_epoch": 2,
           "worker_generation": 1,
           "kinds": [
             "paseo"
