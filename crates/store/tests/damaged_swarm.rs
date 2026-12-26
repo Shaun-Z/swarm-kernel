@@ -11593,6 +11593,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let left = ["NULL"] == rows(&h, &open)[..];
                 assert_eq!(left, lost == "member = ''", "{lost}");
                 if left {
+                    // It may store a passphrase, which is not what the downgrade does.
+                    let op = OP.parse().unwrap();
+                    swarm_kernel_testkit::harness::approval(h.service.store_mut(), &op);
                     let ledger = whole(&h);
                     let e = downgrade(&h).unwrap_err();
                     assert_eq!(e.code().to_string(), "corrupt_store", "{lost}");
