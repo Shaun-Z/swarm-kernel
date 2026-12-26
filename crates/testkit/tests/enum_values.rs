@@ -109,11 +109,6 @@ tests/visibility.rs twins
             "A message is queued in the same transaction.",
         ),
         (
-            "handback_header/settled/kind",
-            "proposal",
-            "The commit counts messages and intents.",
-        ),
-        (
             "kernel_outcome",
             "error",
             "A comparison window can say it, and no test makes it.",
@@ -147,31 +142,6 @@ tests/visibility.rs twins
             "paseo.swarm.mode.commit.result/settled/kind",
             "proposal",
             "The commit counts messages and intents.",
-        ),
-        (
-            "settlement_reason",
-            "member_terminated",
-            "No intent ends for it: it is a reason of a lost message or of an ended member.",
-        ),
-        (
-            "settlement_reason",
-            "never_bound",
-            "No intent ends for it: it is a reason of a lost message or of an ended member.",
-        ),
-        (
-            "settlement_reason",
-            "owner_changed",
-            "No intent ends for it: it is a reason of a lost message or of an ended member.",
-        ),
-        (
-            "swarm.status.result/members/state",
-            "terminated",
-            "The status lists the members of today.",
-        ),
-        (
-            "transition_view/phase",
-            "aborted",
-            "The view shows an open switch or the last committed one.",
         ),
     ];
 

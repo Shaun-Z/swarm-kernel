@@ -955,8 +955,7 @@
               "kind": {
                 "enum": [
                   "delivery",
-                  "intent",
-                  "proposal"
+                  "intent"
                 ],
                 "x-unknown": "Show it and decide nothing by it."
               },
@@ -1143,8 +1142,7 @@
               "kind": {
                 "enum": [
                   "delivery",
-                  "intent",
-                  "proposal"
+                  "intent"
                 ],
                 "x-unknown": "Stop: do not take over the hand-back that has it."
               },

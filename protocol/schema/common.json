@@ -498,17 +498,14 @@
       "x-unknown": "Not known to be over: start nothing in its place, read it again later."
     },
     "settlement_reason": {
-      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are among them.",
+      "description": "Why the kernel ended an intent (SPEC §14.13).",
       "enum": [
-        "member_terminated",
         "switch_abandoned",
         "downgraded",
         "superseded",
         "expired",
-        "never_bound",
         "dependency_failed",
-        "abandoned",
-        "owner_changed"
+        "abandoned"
       ],
       "x-unknown": "Show it and decide nothing by it."
     },

@@ -503,7 +503,6 @@ pub struct SettledCount {
 pub enum SettledKind {
     Delivery,
     Intent,
-    Proposal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

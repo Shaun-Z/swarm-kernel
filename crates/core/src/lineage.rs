@@ -204,19 +204,15 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// `settlement_reason` (§14.13): recorded when the kernel settles deliveries or
-    /// intents. 0.4 adds `abandoned` (a gated `abandon`, §15.8) and `owner_changed`
-    /// (a stranded delivery, §15.9).
+    /// `settlement_reason` (§14.13): why the kernel ended an intent. `abandoned` is a gated
+    /// `abandon` (§15.8).
     SettlementReason {
-        MemberTerminated => "member_terminated",
         SwitchAbandoned => "switch_abandoned",
         Downgraded => "downgraded",
         Superseded => "superseded",
         Expired => "expired",
-        NeverBound => "never_bound",
         DependencyFailed => "dependency_failed",
         Abandoned => "abandoned",
-        OwnerChanged => "owner_changed",
     }
 );
 

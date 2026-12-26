@@ -51,8 +51,7 @@
           "enum": [
             "fencing_in",
             "draining_out",
-            "committed",
-            "aborted"
+            "committed"
           ],
           "x-unknown": "The switch is not known to be over: read it again later, and act for neither side."
         },
@@ -562,8 +561,7 @@
                 "enum": [
                   "configured",
                   "admitted",
-                  "active",
-                  "terminated"
+                  "active"
                 ],
                 "x-unknown": "Not known to be over: start nothing in its place, read it again later."
               },
