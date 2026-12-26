@@ -15,7 +15,7 @@ mod tests {
         Credential, CredentialState, CredentialStore as _, NewCredential,
     };
     use swarm_kernel_core::ids::{CredentialId, Epoch, NodeId};
-    use swarm_kernel_core::operator::{Acceptance, OperatorStore as _, SeenSession};
+    use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
     };
@@ -1377,7 +1377,14 @@ mod tests {
             .collect();
         let op = OP.parse().unwrap();
         let store = service.store_mut();
-        match store.accept_sessions(&op, 1, &swarm, &seen, WallMs(NOW + 2)) {
+        match swarm_kernel_testkit::harness::accept_sessions(
+            store,
+            &op,
+            1,
+            &swarm,
+            &seen,
+            WallMs(NOW + 2),
+        ) {
             Ok(Acceptance::Done { still_suspended }) => Ok((seen.len(), still_suspended)),
             other => Err(format!("{other:?}")),
         }

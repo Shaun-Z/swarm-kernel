@@ -1523,7 +1523,8 @@ mod tests {
             let now = self.h().clock.wall();
             let op = OP.parse().expect("operator");
             let store = self.h().service.store_mut();
-            let done = store.accept_sessions(&op, 1, &swarm(), waits, now);
+            let done =
+                swarm_kernel_testkit::harness::accept_sessions(store, &op, 1, &swarm(), waits, now);
             matches!(done, Ok(Acceptance::Done { .. }))
         }
 

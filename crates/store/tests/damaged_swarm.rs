@@ -9111,7 +9111,7 @@ mod tests {
                 params: serde_json::from_value(p).unwrap(),
                 request_digest: [1; 32],
             };
-            h.service.offline_downgrade(&request, 1).unwrap();
+            swarm_kernel_testkit::harness::offline_downgrade(&mut h.service, &request, 1).unwrap();
         }
 
         /// A policy with `add` and without `out`.
@@ -11571,7 +11571,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         params: serde_json::from_value(p.clone()).unwrap(),
                         request_digest: [1; 32],
                     };
-                    off.offline_downgrade(&request, 1).map(drop)
+                    swarm_kernel_testkit::harness::offline_downgrade(&mut off, &request, 1)
+                        .map(drop)
                 };
                 let others = |h: &H| {
                     rows(
@@ -15604,7 +15605,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 params: serde_json::from_value(p).unwrap(),
                 request_digest: [1; 32],
             };
-            h.service.offline_downgrade(&request, 1).unwrap();
+            swarm_kernel_testkit::harness::offline_downgrade(&mut h.service, &request, 1).unwrap();
         }
 
         /// `BAD` goes from `native` to `kernel`.
@@ -20209,7 +20210,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let config = *h.service.config();
             let mut off =
                 Service::new(store.unwrap(), h.clock.clone(), random, faults, config).unwrap();
-            let r = off.offline_downgrade(&request, 1);
+            let r = swarm_kernel_testkit::harness::offline_downgrade(&mut off, &request, 1);
             drop(off);
             r.map_err(|e| format!("{case}: the hand-back is refused: {e:?}"))?;
             let left = |h: &H, sql: &str| -> Vec<String> {

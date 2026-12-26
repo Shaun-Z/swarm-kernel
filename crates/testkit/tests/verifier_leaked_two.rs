@@ -787,7 +787,14 @@ mod tests {
     fn accept<S: FixtureStore>(h: &mut Harness<S>, seen: &[SeenSession]) -> Acceptance {
         let (op, swarm) = (OP.parse().expect("operator"), h.swarm);
         let store = h.service.store_mut();
-        let done = store.accept_sessions(&op, 1, &swarm, seen, WallMs(NOW + 2));
+        let done = swarm_kernel_testkit::harness::accept_sessions(
+            store,
+            &op,
+            1,
+            &swarm,
+            seen,
+            WallMs(NOW + 2),
+        );
         done.expect("accept")
     }
 
@@ -1216,7 +1223,14 @@ mod tests {
         for (who, epoch, of) in [(op, 2, swarm), (stranger, 1, swarm), (op, 1, other)] {
             let one = std::slice::from_ref(&alice);
             let store = h.service.store_mut();
-            let done = store.accept_sessions(&who, epoch, &of, one, WallMs(NOW + 2));
+            let done = swarm_kernel_testkit::harness::accept_sessions(
+                store,
+                &who,
+                epoch,
+                &of,
+                one,
+                WallMs(NOW + 2),
+            );
             assert_eq!(done, Err(StoreError::Conflict), "{who} {epoch} {of}");
         }
         let done = accept(&mut h, std::slice::from_ref(&lead));

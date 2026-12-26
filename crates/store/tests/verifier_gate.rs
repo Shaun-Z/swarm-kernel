@@ -278,7 +278,7 @@ mod tests {
                 params: serde_json::from_value(p.clone()).unwrap(),
                 request_digest: [1; 32],
             };
-            off.offline_downgrade(&request, 1)
+            swarm_kernel_testkit::harness::offline_downgrade(&mut off, &request, 1)
                 .map(|r| serde_json::to_string(&r).unwrap())
                 .map_err(|e| e.code().to_string())
         }

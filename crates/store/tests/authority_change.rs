@@ -813,7 +813,12 @@ mod tests {
                 }
                 'o' => {
                     let request = self.offline_request();
-                    let r = self.h.service.offline_downgrade(&request, 1).unwrap();
+                    let r = swarm_kernel_testkit::harness::offline_downgrade(
+                        &mut self.h.service,
+                        &request,
+                        1,
+                    )
+                    .unwrap();
                     let text = serde_json::to_string(&r).unwrap();
                     assert!(!text.contains("_changed"), "{}: {text}", self.what);
                     self.changed();
@@ -1233,7 +1238,11 @@ mod tests {
                 // As the plugin's 0.3 client asks for it.
                 Last::Commit(p) => (self.call("operator", "paseo.swarm.mode.commit", p))
                     .map_err(|(code, reason)| format!("{code} {reason}")),
-                Last::Offline(r) => match self.h.service.offline_downgrade(r, 1) {
+                Last::Offline(r) => match swarm_kernel_testkit::harness::offline_downgrade(
+                    &mut self.h.service,
+                    r,
+                    1,
+                ) {
                     Ok(r) => Ok(serde_json::to_value(&r).unwrap()),
                     Err(e) => Err(format!("{e:?}")),
                 },

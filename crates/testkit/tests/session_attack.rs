@@ -593,7 +593,7 @@ mod tests {
                 };
                 let who = PrincipalRef::Operator(request.operator);
                 let epoch = s.store().principal(&who).unwrap().unwrap().epoch;
-                s.offline_downgrade(&request, epoch).unwrap();
+                swarm_kernel_testkit::harness::offline_downgrade(&mut s, &request, epoch).unwrap();
             }
         }
     }
