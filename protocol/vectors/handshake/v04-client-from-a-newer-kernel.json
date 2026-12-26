@@ -1,21 +1,21 @@
 {
-  "id": "handshake-shadow-client-offers-only-0-2",
-  "spec_section": "5, 13.1",
+  "id": "handshake-v04-client-from-a-newer-kernel",
+  "spec_section": "5, 15.1",
   "applies_to": "both",
-  "description": "SPEC \u00a713.1 \u2014 a client that needs shadow offers only ['0.2']; the kernel selects 0.2 and the proof binds it. No 0.1 fallback is implied in either direction. [ATK-013]",
+  "description": "SPEC \u00a75, \u00a715.1 \u2014 a kernel offers 0.4 and the invented 0.9, a client only 0.4: the kernel takes the lower version of the client and binds it in the proof. [ATK-013]",
   "input": {
     "context": {
       "discovery_file": {
         "versions": [
-          "0.1",
-          "0.2"
+          "0.4",
+          "0.9"
         ],
         "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
         "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
       },
       "kernel_supported_versions": [
-        "0.1",
-        "0.2"
+        "0.4",
+        "0.9"
       ],
       "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
       "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
@@ -24,8 +24,8 @@
         {
           "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
           "principal": {
-            "kind": "driver",
-            "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+            "kind": "operator",
+            "id": "op_0123456789ABCDEFGHJKMNPQRS"
           },
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
@@ -41,17 +41,10 @@
           "method": "hello",
           "params": {
             "versions": [
-              "0.2"
+              "0.4"
             ],
-            "role": "driver",
-            "capabilities": [
-              "occupancy",
-              "ack",
-              "consumed",
-              "withdraw",
-              "idempotent_deliver",
-              "future_unknown"
-            ],
+            "role": "operator",
+            "capabilities": [],
             "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
           }
         }
@@ -61,17 +54,13 @@
         "frame": {
           "id": 1,
           "result": {
-            "version": "0.2",
+            "version": "0.4",
             "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
             "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
             "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-            "capabilities": [
-              "ack",
-              "idempotent_deliver",
-              "occupancy"
-            ],
+            "capabilities": [],
             "max_frame": 1048576,
-            "proof": "7FkFg7WBjTmOuhVPtjTum2k4vaQYmQ25QvMCX-Ii3hE"
+            "proof": "_eGFPahnROjLZ8cpMEw85WPx54POQCov_PcIx-yU5io"
           }
         }
       },
@@ -91,8 +80,8 @@
           "id": 2,
           "result": {
             "principal": {
-              "kind": "driver",
-              "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+              "kind": "operator",
+              "id": "op_0123456789ABCDEFGHJKMNPQRS"
             },
             "scopes": [
               "swarm_0123456789ABCDEFGHJKMNPQRS"
@@ -105,10 +94,10 @@
   "expected": {
     "authenticated": true,
     "close_connection": false,
-    "proof": "7FkFg7WBjTmOuhVPtjTum2k4vaQYmQ25QvMCX-Ii3hE",
+    "proof": "_eGFPahnROjLZ8cpMEw85WPx54POQCov_PcIx-yU5io",
     "principal": {
-      "kind": "driver",
-      "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+      "kind": "operator",
+      "id": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "scopes": [
       "swarm_0123456789ABCDEFGHJKMNPQRS"
