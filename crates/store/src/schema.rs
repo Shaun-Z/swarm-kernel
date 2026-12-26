@@ -101,6 +101,8 @@ CREATE TABLE operator_passphrase (
     booked INTEGER NOT NULL,
     last_attempt_at INTEGER,
     CHECK (failures BETWEEN 0 AND booked),
+    CHECK (failures <= 4294967295),
+    CHECK (last_attempt_at >= 0),
     CHECK ((booked = 0) = (last_attempt_at IS NULL))
 ) STRICT;
 

@@ -230,7 +230,10 @@ mod tests {
         let mut write = |p: &Path, body: &str| home::write_receipt_file(p, body).map(|_| ());
         let now = || WallMs(NOW);
         let got = downgrade::downgrade(&mut h.service, &mut t, &r, &receipt, &now, &mut write);
-        assert_eq!(got.err().unwrap(), "backoff: try again in 2 s");
+        assert_eq!(
+            got.err().unwrap(),
+            "backoff: try again in 2 s; other attempts at this operator were counted while the secret was typed (see swarm-kernel operator passphrase status)"
+        );
         assert_eq!((failures(&h), authority(&h)), (4, Authority::Kernel));
         assert!(!receipt.exists());
     }

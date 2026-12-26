@@ -465,6 +465,8 @@ mod tests {
     fn no_passphrase_counts_while_its_count_cannot_be_read() {
         for broken in [
             "failures = 9",
+            "failures = 4294967296, booked = 4294967297, last_attempt_at = 1",
+            "booked = 1, last_attempt_at = -5",
             "booked = -1",
             "last_attempt_at = 5",
             "booked = 1",

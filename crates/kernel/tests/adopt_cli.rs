@@ -244,7 +244,10 @@ mod tests {
         let dir = h.service.store().dir().unwrap().to_owned();
         let mut t = Overtaken { dir };
         let got = adopt::adopt(&mut h.service, &mut t, next(), &swarm(), &|| WallMs(NOW));
-        assert_eq!(got.unwrap_err(), "backoff: try again in 2 s");
+        assert_eq!(
+            got.unwrap_err(),
+            "backoff: try again in 2 s; other attempts at this operator were counted while the secret was typed (see swarm-kernel operator passphrase status)"
+        );
         assert_eq!((failures(&h), has_swarm(&h)), (4, false));
     }
 

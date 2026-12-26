@@ -243,6 +243,39 @@ mod tests {
             4
         );
         assert_eq!(suspended(&h), both);
+        // The human changes the passphrase between the right answer and the acceptance. The
+        // clock is first read with the count at 0 and an attempt booked just there.
+        let mut h2 = harness();
+        let dir = h2.service.store().dir().unwrap().to_owned();
+        let changed = std::cell::Cell::new(false);
+        let clock = || {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let mut other = SqliteStore::open(&dir, none).unwrap();
+            let count = other.attempts(&op).unwrap().unwrap();
+            if (count.failures, count.booked) == (0, 1) && !changed.replace(true) {
+                let mut human = Human {
+                    saw: &mut String::new(),
+                    typed: PASSPHRASE,
+                    meanwhile: Box::new(|| {}),
+                };
+                let now = || WallMs(NOW + 2);
+                operator::change(&mut other, &mut human, &OsRandom, &op, false, &now).unwrap();
+            }
+            WallMs(NOW + 2)
+        };
+        let human = Human {
+            saw: &mut String::new(),
+            typed: PASSPHRASE,
+            meanwhile: Box::new(|| {}),
+        };
+        let open = || Ok(human);
+        let done = sessions::accept(&mut h2.service, open, op, &swarm, &Which::All, &clock);
+        assert!(changed.get());
+        assert_eq!(
+            done.unwrap_err(),
+            "conflict: the passphrase was changed meanwhile; nothing was done"
+        );
+        assert_eq!(suspended(&h2), both);
         // Suspended again while the human compares: the number differs.
         let dir = h.service.store().dir().unwrap().to_owned();
         let again = || {

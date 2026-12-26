@@ -87,6 +87,10 @@ fn new_recovery<T: Terminal>(t: &mut T, random: &dyn RandomSource) -> Result<Str
     Ok(phc)
 }
 
+/// After the remaining time, when somebody else's attempts are why it has to be waited for.
+const OTHERS: &str = "; other attempts at this operator were counted while the secret was typed \
+                      (see swarm-kernel operator passphrase status)";
+
 fn backoff(ms: u64) -> String {
     format!("backoff: try again in {} s", ms.div_ceil(1000))
 }
@@ -106,8 +110,8 @@ pub fn verify<S: OperatorStore, T: Terminal>(
     command: &str,
     now: &dyn Fn() -> WallMs,
 ) -> Result<Verified, String> {
-    let waits = |a: Attempts| a.wait(now());
-    if let Some(ms) = store.attempts(op).map_err(store_err)?.and_then(waits) {
+    let before = store.attempts(op).map_err(store_err)?.unwrap_or_default();
+    if let Some(ms) = before.wait(now()) {
         return Err(backoff(ms));
     }
     let prompt = match which {
@@ -121,7 +125,17 @@ pub fn verify<S: OperatorStore, T: Terminal>(
         .map_err(store_err)?;
     let (booked, hash) = match booked {
         Booking::Booked(b, hash) => (b, hash),
-        Booking::Wait(ms) => return Err(backoff(ms)),
+        Booking::Wait(ms) => {
+            // Without others it was the clock that went back. Nothing here depends on what
+            // was typed.
+            let count = store.attempts(op).map_err(store_err)?.unwrap_or_default();
+            let others = count.booked > before.booked;
+            return Err(format!(
+                "{}{}",
+                backoff(ms),
+                if others { OTHERS } else { "" }
+            ));
+        }
         // Compared with nothing, also when the operator has a passphrase by now: no attempt
         // was booked for that one.
         Booking::Nothing => (Attempts::default(), None),

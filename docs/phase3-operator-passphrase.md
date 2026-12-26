@@ -219,7 +219,7 @@ Grant contents and rules:
 - **Delay:** after failure n > 3, `next_attempt_at = now + min(2^(n-3) s, 60 s)`. The cap is 60 s per ruling 7. An attempt before then is refused without reading the passphrase (`backoff`, with the remaining time).
 - **Uniform failure:** verification is constant-time. A wrong passphrase, a wrong recovery code, or a missing or corrupt hash row all produce the same message and the same audit event.
 - **Audit:** every failure writes `operator.passphrase.failed` with the failure count.
-- **No permanent lockout:** a lockout would let anyone who can run the CLI lock the human out.
+- **No permanent lockout:** a lockout would let anyone who can run the CLI lock the human out. A process that guesses all the time still disturbs the human while it runs (SPEC §12.4 "Backoff").
 - **Booked first:** after the prompt the attempt is booked as a failure and the deadline is checked again, in one transaction, before the secret is compared. The secret is compared with the hash that this transaction read, never with one that was stored later. Guesses at the same time, a killed process and one that was paused gain nothing.
 - **Reset:** a right secret takes back its own attempt and the earlier ones, not a later one.
 

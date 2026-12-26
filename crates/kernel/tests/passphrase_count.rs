@@ -195,7 +195,13 @@ mod tests {
                 ));
             }
             let want: Vec<_> = want.into_iter().map(|r| r.map(drop)).collect();
-            assert_eq!(at_once(&same, 7, which), want);
+            // Those that are refused after the prompt are told of the others, and only those.
+            let overtaken = |r: &Result<(), String>| match r {
+                Err(e) if e.starts_with("backoff") => Err(OVERTAKEN.to_owned()),
+                r => r.clone(),
+            };
+            let told: Vec<_> = want.iter().map(overtaken).collect();
+            assert_eq!(at_once(&same, 7, which), told);
             let refused = want
                 .iter()
                 .filter(|r| r.as_ref().unwrap_err() != VERIFICATION_FAILED);
@@ -434,6 +440,28 @@ mod tests {
         assert_eq!(count.next_attempt_at(), Some(WallMs(NOW + 22_000)));
     }
 
+    const OVERTAKEN: &str = "backoff: try again in 2 s; other attempts at this operator were \
+                             counted while the secret was typed (see swarm-kernel operator \
+                             passphrase status)";
+
+    /// Only other attempts are called that: not the clock that went back while the secret was
+    /// typed, and not the wait that was there before the prompt.
+    #[test]
+    fn a_wait_without_others_names_none() {
+        for typed in [PASS, WRONG] {
+            let (home, _) = Home::with_passphrase("alone");
+            assert_eq!(at_once(&home, 4, Which::Passphrase).len(), 4);
+            let clock = Cell::new(NOW + 60_000);
+            let now = || WallMs(clock.get());
+            let mut t = Human::after(typed, || clock.set(NOW - 1));
+            let mut s = home.store();
+            for _ in 0..2 {
+                let got = operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now);
+                assert_eq!(got.unwrap_err(), "backoff: try again in 2 s");
+            }
+        }
+    }
+
     /// Four wrong guesses while the right secret is typed: it is refused, with the words
     /// that a wrong one gets, and nothing is done.
     #[test]
@@ -475,7 +503,7 @@ mod tests {
                     (&before.phc, &before.recovery_phc)
                 );
             }
-            assert_eq!(said, ["backoff: try again in 2 s"; 2], "{name}");
+            assert_eq!(said, [OVERTAKEN; 2], "{name}");
         }
     }
 
