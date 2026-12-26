@@ -41,7 +41,7 @@ fn opaque(text: &str) -> Result<OpaqueRef, Unreadable> {
 /// state for `intent`.
 fn begin_state(kind: SettlementKind, text: &str) -> Result<ItemStateWire, Unreadable> {
     match kind {
-        SettlementKind::Message => DeliveryState::parse(text)
+        SettlementKind::Message => DeliveryState::stored(text)
             .map(|s| ItemStateWire::Delivery(StateWire::from(s)))
             .ok_or(Unreadable),
         SettlementKind::Intent => IntentState::parse(text)
@@ -133,7 +133,7 @@ impl<S: Store> Service<S> {
         let mut result = SwarmModeManifestResult {
             transition_id: Str(id),
             to: Str(detail.record.to),
-            phase: Str(detail.record.phase),
+            phase: self.decoded(&swarm, "transition", detail.record.phase.try_into())?,
             manifest_digest: begin.manifest_digest,
             manifest_count: begin.manifest_count,
             recorded,

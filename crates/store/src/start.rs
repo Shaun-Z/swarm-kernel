@@ -21,7 +21,7 @@ use swarm_kernel_core::traits::{
     AdmittedOnce, Damage, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
 };
 
-use crate::codec::{MAX_NUMBER, NO_POOL, Row, sql_err, stored_state};
+use crate::codec::{MAX_NUMBER, NO_POOL, Row, sql_err};
 use crate::damage::Of;
 use crate::ext_paseo::start::{
     EXT_BROUGHT, EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
@@ -153,7 +153,9 @@ pub(crate) const fn word(
 }
 
 const WORDS: &[Word] = &[
-    word("deliveries", "state", |w| stored_state(w).is_some()),
+    word("deliveries", "state", |w| {
+        DeliveryState::stored(w).is_some()
+    }),
     word("intents", "state", |w| IntentState::parse(w).is_some()),
     word("lineage", "state", |w| LineageState::parse(w).is_some()),
     word("proposals", "state", |w| ProposalState::parse(w).is_some()),

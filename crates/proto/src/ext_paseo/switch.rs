@@ -89,6 +89,28 @@ pub fn placement_shown(
     })
 }
 
+/// The phase of a transition that an answer shows. No answer shows an aborted one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseWire {
+    FencingIn,
+    DrainingOut,
+    Committed,
+}
+
+impl TryFrom<TransitionPhase> for PhaseWire {
+    type Error = StoredMismatch;
+
+    fn try_from(phase: TransitionPhase) -> Result<Self, StoredMismatch> {
+        match phase {
+            TransitionPhase::FencingIn => Ok(Self::FencingIn),
+            TransitionPhase::DrainingOut => Ok(Self::DrainingOut),
+            TransitionPhase::Committed => Ok(Self::Committed),
+            TransitionPhase::Aborted => Err(StoredMismatch),
+        }
+    }
+}
+
 /// `transition_view`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +119,7 @@ pub struct TransitionView {
     pub operation_id: Str<OperationId>,
     pub from: Str<Authority>,
     pub to: Str<Authority>,
-    pub phase: Str<TransitionPhase>,
+    pub phase: PhaseWire,
     pub started_at_ms: Uint53,
     pub drain_deadline_ms: Uint53,
     #[serde(
@@ -121,7 +143,7 @@ impl TransitionView {
             operation_id: Str(t.operation_id.clone()),
             from: Str(t.from),
             to: Str(t.to),
-            phase: Str(t.phase),
+            phase: t.phase.try_into()?,
             started_at_ms: uint(t.started_at.0)?,
             drain_deadline_ms: uint(t.drain_deadline.0)?,
             committed_at_ms: t.committed_at.map(|c| uint(c.0)).transpose()?,
@@ -411,7 +433,7 @@ impl crate::wire::Limits for SwarmModeBeginParams {
 #[serde(deny_unknown_fields)]
 pub struct SwarmModeBeginResult {
     pub transition_id: Str<TransitionId>,
-    pub phase: Str<TransitionPhase>,
+    pub phase: PhaseWire,
     pub drain_deadline_ms: Uint53,
     pub manifest_digest: Digest,
     pub manifest_count: Uint53,
@@ -629,7 +651,7 @@ pub enum ManifestItemsWire {
 pub struct SwarmModeManifestResult {
     pub transition_id: Str<TransitionId>,
     pub to: Str<Authority>,
-    pub phase: Str<TransitionPhase>,
+    pub phase: PhaseWire,
     /// Begin's values, never recomputed per page.
     pub manifest_digest: Digest,
     pub manifest_count: Uint53,

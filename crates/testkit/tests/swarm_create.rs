@@ -137,7 +137,9 @@ mod tests {
                 ],
                 "swarm_count": 2,
                 "origins": {SWARM: "registered"},
-                "audit_counts": {"swarm.created": 1, "operator.grant.consumed": 1}
+                "audit_counts": {"swarm.created": 1, "operator.grant.consumed": 1},
+                "audit_details": {"swarm.created": {
+                    "includes": [" auth_method token+passphrase grant grt_"]}}
             }),
         );
     }

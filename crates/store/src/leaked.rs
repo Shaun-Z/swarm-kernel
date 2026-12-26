@@ -22,7 +22,7 @@ use swarm_kernel_core::leaked::{
 use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, ProposalState};
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
-use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, stored_state, uint};
+use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
 use crate::damage::Of;
 use crate::ext_paseo::intents::{PLACED_COLUMNS, placed, with_parts};
 use crate::{
@@ -416,7 +416,7 @@ fn deliveries(
          FROM deliveries NOT INDEXED ORDER BY swarm, admission_order, rowid",
         |r| {
             let state = r.get::<_, String>(4).ok();
-            let state = state.and_then(|s| stored_state(&s));
+            let state = state.and_then(|s| DeliveryState::stored(&s));
             // The time of the end comes with the end.
             let state = state.filter(|s| absent(r, 7) == Some(!s.is_terminal()));
             if state.is_some_and(|s| s.is_terminal() && s != DeliveryState::HandedOff) {

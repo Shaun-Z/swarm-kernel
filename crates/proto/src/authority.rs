@@ -522,7 +522,6 @@ pub enum MemberStatusState {
     Configured,
     Admitted,
     Active,
-    Terminated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

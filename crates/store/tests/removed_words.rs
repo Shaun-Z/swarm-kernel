@@ -5,6 +5,9 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
+    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, NODE, SWARM};
@@ -96,6 +99,51 @@ mod tests {
                 "UPDATE intents SET state = 'cancelled', settled_at = {NOW}, reason = '{reason}'"
             );
             assert_eq!(sound(&sql, "intent.list"), [is; 2], "{reason}");
+        }
+    }
+
+    /// The state that a hand-back froze is shown later, so it is read as strictly.
+    #[test]
+    fn a_frozen_state_that_no_kernel_writes_is_damage() {
+        for (state, is) in [("queued", true), ("admitted", false), ("x", false)] {
+            let mut h = world();
+            let p = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
+                "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+                "drain_timeout_ms": 60_000,
+                "host": {"control_revision": 7, "worker_ref": "w",
+                    "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
+            let method = "paseo.swarm.mode.begin";
+            let digest = request_digest_bytes(method, p.as_object().unwrap()).unwrap();
+            let grant = Grant {
+                grant_id: GrantId::from_bytes([1; 32]),
+                principal: OP.parse().unwrap(),
+                node: h.node,
+                instance: h.service.config().kernel_instance.unwrap(),
+                kind: GrantKind::Operation,
+                method: method.into(),
+                swarm: Some(h.swarm),
+                operation_id: Some("begin".parse().unwrap()),
+                request_digest: Some(digest),
+                facts_digest: Some(h.facts_digest(method, &p)),
+                issued_at: WallMs(NOW),
+                expires_at: WallMs(NOW + 300_000),
+                consumed_at: None,
+            };
+            h.service.store_mut().seed_grant(&grant).unwrap();
+            let c = h
+                .caller("operator")
+                .unwrap()
+                .on(ConnectionId(4))
+                .with_extension(true);
+            let r = h.call(&c, method, &p);
+            assert_eq!(r.code(), None, "{}", String::from_utf8_lossy(&r.raw));
+            let transition = r.ok().unwrap()["transition_id"].clone();
+            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let sql = "UPDATE paseo_switch_manifest SET state = ?1 WHERE kind = 'message'";
+            assert_eq!(Connection::open(file).unwrap().execute(sql, [state]), Ok(1));
+            let p = json!({"swarm_id": SWARM, "transition_id": transition});
+            let r = h.call(&c, "paseo.swarm.mode.manifest", &p);
+            assert_eq!(r.code(), (!is).then_some("corrupt_store"), "{state}");
         }
     }
 }

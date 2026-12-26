@@ -47,6 +47,13 @@ impl DeliveryState {
         Self::ALL.into_iter().find(|state| state.as_str() == text)
     }
 
+    /// The state that a ledger row names. None names `admitted`: a delivery is stored as
+    /// `queued` in the transaction that admits it. Nothing leases or expires an `admitted`
+    /// row, so its message would wait without anyone being told.
+    pub fn stored(text: &str) -> Option<Self> {
+        Self::parse(text).filter(|state| *state != Self::Admitted)
+    }
+
     /// `failed`, `expired` and `consumed` never change again, and `handed_off` only
     /// becomes `consumed`, which settles nothing that waits for the delivery.
     pub const fn is_terminal(self) -> bool {

@@ -34,7 +34,7 @@ use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::switch::{
-    CommitBindingWire, CommitSessionWire, HandbackRefWire, SettledCount, SettledKind,
+    CommitBindingWire, CommitSessionWire, HandbackRefWire, PhaseWire, SettledCount, SettledKind,
     SwarmModeAbortParams, SwarmModeAbortResult, SwarmModeBeginParams, SwarmModeBeginResult,
     SwarmModeCommitParams, SwarmModeCommitResult, SwarmModeGetParams, SwarmModeGetResult,
     SwarmModeSettleParams, SwarmModeSettleResult, TransitionView, manifest_digest,
@@ -407,7 +407,7 @@ impl<S: Store> Service<S> {
         };
         let result = to_object(&SwarmModeBeginResult {
             transition_id: Str(transition_id),
-            phase: Str(TransitionPhase::FencingIn),
+            phase: PhaseWire::FencingIn,
             drain_deadline_ms: uint(deadline)?,
             manifest_digest: k.manifest_digest.clone(),
             manifest_count: uint(k.manifest_count)?,

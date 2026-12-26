@@ -527,7 +527,8 @@ impl<S: Store> Service<S> {
                 let state = match m.state {
                     LineageState::Admitted => MemberStatusState::Admitted,
                     LineageState::Active => MemberStatusState::Active,
-                    LineageState::Terminated => MemberStatusState::Terminated,
+                    // `latest` has only those that did not end.
+                    LineageState::Terminated => return Err(KernelError::Internal),
                 };
                 let generation =
                     self.decoded(swarm, "lineage member", Positive::try_from(m.generation))?;

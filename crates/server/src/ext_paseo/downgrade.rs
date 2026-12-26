@@ -38,8 +38,8 @@ use swarm_kernel_proto::ext_paseo::handback::{
     SwarmHandbackGetResult, handback_digest, item_canonical,
 };
 use swarm_kernel_proto::ext_paseo::switch::{
-    SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
-    SwarmModeCommitResult, manifest_digest,
+    PhaseWire, SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult,
+    SwarmModeCommitParams, SwarmModeCommitResult, manifest_digest,
 };
 use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
@@ -362,7 +362,7 @@ impl<S: Store> Service<S> {
         };
         let result = to_object(&SwarmModeBeginResult {
             transition_id: Str(transition_id),
-            phase: Str(TransitionPhase::DrainingOut),
+            phase: PhaseWire::DrainingOut,
             drain_deadline_ms: uint(deadline)?,
             manifest_digest: frozen_digest.clone(),
             manifest_count: uint(count)?,
