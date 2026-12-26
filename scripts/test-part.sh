@@ -20,6 +20,15 @@
 # tests. `check` wants the same list from every part, and that the numbers and the checksums of
 # the parts add up to the whole: they do not when a test is left out and another one runs twice.
 #
+# The tests are built without debug information, and with optimization level 1 except in three
+# crates. Most of the time of a part goes into two programs of the crate `store`, which are faster
+# so. The programs of the three crates are many and quick: at level 1 their build takes longer than
+# it saves. CARGO_PROFILE_TEST_OPT_LEVEL in the environment sets one level for all crates instead,
+# and CARGO_PROFILE_TEST_DEBUG another amount of debug information. `[profile.test]` in Cargo.toml
+# keeps the overflow checks and the debug assertions on at every level, and
+# `crates/core/tests/build_profile.rs` fails without them. A backtrace has no line numbers in this
+# build; a panic still names its file and line.
+#
 # `check` does not see every fault of this script itself: that it drops the exit code of the
 # tests, starts another test than the chosen one, or skips the same binary in every part. So
 # whoever changes this script runs all parts and a full `cargo test --workspace --locked`, and
@@ -137,6 +146,15 @@ run() {
     trap 'rm -rf "$part_state"' EXIT
     state=$part_state
     self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    # For every call of cargo below, so that nothing is built twice.
+    local crate profile=()
+    if [[ -z ${CARGO_PROFILE_TEST_OPT_LEVEL:-} ]]; then
+        export CARGO_PROFILE_TEST_OPT_LEVEL=1
+        for crate in swarm-kernel swarm-kernel-testkit swarm-kernel-transport; do
+            profile+=(--config "profile.test.package.$crate.opt-level=0")
+        done
+    fi
+    export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
     : >"$state/list" >"$state/mine" >"$state/open" >"$state/ended"
     for i in total chosen ran; do echo 0 >"$state/$i"; done
     host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
@@ -154,10 +172,10 @@ run() {
 runner = ['$bash', '$self', 'one', '$state', '$part', '$parts']
 TOML
     # Without --no-fail-fast one failing binary would hide the results of the others.
-    cargo --config "$state/runner.toml" test --workspace --locked --no-fail-fast --tests || status=$?
+    cargo "${profile[@]}" --config "$state/runner.toml" test --workspace --locked --no-fail-fast --tests || status=$?
     cmp -s "$state/open" "$state/ended" || broken=1
 
-    cargo test --workspace --locked --doc -- --list >"$state/raw" || die "no list of doc tests"
+    cargo "${profile[@]}" test --workspace --locked --doc -- --list >"$state/raw" || die "no list of doc tests"
     names <"$state/raw" >"$state/names" || die "the list of doc tests is not complete"
     local docs total chosen ran sum all_sum
     docs=$(wc -l <"$state/names" | tr -d ' ')
@@ -167,7 +185,7 @@ TOML
     if ((part == parts)); then
         add "$state/chosen" "$docs"
         cat "$state/docs" >>"$state/mine"
-        cargo test --workspace --locked --no-fail-fast --doc | tee "$state/out" || status=$?
+        cargo "${profile[@]}" test --workspace --locked --no-fail-fast --doc | tee "$state/out" || status=$?
         ran=$(results <"$state/out") || die "the doc tests ended without a result"
         ((ran == docs)) || die "$ran results for $docs doc tests"
         add "$state/ran" "$ran"
