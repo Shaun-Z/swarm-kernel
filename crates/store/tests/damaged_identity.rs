@@ -591,8 +591,9 @@ mod tests {
         damage(
             &h,
             &format!(
-                "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-                 VALUES ('{observer}', 'observer', '{OP}', 1, x'{}', 0)",
+                "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                     revoked, has_passphrase)
+                 VALUES ('{observer}', 'observer', '{OP}', 1, x'{}', 0, 0)",
                 hash(8)
             ),
         );

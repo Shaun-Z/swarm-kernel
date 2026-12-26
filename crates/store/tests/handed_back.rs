@@ -1635,7 +1635,8 @@ mod tests {
             w.call("operator", "policy.commit", &p)
         };
         let refused = |code: &str, reason: &str| Err((code.to_owned(), reason.to_owned()));
-        let no_passphrase = "DELETE FROM operator_passphrase";
+        let no_passphrase = "DELETE FROM operator_passphrase;
+            UPDATE principals SET has_passphrase = 0";
         for how in BACK {
             let mut w = World::new();
             w.hand_back(how);

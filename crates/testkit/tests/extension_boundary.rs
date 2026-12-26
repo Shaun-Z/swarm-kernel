@@ -148,7 +148,7 @@ mod tests {
         ),
         (
             "principals",
-            "principal_id kind operator epoch token_hash revoked",
+            "principal_id kind operator epoch token_hash revoked has_passphrase",
             "",
         ),
         (

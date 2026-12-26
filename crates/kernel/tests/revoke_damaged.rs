@@ -387,8 +387,9 @@ mod tests {
         let live = "op_6123456789ABCDEFGHJKMNPQRS";
         let add = |id: &str, kind: &str, operator: &str, revoked: i64| {
             home.damage(&format!(
-                "INSERT INTO principals (principal_id, kind, operator, epoch, revoked)
-                 VALUES ({id}, '{kind}', {operator}, 1, {revoked})"
+                "INSERT INTO principals (principal_id, kind, operator, epoch, revoked,
+                     has_passphrase)
+                 VALUES ({id}, '{kind}', {operator}, 1, {revoked}, 0)"
             ));
         };
         add(&format!("'{live}'"), "operator", "NULL", 0);

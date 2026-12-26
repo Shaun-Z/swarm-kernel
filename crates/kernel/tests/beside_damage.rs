@@ -241,8 +241,9 @@ mod tests {
         let home = Home::of(&harness());
         home.sql(&format!(
             "UPDATE principals SET token_hash = randomblob(32) WHERE token_hash IS NULL;
-             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-                 VALUES ('{DRV}', 'driver', '{OP}', 1, randomblob(32), 0);
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                     revoked, has_passphrase)
+                 VALUES ('{DRV}', 'driver', '{OP}', 1, randomblob(32), 0, 0);
              INSERT INTO grants VALUES ('{DRV}', '{SWARM}', 0, 0, '');
              INSERT OR REPLACE INTO counters VALUES ('admission_order', 1);
              INSERT OR REPLACE INTO seqs SELECT swarm, node, max(seq) FROM deliveries
@@ -500,8 +501,9 @@ mod tests {
         let home = damaged("DELETE FROM deliveries; DELETE FROM operator_passphrase");
         for o in others {
             home.sql(&format!(
-                "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
-                 VALUES ('{o}', 'operator', 1, randomblob(32), 0)"
+                "INSERT INTO principals (principal_id, kind, epoch, token_hash,
+                     revoked, has_passphrase)
+                 VALUES ('{o}', 'operator', 1, randomblob(32), 0, 0)"
             ));
         }
         for of in phrases {
@@ -509,6 +511,11 @@ mod tests {
                 "INSERT INTO operator_passphrase VALUES ('{of}', 'p', 'r', 1, 1, 1)"
             ));
         }
+        home.sql(
+            "UPDATE principals SET has_passphrase = principal_id IN
+                 (SELECT principal_id FROM operator_passphrase)
+             WHERE kind = 'operator' AND revoked = 0",
+        );
         home
     }
 

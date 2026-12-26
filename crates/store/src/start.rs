@@ -404,6 +404,7 @@ impl SqliteStore {
         for table in tables() {
             self.owners_and_words(table, &swarms, &mut notes)?;
         }
+        self.swarms_with_authority(&swarms)?;
         self.policies_as_hashed(&swarms)?;
         self.rows_without_end(&swarms, Look::Ledger)?;
         self.deliveries_without_end(&swarms, Look::Ledger)?;
@@ -1784,9 +1785,57 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records the Swarms without a row that says who has the authority over them. One
+    /// transaction makes the Swarm and that row, and nothing deletes it.
+    fn swarms_with_authority(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        let mut without = swarms.registered.clone();
+        let sql = "SELECT swarm_id FROM swarm_authority NOT INDEXED";
+        self.each(sql, |row| {
+            if let Some(swarm) = swarms.registered_at(row, 0) {
+                without.remove(&swarm);
+            }
+            Ok(())
+        })?;
+        for swarm in without {
+            self.damaged(Some(swarm), "authority");
+        }
+        Ok(())
+    }
+
     /// A passphrase that names nobody. If it could be the one of an operator that seems to
     /// have none, nobody knows who has to be asked for an approval, and nothing is served.
+    ///
+    /// And an operator that says something else of its passphrase than the table of them. Only
+    /// its own requests are refused.
     fn passphrases_as_owned(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
+        let sql = format!(
+            "SELECT principal_id FROM principals AS t NOT INDEXED
+             WHERE (t.revoked = 1 AND t.token_hash IS NULL) IS NOT TRUE AND NOT ({})",
+            crate::operator::PASSPHRASE_AS_SAID
+        );
+        self.each(&sql, |row| {
+            if let Some(who @ PrincipalRef::Operator(_)) = principal_at(row, 0) {
+                notes.push(format!(
+                    "{who}: its row and the table operator_passphrase disagree on whether it has a \
+                     passphrase; what needs an approval is refused until `principal rotate` of \
+                     this operator"
+                ));
+            }
+            Ok(())
+        })?;
+        let mut counted = false;
+        self.each("SELECT 1 FROM operator_attempts NOT INDEXED", |_| {
+            counted = true;
+            Ok(())
+        })?;
+        if !counted {
+            notes.push(
+                "the row of the table operator_attempts is lost, so nobody knows how many wrong \
+                 passphrases there were; every command that asks for one is refused until the \
+                 row is put back"
+                    .to_owned(),
+            );
+        }
         match crate::operator::nobodys_passphrase(&self.conn) {
             Ok((_, true)) => Err(OpenError::NobodysPassphrase),
             Ok((true, false)) => {
@@ -2118,9 +2167,9 @@ mod tests {
         s.conn
             .execute_batch(
                 "PRAGMA ignore_check_constraints = ON;
-                 INSERT INTO principals (principal_id, kind, epoch, revoked)
-                 VALUES ('op_1A23456789ABCDEFGHJKMNPQRS', 'x', 0, 0),
-                        ('op_2123456789ABCDEFGHJKMNPQRS', 'y', 0, 0)",
+                 INSERT INTO principals (principal_id, kind, epoch, revoked, has_passphrase)
+                 VALUES ('op_1A23456789ABCDEFGHJKMNPQRS', 'x', 0, 0, 0),
+                        ('op_2123456789ABCDEFGHJKMNPQRS', 'y', 0, 0, 0)",
             )
             .unwrap();
         let principals = table("principals").unwrap();
@@ -2210,13 +2259,18 @@ mod tests {
             if empty {
                 // `principal create` before the first `serve`: no identity yet.
                 c.execute_batch(
-                    "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
-                     VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'operator', 1, zeroblob(32), 0)",
+                    "INSERT INTO principals (principal_id, kind, epoch, token_hash,
+                     revoked, has_passphrase)
+                     VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'operator', 1, zeroblob(32), 0, 0)",
                 )
                 .unwrap();
             } else {
                 c.execute_batch(&format!(
                     "INSERT INTO swarms VALUES ('{SWARM}', 'p', 'l', 't');
+                     INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+                         driver_epoch, worker_generation, placement_revision,
+                         registration_revision, registered_at, lineage_revision)
+                       VALUES ('{SWARM}', 'native', 'off', 0, 0, 0, 0, 0, 1, 0);
                      INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy,
                          committed_at, committed_by)
                        VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
@@ -2291,12 +2345,18 @@ mod tests {
         const DRIVER: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
         let passphrase =
             |of: &str| format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1);");
+        let own = |of: &str| {
+            passphrase(of)
+                + &format!("UPDATE principals SET has_passphrase = 1 WHERE principal_id = {of};")
+        };
         let principals = format!(
             "PRAGMA foreign_keys = OFF;
-             INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
-             VALUES ('{A}', 'operator', 1, zeroblob(32), 0), ('{B}', 'operator', 1, NULL, 1);
-             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-             VALUES ('{DRIVER}', 'driver', '{A}', 1, randomblob(32), 0);"
+             INSERT INTO principals (principal_id, kind, epoch, token_hash,
+                     revoked, has_passphrase)
+             VALUES ('{A}', 'operator', 1, zeroblob(32), 0, 0), ('{B}', 'operator', 1, NULL, 1, 0);
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                     revoked, has_passphrase)
+             VALUES ('{DRIVER}', 'driver', '{A}', 1, randomblob(32), 0, 0);"
         );
         let other = |of: &str| {
             format!("PRAGMA foreign_keys = OFF; UPDATE operator_passphrase SET principal_id = {of}")
@@ -2312,7 +2372,7 @@ mod tests {
             &format!("'{DRIVER}'"),
         ];
         for (n, of) in nobody.into_iter().enumerate() {
-            let fill = principals.clone() + &passphrase(&mine);
+            let fill = principals.clone() + &own(&mine);
             let dir = ledger_at(&format!("phrase-{n}"), &fill);
             let store = serve(&dir).unwrap();
             assert_eq!(has(&store), Ok(true));
@@ -2329,7 +2389,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
 
             // It is of nobody who acts when the operator has its own.
-            let fill = principals.clone() + &passphrase(&mine) + &passphrase(of);
+            let fill = principals.clone() + &own(&mine) + &passphrase(of);
             let dir = ledger_at(&format!("phrases-{n}"), &fill);
             let mut store = serve(&dir).unwrap();
             assert_eq!(has(&store), Ok(true));
@@ -2339,11 +2399,12 @@ mod tests {
         // An operator whose own row is damaged does not log in, and its passphrase stays its
         // own: the damage stops no other operator, who has none.
         let damaged = principals.clone()
-            + &passphrase(&mine)
+            + &own(&mine)
             + "PRAGMA ignore_check_constraints = ON;"
             + &format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{A}';")
-            + "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
-               VALUES ('op_4123456789ABCDEFGHJKMNPQRS', 'operator', 1, randomblob(32), 0)";
+            + "INSERT INTO principals (principal_id, kind, epoch, token_hash,
+                     revoked, has_passphrase)
+               VALUES ('op_4123456789ABCDEFGHJKMNPQRS', 'operator', 1, randomblob(32), 0, 0)";
         let dir = ledger_at("phrase-kind", &damaged);
         let store = serve(&dir).unwrap();
         let other = "op_4123456789ABCDEFGHJKMNPQRS".parse().unwrap();
@@ -2351,6 +2412,26 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         let dir = ledger_at("phrase-none", &principals);
         assert_eq!(has(&serve(&dir).unwrap()), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Swarm whose authority nobody knows is marked, and the other one is served.
+    #[cfg(unix)]
+    #[test]
+    fn a_swarm_without_its_authority_is_marked() {
+        let dir = ledger_at("authority", &one_swarm());
+        assert!(serve(&dir).unwrap().damage.borrow().is_empty());
+        change(&dir, "DELETE FROM swarm_authority");
+        let s = serve(&dir).unwrap();
+        let found: Vec<_> = s.damage.borrow().iter().cloned().collect();
+        let swarm = S.parse().unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|d| d.whose == Whose::Swarm(swarm) && d.kind == "authority"),
+            "{found:?}"
+        );
+        drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2451,6 +2532,10 @@ mod tests {
         let policy = r#"{"format":1,"members":[{"member_id":"lead"}]}"#;
         format!(
             "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
+             INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+                 driver_epoch, worker_generation, placement_revision, registration_revision,
+                 registered_at, lineage_revision)
+               VALUES ('{S}', 'native', 'off', 0, 0, 0, 0, 0, 1, 0);
              INSERT INTO meta VALUES ('node_id', '{NODE}');
              REPLACE INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
              INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL);

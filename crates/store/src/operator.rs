@@ -78,6 +78,11 @@ pub(crate) fn forget_operator(
     )
     .map_err(|e| sql_err(&e))?;
     tx.execute(
+        "UPDATE principals NOT INDEXED SET has_passphrase = 0 WHERE principal_id = ?1",
+        [&principal],
+    )
+    .map_err(|e| sql_err(&e))?;
+    tx.execute(
         "DELETE FROM operator_grants NOT INDEXED WHERE principal_id = ?1",
         [&principal],
     )
@@ -224,6 +229,31 @@ impl SqliteStore {
     }
 }
 
+/// SQL for whether the principal `t` says of its passphrase what the table of them says.
+pub(crate) const PASSPHRASE_AS_SAID: &str = "t.has_passphrase IS EXISTS (
+    SELECT 1 FROM operator_passphrase AS o NOT INDEXED WHERE o.principal_id = t.principal_id)";
+
+/// Compares whether a passphrase of `operator` is `stored` with what its principal says: a lost
+/// row must not read as an operator that never had one.
+fn as_said(c: &Connection, operator: &OperatorId, stored: bool) -> Result<(), StoreError> {
+    let said: Option<bool> = c
+        .query_row(
+            &format!(
+                "SELECT {PASSPHRASE_AS_SAID} FROM principals AS t NOT INDEXED
+                 WHERE t.principal_id = ?1"
+            ),
+            [operator.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    // One that is not stored has none.
+    if !said.unwrap_or(!stored) {
+        return Err(corrupt());
+    }
+    if stored { Ok(()) } else { surely_none(c) }
+}
+
 /// Without a passphrase an operator needs no approval on a `native` Swarm and may set one, so
 /// "none" is answered only when no stored one could be this operator's.
 fn surely_none(c: &Connection) -> Result<(), StoreError> {
@@ -356,9 +386,7 @@ impl OperatorStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            if stored.is_none() {
-                surely_none(c)?;
-            }
+            as_said(c, operator, stored.is_some())?;
             Ok(stored.is_some())
         })
     }
@@ -375,9 +403,7 @@ impl OperatorStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            if row.is_none() {
-                surely_none(c)?;
-            }
+            as_said(c, operator, row.is_some())?;
             row.map(|(phc, recovery_phc, format, set, changed)| {
                 Ok(PassphraseRecord {
                     principal: *operator,
@@ -445,6 +471,17 @@ impl OperatorStore for SqliteStore {
                 if inserted != 1 {
                     return Err(StoreError::Conflict);
                 }
+                let first = tx
+                    .execute(
+                        "UPDATE principals SET has_passphrase = 1
+                         WHERE principal_id = ?1 AND has_passphrase = 0",
+                        [record.principal.to_string()],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                // The row of the earlier one is lost.
+                if first != 1 {
+                    return Err(corrupt());
+                }
                 audit(tx, record.set_at, &event)
             },
         )
@@ -477,6 +514,7 @@ impl OperatorStore for SqliteStore {
                 if changed != 1 {
                     return Err(StoreError::Conflict);
                 }
+                as_said(tx, operator, true)?;
                 if drop_grants {
                     tx.execute(
                         "DELETE FROM operator_grants WHERE principal_id = ?1 AND used = 0",
@@ -707,6 +745,12 @@ impl SqliteStore {
 
     /// Stores a passphrase record without checks (test-only).
     pub fn seed_passphrase(&mut self, r: &PassphraseRecord) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE principals SET has_passphrase = 1 WHERE principal_id = ?1",
+                [r.principal.to_string()],
+            )
+            .map_err(|e| sql_err(&e))?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO operator_passphrase

@@ -13,7 +13,7 @@ mod tests {
     use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
     use swarm_kernel_core::operator::OperatorStore;
     use swarm_kernel_core::traits::{
-        NoFaults, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
+        AuditEvent, NoFaults, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
     use swarm_kernel_store::SqliteStore;
 
@@ -388,6 +388,94 @@ mod tests {
             .unwrap();
         assert!(!s.has_passphrase(&op()).unwrap());
         assert!(operator::status(&s, &op(), WallMs(NOW)).is_err());
+    }
+
+    fn damage(home: &Home, sql: &str) {
+        let c = rusqlite::Connection::open(home.0.join(swarm_kernel_store::DB_FILE)).unwrap();
+        assert_eq!(c.execute(sql, []).unwrap(), 1, "{sql}");
+    }
+
+    fn start_notes(home: &Home) -> Vec<String> {
+        SqliteStore::open_to_serve(&home.0, Arc::new(NoFaults))
+            .unwrap()
+            .take_start_notes()
+    }
+
+    /// The row of a passphrase that is lost is not "no passphrase", and neither is a row that
+    /// its operator does not know of: whoever holds the token could act without an approval,
+    /// or set a passphrase of its own. The rotation is the way out, as for a forgotten one.
+    #[test]
+    fn a_lost_passphrase_is_not_none() {
+        for (n, sql) in [
+            "DELETE FROM operator_passphrase",
+            "UPDATE principals SET has_passphrase = 0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut s, home) = store(&format!("lost-{n}"));
+            set(&mut s);
+            assert_eq!(start_notes(&home), Vec::<String>::new());
+            // Beside a store that is open, and after a start.
+            damage(&home, sql);
+            for _ in 0..2 {
+                assert!(s.has_passphrase(&op()).is_err(), "{sql}");
+                assert!(operator::status(&s, &op(), WallMs(NOW)).is_err(), "{sql}");
+                let mut t = Script::new(&[PASS, PASS]);
+                assert!(operator::set(&mut s, &mut t, &random(), &op(), WallMs(NOW)).is_err());
+                assert_eq!(t.reads, 0, "{sql}");
+                let notes = start_notes(&home);
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].starts_with(OP) && notes[0].contains("principal rotate"));
+                s = SqliteStore::open_to_serve(&home.0, Arc::new(NoFaults)).unwrap();
+            }
+            let new = "a completely new passphrase";
+            let mut t = Script::new(&[PASS, new, new]);
+            let e = operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW));
+            assert_eq!(e.unwrap_err(), VERIFICATION_FAILED);
+            s.rotate_principal(&PrincipalRef::Operator(op()), [8; 32], WallMs(NOW))
+                .unwrap();
+            assert_eq!(s.has_passphrase(&op()), Ok(false));
+            set(&mut s);
+            assert_eq!(s.has_passphrase(&op()), Ok(true));
+            assert_eq!(start_notes(&home), Vec::<String>::new());
+        }
+    }
+
+    /// The store compares once more in the transaction that sets the passphrase.
+    #[test]
+    fn no_passphrase_is_set_over_a_lost_one() {
+        let (mut s, home) = store("over");
+        set(&mut s);
+        let old = s.passphrase(&op()).unwrap().unwrap();
+        damage(&home, "DELETE FROM operator_passphrase");
+        let event = AuditEvent {
+            kind: "operator.passphrase.set",
+            detail: String::new(),
+        };
+        assert!(s.set_passphrase(old, 1, event).is_err());
+        damage(&home, "UPDATE principals SET has_passphrase = 0");
+        assert_eq!(s.has_passphrase(&op()), Ok(false));
+    }
+
+    /// Without the row that counts wrong passphrases, none is checked at all.
+    #[test]
+    fn no_passphrase_counts_while_the_attempts_are_lost() {
+        let (mut s, home) = store("attempts");
+        set(&mut s);
+        damage(&home, "DELETE FROM operator_attempts");
+        let r = request(commit_params());
+        let mut t = Script::new(&[PASS]);
+        assert!(approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).is_err());
+        assert_eq!(t.reads, 0);
+        let notes = start_notes(&home);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("operator_attempts"), "{notes:?}");
+        damage(
+            &home,
+            "INSERT INTO operator_attempts (id, failures) VALUES (1, 0)",
+        );
+        approve(&mut s, &mut Script::new(&[PASS]), &r, NOW, &mut Vec::new()).unwrap();
     }
 
     /// `passphrase status` tells when the passphrase was set and last changed: a

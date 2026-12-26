@@ -3428,8 +3428,9 @@ impl PrincipalStore for SqliteStore {
             };
             let inserted = tx
                 .execute(
-                    "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
-                     VALUES (?1, ?2, ?3, 1, ?4, 0) ON CONFLICT DO NOTHING",
+                    "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash,
+                         revoked, has_passphrase)
+                     VALUES (?1, ?2, ?3, 1, ?4, 0, 0) ON CONFLICT DO NOTHING",
                     params![principal(&id), kind, parent, &token_hash[..]],
                 )
                 .map_err(|e| sql_err(&e))?;

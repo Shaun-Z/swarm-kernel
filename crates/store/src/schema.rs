@@ -70,7 +70,9 @@ CREATE TABLE principals (
     epoch INTEGER NOT NULL,
     token_hash BLOB,
     revoked INTEGER NOT NULL,
-    CHECK ((kind = 'operator') = (operator IS NULL))
+    has_passphrase INTEGER NOT NULL CHECK (has_passphrase IN (0, 1)),
+    CHECK ((kind = 'operator') = (operator IS NULL)),
+    CHECK (has_passphrase = 0 OR kind = 'operator')
 ) STRICT;
 CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
     WHERE token_hash IS NOT NULL;
