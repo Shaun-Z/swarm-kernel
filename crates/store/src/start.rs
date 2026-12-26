@@ -101,7 +101,6 @@ const TABLES: &[Table] = &[
     of_swarm("messages", "message", SWARM),
     of("meta", "meta", Other::Refuse),
     of("operations", "operation", Other::Row),
-    of("operator_attempts", "attempt counter", Other::Refuse),
     // An approval counts only for the kernel that it was given to, and every start deletes the
     // earlier ones. So a damaged one stops no Swarm, whatever Swarm it names.
     of("operator_grants", "approval", Other::Row),
@@ -1937,19 +1936,6 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        let mut counted = false;
-        self.each("SELECT 1 FROM operator_attempts NOT INDEXED", |_| {
-            counted = true;
-            Ok(())
-        })?;
-        if !counted {
-            notes.push(
-                "the row of the table operator_attempts is lost, so nobody knows how many wrong \
-                 passphrases there were; every command that asks for one is refused until the \
-                 row is put back"
-                    .to_owned(),
-            );
-        }
         match crate::operator::nobodys_passphrase(&self.conn) {
             Ok((_, true)) => Err(OpenError::NobodysPassphrase),
             Ok((true, false)) => {
@@ -2459,8 +2445,9 @@ mod tests {
         const A: &str = "op_2123456789ABCDEFGHJKMNPQRS";
         const B: &str = "op_3123456789ABCDEFGHJKMNPQRS";
         const DRIVER: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
-        let passphrase =
-            |of: &str| format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1);");
+        let passphrase = |of: &str| {
+            format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1, 0, 0, NULL);")
+        };
         let own = |of: &str| {
             passphrase(of)
                 + &format!("UPDATE principals SET has_passphrase = 1 WHERE principal_id = {of};")

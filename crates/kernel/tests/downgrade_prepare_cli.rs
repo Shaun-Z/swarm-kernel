@@ -299,7 +299,7 @@ mod tests {
                 &mut t,
                 &request,
                 &self.file("receipt.json"),
-                WallMs(NOW),
+                &|| WallMs(NOW),
                 &mut |path, body| home::write_receipt_file(path, body).map(drop),
             );
             (done, t.1)
@@ -846,7 +846,14 @@ mod tests {
                 home.path.display()
             );
             assert!(lines[1].contains(&hint), "{}", lines[1]);
-            assert_eq!(home.store().attempts().unwrap().failures, 0);
+            assert_eq!(
+                home.store()
+                    .attempts(&OP.parse().unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .failures,
+                0
+            );
             // The old file is not replaced; the same operation ID may be used again.
             assert!(!home.prepare("op-d", "old.json").ok);
             assert!(home.prepare("op-d", "new.json").ok);

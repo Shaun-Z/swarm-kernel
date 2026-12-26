@@ -751,7 +751,7 @@ mod tests {
         for (sql, starts) in [
             ("UPDATE deliveries SET stranded = 7", true),
             ("UPDATE deliveries SET state = 'x'", true),
-            ("UPDATE operator_attempts SET id = 2", false),
+            ("INSERT INTO meta VALUES ('m', 'x')", false),
             (
                 "PRAGMA writable_schema = ON;
                  UPDATE sqlite_schema SET rootpage =
@@ -772,7 +772,6 @@ mod tests {
             let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
             db.execute_batch(&format!(
                 "PRAGMA ignore_check_constraints = ON;
-                 INSERT OR IGNORE INTO operator_attempts VALUES (1, 0, NULL);
                  {sql};"
             ))
             .unwrap();
@@ -1960,7 +1959,7 @@ mod tests {
                 &mut Human(String::new()),
                 &request,
                 Path::new(&receipt),
-                os::now(),
+                &os::now,
                 &mut |path, body| swarm_kernel::home::write_receipt_file(path, body).map(drop),
             )
             .unwrap();

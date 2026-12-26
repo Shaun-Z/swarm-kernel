@@ -1,0 +1,695 @@
+//! Wrong passphrases at the same time count as if they came in a row, and none is free
+//! (SPEC §12.4 "Backoff").
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use swarm_kernel::operator::{self, Kernel, Secret as Which, VERIFICATION_FAILED};
+    use swarm_kernel::os::OsRandom;
+    use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
+    use swarm_kernel_core::operator::{
+        Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Verified,
+    };
+    use swarm_kernel_core::traits::{
+        AuditEvent, NoFaults, PrincipalRef, PrincipalStore, StoreError, WallMs,
+    };
+    use swarm_kernel_store::{SqliteStore, points};
+    use swarm_kernel_testkit::fakes::Failpoints;
+    use swarm_kernel_testkit::store::MemoryStore;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const PASS: &str = "correct horse battery staple";
+    const WRONG: &str = "not the passphrase";
+    const CHANGED: &str = "conflict: the passphrase was changed meanwhile; nothing was done";
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn op() -> OperatorId {
+        OP.parse().unwrap()
+    }
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Home {
+        fn empty(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("sk-pc-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self) -> SqliteStore {
+            SqliteStore::open(&self.0, Arc::new(NoFaults)).unwrap()
+        }
+
+        /// An operator with the passphrase [`PASS`], and its recovery code.
+        fn with_passphrase(tag: &str) -> (Self, String) {
+            let home = Self::empty(tag);
+            let mut s = home.store();
+            let who = PrincipalRef::Operator(op());
+            s.create_principal(who, None, [7; 32], WallMs(NOW)).unwrap();
+            let mut t = Human::new(PASS);
+            operator::set(&mut s, &mut t, &OsRandom, &op(), WallMs(NOW)).unwrap();
+            let code = |l: &&str| l.trim().len() == 39 && l.trim().matches('-').count() == 7;
+            let code = t.saw.lines().find(code).unwrap().trim().to_owned();
+            (home, code)
+        }
+
+        fn failures_in_the_audit(&self) -> usize {
+            self.audited("operator.passphrase.failed")
+        }
+
+        fn audited(&self, kind: &str) -> usize {
+            let db = rusqlite::Connection::open(self.0.join("ledger.sqlite3")).unwrap();
+            let sql = "SELECT count(*) FROM audit WHERE kind = ?1";
+            let n: i64 = db.query_row(sql, [kind], |r| r.get(0)).unwrap();
+            usize::try_from(n).unwrap()
+        }
+    }
+
+    /// Types `typed` at every prompt, the first time after `meanwhile` has run.
+    struct Human<'a> {
+        saw: String,
+        typed: String,
+        meanwhile: Option<Box<dyn FnOnce() + 'a>>,
+    }
+
+    impl<'a> Human<'a> {
+        fn new(typed: &str) -> Self {
+            Self {
+                saw: String::new(),
+                typed: typed.to_owned(),
+                meanwhile: None,
+            }
+        }
+
+        fn after(typed: &str, meanwhile: impl FnOnce() + 'a) -> Self {
+            Self {
+                meanwhile: Some(Box::new(meanwhile)),
+                ..Self::new(typed)
+            }
+        }
+    }
+
+    impl Terminal for Human<'_> {
+        fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+            self.saw.push_str(text);
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            if let Some(f) = self.meanwhile.take() {
+                f();
+            }
+            let mut typed = self.typed.bytes().chain(*b"\n");
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    /// Types one line after the other.
+    struct Keys<'a> {
+        lines: Vec<String>,
+        read: usize,
+        before_the_second: Option<Box<dyn FnOnce() + 'a>>,
+    }
+
+    impl Keys<'_> {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                lines: lines.iter().map(|l| (*l).to_owned()).collect(),
+                read: 0,
+                before_the_second: None,
+            }
+        }
+    }
+
+    impl Terminal for Keys<'_> {
+        fn show(&mut self, _text: &str) -> Result<(), TerminalError> {
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            if self.read == 1
+                && let Some(f) = self.before_the_second.take()
+            {
+                f();
+            }
+            let mut typed = self.lines[self.read].bytes().chain(*b"\n");
+            self.read = self.read.saturating_add(1);
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    /// `n` prompts that are all open before the first of them gets its wrong guess. The
+    /// answers, in the order of the guesses.
+    fn at_once(home: &Home, n: usize, which: Which) -> Vec<Result<(), String>> {
+        fn open(home: &Home, n: usize, which: Which, out: &std::cell::RefCell<Vec<Answer>>) {
+            if n == 0 {
+                return;
+            }
+            let mut t = Human::after(WRONG, || open(home, n.saturating_sub(1), which, out));
+            let mut s = home.store();
+            let got = operator::verify(&mut s, &mut t, &op(), which, "test", &|| WallMs(NOW));
+            drop(t);
+            out.borrow_mut().push(got);
+        }
+        type Answer = Result<(), String>;
+        let out = std::cell::RefCell::new(Vec::new());
+        open(home, n, which, &out);
+        out.into_inner()
+    }
+
+    #[test]
+    fn guesses_at_the_same_time_count_as_if_in_a_row() {
+        for which in [Which::Passphrase, Which::Recovery] {
+            let (row, _) = Home::with_passphrase("row");
+            let (same, _) = Home::with_passphrase("same");
+            let mut want = Vec::new();
+            for _ in 0..7 {
+                let mut t = Human::new(WRONG);
+                let clock = || WallMs(NOW);
+                let mut s = row.store();
+                want.push(operator::verify(
+                    &mut s,
+                    &mut t,
+                    &op(),
+                    which,
+                    "test",
+                    &clock,
+                ));
+            }
+            assert_eq!(at_once(&same, 7, which), want);
+            let refused = want
+                .iter()
+                .filter(|r| r.as_ref().unwrap_err() != VERIFICATION_FAILED);
+            assert_eq!(refused.count(), 3);
+            let count = same.store().attempts(&op()).unwrap().unwrap();
+            assert_eq!(count, row.store().attempts(&op()).unwrap().unwrap());
+            assert_eq!(
+                (count.failures, count.next_attempt_at()),
+                (4, Some(WallMs(NOW + 2_000)))
+            );
+            assert_eq!(same.failures_in_the_audit(), 4);
+            assert_eq!(same.audited("operator.passphrase.attempt"), 4);
+        }
+    }
+
+    fn approve(s: &mut SqliteStore, t: &mut Human<'_>) -> Result<(), String> {
+        let file = json!({"format": 1, "operator": OP, "kind": "read",
+            "method": "paseo.shadow.report",
+            "params": {"swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"}});
+        let request = operator::parse_request(file.to_string().as_bytes()).unwrap();
+        let shown = operator::Approval {
+            text: String::new(),
+            facts_digest: None,
+        };
+        let kernel = Kernel {
+            node: NodeId::from_u128(5),
+            instance: KernelInstanceId::from_u128(6),
+        };
+        let now = || WallMs(NOW);
+        let mut write = |_: &Path, _: &str| -> Result<(), String> { Ok(()) };
+        let to = Path::new("receipt");
+        let write = &mut write;
+        operator::approve(
+            s, t, &OsRandom, &request, &shown, to, 1_000, kernel, &now, write,
+        )
+        .map(drop)
+    }
+
+    /// The passphrase is replaced at the moment of the booking. Only a comparison that comes
+    /// after the booking sees the new one.
+    #[test]
+    fn the_secret_is_compared_after_the_booking() {
+        const NEW: &str = "the passphrase from then on";
+        let (home, _) = Home::with_passphrase("order");
+        let faults = Arc::new(Failpoints::new());
+        let mut s = SqliteStore::open(&home.0, faults.clone()).unwrap();
+        let mut others = home.store();
+        faults.hook(points::PASSPHRASE, move || {
+            let (mut t, now) = (Keys::new(&[PASS, NEW, NEW]), || WallMs(NOW));
+            operator::change(&mut others, &mut t, &OsRandom, &op(), false, &now).unwrap();
+        });
+        let mut t = Human::new(NEW);
+        let now = || WallMs(NOW);
+        operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now).unwrap();
+    }
+
+    /// The wait begins when the guess is counted, however long the prompt was open.
+    #[test]
+    fn a_late_guess_starts_its_wait_when_it_is_counted() {
+        let (home, _) = Home::with_passphrase("late");
+        assert_eq!(at_once(&home, 3, Which::Passphrase).len(), 3);
+        let clock = Cell::new(NOW);
+        let now = || WallMs(clock.get());
+        let mut t = Human::after(WRONG, || clock.set(NOW + 20_000));
+        let mut s = home.store();
+        operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now).unwrap_err();
+        let count = s.attempts(&op()).unwrap().unwrap();
+        assert_eq!(count.next_attempt_at(), Some(WallMs(NOW + 22_000)));
+    }
+
+    /// Four wrong guesses while the right secret is typed: it is refused, with the words
+    /// that a wrong one gets, and nothing is done.
+    #[test]
+    fn the_right_secret_is_not_compared_during_the_wait() {
+        type Run = fn(&mut SqliteStore, &mut Human<'_>) -> Result<(), String>;
+        let change: Run =
+            |s, t| operator::change(s, t, &OsRandom, &op(), false, &|| WallMs(NOW)).map(drop);
+        let recover: Run =
+            |s, t| operator::recover(s, t, &OsRandom, &op(), &|| WallMs(NOW)).map(drop);
+        for (name, run, recovery) in [
+            ("approve", approve as Run, false),
+            ("change", change, false),
+            ("recover", recover, true),
+        ] {
+            let mut said = Vec::new();
+            for right in [true, false] {
+                let (home, code) = Home::with_passphrase(name);
+                let typed = match (right, recovery) {
+                    (true, true) => code.as_str(),
+                    (true, false) => PASS,
+                    (false, _) => WRONG,
+                };
+                let before = home.store().passphrase(&op()).unwrap().unwrap();
+                let mut t = Human::after(typed, || {
+                    assert_eq!(at_once(&home, 4, Which::Passphrase).len(), 4);
+                });
+                said.push(run(&mut home.store(), &mut t).unwrap_err());
+                drop(t);
+                let s = home.store();
+                assert_eq!(
+                    s.attempts(&op()).unwrap().unwrap().failures,
+                    4,
+                    "{name} {right}"
+                );
+                assert_eq!(home.failures_in_the_audit(), 4, "{name} {right}");
+                let now = s.passphrase(&op()).unwrap().unwrap();
+                assert_eq!(
+                    (&now.phc, &now.recovery_phc),
+                    (&before.phc, &before.recovery_phc)
+                );
+            }
+            assert_eq!(said, ["backoff: try again in 2 s"; 2], "{name}");
+        }
+    }
+
+    /// The operators, each with a passphrase, for a store that has none yet.
+    fn two(s: &mut (impl OperatorStore + PrincipalStore)) {
+        for id in [op(), other()] {
+            let who = PrincipalRef::Operator(id);
+            s.create_principal(who, None, [id.to_string().as_bytes()[3]; 32], WallMs(NOW))
+                .unwrap();
+            let r = PassphraseRecord {
+                principal: id,
+                phc: "p".to_owned(),
+                recovery_phc: "r".to_owned(),
+                format: 1,
+                set_at: WallMs(NOW),
+                changed_at: WallMs(NOW),
+            };
+            s.set_passphrase(r, 1, event()).unwrap();
+        }
+    }
+
+    fn other() -> OperatorId {
+        "op_1123456789ABCDEFGHJKMNPQRS".parse().unwrap()
+    }
+
+    fn event() -> AuditEvent {
+        AuditEvent {
+            kind: "test",
+            detail: String::new(),
+        }
+    }
+
+    fn by(operator: OperatorId, secret: Which, hash: &str) -> Verified {
+        Verified {
+            operator,
+            secret,
+            hash: hash.to_owned(),
+        }
+    }
+
+    /// A wrong guess that was booked after the right one stays, whichever ends first, and
+    /// each operator has a count of its own.
+    fn later_ones_stay(s: &mut (impl OperatorStore + PrincipalStore)) {
+        two(s);
+        let mut book =
+            |id: OperatorId, at: u64| match s.book_attempt(&id, "test", &|| WallMs(at)).unwrap() {
+                Booking::Booked(b) => b.booked,
+                more => panic!("{more:?}"),
+            };
+        let of = |failures, last| Attempts {
+            failures,
+            booked: 3,
+            last: Some(WallMs(last)),
+        };
+        for n in 1..=3 {
+            assert_eq!((book(op(), n), book(other(), n.saturating_add(10))), (n, n));
+        }
+        let right = |s: &mut dyn OperatorStore, n| {
+            s.rely_on_secret(n, by(op(), Which::Passphrase, "p"))
+                .unwrap();
+            s.attempts(&op()).unwrap().unwrap()
+        };
+        assert_eq!(right(s, 2), of(1, 3));
+        assert_eq!(right(s, 1), of(1, 3));
+        // It is no longer the hash, so it is not right, and it takes nothing back.
+        let old = s.rely_on_secret(3, by(op(), Which::Passphrase, "q"));
+        assert_eq!(old, Err(StoreError::SecretChanged));
+        assert_eq!(s.attempts(&op()), Ok(Some(of(1, 3))));
+        assert_eq!(right(s, 3), of(0, 3));
+        assert_eq!(s.attempts(&other()), Ok(Some(of(3, 13))));
+    }
+
+    #[test]
+    fn a_right_one_takes_back_nothing_that_came_after_it() {
+        let home = Home::empty("later");
+        later_ones_stay(&mut home.store());
+        later_ones_stay(&mut MemoryStore::default());
+    }
+
+    /// What a typed secret approves is not done once the operator has another one. The other
+    /// secret may have changed.
+    fn an_old_secret_approves_nothing(s: &mut (impl OperatorStore + PrincipalStore)) {
+        two(s);
+        let new = |s: &mut dyn OperatorStore, phc: &str, recovery: Option<&str>| {
+            let recovery = recovery.map(str::to_owned);
+            s.replace_passphrase(&op(), phc.to_owned(), recovery, 1, event(), WallMs(NOW))
+        };
+        let grant = |n: u8| Grant {
+            grant_id: GrantId::from_bytes([n; 32]),
+            principal: op(),
+            node: NodeId::from_u128(5),
+            instance: KernelInstanceId::from_u128(6),
+            kind: GrantKind::Operation,
+            method: "policy.commit".to_owned(),
+            swarm: None,
+            operation_id: Some("op-1".parse().unwrap()),
+            request_digest: Some([1; 32]),
+            facts_digest: Some([2; 32]),
+            issued_at: WallMs(NOW),
+            expires_at: WallMs(NOW + 1_000),
+            consumed_at: None,
+        };
+        let passphrase = || by(op(), Which::Passphrase, "p");
+        // The next act of the same store, and only that one.
+        s.rely_on_secret(0, passphrase()).unwrap();
+        s.issue_grant(grant(1), 1, event()).unwrap();
+        let foreign = Grant {
+            principal: other(),
+            ..grant(3)
+        };
+        s.issue_grant(foreign, 1, event()).unwrap();
+        let grants = |s: &dyn OperatorStore, of| s.operation_grants(&of, &[1; 32]).unwrap().len();
+        s.rely_on_secret(0, passphrase()).unwrap();
+        new(s, "p2", None).unwrap();
+        // What the old one approved is gone, and nobody else's.
+        assert_eq!((grants(s, op()), grants(s, other())), (0, 1));
+        assert_eq!(
+            s.rely_on_secret(0, passphrase()),
+            Err(StoreError::SecretChanged)
+        );
+        // The recovery code is still the same.
+        s.rely_on_secret(0, by(op(), Which::Recovery, "r")).unwrap();
+        new(s, "p3", Some("r2")).unwrap();
+        // Nobody acts with the secret of another operator.
+        s.rely_on_secret(0, by(other(), Which::Passphrase, "p"))
+            .unwrap();
+        let foreign = s.issue_grant(grant(2), 1, event());
+        assert_eq!(foreign, Err(StoreError::SecretChanged));
+    }
+
+    #[test]
+    fn an_approval_is_for_the_next_act_of_its_operator() {
+        let home = Home::empty("act");
+        an_old_secret_approves_nothing(&mut home.store());
+        an_old_secret_approves_nothing(&mut MemoryStore::default());
+    }
+
+    /// Somebody typed the old passphrase, or the old recovery code, and waits at the next
+    /// prompt while the human replaces it. What is typed then changes nothing.
+    #[test]
+    fn a_waiting_command_does_not_undo_the_new_passphrase() {
+        const NEW: &str = "the new passphrase of the human";
+        const THIEF: &str = "the passphrase of the thief";
+        let now = || WallMs(NOW);
+        for thief_recovers in [false, true] {
+            for human_recovers in [false, true] {
+                let (home, code) = Home::with_passphrase("waits");
+                let human = || {
+                    let mut s = home.store();
+                    if human_recovers {
+                        let mut t = Keys::new(&[&code, NEW, NEW]);
+                        operator::recover(&mut s, &mut t, &OsRandom, &op(), &now).unwrap();
+                    } else {
+                        let mut t = Keys::new(&[PASS, NEW, NEW]);
+                        operator::change(&mut s, &mut t, &OsRandom, &op(), true, &now).unwrap();
+                    }
+                };
+                let secret = if thief_recovers { &code } else { PASS };
+                let mut t = Keys::new(&[secret, THIEF, THIEF]);
+                t.before_the_second = Some(Box::new(human));
+                let mut s = home.store();
+                let done = if thief_recovers {
+                    operator::recover(&mut s, &mut t, &OsRandom, &op(), &now)
+                } else {
+                    operator::change(&mut s, &mut t, &OsRandom, &op(), false, &now)
+                };
+                let e = done.unwrap_err();
+                assert_eq!(e, CHANGED);
+                drop(t);
+                let check = |typed| {
+                    let mut t = Human::new(typed);
+                    let which = Which::Passphrase;
+                    operator::verify(&mut home.store(), &mut t, &op(), which, "test", &now)
+                };
+                assert!(check(THIEF).is_err());
+                assert_eq!(check(NEW), Ok(()));
+            }
+        }
+    }
+
+    /// The same for an approval: the passphrase changes between the right answer and the
+    /// grant.
+    #[test]
+    fn no_grant_for_a_passphrase_that_was_changed_meanwhile() {
+        let (home, _) = Home::with_passphrase("grant");
+        let faults = Arc::new(Failpoints::new());
+        let mut s = SqliteStore::open(&home.0, faults.clone()).unwrap();
+        let mut others = home.store();
+        faults.hook(points::GRANT, move || {
+            let phc = "another".to_owned();
+            others
+                .replace_passphrase(&op(), phc, None, 1, event(), WallMs(NOW))
+                .unwrap();
+        });
+        let e = approve(&mut s, &mut Human::new(PASS)).unwrap_err();
+        assert_eq!(e, CHANGED);
+        assert!(s.all_grants().unwrap().is_empty());
+    }
+
+    /// Only a new passphrase ends what the old one approved, not an attempt at it.
+    #[test]
+    fn a_change_that_does_not_happen_leaves_the_grants() {
+        const NEW: &str = "the new passphrase of the human";
+        for recovers in [false, true] {
+            let (home, code) = Home::with_passphrase("leaves");
+            approve(&mut home.store(), &mut Human::new(PASS)).unwrap();
+            let old = if recovers { &code } else { PASS };
+            for (typed, left) in [
+                ([WRONG, NEW, NEW], 1),
+                ([old, "short", "short"], 1),
+                ([old, NEW, WRONG], 1),
+                ([old, NEW, NEW], 0),
+            ] {
+                let (mut s, mut t) = (home.store(), Keys::new(&typed));
+                let now = || WallMs(NOW);
+                let done = if recovers {
+                    operator::recover(&mut s, &mut t, &OsRandom, &op(), &now)
+                } else {
+                    operator::change(&mut s, &mut t, &OsRandom, &op(), false, &now)
+                };
+                assert_eq!(done.is_ok(), left == 0, "{typed:?}");
+                assert_eq!(s.all_grants().unwrap().len(), left, "{typed:?}");
+            }
+        }
+    }
+
+    /// The right passphrase counts when it is typed, also when nothing comes of the command.
+    #[test]
+    fn the_right_one_sets_the_count_back_at_once() {
+        let (home, _) = Home::with_passphrase("once");
+        assert_eq!(at_once(&home, 3, Which::Passphrase).len(), 3);
+        let mut t = Human::new(PASS);
+        let mut s = home.store();
+        operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &|| {
+            WallMs(NOW)
+        })
+        .unwrap();
+        assert_eq!(s.attempts(&op()).unwrap().unwrap().failures, 0);
+        assert_eq!(home.failures_in_the_audit(), 3);
+    }
+
+    /// The program itself, each at a terminal of its own that `script` makes.
+    #[cfg(target_os = "linux")]
+    mod program {
+        use std::io::{Read, Write};
+        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+        use std::time::{Duration, Instant};
+
+        use super::*;
+
+        const LONG: Duration = Duration::from_secs(60);
+
+        struct Prompt {
+            script: Child,
+            keys: Option<ChildStdin>,
+            output: Receiver<Vec<u8>>,
+            saw: String,
+        }
+
+        impl Prompt {
+            /// `operator passphrase change` that waits for the current passphrase. It writes
+            /// its process ID to `pid`.
+            fn open(home: &Home, pid: &Path) -> Self {
+                let program = env!("CARGO_BIN_EXE_swarm-kernel");
+                let command = format!(
+                    "echo $$ > '{}'; exec '{program}' --home '{}' operator passphrase change --id {OP}",
+                    pid.display(),
+                    home.0.display()
+                );
+                let mut script = Command::new("script")
+                    .args(["-q", "-e", "-c", &command, "/dev/null"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("`script` of util-linux");
+                let keys = script.stdin.take();
+                let mut out = script.stdout.take().unwrap();
+                let (send, output) = channel();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = out.read(&mut buf) {
+                        if send.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                });
+                let mut p = Self {
+                    script,
+                    keys,
+                    output,
+                    saw: String::new(),
+                };
+                p.until("Passphrase: ");
+                p
+            }
+
+            fn until(&mut self, what: &str) {
+                let end = Instant::now().checked_add(LONG).unwrap();
+                while !self.saw.contains(what) {
+                    let left = end.saturating_duration_since(Instant::now());
+                    let more = self.output.recv_timeout(left);
+                    let more = more.unwrap_or_else(|e| panic!("{e}: {}", self.saw));
+                    self.saw.push_str(&String::from_utf8_lossy(&more));
+                }
+            }
+
+            fn types(&mut self, text: &str) {
+                let keys = self.keys.as_mut().unwrap();
+                writeln!(keys, "{text}").unwrap();
+                keys.flush().unwrap();
+            }
+
+            /// What it said until its end, after the prompt.
+            fn end(mut self) -> String {
+                loop {
+                    match self.output.recv_timeout(LONG) {
+                        Ok(more) => self.saw.push_str(&String::from_utf8_lossy(&more)),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(e) => panic!("{e}: {}", self.saw),
+                    }
+                }
+                self.keys = None;
+                self.script.wait().unwrap();
+                self.saw
+                    .split_off(self.saw.find(": ").unwrap().saturating_add(2))
+            }
+        }
+
+        impl Drop for Prompt {
+            fn drop(&mut self) {
+                let _ = self.script.kill();
+                let _ = self.script.wait();
+            }
+        }
+
+        #[test]
+        fn twelve_prompts_give_four_guesses() {
+            let (home, _) = Home::with_passphrase("twelve");
+            let pid = home.0.join("pid");
+            let mut open: Vec<Prompt> = (0..12).map(|_| Prompt::open(&home, &pid)).collect();
+            for p in &mut open {
+                p.types(WRONG);
+            }
+            let said: Vec<String> = open.into_iter().map(Prompt::end).collect();
+            let of = |what: &str| said.iter().filter(|s| s.contains(what)).count();
+            let (wrong, wait) = (of(VERIFICATION_FAILED), of("backoff: try again in "));
+            assert_eq!(wrong + wait, 12, "{said:#?}");
+            // A slow host can come past the first wait of 2 s, then one more is compared.
+            let count = home.store().attempts(&op()).unwrap().unwrap();
+            assert_eq!(usize::try_from(count.failures).unwrap(), wrong, "{said:#?}");
+            assert!((4..=6).contains(&wrong), "{said:#?}");
+            assert!(count.next_attempt_at().is_some());
+            assert_eq!(home.failures_in_the_audit(), wrong);
+        }
+
+        /// It is killed as soon as the ledger shows its attempt, before it says anything.
+        #[test]
+        fn a_killed_guess_has_counted() {
+            let (home, _) = Home::with_passphrase("killed");
+            let pid = home.0.join("pid");
+            let store = home.store();
+            for n in 1..=4u32 {
+                let mut p = Prompt::open(&home, &pid);
+                p.types(PASS);
+                let end = Instant::now().checked_add(LONG).unwrap();
+                while store.attempts(&op()).unwrap().unwrap().failures < n {
+                    assert!(Instant::now() < end, "{}", p.saw);
+                }
+                let id = std::fs::read_to_string(&pid).unwrap();
+                let killed = Command::new("kill").args(["-9", id.trim()]).status();
+                assert!(killed.unwrap().success());
+                assert!(!p.end().contains("New passphrase"));
+                assert_eq!(store.attempts(&op()).unwrap().unwrap().failures, n);
+            }
+            assert_eq!(home.failures_in_the_audit(), 0);
+            assert_eq!(home.audited("operator.passphrase.attempt"), 4);
+            let e = operator::verify(
+                &mut home.store(),
+                &mut Human::new(PASS),
+                &op(),
+                Which::Passphrase,
+                "test",
+                &swarm_kernel::os::now,
+            );
+            assert!(e.unwrap_err().starts_with("backoff"));
+        }
+    }
+}

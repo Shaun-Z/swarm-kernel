@@ -512,7 +512,7 @@ mod tests {
         }
         for of in phrases {
             home.sql(&format!(
-                "INSERT INTO operator_passphrase VALUES ('{of}', 'p', 'r', 1, 1, 1)"
+                "INSERT INTO operator_passphrase VALUES ('{of}', 'p', 'r', 1, 1, 1, 0, 0, NULL)"
             ));
         }
         home.sql(
@@ -759,7 +759,6 @@ mod tests {
         for sql in [
             "INSERT INTO meta VALUES ('m', 'x')",
             "UPDATE swarm_authority SET swarm_id = 'x'",
-            "INSERT OR REPLACE INTO operator_attempts VALUES (2, 1, 1)",
         ] {
             let home = operators(&[], &["x y"]);
             home.sql(sql);

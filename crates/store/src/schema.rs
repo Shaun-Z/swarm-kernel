@@ -96,16 +96,13 @@ CREATE TABLE operator_passphrase (
     recovery_phc TEXT NOT NULL,
     format INTEGER NOT NULL,
     set_at INTEGER NOT NULL,
-    changed_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE operator_attempts (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    changed_at INTEGER NOT NULL,
     failures INTEGER NOT NULL,
-    next_attempt_at INTEGER,
-    CHECK ((failures > 3) = (next_attempt_at IS NOT NULL))
+    booked INTEGER NOT NULL,
+    last_attempt_at INTEGER,
+    CHECK (failures BETWEEN 0 AND booked),
+    CHECK ((booked = 0) = (last_attempt_at IS NULL))
 ) STRICT;
-INSERT INTO operator_attempts (id, failures) VALUES (1, 0);
 
 CREATE TABLE operator_grants (
     grant_id BLOB PRIMARY KEY,

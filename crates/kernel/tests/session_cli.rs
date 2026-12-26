@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel::summary;
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
     use swarm_kernel_core::credential::{Ended, Leaked};
+    use swarm_kernel_core::ids::OperatorId;
     use swarm_kernel_core::operator::OperatorStore as _;
     use swarm_kernel_core::traits::{ControlStore as _, PrincipalRef, PrincipalStore as _, WallMs};
     use swarm_kernel_server::caller::ConnectionId;
@@ -203,7 +204,37 @@ mod tests {
         // The passphrase is wrong, which counts.
         let (done, _) = accept(&mut h, OP, &Which::All, "not the passphrase", || {});
         assert!(done.is_err());
-        assert_eq!(h.service.store().attempts().unwrap().failures, 1);
+        assert_eq!(
+            h.service
+                .store()
+                .attempts(&OP.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .failures,
+            1
+        );
+        assert_eq!(suspended(&h), both);
+        // Others guess while the human types the right one: it is not compared.
+        let op: OperatorId = OP.parse().unwrap();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let guesses = || {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let mut other = SqliteStore::open(&dir, none).unwrap();
+            for _ in 0..3 {
+                other.book_attempt(&op, "test", &|| WallMs(NOW)).unwrap();
+            }
+        };
+        let (done, _) = accept(&mut h, OP, &Which::All, PASSPHRASE, guesses);
+        assert!(done.unwrap_err().starts_with("backoff: "));
+        assert_eq!(
+            h.service
+                .store()
+                .attempts(&OP.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .failures,
+            4
+        );
         assert_eq!(suspended(&h), both);
         // Suspended again while the human compares: the number differs.
         let dir = h.service.store().dir().unwrap().to_owned();

@@ -67,6 +67,43 @@ mod tests {
         }
     }
 
+    /// Types the right passphrase after four others have guessed at the same time.
+    struct Overtaken {
+        dir: std::path::PathBuf,
+    }
+
+    impl Terminal for Overtaken {
+        fn show(&mut self, _text: &str) -> Result<(), TerminalError> {
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let mut store = SqliteStore::open(&self.dir, none).unwrap();
+            for _ in 0..4 {
+                store
+                    .book_attempt(&next(), "test", &|| WallMs(NOW))
+                    .unwrap();
+            }
+            let mut typed = PASS.bytes().chain(*b"\n");
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    /// Another command replaces the passphrase of `op`.
+    fn new_hash(dir: &std::path::Path, op: OperatorId) {
+        let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        let mut store = SqliteStore::open(dir, none).unwrap();
+        let event = swarm_kernel_core::traits::AuditEvent {
+            kind: "operator.passphrase.changed",
+            detail: "test".to_owned(),
+        };
+        let phc = "another".to_owned();
+        store
+            .replace_passphrase(&op, phc, None, 1, event, WallMs(NOW))
+            .unwrap();
+    }
+
     struct Seq(std::sync::atomic::AtomicU8);
 
     impl RandomSource for Seq {
@@ -114,7 +151,7 @@ mod tests {
     }
 
     fn run(h: &mut Harness<SqliteStore>, t: &mut Script, at: u64) -> Result<Value, String> {
-        adopt::adopt(&mut h.service, t, next(), &swarm(), WallMs(at))
+        adopt::adopt(&mut h.service, t, next(), &swarm(), &|| WallMs(at))
             .map(|record| serde_json::to_value(record).unwrap())
     }
 
@@ -129,7 +166,12 @@ mod tests {
     }
 
     fn failures(h: &Harness<SqliteStore>) -> u32 {
-        h.service.store().attempts().unwrap().failures
+        h.service
+            .store()
+            .attempts(&next())
+            .unwrap()
+            .unwrap()
+            .failures
     }
 
     /// The human sees what is compared and who had the Swarm, types the passphrase, and
@@ -187,6 +229,32 @@ mod tests {
         assert_eq!((t.reads, has_swarm(&h)), (0, false));
         run(&mut h, &mut t, NOW.saturating_add(3_600_000)).unwrap();
         assert!(has_swarm(&h));
+    }
+
+    #[test]
+    fn the_right_passphrase_adopts_nothing_during_the_wait() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let mut t = Overtaken { dir };
+        let got = adopt::adopt(&mut h.service, &mut t, next(), &swarm(), &|| WallMs(NOW));
+        assert_eq!(got.unwrap_err(), "backoff: try again in 2 s");
+        assert_eq!((failures(&h), has_swarm(&h)), (4, false));
+    }
+
+    /// The adopter gets a new passphrase after the old one was typed: that one gives nothing.
+    #[test]
+    fn a_passphrase_that_was_changed_meanwhile_adopts_nothing() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        h.faults.hook(swarm_kernel_store::points::SWITCH, move || {
+            new_hash(&dir, next())
+        });
+        let mut t = Script::new(&[PASS]);
+        let got = adopt::adopt(&mut h.service, &mut t, next(), &swarm(), &|| WallMs(NOW));
+        assert!(got.unwrap_err().contains("changed meanwhile"));
+        assert!(!has_swarm(&h));
     }
 
     /// A refusal comes before the summary and the passphrase; a cancelled prompt and an

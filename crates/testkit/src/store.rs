@@ -42,7 +42,8 @@ use swarm_kernel_core::lineage::{
     LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow, TerminationReason,
 };
 use swarm_kernel_core::operator::{
-    Acceptance, Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, SeenSession,
+    Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+    Secret, SeenSession, Verified,
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
@@ -172,7 +173,8 @@ pub struct Tables {
     transitions: Vec<(SwarmId, TransitionRecord)>,
     /// Operator passphrases, the attempt counter and grants (SPEC §12.4).
     passphrases: BTreeMap<OperatorId, PassphraseRecord>,
-    attempts: Attempts,
+    /// Of the operators in `passphrases`; one that is missing here has none yet.
+    attempts: BTreeMap<OperatorId, Attempts>,
     operator_grants: BTreeMap<GrantId, Grant>,
     /// Lineage generations, proposals, spawn history, intents and approved launches
     /// (SPEC §14.4–§14.7).
@@ -233,6 +235,8 @@ pub struct MemoryStore {
     /// The principal every write re-checks (Lead #275 D1), as `SqliteStore` does.
     fence: Option<swarm_kernel_core::traits::WriteFence>,
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
+    /// The secret that approves the next act of an operator.
+    verified: Option<Verified>,
     fence_tripped: bool,
     /// The Swarms the service stopped serving, as `SqliteStore` leaves them out.
     left_out: BTreeSet<SwarmId>,
@@ -261,6 +265,7 @@ impl MemoryStore {
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             fence: None,
             relied: Vec::new(),
+            verified: None,
             fence_tripped: false,
             left_out: BTreeSet::new(),
         }
@@ -1061,8 +1066,9 @@ impl SwitchStore for MemoryStore {
     }
 
     fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
+        let by = self.verified.take();
         self.write(points::SWITCH, |t| {
-            switch_in(t, &w)?;
+            switch_in(t, &w, by.as_ref())?;
             settle_credentials(t, &w.swarm, w.at)
         })
     }
@@ -1273,7 +1279,7 @@ fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), Sto
     Ok(())
 }
 
-fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
+fn switch_in(t: &mut Tables, w: &SwitchWrite, by: Option<&Verified>) -> Result<(), StoreError> {
     // As the SQLite `refuse_created`: only an adoption touches a created Swarm.
     if !matches!(w.step, SwitchStep::Adopt(_))
         && t.authority.get(&w.swarm).is_some_and(|a| a.is_created())
@@ -1402,7 +1408,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             {
                 return Err(StoreError::Conflict);
             }
-            check_operator(t, &o.operator, o.operator_epoch)?;
+            check_approval(t, &o.operator, o.operator_epoch, by)?;
             if let Some(id) = &o.abort {
                 open_detail(t, &w.swarm, id)?;
                 close_switch(
@@ -1414,7 +1420,6 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                     Some(OFFLINE_ABORT_REASON.to_owned()),
                 )?;
             }
-            t.attempts = Attempts::default();
             commit_lifecycle_in(t, &o.lifecycle)?;
             counter_in(t, &w.swarm, &o.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
@@ -1464,7 +1469,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             {
                 return Err(StoreError::Conflict);
             }
-            check_operator(t, &a.operator, a.operator_epoch)?;
+            check_approval(t, &a.operator, a.operator_epoch, by)?;
             t.grants
                 .insert((PrincipalRef::Operator(a.operator), w.swarm));
             for id in &a.granted {
@@ -1481,7 +1486,6 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                     Some(ADOPTED_ABORT_REASON.to_owned()),
                 )?;
             }
-            t.attempts = Attempts::default();
         }
     }
     for event in &w.audit {
@@ -2164,6 +2168,7 @@ impl PrincipalStore for MemoryStore {
 fn forget_operator(t: &mut Tables, id: &PrincipalRef) {
     if let PrincipalRef::Operator(op) = id {
         t.passphrases.remove(op);
+        t.attempts.remove(op);
         t.operator_grants.retain(|_, g| g.principal != *op);
     }
 }
@@ -2176,6 +2181,33 @@ fn check_operator(t: &Tables, op: &OperatorId, epoch: u64) -> Result<(), StoreEr
     }
 }
 
+/// [`check_operator`], and it still has the secret that approved this, if one did.
+fn check_approval(
+    t: &Tables,
+    op: &OperatorId,
+    epoch: u64,
+    by: Option<&Verified>,
+) -> Result<(), StoreError> {
+    check_operator(t, op, epoch)?;
+    match by {
+        None => Ok(()),
+        Some(by) if by.operator == *op => check_secret(t, by),
+        Some(_) => Err(StoreError::SecretChanged),
+    }
+}
+
+fn check_secret(t: &Tables, by: &Verified) -> Result<(), StoreError> {
+    let now = t.passphrases.get(&by.operator).map(|r| match by.secret {
+        Secret::Passphrase => &r.phc,
+        Secret::Recovery => &r.recovery_phc,
+    });
+    if now == Some(&by.hash) {
+        Ok(())
+    } else {
+        Err(StoreError::SecretChanged)
+    }
+}
+
 impl OperatorStore for MemoryStore {
     fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError> {
         Ok(self.read()?.passphrases.contains_key(operator))
@@ -2185,8 +2217,10 @@ impl OperatorStore for MemoryStore {
         Ok(self.read()?.passphrases.get(operator).cloned())
     }
 
-    fn attempts(&self) -> Result<Attempts, StoreError> {
-        Ok(self.read()?.attempts)
+    fn attempts(&self, operator: &OperatorId) -> Result<Option<Attempts>, StoreError> {
+        let t = self.read()?;
+        let of = |_| t.attempts.get(operator).copied().unwrap_or_default();
+        Ok(t.passphrases.get(operator).map(of))
     }
 
     fn set_passphrase(
@@ -2216,13 +2250,13 @@ impl OperatorStore for MemoryStore {
         operator: &OperatorId,
         phc: String,
         recovery_phc: Option<String>,
-        drop_grants: bool,
         expected_epoch: u64,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
+        let by = self.verified.take();
         self.write(points::PASSPHRASE, |t| {
-            check_operator(t, operator, expected_epoch)?;
+            check_approval(t, operator, expected_epoch, by.as_ref())?;
             let r = t
                 .passphrases
                 .get_mut(operator)
@@ -2232,11 +2266,8 @@ impl OperatorStore for MemoryStore {
                 r.recovery_phc = rc;
             }
             r.changed_at = at;
-            if drop_grants {
-                t.operator_grants
-                    .retain(|_, g| g.principal != *operator || g.consumed_at.is_some());
-            }
-            t.attempts = Attempts::default();
+            t.operator_grants
+                .retain(|_, g| g.principal != *operator || g.consumed_at.is_some());
             t.audit.push(AuditRow {
                 at,
                 swarm: None,
@@ -2247,22 +2278,40 @@ impl OperatorStore for MemoryStore {
         })
     }
 
-    fn record_failure(
+    fn book_attempt(
         &mut self,
-        attempts: Attempts,
-        audit: AuditEvent,
-        at: WallMs,
-    ) -> Result<(), StoreError> {
+        operator: &OperatorId,
+        command: &str,
+        now: &dyn Fn() -> WallMs,
+    ) -> Result<Booking, StoreError> {
         self.write(points::PASSPHRASE, |t| {
-            t.attempts = attempts;
-            t.audit.push(AuditRow {
-                at,
-                swarm: None,
-                delivery: None,
-                event: audit,
-            });
-            Ok(())
+            if !t.passphrases.contains_key(operator) {
+                return Ok(Booking::Nothing);
+            }
+            let now = now();
+            let done = t.attempts.entry(*operator).or_default().book(now);
+            if let Booking::Booked(b) = &done {
+                t.audit.push(AuditRow {
+                    at: now,
+                    swarm: None,
+                    delivery: None,
+                    event: b.booked_by(operator, command),
+                });
+            }
+            Ok(done)
         })
+    }
+
+    fn rely_on_secret(&mut self, attempt: u64, by: Verified) -> Result<(), StoreError> {
+        self.verified = None;
+        self.write(points::PASSPHRASE, |t| {
+            check_secret(t, &by)?;
+            let attempts = t.attempts.entry(by.operator).or_default();
+            *attempts = attempts.after_success(attempt);
+            Ok(())
+        })?;
+        self.verified = Some(by);
+        Ok(())
     }
 
     fn issue_grant(
@@ -2271,12 +2320,12 @@ impl OperatorStore for MemoryStore {
         expected_epoch: u64,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
+        let by = self.verified.take();
         self.write(points::GRANT, |t| {
-            check_operator(t, &grant.principal, expected_epoch)?;
+            check_approval(t, &grant.principal, expected_epoch, by.as_ref())?;
             if t.operator_grants.contains_key(&grant.grant_id) {
                 return Err(StoreError::Conflict);
             }
-            t.attempts = Attempts::default();
             t.audit.push(AuditRow {
                 at: grant.issued_at,
                 swarm: None,
@@ -2296,8 +2345,9 @@ impl OperatorStore for MemoryStore {
         seen: &[SeenSession],
         at: WallMs,
     ) -> Result<Acceptance, StoreError> {
+        let by = self.verified.take();
         self.write(points::ACCEPT, |t| {
-            check_operator(t, operator, expected_epoch)?;
+            check_approval(t, operator, expected_epoch, by.as_ref())?;
             let who = PrincipalRef::Operator(*operator);
             if !t.grants.contains(&(who, *swarm)) {
                 return Err(StoreError::Conflict);
@@ -2331,7 +2381,6 @@ impl OperatorStore for MemoryStore {
                     event: s.accepted_by(operator),
                 });
             }
-            t.attempts = Attempts::default();
             let now = t.current.iter().filter(|((of, _), _)| of == swarm);
             let left = now
                 .filter_map(|(_, id)| t.sessions.get(id))

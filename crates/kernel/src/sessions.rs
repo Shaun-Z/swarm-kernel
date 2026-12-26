@@ -286,7 +286,7 @@ pub fn accept<T: Terminal>(
         let text = fitted(&summary(swarm, &sessions, &origins), t.columns())?;
         t.show(&text).map_err(|e| e.to_string())?;
         let store = service.store_mut();
-        operator::verify(store, &mut t, &operator, Secret::Passphrase, COMMAND, now())?;
+        operator::verify(store, &mut t, &operator, Secret::Passphrase, COMMAND, now)?;
         let seen: Vec<SeenSession> = sessions.into_iter().map(|o| o.seen).collect();
         let done = store
             .accept_sessions(&operator, epoch, swarm, &seen, now())
@@ -294,7 +294,10 @@ pub fn accept<T: Terminal>(
                 StoreError::Conflict => {
                     "no session is accepted: the operator changed meanwhile".to_owned()
                 }
-                e => format!("no session is accepted: the store refused the change: {e}"),
+                e => operator::approved(
+                    &e,
+                    &format!("no session is accepted: the store refused the change: {e}"),
+                ),
             })?;
         match done {
             Acceptance::Done { still_suspended } => left = still_suspended,

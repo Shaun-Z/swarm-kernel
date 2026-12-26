@@ -62,6 +62,43 @@ mod tests {
         }
     }
 
+    /// Types the right passphrase after four others have guessed at the same time.
+    struct Overtaken {
+        dir: PathBuf,
+    }
+
+    impl Terminal for Overtaken {
+        fn show(&mut self, _text: &str) -> Result<(), TerminalError> {
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            let mut store = SqliteStore::open(&self.dir, none).unwrap();
+            for _ in 0..4 {
+                store
+                    .book_attempt(&OP.parse().unwrap(), "test", &|| WallMs(NOW))
+                    .unwrap();
+            }
+            let mut typed = PASS.bytes().chain(*b"\n");
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    /// Another command replaces the passphrase of `op`.
+    fn new_hash(dir: &std::path::Path, op: OperatorId) {
+        let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        let mut store = SqliteStore::open(dir, none).unwrap();
+        let event = swarm_kernel_core::traits::AuditEvent {
+            kind: "operator.passphrase.changed",
+            detail: "test".to_owned(),
+        };
+        let phc = "another".to_owned();
+        store
+            .replace_passphrase(&op, phc, None, 1, event, WallMs(NOW))
+            .unwrap();
+    }
+
     struct Seq(std::sync::atomic::AtomicU8);
 
     impl RandomSource for Seq {
@@ -150,7 +187,7 @@ mod tests {
         at: u64,
     ) -> Result<downgrade::Outcome, String> {
         let mut write = |p: &Path, body: &str| home::write_receipt_file(p, body).map(|_| ());
-        downgrade::downgrade(&mut h.service, t, r, receipt, WallMs(at), &mut write)
+        downgrade::downgrade(&mut h.service, t, r, receipt, &|| WallMs(at), &mut write)
     }
 
     fn authority(h: &Harness<SqliteStore>) -> Authority {
@@ -163,11 +200,53 @@ mod tests {
     }
 
     fn failures(h: &Harness<SqliteStore>) -> u32 {
-        h.service.store().attempts().unwrap().failures
+        h.service
+            .store()
+            .attempts(&OP.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .failures
     }
 
     fn snapshot(h: &Harness<SqliteStore>) -> String {
         h.service.store().delivery_snapshot().unwrap()
+    }
+
+    #[test]
+    fn the_right_passphrase_downgrades_nothing_during_the_wait() {
+        let mut h = harness();
+        let dir = Dir::new("overtaken");
+        let receipt = dir.path("receipt.json");
+        let r = request(params("op-d", 1));
+        let mut t = Overtaken {
+            dir: h.service.store().dir().unwrap().to_owned(),
+        };
+        let mut write = |p: &Path, body: &str| home::write_receipt_file(p, body).map(|_| ());
+        let now = || WallMs(NOW);
+        let got = downgrade::downgrade(&mut h.service, &mut t, &r, &receipt, &now, &mut write);
+        assert_eq!(got.err().unwrap(), "backoff: try again in 2 s");
+        assert_eq!((failures(&h), authority(&h)), (4, Authority::Kernel));
+        assert!(!receipt.exists());
+    }
+
+    /// The operator gets a new passphrase after the old one was typed: that one gives nothing.
+    #[test]
+    fn a_passphrase_that_was_changed_meanwhile_downgrades_nothing() {
+        let mut h = harness();
+        let dir = Dir::new("changed");
+        let receipt = dir.path("receipt.json");
+        let r = request(params("op-d", 1));
+        let home = h.service.store().dir().unwrap().to_owned();
+        h.faults.hook(swarm_kernel_store::points::SWITCH, move || {
+            new_hash(&home, OP.parse().unwrap());
+        });
+        let mut t = Script::new(&[PASS]);
+        let mut write = |p: &Path, body: &str| home::write_receipt_file(p, body).map(|_| ());
+        let now = || WallMs(NOW);
+        let got = downgrade::downgrade(&mut h.service, &mut t, &r, &receipt, &now, &mut write);
+        assert!(got.err().unwrap().contains("changed meanwhile"));
+        assert_eq!(authority(&h), Authority::Kernel);
+        assert!(!receipt.exists());
     }
 
     /// A wrong passphrase is counted and audited with the command `swarm downgrade`,
@@ -265,9 +344,15 @@ mod tests {
         let mut t = Script::new(&[PASS]);
         let mut fail =
             |_: &Path, _: &str| Err::<(), String>("cannot create the receipt file".into());
-        let err =
-            downgrade::downgrade(&mut h.service, &mut t, &r, &receipt, WallMs(NOW), &mut fail)
-                .unwrap_err();
+        let err = downgrade::downgrade(
+            &mut h.service,
+            &mut t,
+            &r,
+            &receipt,
+            &|| WallMs(NOW),
+            &mut fail,
+        )
+        .unwrap_err();
         assert!(
             err.contains("the downgrade is committed (receipt ID hbk_"),
             "{err}"

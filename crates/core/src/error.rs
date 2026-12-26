@@ -395,6 +395,9 @@ impl From<crate::traits::StoreError> for KernelError {
             // The store has recorded it ([`StoreError::corrupt`]).
             StoreError::Corrupt(_) => KernelError::CorruptStore(Recorded(())),
             StoreError::Conflict => KernelError::Conflict("the stored state changed"),
+            StoreError::SecretChanged => {
+                KernelError::Conflict("the passphrase was changed meanwhile; nothing was done")
+            }
             StoreError::Revoked => KernelError::Unauthenticated,
             StoreError::NotLive => KernelError::Refused(Reason::NotLive),
             StoreError::CredentialLimit => KernelError::Refused(Reason::CredentialLimit),

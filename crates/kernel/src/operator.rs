@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperationId, OperatorId, SwarmId};
+/// Which stored secret a verification checks.
+pub use swarm_kernel_core::operator::Secret;
 use swarm_kernel_core::operator::{
-    DEFAULT_GRANT_TTL_MS, GateKind, Grant, GrantId, GrantKind, MAX_GRANT_TTL_MS, OperatorStore,
-    PASSPHRASE_FORMAT, PassphraseRecord, gate_kind,
+    Attempts, Booking, DEFAULT_GRANT_TTL_MS, GateKind, Grant, GrantId, GrantKind, MAX_GRANT_TTL_MS,
+    OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord, Verified, gate_kind,
 };
-use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, PrincipalStore, RandomSource, WallMs};
+use swarm_kernel_core::traits::{
+    AuditEvent, PrincipalRef, PrincipalStore, RandomSource, StoreError, WallMs,
+};
 use swarm_kernel_proto::envelope::{self, Method};
 use zeroize::Zeroizing;
 
@@ -32,6 +36,15 @@ fn term(e: TerminalError) -> String {
 
 fn store_err(e: impl std::fmt::Display) -> String {
     format!("the store refused the change: {e}")
+}
+
+/// Why something that a verified secret approved was not done: another secret by now, or
+/// `otherwise`.
+pub(crate) fn approved(e: &StoreError, otherwise: &str) -> String {
+    match e {
+        StoreError::SecretChanged => crate::downgrade::kernel_err(&e.clone().into()),
+        _ => otherwise.to_owned(),
+    }
 }
 
 /// The live operator's credential epoch.
@@ -74,62 +87,79 @@ fn new_recovery<T: Terminal>(t: &mut T, random: &dyn RandomSource) -> Result<Str
     Ok(phc)
 }
 
-/// Which stored secret a verification checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Secret {
-    Passphrase,
-    Recovery,
+fn backoff(ms: u64) -> String {
+    format!("backoff: try again in {} s", ms.div_ceil(1000))
 }
 
-/// Applies the kernel-wide backoff, reads one secret and verifies it. A failure is
-/// counted and audited before the error returns; a cancel is not an attempt.
+/// Applies the operator's backoff, reads one secret and verifies it. The attempt counts as
+/// a failure before the secret is compared, so no guess is free: not one at the same time as
+/// others, nor one whose process is killed. A right secret takes that back at once. A failure
+/// is audited before the error returns; a cancel is not an attempt.
+///
+/// What `store` does next with this approval is done only if the secret is still the
+/// operator's then ([`OperatorStore::rely_on_secret`]).
 pub fn verify<S: OperatorStore, T: Terminal>(
     store: &mut S,
     t: &mut T,
     op: &OperatorId,
     which: Secret,
     command: &str,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
 ) -> Result<(), String> {
-    let attempts = store.attempts().map_err(store_err)?;
-    if let Some(ms) = attempts.wait(now) {
-        return Err(format!("backoff: try again in {} s", ms.div_ceil(1000)));
+    let waits = |a: Attempts| a.wait(now());
+    if let Some(ms) = store.attempts(op).map_err(store_err)?.and_then(waits) {
+        return Err(backoff(ms));
     }
     let prompt = match which {
         Secret::Passphrase => "Passphrase: ",
         Secret::Recovery => "Recovery code: ",
     };
     let typed = t.secret(prompt).map_err(term)?;
+    // Others can have guessed while this one was typed.
+    let booked = match store.book_attempt(op, command, now).map_err(store_err)? {
+        Booking::Booked(b) => b,
+        Booking::Wait(ms) => return Err(backoff(ms)),
+        Booking::Nothing => Attempts::default(),
+    };
     // A store error reading the record is treated like a missing record.
-    let record = store.passphrase(op).ok().flatten();
-    let ok = match (&record, which) {
-        (Some(r), Secret::Passphrase) if !typed.too_long => {
-            passphrase::verify(&typed.bytes, &r.phc)
+    let hash = store.passphrase(op).ok().flatten().map(|r| match which {
+        Secret::Passphrase => r.phc,
+        Secret::Recovery => r.recovery_phc,
+    });
+    let typed_bytes = match which {
+        Secret::Passphrase => typed.bytes,
+        Secret::Recovery => passphrase::normalize_recovery(&typed.bytes),
+    };
+    let right = match hash {
+        Some(hash) if !typed.too_long => {
+            passphrase::verify(&typed_bytes, &hash).then_some(Verified {
+                operator: *op,
+                secret: which,
+                hash,
+            })
         }
-        (Some(r), Secret::Recovery) if !typed.too_long => passphrase::verify(
-            &passphrase::normalize_recovery(&typed.bytes),
-            &r.recovery_phc,
-        ),
         _ => {
-            passphrase::verify_nothing(&typed.bytes);
-            false
+            passphrase::verify_nothing(&typed_bytes);
+            None
         }
     };
-    if ok {
-        return Ok(());
+    if let Some(by) = right {
+        match store.rely_on_secret(booked.booked, by) {
+            // Replaced since it was read, so it is a wrong one now.
+            Err(StoreError::SecretChanged) => {}
+            done => return done.map_err(store_err),
+        }
     }
-    let next = attempts.after_failure(now);
     store
-        .record_failure(
-            next,
+        .operator_audit(
             AuditEvent {
                 kind: "operator.passphrase.failed",
                 detail: format!(
                     "principal_id {op} command {command} failures {}",
-                    next.failures
+                    booked.failures
                 ),
             },
-            now,
+            now(),
         )
         .map_err(store_err)?;
     Err(VERIFICATION_FAILED.into())
@@ -170,14 +200,15 @@ pub fn set<S: OperatorStore + PrincipalStore, T: Terminal>(
     Ok(json!({"principal_id": op.to_string(), "passphrase_set": true}))
 }
 
-/// `operator passphrase change --id <op_id> [--new-recovery-code]`.
+/// `operator passphrase change --id <op_id> [--new-recovery-code]`: deletes the operator's
+/// unconsumed grants, as `recover` does.
 pub fn change<S: OperatorStore + PrincipalStore, T: Terminal>(
     store: &mut S,
     t: &mut T,
     random: &dyn RandomSource,
     op: &OperatorId,
     new_recovery_code: bool,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
 ) -> Result<Value, String> {
     let epoch = live_operator(store, op)?;
     verify(store, t, op, Secret::Passphrase, "change", now)?;
@@ -193,15 +224,19 @@ pub fn change<S: OperatorStore + PrincipalStore, T: Terminal>(
             op,
             phc,
             recovery,
-            false,
             epoch,
             AuditEvent {
                 kind: "operator.passphrase.changed",
                 detail: format!("principal_id {op} recovery_code_rotated {new_recovery_code}"),
             },
-            now,
+            now(),
         )
-        .map_err(|_| "the passphrase was not changed (the operator changed meanwhile?)")?;
+        .map_err(|e| {
+            approved(
+                &e,
+                "the passphrase was not changed (the operator changed meanwhile?)",
+            )
+        })?;
     Ok(json!({"principal_id": op.to_string(), "passphrase_set": true}))
 }
 
@@ -212,7 +247,7 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
     t: &mut T,
     random: &dyn RandomSource,
     op: &OperatorId,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
 ) -> Result<Value, String> {
     let epoch = live_operator(store, op)?;
     verify(store, t, op, Secret::Recovery, "recover", now)?;
@@ -224,15 +259,19 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
             op,
             phc,
             Some(recovery),
-            true,
             epoch,
             AuditEvent {
                 kind: "operator.passphrase.recovered",
                 detail: format!("principal_id {op} recovery_code_rotated true"),
             },
-            now,
+            now(),
         )
-        .map_err(|_| "the passphrase was not recovered (the operator changed meanwhile?)")?;
+        .map_err(|e| {
+            approved(
+                &e,
+                "the passphrase was not recovered (the operator changed meanwhile?)",
+            )
+        })?;
     Ok(json!({"principal_id": op.to_string(), "passphrase_set": true}))
 }
 
@@ -245,7 +284,7 @@ pub fn status<S: OperatorStore + PrincipalStore>(
 ) -> Result<Value, String> {
     live_operator(store, op)?;
     let record = store.passphrase(op).map_err(store_err)?;
-    let attempts = store.attempts().map_err(store_err)?;
+    let attempts = store.attempts(op).map_err(store_err)?.unwrap_or_default();
     let mut out = Map::new();
     out.insert("principal_id".into(), json!(op.to_string()));
     out.insert("passphrase_set".into(), json!(record.is_some()));
@@ -255,7 +294,7 @@ pub fn status<S: OperatorStore + PrincipalStore>(
         out.insert("changed_at_ms".into(), json!(r.changed_at.0));
     }
     if let Some(at) = attempts
-        .next_attempt_at
+        .next_attempt_at()
         .filter(|_| attempts.wait(now).is_some())
     {
         out.insert("next_attempt_at_ms".into(), json!(at.0));
@@ -433,7 +472,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     let epoch = live_operator(store, &op)?;
     let text = fitted(&shown.text, t.columns())?;
     t.show(&text).map_err(term)?;
-    verify(store, t, &op, Secret::Passphrase, "approve", now())?;
+    verify(store, t, &op, Secret::Passphrase, "approve", now)?;
     // The time to read and to type is not taken from the approval.
     let issued_at = now();
     let grant_id = GrantId::generate(random).map_err(|_| "the randomness source failed")?;
@@ -474,9 +513,12 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
         ),
     };
     let expires_at = grant.expires_at;
-    store
-        .issue_grant(grant, epoch, issued)
-        .map_err(|_| "the grant was not stored (the operator changed meanwhile?)")?;
+    store.issue_grant(grant, epoch, issued).map_err(|e| {
+        approved(
+            &e,
+            "the grant was not stored (the operator changed meanwhile?)",
+        )
+    })?;
     let body = json!({
         "operationId": request.params.get("operation_id").cloned().unwrap_or(Value::Null),
         "digest": digest,

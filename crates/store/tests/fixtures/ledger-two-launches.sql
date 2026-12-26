@@ -117,10 +117,8 @@ INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked
     ('drv_0123456789ABCDEFGHJKMNPQRS', 'driver', 'op_0123456789ABCDEFGHJKMNPQRS', 1, X'6472765F3031323334353637383941424344454647484A4B4D4E505152530000', 0, 0);
 INSERT INTO swarm_authority (swarm_id, authority, driver_epoch, worker_generation, placement_revision, registered_at, lineage_revision, origin, created_title, created_placement) VALUES
     ('swarm_0123456789ABCDEFGHJKMNPQRS', 'kernel', 1, 1, 0, 0, 12, 'created', '', '');
-INSERT INTO operator_passphrase (principal_id, phc, recovery_phc, format, set_at, changed_at) VALUES
-    ('op_0123456789ABCDEFGHJKMNPQRS', '$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture', '$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery', 1, 1700000000000, 1700000000000);
-INSERT INTO operator_attempts (id, failures) VALUES
-    (1, 0);
+INSERT INTO operator_passphrase (principal_id, phc, recovery_phc, format, set_at, changed_at, failures, booked, last_attempt_at) VALUES
+    ('op_0123456789ABCDEFGHJKMNPQRS', '$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture', '$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery', 1, 1700000000000, 1700000000000, 0, 0, NULL);
 INSERT INTO spawn_history (swarm_id, member_id, at) VALUES
     ('swarm_0123456789ABCDEFGHJKMNPQRS', 'own', 1700000000000),
     ('swarm_0123456789ABCDEFGHJKMNPQRS', 'plan', 1700000000000),

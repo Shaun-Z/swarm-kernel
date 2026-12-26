@@ -52,7 +52,7 @@ mod tests {
 
     /// The tables of the kernel with their columns. None of them is for the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
-    const KERNEL_TABLES: [(&str, &str); 26] = [
+    const KERNEL_TABLES: [(&str, &str); 25] = [
         ("audit", "id at swarm delivery_id kind detail"),
         (
             "availability",
@@ -110,7 +110,6 @@ mod tests {
             "principal method operation_id params_digest result at \
              request_digest auth_method grant_id",
         ),
-        ("operator_attempts", "id failures next_attempt_at"),
         (
             "operator_grants",
             "grant_id principal_id node_id instance_id kind method swarm_id \
@@ -119,7 +118,7 @@ mod tests {
         ),
         (
             "operator_passphrase",
-            "principal_id phc recovery_phc format set_at changed_at",
+            "principal_id phc recovery_phc format set_at changed_at failures booked last_attempt_at",
         ),
         (
             "policies",

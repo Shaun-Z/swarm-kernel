@@ -314,7 +314,7 @@ mod tests {
             let mut t = Script::new(&["wrong passphrase!"]);
             let e = approve(&mut s, &mut t, &r, at, &mut receipts).unwrap_err();
             assert_eq!(e, VERIFICATION_FAILED);
-            assert_eq!(s.attempts().unwrap().failures, n);
+            assert_eq!(s.attempts(&op()).unwrap().unwrap().failures, n);
             at += 1;
         }
         // After the 4th failure: 2 s. An attempt before then reads nothing.
@@ -328,7 +328,7 @@ mod tests {
         // Once it passes, a success resets the counter.
         let mut t = Script::new(&[PASS]);
         approve(&mut s, &mut t, &r, at + 2_000, &mut receipts).unwrap();
-        assert_eq!(s.attempts().unwrap().failures, 0);
+        assert_eq!(s.attempts(&op()).unwrap().unwrap().failures, 0);
     }
 
     #[test]
@@ -338,7 +338,8 @@ mod tests {
         let mut t = Script::new(&[PASS]);
         let e = approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).unwrap_err();
         assert_eq!(e, VERIFICATION_FAILED);
-        assert_eq!(s.attempts().unwrap().failures, 1);
+        // Nothing to guess, so nothing is counted and nobody waits.
+        assert_eq!(s.attempts(&op()), Ok(None));
     }
 
     #[test]
@@ -348,11 +349,11 @@ mod tests {
         let new = "a completely new passphrase";
         let mut t = Script::new(&["not the current one", new, new]);
         assert_eq!(
-            operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW)).unwrap_err(),
+            operator::change(&mut s, &mut t, &random(), &op(), false, &|| WallMs(NOW)).unwrap_err(),
             VERIFICATION_FAILED
         );
         let mut t = Script::new(&[PASS, new, new]);
-        operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW)).unwrap();
+        operator::change(&mut s, &mut t, &random(), &op(), false, &|| WallMs(NOW)).unwrap();
         // An outstanding grant survives a change but not a recovery.
         let r = request(commit_params());
         let mut t = Script::new(&[new]);
@@ -361,14 +362,14 @@ mod tests {
         let typed = code.to_lowercase().replace('-', " ");
         let mut t = Script::new(&[typed.as_str(), newer, newer]);
         let later = Seq(std::sync::atomic::AtomicU8::new(100));
-        operator::recover(&mut s, &mut t, &later, &op(), WallMs(NOW)).unwrap();
+        operator::recover(&mut s, &mut t, &later, &op(), &|| WallMs(NOW)).unwrap();
         assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
         let rotated = t.recovery_code();
         assert_ne!(rotated, code);
         // The old recovery code no longer works.
         let mut t = Script::new(&[code.as_str(), newer, newer]);
         assert_eq!(
-            operator::recover(&mut s, &mut t, &random(), &op(), WallMs(NOW)).unwrap_err(),
+            operator::recover(&mut s, &mut t, &random(), &op(), &|| WallMs(NOW)).unwrap_err(),
             VERIFICATION_FAILED
         );
     }
@@ -431,7 +432,7 @@ mod tests {
             }
             let new = "a completely new passphrase";
             let mut t = Script::new(&[PASS, new, new]);
-            let e = operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW));
+            let e = operator::change(&mut s, &mut t, &random(), &op(), false, &|| WallMs(NOW));
             assert_eq!(e.unwrap_err(), VERIFICATION_FAILED);
             s.rotate_principal(&PrincipalRef::Operator(op()), [8; 32], WallMs(NOW))
                 .unwrap();
@@ -458,24 +459,38 @@ mod tests {
         assert_eq!(s.has_passphrase(&op()), Ok(false));
     }
 
-    /// Without the row that counts wrong passphrases, none is checked at all.
+    /// A count that cannot be read is no count of 0: nothing is asked for, and only a rotation
+    /// and a new passphrase help. Nobody else is affected.
     #[test]
-    fn no_passphrase_counts_while_the_attempts_are_lost() {
-        let (mut s, home) = store("attempts");
-        set(&mut s);
-        damage(&home, "DELETE FROM operator_attempts");
-        let r = request(commit_params());
-        let mut t = Script::new(&[PASS]);
-        assert!(approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).is_err());
-        assert_eq!(t.reads, 0);
-        let notes = start_notes(&home);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("operator_attempts"), "{notes:?}");
-        damage(
-            &home,
-            "INSERT INTO operator_attempts (id, failures) VALUES (1, 0)",
-        );
-        approve(&mut s, &mut Script::new(&[PASS]), &r, NOW, &mut Vec::new()).unwrap();
+    fn no_passphrase_counts_while_its_count_cannot_be_read() {
+        for broken in [
+            "failures = 9",
+            "booked = -1",
+            "last_attempt_at = 5",
+            "booked = 1",
+        ] {
+            let (mut s, home) = store("attempts");
+            set(&mut s);
+            let c = rusqlite::Connection::open(home.0.join(swarm_kernel_store::DB_FILE)).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE operator_passphrase SET {broken}"
+            ))
+            .unwrap();
+            let r = request(commit_params());
+            let mut t = Script::new(&[PASS]);
+            assert!(
+                approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).is_err(),
+                "{broken}"
+            );
+            assert_eq!(t.reads, 0, "{broken}");
+            let notes = start_notes(&home);
+            assert_eq!(notes.len(), 1, "{broken} {notes:?}");
+            assert!(notes[0].contains("passphrase"), "{notes:?}");
+            s.rotate_principal(&PrincipalRef::Operator(op()), [8; 32], WallMs(NOW))
+                .unwrap();
+            set(&mut s);
+            approve(&mut s, &mut Script::new(&[PASS]), &r, NOW, &mut Vec::new()).unwrap();
+        }
     }
 
     /// `passphrase status` tells when the passphrase was set and last changed: a
@@ -495,10 +510,10 @@ mod tests {
         assert_eq!(times(&s), (Some(NOW), Some(NOW)));
         let new = "a completely new passphrase";
         let mut t = Script::new(&[PASS, new, new]);
-        operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW + 1)).unwrap();
+        operator::change(&mut s, &mut t, &random(), &op(), false, &|| WallMs(NOW + 1)).unwrap();
         assert_eq!(times(&s), (Some(NOW), Some(NOW + 1)));
         let mut t = Script::new(&[code.as_str(), PASS, PASS]);
-        operator::recover(&mut s, &mut t, &random(), &op(), WallMs(NOW + 2)).unwrap();
+        operator::recover(&mut s, &mut t, &random(), &op(), &|| WallMs(NOW + 2)).unwrap();
         assert_eq!(times(&s), (Some(NOW), Some(NOW + 2)));
         // A rotation removes the passphrase; the next `set` carries its own time.
         s.rotate_principal(&who, [8; 32], WallMs(NOW + 3)).unwrap();

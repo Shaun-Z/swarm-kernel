@@ -71,7 +71,7 @@ pub fn adopt<S: Store, T: Terminal>(
     t: &mut T,
     operator: OperatorId,
     swarm: &SwarmId,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
 ) -> Result<AdoptRecord, String> {
     let view = match service
         .adopt_check(operator, swarm)

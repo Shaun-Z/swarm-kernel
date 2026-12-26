@@ -16,7 +16,7 @@ mod tests {
     };
     use swarm_kernel_core::ids::{IntentId, OperationId, OperatorId, SwarmId};
     use swarm_kernel_core::lineage::{IntentState, SettlementReason};
-    use swarm_kernel_core::operator::{Attempts, Grant, GrantId, GrantKind};
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
         AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, StoreError, WallMs,
     };
@@ -520,18 +520,10 @@ mod tests {
             let op = k.operator();
             let listed = [PrincipalKind::Driver, PrincipalKind::Observer]
                 .map(|kind| k.create(Some(op), kind));
-            let failed = Attempts {
-                failures: 3,
-                next_attempt_at: None,
-            };
             let event = |kind| AuditEvent {
                 kind,
                 detail: "fixture".to_owned(),
             };
-            let store = k.h.service.store_mut();
-            store
-                .record_failure(failed, event("operator.passphrase.failed"), WallMs(NOW))
-                .unwrap();
             let view = k.view(op, &swarm());
             assert_eq!(view.granted, BTreeSet::from(listed), "{name}");
             let open = view.transition.as_ref().unwrap();
@@ -554,7 +546,6 @@ mod tests {
                 audit: vec![event("swarm.adopted")],
                 operation: None,
             });
-            let attempts = k.h.service.store().attempts().unwrap();
             let after = SwitchStore::transition_detail(k.h.service.store(), &open.0)
                 .unwrap()
                 .unwrap();
@@ -564,13 +555,11 @@ mod tests {
                 all.insert(PrincipalRef::Operator(op));
                 assert_eq!(k.holders(&swarm()), all, "{name}");
                 assert_eq!(after.record.phase, TransitionPhase::Aborted, "{name}");
-                assert_eq!(attempts, Attempts::default(), "{name}");
             } else {
                 assert_eq!(written, Err(StoreError::Conflict), "{name}");
                 assert_eq!(k.holders(&swarm()), held, "{name}");
                 assert_eq!(k.record(), record, "{name}");
                 assert_eq!(after.record.phase, open.1, "{name}");
-                assert_eq!(attempts, failed, "{name}");
                 // The audit, the principals and everything else too.
                 assert_eq!(k.snapshot(), before, "{name}");
             }

@@ -128,6 +128,11 @@ pub enum StoreError {
     /// ([`PrincipalStore::rely_on_sessions`]). Nothing was written.
     #[error("a session the authorization relied on has ended")]
     NotLive,
+    /// The secret that approved this is no longer the operator's
+    /// ([`OperatorStore::rely_on_secret`](crate::operator::OperatorStore::rely_on_secret)).
+    /// Nothing was written.
+    #[error("the passphrase was changed meanwhile")]
+    SecretChanged,
     #[error("a sequence space is exhausted")]
     Exhausted,
     /// A lifecycle write would issue a credential above the limits of

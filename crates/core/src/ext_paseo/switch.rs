@@ -382,11 +382,10 @@ pub const OFFLINE_ABORT_REASON: &str = "offline_downgrade";
 /// that the Swarm is `kernel` at `expected` and `expected_driver_epoch`, that its
 /// open transition is exactly `abort` (an open `draining_out` one, or none), and
 /// that `operator` is not revoked and still at `operator_epoch`. It then closes
-/// `abort` as `aborted` with [`OFFLINE_ABORT_REASON`], resets the passphrase attempt
-/// counter, applies `lifecycle` (settlements, superseded proposals, its audit and
-/// the operation record), sets the authority change and inserts the hand-back
-/// record (no `transition`). Any mismatch is
-/// [`StoreError::Conflict`] and changes nothing.
+/// `abort` as `aborted` with [`OFFLINE_ABORT_REASON`], applies `lifecycle`
+/// (settlements, superseded proposals, its audit and the operation record), sets the
+/// authority change and inserts the hand-back record (no `transition`). Any mismatch
+/// is [`StoreError::Conflict`] and changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfflineDowngrade {
     pub operator: OperatorId,
@@ -420,8 +419,7 @@ pub fn adopter_in(detail: &str) -> Option<OperatorId> {
 /// live operator has the Swarm in its scopes, and that `granted` is exactly the set of
 /// live drivers and observers under `operator`. It then adds the Swarm to the scopes
 /// of `operator` and `granted`, closes `open` as `aborted` with
-/// [`ADOPTED_ABORT_REASON`] and resets the passphrase attempt counter. Any mismatch
-/// is [`StoreError::Conflict`] and changes nothing.
+/// [`ADOPTED_ABORT_REASON`]. Any mismatch is [`StoreError::Conflict`] and changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adoption {
     pub operator: OperatorId,

@@ -45,9 +45,10 @@ New store tables, added in a schema migration (V5):
   - `recovery_phc`: the Argon2id hash of the recovery code
   - `format`: the record format version, starting at `1`
   - `set_at`, `changed_at`
-- `operator_attempts`: one kernel-wide row, not one per operator, so guesses cannot be spread across operators:
+- The attempts, in the same row (until the task PASSPHRASE-COUNT one kernel-wide row, which the right passphrase of another operator set back):
   - `failures`: consecutive failed verifications
-  - `next_attempt_at`: backoff deadline, wall-clock milliseconds
+  - `last_attempt_at`: when it was booked, wall-clock milliseconds; the deadline follows from it
+  - `booked`: the number of the last attempt; it never goes down
 - `operator_grant`:
   - `grant_id`: `grt_` followed by 32 random bytes (256 bits) in hex
   - `principal_id`
@@ -77,9 +78,9 @@ All commands run with or without `serve`, through store transactions, like `prin
 | Command | Effect |
 |---|---|
 | `swarm-kernel operator passphrase set --id <op_id>` | Only when no passphrase exists for that operator. Reads the new passphrase twice without echo. Generates a recovery code and shows it once on the terminal, not on stdout. Writes the hash, the recovery hash and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
-| `swarm-kernel operator passphrase change --id <op_id>` | Reads the current passphrase, subject to backoff, then the new one twice. Replaces `phc`. Keeps the recovery code unless `--new-recovery-code` is given. Audited |
+| `swarm-kernel operator passphrase change --id <op_id>` | Reads the current passphrase, subject to backoff, then the new one twice. Replaces `phc`. Keeps the recovery code unless `--new-recovery-code` is given. Deletes all of that operator's unconsumed grants. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code, subject to the same backoff, then a new passphrase twice. Replaces both hashes and issues a new recovery code. Deletes all of that operator's unconsumed grants. Audited as `recover` |
-| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "set_at_ms"?, "changed_at_ms"?, "next_attempt_at_ms"?}`, using the kernel-wide counters. The two times are present only while a passphrase is set. Never prints a hash |
+| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "set_at_ms"?, "changed_at_ms"?, "next_attempt_at_ms"?}`, using the counters of this operator. The two times are present only while a passphrase is set. Never prints a hash |
 | `swarm-kernel operator approve --request <path>` | §2.4 |
 
 Input rules:
@@ -213,13 +214,14 @@ Grant contents and rules:
 
 ### 2.6 Backoff against guessing
 
-- **Where it applies:** to `approve`, `change` and `recover`, kernel-wide, persisted in `operator_attempts`. One counter covers every operator, so a guesser gains nothing from trying several operators.
+- **Where it applies:** to every command that reads a passphrase or a recovery code (SPEC §12.4), with a count per operator in `operator_passphrase`. Each operator has another secret, so nobody gains from trying several.
 - **Free attempts:** the first 3 consecutive failures have no delay.
 - **Delay:** after failure n > 3, `next_attempt_at = now + min(2^(n-3) s, 60 s)`. The cap is 60 s per ruling 7. An attempt before then is refused without reading the passphrase (`backoff`, with the remaining time).
 - **Uniform failure:** verification is constant-time. A wrong passphrase, a wrong recovery code, or a missing or corrupt hash row all produce the same message and the same audit event.
 - **Audit:** every failure writes `operator.passphrase.failed` with the failure count.
 - **No permanent lockout:** a lockout would let anyone who can run the CLI lock the human out.
-- **Reset:** success resets the counter.
+- **Booked first:** after the prompt the attempt is booked as a failure and the deadline is checked again, in one transaction, before the secret is compared. Guesses at the same time and a killed process gain nothing.
+- **Reset:** a right secret takes back its own attempt and the earlier ones, not a later one.
 
 What backoff does **not** protect against: a same-user, unsandboxed process can read `ledger.sqlite3` and guess offline. At about 0.6 s per guess on one Pi core, that is roughly 6–7 guesses per second using all 4 cores. That rules out short or common passphrases, hence the 12-byte minimum; I suggest the docs recommend four or more random words. The same process could also insert grant rows directly. Both are R1, as stated in the ADR. The passphrase raises the bar for sandboxed members that cannot read the kernel home or the terminal, and it makes every approval attributable.
 
@@ -381,7 +383,7 @@ The SPEC §12 text and the phase-3 ADR are drafted from this proposal and these 
 |---|---|---|
 | ATK-019 passphrase bypass | §8.1 (pinned binary) | An owner-writable binary or launch path |
 | ATK-020 offline brute force | §2.1 (store row, `0600` in `0700` home, never on the wire), §2.3 (parameters, floor, deterministic format test), 12-byte minimum | A same-UID reader of `ledger.sqlite3` guessing a weak passphrase |
-| ATK-021 online guessing | §2.6 (kernel-wide counter, 3 free attempts, doubling to 60 s, constant-time, uniform failure, every failure audited, no lockout); one attempt per invocation | A same-UID process driving the CLI |
+| ATK-021 online guessing | §2.6 (a counter per operator, 3 free attempts, doubling to 60 s, constant-time, uniform failure, every failure audited, no lockout); one attempt per invocation | A same-UID process driving the CLI |
 | ATK-022 terminal capture | §2.2 input rules (TTY only, echo off, never argv/env/stdin, zeroize, non-dumpable on Linux, Yama guidance) | Keyloggers, a ptrace-capable parent, a replaced CLI |
 | ATK-023 session replay | §2.4 (digest binds the whole action, single use consumed before execution, ≤900 s, instance and node binding, uniform deny) | A captured live grant for the one approved action |
 | ATK-024 recovery abuse | §2.2 (terminal-only, old passphrase or recovery code, same backoff, audited, no token-only or RPC path; otherwise only an audited `principal rotate` and a new passphrase) | A same-UID holder of the recovery code, or a same-UID process that rotates the operator |
@@ -398,6 +400,6 @@ The SPEC §12 text and the phase-3 ADR are drafted from this proposal and these 
 
 - **Dependency delta approved exactly as measured:** `rustix` 1.1.6 as a `cfg(unix)` dependency with `default-features = false` and features `std`, `termios` and `process`; `linux-raw-sys` 0.12.1 (Linux, through rustix); `zeroize` 1.9.2 with `default-features = false` and `alloc`. The crates' own code may contain `unsafe`; ours keeps `forbid(unsafe_code)`. No other additions without a new approval.
 - **argon2 `zeroize` feature:** enabled, because it adds no crate beyond the approved `zeroize`.
-- **Kernel-wide backoff counter:** accepted.
+- **Kernel-wide backoff counter:** accepted. Replaced by one per operator (PASSPHRASE-COUNT, Lead #1487).
 - **Grant consumed in its own transaction before the operation, and kept consumed on failure:** accepted. A failed operation needs a new approval.
 - **Hashing `grant_id`:** not required, because the ID is never presented or used for matching. Matching is by request digest.

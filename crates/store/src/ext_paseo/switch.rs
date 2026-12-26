@@ -14,7 +14,7 @@ use swarm_kernel_core::ext_paseo::switch::{
     TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
-use swarm_kernel_core::operator::GrantId;
+use swarm_kernel_core::operator::{GrantId, Verified};
 use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 
 use crate::authority::{ranged, read};
@@ -508,6 +508,7 @@ fn offline_in(
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     o: &OfflineDowngrade,
+    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
@@ -527,7 +528,7 @@ fn offline_in(
     {
         return Err(StoreError::Conflict);
     }
-    crate::operator::check_operator(tx, &o.operator, o.operator_epoch)?;
+    crate::operator::check_approval(tx, &o.operator, o.operator_epoch, by)?;
     faults.check(points::SWITCH_AFTER_CAS)?;
     if let Some(id) = &o.abort {
         open_detail(tx, &w.swarm, id)?;
@@ -539,8 +540,6 @@ fn offline_in(
             Some(OFFLINE_ABORT_REASON),
         )?;
     }
-    // The passphrase was verified: the attempt counter resets, as for a grant.
-    crate::operator::reset_attempts(tx)?;
     crate::lifecycle::commit_in(tx, faults, &o.lifecycle)?;
     counter_in(tx, &w.swarm, &o.counter)?;
     tx.execute(
@@ -564,13 +563,14 @@ fn offline_in(
     Ok(())
 }
 
-/// The offline adoption (SPEC §12.6): the compare-and-set, then the scopes, the
-/// transition and the attempt counter. No authority, revision or epoch changes.
+/// The offline adoption (SPEC §12.6): the compare-and-set, then the scopes and
+/// the transition. No authority, revision or epoch changes.
 fn adopt_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     a: &Adoption,
+    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
@@ -585,7 +585,7 @@ fn adopt_in(
     {
         return Err(StoreError::Conflict);
     }
-    crate::operator::check_operator(tx, &a.operator, a.operator_epoch)?;
+    crate::operator::check_approval(tx, &a.operator, a.operator_epoch, by)?;
     let swarm = w.swarm.to_string();
     let held: bool = tx
         .query_row(
@@ -626,8 +626,7 @@ fn adopt_in(
             Some(ADOPTED_ABORT_REASON),
         )?;
     }
-    // The passphrase was verified: the attempt counter resets, as for a grant.
-    crate::operator::reset_attempts(tx)
+    Ok(())
 }
 
 /// A created Swarm never switches (SPEC §15.12), whatever transition rows the
@@ -652,6 +651,7 @@ fn switch_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
+    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     if !matches!(w.step, SwitchStep::Adopt(_)) {
         refuse_created(tx, &w.swarm)?;
@@ -727,8 +727,8 @@ fn switch_in(
             )?;
         }
         SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
-        SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
-        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
+        SwitchStep::Offline(o) => offline_in(tx, faults, w, o, by)?,
+        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a, by)?,
     }
     crate::credential::settle_in(tx, &w.swarm, w.at, &BTreeSet::new(), false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
@@ -962,11 +962,12 @@ impl SwitchStore for SqliteStore {
     }
 
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
+        let by = self.verified.take();
         self.write(
             points::SWITCH,
             points::SWITCH_COMMIT,
             Of::Swarm(&write.swarm, "authority, transition or member"),
-            |tx, faults| switch_in(tx, faults, &write),
+            |tx, faults| switch_in(tx, faults, &write, by.as_ref()),
         )
     }
 

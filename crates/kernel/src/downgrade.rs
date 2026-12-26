@@ -208,7 +208,7 @@ pub fn downgrade<S: Store, T: Terminal>(
     t: &mut T,
     request: &Request,
     receipt: &Path,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
     write_receipt: &mut WriteReceipt<'_>,
 ) -> Result<Outcome, String> {
     let check = service

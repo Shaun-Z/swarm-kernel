@@ -90,10 +90,8 @@ INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked
 INSERT INTO swarm_authority (swarm_id, authority, driver_epoch, worker_generation, placement_revision, registered_at, lineage_revision, origin, created_title, created_placement) VALUES
     ('swarm_0123456789ABCDEFGHJKMNPQRS', 'kernel', 1, 1, 0, 0, 8, 'created', '', ''),
     ('swarm_1123456789ABCDEFGHJKMNPQRS', 'kernel', 1, 1, 0, 0, 0, 'created', '', '');
-INSERT INTO operator_passphrase (principal_id, phc, recovery_phc, format, set_at, changed_at) VALUES
-    ('op_0123456789ABCDEFGHJKMNPQRS', '$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture', '$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery', 1, 1700000000000, 1700000000000);
-INSERT INTO operator_attempts (id, failures) VALUES
-    (1, 0);
+INSERT INTO operator_passphrase (principal_id, phc, recovery_phc, format, set_at, changed_at, failures, booked, last_attempt_at) VALUES
+    ('op_0123456789ABCDEFGHJKMNPQRS', '$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture', '$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery', 1, 1700000000000, 1700000000000, 0, 0, NULL);
 INSERT INTO proposals (proposal_id, swarm_id, parent_member_id, member_id, provider, grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, proposal_digest, state, created_at, expires_at, decided_at, decided_by, asked_by) VALUES
     ('prop_4RT0D2PTCBP66ENSEWWNQX26B6', 'swarm_0123456789ABCDEFGHJKMNPQRS', 'lead', 'wish', 'q', X'5B7B226361706162696C697479223A227465616D2E6D657373616765222C2273636F7065223A222A227D5D', 1, X'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC', 'wish', 'provider', X'F2B0C87FD3AB409BF5CA0A7254DDBB464413948DBA37ACBF08DCE4445EC0CB27', 'pending', 1700000000000, 1700086400000, NULL, NULL, '["drv_0123456789ABCDEFGHJKMNPQRS"]'),
     ('prop_2AHMN7JXBC3346PRMTHKZJEAKX', 'swarm_0123456789ABCDEFGHJKMNPQRS', 'lead', 'gone', 'q', X'5B7B226361706162696C697479223A227465616D2E6D657373616765222C2273636F7065223A222A227D5D', 1, X'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC', 'gone', 'provider', X'2D9C378F290B5521E42F6F17E2F0D9B7D42A170B25458F34F2535BA8F990ADE9', 'rejected', 1700000000000, 1700086400000, 1700000000000, 'op_0123456789ABCDEFGHJKMNPQRS', '["drv_0123456789ABCDEFGHJKMNPQRS"]');

@@ -107,12 +107,13 @@ pub(crate) fn accept(
     seen: &[SeenSession],
     at: WallMs,
 ) -> Result<Acceptance, StoreError> {
+    let by = store.verified.take();
     store.write(
         points::ACCEPT,
         points::ACCEPT_COMMIT,
         Of::Swarm(swarm, "session"),
         |tx, faults| {
-            crate::operator::check_operator(tx, operator, expected_epoch)?;
+            crate::operator::check_approval(tx, operator, expected_epoch, by.as_ref())?;
             let has: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM grants WHERE principal = ?1 AND swarm_id = ?2)",
@@ -150,7 +151,6 @@ pub(crate) fn accept(
                 };
                 push_audit(tx, ctx, &s.accepted_by(operator))?;
             }
-            crate::operator::reset_attempts(tx)?;
             let left: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM sessions NOT INDEXED

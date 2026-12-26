@@ -1,6 +1,6 @@
 //! Operator passphrases and grants (SPEC §12.4): the records the `swarm-kernel` CLI
 //! writes and `serve` reads, the grant validity rules, the gated-method table and the
-//! kernel-wide backoff schedule. Hashing and terminal input live in the binary; this
+//! backoff schedule. Hashing and terminal input live in the binary; this
 //! module holds no secret.
 
 use std::fmt;
@@ -174,42 +174,129 @@ impl fmt::Debug for PassphraseRecord {
     }
 }
 
-/// The kernel-wide attempt counter (SPEC §12.4 backoff).
+/// The attempts at the passphrase and the recovery code of one operator (SPEC §12.4
+/// "Backoff").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attempts {
+    /// The attempts that were booked after the last one that was right.
     pub failures: u32,
-    pub next_attempt_at: Option<WallMs>,
+    /// How many attempts were ever booked: the number of the last one. It never goes down.
+    pub booked: u64,
+    /// When the last one was booked.
+    pub last: Option<WallMs>,
+}
+
+/// What [`OperatorStore::book_attempt`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Booking {
+    /// The count with this attempt in it as a failure. The secret may be compared.
+    Booked(Attempts),
+    /// Nothing was booked: another attempt is possible in this many milliseconds.
+    Wait(u64),
+    /// The operator has no passphrase: there is nothing to guess and nothing to count.
+    Nothing,
+}
+
+/// The two secrets of an operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Secret {
+    Passphrase,
+    Recovery,
+}
+
+/// The stored hash that a typed secret matched. What the secret allows is only done while the
+/// operator still has it: a new passphrase ends the commands that wait with the old one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub operator: OperatorId,
+    pub secret: Secret,
+    pub hash: String,
+}
+
+impl fmt::Debug for Verified {
+    /// Hashes stay out of debug output too.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verified")
+            .field("operator", &self.operator)
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The delay after failure number `failures`: none for the first 3, then
+/// min(2^(n−3) s, 60 s).
+fn delay_after(failures: u32) -> Option<u64> {
+    let over = failures
+        .checked_sub(FREE_ATTEMPTS)
+        .filter(|over| *over > 0)?;
+    Some(
+        1u64.checked_shl(over)
+            .and_then(|s| s.checked_mul(1000))
+            .map_or(MAX_BACKOFF_MS, |d| d.min(MAX_BACKOFF_MS)),
+    )
 }
 
 impl Attempts {
-    /// Above the free failures there is always a time (SPEC §12.4).
+    /// No failure without an attempt, and no attempt without a time.
     pub fn is_consistent(&self) -> bool {
-        (self.failures > FREE_ATTEMPTS) == self.next_attempt_at.is_some()
+        u64::from(self.failures) <= self.booked && (self.booked > 0) == self.last.is_some()
     }
 
-    /// The time left before another attempt, if any.
+    /// When another attempt is possible, if the last ones cause a delay.
+    pub fn next_attempt_at(&self) -> Option<WallMs> {
+        let delay = delay_after(self.failures)?;
+        self.last.map(|at| WallMs(at.0.saturating_add(delay)))
+    }
+
+    /// The time left before another attempt, if any. None when the clock went back behind the
+    /// last one: [`Self::book`] deals with that.
     pub fn wait(&self, now: WallMs) -> Option<u64> {
-        self.next_attempt_at
+        if self.last.is_some_and(|at| now.0 < at.0) {
+            return None;
+        }
+        self.next_attempt_at()
             .and_then(|at| at.0.checked_sub(now.0))
             .filter(|ms| *ms > 0)
     }
 
-    /// The counter after one more failure at `now`: free for the first 3, then
-    /// min(2^(n−3) s, 60 s).
-    pub fn after_failure(&self, now: WallMs) -> Attempts {
-        let failures = self.failures.saturating_add(1);
-        let next_attempt_at = failures.checked_sub(FREE_ATTEMPTS).and_then(|over| {
-            (over > 0).then(|| {
-                let delay = 1u64
-                    .checked_shl(over)
-                    .and_then(|s| s.checked_mul(1000))
-                    .map_or(MAX_BACKOFF_MS, |d| d.min(MAX_BACKOFF_MS));
-                WallMs(now.0.saturating_add(delay))
-            })
-        });
+    /// Books an attempt at `now`, which counts as a failure until it is known to be right, or
+    /// says how long to wait. After the clock went back, the whole delay counts from `now`:
+    /// no attempt is free, and nobody waits until the old time comes again.
+    pub fn book(&mut self, now: WallMs) -> Booking {
+        if let (Some(at), Some(delay)) = (self.last, delay_after(self.failures))
+            && now.0 < at.0
+        {
+            self.last = Some(now);
+            return Booking::Wait(delay);
+        }
+        if let Some(ms) = self.wait(now) {
+            return Booking::Wait(ms);
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.booked = self.booked.saturating_add(1);
+        self.last = Some(now);
+        Booking::Booked(*self)
+    }
+
+    /// The count once the attempt with the number `right` was right: it and all before it no
+    /// longer count, the ones after it do. Another one that was right can have taken more
+    /// away already, so the count never rises here.
+    pub fn after_success(&self, right: u64) -> Attempts {
+        let later = u32::try_from(self.booked.saturating_sub(right)).unwrap_or(u32::MAX);
         Attempts {
-            failures,
-            next_attempt_at,
+            failures: self.failures.min(later),
+            ..*self
+        }
+    }
+
+    /// The audit event of the attempt that was just booked.
+    pub fn booked_by(&self, operator: &OperatorId, command: &str) -> AuditEvent {
+        AuditEvent {
+            kind: "operator.passphrase.attempt",
+            detail: format!(
+                "principal_id {operator} command {command} attempt {} failures {}",
+                self.booked, self.failures
+            ),
         }
     }
 }
@@ -321,7 +408,9 @@ impl SeenSession {
 pub trait OperatorStore {
     fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError>;
     fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError>;
-    fn attempts(&self) -> Result<Attempts, StoreError>;
+    /// The attempts at the secrets of `operator`. None if it has no passphrase, also when its
+    /// row is lost.
+    fn attempts(&self, operator: &OperatorId) -> Result<Option<Attempts>, StoreError>;
 
     /// Stores the first passphrase. [`StoreError::Conflict`] if the operator has one,
     /// or is unknown, revoked or no longer at `expected_epoch`.
@@ -331,28 +420,35 @@ pub trait OperatorStore {
         expected_epoch: u64,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
-    /// Replaces the passphrase (and the recovery hash when given), resets the
-    /// counter and, when `drop_grants`, deletes the operator's unconsumed grants.
-    #[allow(clippy::too_many_arguments)]
+    /// Replaces the passphrase (and the recovery hash when given) and deletes the operator's
+    /// unconsumed grants: they were approved with the old one.
     fn replace_passphrase(
         &mut self,
         operator: &OperatorId,
         phc: String,
         recovery_phc: Option<String>,
-        drop_grants: bool,
         expected_epoch: u64,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
-    /// Stores the counter after a failed verification, with its audit event.
-    fn record_failure(
+    /// Counts an attempt as a failure before its secret is compared, or refuses it during
+    /// the wait. Both are decided in one transaction, with the time read inside it, so that
+    /// attempts at the same time count as if they came in a row (SPEC §12.4 "Backoff").
+    /// Writes `operator.passphrase.attempt`.
+    fn book_attempt(
         &mut self,
-        attempts: Attempts,
-        audit: AuditEvent,
-        at: WallMs,
-    ) -> Result<(), StoreError>;
+        operator: &OperatorId,
+        command: &str,
+        now: &dyn Fn() -> WallMs,
+    ) -> Result<Booking, StoreError>;
+    /// The attempt with the number `attempt` was right: [`Attempts::after_success`]. The next
+    /// thing that this store does with the operator's approval (a new passphrase, a grant,
+    /// accepted sessions, an offline downgrade, an adoption) also compares, in its own
+    /// transaction, that the operator still has the hash in `by`. [`StoreError::SecretChanged`],
+    /// here and there, when it has not.
+    fn rely_on_secret(&mut self, attempt: u64, by: Verified) -> Result<(), StoreError>;
 
-    /// Inserts a grant, resets the counter and writes `operator.grant.issued`.
+    /// Inserts a grant and writes `operator.grant.issued`.
     /// [`StoreError::Conflict`] if the operator is revoked or no longer at
     /// `expected_epoch`.
     fn issue_grant(
@@ -389,8 +485,8 @@ pub trait OperatorStore {
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
-    /// Ends the suspension of the sessions `seen` in `swarm`, all or none, resets the counter
-    /// and writes a `session.accepted` for each. [`StoreError::Conflict`] if the operator is
+    /// Ends the suspension of the sessions `seen` in `swarm`, all or none, and writes a
+    /// `session.accepted` for each. [`StoreError::Conflict`] if the operator is
     /// revoked, no longer at `expected_epoch` or without the Swarm.
     fn accept_sessions(
         &mut self,
@@ -460,11 +556,14 @@ mod tests {
     #[test]
     fn backoff_is_free_three_times_then_doubles_to_sixty_seconds() {
         let now = WallMs(1_000_000);
-        let mut a = Attempts::default();
+        // Each at the moment when the one before lets it.
+        let (mut a, mut at) = (Attempts::default(), now);
         let mut delays = Vec::new();
-        for _ in 0..12 {
-            a = a.after_failure(now);
-            delays.push(a.next_attempt_at.map(|t| t.0 - now.0));
+        for n in 1..=12 {
+            assert_eq!(a.book(at), Booking::Booked(a));
+            assert_eq!((a.failures, a.last), (n, Some(at)));
+            delays.push(a.wait(at));
+            at = a.next_attempt_at().unwrap_or(at);
         }
         assert_eq!(
             delays,
@@ -483,17 +582,75 @@ mod tests {
                 Some(60_000)
             ]
         );
-        assert_eq!(a.failures, 12);
-        assert_eq!(a.wait(now), Some(60_000));
-        assert_eq!(a.wait(WallMs(now.0 + 60_000)), None);
-        let huge = Attempts {
+        let last = a.last.unwrap();
+        for (later, wait) in [(0, Some(60_000)), (59_999, Some(1)), (60_000, None)] {
+            let (at, mut b) = (WallMs(last.0 + later), a);
+            assert_eq!(b.wait(at), wait);
+            match wait {
+                Some(ms) => assert_eq!((b.book(at), b), (Booking::Wait(ms), a)),
+                None => assert!(matches!(b.book(at), Booking::Booked(_))),
+            }
+        }
+        // Nothing overflows.
+        let mut huge = Attempts {
             failures: u32::MAX,
-            next_attempt_at: None,
+            booked: u64::MAX,
+            last: Some(WallMs(u64::MAX - 1)),
         };
-        assert_eq!(
-            huge.after_failure(now).next_attempt_at,
-            Some(WallMs(now.0 + 60_000))
-        );
+        assert!(huge.is_consistent());
+        assert_eq!(huge.wait(WallMs(u64::MAX)), None);
+        assert_eq!(huge.book(WallMs(u64::MAX)), Booking::Booked(huge));
+        assert_eq!(huge.after_success(u64::MAX).failures, 0);
+    }
+
+    /// The clock goes back behind the last attempt: the whole delay counts once from then on.
+    #[test]
+    fn a_clock_that_goes_back_gives_no_free_attempt_and_no_endless_wait() {
+        let mut a = Attempts {
+            failures: 4,
+            booked: 4,
+            last: Some(WallMs(1_000_000)),
+        };
+        assert_eq!(a.wait(WallMs(5_000)), None, "a prompt finds out");
+        assert_eq!(a.book(WallMs(5_000)), Booking::Wait(2_000));
+        assert_eq!(a.wait(WallMs(6_999)), Some(1));
+        assert_eq!(a.book(WallMs(6_999)), Booking::Wait(1));
+        assert!(matches!(a.book(WallMs(7_000)), Booking::Booked(b) if b.failures == 5));
+    }
+
+    /// Up to 7 attempts, each of them right or wrong, with the answers in any order: what
+    /// counts at the end are the ones booked after the last right one, and no answer raises
+    /// the count.
+    #[test]
+    fn what_was_booked_after_the_right_one_still_counts() {
+        fn answer(a: Attempts, open: &[u64], end: u32) {
+            if open.is_empty() {
+                assert_eq!(a.failures, end);
+                assert!(a.is_consistent());
+            }
+            for (i, right) in open.iter().enumerate() {
+                let next = a.after_success(*right);
+                assert!(next.failures <= a.failures);
+                assert_eq!((next.booked, next.last), (a.booked, a.last));
+                let rest: Vec<u64> = [&open[..i], &open[i + 1..]].concat();
+                answer(next, &rest, end);
+            }
+        }
+        for n in 1..=7u32 {
+            let all = Attempts {
+                failures: n,
+                booked: u64::from(n),
+                last: Some(WallMs(1)),
+            };
+            for right in 0..(1u32 << n) {
+                let of: Vec<u64> = (1..=n)
+                    .filter(|i| right & (1 << (i - 1)) != 0)
+                    .map(u64::from)
+                    .collect();
+                let last = u32::try_from(of.last().copied().unwrap_or(0)).unwrap();
+                answer(all, &of, n - last);
+            }
+        }
     }
 
     #[test]

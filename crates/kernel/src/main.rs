@@ -255,10 +255,10 @@ fn run(inv: Invocation) -> Result<(), String> {
                     &os::OsRandom,
                     &op,
                     new_recovery_code,
-                    os::now(),
+                    &os::now,
                 ),
                 PassphraseAction::Recover => {
-                    operator::recover(&mut store, &mut tty, &os::OsRandom, &op, os::now())
+                    operator::recover(&mut store, &mut tty, &os::OsRandom, &op, &os::now)
                 }
                 PassphraseAction::Status => return Err("unreachable".into()),
             }?;
@@ -598,7 +598,7 @@ fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
     let mut service = offline_service(home, store)?;
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);
-    let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, os::now())?;
+    let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, &os::now)?;
     if !record.adopted {
         // `eprintln!` would panic if stderr were unwritable.
         let _ = writeln!(
@@ -724,7 +724,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         &mut tty,
         &request,
         &receipt,
-        os::now(),
+        &os::now,
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
     )
     .map_err(|e| {

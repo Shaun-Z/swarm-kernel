@@ -410,6 +410,9 @@ pub struct SqliteStore {
     fence: Option<swarm_kernel_core::traits::WriteFence>,
     /// The sessions the current request's authorization relied on.
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
+    /// The secret that approves the next act of an operator, until that act
+    /// ([`swarm_kernel_core::operator::OperatorStore::rely_on_secret`]).
+    pub(crate) verified: Option<swarm_kernel_core::operator::Verified>,
     /// A write was refused by [`Self::fence`].
     fence_tripped: bool,
     /// Damaged rows met by reads since [`DamageStore::take_damage`].
@@ -691,6 +694,7 @@ impl SqliteStore {
             held: false,
             fence: None,
             relied: Vec::new(),
+            verified: None,
             fence_tripped: false,
             damage: Default::default(),
             left_out: "[]".to_owned(),
@@ -3978,7 +3982,6 @@ impl SqliteStore {
             "paseo_shadow_lineage",
             "paseo_shadow_gaps",
             "operator_passphrase",
-            "operator_attempts",
             "operator_grants",
             "intents",
             "credentials",

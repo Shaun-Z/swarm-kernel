@@ -51,12 +51,14 @@ mod tests {
     }
 
     fn failures(s: &SqliteStore) -> u32 {
-        s.attempts().unwrap().failures
+        s.attempts(&OP.parse().unwrap()).unwrap().unwrap().failures
     }
 
     fn set_failures(c: &Connection, n: u32) {
         c.execute_batch(&format!(
-            "INSERT OR REPLACE INTO operator_attempts (id, failures) VALUES (1, {n})"
+            "PRAGMA foreign_keys = OFF;
+             INSERT OR REPLACE INTO operator_passphrase
+                 VALUES ('{OP}', 'p', 'r', 1, 1, 1, {n}, {n}, 1)"
         ))
         .unwrap();
     }
