@@ -2232,7 +2232,8 @@ mod tests {
             ("message.get", one.clone(), 1),
             ("lineage.get", of.clone(), 1),
             ("intent.list", of.clone(), 1),
-            ("paseo.swarm.mode.get", of.clone(), 0),
+            // An error with data.
+            ("paseo.swarm.mode.get", of.clone(), 1),
             ("policy.get", of.clone(), 1),
         ];
         for (method, params, least) in reads {
