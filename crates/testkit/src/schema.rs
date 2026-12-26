@@ -466,13 +466,14 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
     };
     let mut out = Vec::new();
     for event in events {
-        let name = event.name().as_str();
         let frame = event.frame().unwrap_or_default();
         let frame: Value = serde_json::from_slice(&frame).unwrap_or_default();
-        let mut faults = r.faults("event", &frame, caller.extension);
-        let params = frame.get("params").unwrap_or(&Value::Null);
-        faults.extend(r.faults(&format!("{name}.params"), params, caller.extension));
-        out.extend(faults.into_iter().map(|f| format!("{name}{f}")));
+        out.extend(event_faults(
+            r,
+            event.name().as_str(),
+            &frame,
+            caller.extension,
+        ));
     }
     let (Ok(request), Ok(answer)) = (
         serde_json::from_slice::<Value>(payload),
@@ -505,6 +506,14 @@ pub fn answer_faults(caller: &Caller, payload: &[u8], raw: &[u8], events: &[Even
         }
     }
     out
+}
+
+/// What is wrong with the whole `frame` of an event, and with its params.
+fn event_faults(r: &Registry, name: &str, frame: &Value, echo: bool) -> Vec<String> {
+    let mut faults = r.faults("event", frame, echo);
+    let params = frame.get("params").unwrap_or(&Value::Null);
+    faults.extend(r.faults(&format!("{name}.params"), params, echo));
+    faults.iter().map(|f| format!("{name}{f}")).collect()
 }
 
 /// Every test that makes a call compares the answer with the schemas.
@@ -775,6 +784,26 @@ mod tests {
         }
         assert!(refs > 100, "only {refs} references read");
         assert!(out.is_empty(), "{out:#?}");
+    }
+
+    #[test]
+    fn an_event_is_compared_as_a_whole() {
+        use serde_json::json;
+        let swarm = "swarm_0123456789ABCDEFGHJKMNPQRS";
+        let of = |frame: Value| event_faults(Registry::get(), "inbox.available", &frame, false);
+        let sound = json!({"event": "inbox.available", "params": {"swarm_id": swarm}});
+        assert!(of(sound.clone()).is_empty());
+        for (at, value) in [
+            ("event", json!("no name")),
+            ("more", json!(1)),
+            ("params", json!({})),
+            ("params", json!({"swarm_id": "x"})),
+            ("params", json!({"swarm_id": swarm, "more": 1})),
+        ] {
+            let mut bad = sound.clone();
+            bad[at] = value;
+            assert_eq!(of(bad.clone()).len(), 1, "{bad}");
+        }
     }
 
     #[test]
