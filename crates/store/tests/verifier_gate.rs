@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(raw(&w.h).execute(sql, []).unwrap(), 1);
     }
 
-    const LOOKS_NEVER_SWITCHED: &str = "UPDATE swarm_authority SET mode_revision = 0 WHERE swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS'";
+    const LOOKS_NEVER_SWITCHED: &str = "UPDATE paseo_swarms SET mode_revision = 0 WHERE swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS'";
 
     /// Every operator needs an approval for these on a Swarm that was ever switched.
     fn always_gated(w: &World) -> Vec<(&'static str, Value)> {
@@ -531,6 +531,7 @@ mod tests {
                 "proposals",
                 "operations",
                 "swarm_authority",
+                "paseo_swarms",
             ]
             .iter()
             .flat_map(|t| {
@@ -630,7 +631,7 @@ mod tests {
                             }
                             met += usize::from(lost_any(&w.h));
                         }
-                        let kept = w.rows("SELECT CAST(mode_revision AS TEXT) FROM swarm_authority ORDER BY swarm_id");
+                        let kept = w.rows("SELECT CAST(mode_revision AS TEXT) FROM paseo_swarms ORDER BY swarm_id");
                         assert_eq!(raw(&w.h).execute(LOOKS_NEVER_SWITCHED, []).unwrap(), 1);
                         if restart {
                             match w.h.restart() {
@@ -648,7 +649,7 @@ mod tests {
                             continue;
                         }
                         let sql = format!(
-                            "UPDATE swarm_authority SET mode_revision = {} WHERE swarm_id = '{SWARM}'",
+                            "UPDATE paseo_swarms SET mode_revision = {} WHERE swarm_id = '{SWARM}'",
                             kept[0]
                         );
                         raw(&w.h).execute(&sql, []).unwrap();
@@ -782,6 +783,7 @@ mod tests {
             let mut w = make();
             for table in [
                 "swarm_authority",
+                "paseo_swarms",
                 "swarm_transitions",
                 "handbacks",
                 "swarms",

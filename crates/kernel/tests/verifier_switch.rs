@@ -305,11 +305,11 @@ mod tests {
 
         /// What both directions name.
         fn both(&mut self, to: &str) -> Value {
-            let of = |c: &str| format!("SELECT {c} FROM swarm_authority");
             let host = json!({"control_revision": 7, "worker_ref": "worker-1", "barrier": {
                 "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}});
             json!({"swarm_id": SWARM, "operation_id": self.op(), "to": to,
-                "expected_mode_revision": self.number(&of("mode_revision")),
+                "expected_mode_revision": self.number(
+"SELECT coalesce(max(mode_revision), 0) FROM paseo_swarms"),
                 "expected_policy_revision": self.number("SELECT max(revision) FROM policies"),
                 "drain_timeout_ms": 60_000, "host": host})
         }
@@ -322,7 +322,9 @@ mod tests {
 
         fn home(&mut self) -> Value {
             let mut p = self.both("kernel");
-            let of = |c: &str| format!("SELECT {c} FROM swarm_authority");
+            let of = |c: &str| {
+                format!("SELECT {c} FROM swarm_authority JOIN paseo_swarms USING (swarm_id)")
+            };
             let policy = self
                 .rows("SELECT CAST(policy AS TEXT) FROM policies ORDER BY revision DESC LIMIT 1");
             let mut wire: PolicyWire = serde_json::from_str(&policy[0]).unwrap();
@@ -402,7 +404,7 @@ mod tests {
 
     fn window(w: &mut World) -> Value {
         let policy = w.number("SELECT max(revision) FROM policies");
-        let mode = w.number("SELECT mode_revision FROM swarm_authority");
+        let mode = w.number("SELECT mode_revision FROM paseo_swarms");
         json!({"swarm_id": SWARM, "observer": OBS, "operation_id": w.op(),
             "policy_revision": policy, "control_revision": 4, "mode_revision": mode,
             "trust": {"host": "sandboxed", "operator_approved_baseline": true,
@@ -1056,9 +1058,11 @@ mod tests {
     }
 
     /// The tables that the text rests on.
-    const SHOWN: [&str; 8] = [
+    const SHOWN: [&str; 10] = [
         "policies",
         "swarm_authority",
+        "paseo_swarms",
+        "paseo_intents",
         "sessions",
         "lineage",
         "intents",
@@ -1685,7 +1689,8 @@ mod tests {
         let mut w = World::kernel();
         let p = w.away();
         w.approve(BEGIN, &p);
-        let of = |c: &str| format!("SELECT {c} FROM swarm_authority");
+        let of =
+            |c: &str| format!("SELECT {c} FROM swarm_authority JOIN paseo_swarms USING (swarm_id)");
         let numbers = |w: &World| {
             (
                 w.number(&of("lineage_revision")),
@@ -2197,7 +2202,7 @@ mod tests {
     fn only_an_operator_changes_what_a_switch_to_native_names() {
         let mut w = World::kernel();
         let named = "SELECT mode_revision || ' ' || (SELECT max(revision) FROM policies)
-            FROM swarm_authority";
+            FROM paseo_swarms";
         let before = w.rows(named);
         let holder = w.holder("lead");
         for (who, method, make) in every() {
@@ -2311,7 +2316,7 @@ mod tests {
             assert!(open.iter().all(|s| !sessions.contains(s)));
             assert!(w.rows(living).iter().all(|m| !lived.contains(m)));
             assert_eq!(w.number("SELECT count(*) FROM intents WHERE state NOT IN ('done', 'failed', 'cancelled')"), 0);
-            let at = "SELECT placement_project || ' ' || placement_workspace FROM swarm_authority";
+            let at = "SELECT placement_project || ' ' || placement_workspace FROM paseo_swarms";
             assert_eq!(w.rows(at), ["p w"]);
         }
     }

@@ -721,7 +721,7 @@ mod tests {
             "expected_session": w.session_of("bob")}]);
         w.place_is("HOLDER-place", &rebind);
         let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
-        let sql = "SELECT placed_by FROM swarm_authority";
+        let sql = "SELECT placed_by FROM paseo_swarms";
         let by = rusqlite::Connection::open(file)
             .unwrap()
             .query_row(sql, [], |r| r.get::<_, String>(0));
@@ -739,34 +739,33 @@ mod tests {
     /// place of the holder, so the work ends.
     #[test]
     fn work_whose_place_cannot_be_read_ends() {
-        for (set, state) in [
-            "placement_project = NULL",
-            "placement_workspace = NULL",
-            "placement = 'x'",
-            "placed_by = NULL",
-            "placed_by = ''",
-            "placed_by = 'operator '",
-            "placement_project = NULL, placement_workspace = NULL",
-        ]
-        .map(|set| (set, "cancelled"))
-        .into_iter()
-        .chain([
-            // The whole form of a created Swarm, whose place only an operator sets.
+        let part = "UPDATE paseo_intents SET {set} WHERE intent_id IN
+            (SELECT intent_id FROM intents WHERE member_id = 'grace' AND kind = 'create')";
+        let own = "UPDATE intents SET {set} WHERE member_id = 'grace' AND kind = 'create'";
+        for (table, set, state) in [
+            (part, "placement_project = ''", "cancelled"),
+            (part, "placement_workspace = ''", "cancelled"),
+            (part, "placed_by = ''", "cancelled"),
+            (part, "placed_by = 'operator '", "cancelled"),
             (
-                "placement_project = NULL, placement_workspace = NULL, placed_by = NULL,
-                 placement = 'x'",
-                "pending",
+                part,
+                "placement_project = '', placement_workspace = ''",
+                "cancelled",
             ),
-        ]) {
+            (part, "swarm_id = 'x'", "cancelled"),
+            (part, "intent_id = 'x'", "cancelled"),
+            (own, "placement = 'x'", "cancelled"),
+            // Only one of the mark and the row says that there is a place.
+            (own, "has_part = 0", "cancelled"),
+            (own, "has_part = 0, placement = 'x'", "cancelled"),
+        ] {
             let mut w = World::new();
             grace(&mut w);
             let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
             let db = rusqlite::Connection::open(file).unwrap();
             db.execute_batch("PRAGMA ignore_check_constraints = 1; PRAGMA foreign_keys = 0")
                 .unwrap();
-            let sql = |set: &str| {
-                format!("UPDATE intents SET {set} WHERE member_id = 'grace' AND kind = 'create'")
-            };
+            let sql = |set: &str| table.replace("{set}", set);
             assert_eq!(db.execute(&sql(set), []), Ok(1), "{set}");
             w.rotate();
             let query = "SELECT state FROM intents WHERE member_id = 'grace' AND kind = 'create'";

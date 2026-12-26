@@ -304,7 +304,7 @@ mod tests {
             .collect()
     }
 
-    const TABLES: [(&str, &str); 12] = [
+    const TABLES: [(&str, &str); 13] = [
         ("deliveries", "swarm"),
         ("messages", "swarm"),
         ("lanes", "swarm"),
@@ -315,6 +315,7 @@ mod tests {
         ("proposals", "swarm_id"),
         ("sessions", "swarm_id"),
         ("swarm_authority", "swarm_id"),
+        ("paseo_swarms", "swarm_id"),
         ("shadow_windows", "swarm_id"),
         ("shadow_attempts", "window_id"),
     ];
@@ -1884,8 +1885,9 @@ mod tests {
                 "DELETE FROM switch_settlements WHERE transition_id IN
                      (SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}');
                  DELETE FROM swarm_transitions WHERE swarm_id = '{BAD}';
-                 UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow',
-                     mode_revision = 0 WHERE swarm_id = '{BAD}'"
+                 UPDATE swarm_authority SET authority = 'native' WHERE swarm_id = '{BAD}';
+                 UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0
+                     WHERE swarm_id = '{BAD}'"
             ),
         );
         let p = json!({"operation_id": "op-settle", "transition_id": transition(&h),
@@ -1911,9 +1913,10 @@ mod tests {
         ]
     }
 
-    const SWITCH: [(&str, &str); 2] = [
+    const SWITCH: [(&str, &str); 3] = [
         ("swarm_transitions", "swarm_id"),
         ("swarm_authority", "swarm_id"),
+        ("paseo_swarms", "swarm_id"),
     ];
 
     #[test]
@@ -1921,6 +1924,7 @@ mod tests {
         let tables = [
             SWITCH[0],
             SWITCH[1],
+            SWITCH[2],
             ("switch_manifest", "transition_id"),
             ("operator_grants", "swarm_id"),
         ];
@@ -2188,11 +2192,13 @@ mod tests {
                 .execute("UPDATE counters SET value = 1000", [])
                 .unwrap();
             if native {
-                let sql = format!(
-                    "UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow', mode_revision = 0
-                     WHERE swarm_id = '{BAD}'"
-                );
-                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                for set in [
+                    "swarm_authority SET authority = 'native'",
+                    "paseo_swarms SET native_mode = 'shadow', mode_revision = 0",
+                ] {
+                    let sql = format!("UPDATE {set} WHERE swarm_id = '{BAD}'");
+                    assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                }
             }
             h.clock.advance(5_000);
             h.tick().unwrap();
@@ -3308,8 +3314,8 @@ mod tests {
         raw(&h)
             .execute_batch(
                 "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
-                 UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow',
-                     mode_revision = 0;
+                 UPDATE swarm_authority SET authority = 'native';
+                     UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
                  DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
             )
             .unwrap();
@@ -3755,7 +3761,7 @@ mod tests {
             ("intents", "state"),
             ("proposals", "state"),
             ("swarm_authority", "authority"),
-            ("swarm_authority", "native_mode"),
+            ("paseo_swarms", "native_mode"),
         ];
 
         /// Part `n` of every value of the fixture's rows of `BAD`. The start marks `BAD`
@@ -5678,7 +5684,7 @@ mod tests {
             ("intents", "state"),
             ("proposals", "state"),
             ("swarm_authority", "authority"),
-            ("swarm_authority", "native_mode"),
+            ("paseo_swarms", "native_mode"),
             ("swarm_transitions", "phase"),
             ("shadow_observations", "fact"),
             ("shadow_observations", "operation"),
@@ -5964,8 +5970,8 @@ mod tests {
             raw(&h)
                 .execute_batch(
                     "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
-                     UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow',
-                         mode_revision = 0;
+                     UPDATE swarm_authority SET authority = 'native';
+                         UPDATE paseo_swarms SET native_mode = 'shadow', mode_revision = 0;
                      DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
                 )
                 .unwrap();
@@ -6153,6 +6159,7 @@ mod tests {
             let mut tables = SHADOW.to_vec();
             tables.extend([
                 ("swarm_authority", "swarm_id"),
+                ("paseo_swarms", "swarm_id"),
                 ("policies", "swarm_id"),
                 ("swarms", "swarm_id"),
             ]);
@@ -6324,6 +6331,7 @@ mod tests {
                         ("lineage", "swarm_id"),
                         ("policies", "swarm_id"),
                         ("swarm_authority", "swarm_id"),
+                        ("paseo_swarms", "swarm_id"),
                         ("swarms", "swarm_id"),
                     ]);
                 }
@@ -7581,7 +7589,8 @@ mod tests {
                 raw(&h)
                     .execute_batch(&format!(
                         "DELETE FROM switch_settlements; DELETE FROM swarm_transitions;
-                         UPDATE swarm_authority SET authority = 'native', mode_revision = 0;
+                         UPDATE swarm_authority SET authority = 'native';
+                         UPDATE paseo_swarms SET mode_revision = 0;
                          UPDATE swarm_authority SET authority = '{authority}'
                            WHERE swarm_id = '{BAD}'"
                     ))
@@ -7765,7 +7774,7 @@ mod tests {
                 (harness, "7"),
             ] {
                 let sql =
-                    format!("UPDATE swarm_authority SET mode_revision = {n} WHERE swarm_id = $BAD");
+                    format!("UPDATE paseo_swarms SET mode_revision = {n} WHERE swarm_id = $BAD");
                 found(world, &sql, "authority");
             }
             // Without its transition the Swarm would have to be as it was registered.
@@ -8720,11 +8729,13 @@ mod tests {
         #[test]
         fn an_authority_record_that_contradicts_itself_marks_its_swarm() {
             for set in [
-                "placement_project = 'p', placement_workspace = NULL",
-                "registration_title = 't', registration_project = NULL",
-                "created_title = 'title'",
+                "paseo_swarms SET placement_project = 'p', placement_workspace = ''",
+                "paseo_swarms SET placed_by = 'operator'",
+                "paseo_swarms SET registration_title = 't', registration_project = ''",
+                "paseo_swarms SET registration_revision = 1",
+                "swarm_authority SET created_title = 'title'",
             ] {
-                let sql = format!("UPDATE swarm_authority SET {set} WHERE swarm_id = $BAD");
+                let sql = format!("UPDATE {set} WHERE swarm_id = $BAD");
                 found(harness, &sql, "authority");
             }
         }
@@ -11394,11 +11405,10 @@ mod tests {
                 let batch = |sql: &str| raw(&h).execute_batch(sql).unwrap();
                 batch(&format!(
                     "CREATE TABLE kept AS SELECT * FROM swarm_authority WHERE swarm_id = '{BAD}';
-                     UPDATE swarm_authority SET origin = 'created', mode_revision = 0,
-                         placement_revision = 0, placement_project = NULL,
-                         placement_workspace = NULL, registration_project = NULL,
-                         registration_workspace = NULL, registration_title = NULL,
-                         registration_revision = 0 WHERE swarm_id = '{BAD}'"
+                     CREATE TABLE kept_part AS SELECT * FROM paseo_swarms WHERE swarm_id = '{BAD}';
+                     DELETE FROM paseo_swarms WHERE swarm_id = '{BAD}';
+                     UPDATE swarm_authority SET origin = 'created', placement_revision = 0
+                         WHERE swarm_id = '{BAD}'"
                 ));
                 done(&mut h, &o, "session.open", &p);
                 raw(&h)
@@ -11406,7 +11416,8 @@ mod tests {
                         "UPDATE kept SET lineage_revision = (SELECT lineage_revision
                              FROM swarm_authority WHERE swarm_id = '{BAD}');
                          DELETE FROM swarm_authority WHERE swarm_id = '{BAD}';
-                         INSERT INTO swarm_authority SELECT * FROM kept; DROP TABLE kept"
+                         INSERT INTO swarm_authority SELECT * FROM kept; DROP TABLE kept;
+INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     ))
                     .unwrap();
             }
@@ -11468,8 +11479,9 @@ mod tests {
                 assert!(r.contains("\"result\""), "{lost}: {r}");
                 let now = |column: &str| -> u64 {
                     let sql = format!(
-                        "SELECT CAST({column} AS TEXT) FROM swarm_authority AS a JOIN policies
-                         AS p ON p.swarm_id = a.swarm_id WHERE a.swarm_id = '{BAD}'"
+                        "SELECT CAST({column} AS TEXT) FROM swarm_authority AS a
+                         JOIN paseo_swarms USING (swarm_id)
+                         JOIN policies AS p USING (swarm_id) WHERE swarm_id = '{BAD}'"
                     );
                     rows(&h, &sql)[0].parse().unwrap()
                 };
@@ -12153,11 +12165,11 @@ mod tests {
                         .execute_batch(&format!(
                             "CREATE TABLE kept AS SELECT * FROM swarm_authority
                                  WHERE swarm_id = '{BAD}';
-                             UPDATE swarm_authority SET origin = 'created', mode_revision = 0,
-                                 placement_revision = 0, placement_project = NULL,
-                                 placement_workspace = NULL, placed_by = NULL,
-                                 registration_project = NULL, registration_workspace = NULL,
-                                 registration_title = NULL, registration_revision = 0 WHERE swarm_id = '{BAD}'"
+                             CREATE TABLE kept_part AS SELECT * FROM paseo_swarms
+                                 WHERE swarm_id = '{BAD}';
+                             DELETE FROM paseo_swarms WHERE swarm_id = '{BAD}';
+                             UPDATE swarm_authority SET origin = 'created',
+                                 placement_revision = 0 WHERE swarm_id = '{BAD}'"
                         ))
                         .unwrap();
                     let o = caller(&self.h, "operator");
@@ -12167,7 +12179,8 @@ mod tests {
                             "UPDATE kept SET lineage_revision = (SELECT lineage_revision
                                  FROM swarm_authority WHERE swarm_id = '{BAD}');
                              DELETE FROM swarm_authority WHERE swarm_id = '{BAD}';
-                             INSERT INTO swarm_authority SELECT * FROM kept; DROP TABLE kept"
+                             INSERT INTO swarm_authority SELECT * FROM kept; DROP TABLE kept;
+INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         ))
                         .unwrap();
                 }
@@ -14045,7 +14058,7 @@ mod tests {
                 &["pending", "approved", "rejected", "expired", "superseded"],
             ),
             ("swarm_authority", "authority", &["native", "kernel"]),
-            ("swarm_authority", "native_mode", &["off", "shadow"]),
+            ("paseo_swarms", "native_mode", &["off", "shadow"]),
             ("swarm_transitions", "from_authority", &["native", "kernel"]),
             (
                 "swarm_transitions",
@@ -14321,7 +14334,7 @@ mod tests {
                 "another driver of the same operator, for a session without a driver's credential",
             ),
             (
-                "swarm_authority.native_mode",
+                "paseo_swarms.native_mode",
                 "",
                 &["now: the Swarm is *"],
                 "what the native host does; a commit to `kernel` keeps it",
@@ -14474,7 +14487,12 @@ mod tests {
             ("intents.expires_at", "", HIRED, "a time of an open task"),
             ("intents.issued_at", "", HIRED, "a time of an open task"),
             ("intents.replay_key", "", HIRED, "nothing else says it"),
-            ("intents.project_ref", "", HIRED, "nothing else says it"),
+            (
+                "paseo_intents.project_ref",
+                "",
+                HIRED,
+                "nothing else says it",
+            ),
             (
                 "intents.origin",
                 "",
@@ -14571,6 +14589,13 @@ mod tests {
             "lineage.grants",
             "member_launch.binding_kind",
             "messages.content",
+            "paseo_swarms.placed_by",
+            "paseo_swarms.placement_project",
+            "paseo_swarms.placement_workspace",
+            "paseo_swarms.registration_project",
+            "paseo_swarms.registration_revision",
+            "paseo_swarms.registration_title",
+            "paseo_swarms.registration_workspace",
             "proposals.grants",
             "sessions.epoch",
             "sessions.swarm_id",
@@ -14578,14 +14603,8 @@ mod tests {
             "swarm_authority.created_placement",
             "swarm_authority.created_title",
             "swarm_authority.origin",
-            "swarm_authority.placement_project",
             "swarm_authority.placement_revision",
-            "swarm_authority.placement_workspace",
             "swarm_authority.registered_at",
-            "swarm_authority.registration_project",
-            "swarm_authority.registration_revision",
-            "swarm_authority.registration_title",
-            "swarm_authority.registration_workspace",
             "swarm_transitions.auth_method",
             "swarm_transitions.begin_params",
             "swarm_transitions.committed_at",
@@ -14674,6 +14693,7 @@ mod tests {
             "grants",
             "handback_items",
             "handbacks",
+            "paseo_swarms",
             "sessions",
             "swarm_authority",
             "swarm_transitions",
@@ -14908,6 +14928,7 @@ mod tests {
                 ("switch_settlements", format!("transition_id = '{t}'")),
                 ("operations", "operation_id = 'op-begin'".to_owned()),
                 ("swarm_authority", format!("swarm_id = '{BAD}'")),
+                ("paseo_swarms", format!("swarm_id = '{BAD}'")),
                 ("handback_items", format!("handback_id IN {back}")),
                 ("handbacks", "1".to_owned()),
             ] {
@@ -15220,7 +15241,7 @@ mod tests {
                     sent,
                     vec![
                         (first("swarm_authority", "authority = 'native'"), false),
-                        (first("swarm_authority", "mode_revision = 7"), false),
+                        (first("paseo_swarms", "mode_revision = 7"), false),
                         (first("credentials", "member = 'lead'"), false),
                         (
                             "UPDATE deliveries SET state = 'consumed'
@@ -16118,6 +16139,16 @@ mod tests {
         fn sound(begin: fn() -> H) -> H {
             let mut h = begin();
             super::gains::counted(&raw(&h));
+            // Each Swarm has an intent with a part of the extension.
+            raw(&h)
+                .execute_batch(
+                    "INSERT OR IGNORE INTO paseo_intents
+                         SELECT min(intent_id), swarm_id, '', '', '', 'p', x'' FROM intents
+                         GROUP BY swarm_id;
+                     UPDATE intents SET has_part = 1
+                         WHERE intent_id IN (SELECT intent_id FROM paseo_intents)",
+                )
+                .unwrap();
             h.service.store_mut().node_id(h.node).unwrap();
             h
         }
@@ -17153,10 +17184,10 @@ mod tests {
             "deliveries.admission_order",
             "intents.binding_kind",
             "intents.member_id",
-            "intents.project_ref",
             "intents.replay_key",
             "lineage.parent_member_id",
             "lineage.provider",
+            "paseo_intents.project_ref",
             "proposals.member_id",
             "proposals.parent_member_id",
             "proposals.provider",
@@ -17919,6 +17950,7 @@ mod tests {
                 ("credentials", "swarm_id"),
                 ("sessions", "swarm_id"),
                 ("swarm_authority", "swarm_id"),
+                ("paseo_swarms", "swarm_id"),
                 ("swarms", "swarm_id"),
                 ("deliveries", "swarm"),
                 ("intents", "swarm_id"),
@@ -18294,6 +18326,7 @@ mod tests {
                     "sessions SET epoch = ",
                     "sessions SET driver = ",
                     "swarm_authority ",
+                    "paseo_swarms ",
                     "credentials SET session_id = ",
                     "credentials SET swarm_id = ",
                 ]),
@@ -18305,6 +18338,7 @@ mod tests {
                     "policies SET revision = ",
                     "policies SET committed_at = ",
                     "swarm_authority ",
+                    "paseo_swarms ",
                 ]),
                 _ => unreachable!("{what}"),
             }
@@ -18727,6 +18761,7 @@ mod tests {
                 "credentials ",
                 "sessions ",
                 "swarm_authority ",
+                "paseo_swarms ",
                 "intents ",
             ];
             let mut damages = swept();
@@ -19883,7 +19918,8 @@ mod tests {
             let n = |sql: &str| -> i64 { raw(&h).query_row(sql, [BAD], |r| r.get(0)).unwrap() };
             let of = |what: &str| {
                 n(&format!(
-                    "SELECT {what} FROM swarm_authority WHERE swarm_id = ?1"
+                    "SELECT {what} FROM swarm_authority JOIN paseo_swarms USING (swarm_id)
+ WHERE swarm_id = ?1"
                 ))
             };
             let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",

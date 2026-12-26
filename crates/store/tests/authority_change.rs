@@ -668,12 +668,13 @@ mod tests {
             // have marked the Swarm.
             let p = self.rows(&format!(
                 "SELECT json_object('swarm_id', a.swarm_id, 'native_mode', 'off',
-                    'expected_mode_revision', a.mode_revision,
+                    'expected_mode_revision', e.mode_revision,
                     'expected_policy_revision', p.revision,
                     'expected_lineage_revision', a.lineage_revision,
                     'expected_placement_revision', a.placement_revision,
                     'expected_driver_epoch', a.driver_epoch)
                  FROM swarm_authority AS a JOIN policies AS p USING (swarm_id)
+                     JOIN paseo_swarms AS e USING (swarm_id)
                  WHERE a.swarm_id = '{SWARM}'"
             ));
             let mut p: Value = serde_json::from_str(&p[0]).unwrap();

@@ -158,11 +158,11 @@ mod tests {
         ),
         (
             "authority: unknown mode",
-            "UPDATE swarm_authority SET native_mode = 'garbage'",
+            "UPDATE paseo_swarms SET native_mode = 'garbage'",
         ),
         (
             "authority: bad mode revision",
-            "UPDATE swarm_authority SET mode_revision = -1",
+            "UPDATE paseo_swarms SET mode_revision = -1",
         ),
         (
             "authority: bad lineage revision",
