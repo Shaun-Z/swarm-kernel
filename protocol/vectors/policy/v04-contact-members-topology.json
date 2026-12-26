@@ -2,7 +2,7 @@
   "id": "policy-v04-contact-members-topology",
   "spec_section": "15.6",
   "applies_to": "kernel",
-  "description": "SPEC \u00a715.6 \u2014 the rule-4 topology exception applies only to generated members and requires at least one explicit team.message grant in the member's own effective grants (omitted default grants do not count): the member may message its direct parent and every contact_members entry while its chain is live; outsiders remain denied and a configured member gets no exception. Case-based helper adapter (member/member_origin/parent_member_id/member_grants/ancestor_active/capability/scope/expected_allowed); send and capability.check must agree. [ATK-050, ATK-004]",
+  "description": "SPEC \u00a715.6 \u2014 the rule-4 topology exception applies only to generated members and requires at least one explicit team.message grant in the member's own effective grants (omitted default grants do not count for the exception, but the general rule allows such a member the same recipients): the member may message its direct parent and every contact_members entry while its chain is live; outsiders remain denied and a configured member gets no exception. Case-based helper adapter (member/member_origin/parent_member_id/member_grants/ancestor_active/capability/scope/expected_allowed); send and capability.check must agree. [ATK-050, ATK-004]",
   "input": {
     "fixture": {
       "policy": {
@@ -167,14 +167,14 @@
         "expected_allowed": false
       },
       {
-        "name": "generated_without_explicit_team_message_denied",
+        "name": "generated_with_default_rules_allowed_by_the_general_rule",
         "member": "child",
         "member_origin": "generated",
         "parent_member_id": "parent",
         "member_grants": null,
         "capability": "team.message",
         "scope": "parent",
-        "expected_allowed": false
+        "expected_allowed": true
       },
       {
         "name": "generated_empty_grants_denied",
