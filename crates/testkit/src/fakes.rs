@@ -170,6 +170,11 @@ impl Failpoints {
         lock(&self.hooks).0.insert(point, Box::new(action));
     }
 
+    /// Whether another connection may write during the next call ([`Self::hook`]).
+    pub fn hooked(&self) -> bool {
+        !lock(&self.hooks).0.is_empty()
+    }
+
     /// How often `point` was checked.
     pub fn hits(&self, point: &'static str) -> u64 {
         lock(&self.inner).hits.get(point).copied().unwrap_or(0)

@@ -27,7 +27,7 @@ use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::LifecycleStore;
-use swarm_kernel_core::operator::OperatorStore;
+use swarm_kernel_core::operator::{Auth, OperatorStore};
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
@@ -214,8 +214,9 @@ pub struct Service<S: Store> {
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and what is pending.
     available: BTreeMap<DriverId, Available>,
-    /// Wake-ups that a failed read lost after a commit: the tick tries them again
-    /// (EVENTS-AUDIT, Lead #336, #342).
+    /// Wake-ups for the next timer pass: those that a failed read lost after a commit
+    /// (EVENTS-AUDIT, Lead #336, #342), and those of members to whom a waiting delivery
+    /// ended, so that the next one of its pair can go (SPEC §7.1).
     missed_wakes: BTreeSet<Wake>,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7), apart for the
     /// connections with the `ext.paseo` echo (`true`) and without: who has no echo cannot
@@ -244,7 +245,7 @@ pub struct Service<S: Store> {
     pub(crate) request_digest: Option<[u8; 32]>,
     /// How the request being handled was authorized (SPEC §12.4), recorded with its
     /// operation.
-    pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
+    pub(crate) auth: Option<Auth>,
     /// `capability.check` budgets (SPEC §14.11, §15.3).
     pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
@@ -1325,6 +1326,19 @@ impl<S: Store> Service<S> {
             // An answer may have left it out until this change settled it.
             self.hint_inbox(&record.message_id.swarm, &record.recipient);
         }
+        if w.expected.state == DeliveryState::Queued
+            && !matches!(
+                record.status.state,
+                DeliveryState::Queued | DeliveryState::Dispatching
+            )
+        {
+            // The next message of the pair waited for this one (SPEC §7.1). The next timer
+            // pass looks once for all that ended, whether one waits.
+            self.missed_wakes.insert(Wake::Member(
+                record.message_id.swarm,
+                record.recipient.clone(),
+            ));
+        }
         self.state_event(&record)
     }
 
@@ -1695,6 +1709,11 @@ impl<S: Store> Service<S> {
     /// Statuses of deliveries for tests and diagnostics.
     pub fn delivery_status(&self, id: &DeliveryId) -> Result<Option<DeliveryStatus>, KernelError> {
         Ok(self.store.delivery(id)?.map(|d| d.status))
+    }
+
+    /// How this request was authorized, at the end of an audit detail (SPEC §12.4).
+    pub(crate) fn authorized(&self) -> String {
+        Auth::note(self.auth.as_ref())
     }
 
     /// `PrincipalRef` of the caller, for audit details.

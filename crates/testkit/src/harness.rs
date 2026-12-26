@@ -17,8 +17,8 @@ use swarm_kernel_core::ids::{
     ProjectId, Seq, SessionId, SwarmId,
 };
 use swarm_kernel_core::operator::{
-    Acceptance, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Secret, SeenSession,
-    StoredHash, Verified,
+    Acceptance, GateKind, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Secret,
+    SeenSession, StoredHash, Verified, gate_kind,
 };
 use swarm_kernel_core::traits::{
     DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
@@ -730,9 +730,18 @@ impl<S: FixtureStore> Harness<S> {
     fn send_on(&mut self, caller: &Caller, mut conn: Connection, payload: &[u8]) -> Response {
         let response = match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
+                let gated = matches!(caller.principal, PrincipalRef::Operator(_))
+                    && gate_kind(method.as_str()) == Some(GateKind::Operation)
+                    // The events of another connection are not those of this call.
+                    && !self.faults.hooked();
+                let before = gated.then(|| self.service.store().audit_details().len());
                 let reply = self.service.handle(caller, method, params);
                 let raw = conn.complete(id, &reply).unwrap_or_default();
-                decode_response(raw, reply.events, false)
+                let response = decode_response(raw, reply.events, false);
+                if let (Some(before), Some(_)) = (before, response.ok()) {
+                    self.says_how_authorized(method, before);
+                }
+                response
             }
             Step::Respond { reply, close } => {
                 decode_response(reply.unwrap_or_default(), Vec::new(), close)
@@ -741,6 +750,27 @@ impl<S: FixtureStore> Harness<S> {
         };
         crate::schema::hold(caller, payload, &response.raw, &response.events);
         response
+    }
+
+    /// Every test that makes a gated operation looks in the audit events that it wrote for how
+    /// it was authorized, with the grant that it used (SPEC §12.4 "Recording"). The answer to
+    /// a repeated call writes none.
+    fn says_how_authorized(&self, method: Method, before: usize) {
+        let all = self.service.store().audit_details();
+        let (used, own): (Vec<_>, Vec<_>) = all
+            .iter()
+            .skip(before)
+            .partition(|(kind, _)| kind == "operator.grant.consumed");
+        let grant = used.first().and_then(|(_, d)| d.split(' ').nth(1));
+        let want = grant.map_or_else(
+            || " auth_method token grant -".to_owned(),
+            |g| format!(" auth_method token+passphrase grant {g}"),
+        );
+        assert!(
+            own.is_empty() || own.iter().any(|(_, d)| d.contains(&want)),
+            "no audit event of {} has{want}: {own:?}",
+            method.as_str()
+        );
     }
 
     pub fn tick(&mut self) -> Result<Vec<Event>, String> {

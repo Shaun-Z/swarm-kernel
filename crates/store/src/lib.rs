@@ -2403,7 +2403,7 @@ impl ControlStore for SqliteStore {
                 },
                 &AuditEvent {
                     kind: "swarm.registered",
-                    detail: swarm.swarm_id.to_string(),
+                    detail: format!("{}{}", swarm.swarm_id, Auth::note(operation.auth.as_ref())),
                 },
             )?;
             record_operation(tx, &operation)
@@ -2462,9 +2462,8 @@ impl ControlStore for SqliteStore {
             points::POLICY_COMMIT,
             Of::Swarm(&policy.swarm, "policy, member, session or credential"),
             |tx, faults| {
-                let by = &operation.key.principal;
                 let removed = credential::configured(tx, &policy.swarm)?;
-                commit_policy_in(tx, faults, &policy, operation.at, by, false)?;
+                commit_policy_in(tx, faults, &policy, operation.at, &operation, false)?;
                 credential::settle_in(tx, &policy.swarm, operation.at, &removed, false)?;
                 record_operation(tx, &operation)
             },
@@ -2856,14 +2855,14 @@ pub(crate) fn apply_transitions(
 }
 
 /// The compare-and-set policy write of [`ControlStore::commit_policy`], inside a
-/// caller's transaction (also used by `member.terminate` `stop_all`). Without `by` the
-/// revision keeps the committer of the one it replaces.
+/// caller's transaction (also used by `member.terminate` `stop_all`), for `operation`.
+/// With `keep_committer` the revision keeps the committer of the one it replaces.
 pub(crate) fn commit_policy_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     policy: &PolicyRecord,
     at: WallMs,
-    by: &PrincipalRef,
+    operation: &OperationRecord,
     keep_committer: bool,
 ) -> Result<(), StoreError> {
     let current: Option<i64> = tx
@@ -2898,7 +2897,7 @@ pub(crate) fn commit_policy_in(
             policy.policy_digest,
             policy.policy,
             int(policy.committed_at.0)?,
-            principal(by),
+            principal(&operation.key.principal),
             keep_committer
         ],
     )
@@ -2912,7 +2911,12 @@ pub(crate) fn commit_policy_in(
         },
         &AuditEvent {
             kind: "policy.committed",
-            detail: format!("{} revision {}", policy.swarm, policy.revision),
+            detail: format!(
+                "{} revision {}{}",
+                policy.swarm,
+                policy.revision,
+                Auth::note(operation.auth.as_ref())
+            ),
         },
     )?;
     Ok(())
@@ -3004,6 +3008,7 @@ pub(crate) fn create_swarm_in(
     faults: &dyn FaultInjector,
     c: &swarm_kernel_core::traits::NewSwarm,
     at: WallMs,
+    auth: Option<&Auth>,
 ) -> Result<(), StoreError> {
     let operator = PrincipalRef::Operator(c.operator);
     let row: Option<(bool, i64)> = tx
@@ -3061,7 +3066,7 @@ pub(crate) fn create_swarm_in(
         },
         &AuditEvent {
             kind: "swarm.created",
-            detail: format!("{} origin created", swarm.swarm_id),
+            detail: format!("{} origin created{}", swarm.swarm_id, Auth::note(auth)),
         },
     )?;
     faults.check(points::LIFECYCLE_AFTER_CREATE)?;

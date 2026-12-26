@@ -693,7 +693,8 @@ pub(crate) fn commit_in(
         if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
             return Err(StoreError::Conflict);
         }
-        crate::create_swarm_in(tx, faults, create, w.at)?;
+        let auth = w.operation.as_ref().and_then(|o| o.auth.as_ref());
+        crate::create_swarm_in(tx, faults, create, w.at, auth)?;
     }
     if lineage_revision(tx, &w.swarm)? != w.expected_lineage_revision
         || w.lineage_revision < w.expected_lineage_revision
@@ -830,12 +831,8 @@ pub(crate) fn commit_in(
         crate::credential::issue_in(tx, new, w.at)?;
     }
     if let Some(policy) = &w.policy {
-        let by = w
-            .operation
-            .as_ref()
-            .map(|o| o.key.principal)
-            .ok_or(StoreError::Conflict)?;
-        commit_policy_in(tx, faults, policy, w.at, &by, w.keep_policy_committer)?;
+        let op = w.operation.as_ref().ok_or(StoreError::Conflict)?;
+        commit_policy_in(tx, faults, policy, w.at, op, w.keep_policy_committer)?;
     }
     crate::availability::write_in(tx, &w.availability)?;
     audit_in(tx, w)?;

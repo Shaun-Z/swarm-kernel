@@ -1320,7 +1320,7 @@ impl<S: Store> Service<S> {
             at: self.wall_now(),
             audit: audit(
                 "delivery.resolved",
-                format!("{} {:?}", Self::who(caller), p.action),
+                format!("{} {:?}{}", Self::who(caller), p.action, self.authorized()),
             ),
         };
         let after = DeliveryRecord {

@@ -439,6 +439,16 @@ mod tests {
         assert!(tried > 30, "{tried}");
     }
 
+    /// Nobody is asked for a passphrase to end a waiting message (SPEC §12.4).
+    #[test]
+    fn a_cancel_is_not_approved() {
+        let h = world();
+        let p = json!({"swarm_id": SWARM, "delivery_id": DELIVERY, "action": "cancel",
+            "operation_id": "o"});
+        let e = text(&h, "delivery.resolve", &p).unwrap_err();
+        assert!(e.contains("a cancel needs no approval"), "{e}");
+    }
+
     /// The kind that the text gives for a plan entry which names none is the one of the intent
     /// that the commit writes, whatever the drivers serve, or the commit refuses.
     #[test]

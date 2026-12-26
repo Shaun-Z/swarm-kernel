@@ -374,6 +374,17 @@ pub struct Auth {
     pub grant: Option<GrantId>,
 }
 
+impl Auth {
+    /// What the audit event of a gated operation says of it, after its own text (SPEC
+    /// §12.4 "Recording"). Nothing when no operator authorized the change.
+    pub fn note(auth: Option<&Self>) -> String {
+        auth.map_or_else(String::new, |a| {
+            let grant = a.grant.map_or_else(|| "-".to_owned(), |g| g.to_string());
+            format!(" auth_method {} grant {grant}", a.method.as_str())
+        })
+    }
+}
+
 /// What `OperatorStore::accept_sessions` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Acceptance {

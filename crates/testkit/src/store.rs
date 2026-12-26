@@ -40,8 +40,8 @@ use swarm_kernel_core::lineage::{
     LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow, TerminationReason,
 };
 use swarm_kernel_core::operator::{
-    Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
-    Secret, SeenSession, StoredHash, Verified,
+    Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, OperatorStore,
+    PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
@@ -1612,7 +1612,7 @@ impl ControlStore for MemoryStore {
                 Some(swarm.swarm_id),
                 None,
                 "swarm.registered",
-                swarm.swarm_id.to_string(),
+                format!("{}{}", swarm.swarm_id, Auth::note(operation.auth.as_ref())),
             ));
             t.authority.insert(
                 swarm.swarm_id,
@@ -1644,7 +1644,8 @@ impl ControlStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.write(points::COMMIT_POLICY, |t| {
             let swarm = policy.swarm;
-            commit_policy_in(t, policy, operation.at, Some(operation.key.principal))?;
+            let by = Some(operation.key.principal);
+            commit_policy_in(t, policy, operation.at, by, operation.auth.as_ref())?;
             settle_credentials(t, &swarm, operation.at)?;
             record_operation(t, operation)
         })
@@ -1878,6 +1879,7 @@ fn commit_policy_in(
     policy: PolicyRecord,
     at: WallMs,
     by: Option<PrincipalRef>,
+    auth: Option<&Auth>,
 ) -> Result<(), StoreError> {
     let current = t.policies.get(&policy.swarm).map_or(0, |p| p.revision);
     if current.checked_add(1) != Some(policy.revision) {
@@ -1888,7 +1890,12 @@ fn commit_policy_in(
         Some(policy.swarm),
         None,
         "policy.committed",
-        format!("{} revision {}", policy.swarm, policy.revision),
+        format!(
+            "{} revision {}{}",
+            policy.swarm,
+            policy.revision,
+            Auth::note(auth)
+        ),
     ));
     if let Some(by) = by {
         t.shadow.committers.insert(policy.swarm, by);
@@ -3038,6 +3045,7 @@ fn create_swarm_in(
     t: &mut Tables,
     c: &swarm_kernel_core::traits::NewSwarm,
     at: WallMs,
+    auth: Option<&Auth>,
 ) -> Result<(), StoreError> {
     let operator = PrincipalRef::Operator(c.operator);
     let live = t
@@ -3074,7 +3082,7 @@ fn create_swarm_in(
         Some(swarm.swarm_id),
         None,
         "swarm.created",
-        format!("{} origin created", swarm.swarm_id),
+        format!("{} origin created{}", swarm.swarm_id, Auth::note(auth)),
     ));
     t.authority.insert(swarm.swarm_id, c.authority.clone());
     t.swarms.insert(swarm.swarm_id, swarm.clone());
@@ -3144,7 +3152,8 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
             return Err(StoreError::Conflict);
         }
-        create_swarm_in(t, create, w.at)?;
+        let auth = w.operation.as_ref().and_then(|o| o.auth.as_ref());
+        create_swarm_in(t, create, w.at, auth)?;
     }
     let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
     if record.lineage_revision != w.expected_lineage_revision
@@ -3255,7 +3264,8 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
             .map(|o| o.key.principal)
             .ok_or(StoreError::Conflict)?;
         let by = (!w.keep_policy_committer).then_some(by);
-        commit_policy_in(t, policy.clone(), w.at, by)?;
+        let auth = w.operation.as_ref().and_then(|o| o.auth.as_ref());
+        commit_policy_in(t, policy.clone(), w.at, by, auth)?;
     }
     availability_in(t, &w.availability)?;
     lifecycle_audit(t, w);

@@ -563,13 +563,14 @@ impl<S: Store> Service<S> {
         events.push(audit(
             "shadow.window.opened",
             format!(
-                "{window_id} swarm {swarm} operator {operator} observer {observer} policy {} control {} mode {}{}",
+                "{window_id} swarm {swarm} operator {operator} observer {observer} policy {} control {} mode {}{}{}",
                 p.policy_revision.get(),
                 p.control_revision.get(),
                 p.mode_revision.get(),
                 p.observed_from
                     .map(|f| format!(" observed_from {}", f.get()))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                self.authorized()
             ),
         ));
         let window = Window {
@@ -632,11 +633,12 @@ impl<S: Store> Service<S> {
         let event = audit(
             "shadow.window.closed",
             format!(
-                "{} swarm {} operator {} reason {} bytes",
+                "{} swarm {} operator {} reason {} bytes{}",
                 window.window_id,
                 window.swarm,
                 Self::who(caller),
-                p.reason.as_str().len()
+                p.reason.as_str().len(),
+                self.authorized()
             ),
         );
         let op = self.operation(key, params_digest, &result)?;
@@ -677,6 +679,7 @@ impl<S: Store> Service<S> {
         let who = Self::who(caller);
         let request_digest = self.request_digest;
         let auth = self.auth;
+        let authorized = self.authorized();
         let build = |observations: u64, gaps: u64| -> Result<_, StoreError> {
             let result = to_object(&ShadowWindowDiscardResult {
                 observations: Uint53::try_from(observations).map_err(|_| StoreError::Exhausted)?,
@@ -694,7 +697,7 @@ impl<S: Store> Service<S> {
             let event = AuditEvent {
                 kind: "shadow.window.discarded",
                 detail: format!(
-                    "{} swarm {} operator {who} observations {observations} gaps {gaps}",
+                    "{} swarm {} operator {who} observations {observations} gaps {gaps}{authorized}",
                     window.window_id, window.swarm
                 ),
             };

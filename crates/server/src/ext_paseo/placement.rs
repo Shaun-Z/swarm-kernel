@@ -130,8 +130,9 @@ impl<S: Store> Service<S> {
         write.audit.push(audit(
             "placement.change",
             format!(
-                "placement_revision {revision} rebind {} by {operator}",
-                p.rebind.len()
+                "placement_revision {revision} rebind {} by {operator}{}",
+                p.rebind.len(),
+                self.authorized()
             ),
         ));
         write.operation = Some(self.operation(key, digest, &result)?);

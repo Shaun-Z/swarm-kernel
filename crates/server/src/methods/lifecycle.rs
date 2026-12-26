@@ -870,8 +870,8 @@ impl<S: Store> Service<S> {
         write.audit.push(audit(
             "member.approve",
             format!(
-                "proposal {} member {member_id} generation {} intent {} by {operator} lineage_revision {revision}",
-                proposal.proposal_id, member.generation, intent.intent_id
+                "proposal {} member {member_id} generation {} intent {} by {operator} lineage_revision {revision}{}",
+                proposal.proposal_id, member.generation, intent.intent_id, self.authorized()
             ),
         ));
         write.asked.insert(member_id, approved.asked_by.clone());

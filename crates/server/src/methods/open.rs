@@ -195,7 +195,7 @@ impl<S: Store> Service<S> {
         write.audit.push(audit(
             "session.opened",
             format!(
-                "member {member} session {session_id}/{} owner {operator} replaced {} credential {}",
+                "member {member} session {session_id}/{} owner {operator} replaced {} credential {}{}",
                 epoch.get(),
                 previous
                     .as_ref()
@@ -204,6 +204,7 @@ impl<S: Store> Service<S> {
                     .credential_id
                     .as_ref()
                     .map_or_else(|| "none".to_owned(), |c| c.0.to_string()),
+                self.authorized()
             ),
         ));
         write.session = Some(session);

@@ -1029,13 +1029,14 @@ impl<S: Store> Service<S> {
         write.audit.push(audit(
             "intent.resolve",
             format!(
-                "intent {} kind {} action {} accept_duplicate {accept} by {operator}",
+                "intent {} kind {} action {} accept_duplicate {accept} by {operator}{}",
                 i.intent_id,
                 i.kind,
                 match p.action {
                     ResolveAction::Abandon => "abandon",
                     ResolveAction::Retry => "retry",
-                }
+                },
+                self.authorized()
             ),
         ));
         if p.action == ResolveAction::Abandon {

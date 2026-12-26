@@ -228,7 +228,7 @@ impl<S: Store> Service<S> {
             .transpose()
             .map_err(|_| KernelError::Internal)?;
         let detail = format!(
-            "credential {credential_id} member {} session {}/{} issued_by {} ttl_ms {} expires_at_ms {} ceiling {}",
+            "credential {credential_id} member {} session {}/{} issued_by {} ttl_ms {} expires_at_ms {} ceiling {}{}",
             i.session.member,
             i.session.session_id,
             i.session.epoch.get(),
@@ -236,6 +236,7 @@ impl<S: Store> Service<S> {
             i.ttl,
             expires_at.0,
             ceiling_text(i.ceiling)?,
+            self.authorized()
         );
         Ok(Issued {
             id: Str(credential_id),
