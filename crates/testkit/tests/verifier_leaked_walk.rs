@@ -9,7 +9,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Map, Value, json};
-    use swarm_kernel_core::credential::Leaked;
+    use swarm_kernel_core::credential::{CredentialState, Leaked};
     use swarm_kernel_core::ids::{MemberId, SwarmId};
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::Clock;
@@ -97,6 +97,14 @@ mod tests {
         touched: bool,
     }
 
+    /// A session credential, and who issued it.
+    #[derive(Clone, Debug)]
+    struct Issued {
+        id: String,
+        of: String,
+        by: &'static str,
+    }
+
     #[derive(Clone, Debug)]
     struct Asked {
         id: String,
@@ -110,6 +118,8 @@ mod tests {
         id: String,
         epoch: u64,
         of_a: bool,
+        /// It is an operator's, without a driver.
+        pulls: bool,
         suspended: bool,
     }
 
@@ -120,6 +130,8 @@ mod tests {
         lineage: BTreeMap<String, String>,
         proposals: BTreeMap<String, String>,
         intents: BTreeMap<String, (String, String, String)>,
+        /// Whether each credential is live, and whether it works.
+        credentials: BTreeMap<String, (bool, bool)>,
     }
 
     struct World<S: FixtureStore> {
@@ -138,6 +150,7 @@ mod tests {
         parents: BTreeMap<String, String>,
         mail: Vec<Mail>,
         proposals: Vec<Asked>,
+        issued: Vec<Issued>,
         /// Work that A ever leased.
         touched: BTreeSet<String>,
         /// Work that a driver has and did not finish.
@@ -148,6 +161,8 @@ mod tests {
         random: bool,
         /// A is revoked. A leak of its token then only ends what is left.
         gone: bool,
+        /// The highest number that an attachment ever got.
+        attached: u64,
     }
 
     impl<S: FixtureStore + 'static> World<S> {
@@ -191,12 +206,14 @@ mod tests {
                 parents: BTreeMap::new(),
                 mail: Vec::new(),
                 proposals: Vec::new(),
+                issued: Vec::new(),
                 touched: BTreeSet::new(),
                 held: Vec::new(),
                 did: BTreeMap::new(),
                 trace: Vec::new(),
                 random: false,
                 gone: false,
+                attached: 0,
             };
             w.attach();
             w
@@ -226,7 +243,12 @@ mod tests {
             let n = if who == "a" { n } else { n.saturating_add(1) };
             let c = self.h().caller(who).expect("caller");
             let c = c.on(ConnectionId(n.saturating_add(1)));
-            let r = self.h().call_at(&c, Version::V0_3, m, p);
+            let v = if matches!(m, "session.credential.issue" | "session.open") {
+                Version::V0_4
+            } else {
+                Version::V0_3
+            };
+            let r = self.h().call_at(&c, v, m, p);
             r.ok()
                 .cloned()
                 .ok_or_else(|| String::from_utf8_lossy(&r.raw).into_owned())
@@ -298,8 +320,12 @@ mod tests {
             for who in self.drivers() {
                 let p = json!({"swarm_id": SWARM, "worker_generation": self.connections,
                     "binding_kinds": ["paseo"], "operation_id": self.op()});
-                self.done(who, "driver.attach", &p);
+                let got = self.done(who, "driver.attach", &p);
+                let epoch = got["driver_epoch"].as_u64().expect("a number");
+                assert!(epoch > self.attached, "{epoch}\n{:#?}", self.trace);
+                self.attached = epoch;
             }
+            self.nobody_is_above_the_swarm();
         }
 
         // -------------------------------------------------------- what is there
@@ -311,6 +337,7 @@ mod tests {
                 id: s.session_id.to_string(),
                 epoch: s.epoch.get(),
                 of_a: s.owner.driver().is_some_and(|d| d.to_string() == DRV_A),
+                pulls: s.owner.driver().is_none(),
                 suspended: s.suspended.is_some(),
             })
         }
@@ -404,6 +431,14 @@ mod tests {
                     proposals.insert(p.id.clone(), r.state.as_str().to_owned());
                 }
             }
+            let mut credentials = BTreeMap::new();
+            for c in self.issued.clone() {
+                let id = c.id.parse().expect("id");
+                if let Some(is) = self.store().credential(&id).expect("read") {
+                    let works = self.h().service.credential_usable(&swarm(), &id);
+                    credentials.insert(c.id, (is.state == CredentialState::Live, works));
+                }
+            }
             let mut intents = BTreeMap::new();
             if self.kernel {
                 let mut cursor = Value::Null;
@@ -430,6 +465,7 @@ mod tests {
                 lineage,
                 proposals,
                 intents,
+                credentials,
             }
         }
 
@@ -747,6 +783,68 @@ mod tests {
             }
         }
 
+        /// A driver issues a credential for its session, or an operator does for any.
+        fn issue(&mut self) {
+            let from = self.running();
+            let Some((name, s)) = self.dice.of(&from) else {
+                return;
+            };
+            let owner = if s.of_a { "a" } else { "b" };
+            let by = if self.dice.one_in(3) {
+                "operator"
+            } else {
+                owner
+            };
+            let ttl = if self.dice.one_in(2) { 60_000 } else { 7 * DAY };
+            let mut p = json!({"swarm_id": SWARM, "ttl_ms": ttl,
+                "session": {"session_id": s.id, "epoch": s.epoch}});
+            let by = if s.pulls { "operator" } else { by };
+            let done = if by == "operator" {
+                p["operation_id"] = json!(self.op());
+                self.gated("session.credential.issue", &p)
+            } else {
+                self.ask(by, "session.credential.issue", &p)
+            };
+            if let Ok(r) = done {
+                let id = text(&r["credential_id"]);
+                self.issued.push(Issued {
+                    id,
+                    of: name.clone(),
+                    by,
+                });
+                let how = match (by, self.past(&name).of_a) {
+                    ("a", _) => "a issues",
+                    ("b", true) => "b issues for a member of a",
+                    ("b", false) => "b issues",
+                    _ => "an operator issues",
+                };
+                self.note(how, &name);
+            }
+        }
+
+        /// An operator opens a session that no driver wakes, for whoever is there.
+        fn open(&mut self) {
+            let Some(name) = self.dice.of(&self.all()) else {
+                return;
+            };
+            let now = self.session(&name);
+            let at = now.map(|s| json!({"session_id": s.id, "epoch": s.epoch}));
+            let p = json!({"swarm_id": SWARM, "member_id": name, "expected_session": at,
+                "credential": {"ttl_ms": 7 * DAY}, "operation_id": self.op()});
+            if let Ok(r) = self.gated("session.open", &p) {
+                let id = text(&r["credential_id"]);
+                let by = "operator";
+                self.issued.push(Issued {
+                    id,
+                    of: name.clone(),
+                    by,
+                });
+                self.note("an operator opens", &name);
+            } else {
+                self.note("open refused", &name);
+            }
+        }
+
         fn deliver(&mut self) {
             for who in self.drivers().iter().copied() {
                 let got = self.done(who, "driver.lease", &json!({"max": 16}));
@@ -781,12 +879,120 @@ mod tests {
         }
 
         fn restart(&mut self) {
-            let h = self.h.take().expect("harness").restart().expect("restart");
-            self.h = Some(h);
+            let notes = self.start();
+            assert!(notes.is_empty(), "{notes:?}\n{:#?}", self.trace);
             if self.kernel {
                 self.attach();
             }
             self.nobody_left_behind();
+        }
+
+        // -------------------------------------------------------- damage and its repair
+
+        /// The ledger as a file, when there is one.
+        fn file(&self) -> Option<rusqlite::Connection> {
+            let store = (self.store() as &dyn std::any::Any).downcast_ref::<SqliteStore>()?;
+            let dir = store.dir().expect("a directory");
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            db.execute_batch("PRAGMA foreign_keys = 0").expect("sql");
+            Some(db)
+        }
+
+        /// No row names a later attachment than the Swarm counted.
+        fn nobody_is_above_the_swarm(&self) {
+            let Some(db) = self.file() else { return };
+            let above: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM swarm_authority AS s, (
+                         SELECT swarm_id, attach_epoch AS e FROM grants
+                         UNION ALL SELECT swarm, holder_attach_epoch FROM deliveries
+                         UNION ALL SELECT swarm_id, lease_attach_epoch FROM intents) AS r
+                     WHERE r.swarm_id = s.swarm_id AND r.e > s.driver_epoch",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read");
+            assert_eq!(above, 0, "{:#?}", self.trace);
+        }
+
+        /// What the start finds wrong with the ledger. It also says which open work it ended.
+        fn start(&mut self) -> Vec<String> {
+            let h = self.h.take().expect("harness").restart().expect("restart");
+            self.h = Some(h);
+            let notes = self.h().service.take_notes();
+            let notes = notes.iter().map(|n| format!("{n:?}"));
+            notes
+                .filter(|n| !n.contains("settled what earlier ends had passed over"))
+                .collect()
+        }
+
+        /// The access of a driver is lost and put back as SPEC §15.11 says.
+        fn lose_a_grant(&mut self) {
+            // The dice fall the same way without a file.
+            let who = self.dice.of(self.drivers()).expect("a driver");
+            let Some(db) = self.file() else {
+                return self.restart();
+            };
+            let id = if who == "a" { DRV_A } else { DRV_B };
+            let sql = "DELETE FROM grants WHERE principal = ?1 AND swarm_id = ?2";
+            assert_eq!(db.execute(sql, [id, SWARM]), Ok(1));
+            let sql = "INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation,
+                           kinds) VALUES (?1, ?2, 0, 0, '')";
+            assert_eq!(db.execute(sql, [id, SWARM]), Ok(1));
+            let notes = self.start();
+            assert!(notes.is_empty(), "{notes:?}\n{:#?}", self.trace);
+            self.note("grant put back", who);
+            self.attach();
+        }
+
+        /// The record of a used ID is lost and written again as SPEC §15.11 says. From then on
+        /// every driver counts as the one that asked for each generated member.
+        fn lose_a_record(&mut self) {
+            let known: Vec<String> = self.past.keys().cloned().collect();
+            let known: Vec<String> = known
+                .into_iter()
+                .filter(|m| self.lineage(m).is_some())
+                .collect();
+            let Some(lost) = self.dice.of(&known) else {
+                return;
+            };
+            let Some(db) = self.file() else {
+                return self.restart();
+            };
+            let sql = "DELETE FROM used_members WHERE swarm_id = ?1 AND member_id = ?2";
+            assert_eq!(db.execute(sql, [SWARM, &lost]), Ok(1));
+            assert!(!self.start().is_empty(), "{lost}\n{:#?}", self.trace);
+            db.execute_batch(&format!(
+                "INSERT INTO used_members (swarm_id, member_id, asked_by, restored)
+                 VALUES ('{SWARM}', '{lost}',
+                     (SELECT json_group_array(principal_id) FROM (SELECT principal_id FROM principals
+                         WHERE kind = 'driver' ORDER BY principal_id)), NULL);
+                 UPDATE used_members SET asked_by =
+                     (SELECT json_group_array(principal_id) FROM (SELECT principal_id FROM principals
+                         WHERE kind = 'driver' ORDER BY principal_id))
+                 WHERE swarm_id = '{SWARM}'
+                     AND member_id IN (SELECT member_id FROM lineage WHERE swarm_id = '{SWARM}');
+                 UPDATE proposals SET asked_by =
+                     (SELECT json_group_array(principal_id) FROM (SELECT principal_id FROM principals
+                         WHERE kind = 'driver' ORDER BY principal_id))
+                 WHERE swarm_id = '{SWARM}' AND state = 'pending'"
+            ))
+            .expect("the repair");
+            let notes = self.start();
+            assert!(notes.is_empty(), "{notes:?}\n{:#?}", self.trace);
+            for m in &known {
+                let past = self.past.get_mut(m).expect("known");
+                past.of_a = true;
+                past.asked = true;
+                if *m == lost {
+                    past.new_agent = None;
+                }
+            }
+            for p in &mut self.proposals {
+                p.of_a = true;
+            }
+            self.note("record written again", &lost);
+            self.attach();
         }
 
         // -------------------------------------------------------- the switch
@@ -1227,6 +1433,22 @@ mod tests {
                     wrong.push(format!("mail {n} of {}: {was:?} to {is:?}", m.from));
                 }
             }
+            for c in &self.issued {
+                let Some((was, worked)) = before.credentials.get(&c.id).copied() else {
+                    continue;
+                };
+                // What ends or waits takes its credentials with it, whoever issued them.
+                let waits = after.sessions.get(&c.of).is_none_or(|s| s.2);
+                let live = was && c.by != "a" && !waits;
+                let is = after.credentials.get(&c.id).copied();
+                if is != Some((live, live && worked)) {
+                    let by = c.by;
+                    wrong.push(format!(
+                        "credential of {} by {by}: {was} {worked} to {is:?}",
+                        c.of
+                    ));
+                }
+            }
             for (m, was) in &before.lineage {
                 // One that had a start is only without a session; it cannot act.
                 let idle = was == "admitted" && !before.sessions.contains_key(m);
@@ -1310,7 +1532,7 @@ mod tests {
                 }
                 return;
             }
-            match self.dice.below(64) {
+            match self.dice.below(74) {
                 0..=11 => self.spawn(),
                 12..=15 => self.decide(true),
                 16 => self.decide(false),
@@ -1332,6 +1554,11 @@ mod tests {
                 57 => self.configure(),
                 58 | 59 => self.reset(),
                 60 => self.deliver(),
+                61..=66 => self.issue(),
+                67 => self.open(),
+                68 => self.lose_a_grant(),
+                69 if self.asks && self.dice.one_in(3) => self.lose_a_record(),
+                69 => self.restart(),
                 _ => self.leak(),
             }
         }
@@ -1406,9 +1633,11 @@ mod tests {
 
     fn walk<S: FixtureStore + 'static>(asks: bool) {
         let mut did: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut on_disk = false;
         for seed in seeds() {
             let mut w = World::<S>::new(seed, asks);
             w.trace.push(format!("seed {seed}"));
+            on_disk = w.file().is_some();
             w.random = true;
             // In half of the histories A is revoked, and what it left goes on for a while.
             let end = w.dice.below(160);
@@ -1433,8 +1662,12 @@ mod tests {
         }
         // A walk that never gets there shows nothing.
         let all = [
+            "a issues",
             "adopt",
+            "an operator issues",
+            "an operator opens",
             "approve",
+            "b issues",
             "bind",
             "bring back",
             "configure",
@@ -1465,6 +1698,14 @@ mod tests {
         assert!(asks || !grows, "{did:?}");
         // It is rare, so only the usual histories have to have it.
         assert!(grows || !asks || seeds().start != 1, "{did:?}");
+        for (what, wanted) in [
+            ("grant put back", on_disk),
+            ("record written again", on_disk && asks),
+        ] {
+            assert_eq!(did.contains_key(what), wanted, "{what} {did:?}");
+        }
+        let theirs = did.contains_key("b issues for a member of a");
+        assert_eq!(theirs, asks, "{did:?}");
     }
 
     /// A asks for nobody: a rotation of its token changes only what is its own.
@@ -1792,6 +2033,53 @@ mod tests {
         nobody_ends_with_a_parent_in_a_native_swarm::<MemoryStore>();
     }
 
+    /// Nothing is damaged here. `kid` ended long ago, so retention deleted its generation, and
+    /// the operator took its ID into the policy again. `sub` was spawned below it and is in the
+    /// policy too, so it goes on when `kid` leaves. Nobody knows `kid` as a parent any more, and
+    /// that is no reason to stop the Swarm.
+    fn an_adopted_member_outlives_its_parent<S: FixtureStore + 'static>(restarts: bool) {
+        let mut w = World::<S>::with_kid();
+        let kid = BTreeSet::from(["kid".to_owned()]);
+        let mut without = w.configured.clone();
+        without.remove("kid");
+        assert!(w.commit(&without, &[]));
+        w.all_work("b");
+        w.pass(40 * DAY);
+        assert_eq!(w.lineage("kid"), None);
+        let with = &without | &kid;
+        assert!(w.commit(&with, &["kid".to_owned()]));
+        w.all_work("b");
+        w.spawn_below("kid", "sub", "codex");
+        w.all_work("b");
+        let sub = BTreeSet::from(["sub".to_owned()]);
+        assert!(w.commit(&(&with | &sub), &[]));
+        assert!(w.commit(&(&without | &sub), &[]), "{:#?}", w.trace);
+        w.all_work("b");
+        if restarts {
+            w.restart();
+        } else {
+            w.pass(60_000);
+        }
+        assert_eq!(w.lineage("sub").as_deref(), Some("active"));
+        assert!(w.session("sub").is_some_and(|s| !s.suspended));
+        w.done("operator", "policy.get", &json!({"swarm_id": SWARM}));
+    }
+
+    #[test]
+    fn an_adopted_member_outlives_its_parent_sqlite_start() {
+        an_adopted_member_outlives_its_parent::<SqliteStore>(true);
+    }
+
+    #[test]
+    fn an_adopted_member_outlives_its_parent_sqlite_pass() {
+        an_adopted_member_outlives_its_parent::<SqliteStore>(false);
+    }
+
+    #[test]
+    fn an_adopted_member_outlives_its_parent_memory() {
+        an_adopted_member_outlives_its_parent::<MemoryStore>(false);
+    }
+
     /// `x` had two generations, the policy has taken it over, and `y` below it lives. Retention
     /// keeps the last generation of `x` only.
     #[test]
@@ -1890,6 +2178,14 @@ mod tests {
             // A pass between the halves can close it first, for another reason.
             let closed = seen.proposals.get(&p.id).map(|s| s != "pending");
             rows.push(format!("proposal {n} of {} closed {closed:?}", p.name));
+        }
+        for (n, c) in w.issued.iter().enumerate() {
+            let is = seen.credentials.get(&c.id);
+            rows.push(format!("credential {n} of {} by {} {is:?}", c.of, c.by));
+        }
+        for m in w.past.keys() {
+            let used = w.store().used_row(&swarm(), &member(m)).expect("read");
+            rows.push(format!("who asked for {m}: {used:?}"));
         }
         for (kind, m, state) in seen.intents.values() {
             rows.push(format!("{kind} {m} {state}"));
