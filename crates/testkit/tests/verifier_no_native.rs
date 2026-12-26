@@ -261,6 +261,8 @@ mod tests {
                 json!({"method": "session.bind", "operation_id": "none"}),
                 None,
             ),
+            // Which Swarms it has, and nothing else (SPEC §14.2).
+            ("swarm.list", json!({}), None),
             ("swarm.status", json!({"swarm_id": sw}), None),
             ("lineage.get", json!({"swarm_id": sw}), None),
             ("intent.list", json!({"swarm_id": sw}), None),
