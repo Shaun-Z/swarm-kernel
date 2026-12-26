@@ -133,6 +133,11 @@ impl Registry {
         Some((id, root.pointer(pointer)?))
     }
 
+    /// Whether `value` fits `schema`, a part of `doc`.
+    pub(crate) fn holds(&self, doc: &str, echo: bool, schema: &Value, value: &Value) -> bool {
+        self.fits(At { doc, echo }, schema, value)
+    }
+
     /// Whether `value` fits, without saying why not.
     fn fits(&self, at: At<'_>, schema: &Value, value: &Value) -> bool {
         let mut out = Vec::new();

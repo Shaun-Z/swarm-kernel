@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod fakes;
+pub mod growth;
 pub mod harness;
 pub mod parts;
 pub mod schema;

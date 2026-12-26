@@ -23,6 +23,7 @@ mod tests {
     use swarm_kernel_proto::handshake::{HelloParams, HelloResult, transcript, verify_proof};
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::growth;
 
     const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
     const SWARM_TEAM: &str = "core";
@@ -244,17 +245,29 @@ mod tests {
             version: &str,
             capabilities: &[&str],
         ) -> Result<Self, Value> {
+            Self::connect_over(home, Self::raw(home), (role, token), version, capabilities)
+        }
+
+        /// As [`Client::connect_with`], over a stream that leads to the kernel of `home`.
+        fn connect_over(
+            home: &Home,
+            stream: UnixStream,
+            (role, token): (&str, &str),
+            version: &str,
+            capabilities: &[&str],
+        ) -> Result<Self, Value> {
             let d = home.discovery();
             let secret = b64::decode_32(d["discovery_secret"].as_str().unwrap()).unwrap();
             let mut c = Self {
-                stream: Self::raw(home),
+                stream,
                 next: 1,
                 events: Vec::new(),
             };
             let hello = json!({"versions": [version], "role": role,
                 "capabilities": capabilities,
                 "client_nonce": b64::encode(&[7u8; 32])});
-            let r = c.call("hello", hello.clone())?;
+            let mut r = c.call("hello", hello.clone())?;
+            r.remove(growth::FIELD);
             let params: HelloParams = serde_json::from_value(hello).unwrap();
             let result: HelloResult = serde_json::from_value(Value::Object(r.clone())).unwrap();
             assert_eq!(r["kernel_instance_id"], d["kernel_instance_id"]);
@@ -2172,6 +2185,89 @@ mod tests {
             assert!(!out.exists(), "{args:?}");
         }
         assert!(ledger() == before, "the ledger changed");
+    }
+
+    /// `v` without the fields that [`growth`] adds, and how many there were.
+    fn as_today(v: &mut Value) -> usize {
+        match v {
+            Value::Array(a) => a.iter_mut().map(as_today).sum(),
+            Value::Object(o) => {
+                let own = usize::from(o.remove(growth::FIELD).is_some());
+                o.values_mut()
+                    .map(as_today)
+                    .sum::<usize>()
+                    .saturating_add(own)
+            }
+            _ => 0,
+        }
+    }
+
+    /// SPEC §15.15: behind the proxy a client gets what the kernel says, and more in it that
+    /// it does not know: fields wherever an object is open, events, and, when asked for, an
+    /// unknown value of one enum. What the client says arrives unchanged.
+    #[test]
+    fn a_later_kernel_says_more_and_nothing_else() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let mut s = setup(&home);
+        let sent = send(&mut s, "k1");
+        let proxy = |name: &str, unknown: Option<&'static str>| {
+            let path = home.root.join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let kernel = home.socket();
+            // Ends with the test program.
+            std::thread::spawn(move || growth::serve(&listener, &kernel, unknown));
+            UnixStream::connect(&path).unwrap()
+        };
+        let who = ("operator", s.op_token.as_str());
+        let connect = |stream| Client::connect_over(&home, stream, who, "0.4", &["ext.paseo"]);
+        let mut later = connect(proxy("p1", None)).unwrap();
+        let mut stopped = connect(proxy("p2", Some("delivery_state"))).unwrap();
+        let of = json!({"swarm_id": s.swarm});
+        let one = json!({"message_id": sent["message_id"]});
+        let reads = [
+            ("swarm.list", json!({}), 1),
+            ("swarm.status", of.clone(), 1),
+            ("message.list", of.clone(), 1),
+            ("message.get", one.clone(), 1),
+            ("lineage.get", of.clone(), 1),
+            ("intent.list", of.clone(), 1),
+            ("paseo.swarm.mode.get", of.clone(), 0),
+            ("policy.get", of.clone(), 1),
+        ];
+        for (method, params, least) in reads {
+            let plain = s.op.call(method, params.clone());
+            let more = later.call(method, params);
+            // An error too says more, in its `data`.
+            let (Ok(plain) | Err(Value::Object(plain)), Ok(more) | Err(Value::Object(more))) =
+                (plain, more)
+            else {
+                panic!("{method}: an error is an object");
+            };
+            let mut more = Value::Object(more);
+            if method == "policy.get" {
+                // It is sent back as it came.
+                assert_eq!(more["policy"], plain["policy"]);
+            }
+            let fields = as_today(&mut more);
+            assert!(fields >= least, "{method}: {more}");
+            let mut plain = Value::Object(plain);
+            for v in [&mut plain, &mut more] {
+                // The clock runs on between the two reads.
+                if let Some(at) = v.pointer_mut("/as_of/read_at_ms") {
+                    *at = Value::Null;
+                }
+            }
+            assert_eq!(more, plain, "{method}");
+        }
+        assert!(later.events.iter().any(|e| e["event"] == growth::EVENT));
+        let unknown = stopped.call("message.get", one).unwrap();
+        let state = Value::Object(unknown);
+        let states = state.to_string().matches(growth::VALUE).count();
+        assert_eq!(states, 1, "{state}");
+        // A length that no frame may have ends the connection, as without the proxy.
+        later.stream.write_all(&u32::MAX.to_be_bytes()).unwrap();
+        assert_eq!(later.end(), "closed");
     }
 
     /// SPEC §12.2 "A leaked token", step by step with the real program: a thief with the token

@@ -81,9 +81,10 @@ fn walk<'a>(
     }
 }
 
-/// What the kernel sends by itself: the results, and the params of the one event.
+/// What the kernel sends: the results, and the params of the events.
 fn sent(name: &str) -> bool {
-    name.contains(".result") || name == "message.state.params"
+    const EVENTS: [&str; 2] = ["message.state.params", ".available.params"];
+    name.contains(".result") || EVENTS.iter().any(|e| name.ends_with(e))
 }
 
 fn taken(name: &str) -> bool {

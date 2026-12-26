@@ -359,7 +359,7 @@ Retention rules, when a retention period is configured:
 | Event | Recipient | Params |
 |-------|-----------|--------|
 | `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data |
-| `message.state` | operator, the driver that attested the sender (none for a message sent with a session credential, §7.1) | `{message_id, delivery_id, state, outcome_unknown}` (all required; schema `events.json`) |
+| `message.state` | operator, the driver that attested the sender (none for a message sent with a session credential, §7.1) | `{message_id, delivery_id, state, outcome_unknown, stranded?, withdrawn?}` (schema `events.json`) |
 
 Events are hints, not a reliable channel. The kernel emits them only after the change is committed, never before, but an event can be lost: the connection may drop, or the kernel may fail between the commit and the send. 0.1 has no event replay. The ledger is the source of truth: a client that needs the current state reads it (`message.get`, `message.list`, `driver.lease`, `driver.reconcile`), and MUST do so after (re)connecting. A driver MUST also poll `driver.lease` periodically instead of relying on `delivery.available`.
 
@@ -2216,7 +2216,7 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 
 | Change in a later 0.4 kernel | Rule | What a client does that does not know it |
 |---|---|---|
-| A new field in a result or an event | allowed, except in a closed object | ignores it |
+| A new field in a result, an event or the `data` of an error | allowed, except in a closed object | ignores it |
 | A new field that a client must understand to act rightly, or any new field in a closed object | belongs to a capability. To a connection without its echo the kernel refuses the call, or answers with a value that already means "stop". It may leave the field out only where not knowing it does no harm | is refused, or stops |
 | A new event | allowed. An event is never the only carrier of a fact: a read shows it too | ignores it |
 | A new value of an enum in an answer | allowed where the schema has `x-unknown` | takes the meaning in `x-unknown` |
@@ -2226,6 +2226,8 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 | A new error `code`, a change of meaning, a field that goes, a new required param | needs a new protocol version | is refused in the handshake |
 
 **The kernel stays strict.** It refuses an unknown field and an unknown value in params. The client could rely on what it says there, for example on a restriction, and to ignore it would be unsafe.
+
+**The handshake.** The proof in the answer to `hello` covers the fields that §5 names and no other. So a client ignores an unknown field there too, and a later kernel puts nothing into it that a client would rely on. The envelope of a frame (§4) gets no new field.
 
 **Every role can declare capabilities.** A kernel ignores a name that it does not know and does not echo it (§5). For the role `session` there is none yet, and `session` clients follow the same rule: use a method, a param or a value of a capability only after the echo.
 
@@ -2252,3 +2254,5 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 - `capture`: the place of an observation in its run.
 
 **A policy that is read, changed and written back.** A client that ignored a field of a policy would write the policy without it, and a restriction would be gone. So the kernel refuses `policy.get`, and every other answer with a policy, to a connection without the capability for a field in it. Such a connection cannot commit over such a policy either. One with the capability may remove the field. A policy has its own number, `format`; an older kernel refuses a policy with a field that it does not know as a whole.
+
+**Tests for clients.** `growth_proxy`, an example program of `crates/testkit`, stands between a client and a real kernel and adds what a later kernel could: an unknown field in every object that is not closed, an unknown event before some answers, and on request an unknown value of one enum. A client that keeps this section passes its own tests behind it.
