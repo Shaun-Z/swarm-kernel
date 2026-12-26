@@ -588,7 +588,7 @@ mod tests {
                         assert!(!w.served(), "{case}");
                     } else {
                         // Refused before the gate: it is only for a Swarm on `kernel`.
-                        assert_eq!(sound.1, "not_kernel_primary", "{case}");
+                        assert_eq!(sound.1, "not_kernel_authority", "{case}");
                         assert_eq!(got, sound, "{case}");
                     }
                     assert_eq!(w.state(), before, "{case}");
@@ -715,7 +715,7 @@ mod tests {
             raw(&w.h).execute(LOOKS_NEVER_SWITCHED, []).unwrap();
             for (method, p) in always_gated(&w) {
                 let got = w.call("operator", method, &p).unwrap_err();
-                let early = got.1 == "not_kernel_primary";
+                let early = got.1 == "not_kernel_authority";
                 assert!(early || got.1 == "approval_required", "{method}: {got:?}");
             }
             assert!(w.served());

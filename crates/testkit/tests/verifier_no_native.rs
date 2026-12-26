@@ -143,7 +143,7 @@ mod tests {
         dispatched: &str,
         queued: &str,
     ) -> Vec<(&'static str, Value, Option<&'static str>)> {
-        const NOT: Option<&str> = Some("not_kernel_primary");
+        const NOT: Option<&str> = Some("not_kernel_authority");
         let alice = json!({"session_id": MEMBERS[1].1, "epoch": 1});
         let digest = format!("sha256:{}", "aa".repeat(32));
         let intent = "int_7123456789ABCDEFGHJKMNPQRS";

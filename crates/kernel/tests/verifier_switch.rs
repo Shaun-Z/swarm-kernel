@@ -790,7 +790,7 @@ mod tests {
             }
             // The kernel takes no session and no message of a Swarm that it does not have.
             for m in ["session.bind", "message.send"] {
-                assert_eq!(did[m], "conflict not_kernel_primary", "{m}");
+                assert_eq!(did[m], "conflict not_kernel_authority", "{m}");
             }
         }
     }
@@ -2191,7 +2191,7 @@ mod tests {
         assert_eq!(did["driver driver.report"], "not_found");
         for m in ["session.bind", "message.send"] {
             let m = format!("driver {m}");
-            assert_eq!(did[&m], "conflict not_kernel_primary", "{m}");
+            assert_eq!(did[&m], "conflict not_kernel_authority", "{m}");
         }
     }
 

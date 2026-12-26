@@ -2,7 +2,7 @@
   "id": "authority-attach-gates",
   "spec_section": "14.2",
   "applies_to": "kernel",
-  "description": "SPEC \u00a714.2 \u2014 attach is refused on native (not_kernel_primary), in fencing_in (transition_in_progress), and during draining_out it is accepted only to settle the frozen manifest (nothing leased yet). [ATK-026, ATK-028]",
+  "description": "SPEC \u00a714.2 \u2014 attach is refused on native (not_kernel_authority), in fencing_in (transition_in_progress), and during draining_out it is accepted only to settle the frozen manifest (nothing leased yet). [ATK-026, ATK-028]",
   "input": {
     "fixture": {
       "policy": {
@@ -146,7 +146,7 @@
             {
               "name": "a",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             }
           ]
         }

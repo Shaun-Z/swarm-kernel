@@ -244,7 +244,7 @@ mod tests {
             Value::Null,
         );
 
-        // `native` (off & shadow) and managed native refuse `member.terminate` as `not_kernel_primary`.
+        // `native` (off & shadow) and managed native refuse `member.terminate` as `not_kernel_authority`.
         for auth in [
             json!({"authority": "native", "native_mode": "off", "mode_revision": 0}),
             json!({"authority": "native", "native_mode": "shadow", "mode_revision": 0}),
@@ -260,7 +260,7 @@ mod tests {
                     "member.terminate",
                     &p,
                     "conflict",
-                    json!("not_kernel_primary"),
+                    json!("not_kernel_authority"),
                 );
             }
         }

@@ -205,22 +205,22 @@
             {
               "name": "spawn",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "get",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "reject",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "intents",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             }
           ]
         }
@@ -294,22 +294,22 @@
             {
               "name": "spawn",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "get",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "reject",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             },
             {
               "name": "intents",
               "error_code": "conflict",
-              "error_reason": "not_kernel_primary"
+              "error_reason": "not_kernel_authority"
             }
           ]
         }
