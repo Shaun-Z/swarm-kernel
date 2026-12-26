@@ -798,6 +798,24 @@ mod tests {
             let lost = "      pool: \"fast\" -> \"fast\" (no cap: uncapped)";
             assert_eq!(shown.contains(lost), caps.get("fast").is_none(), "{shown}");
         }
+        // A generated member that the policy takes over, while its pool loses the cap.
+        let mut w = World::kernel();
+        w.attach("driver", 1).unwrap();
+        let lead = json!({"session_id": LEAD, "epoch": 1});
+        w.spawn_from(&lead, Some("fast"), "one").unwrap();
+        let mut next = kernel_policy();
+        next["concurrency"]["pools"] = json!({});
+        let members = next["members"].as_array_mut().unwrap();
+        members.push(of("one", Some("fast")));
+        let p = json!({"swarm_id": SWARM, "expected_revision": w.policy_revision(),
+            "digest": digest("dd"), "policy": next, "operation_id": w.op()});
+        let shown = w.shown("policy.commit", &p).unwrap();
+        for line in [
+            "      until now: pool \"fast\" grants",
+            "    \"one\" role \"plain\" pool \"fast\" (no cap: uncapped) grants",
+        ] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
         // A switch to the kernel, for the members of the policy and for the imported ones.
         let mut w = World::native();
         let p = w.coming();
