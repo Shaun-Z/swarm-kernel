@@ -14,7 +14,7 @@ use swarm_kernel_core::ext_paseo::switch::{
     TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
-use swarm_kernel_core::operator::{GrantId, Verified};
+use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 
 use crate::authority::{ranged, read};
@@ -508,7 +508,6 @@ fn offline_in(
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     o: &OfflineDowngrade,
-    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
@@ -528,7 +527,7 @@ fn offline_in(
     {
         return Err(StoreError::Conflict);
     }
-    crate::operator::check_approval(tx, &o.operator, o.operator_epoch, by)?;
+    crate::operator::check_approval(tx, &o.operator, o.operator_epoch, &o.by)?;
     faults.check(points::SWITCH_AFTER_CAS)?;
     if let Some(id) = &o.abort {
         open_detail(tx, &w.swarm, id)?;
@@ -570,7 +569,6 @@ fn adopt_in(
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     a: &Adoption,
-    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
@@ -585,7 +583,7 @@ fn adopt_in(
     {
         return Err(StoreError::Conflict);
     }
-    crate::operator::check_approval(tx, &a.operator, a.operator_epoch, by)?;
+    crate::operator::check_approval(tx, &a.operator, a.operator_epoch, &a.by)?;
     let swarm = w.swarm.to_string();
     let held: bool = tx
         .query_row(
@@ -651,7 +649,6 @@ fn switch_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
-    by: Option<&Verified>,
 ) -> Result<(), StoreError> {
     if !matches!(w.step, SwitchStep::Adopt(_)) {
         refuse_created(tx, &w.swarm)?;
@@ -727,8 +724,8 @@ fn switch_in(
             )?;
         }
         SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
-        SwitchStep::Offline(o) => offline_in(tx, faults, w, o, by)?,
-        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a, by)?,
+        SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
+        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
     crate::credential::settle_in(tx, &w.swarm, w.at, &BTreeSet::new(), false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
@@ -962,12 +959,11 @@ impl SwitchStore for SqliteStore {
     }
 
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(
             points::SWITCH,
             points::SWITCH_COMMIT,
             Of::Swarm(&write.swarm, "authority, transition or member"),
-            |tx, faults| switch_in(tx, faults, &write, by.as_ref()),
+            |tx, faults| switch_in(tx, faults, &write),
         )
     }
 

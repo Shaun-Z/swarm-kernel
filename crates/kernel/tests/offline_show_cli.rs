@@ -144,7 +144,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .epoch;
-        let record = h.service.offline_downgrade(&request, epoch).unwrap();
+        let record =
+            swarm_kernel_testkit::harness::offline_downgrade(&mut h.service, &request, epoch)
+                .unwrap();
         serde_json::to_value(record).unwrap()
     }
 

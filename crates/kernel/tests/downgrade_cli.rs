@@ -77,7 +77,12 @@ mod tests {
             let mut store = SqliteStore::open(&self.dir, none).unwrap();
             for _ in 0..4 {
                 store
-                    .book_attempt(&OP.parse().unwrap(), "test", &|| WallMs(NOW))
+                    .book_attempt(
+                        &OP.parse().unwrap(),
+                        swarm_kernel_core::operator::Secret::Passphrase,
+                        "test",
+                        &|| WallMs(NOW),
+                    )
                     .unwrap();
             }
             let mut typed = PASS.bytes().chain(*b"\n");
@@ -94,8 +99,9 @@ mod tests {
             detail: "test".to_owned(),
         };
         let phc = "another".to_owned();
+        let by = swarm_kernel_testkit::harness::approval(&mut store, &op);
         store
-            .replace_passphrase(&op, phc, None, 1, event, WallMs(NOW))
+            .replace_passphrase(phc, None, 1, &by, event, WallMs(NOW))
             .unwrap();
     }
 

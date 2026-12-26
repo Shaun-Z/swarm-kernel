@@ -958,7 +958,11 @@ mod tests {
             else {
                 panic!("already adopted");
             };
-            assert!(h.service.adopt(&view).expect("adopt").adopted);
+            assert!(
+                swarm_kernel_testkit::harness::adopt(&mut h.service, &view)
+                    .expect("adopt")
+                    .adopted
+            );
             let p = params("bob", &Value::Null, 2);
             approve(&mut h, "next", OPEN, &p, 2);
             let r = ok(&call(&mut h, "next", OPEN, &p));

@@ -634,7 +634,7 @@ impl<S: FixtureStore> Runner<S> {
         let result = match service.offline_check(&request) {
             Ok(OfflineCheck::Replay(record)) => Ok(*record),
             Ok(OfflineCheck::Proceed { operator_epoch }) => {
-                service.offline_downgrade(&request, operator_epoch)
+                crate::harness::offline_downgrade(service, &request, operator_epoch)
             }
             Err(e) => Err(e),
         };

@@ -390,6 +390,8 @@ pub const OFFLINE_ABORT_REASON: &str = "offline_downgrade";
 pub struct OfflineDowngrade {
     pub operator: OperatorId,
     pub operator_epoch: u64,
+    /// The passphrase that approved this. The operator must still have it.
+    pub by: crate::operator::Verified,
     pub expected: Revisions,
     pub expected_driver_epoch: u64,
     pub abort: Option<TransitionId>,
@@ -424,6 +426,8 @@ pub fn adopter_in(detail: &str) -> Option<OperatorId> {
 pub struct Adoption {
     pub operator: OperatorId,
     pub operator_epoch: u64,
+    /// The passphrase that approved this. The operator must still have it.
+    pub by: crate::operator::Verified,
     pub authority: Authority,
     pub expected: Revisions,
     pub expected_driver_epoch: u64,

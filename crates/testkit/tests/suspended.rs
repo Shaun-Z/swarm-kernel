@@ -234,7 +234,14 @@ mod tests {
                 });
             }
             let op = OP.parse().expect("operator");
-            let changed = store.accept_sessions(&op, 1, &swarm, &seen, WallMs(NOW + 2));
+            let changed = swarm_kernel_testkit::harness::accept_sessions(
+                store,
+                &op,
+                1,
+                &swarm,
+                &seen,
+                WallMs(NOW + 2),
+            );
             assert!(
                 matches!(changed, Ok(Acceptance::Done { .. })),
                 "{changed:?}"
@@ -575,7 +582,14 @@ mod tests {
         let op = OP.parse().expect("operator");
         let swarm = SWARM.parse().expect("swarm");
         let store = w.h.service.store_mut();
-        let changed = store.accept_sessions(&op, 1, &swarm, &[old], WallMs(NOW + 4));
+        let changed = swarm_kernel_testkit::harness::accept_sessions(
+            store,
+            &op,
+            1,
+            &swarm,
+            &[old],
+            WallMs(NOW + 4),
+        );
         let lead = "lead".parse().expect("member");
         assert_eq!(changed, Ok(Acceptance::Changed(vec![lead])));
         assert_eq!(mark(&w), Some(2));
@@ -826,8 +840,10 @@ mod tests {
             .collect();
         let op = OP.parse().expect("operator");
         let swarm: SwarmId = SWARM.parse().expect("swarm");
+        // Before the faults, which are for the write alone.
+        let by = swarm_kernel_testkit::harness::approval(w.h.service.store_mut(), &op);
         let accept = |store: &mut SqliteStore| {
-            let changed = store.accept_sessions(&op, 1, &swarm, &seen, WallMs(NOW + 2))?;
+            let changed = store.accept_sessions(&op, 1, &by, &swarm, &seen, WallMs(NOW + 2))?;
             assert_eq!(changed, Acceptance::Done { still_suspended: 0 });
             Ok(())
         };

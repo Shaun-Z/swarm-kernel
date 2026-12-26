@@ -81,7 +81,7 @@ pub fn adopt<S: Store, T: Terminal>(
         AdoptCheck::Proceed(view) => *view,
     };
     t.show(&summary(&view)).map_err(|e| e.to_string())?;
-    operator::verify(
+    let by = operator::verify(
         service.store_mut(),
         t,
         &operator,
@@ -89,5 +89,5 @@ pub fn adopt<S: Store, T: Terminal>(
         COMMAND,
         now,
     )?;
-    service.adopt(&view).map_err(|e| kernel_err(&e))
+    service.adopt(&view, by).map_err(|e| kernel_err(&e))
 }

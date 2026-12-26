@@ -43,7 +43,7 @@ use swarm_kernel_core::lineage::{
 };
 use swarm_kernel_core::operator::{
     Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
-    Secret, SeenSession, Verified,
+    Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
@@ -236,7 +236,6 @@ pub struct MemoryStore {
     fence: Option<swarm_kernel_core::traits::WriteFence>,
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     /// The secret that approves the next act of an operator.
-    verified: Option<Verified>,
     fence_tripped: bool,
     /// The Swarms the service stopped serving, as `SqliteStore` leaves them out.
     left_out: BTreeSet<SwarmId>,
@@ -265,7 +264,6 @@ impl MemoryStore {
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             fence: None,
             relied: Vec::new(),
-            verified: None,
             fence_tripped: false,
             left_out: BTreeSet::new(),
         }
@@ -1066,9 +1064,8 @@ impl SwitchStore for MemoryStore {
     }
 
     fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(points::SWITCH, |t| {
-            switch_in(t, &w, by.as_ref())?;
+            switch_in(t, &w)?;
             settle_credentials(t, &w.swarm, w.at)
         })
     }
@@ -1279,7 +1276,7 @@ fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), Sto
     Ok(())
 }
 
-fn switch_in(t: &mut Tables, w: &SwitchWrite, by: Option<&Verified>) -> Result<(), StoreError> {
+fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
     // As the SQLite `refuse_created`: only an adoption touches a created Swarm.
     if !matches!(w.step, SwitchStep::Adopt(_))
         && t.authority.get(&w.swarm).is_some_and(|a| a.is_created())
@@ -1408,7 +1405,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite, by: Option<&Verified>) -> Result<(
             {
                 return Err(StoreError::Conflict);
             }
-            check_approval(t, &o.operator, o.operator_epoch, by)?;
+            check_approval(t, &o.operator, o.operator_epoch, &o.by)?;
             if let Some(id) = &o.abort {
                 open_detail(t, &w.swarm, id)?;
                 close_switch(
@@ -1469,7 +1466,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite, by: Option<&Verified>) -> Result<(
             {
                 return Err(StoreError::Conflict);
             }
-            check_approval(t, &a.operator, a.operator_epoch, by)?;
+            check_approval(t, &a.operator, a.operator_epoch, &a.by)?;
             t.grants
                 .insert((PrincipalRef::Operator(a.operator), w.swarm));
             for id in &a.granted {
@@ -2181,27 +2178,31 @@ fn check_operator(t: &Tables, op: &OperatorId, epoch: u64) -> Result<(), StoreEr
     }
 }
 
-/// [`check_operator`], and it still has the secret that approved this, if one did.
+/// [`check_operator`], and it still has the secret that approved this.
 fn check_approval(
     t: &Tables,
     op: &OperatorId,
     epoch: u64,
-    by: Option<&Verified>,
+    by: &Verified,
 ) -> Result<(), StoreError> {
     check_operator(t, op, epoch)?;
-    match by {
-        None => Ok(()),
-        Some(by) if by.operator == *op => check_secret(t, by),
-        Some(_) => Err(StoreError::SecretChanged),
+    if by.operator == *op {
+        check_secret(t, by)
+    } else {
+        Err(StoreError::SecretChanged)
     }
 }
 
-fn check_secret(t: &Tables, by: &Verified) -> Result<(), StoreError> {
-    let now = t.passphrases.get(&by.operator).map(|r| match by.secret {
+fn stored_hash(t: &Tables, op: &OperatorId, secret: Secret) -> Option<StoredHash> {
+    let hash = t.passphrases.get(op).map(|r| match secret {
         Secret::Passphrase => &r.phc,
         Secret::Recovery => &r.recovery_phc,
     });
-    if now == Some(&by.hash) {
+    hash.cloned().map(StoredHash)
+}
+
+fn check_secret(t: &Tables, by: &Verified) -> Result<(), StoreError> {
+    if stored_hash(t, &by.operator, by.secret) == Some(by.hash.clone()) {
         Ok(())
     } else {
         Err(StoreError::SecretChanged)
@@ -2247,16 +2248,16 @@ impl OperatorStore for MemoryStore {
 
     fn replace_passphrase(
         &mut self,
-        operator: &OperatorId,
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
+        by: &Verified,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(points::PASSPHRASE, |t| {
-            check_approval(t, operator, expected_epoch, by.as_ref())?;
+            let operator = &by.operator;
+            check_approval(t, operator, expected_epoch, by)?;
             let r = t
                 .passphrases
                 .get_mut(operator)
@@ -2281,48 +2282,47 @@ impl OperatorStore for MemoryStore {
     fn book_attempt(
         &mut self,
         operator: &OperatorId,
+        secret: Secret,
         command: &str,
         now: &dyn Fn() -> WallMs,
     ) -> Result<Booking, StoreError> {
         self.write(points::PASSPHRASE, |t| {
-            if !t.passphrases.contains_key(operator) {
+            let Some(hash) = stored_hash(t, operator, secret) else {
                 return Ok(Booking::Nothing);
-            }
+            };
             let now = now();
-            let done = t.attempts.entry(*operator).or_default().book(now);
-            if let Booking::Booked(b) = &done {
-                t.audit.push(AuditRow {
-                    at: now,
-                    swarm: None,
-                    delivery: None,
-                    event: b.booked_by(operator, command),
-                });
-            }
-            Ok(done)
+            let b = match t.attempts.entry(*operator).or_default().book(now) {
+                Ok(b) => b,
+                Err(ms) => return Ok(Booking::Wait(ms)),
+            };
+            t.audit.push(AuditRow {
+                at: now,
+                swarm: None,
+                delivery: None,
+                event: b.booked_by(operator, command),
+            });
+            Ok(Booking::Booked(b, Some(hash)))
         })
     }
 
-    fn rely_on_secret(&mut self, attempt: u64, by: Verified) -> Result<(), StoreError> {
-        self.verified = None;
+    fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError> {
         self.write(points::PASSPHRASE, |t| {
-            check_secret(t, &by)?;
+            check_secret(t, by)?;
             let attempts = t.attempts.entry(by.operator).or_default();
             *attempts = attempts.after_success(attempt);
             Ok(())
-        })?;
-        self.verified = Some(by);
-        Ok(())
+        })
     }
 
     fn issue_grant(
         &mut self,
         grant: Grant,
         expected_epoch: u64,
+        by: &Verified,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(points::GRANT, |t| {
-            check_approval(t, &grant.principal, expected_epoch, by.as_ref())?;
+            check_approval(t, &grant.principal, expected_epoch, by)?;
             if t.operator_grants.contains_key(&grant.grant_id) {
                 return Err(StoreError::Conflict);
             }
@@ -2341,13 +2341,13 @@ impl OperatorStore for MemoryStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
+        by: &Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,
     ) -> Result<Acceptance, StoreError> {
-        let by = self.verified.take();
         self.write(points::ACCEPT, |t| {
-            check_approval(t, operator, expected_epoch, by.as_ref())?;
+            check_approval(t, operator, expected_epoch, by)?;
             let who = PrincipalRef::Operator(*operator);
             if !t.grants.contains(&(who, *swarm)) {
                 return Err(StoreError::Conflict);

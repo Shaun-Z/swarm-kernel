@@ -12,15 +12,17 @@ mod tests {
     use swarm_kernel::operator::{self, Kernel, Secret as Which, VERIFICATION_FAILED};
     use swarm_kernel::os::OsRandom;
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
-    use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
+    use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId, SwarmId};
     use swarm_kernel_core::operator::{
-        Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Verified,
+        Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+        SeenSession, StoredHash, Verified,
     };
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore, StoreError, WallMs,
     };
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::Failpoints;
+    use swarm_kernel_testkit::harness::approval;
     use swarm_kernel_testkit::store::MemoryStore;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -163,6 +165,7 @@ mod tests {
             let mut t = Human::after(WRONG, || open(home, n.saturating_sub(1), which, out));
             let mut s = home.store();
             let got = operator::verify(&mut s, &mut t, &op(), which, "test", &|| WallMs(NOW));
+            let got = got.map(drop);
             drop(t);
             out.borrow_mut().push(got);
         }
@@ -191,6 +194,7 @@ mod tests {
                     &clock,
                 ));
             }
+            let want: Vec<_> = want.into_iter().map(|r| r.map(drop)).collect();
             assert_eq!(at_once(&same, 7, which), want);
             let refused = want
                 .iter()
@@ -246,6 +250,174 @@ mod tests {
         let mut t = Human::new(NEW);
         let now = || WallMs(NOW);
         operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now).unwrap();
+    }
+
+    /// The store of a process that somebody stops right after its booking; `then` runs
+    /// before it goes on. It has what [`operator::verify`] can use, and no more.
+    struct Paused<'a> {
+        inner: SqliteStore,
+        then: Option<Box<dyn FnOnce() + 'a>>,
+    }
+
+    impl OperatorStore for Paused<'_> {
+        fn has_passphrase(&self, of: &OperatorId) -> Result<bool, StoreError> {
+            self.inner.has_passphrase(of)
+        }
+
+        fn passphrase(&self, of: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
+            self.inner.passphrase(of)
+        }
+
+        fn attempts(&self, of: &OperatorId) -> Result<Option<Attempts>, StoreError> {
+            self.inner.attempts(of)
+        }
+
+        fn book_attempt(
+            &mut self,
+            of: &OperatorId,
+            secret: Which,
+            command: &str,
+            now: &dyn Fn() -> WallMs,
+        ) -> Result<Booking, StoreError> {
+            let booked = self.inner.book_attempt(of, secret, command, now);
+            if let Some(then) = self.then.take() {
+                then();
+            }
+            booked
+        }
+
+        fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError> {
+            self.inner.rely_on_secret(attempt, by)
+        }
+
+        fn operator_audit(&mut self, audit: AuditEvent, at: WallMs) -> Result<(), StoreError> {
+            self.inner.operator_audit(audit, at)
+        }
+
+        fn set_passphrase(
+            &mut self,
+            _: PassphraseRecord,
+            _: u64,
+            _: AuditEvent,
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+
+        fn replace_passphrase(
+            &mut self,
+            _: String,
+            _: Option<String>,
+            _: u64,
+            _: &Verified,
+            _: AuditEvent,
+            _: WallMs,
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+
+        fn issue_grant(
+            &mut self,
+            _: Grant,
+            _: u64,
+            _: &Verified,
+            _: AuditEvent,
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+
+        fn delete_grant(
+            &mut self,
+            _: &GrantId,
+            _: AuditEvent,
+            _: WallMs,
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+
+        fn purge_grants(&mut self, _: KernelInstanceId, _: WallMs) -> Result<u64, StoreError> {
+            unreachable!()
+        }
+
+        fn operation_grants(&self, _: &OperatorId, _: &[u8; 32]) -> Result<Vec<Grant>, StoreError> {
+            unreachable!()
+        }
+
+        fn read_grants(&self, _: &OperatorId, _: &SwarmId) -> Result<Vec<Grant>, StoreError> {
+            unreachable!()
+        }
+
+        fn consume_grant(
+            &mut self,
+            _: &GrantId,
+            _: AuditEvent,
+            _: WallMs,
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+
+        fn accept_sessions(
+            &mut self,
+            _: &OperatorId,
+            _: u64,
+            _: &Verified,
+            _: &SwarmId,
+            _: &[SeenSession],
+            _: WallMs,
+        ) -> Result<Acceptance, StoreError> {
+            unreachable!()
+        }
+    }
+
+    /// Guesses that were typed before the operator had this passphrase, and processes that
+    /// were stopped after the booking: none is compared with the new passphrase, for which
+    /// nothing was booked, and the new count begins at 0.
+    #[test]
+    fn a_paused_guess_is_not_compared_with_a_later_passphrase() {
+        const NEW: &str = "the passphrase from then on";
+        for (name, had_one, typed) in [
+            ("none before", false, NEW),
+            ("rotated, the new one", true, NEW),
+            ("rotated, the old one", true, PASS),
+        ] {
+            let home = if had_one {
+                Home::with_passphrase("paused").0
+            } else {
+                let home = Home::empty("paused");
+                let who = PrincipalRef::Operator(op());
+                let made = home
+                    .store()
+                    .create_principal(who, None, [7; 32], WallMs(NOW));
+                made.unwrap();
+                home
+            };
+            let human = || {
+                let mut s = home.store();
+                if had_one {
+                    let who = PrincipalRef::Operator(op());
+                    s.rotate_principal(&who, [8; 32], WallMs(NOW))
+                        .unwrap()
+                        .unwrap();
+                }
+                assert!(!s.has_passphrase(&op()).unwrap(), "{name}");
+                operator::set(&mut s, &mut Human::new(NEW), &OsRandom, &op(), WallMs(NOW)).unwrap();
+            };
+            let mut s = Paused {
+                inner: home.store(),
+                then: Some(Box::new(human)),
+            };
+            let (mut t, now) = (Human::new(typed), || WallMs(NOW));
+            let got = operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now);
+            assert_eq!(got.map(drop), Err(VERIFICATION_FAILED.to_owned()), "{name}");
+            assert!(s.then.is_none(), "{name}");
+            assert_eq!(
+                home.store().attempts(&op()),
+                Ok(Some(Attempts::default())),
+                "{name}"
+            );
+            // Typed again, it is an attempt like every other one.
+            let got = operator::verify(&mut s, &mut t, &op(), Which::Passphrase, "test", &now);
+            assert_eq!(got.is_ok(), typed == NEW, "{name}");
+        }
     }
 
     /// The wait begins when the guess is counted, however long the prompt was open.
@@ -340,7 +512,7 @@ mod tests {
         Verified {
             operator,
             secret,
-            hash: hash.to_owned(),
+            hash: StoredHash(hash.to_owned()),
         }
     }
 
@@ -348,11 +520,17 @@ mod tests {
     /// each operator has a count of its own.
     fn later_ones_stay(s: &mut (impl OperatorStore + PrincipalStore)) {
         two(s);
-        let mut book =
-            |id: OperatorId, at: u64| match s.book_attempt(&id, "test", &|| WallMs(at)).unwrap() {
-                Booking::Booked(b) => b.booked,
+        let mut book = |id: OperatorId, at: u64| {
+            let hash = |h: &str| Some(StoredHash(h.to_owned()));
+            let which = [Which::Passphrase, Which::Recovery][usize::from(at.is_multiple_of(2))];
+            match s.book_attempt(&id, which, "test", &|| WallMs(at)).unwrap() {
+                Booking::Booked(b, h) => {
+                    assert_eq!(h, hash(if at.is_multiple_of(2) { "r" } else { "p" }));
+                    b.booked
+                }
                 more => panic!("{more:?}"),
-            };
+            }
+        };
         let of = |failures, last| Attempts {
             failures,
             booked: 3,
@@ -362,14 +540,14 @@ mod tests {
             assert_eq!((book(op(), n), book(other(), n.saturating_add(10))), (n, n));
         }
         let right = |s: &mut dyn OperatorStore, n| {
-            s.rely_on_secret(n, by(op(), Which::Passphrase, "p"))
+            s.rely_on_secret(n, &by(op(), Which::Passphrase, "p"))
                 .unwrap();
             s.attempts(&op()).unwrap().unwrap()
         };
         assert_eq!(right(s, 2), of(1, 3));
         assert_eq!(right(s, 1), of(1, 3));
         // It is no longer the hash, so it is not right, and it takes nothing back.
-        let old = s.rely_on_secret(3, by(op(), Which::Passphrase, "q"));
+        let old = s.rely_on_secret(3, &by(op(), Which::Passphrase, "q"));
         assert_eq!(old, Err(StoreError::SecretChanged));
         assert_eq!(s.attempts(&op()), Ok(Some(of(1, 3))));
         assert_eq!(right(s, 3), of(0, 3));
@@ -387,9 +565,9 @@ mod tests {
     /// secret may have changed.
     fn an_old_secret_approves_nothing(s: &mut (impl OperatorStore + PrincipalStore)) {
         two(s);
-        let new = |s: &mut dyn OperatorStore, phc: &str, recovery: Option<&str>| {
-            let recovery = recovery.map(str::to_owned);
-            s.replace_passphrase(&op(), phc.to_owned(), recovery, 1, event(), WallMs(NOW))
+        let new = |s: &mut dyn OperatorStore, phc: &str, recovery: Option<&str>, by: &Verified| {
+            let (phc, recovery) = (phc.to_owned(), recovery.map(str::to_owned));
+            s.replace_passphrase(phc, recovery, 1, by, event(), WallMs(NOW))
         };
         let grant = |n: u8| Grant {
             grant_id: GrantId::from_bytes([n; 32]),
@@ -406,36 +584,36 @@ mod tests {
             expires_at: WallMs(NOW + 1_000),
             consumed_at: None,
         };
-        let passphrase = || by(op(), Which::Passphrase, "p");
-        // The next act of the same store, and only that one.
-        s.rely_on_secret(0, passphrase()).unwrap();
-        s.issue_grant(grant(1), 1, event()).unwrap();
+        let passphrase = by(op(), Which::Passphrase, "p");
+        let recovery = by(op(), Which::Recovery, "r");
+        let others = by(other(), Which::Passphrase, "p");
+        s.issue_grant(grant(1), 1, &passphrase, event()).unwrap();
         let foreign = Grant {
             principal: other(),
             ..grant(3)
         };
-        s.issue_grant(foreign, 1, event()).unwrap();
+        s.issue_grant(foreign, 1, &others, event()).unwrap();
         let grants = |s: &dyn OperatorStore, of| s.operation_grants(&of, &[1; 32]).unwrap().len();
-        s.rely_on_secret(0, passphrase()).unwrap();
-        new(s, "p2", None).unwrap();
+        new(s, "p2", None, &passphrase).unwrap();
         // What the old one approved is gone, and nobody else's.
         assert_eq!((grants(s, op()), grants(s, other())), (0, 1));
-        assert_eq!(
-            s.rely_on_secret(0, passphrase()),
-            Err(StoreError::SecretChanged)
-        );
+        let changed = Err(StoreError::SecretChanged);
+        assert_eq!(s.rely_on_secret(0, &passphrase), changed);
+        assert_eq!(s.issue_grant(grant(2), 1, &passphrase, event()), changed);
+        assert_eq!(new(s, "p3", None, &passphrase), changed);
         // The recovery code is still the same.
-        s.rely_on_secret(0, by(op(), Which::Recovery, "r")).unwrap();
-        new(s, "p3", Some("r2")).unwrap();
-        // Nobody acts with the secret of another operator.
-        s.rely_on_secret(0, by(other(), Which::Passphrase, "p"))
-            .unwrap();
-        let foreign = s.issue_grant(grant(2), 1, event());
-        assert_eq!(foreign, Err(StoreError::SecretChanged));
+        s.rely_on_secret(0, &recovery).unwrap();
+        new(s, "p3", Some("r2"), &recovery).unwrap();
+        assert_eq!(s.rely_on_secret(0, &recovery), changed);
+        // Nobody acts with the secret of another operator, also when the hash is the same.
+        s.rely_on_secret(0, &others).unwrap();
+        new(s, "p", None, &by(op(), Which::Passphrase, "p3")).unwrap();
+        assert_eq!(s.issue_grant(grant(2), 1, &others, event()), changed);
+        s.issue_grant(grant(2), 1, &passphrase, event()).unwrap();
     }
 
     #[test]
-    fn an_approval_is_for_the_next_act_of_its_operator() {
+    fn an_approval_is_of_one_operator_and_one_secret() {
         let home = Home::empty("act");
         an_old_secret_approves_nothing(&mut home.store());
         an_old_secret_approves_nothing(&mut MemoryStore::default());
@@ -479,7 +657,7 @@ mod tests {
                     operator::verify(&mut home.store(), &mut t, &op(), which, "test", &now)
                 };
                 assert!(check(THIEF).is_err());
-                assert_eq!(check(NEW), Ok(()));
+                assert!(check(NEW).is_ok());
             }
         }
     }
@@ -494,8 +672,9 @@ mod tests {
         let mut others = home.store();
         faults.hook(points::GRANT, move || {
             let phc = "another".to_owned();
+            let by = approval(&mut others, &op());
             others
-                .replace_passphrase(&op(), phc, None, 1, event(), WallMs(NOW))
+                .replace_passphrase(phc, None, 1, &by, event(), WallMs(NOW))
                 .unwrap();
         });
         let e = approve(&mut s, &mut Human::new(PASS)).unwrap_err();

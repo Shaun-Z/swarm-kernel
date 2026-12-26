@@ -219,7 +219,7 @@ pub fn downgrade<S: Store, T: Terminal>(
         OfflineCheck::Proceed { operator_epoch } => {
             t.show(&summary(request))
                 .map_err(|e: TerminalError| e.to_string())?;
-            operator::verify(
+            let by = operator::verify(
                 service.store_mut(),
                 t,
                 &request.offline.operator,
@@ -228,7 +228,7 @@ pub fn downgrade<S: Store, T: Terminal>(
                 now,
             )?;
             let record = service
-                .offline_downgrade(&request.offline, operator_epoch)
+                .offline_downgrade(&request.offline, operator_epoch, by)
                 .map_err(|e| kernel_err(&e))?;
             (record, false)
         }

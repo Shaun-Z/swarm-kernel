@@ -187,13 +187,17 @@ pub struct Attempts {
 }
 
 /// What [`OperatorStore::book_attempt`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Booking {
-    /// The count with this attempt in it as a failure. The secret may be compared.
-    Booked(Attempts),
+    /// The count with this attempt in it as a failure, and the hash that the operator had in
+    /// that transaction. The secret may be compared with this hash and with no other: one that
+    /// is read later can be of a new passphrase, for which nothing was booked. None if the
+    /// hash cannot be read.
+    Booked(Attempts, Option<StoredHash>),
     /// Nothing was booked: another attempt is possible in this many milliseconds.
     Wait(u64),
-    /// The operator has no passphrase: there is nothing to guess and nothing to count.
+    /// The operator has no passphrase: there is nothing to count and nothing to compare with,
+    /// also when it gets a passphrase right after.
     Nothing,
 }
 
@@ -204,23 +208,24 @@ pub enum Secret {
     Recovery,
 }
 
-/// The stored hash that a typed secret matched. What the secret allows is only done while the
-/// operator still has it: a new passphrase ends the commands that wait with the old one.
+/// A stored hash of a secret. It stays out of debug output.
 #[derive(Clone, PartialEq, Eq)]
+pub struct StoredHash(pub String);
+
+impl fmt::Debug for StoredHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoredHash")
+    }
+}
+
+/// The operator's approval: the stored hash that a typed secret matched. Everything that a
+/// secret allows asks for it, and is only done while the operator still has this hash: a new
+/// passphrase ends the commands that wait with the old one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verified {
     pub operator: OperatorId,
     pub secret: Secret,
-    pub hash: String,
-}
-
-impl fmt::Debug for Verified {
-    /// Hashes stay out of debug output too.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Verified")
-            .field("operator", &self.operator)
-            .field("secret", &self.secret)
-            .finish_non_exhaustive()
-    }
+    pub hash: StoredHash,
 }
 
 /// The delay after failure number `failures`: none for the first 3, then
@@ -260,22 +265,22 @@ impl Attempts {
     }
 
     /// Books an attempt at `now`, which counts as a failure until it is known to be right, or
-    /// says how long to wait. After the clock went back, the whole delay counts from `now`:
+    /// says how many milliseconds to wait. After the clock went back, the whole delay counts from `now`:
     /// no attempt is free, and nobody waits until the old time comes again.
-    pub fn book(&mut self, now: WallMs) -> Booking {
+    pub fn book(&mut self, now: WallMs) -> Result<Attempts, u64> {
         if let (Some(at), Some(delay)) = (self.last, delay_after(self.failures))
             && now.0 < at.0
         {
             self.last = Some(now);
-            return Booking::Wait(delay);
+            return Err(delay);
         }
         if let Some(ms) = self.wait(now) {
-            return Booking::Wait(ms);
+            return Err(ms);
         }
         self.failures = self.failures.saturating_add(1);
         self.booked = self.booked.saturating_add(1);
         self.last = Some(now);
-        Booking::Booked(*self)
+        Ok(*self)
     }
 
     /// The count once the attempt with the number `right` was right: it and all before it no
@@ -420,33 +425,36 @@ pub trait OperatorStore {
         expected_epoch: u64,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
-    /// Replaces the passphrase (and the recovery hash when given) and deletes the operator's
-    /// unconsumed grants: they were approved with the old one.
+    /// Replaces the passphrase of the operator in `by` (and the recovery hash when given) and
+    /// deletes its unconsumed grants: they were approved with the old one.
     fn replace_passphrase(
         &mut self,
-        operator: &OperatorId,
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
+        by: &Verified,
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
     /// Counts an attempt as a failure before its secret is compared, or refuses it during
     /// the wait. Both are decided in one transaction, with the time read inside it, so that
     /// attempts at the same time count as if they came in a row (SPEC §12.4 "Backoff").
-    /// Writes `operator.passphrase.attempt`.
+    /// Writes `operator.passphrase.attempt`. The answer has the hash of `secret` that this
+    /// transaction read.
     fn book_attempt(
         &mut self,
         operator: &OperatorId,
+        secret: Secret,
         command: &str,
         now: &dyn Fn() -> WallMs,
     ) -> Result<Booking, StoreError>;
-    /// The attempt with the number `attempt` was right: [`Attempts::after_success`]. The next
-    /// thing that this store does with the operator's approval (a new passphrase, a grant,
-    /// accepted sessions, an offline downgrade, an adoption) also compares, in its own
-    /// transaction, that the operator still has the hash in `by`. [`StoreError::SecretChanged`],
-    /// here and there, when it has not.
-    fn rely_on_secret(&mut self, attempt: u64, by: Verified) -> Result<(), StoreError>;
+    /// The attempt with the number `attempt` was right: [`Attempts::after_success`].
+    /// [`StoreError::SecretChanged`] when the operator no longer has the hash in `by`.
+    ///
+    /// What an operator approves with a secret (a new passphrase, a grant, accepted sessions,
+    /// an offline downgrade, an adoption) takes `by` too and compares it again in its own
+    /// transaction, with the same error.
+    fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError>;
 
     /// Inserts a grant and writes `operator.grant.issued`.
     /// [`StoreError::Conflict`] if the operator is revoked or no longer at
@@ -455,6 +463,7 @@ pub trait OperatorStore {
         &mut self,
         grant: Grant,
         expected_epoch: u64,
+        by: &Verified,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
     /// Deletes a grant whose receipt could not be written.
@@ -492,6 +501,7 @@ pub trait OperatorStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
+        by: &Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,
@@ -560,7 +570,7 @@ mod tests {
         let (mut a, mut at) = (Attempts::default(), now);
         let mut delays = Vec::new();
         for n in 1..=12 {
-            assert_eq!(a.book(at), Booking::Booked(a));
+            assert_eq!(a.book(at), Ok(a));
             assert_eq!((a.failures, a.last), (n, Some(at)));
             delays.push(a.wait(at));
             at = a.next_attempt_at().unwrap_or(at);
@@ -587,8 +597,8 @@ mod tests {
             let (at, mut b) = (WallMs(last.0 + later), a);
             assert_eq!(b.wait(at), wait);
             match wait {
-                Some(ms) => assert_eq!((b.book(at), b), (Booking::Wait(ms), a)),
-                None => assert!(matches!(b.book(at), Booking::Booked(_))),
+                Some(ms) => assert_eq!((b.book(at), b), (Err(ms), a)),
+                None => assert!(b.book(at).is_ok()),
             }
         }
         // Nothing overflows.
@@ -599,7 +609,7 @@ mod tests {
         };
         assert!(huge.is_consistent());
         assert_eq!(huge.wait(WallMs(u64::MAX)), None);
-        assert_eq!(huge.book(WallMs(u64::MAX)), Booking::Booked(huge));
+        assert_eq!(huge.book(WallMs(u64::MAX)), Ok(huge));
         assert_eq!(huge.after_success(u64::MAX).failures, 0);
     }
 
@@ -612,10 +622,10 @@ mod tests {
             last: Some(WallMs(1_000_000)),
         };
         assert_eq!(a.wait(WallMs(5_000)), None, "a prompt finds out");
-        assert_eq!(a.book(WallMs(5_000)), Booking::Wait(2_000));
+        assert_eq!(a.book(WallMs(5_000)), Err(2_000));
         assert_eq!(a.wait(WallMs(6_999)), Some(1));
-        assert_eq!(a.book(WallMs(6_999)), Booking::Wait(1));
-        assert!(matches!(a.book(WallMs(7_000)), Booking::Booked(b) if b.failures == 5));
+        assert_eq!(a.book(WallMs(6_999)), Err(1));
+        assert!(matches!(a.book(WallMs(7_000)), Ok(b) if b.failures == 5));
     }
 
     /// Up to 7 attempts, each of them right or wrong, with the answers in any order: what

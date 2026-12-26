@@ -96,8 +96,8 @@ fn backoff(ms: u64) -> String {
 /// others, nor one whose process is killed. A right secret takes that back at once. A failure
 /// is audited before the error returns; a cancel is not an attempt.
 ///
-/// What `store` does next with this approval is done only if the secret is still the
-/// operator's then ([`OperatorStore::rely_on_secret`]).
+/// Whatever the secret allows takes the returned approval, and is done only if the secret is
+/// still the operator's then ([`OperatorStore::rely_on_secret`]).
 pub fn verify<S: OperatorStore, T: Terminal>(
     store: &mut S,
     t: &mut T,
@@ -105,7 +105,7 @@ pub fn verify<S: OperatorStore, T: Terminal>(
     which: Secret,
     command: &str,
     now: &dyn Fn() -> WallMs,
-) -> Result<(), String> {
+) -> Result<Verified, String> {
     let waits = |a: Attempts| a.wait(now());
     if let Some(ms) = store.attempts(op).map_err(store_err)?.and_then(waits) {
         return Err(backoff(ms));
@@ -116,23 +116,23 @@ pub fn verify<S: OperatorStore, T: Terminal>(
     };
     let typed = t.secret(prompt).map_err(term)?;
     // Others can have guessed while this one was typed.
-    let booked = match store.book_attempt(op, command, now).map_err(store_err)? {
-        Booking::Booked(b) => b,
+    let booked = store
+        .book_attempt(op, which, command, now)
+        .map_err(store_err)?;
+    let (booked, hash) = match booked {
+        Booking::Booked(b, hash) => (b, hash),
         Booking::Wait(ms) => return Err(backoff(ms)),
-        Booking::Nothing => Attempts::default(),
+        // Compared with nothing, also when the operator has a passphrase by now: no attempt
+        // was booked for that one.
+        Booking::Nothing => (Attempts::default(), None),
     };
-    // A store error reading the record is treated like a missing record.
-    let hash = store.passphrase(op).ok().flatten().map(|r| match which {
-        Secret::Passphrase => r.phc,
-        Secret::Recovery => r.recovery_phc,
-    });
     let typed_bytes = match which {
         Secret::Passphrase => typed.bytes,
         Secret::Recovery => passphrase::normalize_recovery(&typed.bytes),
     };
     let right = match hash {
         Some(hash) if !typed.too_long => {
-            passphrase::verify(&typed_bytes, &hash).then_some(Verified {
+            passphrase::verify(&typed_bytes, &hash.0).then_some(Verified {
                 operator: *op,
                 secret: which,
                 hash,
@@ -144,10 +144,10 @@ pub fn verify<S: OperatorStore, T: Terminal>(
         }
     };
     if let Some(by) = right {
-        match store.rely_on_secret(booked.booked, by) {
-            // Replaced since it was read, so it is a wrong one now.
+        match store.rely_on_secret(booked.booked, &by) {
+            // Replaced since the booking, so it is a wrong one now.
             Err(StoreError::SecretChanged) => {}
-            done => return done.map_err(store_err),
+            done => return done.map(|()| by).map_err(store_err),
         }
     }
     store
@@ -211,7 +211,7 @@ pub fn change<S: OperatorStore + PrincipalStore, T: Terminal>(
     now: &dyn Fn() -> WallMs,
 ) -> Result<Value, String> {
     let epoch = live_operator(store, op)?;
-    verify(store, t, op, Secret::Passphrase, "change", now)?;
+    let by = verify(store, t, op, Secret::Passphrase, "change", now)?;
     let secret = new_passphrase(t)?;
     let phc = hash(&secret, random)?;
     let recovery = if new_recovery_code {
@@ -221,10 +221,10 @@ pub fn change<S: OperatorStore + PrincipalStore, T: Terminal>(
     };
     store
         .replace_passphrase(
-            op,
             phc,
             recovery,
             epoch,
+            &by,
             AuditEvent {
                 kind: "operator.passphrase.changed",
                 detail: format!("principal_id {op} recovery_code_rotated {new_recovery_code}"),
@@ -250,16 +250,16 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
     now: &dyn Fn() -> WallMs,
 ) -> Result<Value, String> {
     let epoch = live_operator(store, op)?;
-    verify(store, t, op, Secret::Recovery, "recover", now)?;
+    let by = verify(store, t, op, Secret::Recovery, "recover", now)?;
     let secret = new_passphrase(t)?;
     let phc = hash(&secret, random)?;
     let recovery = new_recovery(t, random)?;
     store
         .replace_passphrase(
-            op,
             phc,
             Some(recovery),
             epoch,
+            &by,
             AuditEvent {
                 kind: "operator.passphrase.recovered",
                 detail: format!("principal_id {op} recovery_code_rotated true"),
@@ -472,7 +472,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     let epoch = live_operator(store, &op)?;
     let text = fitted(&shown.text, t.columns())?;
     t.show(&text).map_err(term)?;
-    verify(store, t, &op, Secret::Passphrase, "approve", now)?;
+    let by = verify(store, t, &op, Secret::Passphrase, "approve", now)?;
     // The time to read and to type is not taken from the approval.
     let issued_at = now();
     let grant_id = GrantId::generate(random).map_err(|_| "the randomness source failed")?;
@@ -513,7 +513,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
         ),
     };
     let expires_at = grant.expires_at;
-    store.issue_grant(grant, epoch, issued).map_err(|e| {
+    store.issue_grant(grant, epoch, &by, issued).map_err(|e| {
         approved(
             &e,
             "the grant was not stored (the operator changed meanwhile?)",

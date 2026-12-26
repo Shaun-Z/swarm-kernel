@@ -11,23 +11,29 @@ use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession, SessionOwner};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Epoch, Handle, MessageId, NodeId, ObserverId, OperatorId,
     ProjectId, Seq, SessionId, SwarmId,
 };
-use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord};
+use swarm_kernel_core::operator::{
+    Acceptance, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, Secret, SeenSession,
+    StoredHash, Verified,
+};
 use swarm_kernel_core::traits::{
     DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
-    PrincipalStore, SessionRecord, SwarmRecord, WallMs,
+    PrincipalStore, SessionRecord, StoreError, SwarmRecord, WallMs,
 };
+use swarm_kernel_proto::adopt::AdoptRecord;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
+use swarm_kernel_proto::ext_paseo::handback::HandbackRecordOutput;
 use swarm_kernel_proto::handshake::AuthResult;
 use swarm_kernel_proto::preauth::TokenVerifier;
 use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
-use swarm_kernel_server::{Caller, Config, Event, Service};
+use swarm_kernel_server::{AdoptView, Caller, Config, Event, OfflineRequest, Service};
 
 use crate::backend::FixtureStore;
 use crate::fakes::{Failpoints, ManualClock, SeededRandom};
@@ -1227,17 +1233,74 @@ fn seed_passphrases<S: FixtureStore>(
 ) -> Result<(), String> {
     for label in list(fixture, "passphrases") {
         let label = label.as_str().ok_or("fixture passphrases: labels")?;
-        store.seed_passphrase(&PassphraseRecord {
-            principal: operator(principals, label)?,
-            // Never verified by the service: only its presence gates.
-            phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture".into(),
-            recovery_phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery".into(),
-            format: swarm_kernel_core::operator::PASSPHRASE_FORMAT,
-            set_at: WallMs(now),
-            changed_at: WallMs(now),
-        })?;
+        store.seed_passphrase(&passphrase_of(operator(principals, label)?, WallMs(now)))?;
     }
     Ok(())
+}
+
+/// A stored passphrase that no secret matches; the service only looks whether there is one.
+fn passphrase_of(principal: OperatorId, at: WallMs) -> PassphraseRecord {
+    PassphraseRecord {
+        principal,
+        phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture".into(),
+        recovery_phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery".into(),
+        format: swarm_kernel_core::operator::PASSPHRASE_FORMAT,
+        set_at: at,
+        changed_at: at,
+    }
+}
+
+/// The approval of `operator` in a test that acts without a prompt: what comparing the right
+/// passphrase gives. A live operator without a passphrase gets one first, because nobody can
+/// approve anything without it. For any other one it is an approval that every act refuses.
+pub fn approval<S: FixtureStore>(store: &mut S, operator: &OperatorId) -> Verified {
+    let live = matches!(
+        store.live_principal(&PrincipalRef::Operator(*operator)),
+        Ok(Some(_))
+    );
+    if live && matches!(store.has_passphrase(operator), Ok(false)) {
+        let record = passphrase_of(*operator, WallMs(0));
+        // When that fails, the act is refused, and the test sees it.
+        store.seed_passphrase(&record).ok();
+    }
+    let hash = store.passphrase(operator).ok().flatten().map(|r| r.phc);
+    Verified {
+        operator: *operator,
+        secret: Secret::Passphrase,
+        hash: StoredHash(hash.unwrap_or_default()),
+    }
+}
+
+/// [`OperatorStore::accept_sessions`] with the [`approval`] of `operator`.
+pub fn accept_sessions<S: FixtureStore>(
+    store: &mut S,
+    operator: &OperatorId,
+    epoch: u64,
+    swarm: &SwarmId,
+    seen: &[SeenSession],
+    at: WallMs,
+) -> Result<Acceptance, StoreError> {
+    let by = approval(store, operator);
+    store.accept_sessions(operator, epoch, &by, swarm, seen, at)
+}
+
+/// [`Service::offline_downgrade`] with the [`approval`] of its operator.
+pub fn offline_downgrade<S: FixtureStore>(
+    service: &mut Service<S>,
+    request: &OfflineRequest,
+    epoch: u64,
+) -> Result<HandbackRecordOutput, KernelError> {
+    let by = approval(service.store_mut(), &request.operator);
+    service.offline_downgrade(request, epoch, by)
+}
+
+/// [`Service::adopt`] with the [`approval`] of its operator.
+pub fn adopt<S: FixtureStore>(
+    service: &mut Service<S>,
+    shown: &AdoptView,
+) -> Result<AdoptRecord, KernelError> {
+    let by = approval(service.store_mut(), &shown.operator);
+    service.adopt(shown, by)
 }
 
 /// [`Harness::facts_digest`]. `operator approve` refuses a request that it cannot read or

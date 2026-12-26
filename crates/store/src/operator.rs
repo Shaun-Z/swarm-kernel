@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
     Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
-    Secret, SeenSession, Verified,
+    Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
 
@@ -27,20 +27,57 @@ fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreErr
     )
 }
 
-/// [`check_operator`], and it still has the secret that approved this, if one did
+/// [`check_operator`], and it still has the secret that approved this
 /// ([`OperatorStore::rely_on_secret`]).
 pub(crate) fn check_approval(
     tx: &Connection,
     op: &OperatorId,
     epoch: u64,
-    by: Option<&Verified>,
+    by: &Verified,
 ) -> Result<(), StoreError> {
     check_operator(tx, op, epoch)?;
-    match by {
-        None => Ok(()),
-        Some(by) if by.operator == *op => check_secret(tx, by),
-        Some(_) => Err(StoreError::SecretChanged),
+    if by.operator == *op {
+        check_secret(tx, by)
+    } else {
+        Err(StoreError::SecretChanged)
     }
+}
+
+/// The hash of `secret`, or None when [`read_passphrase`] cannot say it.
+fn stored_hash(tx: &Connection, op: &OperatorId, secret: Secret) -> Option<StoredHash> {
+    let record = read_passphrase(tx, op).ok().flatten()?;
+    Some(StoredHash(match secret {
+        Secret::Passphrase => record.phc,
+        Secret::Recovery => record.recovery_phc,
+    }))
+}
+
+fn read_passphrase(
+    c: &Connection,
+    operator: &OperatorId,
+) -> Result<Option<PassphraseRecord>, StoreError> {
+    type Row = (String, String, i64, i64, i64);
+    let row: Option<Row> = c
+        .query_row(
+            "SELECT phc, recovery_phc, format, set_at, changed_at
+             FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
+            [operator.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    as_said(c, operator, row.is_some())?;
+    row.map(|(phc, recovery_phc, format, set, changed)| {
+        Ok(PassphraseRecord {
+            principal: *operator,
+            phc,
+            recovery_phc,
+            format: u32::try_from(format).map_err(|_| corrupt())?,
+            set_at: WallMs(uint(set)?),
+            changed_at: WallMs(uint(changed)?),
+        })
+    })
+    .transpose()
 }
 
 fn check_secret(tx: &Connection, by: &Verified) -> Result<(), StoreError> {
@@ -54,7 +91,7 @@ fn check_secret(tx: &Connection, by: &Verified) -> Result<(), StoreError> {
                 "SELECT EXISTS (SELECT 1 FROM operator_passphrase NOT INDEXED
                  WHERE principal_id = ?1 AND {column} = ?2)"
             ),
-            [&by.operator.to_string(), &by.hash],
+            [&by.operator.to_string(), &by.hash.0],
             |r| r.get(0),
         )
         .map_err(|e| sql_err(&e))?;
@@ -452,30 +489,7 @@ impl OperatorStore for SqliteStore {
     }
 
     fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
-        self.read(Of::Nobody("passphrase"), |c| {
-            type Row = (String, String, i64, i64, i64);
-            let row: Option<Row> = c
-                .query_row(
-                    "SELECT phc, recovery_phc, format, set_at, changed_at
-                     FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
-                    [operator.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            as_said(c, operator, row.is_some())?;
-            row.map(|(phc, recovery_phc, format, set, changed)| {
-                Ok(PassphraseRecord {
-                    principal: *operator,
-                    phc,
-                    recovery_phc,
-                    format: u32::try_from(format).map_err(|_| corrupt())?,
-                    set_at: WallMs(uint(set)?),
-                    changed_at: WallMs(uint(changed)?),
-                })
-            })
-            .transpose()
-        })
+        self.read(Of::Nobody("passphrase"), |c| read_passphrase(c, operator))
     }
 
     fn attempts(&self, operator: &OperatorId) -> Result<Option<Attempts>, StoreError> {
@@ -531,20 +545,20 @@ impl OperatorStore for SqliteStore {
 
     fn replace_passphrase(
         &mut self,
-        operator: &OperatorId,
         phc: String,
         recovery_phc: Option<String>,
         expected_epoch: u64,
+        by: &Verified,
         event: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(
             points::PASSPHRASE,
             points::PASSPHRASE_COMMIT,
             Of::Nobody("principal or passphrase"),
             |tx, _| {
-                check_approval(tx, operator, expected_epoch, by.as_ref())?;
+                let operator = &by.operator;
+                check_approval(tx, operator, expected_epoch, by)?;
                 let changed = tx
                     .execute(
                         "UPDATE operator_passphrase
@@ -570,6 +584,7 @@ impl OperatorStore for SqliteStore {
     fn book_attempt(
         &mut self,
         operator: &OperatorId,
+        secret: Secret,
         command: &str,
         now: &dyn Fn() -> WallMs,
     ) -> Result<Booking, StoreError> {
@@ -586,43 +601,43 @@ impl OperatorStore for SqliteStore {
                 if attempts != before {
                     set_attempts(tx, operator, attempts)?;
                 }
-                if let Booking::Booked(b) = &done {
-                    audit(tx, now, &b.booked_by(operator, command))?;
+                match done {
+                    Err(ms) => Ok(Booking::Wait(ms)),
+                    Ok(b) => {
+                        audit(tx, now, &b.booked_by(operator, command))?;
+                        Ok(Booking::Booked(b, stored_hash(tx, operator, secret)))
+                    }
                 }
-                Ok(done)
             },
         )
     }
 
-    fn rely_on_secret(&mut self, attempt: u64, by: Verified) -> Result<(), StoreError> {
-        self.verified = None;
+    fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError> {
         self.write(
             points::PASSPHRASE,
             points::PASSPHRASE_COMMIT,
             Of::Nobody("passphrase"),
             |tx, _| {
-                check_secret(tx, &by)?;
+                check_secret(tx, by)?;
                 let attempts = read_attempts(tx, &by.operator)?.ok_or_else(corrupt)?;
                 set_attempts(tx, &by.operator, attempts.after_success(attempt))
             },
-        )?;
-        self.verified = Some(by);
-        Ok(())
+        )
     }
 
     fn issue_grant(
         &mut self,
         g: Grant,
         expected_epoch: u64,
+        by: &Verified,
         event: AuditEvent,
     ) -> Result<(), StoreError> {
-        let by = self.verified.take();
         self.write(
             points::GRANT,
             points::GRANT_COMMIT,
             Of::Nobody("principal or approval"),
             |tx, faults| {
-                check_approval(tx, &g.principal, expected_epoch, by.as_ref())?;
+                check_approval(tx, &g.principal, expected_epoch, by)?;
                 tx.execute(
                     &format!(
                         "INSERT INTO operator_grants ({GRANT_COLUMNS})
@@ -654,11 +669,12 @@ impl OperatorStore for SqliteStore {
         &mut self,
         operator: &OperatorId,
         expected_epoch: u64,
+        by: &Verified,
         swarm: &SwarmId,
         seen: &[SeenSession],
         at: WallMs,
     ) -> Result<Acceptance, StoreError> {
-        crate::sessions::accept(self, operator, expected_epoch, swarm, seen, at)
+        crate::sessions::accept(self, operator, expected_epoch, by, swarm, seen, at)
     }
 
     fn delete_grant(

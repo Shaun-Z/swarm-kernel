@@ -1358,7 +1358,8 @@ mod tests {
             OfflineCheck::Proceed { operator_epoch } => operator_epoch,
             other => panic!("{other:?}"),
         };
-        w.h.service.offline_downgrade(&request, epoch).unwrap();
+        swarm_kernel_testkit::harness::offline_downgrade(&mut w.h.service, &request, epoch)
+            .unwrap();
         w.switch(9, true);
         assert_eq!(w.intents()[0]["reason"], "downgraded");
         used(set, "downgraded", "intent.list");

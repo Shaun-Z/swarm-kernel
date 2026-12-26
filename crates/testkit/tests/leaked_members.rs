@@ -295,7 +295,14 @@ mod tests {
             let seen = [self.seen(member).expect("suspended")];
             let store = self.h.service.store_mut();
             let op = OP.parse().expect("operator");
-            let done = store.accept_sessions(&op, 1, &swarm(), &seen, WallMs(NOW + 2));
+            let done = swarm_kernel_testkit::harness::accept_sessions(
+                store,
+                &op,
+                1,
+                &swarm(),
+                &seen,
+                WallMs(NOW + 2),
+            );
             assert!(matches!(done, Ok(Acceptance::Done { .. })), "{done:?}");
         }
 
@@ -988,7 +995,14 @@ mod tests {
             );
             let store = w.h.service.store_mut();
             let op = OP.parse().expect("operator");
-            let done = store.accept_sessions(&op, 1, &swarm(), &[shown], WallMs(NOW + 3));
+            let done = swarm_kernel_testkit::harness::accept_sessions(
+                store,
+                &op,
+                1,
+                &swarm(),
+                &[shown],
+                WallMs(NOW + 3),
+            );
             assert!(
                 matches!(&done, Ok(Acceptance::Changed(m)) if *m == [name("down")]),
                 "{done:?}"

@@ -1527,7 +1527,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .epoch;
-        let record = made.service.offline_downgrade(&request, epoch).unwrap();
+        let record =
+            swarm_kernel_testkit::harness::offline_downgrade(&mut made.service, &request, epoch)
+                .unwrap();
         let record = serde_json::to_value(record).unwrap();
         made.service.store().checkpoint().unwrap();
         let home = Home::new(None);

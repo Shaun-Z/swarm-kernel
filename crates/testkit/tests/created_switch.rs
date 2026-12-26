@@ -17,6 +17,7 @@ mod tests {
     };
     use swarm_kernel_core::ids::{HandbackId, NodeId, OperatorId, SwarmId, TransitionId};
     use swarm_kernel_core::lineage::LifecycleWrite;
+    use swarm_kernel_core::operator::Verified;
     use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
     use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_server::auth::create_principal;
@@ -76,7 +77,11 @@ mod tests {
 
     /// Every switch step but the adoption, each with the values the stored record
     /// has, so that only the origin can refuse it.
-    fn steps(swarm: SwarmId, record: &AuthorityRecord) -> Vec<(&'static str, SwitchStep)> {
+    fn steps(
+        swarm: SwarmId,
+        record: &AuthorityRecord,
+        by: &Verified,
+    ) -> Vec<(&'static str, SwitchStep)> {
         let id = TransitionId::from_u128(1);
         let revisions = Revisions {
             mode: 0,
@@ -147,6 +152,7 @@ mod tests {
                 SwitchStep::Offline(Box::new(OfflineDowngrade {
                     operator: OP.parse().unwrap(),
                     operator_epoch: 1,
+                    by: by.clone(),
                     expected: revisions,
                     expected_driver_epoch: record.driver_epoch,
                     abort: None,
@@ -188,6 +194,10 @@ mod tests {
         for phase in crafted {
             let (mut h, swarm) = created::<S>();
             let clean = record(&h, &swarm);
+            let by = swarm_kernel_testkit::harness::approval(
+                h.service.store_mut(),
+                &OP.parse().unwrap(),
+            );
             let store = h.service.store_mut();
             if let Some(phase) = phase {
                 let mut r = clean.clone();
@@ -195,7 +205,7 @@ mod tests {
                 store.seed_authority(r).unwrap();
             }
             let before = store.snapshot_text();
-            for (name, step) in steps(swarm, &clean) {
+            for (name, step) in steps(swarm, &clean, &by) {
                 let refused = store
                     .switch(SwitchWrite {
                         swarm,
@@ -250,7 +260,11 @@ mod tests {
         let AdoptCheck::Proceed(view) = h.service.adopt_check(new, &swarm).unwrap() else {
             panic!("already adopted");
         };
-        assert!(h.service.adopt(&view).unwrap().adopted);
+        assert!(
+            swarm_kernel_testkit::harness::adopt(&mut h.service, &view)
+                .unwrap()
+                .adopted
+        );
         let scopes = h.service.store().granted_swarms(issued.principal).unwrap();
         assert!(scopes.contains(&swarm));
         let after = record(&h, &swarm);

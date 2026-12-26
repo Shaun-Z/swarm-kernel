@@ -220,7 +220,7 @@ Grant contents and rules:
 - **Uniform failure:** verification is constant-time. A wrong passphrase, a wrong recovery code, or a missing or corrupt hash row all produce the same message and the same audit event.
 - **Audit:** every failure writes `operator.passphrase.failed` with the failure count.
 - **No permanent lockout:** a lockout would let anyone who can run the CLI lock the human out.
-- **Booked first:** after the prompt the attempt is booked as a failure and the deadline is checked again, in one transaction, before the secret is compared. Guesses at the same time and a killed process gain nothing.
+- **Booked first:** after the prompt the attempt is booked as a failure and the deadline is checked again, in one transaction, before the secret is compared. The secret is compared with the hash that this transaction read, never with one that was stored later. Guesses at the same time, a killed process and one that was paused gain nothing.
 - **Reset:** a right secret takes back its own attempt and the earlier ones, not a later one.
 
 What backoff does **not** protect against: a same-user, unsandboxed process can read `ledger.sqlite3` and guess offline. At about 0.6 s per guess on one Pi core, that is roughly 6–7 guesses per second using all 4 cores. That rules out short or common passphrases, hence the 12-byte minimum; I suggest the docs recommend four or more random words. The same process could also insert grant rows directly. Both are R1, as stated in the ADR. The passphrase raises the bar for sandboxed members that cannot read the kernel home or the terminal, and it makes every approval attributable.

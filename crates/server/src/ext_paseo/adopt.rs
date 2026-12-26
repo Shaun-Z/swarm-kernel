@@ -12,6 +12,7 @@ use swarm_kernel_core::ext_paseo::switch::{
     TransitionRecord,
 };
 use swarm_kernel_core::ids::{OperatorId, SwarmId};
+use swarm_kernel_core::operator::Verified;
 use swarm_kernel_core::traits::{PrincipalRef, StoreError, SwarmRecord};
 use swarm_kernel_proto::adopt::{AdoptRecord, ClosedTransition};
 use swarm_kernel_proto::text::Str;
@@ -139,7 +140,11 @@ impl<S: Store> Service<S> {
 
     /// `swarm adopt` after the passphrase (SPEC §12.6 step 4): the checks again, the
     /// comparison with what was shown, then one store transaction that repeats them.
-    pub fn adopt(&mut self, shown: &AdoptView) -> Result<AdoptRecord, KernelError> {
+    pub fn adopt(
+        &mut self,
+        shown: &AdoptView,
+        approval: Verified,
+    ) -> Result<AdoptRecord, KernelError> {
         let swarm = shown.swarm.swarm_id;
         let view = match self.adopt_view(shown.operator, &swarm, Some(shown.operator_epoch))? {
             AdoptCheck::Proceed(view) => *view,
@@ -198,6 +203,7 @@ impl<S: Store> Service<S> {
             step: SwitchStep::Adopt(Box::new(Adoption {
                 operator: view.operator,
                 operator_epoch: view.operator_epoch,
+                by: approval,
                 authority: view.authority,
                 expected: view.revisions,
                 expected_driver_epoch: view.driver_epoch,

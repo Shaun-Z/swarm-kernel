@@ -677,6 +677,10 @@ mod tests {
         };
         let grant = |h: &mut H| {
             let instance: KernelInstanceId = INSTANCE.parse().unwrap();
+            let by = swarm_kernel_testkit::harness::approval(
+                h.service.store_mut(),
+                &OP.parse().unwrap(),
+            );
             h.service.store_mut().issue_grant(
                 Grant {
                     grant_id: GrantId::from_bytes([7; 32]),
@@ -694,6 +698,7 @@ mod tests {
                     consumed_at: None,
                 },
                 1,
+                &by,
                 AuditEvent {
                     kind: "operator.grant.issued",
                     detail: String::new(),
@@ -716,6 +721,11 @@ mod tests {
                 };
             // Passphrases and grants belong to the fixture's stored operator.
             let mut h = harness();
+            if !point.starts_with("store.passphrase") {
+                // A grant needs an operator with a passphrase.
+                let op = OP.parse().unwrap();
+                swarm_kernel_testkit::harness::approval(h.service.store_mut(), &op);
+            }
             let before_rows = h.service.store().snapshot_text();
             let before = states(&db(&h));
             h.faults.arm(point, 1);

@@ -170,7 +170,9 @@ mod tests {
         fn adopt(&mut self, op: OperatorId, swarm: &SwarmId) -> Result<AdoptRecord, KernelError> {
             match self.h.service.adopt_check(op, swarm)? {
                 AdoptCheck::Already(record) => Ok(*record),
-                AdoptCheck::Proceed(view) => self.h.service.adopt(&view),
+                AdoptCheck::Proceed(view) => {
+                    swarm_kernel_testkit::harness::adopt(&mut self.h.service, &view)
+                }
             }
         }
 
@@ -441,8 +443,11 @@ mod tests {
             let op = k.operator();
             let shown = k.view(op, &swarm());
             change(&mut k, op);
+            // Its passphrase, before the state is compared.
+            swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let before = k.snapshot();
-            let refused = k.h.service.adopt(&shown).unwrap_err();
+            let refused =
+                swarm_kernel_testkit::harness::adopt(&mut k.h.service, &shown).unwrap_err();
             assert_eq!(refused, expected, "{name}");
             assert_eq!(k.snapshot(), before, "{name}");
             if matches!(
@@ -458,7 +463,7 @@ mod tests {
         let op = k.operator();
         let shown = k.view(op, &swarm());
         let driver = k.create(Some(op), PrincipalKind::Driver);
-        k.h.service.adopt(&shown).unwrap();
+        swarm_kernel_testkit::harness::adopt(&mut k.h.service, &shown).unwrap();
         let both = BTreeSet::from([PrincipalRef::Operator(op), driver]);
         assert_eq!(k.holders(&swarm()), both);
     }
@@ -530,6 +535,7 @@ mod tests {
             let open = (open.transition_id, open.phase);
             change(&mut k, op, &listed);
 
+            let by = swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let (before, held, record) = (k.snapshot(), k.holders(&swarm()), k.record());
             let written = k.h.service.store_mut().switch(SwitchWrite {
                 swarm: swarm(),
@@ -537,6 +543,7 @@ mod tests {
                 step: SwitchStep::Adopt(Box::new(Adoption {
                     operator: op,
                     operator_epoch: view.operator_epoch,
+                    by,
                     authority: view.authority,
                     expected: view.revisions,
                     expected_driver_epoch: view.driver_epoch,
@@ -579,6 +586,8 @@ mod tests {
             k.begin("kernel");
             k.revoke(OP.parse().unwrap());
             let op = k.operator();
+            // Its passphrase, before the state is compared.
+            swarm_kernel_testkit::harness::approval(k.h.service.store_mut(), &op);
             let before = k.snapshot();
             k.h.faults.arm(S::write_point(point).unwrap(), 1);
             assert!(k.adopt(op, &swarm()).is_err(), "{point}");
@@ -603,6 +612,12 @@ mod tests {
         let reg = |k: &mut Kit<S>, op: OperatorId, id: &str| {
             let caller = Caller::operator(op, []).with_extension(true);
             let params = json!({"locator": "loc", "team_id": "team", "operation_id": id});
+            if k.h.service.store().has_passphrase(&op).unwrap() {
+                // Who has adopted a Swarm has a passphrase, and approves with it.
+                k.h.principals.insert("adopter".to_owned(), caller.clone());
+                k.h.approve("adopter", "paseo.swarm.register", &params)
+                    .unwrap();
+            }
             let r = k.h.call(&caller, "paseo.swarm.register", &params);
             r.ok().cloned().ok_or(r.code())
         };

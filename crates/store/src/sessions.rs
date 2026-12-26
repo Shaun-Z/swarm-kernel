@@ -103,17 +103,17 @@ pub(crate) fn accept(
     store: &mut SqliteStore,
     operator: &OperatorId,
     expected_epoch: u64,
+    by: &swarm_kernel_core::operator::Verified,
     swarm: &SwarmId,
     seen: &[SeenSession],
     at: WallMs,
 ) -> Result<Acceptance, StoreError> {
-    let by = store.verified.take();
     store.write(
         points::ACCEPT,
         points::ACCEPT_COMMIT,
         Of::Swarm(swarm, "session"),
         |tx, faults| {
-            crate::operator::check_approval(tx, operator, expected_epoch, by.as_ref())?;
+            crate::operator::check_approval(tx, operator, expected_epoch, by)?;
             let has: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM grants WHERE principal = ?1 AND swarm_id = ?2)",

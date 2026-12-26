@@ -221,7 +221,14 @@ mod tests {
             let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
             let mut other = SqliteStore::open(&dir, none).unwrap();
             for _ in 0..3 {
-                other.book_attempt(&op, "test", &|| WallMs(NOW)).unwrap();
+                other
+                    .book_attempt(
+                        &op,
+                        swarm_kernel_core::operator::Secret::Passphrase,
+                        "test",
+                        &|| WallMs(NOW),
+                    )
+                    .unwrap();
             }
         };
         let (done, _) = accept(&mut h, OP, &Which::All, PASSPHRASE, guesses);

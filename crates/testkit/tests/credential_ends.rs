@@ -371,8 +371,7 @@ mod tests {
             .expect("read")
             .expect("row")
             .epoch;
-        h.service
-            .offline_downgrade(&request, epoch)
+        swarm_kernel_testkit::harness::offline_downgrade(&mut h.service, &request, epoch)
             .expect("downgrade");
         for n in [1, 2] {
             assert_eq!(state(&h, n), ended(NOW, EndCause::AuthorityLeft), "{n}");

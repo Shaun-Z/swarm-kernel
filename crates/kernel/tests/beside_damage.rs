@@ -153,10 +153,12 @@ mod tests {
         else {
             panic!("a new request");
         };
-        let record = h
-            .service
-            .offline_downgrade(&r.offline, operator_epoch)
-            .unwrap();
+        let record = swarm_kernel_testkit::harness::offline_downgrade(
+            &mut h.service,
+            &r.offline,
+            operator_epoch,
+        )
+        .unwrap();
         let id = record.handback.header.handback_id.0.to_string();
 
         let home = Home::of(&h);

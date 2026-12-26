@@ -20,6 +20,7 @@ use swarm_kernel_core::ext_paseo::switch::{
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{MAX_LINEAGE_GRANTS_BYTES, ProposalState, SettlementReason};
+use swarm_kernel_core::operator::Verified;
 use swarm_kernel_core::traits::{
     OperationKey, OperationRecord, PolicyRecord, PrincipalRef, SwarmRecord,
 };
@@ -325,6 +326,7 @@ impl<S: Store> Service<S> {
         &mut self,
         r: &OfflineRequest,
         operator_epoch: u64,
+        approval: Verified,
     ) -> Result<HandbackRecordOutput, KernelError> {
         self.offline_not_created(&r.params.swarm_id.0)?;
         if let Some(id) = self.offline_replay(r)? {
@@ -496,6 +498,7 @@ impl<S: Store> Service<S> {
             step: SwitchStep::Offline(Box::new(OfflineDowngrade {
                 operator: r.operator,
                 operator_epoch,
+                by: approval,
                 expected: current,
                 expected_driver_epoch: record.driver_epoch,
                 abort,

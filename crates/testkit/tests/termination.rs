@@ -311,10 +311,12 @@ mod tests {
             else {
                 panic!("a replay");
             };
-            self.h
-                .service
-                .offline_downgrade(&request, operator_epoch)
-                .unwrap();
+            swarm_kernel_testkit::harness::offline_downgrade(
+                &mut self.h.service,
+                &request,
+                operator_epoch,
+            )
+            .unwrap();
         }
 
         /// The native path commits the policy with `kid` as a generated member, and the

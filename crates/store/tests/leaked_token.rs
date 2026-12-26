@@ -163,7 +163,14 @@ mod tests {
         };
         let op = OP.parse().expect("operator");
         let store = h.service.store_mut();
-        let changed = store.accept_sessions(&op, 1, &swarm(), &[seen], WallMs(NOW + 1));
+        let changed = swarm_kernel_testkit::harness::accept_sessions(
+            store,
+            &op,
+            1,
+            &swarm(),
+            &[seen],
+            WallMs(NOW + 1),
+        );
         assert!(
             matches!(changed, Ok(Acceptance::Done { .. })),
             "{changed:?}"
