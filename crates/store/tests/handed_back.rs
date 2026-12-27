@@ -2516,6 +2516,22 @@ mod tests {
         assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
     }
 
+    /// The list of an open switch needs the stored answer of its `begin`. A switch that names
+    /// another request is damage of its Swarm, and the first call marks it.
+    #[test]
+    fn a_switch_that_names_no_begin_marks_its_swarm() {
+        let mut w = World::new();
+        let p = w.before_hand_back(Back::Online);
+        let p = json!({"swarm_id": SWARM, "transition_id": p["transition_id"]});
+        w.done("operator", "paseo.swarm.mode.manifest", &p);
+        let sql = "UPDATE paseo_swarm_transitions SET operation_id = 'x'
+                   WHERE phase = 'draining_out'";
+        assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+        let got = w.call("operator", "paseo.swarm.mode.manifest", &p);
+        assert_eq!(got, Err(("corrupt_store".to_owned(), String::new())));
+        assert!(!w.h.service.is_served(&SWARM.parse().unwrap()));
+    }
+
     /// Every attach takes the new `driver_epoch` of the Swarm as its number (SPEC §15.4). So no
     /// number is given twice, and none is above `driver_epoch`, whatever happens in between: a
     /// switch in either direction, an offline downgrade, a rotation after a leak, a restart, and

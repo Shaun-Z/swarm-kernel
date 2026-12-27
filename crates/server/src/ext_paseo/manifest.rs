@@ -84,7 +84,7 @@ impl<S: Store> Service<S> {
         let begin_op = self
             .store
             .operation(&key)?
-            .ok_or_else(|| self.missing("operation"))?;
+            .ok_or_else(|| self.damaged(&swarm, "operation"))?;
         let begin: SwarmModeBeginResult = self.decoded(
             &swarm,
             "operation",
