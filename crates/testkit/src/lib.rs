@@ -12,6 +12,7 @@ pub mod harness;
 pub mod parts;
 pub mod schema;
 pub mod sim;
+pub mod spec_text;
 pub mod store;
 pub mod vectors;
 mod vectors_authority;
