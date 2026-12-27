@@ -64,11 +64,11 @@
           "x-unknown": "Not known to be over, and it may have been delivered: do not send it again, read it again later."
         },
         "outcome_unknown": {
-          "description": "Present when an earlier lease may have delivered the message (SPEC §8).",
+          "description": "Present when a lease may have delivered the message (SPEC §8).",
           "const": true
         },
         "exposed": {
-          "description": "Present after a cancel when the recipient may have read the message (SPEC §15.9).",
+          "description": "Present when the recipient may have read the message (SPEC §15.9).",
           "const": true
         }
       },

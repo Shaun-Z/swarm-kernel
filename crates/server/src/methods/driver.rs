@@ -22,18 +22,19 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
-    DeliveryResolveParams, DeliveryResolveResult, DriverBinding, DriverLeaseParams,
-    DriverLeaseResult, DriverOccupancyParams, DriverReconcileParams, DriverReconcileResult,
-    DriverReportParams, Empty, Lease, LeaseRecipient, Outcome as ReportOutcome, ResolveAction,
-    ResolvedDelivery, SessionOccupancy, SessionRef, StateResult, StateWire,
+    DeliveryResolveParams, DriverBinding, DriverLeaseParams, DriverLeaseResult,
+    DriverOccupancyParams, DriverReconcileParams, DriverReconcileResult, DriverReportParams, Empty,
+    Lease, LeaseRecipient, Outcome as ReportOutcome, ResolveAction, ResolvedDelivery,
+    SessionOccupancy, SessionRef,
 };
 
 use super::Outcome;
 use super::domain::session_domain;
 use super::intents::session_kind;
 use super::lifecycle::refused;
+use super::page::{ENVELOPE, encoded_len};
 use crate::caller::Caller;
-use crate::content::record;
+use crate::content::{record, told};
 use crate::members::Members;
 use crate::methods::authority::{DriverAccess, DriverRefusal};
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
@@ -422,8 +423,10 @@ impl<S: Store> Service<S> {
             .message(&delivery.message_id)?
             .ok_or_else(|| self.missing("message"))?;
         let (mut message, _) = self.decoded(&session.swarm, "message", record(&stored))?;
-        message.delivery.state = StateWire::from(next.state);
-        message.delivery.outcome_unknown = next.outcome_unknown;
+        let told = told(next, stored.delivery.exposed);
+        message.delivery.state = told.state;
+        message.delivery.outcome_unknown = told.outcome_unknown;
+        message.delivery.exposed = told.exposed;
         let binding: DriverBinding = self.decoded(
             &session.swarm,
             "session",
@@ -908,11 +911,7 @@ impl<S: Store> Service<S> {
             lease_epoch: d.lease_epoch,
             lease_open: d.lease_open,
         };
-        let state = |status: DeliveryStatus| -> Result<_, KernelError> {
-            to_object(&StateResult {
-                state: StateWire::from(status.state),
-            })
-        };
+        let state = |status: DeliveryStatus| to_object(&told(status, d.exposed));
         match gate_report(context, p.lease_epoch.get(), event) {
             Ok(ReportGate::Repeat) => Ok((state(d.status)?, Vec::new())),
             Ok(ReportGate::Apply) => {
@@ -1184,6 +1183,27 @@ impl<S: Store> Service<S> {
             !swarm.is_some_and(|s| self.is_damaged(&s))
         });
         closed.retain(|w| !self.is_damaged(&w.swarm));
+        let resolved = writes.iter().map(|w| {
+            let exposed = working.get(&w.delivery_id).is_some_and(|d| d.exposed);
+            let told = told(w.next, exposed);
+            ResolvedDelivery {
+                delivery_id: Str(w.delivery_id),
+                state: told.state,
+                outcome_unknown: told.outcome_unknown,
+                exposed: told.exposed,
+            }
+        });
+        let result = to_object(&DriverReconcileResult {
+            resolved: resolved.collect(),
+            stale_sessions: std::mem::take(&mut occupancy.stale),
+        })?;
+        // With both marks an entry can be longer than its evidence was. Nothing repeats this
+        // answer, so it has to arrive.
+        if encoded_len(&result)?.saturating_add(ENVELOPE) > self.config.max_frame {
+            return Err(invalid(
+                "the answer would not fit one frame: send fewer deliveries in one call",
+            ));
+        }
         if !writes.is_empty() || !closed.is_empty() {
             self.commit_transitions(&writes, closed, None)?;
         }
@@ -1201,18 +1221,7 @@ impl<S: Store> Service<S> {
         self.apply_occupancy(occupancy.updates);
         self.committed()?;
         let events = self.committed_events(&writes);
-        let resolved = writes
-            .iter()
-            .map(|w| ResolvedDelivery {
-                delivery_id: Str(w.delivery_id),
-                state: StateWire::from(w.next.state),
-            })
-            .collect();
-        let result = DriverReconcileResult {
-            resolved,
-            stale_sessions: occupancy.stale,
-        };
-        Ok((to_object(&result)?, events))
+        Ok((result, events))
     }
 
     // ------------------------------------------------------------ driver.occupancy
@@ -1332,17 +1341,7 @@ impl<S: Store> Service<S> {
                 format!("{} {:?}{}", Self::who(caller), p.action, self.authorized()),
             ),
         };
-        let after = DeliveryRecord {
-            status: w.next,
-            ..d
-        };
-        let result = to_object(&DeliveryResolveResult {
-            state: StateWire::from(w.next.state),
-            outcome_unknown: after.status.outcome_unknown,
-            // The other two actions leave `outcome_unknown` set, which says it already.
-            exposed: p.action == ResolveAction::Cancel
-                && crate::content::exposed(after.exposed, after.status.state),
-        })?;
+        let result = to_object(&told(w.next, d.exposed))?;
         let op = self.operation(key, digest, &result)?;
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;
         self.committed()?;

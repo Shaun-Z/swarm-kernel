@@ -224,6 +224,14 @@
       "properties": {
         "state": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_state"
+        },
+        "outcome_unknown": {
+          "description": "Present when a lease may have delivered the message (SPEC §8).",
+          "const": true
+        },
+        "exposed": {
+          "description": "Present on a delivery that is queued, expired or failed and that the recipient may have read (SPEC §15.9).",
+          "const": true
         }
       },
       "required": [
@@ -325,6 +333,14 @@
               },
               "state": {
                 "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_state"
+              },
+              "outcome_unknown": {
+                "description": "Present when a lease may have delivered the message (SPEC §8).",
+                "const": true
+              },
+              "exposed": {
+                "description": "Present on a delivery that is queued, expired or failed and that the recipient may have read (SPEC §15.9).",
+                "const": true
               }
             },
             "required": [

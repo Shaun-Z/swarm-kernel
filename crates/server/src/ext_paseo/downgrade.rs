@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{Authority, AuthorityRecord};
 use swarm_kernel_core::availability::{AvailableCause, OutageState};
-use swarm_kernel_core::delivery::{DeliveryState, LossReason};
+use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::{
     DrainAtStart, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart as StorePart,
@@ -45,7 +45,7 @@ use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
 
 use crate::caller::Caller;
-use crate::content::exposed;
+use crate::content::told;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
 use crate::methods::Outcome;
@@ -890,10 +890,10 @@ impl<S: Store> Service<S> {
                 outcome_unknown: i.outcome_unknown,
             })?);
         }
-        let settled_now: BTreeMap<DeliveryId, (DeliveryState, bool)> = write
+        let settled_now: BTreeMap<DeliveryId, DeliveryStatus> = write
             .deliveries
             .iter()
-            .map(|w| (w.delivery_id, (w.next.state, w.next.outcome_unknown)))
+            .map(|w| (w.delivery_id, w.next))
             .collect();
         let mut delivery_items: Vec<Vec<u8>> = Vec::with_capacity(reported_deliveries.len());
         for d in reported_deliveries {
@@ -907,10 +907,8 @@ impl<S: Store> Service<S> {
                 }
                 None => StateWire::from(d.status.state),
             };
-            let (after, unknown) = settled_now
-                .get(&d.delivery_id)
-                .copied()
-                .unwrap_or((d.status.state, d.status.outcome_unknown));
+            let after = settled_now.get(&d.delivery_id).copied();
+            let after = told(after.unwrap_or(d.status), d.exposed);
             delivery_items.push(canon(&HandbackDeliveryWire {
                 delivery_id: Str(d.delivery_id),
                 message_id: MessageIdWire::from_core(d.message_id).ok_or(KernelError::Internal)?,
@@ -918,11 +916,11 @@ impl<S: Store> Service<S> {
                 to_member_id: Str(d.recipient.clone()),
                 state: BeforeAfter {
                     before,
-                    after: StateWire::from(after),
+                    after: after.state,
                 },
                 reason: abandoned.contains(&d.delivery_id).then_some(Str(reason)),
-                outcome_unknown: unknown,
-                exposed: exposed(d.exposed, after),
+                outcome_unknown: after.outcome_unknown,
+                exposed: after.exposed,
             })?);
         }
         if delivery_items.len() > MAX_HANDBACK_DELIVERIES {

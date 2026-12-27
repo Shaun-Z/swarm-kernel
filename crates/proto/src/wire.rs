@@ -1061,13 +1061,20 @@ pub struct DriverReportParams {
     pub outcome: Outcome,
 }
 
+/// The state of a delivery with both marks, each only when it is there (SPEC §15.16).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StateResult {
+pub struct ToldState {
     pub state: StateWire,
+    /// A lease may have delivered it (SPEC §8).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub outcome_unknown: bool,
+    /// The recipient may have read it, which the state does not say (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
 }
 
-pub type DriverReportResult = StateResult;
+pub type DriverReportResult = ToldState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1136,6 +1143,11 @@ pub struct DriverReconcileParams {
 pub struct ResolvedDelivery {
     pub delivery_id: Str<DeliveryId>,
     pub state: StateWire,
+    /// As in [`ToldState`].
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub outcome_unknown: bool,
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1176,17 +1188,7 @@ pub struct DeliveryResolveParams {
     pub operation_id: Str<OperationId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeliveryResolveResult {
-    pub state: StateWire,
-    /// An earlier lease may have delivered it (SPEC §8).
-    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
-    pub outcome_unknown: bool,
-    /// The recipient may have read it, which the state does not say (SPEC §15.9).
-    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
-    pub exposed: bool,
-}
+pub type DeliveryResolveResult = ToldState;
 
 // ---------------------------------------------------------------- events
 

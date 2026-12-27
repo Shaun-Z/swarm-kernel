@@ -436,6 +436,115 @@ mod tests {
         }
     }
 
+    /// What a driver hears of a message says as much as `message.get` (SPEC §15.16): the answer
+    /// to a report, also to a repeated one, and to evidence. A lease is `dispatching`, which
+    /// says enough without `exposed`.
+    fn a_driver_hears_both_marks<S: FixtureStore>() {
+        let refused = |retryable: bool| json!({"kind": "refused", "retryable": retryable});
+        let reports = [
+            (
+                json!({"kind": "handed_off"}),
+                json!("handed_off"),
+                "handed_off",
+            ),
+            (refused(true), json!("not_attempted"), "queued"),
+            (refused(false), json!("refused"), "failed"),
+        ];
+        for (outcome, evidence, state) in &reports {
+            for (exposed, unknown, reconcile) in
+                (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4))
+            {
+                let mut f = fixture();
+                let marks = json!({"exposed": exposed, "outcome_unknown": unknown,
+                    "lease_epoch": 1, "lease_holder": "driver"});
+                add(&mut f, 1, "bob", "queued", &marks);
+                let mut h = harness::<S>(&f);
+                let at = format!("{outcome} {exposed} {unknown} {reconcile}");
+                let mut leased = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
+                let lease = leased["leases"][0].take();
+                let d = &lease["message"]["delivery"];
+                let got = (&d["state"], &d["outcome_unknown"], d.get("exposed"));
+                let want = (&json!("dispatching"), &json!(unknown), None);
+                assert_eq!(got, want, "{at}");
+
+                let mut p = json!({"delivery_id": dlv(1), "lease_epoch": lease["lease_epoch"]});
+                let mut want = json!({"state": state});
+                if unknown {
+                    want["outcome_unknown"] = json!(true);
+                }
+                if exposed && *state != "handed_off" {
+                    want["exposed"] = json!(true);
+                }
+                if reconcile {
+                    p["evidence"] = evidence.clone();
+                    let p = json!({"sessions": [], "deliveries": [p]});
+                    want["delivery_id"] = json!(dlv(1));
+                    let r = ok(&call(&mut h, "driver", "driver.reconcile", &p));
+                    assert_eq!(r["resolved"], json!([want]), "{at}");
+                } else {
+                    p["outcome"] = outcome.clone();
+                    // A repeated report of an end gets the same answer.
+                    for _ in 0..if *state == "queued" { 1 } else { 2 } {
+                        let r = ok(&call(&mut h, "driver", "driver.report", &p));
+                        assert_eq!(r, want, "{at}");
+                    }
+                }
+                let p = json!({"message_id": seq(1)});
+                let m = ok(&call(&mut h, "operator", "message.get", &p));
+                let d = &m["message"]["delivery"];
+                assert_eq!(d["outcome_unknown"], unknown, "{at}");
+                assert_eq!(d.get("exposed"), want.get("exposed"), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_hears_both_marks_memory() {
+        a_driver_hears_both_marks::<MemoryStore>();
+    }
+
+    #[test]
+    fn a_driver_hears_both_marks_sqlite() {
+        a_driver_hears_both_marks::<SqliteStore>();
+    }
+
+    /// With both marks the answer to evidence can be longer than the evidence. One that would
+    /// not fit the frame is refused before anything changes (SPEC §7.1).
+    fn an_answer_to_evidence_fits<S: FixtureStore>() {
+        let mut f = fixture();
+        f["config"] = json!({"max_frame": 16_384});
+        let marks = json!({"exposed": true, "outcome_unknown": true});
+        let id = |n: u64| format!("dlv_1{n:025}");
+        for n in 1..=170 {
+            add(&mut f, n, "bob", "uncertain", &marks);
+            f["deliveries"].as_array_mut().unwrap().last_mut().unwrap()["delivery_id"] =
+                json!(id(n));
+        }
+        let mut h = harness::<S>(&f);
+        let evidence = |n: u64| {
+            let of = |n| json!({"delivery_id": id(n), "lease_epoch": 1, "evidence": "refused"});
+            json!({"sessions": [], "deliveries": (1..=n).map(of).collect::<Vec<_>>()})
+        };
+        let state = |h: &Harness<S>| h.status(&id(1).parse().unwrap()).unwrap().state;
+        assert!(evidence(170).to_string().len() < 16_000);
+        let r = call(&mut h, "driver", "driver.reconcile", &evidence(170));
+        assert_eq!((r.code(), r.events.len()), (Some("invalid_params"), 0));
+        assert_eq!(state(&h), DeliveryState::Uncertain);
+        let r = call(&mut h, "driver", "driver.reconcile", &evidence(150));
+        assert_eq!(ok(&r)["resolved"].as_array().unwrap().len(), 150);
+        assert_eq!(state(&h), DeliveryState::Failed);
+    }
+
+    #[test]
+    fn an_answer_to_evidence_fits_memory() {
+        an_answer_to_evidence_fits::<MemoryStore>();
+    }
+
+    #[test]
+    fn an_answer_to_evidence_fits_sqlite() {
+        an_answer_to_evidence_fits::<SqliteStore>();
+    }
+
     /// How the kernel gets a lease back that nobody reported.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Out {

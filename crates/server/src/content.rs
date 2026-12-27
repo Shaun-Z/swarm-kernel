@@ -2,13 +2,14 @@
 //! and the wire `MessageRecord` built from it.
 
 use serde::{Deserialize, Serialize};
+use swarm_kernel_core::delivery::DeliveryStatus;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{CredentialId, DriverId, ThreadId};
 use swarm_kernel_core::traits::StoredMessage;
 use swarm_kernel_proto::text::{Body, Str, Summary, ThreadTitle, Uint53};
 use swarm_kernel_proto::wire::{
     DeliveryView, MessageIdWire, MessageRecord, MessageSendParams, MessageStateParams,
-    SenderAuthWire, StateWire, Tag,
+    SenderAuthWire, StateWire, Tag, ToldState,
 };
 
 use crate::damage::{Unreadable, unreadable};
@@ -108,6 +109,7 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
         SenderAuth::Driver(_) => (SenderAuthWire::Driver, None),
         SenderAuth::Session(id) => (SenderAuthWire::Session, Some(Str(id))),
     };
+    let told = told(d.status, d.exposed);
     let record = MessageRecord {
         message_id: id_wire(m)?,
         from_member_id: Str(d.sender.clone()),
@@ -121,12 +123,12 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
         admitted_at_ms: uint53(m.admitted_at.0)?,
         delivery: DeliveryView {
             delivery_id: Str(d.delivery_id),
-            state: StateWire::from(d.status.state),
-            outcome_unknown: d.status.outcome_unknown,
+            state: told.state,
+            outcome_unknown: told.outcome_unknown,
             expires_at_ms: uint53(d.expires_at.0)?,
             stranded: d.domain.stranded,
             withdrawn: d.withdrawn,
-            exposed: exposed(d.exposed, d.status.state),
+            exposed: told.exposed,
         },
         sender_auth,
         credential_id,
@@ -134,11 +136,16 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
     Ok((record, c))
 }
 
-/// Whether the kernel gave the message to its recipient although the state does not say so
-/// (SPEC §15.9), from the stored mark: the other states are those of a message that was handed over, or may be.
-pub fn exposed(mark: bool, state: swarm_kernel_core::delivery::DeliveryState) -> bool {
+/// What an answer or an event says of a delivery that has this status and the stored mark
+/// `exposed`, the same everywhere (SPEC §15.16). `exposed` stands only beside a state that
+/// does not say already that the recipient has the message, or may have it (SPEC §15.9).
+pub fn told(status: DeliveryStatus, exposed: bool) -> ToldState {
     use swarm_kernel_core::delivery::DeliveryState as S;
-    mark && matches!(state, S::Queued | S::Expired | S::Failed)
+    ToldState {
+        state: StateWire::from(status.state),
+        outcome_unknown: status.outcome_unknown,
+        exposed: exposed && matches!(status.state, S::Queued | S::Expired | S::Failed),
+    }
 }
 
 /// `message.state` params for a delivery.
@@ -146,14 +153,15 @@ pub fn state_params(
     message: swarm_kernel_core::ids::MessageId,
     delivery: &swarm_kernel_core::traits::DeliveryRecord,
 ) -> Result<MessageStateParams, KernelError> {
+    let told = told(delivery.status, delivery.exposed);
     Ok(MessageStateParams {
         message_id: MessageIdWire::from_core(message).ok_or(KernelError::Internal)?,
         delivery_id: Str(delivery.delivery_id),
-        state: StateWire::from(delivery.status.state),
-        outcome_unknown: delivery.status.outcome_unknown,
+        state: told.state,
+        outcome_unknown: told.outcome_unknown,
         stranded: delivery.domain.stranded,
         withdrawn: delivery.withdrawn,
-        exposed: exposed(delivery.exposed, delivery.status.state),
+        exposed: told.exposed,
     })
 }
 
