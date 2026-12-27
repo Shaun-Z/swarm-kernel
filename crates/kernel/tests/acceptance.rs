@@ -5,7 +5,8 @@
 //!
 //! The refusal of an expired credential is not here: the shortest lifetime is a minute.
 //! `an_expiry_closes_the_connection_within_a_second` and `an_expiry_first_seen_at_auth_is_recorded`
-//! in `crates/transport/tests/session_credential.rs` have it, on a real socket.
+//! in `crates/transport/tests/session_credential.rs` have it, on a real socket, and
+//! `a_session_authenticates_and_every_refusal_is_the_same` there compares the whole error.
 
 #![cfg(unix)]
 

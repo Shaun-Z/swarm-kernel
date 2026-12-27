@@ -139,7 +139,7 @@ Approved design (#2874, #2875). `server/primary/driver-loop.ts`, one loop for ea
    | `uncertain` after `stale_lease` | A human requeued the message and it then ran out of time. The kernel holds the doubt and takes no evidence for the old lease, so the marker is released without a lookup. |
    | `handed_off`, `failed`, `expired` | Final. Release without a lookup. |
    | `not_found` | Counts as final if the same Operator can still read the Swarm and its `driver_epoch` is not older than the marker's: the kernel removes only final messages. Otherwise the marker stays. |
-   | `queued`, `admitted` | Requeued, or given back by the kernel. Release; step 5 looks again before it sends. |
+   | `queued` | Requeued, or given back by the kernel. Release; step 5 looks again before it sends. |
 
    **Another Driver made the call** (adoption, or a new Driver credential): the kernel takes no evidence from the attached Driver, so it reports and reconciles nothing. Every state except `dispatching` releases the marker after step 2, also if the outcome was saved. The saved outcome stays in the journal. If it says `accepted` while the kernel says `uncertain`, D2-6 shows that next to the requeue button.
 

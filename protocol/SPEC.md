@@ -366,7 +366,7 @@ Retention rules, when a retention period is configured:
 
 All events that follow from a call have the caller as their actor: when an operator terminates a member, the events for its session and its messages name the operator, and when a driver attaches again or detaches, the lapse of the leases that this ends (§14.2) names the driver.
 
-What ended without the call names `kernel`, also when a call is the first to notice it: a time that ran out (`credential.expired`, `delivery.deadline`, `intent.expired`, `member.proposal_expired`), and the lapse of a lease that ran out or whose attachment was gone before, for example with an earlier kernel (`delivery.lapsed`, `intent.lapsed`). So does what the kernel cleans up by itself inside an offline command (`operator.passphrase.nobodys_deleted`, §12.4). One transaction can hold events of both.
+What ended without the call names `kernel`, also when a call is the first to notice it: a time that ran out (`credential.expired`, `delivery.deadline`, `intent.expired`, `member.proposal_expired`), and the lapse of a lease that ran out or whose attachment was gone before, for example with an earlier kernel (`delivery.lapsed`, `intent.lapsed`). So does what the kernel cleans up by itself: inside an offline command (`operator.passphrase.nobodys_deleted`, §12.4), and the grants of an earlier kernel that a start deletes (`operator.grant.purged`). One transaction can hold events of both.
 
 The actor is a record. The kernel decides nothing on it, and an actor that cannot be read stops neither a call nor the start.
 

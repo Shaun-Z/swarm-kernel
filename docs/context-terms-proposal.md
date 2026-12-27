@@ -41,7 +41,7 @@ The kernel's durable, append-only record of admitted messages and their delivery
 _Avoid_: feed (the feed is the UI projection), log
 
 **Delivery**:
-One message's passage to its recipient, with a stable `delivery_id` and a state (`admitted`, `queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired`). `handed_off` means the harness accepted the message, not that the model read it.
+One message's passage to its recipient, with a stable `delivery_id` and a state (`queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired`). `handed_off` means the harness accepted the message, not that the model read it.
 _Avoid_: send (the request), receipt
 
 **Lease**:
