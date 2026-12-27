@@ -37,6 +37,7 @@ rusqlite.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 # A pseudo-terminal for the tests of secret input; not in the shipped binary.
 rustix = { workspace = true, features = ["fs", "pty"] }
+rmcp.workspace = true
 
 [lints]
 workspace = true

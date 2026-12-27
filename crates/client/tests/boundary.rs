@@ -29,4 +29,28 @@ mod tests {
             ]
         );
     }
+
+    /// Only tests may use the MCP client of others (Lead #108).
+    #[test]
+    fn rmcp_is_in_no_program_that_ships() {
+        let crates = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let mut found = 0_usize;
+        for dir in std::fs::read_dir(crates).unwrap() {
+            let file = dir.unwrap().path().join("Cargo.toml");
+            let Ok(manifest) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let mut section = "";
+            for line in manifest.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                }
+                if line.contains("rmcp") {
+                    found = found.saturating_add(1);
+                    assert!(section.contains("dev-dependencies"), "{}", file.display());
+                }
+            }
+        }
+        assert_eq!(found, 1);
+    }
 }

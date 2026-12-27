@@ -35,6 +35,10 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "pass
 rustix = { version = "1.1.6", default-features = false, features = ["std", "termios", "process"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+# Only for tests (Lead #108): the MCP client that harnesses use, for one interop test. It is in no
+# program that ships: `crates/client/tests/boundary.rs`.
+rmcp = { version = "=3.16", default-features = false, features = ["client", "transport-async-rw"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
