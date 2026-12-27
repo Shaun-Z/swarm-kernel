@@ -1158,11 +1158,11 @@ mod tests {
     }
 
     fn spec() -> String {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/SPEC.md");
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/EXT-PASEO.md");
         std::fs::read_to_string(file).unwrap()
     }
 
-    /// The names and places of the table in SPEC §15.12.
+    /// The names and places of the table in EXT-PASEO §15.12.
     fn table(spec: &str) -> BTreeSet<Name> {
         let after = spec.split_once("**Named exceptions.**").unwrap().1;
         let rows = after.lines().skip_while(|l| !l.starts_with('|'));

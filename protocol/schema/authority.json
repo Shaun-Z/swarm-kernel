@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:authority",
-  "title": "Swarm Kernel Protocol 0.4 — authority record, lookup, Driver attachment, reconcile, switch, hand-back, capability check and status (SPEC §14.2, §14.9, §14.11). DRAFT (P3-3); not normative until the Lead accepts it.",
-  "description": "`x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative and the registry must match it. Gating (passphrase grants) is in SPEC §12.4 and is not expressed here.",
+  "title": "Swarm Kernel Protocol 0.4 — authority record, lookup, Driver attachment, capability check and status (SPEC §14.2, §14.11)",
+  "description": "`x-methods` lists the roles that may call each method; SPEC §14 is normative and the registry must match it. Gating (passphrase grants) is in SPEC §12.4 and is not expressed here.",
   "$defs": {
     "authority_record": {
       "description": "The authority record of the kernel. native_mode, mode_revision, the placement pair and the open switch are in ext-paseo.json (SPEC §15.12).",
@@ -528,7 +528,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "member_cursor": {
-          "description": "From a previous page's members_next_cursor; bound to the principal and swarm_id (SPEC §14.11, Lead ruling #1693 D3).",
+          "description": "From a previous page's members_next_cursor; bound to the principal and swarm_id (SPEC §14.11).",
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
         }
       },
@@ -808,7 +808,6 @@
   },
   "x-methods": {
     "swarm.list": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver",
@@ -816,26 +815,22 @@
       ]
     },
     "operation.lookup": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "driver.attach": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "capability.check": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "swarm.status": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"

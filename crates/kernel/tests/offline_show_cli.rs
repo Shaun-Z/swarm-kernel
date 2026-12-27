@@ -1,4 +1,4 @@
-//! `swarm-kernel swarm show` and `swarm receipt show` (SPEC §12.5 "Reading without a
+//! `swarm-kernel swarm show` and `swarm receipt show` (SPEC §12.3 "Reading without a
 //! kernel", P3-39): the real binary on a kernel home whose ledger the test support crate
 //! filled, copied as a clean stop or as a killed kernel leaves it. A real `serve` is in
 //! `e2e.rs`; the read-only connection itself is tested in the store crate.

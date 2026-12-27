@@ -11,6 +11,7 @@ use swarm_kernel_testkit::schema::Registry;
 use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
+const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 
 /// Each field of an answer with a fixed value.
 const FIXED: [&str; 21] = [
@@ -306,10 +307,16 @@ fn the_spec_names_every_closed_object() {
         .filter(|(_, _, s)| s.get("x-closed").is_some())
         .map(|(_, name, _)| name)
         .collect();
-    let text = SPEC.split("**Closed objects.**").nth(1).unwrap();
-    let text = text.split("\n\n").nth(1).unwrap();
-    let named: BTreeSet<&str> = text.lines().filter_map(|l| l.split('`').nth(1)).collect();
-    assert_eq!(marked, named);
+    // Each list is the paragraph after its label.
+    let listed = |file: &'static str, label: &str| -> BTreeSet<&str> {
+        let text = file.split(label).nth(1).unwrap();
+        let list = text.split("\n\n").nth(1).unwrap();
+        list.lines().filter_map(|l| l.split('`').nth(1)).collect()
+    };
+    let core = listed(SPEC, "**Closed objects.**");
+    let extension = listed(EXT, "**Closed objects** of the extension");
+    assert_eq!(core.intersection(&extension).count(), 0);
+    assert_eq!(marked, core.union(&extension).copied().collect());
 }
 
 /// Two devices have two clocks (SPEC §15.17). The extension, which lives on one, has times.

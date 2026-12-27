@@ -109,11 +109,11 @@ pub enum Command {
         operator: String,
         swarm: String,
     },
-    /// `swarm show` (SPEC §12.5).
+    /// `swarm show` (SPEC §12.3).
     Show {
         swarm: String,
     },
-    /// `swarm receipt show` (SPEC §12.5).
+    /// `swarm receipt show` (EXT-PASEO §12.5).
     ReceiptShow {
         receipt_id: String,
     },

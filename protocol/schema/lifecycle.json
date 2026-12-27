@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:lifecycle",
-  "title": "Swarm Kernel Protocol 0.4 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8). DRAFT (P3-3); not normative until the Lead accepts it.",
-  "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
+  "title": "Swarm Kernel Protocol 0.4 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8)",
+  "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists the roles that may call each method; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
   "$defs": {
     "intent_kind": {
       "description": "Core intent kinds; rebind, publish and workspace are extension kinds (SPEC §15.8, §15.12).",
@@ -1072,70 +1072,59 @@
   },
   "x-methods": {
     "member.spawn": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "member.approve": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "member.reject": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "member.terminate": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "lineage.get": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "member.proposals": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "member.reset": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "driver.intents": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "driver.intent_report": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "intent.resolve": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "intent.list": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"

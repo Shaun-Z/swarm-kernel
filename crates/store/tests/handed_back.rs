@@ -1244,10 +1244,13 @@ mod tests {
         assert!(w.lease("a").is_empty());
     }
 
-    /// The statements of the SPEC that begin with `first`, for this Swarm. The text of the
-    /// repair is what a human runs, so it is what the tests run.
+    /// The statements of the SPEC or its extension that begin with `first`, for this Swarm.
+    /// The text of the repair is what a human runs, so it is what the tests run.
     fn repair_of_the_spec(first: &str) -> String {
-        let spec = include_str!("../../../protocol/SPEC.md");
+        let spec = concat!(
+            include_str!("../../../protocol/SPEC.md"),
+            include_str!("../../../protocol/EXT-PASEO.md")
+        );
         let mut blocks = spec.split("```sql").skip(1).map(|b| b.split("```").next());
         let block = blocks.find_map(|b| b.filter(|b| b.trim_start().starts_with(first)));
         block.unwrap().replace("<swarm_id>", SWARM)

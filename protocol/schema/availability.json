@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:availability",
   "title": "Swarm Kernel Protocol 0.4 — member availability (SPEC §14.15).",
-  "description": "Every method needs the capability `availability` (SPEC §14.1). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14.15 is normative.",
+  "description": "Every method needs the capability `availability` (SPEC §5). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists the roles that may call each method; SPEC §14.15 is normative.",
   "$defs": {
     "report_id": {
       "description": "The Driver's ID of one report, opaque to the kernel.",
@@ -254,13 +254,11 @@
   },
   "x-methods": {
     "driver.availability": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "member.release": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]

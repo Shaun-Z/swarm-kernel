@@ -73,7 +73,7 @@ mod tests {
 
     /// The table of exceptions in SPEC §15.12: a name, its places, the reason.
     fn exceptions() -> Used {
-        let spec = std::fs::read_to_string(protocol().join("SPEC.md")).unwrap();
+        let spec = std::fs::read_to_string(protocol().join("EXT-PASEO.md")).unwrap();
         let after = spec.split_once("**Named exceptions.**").unwrap().1;
         let table = after
             .lines()

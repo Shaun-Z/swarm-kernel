@@ -8,7 +8,7 @@ The [Paseo Agent Swarm](https://github.com/Shaun-Z/paseo-agent-swarm) plugin is 
 
 Under development; not stable. A Swarm in the plugin uses Paseo's native messaging path unless the operator switches it to the kernel. Today the kernel serves a single device. The protocol reserves identifiers for several devices, but no network transport exists yet.
 
-- Protocol: version 0.4, a draft. The kernel offers no earlier version and refuses a ledger of an earlier kernel. See `protocol/SPEC.md`.
+- Protocol: version 0.4, a draft. The kernel offers no earlier version and refuses a ledger of an earlier kernel. See `protocol/SPEC.md`; what exists only for the Paseo plugin is in `protocol/EXT-PASEO.md`.
 - Platforms: `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` are tested. Other targets are at most checked; `AGENTS.md` ("Platform claims") defines the levels.
 
 ## Layout

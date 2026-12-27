@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:message",
-  "title": "Swarm Kernel Protocol 0.4 — message admission and reads (SPEC §7; ADR 034151 §1, §7)",
+  "title": "Swarm Kernel Protocol 0.4 — message admission and reads (SPEC §7)",
   "$defs": {
     "message.send.params_session": {
       "description": "message.send from a session principal: no swarm_id and no from; both come from the credential (SPEC §15.3).",
@@ -240,7 +240,7 @@
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/message_id"
         },
         "viewer": {
-          "description": "Required when the caller is a driver: the attested session whose view is read (ADR 034151 §7). MUST be absent for an operator.",
+          "description": "Required when the caller is a driver: the attested session whose view is read. MUST be absent for an operator.",
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         }
       },
@@ -317,14 +317,12 @@
   },
   "x-methods": {
     "message.send": {
-      "since": "0.1",
       "roles": [
         "driver",
         "session"
       ]
     },
     "message.get": {
-      "since": "0.1",
       "roles": [
         "operator",
         "driver",
@@ -332,7 +330,6 @@
       ]
     },
     "message.list": {
-      "since": "0.1",
       "roles": [
         "operator",
         "driver",
@@ -340,13 +337,11 @@
       ]
     },
     "message.inbox": {
-      "since": "0.4",
       "roles": [
         "session"
       ]
     },
     "message.ack": {
-      "since": "0.4",
       "roles": [
         "session"
       ]

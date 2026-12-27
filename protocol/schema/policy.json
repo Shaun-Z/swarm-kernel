@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:policy",
-  "title": "Swarm Kernel Protocol 0.4 — swarm registration and policy snapshots (SPEC §7; ADR 034149 §3)",
+  "title": "Swarm Kernel Protocol 0.4 — swarm registration and policy snapshots (SPEC §7)",
   "$defs": {
     "grant": {
       "description": "0.4 grant (SPEC §15.6): core capabilities plus namespaced extension capabilities. Absent grants = default rules, which never imply swarm.spawn, swarm.terminate or any extension capability.",
@@ -600,7 +600,7 @@
           "maximum": 9007199254740991
         },
         "policy_digest": {
-          "description": "Kernel-computed sha256 of its canonical encoding of the committed policy (SPEC §7.2).",
+          "description": "Kernel-computed sha256 of its canonical encoding of the committed policy (SPEC §7.1).",
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "lineage_revision": {
@@ -679,7 +679,6 @@
   },
   "x-methods": {
     "swarm.create": {
-      "since": "0.4",
       "roles": [
         "operator"
       ]
