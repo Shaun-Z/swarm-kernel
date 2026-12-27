@@ -92,7 +92,7 @@ use swarm_kernel_core::traits::{
     LedgerStore, Lookups, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord,
     OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport,
     Revocation, SessionEnded, SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage,
-    SwarmRecord, TransitionWrite, WallMs, Whose,
+    StoredPrincipal, StoredPrincipals, SwarmRecord, TransitionWrite, WallMs, Whose,
 };
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
@@ -722,6 +722,22 @@ impl SqliteStore {
     /// the ledger's mode, so a file that its owner cannot write is refused: it would
     /// leave a `-wal` that no later kernel can write either.
     pub fn open_read_only(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        let store = Self::read_only(dir, faults)?;
+        store.integrity()?;
+        Ok(store)
+    }
+
+    /// As [`Self::open_read_only`], for a command that shows one record: a broken value
+    /// elsewhere does not stop it (SPEC §15.11). It takes the ledgers of
+    /// [`Self::open_to_rotate`], because it asks nobody for a passphrase.
+    pub fn open_to_show(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        let mut store = Self::read_only(dir, faults)?;
+        store.check_to_rotate()?;
+        Ok(store)
+    }
+
+    /// The read-only connection, without a look at the rows.
+    fn read_only(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         // A missing ledger first: it says more than a leftover file beside it.
@@ -739,7 +755,6 @@ impl SqliteStore {
             Found::Ledger(v) if v < schema::VERSION => return Err(OpenError::NeedsMigration(v)),
             Found::Ledger(_) => {}
         }
-        store.integrity()?;
         Ok(store)
     }
 
@@ -911,6 +926,55 @@ impl SqliteStore {
         Ok(self
             .read(Of::Nobody("principal"), find)?
             .map(|found| self.principal_record(found)))
+    }
+
+    /// The node that this ledger belongs to, for a reader that writes nothing: `None` when no
+    /// kernel has written one, or it cannot be read.
+    pub fn stored_node(&self) -> Result<Option<NodeId>, StoreError> {
+        self.read(Of::Nobody("meta"), |c| {
+            let sql = "SELECT value FROM meta WHERE key = 'node_id'";
+            let node = c
+                .query_row(sql, [], |r| Ok(r.get::<_, String>(0).ok()))
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            Ok(node.flatten().and_then(|n| n.parse().ok()))
+        })
+    }
+
+    /// Every row of `principals`, in the order of their creation, also the damaged ones.
+    /// Only a failed read is an error.
+    fn principal_rows(&self) -> Result<Vec<PrincipalFound>, StoreError> {
+        self.read(Of::Nobody("principal"), |c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {PRINCIPAL_COLUMNS} FROM principals ORDER BY rowid"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let id: Option<String> = r.get(0).ok();
+                    let operator: Option<String> = r.get(1).ok().flatten();
+                    Ok((id, operator, principal_row(r)))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, operator, row) = row.map_err(|e| sql_err(&e))?;
+                let found = match row
+                    .map_err(|e| sql_err(&e))
+                    .and_then(|r| principal_from(c, r))
+                {
+                    Err(e) if !matches!(e, StoreError::Corrupt(_)) => return Err(e),
+                    found => found,
+                };
+                out.push(PrincipalFound {
+                    id: id.and_then(|t| parse_principal(&t).ok()),
+                    operator: operator.and_then(|t| t.parse().ok()),
+                    found,
+                });
+            }
+            Ok(out)
+        })
     }
 
     fn principal_record(&self, found: FoundPrincipal) -> PrincipalRecord {
@@ -3228,6 +3292,13 @@ struct FoundPrincipal {
     unreadable_grant: bool,
 }
 
+/// A row of `principals`: what it holds, and what can be read of a damaged one.
+struct PrincipalFound {
+    id: Option<PrincipalRef>,
+    operator: Option<swarm_kernel_core::ids::OperatorId>,
+    found: Result<FoundPrincipal, StoreError>,
+}
+
 fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
     let (id, operator, epoch, hash, revoked, kind) = row;
     let mut stmt = c
@@ -3527,6 +3598,63 @@ impl PrincipalStore for SqliteStore {
             return Err(corrupt());
         }
         Ok(found.into_iter().map(|p| p.record).collect())
+    }
+
+    fn stored_principals(&self) -> Result<StoredPrincipals, StoreError> {
+        let mut out = StoredPrincipals::default();
+        for row in self.principal_rows()? {
+            match (row.id, row.found) {
+                (_, Ok(found)) => out.principals.push(StoredPrincipal::Record {
+                    record: found.record,
+                    damaged: found.unreadable_grant,
+                }),
+                (Some(id), Err(_)) => out.principals.push(StoredPrincipal::Damaged(id)),
+                (None, Err(_)) => out.unreadable = out.unreadable.saturating_add(1),
+            }
+        }
+        Ok(out)
+    }
+
+    fn principals_to_adopt(
+        &self,
+        swarm: &SwarmId,
+        operator: &swarm_kernel_core::ids::OperatorId,
+    ) -> Result<Vec<PrincipalRecord>, StoreError> {
+        let mut sound = Vec::new();
+        for row in self.principal_rows()? {
+            match row.found {
+                Ok(found) => sound.push(found.record),
+                // Neither the adopter nor anybody who may be under it.
+                Err(_)
+                    if match row.id {
+                        Some(PrincipalRef::Operator(id)) => id != *operator,
+                        _ => row.operator.is_some_and(|o| o != *operator),
+                    } => {}
+                Err(_) => {
+                    self.damaged(None, "principal");
+                    return Err(corrupt());
+                }
+            }
+        }
+        let known: BTreeSet<String> = sound.iter().map(|p| principal(&p.id)).collect();
+        self.read(Of::Nobody("grant"), |c| {
+            let mut stmt = c
+                .prepare("SELECT principal, swarm_id FROM grants")
+                .map_err(|e| sql_err(&e))?;
+            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+            while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+                let of: String = row.get(1).map_err(|e| sql_err(&e))?;
+                if parse::<SwarmId>(&of)? != *swarm {
+                    continue;
+                }
+                let holder: String = row.get(0).map_err(|e| sql_err(&e))?;
+                if !known.contains(&holder) {
+                    return Err(corrupt());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(sound)
     }
 
     fn create_principal(

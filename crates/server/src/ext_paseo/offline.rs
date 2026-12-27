@@ -614,6 +614,7 @@ impl<S: Store> Service<S> {
         if self.store.swarm(swarm)?.is_none() {
             return Err(not_found());
         }
+        self.served(swarm)?;
         Ok(SwarmShowOutput {
             format: 1,
             mode: self.mode_view(swarm)?,

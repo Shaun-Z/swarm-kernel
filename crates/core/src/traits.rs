@@ -4,7 +4,7 @@
 use crate::authority::AuthorityRecord;
 use crate::availability::{AvailabilityWrite, Deadline, Hold};
 use crate::delivery::{DeliveryState, DeliveryStatus};
-use crate::ext_paseo::switch::Registration;
+use crate::ext_paseo::switch::{Registration, damages_a_record_only};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
     CredentialId, DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId,
@@ -355,10 +355,25 @@ pub struct Damage {
     pub kind: &'static str,
 }
 
+impl Damage {
+    /// Damage of a `kind` row of `swarm`: of the Swarm, or only of one record of it.
+    pub fn of(swarm: SwarmId, kind: &'static str) -> Self {
+        let whose = if damages_a_record_only(kind) {
+            Whose::Record(swarm)
+        } else {
+            Whose::Swarm(swarm)
+        };
+        Self { whose, kind }
+    }
+}
+
 /// Whose a damaged row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Whose {
     Swarm(SwarmId),
+    /// One record of the Swarm that stands for itself. Nothing decides with it who may send, so the record
+    /// is not shown and the Swarm goes on (SPEC §15.11).
+    Record(SwarmId),
     /// The row belongs to no Swarm, or its Swarm cannot be read either.
     Nobody,
     /// Something every Swarm needs: a list that cannot be read on, or a shared number.
@@ -1116,6 +1131,27 @@ pub struct PrincipalRecord {
     pub revoked: bool,
 }
 
+/// What the ledger says of one principal, for `principal list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredPrincipal {
+    /// Its record. `damaged`: a grant of it cannot be read and is left out of the scopes.
+    Record {
+        record: PrincipalRecord,
+        damaged: bool,
+    },
+    /// Only its ID can be read, or the rest contradicts itself.
+    Damaged(PrincipalRef),
+}
+
+/// Every stored principal, also a damaged one (SPEC §12.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredPrincipals {
+    /// In the order of their creation.
+    pub principals: Vec<StoredPrincipal>,
+    /// The rows whose ID cannot be read.
+    pub unreadable: u64,
+}
+
 /// How many orphaned Swarms a [`Revocation`] names; its count is not capped.
 pub const ORPHANED_SWARMS_LISTED: usize = 100;
 
@@ -1253,6 +1289,19 @@ pub trait PrincipalStore {
     /// `Corrupt`: it may be the one that is asked for. Every other read of a principal
     /// leaves such a grant out, and the principal keeps its other Swarms (SPEC §15.11).
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError>;
+    /// Every principal, with the damaged ones named or counted: for a human who looks for
+    /// the damage. Nothing decides with it.
+    fn stored_principals(&self) -> Result<StoredPrincipals, StoreError>;
+    /// The principals for an adoption of `swarm` by `operator` (SPEC §12.6). It is `Corrupt`
+    /// when damage leaves open who holds the Swarm or who would get it: a grant names no
+    /// Swarm, a grant of `swarm` is of no principal that can be read, or a principal that
+    /// cannot be read is `operator` or may be under it. Any other damaged principal is left
+    /// out.
+    fn principals_to_adopt(
+        &self,
+        swarm: &SwarmId,
+        operator: &OperatorId,
+    ) -> Result<Vec<PrincipalRecord>, StoreError>;
     /// Creates a principal at epoch 1. A driver needs a live `operator` and starts with
     /// that operator's current scopes; [`StoreError::Conflict`] if the ID exists or the
     /// operator is unknown or revoked.

@@ -101,6 +101,23 @@ mod tests {
         }
     }
 
+    /// A build of the same schema number without a table is another kernel's too. A command that
+    /// went on would fail at the first write of that table.
+    #[test]
+    fn a_ledger_without_a_table_of_this_kernel_is_refused() {
+        for (name, open) in OPENINGS {
+            let dir = DirGuard(temp_store_dir().unwrap());
+            drop(open(&dir.0).unwrap());
+            let db = Connection::open(file(&dir.0, "")).unwrap();
+            db.execute_batch("DROP TABLE paseo_handed_back").unwrap();
+            drop(db);
+            let got = open(&dir.0).map(drop).unwrap_err();
+            assert_eq!(got, OpenError::OtherSchema, "{name}");
+            let got = SqliteStore::open_read_only(&dir.0, faults()).map(drop);
+            assert_eq!(got, Err(OpenError::OtherSchema), "{name}");
+        }
+    }
+
     /// A journal opens no door: what SQLite leaves is looked at like every other file.
     #[test]
     fn a_ledger_of_another_kernel_stays_refused_beside_a_journal() {

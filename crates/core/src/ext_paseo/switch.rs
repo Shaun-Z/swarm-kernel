@@ -120,6 +120,7 @@ impl SwitchState {
         }
     }
 
+    /// Whether a switch was ever committed. An aborted one leaves the revision as it is.
     pub fn was_switched(&self) -> bool {
         self.mode_revision > 0
     }
@@ -374,6 +375,24 @@ pub enum SwitchStep {
     Adopt(Box<Adoption>),
 }
 
+/// The kinds of stored rows that a hand-back leaves, as the log names them. Damage of one is
+/// damage of the hand-back and not of its Swarm (SPEC §15.11).
+pub fn damages_a_record_only(kind: &str) -> bool {
+    matches!(kind, "handback" | "handback item" | "handback number")
+}
+
+/// What the last switch of a Swarm to `native` left beside its record, so that the number is
+/// known when the record is lost (SPEC §14.2). The store writes it with the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandedBack {
+    pub handback_id: HandbackId,
+    /// The Swarm's one after the switch.
+    pub mode_revision: u64,
+    /// The kernel's own node.
+    pub node: NodeId,
+    pub last_origin_seq: u64,
+}
+
 /// The audit reason of a `draining_out` transition the offline downgrade closes
 /// (SPEC §12.5, Lead ruling #1504 item 5).
 pub const OFFLINE_ABORT_REASON: &str = "offline_downgrade";
@@ -561,6 +580,11 @@ pub trait SwitchStore {
     /// Who had the Swarm before an adoption (SPEC §12.6), by the last of its
     /// [`GIVEN_EVENTS`]. `None` when that names no operator. Information only.
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
+    /// What the last hand-back of `swarm` left, when it is certain that `last_origin_seq` is the
+    /// highest number of its node: the row can be read, the node's counter is the same (no
+    /// counter is 0), and no stored message of the node has a higher one. Otherwise `None`,
+    /// and no damage is recorded: nothing else rests on it while the Swarm is `native`.
+    fn handed_back(&self, swarm: &SwarmId) -> Result<Option<HandedBack>, StoreError>;
     /// The manifest a `to: native` switch froze at begin, by `item_ref`.
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError>;
     /// At most `limit` manifest rows of `id` whose `item_ref` is bytewise greater

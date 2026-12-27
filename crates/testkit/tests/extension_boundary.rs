@@ -270,6 +270,11 @@ mod tests {
         ),
         (
             "core/src/traits.rs",
+            "stays: the kernel asks the extension which rows are damage of one record and not of the Swarm",
+            &[("damages_a_record_only", 2)],
+        ),
+        (
+            "core/src/traits.rs",
             "stays: the record carries the part of the extension as one value, and the kernel asks it whether a switch is open or was made",
             &[
                 ("Registration", 2),

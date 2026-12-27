@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use swarm_kernel_core::traits::{
     DamageStore as _, FaultInjector, NoFaults, PrincipalRef, Revocation, StoreError,
+    StoredPrincipal, StoredPrincipals,
 };
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
@@ -111,25 +112,8 @@ fn run(inv: Invocation) -> Result<(), String> {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let (store, _lock) = open_beside_damage(&home)?.map_err(opening)?;
-            store.take_damage();
-            let list = auth::list_principals(&store).map_err(|e| needed(&store, e))?;
-            let items: Vec<Value> = list
-                .iter()
-                .map(|p| {
-                    let mut o = json!({
-                        "principal_id": name(&p.id),
-                        "kind": kind(&p.id),
-                        "scopes": p.scopes.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        "revoked": p.revoked,
-                        "credential_epoch": p.epoch,
-                    });
-                    if let (Some(op), Some(obj)) = (p.operator, o.as_object_mut()) {
-                        obj.insert("operator".into(), json!(op.to_string()));
-                    }
-                    o
-                })
-                .collect();
-            emit(&json!({ "principals": items }))
+            let list = auth::list_principals(&store).map_err(admin)?;
+            emit(&principals_shown(&list))
         }
         Command::Revoke { id, leaked } => {
             let home = home::resolve(inv.home.as_deref())?;
@@ -561,6 +545,36 @@ fn damaged_rows(store: &SqliteStore) -> Option<String> {
     })
 }
 
+/// `principal list` (SPEC §12.3).
+fn principals_shown(list: &StoredPrincipals) -> Value {
+    let items = list.principals.iter().map(|p| match p {
+        StoredPrincipal::Record { record: p, damaged } => {
+            let mut o = json!({
+                "principal_id": name(&p.id),
+                "kind": kind(&p.id),
+                "scopes": p.scopes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "revoked": p.revoked,
+                "credential_epoch": p.epoch,
+            });
+            if let Some(obj) = o.as_object_mut() {
+                if let Some(op) = p.operator {
+                    obj.insert("operator".into(), json!(op.to_string()));
+                }
+                if *damaged {
+                    obj.insert("damaged".into(), json!(true));
+                }
+            }
+            o
+        }
+        StoredPrincipal::Damaged(id) => json!({"principal_id": name(id), "damaged": true}),
+    });
+    let mut out = json!({ "principals": items.collect::<Vec<Value>>() });
+    if let (Some(obj), 1..) = (out.as_object_mut(), list.unreadable) {
+        obj.insert("unreadable".into(), json!(list.unreadable));
+    }
+    out
+}
+
 /// The refusal of a command that could not read what it needs.
 fn needed(store: &SqliteStore, e: AdminError) -> String {
     match damaged_rows(store) {
@@ -623,8 +637,18 @@ fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
             return Err("kernel_running: stop `swarm-kernel serve` first".into());
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
-    let mut service = offline_service(home, store)?;
+    // Beside damage of another Swarm, as a kernel would serve this one (SPEC §15.11).
+    let store = SqliteStore::open_beside_damage(home, Arc::new(NoFaults), true);
+    let mut service = offline_service(home, store.map_err(not_opened)?)?;
+    service
+        .mark_damaged()
+        .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    if !service.serves(&swarm) {
+        return Err(format!(
+            "corrupt_store: records of {swarm} are damaged, so it cannot be adopted; repair the \
+             ledger first"
+        ));
+    }
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);
     let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, &os::now)?;

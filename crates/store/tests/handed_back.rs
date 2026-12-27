@@ -2228,7 +2228,7 @@ mod tests {
             let of = table.clone();
             cases.push((table, Box::new(move |w| plant(w, &of, &column))));
         }
-        assert_eq!(cases.len(), 15);
+        assert_eq!(cases.len(), 16);
         for (table, set) in [
             ("swarm_authority", "driver_epoch = 1"),
             ("swarm_authority", "worker_generation = 1"),

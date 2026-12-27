@@ -8,7 +8,7 @@ use swarm_kernel_core::credential::{CredentialState, CredentialStore};
 use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
     DamageStore, PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation,
-    StoreError, WallMs,
+    StoreError, StoredPrincipal, StoredPrincipals, WallMs,
 };
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::handshake::{Principal, PrincipalKind};
@@ -264,16 +264,16 @@ pub fn revoke_principal(
         .ok_or(AdminError::NotFound)
 }
 
-/// Every principal, without hashes (for `principal list`).
-pub fn list_principals(store: &impl PrincipalStore) -> Result<Vec<PrincipalRecord>, AdminError> {
-    Ok(store
-        .principals()?
-        .into_iter()
-        .map(|mut p| {
-            p.token_hash = None;
-            p
-        })
-        .collect())
+/// Every principal, without hashes (for `principal list`). Damage stops nothing here: the
+/// human looks for it.
+pub fn list_principals(store: &impl PrincipalStore) -> Result<StoredPrincipals, AdminError> {
+    let mut all = store.stored_principals()?;
+    for p in &mut all.principals {
+        if let StoredPrincipal::Record { record, .. } = p {
+            record.token_hash = None;
+        }
+    }
+    Ok(all)
 }
 
 /// A new principal ID and token, generated before anything is committed (so a token

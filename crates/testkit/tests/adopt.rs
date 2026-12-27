@@ -935,13 +935,15 @@ mod tests {
     }
 
     /// A managed `native` Swarm always has the hand-back record that made it `native`
-    /// (SPEC §14.2); without it `paseo.swarm.mode.get` refuses instead of leaving it out.
+    /// (SPEC §14.2); without it `paseo.swarm.mode.get` says so instead of leaving it out, and
+    /// names no number, which nothing proves.
     fn a_managed_native_swarm_without_its_hand_back_is_damaged<S: FixtureStore>() {
         let mut k = Kit::<S>::new("native");
         let operator = Caller::operator(OP.parse().unwrap(), []).with_extension(true);
         let get = json!({"swarm_id": SWARM});
-        let refused = k.ask(&operator, "paseo.swarm.mode.get", &get).unwrap_err();
-        assert_eq!(refused["code"], "corrupt_store");
+        let got = k.ask(&operator, "paseo.swarm.mode.get", &get).unwrap();
+        assert_eq!(got["handback_damaged"], true);
+        assert!(got.get("last_handback").is_none() && got.get("last_origin_seq").is_none());
     }
 
     /// Adoption has no wire form.

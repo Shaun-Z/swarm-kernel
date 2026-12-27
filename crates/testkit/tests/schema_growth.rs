@@ -14,10 +14,12 @@ const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 
 /// Each field of an answer with a fixed value.
-const FIXED: [&str; 22] = [
+const FIXED: [&str; 25] = [
     "authority/operation.lookup.result/status",
+    "authority/swarm.list.result/incomplete",
     "authority/swarm.status.result/properties/members/items/pull_only",
     "authority/swarm.status.result/properties/members/items/suspended",
+    "authority/swarm_list_damaged/damaged",
     "common/delivery_view/exposed",
     "common/delivery_view/stranded",
     "common/delivery_view/withdrawn",
@@ -28,6 +30,7 @@ const FIXED: [&str; 22] = [
     "events/message.state.params/withdrawn",
     "ext-paseo/classification/kind",
     "ext-paseo/handback_delivery/exposed",
+    "ext-paseo/paseo.swarm.mode.get.result/handback_damaged",
     "handshake/auth.result/properties/principal/kind",
     "handshake/auth.result_session/properties/principal/kind",
     "lifecycle/member.spawn.result/outcome",
@@ -40,7 +43,7 @@ const FIXED: [&str; 22] = [
 ];
 
 /// The fields that not every form has, form by form, for each value of an answer with several.
-const FORMS: [(&str, &str); 18] = [
+const FORMS: [(&str, &str); 19] = [
     ("authority/driver.attach.result", " | mode_revision"),
     (
         "authority/operation.lookup.result",
@@ -48,6 +51,10 @@ const FORMS: [(&str, &str); 18] = [
     ),
     (
         "authority/swarm.list.result/properties/swarms/items",
+        "damaged | authority lineage_revision origin policy_revision project_id registered_at_ms team_id | authority lineage_revision mode_revision native_mode origin policy_revision project_id registered_at_ms registration registration_revision team_id",
+    ),
+    (
+        "authority/swarm.list.result/properties/swarms/items/oneOf/1",
         " | mode_revision native_mode registration registration_revision",
     ),
     (

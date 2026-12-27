@@ -997,6 +997,9 @@ impl<S: Store> Service<S> {
     ) -> Result<HandbackMeta, KernelError> {
         self.in_scope(caller, swarm)?;
         let meta = self.store.handback(swarm, id)?.ok_or_else(not_found)?;
+        if self.ext.changed_handbacks.contains(id) {
+            return Err(self.already_met());
+        }
         let Some(place) = self.misplaced(&meta)? else {
             return Ok(meta);
         };
@@ -1204,9 +1207,9 @@ impl<S: Store> Service<S> {
         self.contain_damage();
     }
 
-    /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
-    /// of (SPEC §15.11), or whose row says another place than its header: then both Swarms.
-    /// `paseo.swarm.handback.get` shows the items without another comparison, so a check that
+    /// Keeps back every hand-back record whose items are not the ones its digest was made of
+    /// (SPEC §15.11), or whose row says another place than its header: the log names both
+    /// Swarms then. `paseo.swarm.handback.get` shows the items without another comparison, so a check that
     /// fails is an error of the start.
     pub(crate) fn check_handbacks(&mut self) -> Result<(), KernelError> {
         let checked = self
@@ -1215,11 +1218,12 @@ impl<S: Store> Service<S> {
             .map_err(KernelError::from)
             .and_then(|all| {
                 for h in all {
-                    // Recorded here and marked below.
+                    // Recorded here and logged below.
                     match self.stored_digest(&h) {
                         Ok(d) if d.as_str() == h.digest => {}
                         Ok(_) | Err(KernelError::CorruptStore(_)) => {
                             self.damaged(&h.swarm, "handback");
+                            self.ext.changed_handbacks.insert(h.handback_id);
                         }
                         Err(e) => return Err(e),
                     }
@@ -1227,6 +1231,7 @@ impl<S: Store> Service<S> {
                         Ok(None) | Err(KernelError::CorruptStore(_)) => {}
                         Ok(Some(place)) => {
                             self.damaged(&h.swarm, "handback");
+                            self.ext.changed_handbacks.insert(h.handback_id);
                             // An unknown Swarm has nothing to stop.
                             if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
                                 self.damaged(&place.swarm, "handback");

@@ -75,8 +75,17 @@ mod tests {
                     assert_eq!(got.as_ref(), Some(&both), "{who} {echo} {restart} {sql}");
                 }
                 let r = list(&mut h, "operator", false, &json!({}));
-                let want = (!sql.is_empty()).then_some("corrupt_store");
-                assert_eq!(r.code(), want, "{restart} {sql}");
+                // It names the damaged one after the others.
+                let swarms = r.ok().unwrap()["swarms"].as_array().unwrap();
+                let (last, first) = swarms.split_last().unwrap();
+                let named = *last == json!({"swarm_id": SWARM, "damaged": true});
+                assert_eq!(named, !sql.is_empty(), "{restart} {sql}");
+                assert_eq!(first.len(), 1, "{restart} {sql}");
+                assert_eq!(
+                    first[0]["swarm_id"] == json!(OTHER),
+                    named,
+                    "{restart} {sql}"
+                );
             }
         }
     }

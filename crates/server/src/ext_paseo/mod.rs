@@ -34,6 +34,9 @@ impl<T: ShadowStore + SwitchStore> ExtStore for T {}
 pub(crate) struct ExtState {
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
     shadow: shadow::ShadowState,
+    /// The hand-back records whose items are not the ones that were written: they are shown to
+    /// nobody. One that does not even read refuses by itself.
+    changed_handbacks: std::collections::BTreeSet<swarm_kernel_core::ids::HandbackId>,
 }
 
 /// The method admits new work: refused while a switch is open (SPEC §14.2).

@@ -79,7 +79,7 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         epoch: Option<u64>,
     ) -> Result<AdoptCheck, KernelError> {
-        let principals = self.store.principals()?;
+        let principals = self.store.principals_to_adopt(swarm, &operator)?;
         let adopter = principals
             .iter()
             .find(|p| p.id == PrincipalRef::Operator(operator) && !p.revoked)

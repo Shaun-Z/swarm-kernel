@@ -21,9 +21,9 @@ use swarm_kernel_core::credential::{
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_ABORT_REASON, DrainAtStart, GIVEN_EVENTS, HandbackConsume, HandbackMeta, HandbackPart,
-    HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
-    SettlementRecord, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail, TransitionPhase,
-    TransitionRecord, operator_given,
+    HandbackRecord, HandedBack, ManifestItem, ModeChange, OFFLINE_ABORT_REASON, OwnCounter,
+    Registration, Revisions, SettlementRecord, SwitchStep, SwitchStore, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord, operator_given,
 };
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -48,7 +48,8 @@ use swarm_kernel_core::traits::{
     ControlStore, DeliveryRecord, ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults,
     ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, Revocation,
-    SessionKey, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    SessionKey, SessionRecord, StoreError, StoredMessage, StoredPrincipal, StoredPrincipals,
+    SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -202,6 +203,7 @@ pub struct Tables {
     settlement_rows: BTreeMap<(TransitionId, String), SettlementRecord>,
     manifest_rows: BTreeMap<(TransitionId, String), ManifestItem>,
     handbacks: BTreeMap<HandbackId, HandbackRecord>,
+    handed_back: BTreeMap<SwarmId, HandedBack>,
     /// Availability records (SPEC §14.15).
     availability: BTreeMap<(SwarmId, MemberId), AvailabilityRecord>,
     /// One attachment record per (Swarm, driver principal) that ever attached (SPEC
@@ -1199,6 +1201,18 @@ impl SwitchStore for MemoryStore {
             .and_then(|r| operator_given(r.event.kind, &r.actor.to_string(), &r.event.detail)))
     }
 
+    fn handed_back(&self, swarm: &SwarmId) -> Result<Option<HandedBack>, StoreError> {
+        let t = self.read()?;
+        let Some(h) = t.handed_back.get(swarm).copied() else {
+            return Ok(None);
+        };
+        let counter = t.seqs.get(&(*swarm, h.node)).map_or(0, |s| s.get());
+        let above = t.messages.keys().any(|m| {
+            m.swarm == *swarm && m.origin_node == h.node && m.origin_seq.get() > h.last_origin_seq
+        });
+        Ok((counter == h.last_origin_seq && !above).then_some(h))
+    }
+
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
         Ok(self
             .read()?
@@ -1339,6 +1353,15 @@ fn close_switch(
     Ok(())
 }
 
+fn handed_back(m: &HandbackMeta, change: &ModeChange, counter: &OwnCounter) -> HandedBack {
+    HandedBack {
+        handback_id: m.handback_id,
+        mode_revision: change.mode_revision,
+        node: counter.node,
+        last_origin_seq: counter.after,
+    }
+}
+
 /// As the SQLite `counter_in`.
 fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
     let key = (*swarm, c.node);
@@ -1452,6 +1475,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 {
                     return Err(StoreError::Conflict);
                 }
+                t.handed_back
+                    .insert(m.swarm, handed_back(m, &c.change, &c.counter));
             }
             close_switch(
                 t,
@@ -1513,6 +1538,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             {
                 return Err(StoreError::Conflict);
             }
+            t.handed_back
+                .insert(h.meta.swarm, handed_back(&h.meta, &o.change, &o.counter));
             authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
         }
         SwitchStep::Adopt(a) => {
@@ -2071,6 +2098,25 @@ impl PrincipalStore for MemoryStore {
             .into_iter()
             .map(|(id, p)| principal_record(t, *id, p))
             .collect())
+    }
+
+    fn stored_principals(&self) -> Result<StoredPrincipals, StoreError> {
+        let record = |record| StoredPrincipal::Record {
+            record,
+            damaged: false,
+        };
+        Ok(StoredPrincipals {
+            principals: self.principals()?.into_iter().map(record).collect(),
+            unreadable: 0,
+        })
+    }
+
+    fn principals_to_adopt(
+        &self,
+        _: &SwarmId,
+        _: &OperatorId,
+    ) -> Result<Vec<PrincipalRecord>, StoreError> {
+        self.principals()
     }
 
     fn create_principal(
@@ -4308,5 +4354,31 @@ mod tests {
             s.admit(admission("k", "hi", 1)).unwrap(),
             AdmitOutcome::Admitted { .. }
         ));
+    }
+
+    /// As in the SQLite store, where the tests of the service change the rows.
+    #[test]
+    fn a_number_that_is_not_certain_is_not_given() {
+        let (swarm, node) = (SwarmId::from_u128(1), NodeId::from_u128(2));
+        let left = HandedBack {
+            handback_id: HandbackId::from_u128(3),
+            mode_revision: 4,
+            node,
+            last_origin_seq: 1,
+        };
+        let mut s = MemoryStore::new(Arc::new(Failpoints::new()));
+        s.t.handed_back.insert(swarm, left);
+        // No counter is 0, and the hand-back says 1.
+        assert_eq!(s.handed_back(&swarm), Ok(None));
+        s.admit(admission("a", "x", 1)).unwrap();
+        assert_eq!(s.handed_back(&swarm), Ok(Some(left)));
+        assert_eq!(s.handed_back(&SwarmId::from_u128(9)), Ok(None));
+        s.admit(admission("b", "x", 2)).unwrap();
+        assert_eq!(s.handed_back(&swarm), Ok(None));
+        // The counter is right again, and a message is above it.
+        s.t.seqs.insert((swarm, node), Seq::FIRST);
+        assert_eq!(s.handed_back(&swarm), Ok(None));
+        s.t.messages.retain(|m, _| m.origin_seq == Seq::FIRST);
+        assert_eq!(s.handed_back(&swarm), Ok(Some(left)));
     }
 }

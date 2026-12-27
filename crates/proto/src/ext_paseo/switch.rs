@@ -13,7 +13,7 @@ use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperationId, SwarmI
 use crate::authority::{AuthorityRecordWire, StoredMismatch, opaque, uint};
 use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, ThreadTitle, Uint53, present};
-use crate::wire::{DriverBinding, SessionRef};
+use crate::wire::{DriverBinding, SessionRef, marked, unmarked};
 
 /// `registration` (SPEC §14.2): opaque Project and Workspace references and the team
 /// title; recorded and never interpreted.
@@ -170,13 +170,24 @@ pub struct SwarmModeGetResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_transition: Option<TransitionView>,
-    /// Present exactly on a managed `native` Swarm (P3-20).
+    /// Present on a managed `native` Swarm (P3-20), unless `handback_damaged` is.
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub last_handback: Option<HandbackRefWire>,
+    /// The record that `last_handback` would name is lost or cannot be read (SPEC §15.11).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub handback_damaged: bool,
+    /// Only beside `handback_damaged`: the number that the lost record would give, when the
+    /// ledger proves it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_origin_seq: Option<Uint53>,
 }
 
 /// Names the hand-back record that made a Swarm `native` (SPEC §14.2): what

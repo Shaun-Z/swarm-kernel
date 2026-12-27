@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_ABORT_REASON, Adoption, Disposition, DrainAtStart, GIVEN_EVENTS, HandbackConsume,
-    HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
-    OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions, SettlementKind,
+    HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, HandedBack, ManifestItem,
+    ModeChange, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions, SettlementKind,
     SettlementRecord, SwitchCommit, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail,
     TransitionPhase, TransitionRecord, operator_given,
 };
@@ -193,8 +193,29 @@ fn handback_in(
     }
 }
 
-/// Writes a hand-back record, one row per item, inside the commit transaction.
-fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError> {
+pub(crate) const HANDED_BACK_COLUMNS: &str =
+    "swarm_id, handback_id, mode_revision, node, last_origin_seq";
+
+/// The row of [`HANDED_BACK_COLUMNS`], or `None` when a value of it cannot be read.
+pub(crate) fn handed_back_from(r: &rusqlite::Row<'_>) -> Option<HandedBack> {
+    let text = |i| r.get::<_, String>(i).ok();
+    let number = |i| uint(r.get::<_, i64>(i).ok()?).ok();
+    Some(HandedBack {
+        handback_id: text(1)?.parse().ok()?,
+        mode_revision: number(2)?,
+        node: text(3)?.parse().ok()?,
+        last_origin_seq: number(4)?,
+    })
+}
+
+/// Writes a hand-back record, one row per item, and what stays when it is lost
+/// ([`HandedBack`]), inside the commit transaction.
+fn insert_handback(
+    tx: &Connection,
+    h: &HandbackRecord,
+    change: &ModeChange,
+    counter: &OwnCounter,
+) -> Result<(), StoreError> {
     let m = &h.meta;
     let count = |items: &[Vec<u8>]| u64::try_from(items.len()).map_err(|_| corrupt());
     if m.consumed.is_some()
@@ -217,6 +238,19 @@ fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError
             int(m.lineage)?,
             int(m.intents)?,
             int(m.deliveries)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO paseo_handed_back
+           (swarm_id, handback_id, mode_revision, node, last_origin_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            m.swarm.to_string(),
+            m.handback_id.to_string(),
+            int(change.mode_revision)?,
+            counter.node.to_string(),
+            int(counter.after)?
         ],
     )
     .map_err(|e| sql_err(&e))?;
@@ -496,7 +530,7 @@ fn commit_in(
         // The items say which messages were exposed when the record was made, and nothing here
         // compares that with the marks of the deliveries. It is right as long as one thread
         // carries out every request: a second writer could expose a message in between.
-        insert_handback(tx, h)?;
+        insert_handback(tx, h, &c.change, &c.counter)?;
     }
     close_transition(tx, &c.transition, TransitionPhase::Committed, w.at, None)?;
     // The stored record must still be one the kernel can act on.
@@ -560,7 +594,7 @@ fn offline_in(
     if h.meta.swarm != w.swarm || h.meta.transition.is_some() {
         return Err(StoreError::Conflict);
     }
-    insert_handback(tx, h)?;
+    insert_handback(tx, h, &o.change, &o.counter)?;
     if read(tx, &w.swarm)?.is_none_or(|r| r.ext.transition.is_some()) {
         return Err(StoreError::Conflict);
     }
@@ -997,6 +1031,37 @@ impl SwitchStore for SqliteStore {
         })
     }
 
+    fn handed_back(&self, swarm: &SwarmId) -> Result<Option<HandedBack>, StoreError> {
+        self.read(Of::Nobody("handback number"), |c| {
+            let swarm = swarm.to_string();
+            let sql =
+                format!("SELECT {HANDED_BACK_COLUMNS} FROM paseo_handed_back WHERE swarm_id = ?1");
+            let left = c
+                .query_row(&sql, [&swarm], |r| Ok(handed_back_from(r)))
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            let Some(left) = left.flatten() else {
+                return Ok(None);
+            };
+            let node = left.node.to_string();
+            // 0 for no row, `None` for a value that is no number.
+            let highest = |sql: &str| -> Result<Option<u64>, StoreError> {
+                let row = c
+                    .query_row(sql, [&swarm, &node], |r| Ok(r.get::<_, i64>(0).ok()))
+                    .optional()
+                    .map_err(|e| sql_err(&e))?;
+                Ok(row.map_or(Some(0), |n| uint(n?).ok()))
+            };
+            let counter = highest("SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2")?;
+            let stored = highest(
+                "SELECT seq FROM messages WHERE swarm = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1",
+            )?;
+            let certain = counter == Some(left.last_origin_seq)
+                && stored.is_some_and(|highest| highest <= left.last_origin_seq);
+            Ok(certain.then_some(left))
+        })
+    }
+
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
         self.read_by_id("manifest item", TRANSITION_SWARM, &id.to_string(), |c| {
             manifest_rows(c, id, "", i64::MAX)
@@ -1036,9 +1101,17 @@ impl SwitchStore for SqliteStore {
                 )
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map([swarm.to_string()], |r| r.get::<_, String>(0))
+                .query_map([swarm.to_string()], |r| Ok(r.get::<_, String>(0).ok()))
                 .map_err(|e| sql_err(&e))?;
-            rows.map(|r| parse(&r.map_err(|e| sql_err(&e))?)).collect()
+            // One without a readable ID can be asked for by nobody.
+            let mut out = Vec::new();
+            for row in rows {
+                match row.map_err(|e| sql_err(&e))?.map(|id| id.parse()) {
+                    Some(Ok(id)) => out.push(id),
+                    _ => self.damaged(Some(*swarm), "handback"),
+                }
+            }
+            Ok(out)
         })
     }
 

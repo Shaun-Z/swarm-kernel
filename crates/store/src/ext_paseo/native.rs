@@ -11,7 +11,7 @@ use crate::codec::{corrupt, sql_err, uint};
 use crate::start::terminal_states;
 
 /// The tables that only a kernel with the authority writes, with the column of the Swarm.
-const OF_THE_KERNEL: [(&str, &str); 15] = [
+const OF_THE_KERNEL: [(&str, &str); 16] = [
     ("sessions", "swarm_id"),
     ("credentials", "swarm_id"),
     ("availability", "swarm_id"),
@@ -27,6 +27,7 @@ const OF_THE_KERNEL: [(&str, &str); 15] = [
     ("intents", "swarm_id"),
     ("paseo_intents", "swarm_id"),
     ("paseo_handbacks", "swarm_id"),
+    ("paseo_handed_back", "swarm_id"),
 ];
 
 /// The Swarms that were never under the kernel by their authority record and have traces of

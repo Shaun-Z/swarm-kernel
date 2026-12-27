@@ -111,6 +111,8 @@ mod tests {
             policy.digest = format!("sha256:{}", "dd".repeat(32));
             SqliteStore::seed_policy(store, &policy).unwrap();
         }
+        // A command looks at the whole ledger, so the authority needs the switch behind it.
+        store.seed_switches().unwrap();
         h
     }
 
@@ -395,20 +397,18 @@ mod tests {
     #[test]
     fn the_output_is_what_a_running_kernel_answers() {
         type Prepare = fn(&mut Harness<SqliteStore>);
-        let mut never = fixture();
+        // An online downgrade waits for queued work, and a Swarm that no kernel had has none.
+        let mut idle = fixture();
+        idle["messages"] = json!([]);
+        idle["deliveries"] = json!([]);
+        let mut never = idle.clone();
         never["authority"][SWARM] = json!({});
         let mut bare = never.clone();
         bare["policy"] = Value::Null;
-        bare["messages"] = json!([]);
-        bare["deliveries"] = json!([]);
         let mut draining = fixture();
         draining["authority"][SWARM]["transition"] = transition("kernel", "native", "draining_out");
         let mut fencing = never.clone();
         fencing["authority"][SWARM]["transition"] = transition("native", "kernel", "fencing_in");
-        // An online downgrade waits for queued work.
-        let mut idle = fixture();
-        idle["messages"] = json!([]);
-        idle["deliveries"] = json!([]);
         let nothing: Prepare = |_| {};
         let online: Prepare = |h| {
             let begun = ask(h, "paseo.swarm.mode.begin", to_native()).unwrap();
@@ -479,7 +479,9 @@ mod tests {
         forget_message_number(h.service.store_mut(), &id.parse().unwrap());
         let home = Home::crashed(&h);
         home.receipt(&id).refused("corrupt_store");
-        home.show().refused("corrupt_store");
+        let shown = home.show().json();
+        assert_eq!(shown["mode"]["handback_damaged"], json!(true));
+        assert_eq!(shown["mode"]["record"]["authority"], json!("native"));
     }
 
     /// With two records in the ledger each ID gives its own, and `swarm show` names the
@@ -561,7 +563,7 @@ mod tests {
         let mut policy = store.policy(&swarm()).unwrap().unwrap();
         policy.revision += 1;
         SqliteStore::seed_policy(&mut store, &policy).unwrap();
-        change(&mut store, |a| a.authority = Authority::Kernel);
+        change(&mut store, |a| a.worker_generation += 1);
         drop(store);
         assert!(home.consume(&record, "c-1").status == Some(0));
 
@@ -571,7 +573,8 @@ mod tests {
         assert_eq!(serde_json::to_value(shown).unwrap(), record);
         drop(reader);
         let after = home.show().json();
-        assert_eq!(after["mode"]["record"]["authority"], json!("kernel"));
+        let generation = |v: &Value| v["mode"]["record"]["worker_generation"].as_u64().unwrap();
+        assert_eq!(generation(&after), generation(&before) + 1);
         assert_eq!(after["mode"]["policy_revision"], json!(5));
         assert_eq!(after["policy"]["revision"], json!(5));
     }
@@ -623,10 +626,7 @@ mod tests {
             );
             assert_eq!(home.consume(&record, "c-1").status, Some(0));
             if changed {
-                change(&mut home.store(), |a| {
-                    a.authority = Authority::Kernel;
-                    a.ext.mode_revision += 1;
-                });
+                change(&mut home.store(), |a| a.worker_generation += 1);
             }
             // The same consume again is harmless and does not see the change.
             assert_eq!(home.consume(&record, "c-1").status, Some(0));

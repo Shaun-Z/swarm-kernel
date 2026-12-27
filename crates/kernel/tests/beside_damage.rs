@@ -330,9 +330,16 @@ mod tests {
                 "UPDATE principals SET {set} WHERE principal_id = '{DRV}'"
             ));
             let file = home.0.join("token");
+            let (done, out, err) = home.run(&["principal", "list"]);
+            assert!(done, "{set}: {err}");
+            let named = json!({"principal_id": DRV, "damaged": true});
+            let list: Value = serde_json::from_str(&out).unwrap();
+            assert!(
+                list["principals"].as_array().unwrap().contains(&named),
+                "{set}: {out}"
+            );
             for command in [
-                &["principal", "list"][..],
-                &["principal", "rotate", "--id", DRV],
+                &["principal", "rotate", "--id", DRV][..],
                 &[
                     "principal",
                     "rotate",
@@ -384,14 +391,22 @@ mod tests {
         assert_eq!(live, 0);
     }
 
-    /// The list says who has which Swarm, so it needs every grant. A rotation needs none.
+    /// The list says who has which Swarm, so it names a principal with a damaged grant. A
+    /// rotation needs no grant.
     #[test]
-    fn a_damaged_grant_stops_the_list_only() {
+    fn a_damaged_grant_is_named_in_the_list() {
         let home = damaged(&format!(
             "UPDATE grants SET swarm_id = 'x' WHERE principal = '{DRV}'"
         ));
-        let (done, _, err) = home.run(&["principal", "list"]);
-        assert!(!done && err.contains("table grants"), "{err}");
+        let (done, out, err) = home.run(&["principal", "list"]);
+        assert!(done, "{err}");
+        let list: Value = serde_json::from_str(&out).unwrap();
+        let of = |id: &str| {
+            let all = list["principals"].as_array().unwrap();
+            all.iter().find(|p| p["principal_id"] == id).unwrap()
+        };
+        assert_eq!(of(DRV)["damaged"], true, "{out}");
+        assert!(of(OP).get("damaged").is_none(), "{out}");
         let (done, _, err) = home.run(&["principal", "rotate", "--id", DRV]);
         assert!(done, "{err}");
     }

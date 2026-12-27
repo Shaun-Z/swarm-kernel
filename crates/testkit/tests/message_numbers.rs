@@ -285,7 +285,7 @@ mod tests {
             json!({
                 "step_expectations": [
                     {"name": "header", "error_code": "corrupt_store"},
-                    {"name": "mode", "error_code": "corrupt_store"},
+                    {"name": "mode", "result_fields": {"handback_damaged": true, "last_origin_seq": 41}},
                     {"name": "consume", "error_code": "corrupt_store"},
                     {"name": "show", "error_code": "corrupt_store"},
                     {"name": "consume_cli", "error_code": "corrupt_store"}

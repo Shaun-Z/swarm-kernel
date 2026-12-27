@@ -1,7 +1,7 @@
 //! What a start checks of the rows and words that only the extension has. The rules are those
 //! of [`crate::start`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::ext_paseo::switch::{
     DrainAtStart, HandbackPart, NativeMode, TransitionPhase,
@@ -29,6 +29,7 @@ pub(crate) const EXT_PARENTS: [Owner; 3] = [WINDOW, TRANSITION, HANDBACK];
 pub(crate) const EXT_TABLES: &[Table] = &[
     of_swarm("paseo_handback_items", "handback item", HANDBACK),
     of_swarm("paseo_handbacks", "handback", SWARM_ID),
+    of_swarm("paseo_handed_back", "handback number", SWARM_ID),
     of_swarm("paseo_shadow_aggregates", "shadow aggregate", WINDOW),
     of_swarm("paseo_intents", "intent", SWARM_ID),
     of_swarm("paseo_swarms", "authority", SWARM_ID),
@@ -159,7 +160,7 @@ pub(crate) const EXT_METHODS: [&str; 19] = [
     "swarm.downgrade",
 ];
 
-pub(crate) const EXT_DECODED: [Decoded<'static>; 2] = [
+pub(crate) const EXT_DECODED: [Decoded<'static>; 3] = [
     (
         "paseo_shadow_windows AS t",
         crate::ext_paseo::shadow::WINDOW_COLUMNS,
@@ -173,6 +174,13 @@ pub(crate) const EXT_DECODED: [Decoded<'static>; 2] = [
         "handback",
         1,
         |r| crate::ext_paseo::switch::handback_from(r).is_ok(),
+    ),
+    (
+        "paseo_handed_back AS t",
+        crate::ext_paseo::switch::HANDED_BACK_COLUMNS,
+        "handback number",
+        0,
+        |r| crate::ext_paseo::switch::handed_back_from(r).is_some(),
     ),
 ];
 
@@ -341,6 +349,10 @@ impl SqliteStore {
     /// which writes no transition but a hand-back with both revisions. No clock decides
     /// what came last. A Swarm without either has the authority of its origin and revision
     /// 0.
+    ///
+    /// Damage of a hand-back stops no Swarm. When it hides what an offline downgrade left,
+    /// `native` with a higher revision than anything readable is what that downgrade leaves.
+    /// It gives the kernel no power. `kernel` still needs the switch that says so.
     fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         // What each change left: the revision, and whether the Swarm was `kernel`.
         let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
@@ -367,30 +379,46 @@ impl SqliteStore {
             *known = (*known).max(left);
             Ok(())
         })?;
+        // The records of an offline downgrade, and those whose switch cannot be read. One that
+        // names a switch explains no more than the switch itself.
         let mut offline: BTreeMap<String, SwarmId> = BTreeMap::new();
-        let sql = "SELECT swarm_id, handback_id FROM paseo_handbacks NOT INDEXED
-                   WHERE transition_id IS NULL";
+        let mut unread: BTreeSet<SwarmId> = BTreeSet::new();
+        let sql = "SELECT swarm_id, handback_id, transition_id FROM paseo_handbacks NOT INDEXED";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            if let Ok(id) = row.get(1) {
-                offline.insert(id, swarm);
+            let of = row.get::<_, Option<String>>(2).ok().flatten();
+            if of.is_some_and(|t| t.parse::<TransitionId>().is_ok()) {
+                return Ok(());
+            }
+            match row.get(1) {
+                Ok(id) => {
+                    offline.insert(id, swarm);
+                }
+                Err(_) => {
+                    unread.insert(swarm);
+                }
             }
             Ok(())
         })?;
-        let sql = "SELECT handback_id, CASE WHEN json_valid(CAST(canonical AS TEXT)) THEN
-                       json_extract(CAST(canonical AS TEXT), '$.revisions.mode_revision.after')
-                       END
-                   FROM paseo_handback_items NOT INDEXED WHERE part = 'header'";
+        let sql = "SELECT CASE WHEN valid THEN json_extract(text, '$.swarm_id') END, handback_id,
+                       CASE WHEN valid THEN
+                           json_extract(text, '$.revisions.mode_revision.after') END
+                   FROM (SELECT handback_id, CAST(canonical AS TEXT) AS text,
+                             json_valid(CAST(canonical AS TEXT)) AS valid
+                         FROM paseo_handback_items NOT INDEXED WHERE part = 'header')";
         self.each(sql, |row| {
             let Some(swarm) = row
-                .get::<_, String>(0)
+                .get::<_, String>(1)
                 .ok()
                 .and_then(|id| offline.remove(&id))
             else {
                 return Ok(());
             };
-            let Ok(after) = row.get::<_, i64>(1) else {
+            let named = swarms.registered_at(row, 0);
+            let (Ok(after), true) = (row.get::<_, i64>(2), named == Some(swarm)) else {
                 self.damaged(Some(swarm), "handback");
+                unread.extend(named);
+                unread.insert(swarm);
                 return Ok(());
             };
             let left = (after, false);
@@ -400,6 +428,7 @@ impl SqliteStore {
         })?;
         for swarm in offline.values() {
             self.damaged(Some(*swarm), "handback");
+            unread.insert(*swarm);
         }
         // A row that is missing on one side is no number, and marks its Swarm.
         let sql = "SELECT swarm_id, authority = 'kernel',
@@ -421,7 +450,8 @@ impl SqliteStore {
                 Some(left) => *left,
                 None => (0, created),
             };
-            if (revision, kernel) != left {
+            let hidden = !kernel && !created && revision > left.0 && unread.contains(&swarm);
+            if (revision, kernel) != left && !hidden {
                 self.damaged(Some(swarm), "authority");
             }
             Ok(())

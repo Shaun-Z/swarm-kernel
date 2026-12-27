@@ -101,6 +101,14 @@ CREATE TABLE paseo_handbacks (
 ) STRICT;
 CREATE INDEX paseo_handbacks_swarm ON paseo_handbacks (swarm_id);
 
+CREATE TABLE paseo_handed_back (
+    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
+    handback_id TEXT NOT NULL,
+    mode_revision INTEGER NOT NULL CHECK (mode_revision >= 1),
+    node TEXT NOT NULL,
+    last_origin_seq INTEGER NOT NULL CHECK (last_origin_seq >= 0)
+) STRICT;
+
 CREATE TABLE paseo_handback_items (
     handback_id TEXT NOT NULL REFERENCES paseo_handbacks (handback_id),
     part TEXT NOT NULL,

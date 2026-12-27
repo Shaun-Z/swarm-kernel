@@ -79,12 +79,15 @@ impl<S: Store> Service<S> {
         if self.store.conceals(swarm) {
             return not_found();
         }
-        self.met(Whose::Swarm(*swarm), kind)
+        self.met(Damage::of(*swarm, kind))
     }
 
     /// As [`Self::damaged`] for a row that belongs to no Swarm: one log line, no mark.
     pub(crate) fn damaged_unnamed(&self, kind: &'static str) -> KernelError {
-        self.met(Whose::Nobody, kind)
+        self.met(Damage {
+            whose: Whose::Nobody,
+            kind,
+        })
     }
 
     /// A stored row needs a `kind` row that is absent. Nothing says which of the two is
@@ -93,8 +96,8 @@ impl<S: Store> Service<S> {
         KernelError::corrupt_store()
     }
 
-    fn met(&self, whose: Whose, kind: &'static str) -> KernelError {
-        self.damaged.met.borrow_mut().insert(Damage { whose, kind });
+    fn met(&self, damage: Damage) -> KernelError {
+        self.damaged.met.borrow_mut().insert(damage);
         KernelError::corrupt_store()
     }
 
@@ -145,6 +148,14 @@ impl<S: Store> Service<S> {
                         self.notes.push(format!(
                             "swarm {swarm}: a stored {kind} row is damaged; \
                              this swarm is not served until it is repaired and the kernel restarts"
+                        ));
+                    }
+                }
+                Whose::Record(swarm) => {
+                    if self.damaged.unnamed.insert(damage) {
+                        self.notes.push(format!(
+                            "swarm {swarm}: a stored {kind} row is damaged; that record is not \
+                             shown, and the swarm is served"
                         ));
                     }
                 }

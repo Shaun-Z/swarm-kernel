@@ -192,8 +192,9 @@ impl SqliteStore {
     }
 
     pub(crate) fn damaged(&self, swarm: Option<SwarmId>, kind: &'static str) {
-        let whose = swarm.map_or(Whose::Nobody, Whose::Swarm);
-        self.damage.borrow_mut().insert(Damage { whose, kind });
+        let whose = Whose::Nobody;
+        let damage = swarm.map_or(Damage { whose, kind }, |s| Damage::of(s, kind));
+        self.damage.borrow_mut().insert(damage);
     }
 
     /// The `kind` row that a login looked up by its token. Damage of it marks no Swarm:

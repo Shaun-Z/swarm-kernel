@@ -17,8 +17,8 @@ use swarm_kernel_core::authz::effective_grants;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::switch::{
-    ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord,
+    HandedBack, ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{
     DriverId, Epoch, MemberId, OperatorId, RoleId, SessionId, SwarmId, TransitionId,
@@ -146,18 +146,60 @@ impl<S: Store> Service<S> {
             .last_transition(swarm)?
             .map(|t| self.decoded(swarm, "transition", TransitionView::from_core(&t)))
             .transpose()?;
+        let last_handback = self.last_handback(swarm, &record)?;
+        let handback_damaged = record.is_managed_native() && last_handback.is_none();
+        let last_origin_seq = if handback_damaged {
+            self.number_handed_back(swarm, &record)?
+        } else {
+            None
+        };
         Ok(SwarmModeGetResult {
             record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             last_transition,
-            last_handback: self.last_handback(swarm, &record)?,
+            last_handback,
+            handback_damaged,
+            last_origin_seq,
         })
+    }
+
+    /// The `last_origin_seq` of the hand-back that made a managed `native` Swarm `native`,
+    /// when its record is lost: only when what the store kept beside it proves the number
+    /// (SPEC §14.2).
+    fn number_handed_back(
+        &self,
+        swarm: &SwarmId,
+        record: &AuthorityRecord,
+    ) -> Result<Option<Uint53>, KernelError> {
+        let left = match self.store.handed_back(swarm) {
+            Ok(left) => left,
+            Err(StoreError::Corrupt(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let own = |h: &HandedBack| {
+            h.mode_revision == record.ext.mode_revision && h.node == self.config.node_id
+        };
+        let Some(left) = left.filter(own) else {
+            return Ok(None);
+        };
+        // The damaged record can still say that it is the one of this revision. Then it has
+        // to be the same one.
+        for id in self.store.handbacks_of(swarm)? {
+            if id != left.handback_id
+                && let Ok(Some((revisions, _))) = self.handback_place(swarm, &id)
+                && revisions.mode_revision.after.get() == left.mode_revision
+            {
+                return Ok(None);
+            }
+        }
+        uint(left.last_origin_seq).map(Some)
     }
 
     /// The hand-back record that made a managed `native` Swarm `native`: the one whose
     /// `mode_revision` after is the Swarm's, online or offline, whatever the wall clock
-    /// did. A managed `native` Swarm without one is a damaged store.
+    /// did. A managed `native` Swarm has one, so `None` for it says that the record is lost or
+    /// cannot be read. Another damaged record beside it changes nothing.
     fn last_handback(
         &self,
         swarm: &SwarmId,
@@ -167,18 +209,31 @@ impl<S: Store> Service<S> {
             return Ok(None);
         }
         for id in self.store.handbacks_of(swarm)? {
-            let (revisions, meta) = self
-                .handback_place(swarm, &id)?
-                .ok_or_else(|| self.missing("handback"))?;
-            if revisions.mode_revision.after.get() == record.ext.mode_revision {
-                let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
-                return Ok(Some(HandbackRefWire {
-                    handback_id: Str(id),
-                    handback_digest: digest,
-                }));
+            if self.ext.changed_handbacks.contains(&id) {
+                continue;
+            }
+            let read = self.handback_place(swarm, &id).and_then(|found| {
+                let Some((revisions, meta)) = found else {
+                    return Ok(None);
+                };
+                if revisions.mode_revision.after.get() != record.ext.mode_revision {
+                    return Ok(None);
+                }
+                let digest = Digest::try_from(meta.digest);
+                self.decoded(swarm, "handback", digest).map(Some)
+            });
+            match read {
+                Ok(Some(digest)) => {
+                    return Ok(Some(HandbackRefWire {
+                        handback_id: Str(id),
+                        handback_digest: digest,
+                    }));
+                }
+                Ok(None) | Err(KernelError::CorruptStore(_)) => {}
+                Err(e) => return Err(e),
             }
         }
-        Err(self.missing("handback"))
+        Ok(None)
     }
 
     /// The transition `id` and its detail, for the operator that began it: unknown or

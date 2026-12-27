@@ -124,18 +124,22 @@ fn enter(home: Option<&str>) -> Result<(PathBuf, Option<Lock>), Refusal> {
 }
 
 /// A service over the read-only ledger: no transport, no configuration file and no node
-/// identity; the two reads need none of them.
+/// identity; the two reads need none of them. Damage stops only the Swarm or the record that
+/// it is in, and the checks of a start find it.
 fn open(home: &Path) -> Result<Service<SqliteStore>, Refusal> {
     let store =
-        SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| open_refusal(&e))?;
-    Service::new(
+        SqliteStore::open_to_show(home, Arc::new(NoFaults)).map_err(|e| open_refusal(&e))?;
+    // Without a readable node the store says nothing about the numbers of this node.
+    let node = store.stored_node().ok().flatten();
+    let mut service = Service::without_leases(
         store,
         Arc::new(os::SystemClock::new()),
         Arc::new(os::OsRandom),
         Arc::new(NoFaults),
-        Config::new(NodeId::from_u128(0)),
-    )
-    .map_err(|e| kernel_refusal(&e))
+        Config::new(node.unwrap_or(NodeId::from_u128(0))),
+    );
+    service.mark_damaged().map_err(|e| kernel_refusal(&e))?;
+    Ok(service)
 }
 
 /// Writes `record` as one line of at most `max` bytes.

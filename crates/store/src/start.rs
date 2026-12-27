@@ -924,7 +924,7 @@ impl SqliteStore {
                 Row::delivery(r).is_ok()
             }),
         ];
-        let of_the_extension: [Decoded<'_>; 2] = EXT_DECODED;
+        let of_the_extension: [Decoded<'_>; 3] = EXT_DECODED;
         for (table, columns, kind, owner, reads) in tables.into_iter().chain(of_the_extension) {
             let name = table.split(' ').next().unwrap_or_default();
             if !look.takes(name) {
