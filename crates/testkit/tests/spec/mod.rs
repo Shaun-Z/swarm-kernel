@@ -11,6 +11,7 @@ use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
 use swarm_kernel_testkit::store::MemoryStore;
 use swarm_kernel_testkit::vectors::authority_harness;
 
+#[allow(unused_imports, reason = "each test binary uses a part")]
 pub use swarm_kernel_testkit::spec_text::{SPEC, codes, outside, table};
 
 /// The evidence that the schema allows for `of`, `deliveries` or `intents`.
@@ -41,7 +42,8 @@ pub struct World {
 
 impl World {
     /// `alice` and `bob` have sessions, `carol` has none. The driver declared `can` and is
-    /// attached on connection 1. `more` replaces members of the fixture.
+    /// attached on connection 1. `more` replaces members of the fixture;
+    /// its principals come to those that are there.
     pub fn new(can: &[&str], more: &Value) -> Self {
         let member = |m| json!({"member_id": m, "role_id": "boss", "pool": "p"});
         let session = |m, s| {
@@ -72,7 +74,14 @@ impl World {
             "sessions": [session("alice", ALICE), session("bob", BOB)],
         });
         for (k, v) in more.as_object().into_iter().flatten() {
-            f[k] = v.clone();
+            match (k.as_str(), v.as_object()) {
+                ("principals", Some(all)) => {
+                    for (label, one) in all {
+                        f[k][label] = one.clone();
+                    }
+                }
+                _ => f[k] = v.clone(),
+            }
         }
         let mut h = authority_harness::<MemoryStore>(&f).expect("harness");
         let mut lesser = h.caller("driver").expect("driver");
