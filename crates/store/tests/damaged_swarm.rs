@@ -3932,13 +3932,14 @@ mod tests {
             for (table, sql, line) in [
                 (
                     "audit",
-                    "INSERT INTO audit (at, kind, detail) VALUES (1, NULL, 'd')",
+                    "INSERT INTO audit (at, kind, detail, actor) VALUES (1, NULL, 'd', 'kernel')",
                     audit,
                 ),
                 (
                     "audit",
                     &format!(
-                        "INSERT INTO audit (at, swarm, kind, detail) VALUES (1, '{BAD}', NULL, 'd')"
+                        "INSERT INTO audit (at, swarm, kind, detail, actor)
+                         VALUES (1, '{BAD}', NULL, 'd', 'kernel')"
                     ),
                     audit,
                 ),
@@ -4077,7 +4078,10 @@ mod tests {
         #[test]
         fn a_start_refuses_when_audit_rows_have_no_numbers_left() {
             let row = |id: i64| {
-                format!("INSERT INTO audit (id, at, kind, detail) VALUES ({id}, 1, 'k', 'd')")
+                format!(
+                    "INSERT INTO audit (id, at, kind, detail, actor)
+                     VALUES ({id}, 1, 'k', 'd', 'kernel')"
+                )
             };
             let seq =
                 |n: &str| format!("UPDATE sqlite_sequence SET seq = {n} WHERE name = 'audit'");
