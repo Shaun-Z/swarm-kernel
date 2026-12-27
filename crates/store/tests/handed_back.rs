@@ -2050,6 +2050,57 @@ mod tests {
         }
     }
 
+    /// Handed back, taken over again, and handed back in the way of `how`: revision 4.
+    fn handed_back_twice(how: Back) -> World {
+        let mut w = World::new();
+        w.hand_back(Back::Online);
+        w.take_over(&[], &[LEAD_BACK]).unwrap();
+        w.hand_back(how);
+        w
+    }
+
+    /// Takes the text of the newest hand-back record away. Returns its ID.
+    fn lose_the_last_record(w: &World) -> String {
+        let last = "SELECT handback_id FROM paseo_handbacks ORDER BY created_at DESC, rowid DESC
+                    LIMIT 1";
+        let id = w.rows(last).remove(0);
+        let sql = "UPDATE paseo_handback_items SET canonical = CAST('?' AS BLOB)
+                   WHERE handback_id = ?1 AND part = 'header'";
+        assert_eq!(w.loose().execute(sql, [&id]).unwrap(), 1);
+        id
+    }
+
+    /// `mode.get` names the record of the last switch, and never an earlier one in its place.
+    #[test]
+    fn an_earlier_hand_back_does_not_stand_in_for_the_last() {
+        let one = json!({"swarm_id": SWARM});
+        for how in BACK {
+            let mut w = handed_back_twice(how);
+            let before = w.done("operator", "paseo.swarm.mode.get", &one);
+            assert_eq!(before["handback_damaged"], Value::Null, "{how:?} {before}");
+            let id = lose_the_last_record(&w);
+            assert_eq!(before["last_handback"]["handback_id"], json!(id), "{how:?}");
+            let after = w.done("operator", "paseo.swarm.mode.get", &one);
+            assert_eq!(after["handback_damaged"], json!(true), "{how:?} {after}");
+            assert_eq!(after.get("last_handback"), None, "{how:?} {after}");
+        }
+    }
+
+    /// The lost record of an offline downgrade explains a revision that is higher than the last
+    /// one known. It never explains one that went back.
+    #[test]
+    fn a_lost_record_explains_no_revision_that_went_back() {
+        for (revision, served) in [(4, true), (3, false), (2, false), (1, false)] {
+            let w = handed_back_twice(Back::Offline);
+            lose_the_last_record(&w);
+            let sql = "UPDATE paseo_swarms SET mode_revision = ?1";
+            assert_eq!(w.loose().execute(sql, [revision]).unwrap(), 1);
+            let w = w.restarted();
+            let swarm = SWARM.parse().unwrap();
+            assert_eq!(w.h.service.is_served(&swarm), served, "{revision}");
+        }
+    }
+
     /// Every attach takes the new `driver_epoch` of the Swarm as its number (SPEC §15.4). So no
     /// number is given twice, and none is above `driver_epoch`, whatever happens in between: a
     /// switch in either direction, an offline downgrade, a rotation after a leak, a restart, and
