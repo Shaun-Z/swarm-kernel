@@ -118,6 +118,8 @@ mod tests {
         change(h.service.store_mut(), |a| {
             a.lineage_revision = wanted.unwrap_or(0);
         });
+        // No kernel writes the authority `kernel` without the switch to it.
+        h.service.store_mut().seed_switches().unwrap();
         let mut t = Script::new(&[PASS, PASS]);
         let random = Seq(AtomicU8::new(1));
         let op: OperatorId = OP.parse().unwrap();

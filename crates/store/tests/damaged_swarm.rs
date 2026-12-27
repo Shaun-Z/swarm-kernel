@@ -413,6 +413,66 @@ mod tests {
         );
     }
 
+    /// Whether a log line says that a `kind` row of `BAD` is kept back while the Swarm is served
+    /// (SPEC §15.11).
+    fn says_kept_back(lines: &[String], kind: &str) -> bool {
+        let line = format!(
+            "swarm {BAD}: a stored {kind} row is damaged; that record is not shown, and the \
+             swarm is served"
+        );
+        lines.contains(&line)
+    }
+
+    /// The hand-back records of the ledger.
+    fn hand_backs(h: &H) -> Vec<String> {
+        let db = raw(h);
+        let mut s = db
+            .prepare("SELECT handback_id FROM paseo_handbacks")
+            .unwrap();
+        let ids = s.query_map([], |r| r.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    }
+
+    /// Whether nobody gets anything of the record `id`: no part of it, and no consumption.
+    fn is_refused(
+        service: &mut swarm_kernel_server::service::Service<SqliteStore>,
+        c: &Caller,
+        id: &str,
+    ) -> bool {
+        let mut refused = |method: &str, p: &Value| {
+            let raw = answer_of(service, c, method, p).0;
+            ["corrupt_store", "not_found"]
+                .iter()
+                .any(|code| raw.contains(&format!("\"{code}\"")))
+        };
+        ["header", "policy", "lineage", "intents", "deliveries"]
+            .iter()
+            .all(|part| {
+                let p = json!({"swarm_id": BAD, "handback_id": id, "part": part});
+                refused("paseo.swarm.handback.get", &p)
+            })
+            && refused(
+                "paseo.swarm.handback.consume",
+                &json!({"swarm_id": BAD, "handback_id": id, "consumer_operation_id": "kept-back",
+                    "handback_digest": format!("sha256:{}", "0".repeat(64))}),
+            )
+    }
+
+    /// Whether the start of `service` kept back a record of `BAD`: the log says so, and one of the
+    /// records `before` the damage is refused. The number beside a record is not a part of it,
+    /// so a line about that is enough.
+    fn kept_back(
+        service: &mut swarm_kernel_server::service::Service<SqliteStore>,
+        c: &Caller,
+        before: &[String],
+    ) -> bool {
+        let lines = service.take_notes();
+        if says_kept_back(&lines, "handback") || says_kept_back(&lines, "handback item") {
+            return before.iter().any(|id| is_refused(service, c, id));
+        }
+        says_kept_back(&lines, "handback number")
+    }
+
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
         let connection = ConnectionId(if who == "driver" { 1 } else { 2 });
         let mut c = h.caller(who).unwrap().on(connection);
@@ -1583,11 +1643,25 @@ mod tests {
             format!("UPDATE intents SET kind = 'x' WHERE swarm_id = '{BAD}'"),
         ] {
             let mut h = harness();
+            h.tick().unwrap();
+            let sound = ok(&call(&mut h, "operator", "swarm.list", &json!({})));
+            let good = &sound["swarms"][1];
+            assert_eq!(
+                (&sound["swarms"][0]["swarm_id"], &good["swarm_id"]),
+                (&json!(BAD), &json!(GOOD))
+            );
+            // A damaged one is named after the others. A grant that names no Swarm says only
+            // that one may be missing; this connection still has the scope from before.
+            let expected = if sql.starts_with("UPDATE grants") {
+                json!({"swarms": sound["swarms"], "incomplete": true})
+            } else {
+                json!({"swarms": [good, {"damaged": true, "swarm_id": BAD}]})
+            };
             raw(&h).execute(&sql, []).unwrap();
             h.tick().unwrap();
             for _ in 0..2 {
-                let r = call(&mut h, "operator", "swarm.list", &json!({}));
-                assert_eq!(r.code(), Some("corrupt_store"), "{sql}");
+                let list = ok(&call(&mut h, "operator", "swarm.list", &json!({})));
+                assert_eq!(list, expected, "{sql}");
             }
         }
     }
@@ -2129,8 +2203,10 @@ mod tests {
                 let mut h = handed_back();
                 let sql = format!("{sql} WHERE part = 'deliveries' AND {which}");
                 assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{sql}");
-                assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
-                assert!(!h.service.is_served(&BAD.parse().unwrap()), "{sql}");
+                for _ in 0..2 {
+                    assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
+                }
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{sql}");
             }
         }
     }
@@ -2506,7 +2582,9 @@ mod tests {
             let caller = caller_of(&h, "operator", access);
             let list = |h: &mut H| {
                 let r = h.call(&caller, "swarm.list", &json!({}));
-                String::from_utf8_lossy(&r.raw).contains("\"error\"")
+                let raw = String::from_utf8_lossy(&r.raw).into_owned();
+                assert!(!raw.contains("\"error\""), "{raw}");
+                raw.contains(&format!(r#"{{"damaged":true,"swarm_id":"{BAD}"}}"#))
             };
             raw(&h)
                 .execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
@@ -3032,13 +3110,22 @@ mod tests {
 
     /// The answer, the log lines and the events of one request.
     fn answer(h: &mut H, c: &Caller, method: &str, p: &Value) -> (String, Vec<String>, usize) {
+        answer_of(&mut h.service, c, method, p)
+    }
+
+    fn answer_of(
+        service: &mut swarm_kernel_server::service::Service<SqliteStore>,
+        c: &Caller,
+        method: &str,
+        p: &Value,
+    ) -> (String, Vec<String>, usize) {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
         let mut conn = Connection::authenticated(c.clone());
         let payload = json!({"id": 1, "method": method, "params": p}).to_string();
         match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
-                let reply = h.service.handle(c, method, params);
+                let reply = service.handle(c, method, params);
                 let raw = conn.complete(id, &reply).unwrap_or_default();
                 let raw = String::from_utf8(raw).unwrap();
                 (raw, reply.notes, reply.events.len())
@@ -5914,6 +6001,7 @@ mod tests {
             ask: fn(H) -> Result<T, String>,
             [marked, refused]: &[AtomicUsize; 2],
         ) -> Result<(), String> {
+            let before = hand_backs(&h);
             for (table, sql) in sqls {
                 if !execute_loose(&h, table, sql) {
                     return Ok(());
@@ -5924,7 +6012,7 @@ mod tests {
             if broken != offline_refuses(&h) {
                 return Err("offline".into());
             }
-            let h = match h.restart() {
+            let mut h = match h.restart() {
                 Ok(_) if nobody => return Err(format!("started: {findings:?}")),
                 Ok(h) => h,
                 Err(_) if nobody => {
@@ -5937,7 +6025,13 @@ mod tests {
             // No approval is in force at a start, so a damaged one marks nobody.
             let approval = |f: &String| f.contains("operator_grants");
             if (broken && !findings.iter().all(approval)) || word {
-                if served {
+                // Damage of a hand-back record alone keeps back that record. Every changed row
+                // is of one then, or an approval.
+                let record = |(table, _): &&(String, String)| {
+                    table.starts_with("paseo_hand") || table == "operator_grants"
+                };
+                let c = caller_of(&h, "operator", true);
+                if served && !(sqls.iter().all(record) && kept_back(&mut h.service, &c, &before)) {
                     return Err(format!("not marked: {findings:?}"));
                 }
                 marked.fetch_add(1, Ordering::Relaxed);
@@ -6054,7 +6148,7 @@ mod tests {
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
             let r = call(&mut h, "operator", "paseo.swarm.handback.get", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
-            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
         }
 
         #[test]
@@ -7729,6 +7823,22 @@ mod tests {
             found(compared, sql, "shadow observation");
         }
 
+        /// Changes the hand-back record of `BAD`. The start keeps it back and serves both Swarms.
+        #[track_caller]
+        fn keeps_back(h: H, sql: &str) -> H {
+            let before = hand_backs(&h);
+            assert_eq!(before.len(), 1);
+            change(&h, sql);
+            let mut h = h.restart().unwrap();
+            assert!(served(&h, BAD) && served(&h, GOOD), "{sql}");
+            let lines = h.service.take_notes();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(says_kept_back(&lines, "handback"), "{lines:?}");
+            let c = caller_of(&h, "operator", true);
+            assert!(is_refused(&mut h.service, &c, &before[0]), "{sql}");
+            h
+        }
+
         /// Changes one value of `BAD` and expects the mark at the next start.
         #[track_caller]
         fn found(world: fn() -> H, sql: &str, kind: &str) {
@@ -8089,8 +8199,7 @@ mod tests {
             assert_eq!(restarted(h), (true, true));
             let h = handed_back();
             change(&h, &consumed);
-            change(&h, "UPDATE paseo_handbacks SET consumed_at = NULL");
-            marked(h, "handback");
+            keeps_back(h, "UPDATE paseo_handbacks SET consumed_at = NULL");
         }
 
         /// The deadline and the direction of an open switch follow from what the operator
@@ -8348,8 +8457,9 @@ mod tests {
         }
 
         /// Starts `h` again with one failed read, for each read of the start in turn, and
-        /// returns for each whether the start went on and whether it serves `BAD`.
-        fn failed_reads(h: &H) -> Vec<(bool, bool)> {
+        /// returns for each whether the start went on and whether it serves all of `BAD`.
+        fn failed_reads(h: &H, before: &[String]) -> Vec<(bool, bool)> {
+            let c = caller_of(h, "operator", true);
             let dir = h.service.store().dir().unwrap().to_owned();
             (0..)
                 .map_while(|n| {
@@ -8365,7 +8475,8 @@ mod tests {
                     let started = service.start().is_ok();
                     let reads = faults.0.load(Ordering::Relaxed);
                     assert!(service.is_served(&GOOD.parse().unwrap()));
-                    let serves = service.is_served(&BAD.parse().unwrap());
+                    let serves = service.is_served(&BAD.parse().unwrap())
+                        && !kept_back(&mut service, &c, before);
                     (reads > n).then_some((started, serves))
                 })
                 .collect()
@@ -8384,8 +8495,9 @@ mod tests {
                 WHERE part = 'deliveries'";
             for (world, sql) in [(sent as fn() -> H, BODY), (handed_back, canonical)] {
                 let h = world();
+                let before = hand_backs(&h);
                 change(&h, &sql.replace("$BAD", &format!("'{BAD}'")));
-                let starts = failed_reads(&h);
+                let starts = failed_reads(&h, &before);
                 assert!(starts.len() >= 4, "{starts:?}");
                 assert!(starts.iter().all(|s| *s != (true, true)), "{starts:?}");
                 // The start is refused for the read that the comparison needs, and goes on
@@ -8462,15 +8574,14 @@ mod tests {
             let id: String = raw(&h)
                 .query_row("SELECT handback_id FROM paseo_handbacks", [], |r| r.get(0))
                 .unwrap();
-            change(
-                &h,
+            let mut h = keeps_back(
+                h,
                 &format!(
                     "UPDATE paseo_handback_items SET canonical =
                          CAST(replace(CAST(canonical AS TEXT), '{from}', '{to}') AS BLOB)
                      WHERE part = 'deliveries' AND instr(CAST(canonical AS TEXT), '{from}') > 0"
                 ),
             );
-            let mut h = marked(h, "handback");
             let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
             let r = call(&mut h, "operator", "paseo.swarm.handback.get", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
@@ -8479,7 +8590,7 @@ mod tests {
                 "UPDATE paseo_handbacks SET deliveries_count = deliveries_count - 1",
                 "DELETE FROM paseo_handback_items WHERE part = 'policy'",
             ] {
-                found(handed_back, sql, "handback");
+                keeps_back(handed_back(), sql);
             }
         }
 
@@ -8589,7 +8700,7 @@ mod tests {
         }
 
         /// A hand-back is of the Swarm, the switch and the ID that its header names. One
-        /// that names the other Swarm marks both, and its operator reads and consumes
+        /// that names the other Swarm is kept back, and its operator reads and consumes
         /// nothing of it, whether the kernel started with it or meets it while it runs.
         #[test]
         fn g1_a_hand_back_is_of_the_swarm_that_it_names() {
@@ -8612,20 +8723,49 @@ mod tests {
                 }
             };
             let moved = format!("UPDATE paseo_handbacks SET swarm_id = '{GOOD}'");
+            // `BAD` lost its record, and `GOOD` did not get one, whatever its revision is.
+            let not_the_last_of_good = |h: &mut H, id: &str| {
+                let c = caller_of(h, "operator", true);
+                let mut mode = |swarm: &str| {
+                    answer(h, &c, "paseo.swarm.mode.get", &json!({"swarm_id": swarm})).0
+                };
+                let bad = mode(BAD);
+                assert!(bad.contains("\"handback_damaged\":true"), "{bad}");
+                assert!(!bad.contains("last_handback") && !bad.contains(id), "{bad}");
+                let good = mode(GOOD);
+                assert!(good.contains("\"result\"") && !good.contains(id), "{good}");
+            };
 
             let h = handed_back();
             change(&h, &moved);
-            assert_eq!(restarted(h), (false, false));
-            // The operator of `GOOD` alone marks only the Swarm that it has.
-            for (access, bad) in [(false, true), (true, false)] {
+            // The log names both Swarms, and both are served.
+            let mut h = h.restart().unwrap();
+            let lines = h.service.take_notes();
+            for swarm in [BAD, GOOD] {
+                assert!(served(&h, swarm), "{swarm}");
+                let of = format!("swarm {swarm}: a stored handback row is damaged; that record");
+                assert!(lines.iter().any(|l| l.starts_with(&of)), "{lines:?}");
+            }
+            let id = text(&h, "handback_id");
+            not_the_last_of_good(&mut h, &id);
+            for access in [false, true] {
                 let mut h = handed_back();
                 change(&h, &moved);
                 if !access {
                     let sql = format!("DELETE FROM grants WHERE swarm_id = '{BAD}'");
                     change(&h, &sql);
                 }
+                // The log names the other Swarm only when the caller has it.
+                let c = caller_of(&h, "operator", access);
+                let id = text(&h, "handback_id");
+                let p = json!({"swarm_id": GOOD, "handback_id": id, "part": "deliveries"});
+                let lines = answer(&mut h, &c, "paseo.swarm.handback.get", &p).1;
+                assert_eq!(says_kept_back(&lines, "handback"), access, "{lines:?}");
                 all(ask(&mut h, access, GOOD), "corrupt_store");
-                assert_eq!((served(&h, BAD), served(&h, GOOD)), (bad, false));
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (true, true));
+                if access {
+                    not_the_last_of_good(&mut h, &id);
+                }
                 assert_eq!(text(&h, "ifnull(consumed_at, 'never')"), "never");
             }
 
@@ -8636,19 +8776,17 @@ mod tests {
             ] {
                 let sql = format!("UPDATE paseo_handbacks SET {change_of}");
                 let h = handed_back();
-                change(&h, &sql);
                 if change_of.starts_with("handback_id") {
                     // Its items name no hand-back any more, so nobody knows whose they are.
+                    change(&h, &sql);
                     assert!(h.restart().is_err());
                 } else {
-                    assert_eq!(restarted(h), (false, true), "{change_of}");
+                    keeps_back(h, &sql);
                 }
                 let mut h = handed_back();
                 change(&h, &sql);
                 all(ask(&mut h, true, BAD), "corrupt_store");
-                // Items that are absent mark nothing: nobody knows which row is wrong.
-                let absent = change_of.starts_with("handback_id");
-                assert_eq!((served(&h, BAD), served(&h, GOOD)), (absent, true));
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (true, true));
             }
             // The command line reads a record without the check of a start.
             for (sql, read) in [
@@ -15306,6 +15444,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ledger: Vec<u8>,
             wall: WallMs,
             config: Config,
+            operator: Caller,
+            /// The hand-back records before any change.
+            before: Vec<String>,
         }
 
         /// What a start with one change came to.
@@ -15317,6 +15458,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             Failed,
             /// Whether it serves `BAD` and whether it serves `GOOD`.
             Serves(bool, bool),
+            /// It serves `BAD` and keeps back a record of it, and whether it serves `GOOD`.
+            KeepsBack(bool),
         }
 
         impl Stopped {
@@ -15336,6 +15479,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     ledger: std::fs::read(path).unwrap(),
                     wall: swarm_kernel_core::traits::Clock::wall(&*h.clock),
                     config,
+                    operator: caller_of(h, "operator", true),
+                    before: hand_backs(h),
                 }
             }
 
@@ -15376,7 +15521,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     return (Start::Failed, reads());
                 }
                 let is = |s: &str| service.is_served(&s.parse().unwrap());
-                (Start::Serves(is(BAD), is(GOOD)), reads())
+                let serves = (is(BAD), is(GOOD));
+                if serves.0 && kept_back(&mut service, &self.operator, &self.before) {
+                    return (Start::KeepsBack(serves.1), reads());
+                }
+                (Start::Serves(serves.0, serves.1), reads())
             }
         }
 
@@ -15594,11 +15743,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let (dir, db) = changed.copy();
                 assert!(db.execute(&change, []).unwrap() > 0, "{change}");
                 drop(db);
-                assert_eq!(
-                    changed.start(&dir, usize::MAX).0,
-                    Start::Serves(false, true),
-                    "{change}"
-                );
+                // Damage of a hand-back record is no damage of its Swarm.
+                let alone = if change.contains("paseo_handback_items") {
+                    Start::KeepsBack(true)
+                } else {
+                    Start::Serves(false, true)
+                };
+                assert_eq!(changed.start(&dir, usize::MAX).0, alone, "{change}");
                 let ran = AtomicUsize::new(0);
                 let refused = AtomicUsize::new(0);
                 let marked = AtomicUsize::new(0);
@@ -15628,6 +15779,23 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         Start::Serves(false, good) => {
                             marked.fetch_add(usize::from(!good), Ordering::Relaxed);
                             Ok(())
+                        }
+                        // Nothing hides behind the record: without its change, the same value
+                        // leaves `BAD` served, too.
+                        Start::KeepsBack(good) if alone == Start::KeepsBack(true) => {
+                            marked.fetch_add(usize::from(!good), Ordering::Relaxed);
+                            let of_the_record =
+                                table.starts_with("paseo_hand") || table == "operator_grants";
+                            let (dir, db) = sound.copy();
+                            assert!(loose(&db, table, sql));
+                            drop(db);
+                            if of_the_record
+                                || sound.start(&dir, usize::MAX).0 == Start::Serves(true, good)
+                            {
+                                Ok(())
+                            } else {
+                                Err(format!("hidden: {sql}"))
+                            }
                         }
                         got => Err(format!("{got:?}: {sql}")),
                     }
@@ -16659,14 +16827,20 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let unread = Mutex::new(std::collections::BTreeMap::new());
             sweep(&cells, |(name, begin, table, column, sql)| {
                 let h = world(*begin);
+                let before = hand_backs(&h);
                 if !execute_loose(&h, table, sql) {
                     return Ok(());
                 }
                 // Refused, or a line, or a Swarm that is not served.
                 let quiet = start(&h).is_ok_and(|mut s| s.take_start_notes().is_empty());
                 if quiet
-                    && h.restart()
-                        .is_ok_and(|h| served(&h, BAD) && served(&h, GOOD))
+                    && h.restart().is_ok_and(|mut h| {
+                        let c = caller_of(&h, "operator", true);
+                        served(&h, BAD)
+                            && served(&h, GOOD)
+                            && !(table.starts_with("paseo_hand")
+                                && kept_back(&mut h.service, &c, &before))
+                    })
                 {
                     let key = (table.clone(), column.clone());
                     let mut unread = unread.lock().unwrap();
@@ -16775,6 +16949,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let unseen = Mutex::new(std::collections::BTreeSet::new());
             sweep(&cells, |(_, begin, table, of, sql)| {
                 let h = sound(*begin);
+                let before = hand_backs(&h);
                 if !execute_loose(&h, table, sql) {
                     return Ok(());
                 }
@@ -16782,8 +16957,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let quiet = SqliteStore::open_to_serve(dir, Arc::new(Failpoints::new()))
                     .is_ok_and(|mut s| s.take_start_notes().is_empty());
                 let quiet = quiet
-                    && h.restart()
-                        .is_ok_and(|h| served(&h, BAD) && served(&h, GOOD));
+                    && h.restart().is_ok_and(|mut h| {
+                        let c = caller_of(&h, "operator", true);
+                        served(&h, BAD)
+                            && served(&h, GOOD)
+                            && !(table.starts_with("paseo_hand")
+                                && kept_back(&mut h.service, &c, &before))
+                    });
                 if quiet {
                     unseen.lock().unwrap().insert(of.clone());
                 }
@@ -17711,6 +17891,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         struct Seen<'a> {
             session: bool,
+            method: &'a str,
             sound: &'a str,
             raw: &'a str,
             marked: bool,
@@ -17734,7 +17915,17 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             }
             if seen.marked {
                 // A session that rests on the row is nobody; every other caller is told.
+                // `swarm.list` names the damaged Swarm, and still gives the sound one.
+                let listed = format!(r#"{{"damaged":true,"swarm_id":"{BAD}"}}"#);
+                let sound = format!(r#""swarm_id":"{GOOD}""#);
+                let listed = seen.method == "swarm.list"
+                    && seen.raw.contains(&listed)
+                    && seen.raw.contains(&sound)
+                    && !seen
+                        .raw
+                        .contains(&format!(r#""damaged":true,"swarm_id":"{GOOD}""#));
                 return seen.raw.contains("\"corrupt_store\"")
+                    || listed
                     || (seen.session && seen.raw.contains("\"unauthenticated\""));
             }
             (seen.raw == seen.sound && seen.notes.is_empty())
@@ -17781,6 +17972,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let marked = !h.service.is_served(&BAD.parse().unwrap());
                     let seen = Seen {
                         session: *who == "session",
+                        method,
                         sound,
                         raw: &raw,
                         marked,

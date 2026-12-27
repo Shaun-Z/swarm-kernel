@@ -173,7 +173,14 @@
             },
             {
               "name": "list",
-              "error_code": "corrupt_store"
+              "result": {
+                "swarms": [
+                  {
+                    "damaged": true,
+                    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+                  }
+                ]
+              }
             },
             {
               "name": "lease",
@@ -232,7 +239,14 @@
             },
             {
               "name": "list",
-              "error_code": "corrupt_store"
+              "result": {
+                "swarms": [
+                  {
+                    "damaged": true,
+                    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+                  }
+                ]
+              }
             },
             {
               "name": "lease",
