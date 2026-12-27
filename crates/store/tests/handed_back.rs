@@ -3570,6 +3570,16 @@ mod tests {
         }
     }
 
+    /// Only the current session of `x` still has the ID.
+    #[test]
+    fn a_current_session_alone_shows_a_lost_record() {
+        let mut w = World::new();
+        w.change("DELETE FROM lineage WHERE member_id = 'x'", 0);
+        w.lose("x");
+        let p = w.ask("x");
+        finds_the_loss(w, "member.spawn", "x", &p);
+    }
+
     #[test]
     fn an_approval_finds_a_lost_record() {
         for lost in [false, true] {
