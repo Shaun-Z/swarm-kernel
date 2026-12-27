@@ -443,6 +443,11 @@ A downgrade is `swarm.mode.begin` with `to: native` followed by `swarm.mode.comm
 
 What stands here holds beside the rule of the core with the same number.
 
+**§5 Handshake and authentication**
+
+- `operator`, `driver` and `observer` may declare `ext.paseo`, and a kernel that implements the extension echoes it. Every `paseo.*` method, the `observer` role and every extension field need the echo; without it they get `forbidden` (methods) or `invalid_params` (fields).
+- `paseo.shadow.report` has no pages: an empty window's report takes less than 10 KB and the largest possible one less than 800 KB, so a kernel with a smaller `max_frame` may answer it `internal` (§7.1).
+
 **§12.2 Principals and tokens**
 
 - When an operator registers a Swarm (`paseo.swarm.register`), the Swarm is added to the scopes of the operator and of every non-revoked driver and observer created under it, in the same transaction. So an operator also gets a Swarm by registering it as new. No Swarm is registered for an operator after its revocation or rotation committed.

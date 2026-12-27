@@ -1,32 +1,31 @@
 # Swarm Kernel Protocol — Specification
 
-- Version: **0.1-draft** (`MAJOR.MINOR` = `0.1`); §15 drafts **0.4** (harness-neutral core, ADR 261221-232657), which replaces 0.1–0.3 when it lands (§15.1); §13 drafts **0.2** (shadow comparison); §12.4–§12.5 and §14 draft **0.3** (kernel-primary, ADR 261209-140000). Not yet stable: any change before 1.0 may break compatibility, but every change bumps MINOR and updates the vectors. One exception: §12.4–§12.6 and §14 are an open draft of 0.3 until the first real Swarm is switched to the kernel, and change within 0.3 until then (Lead ruling #3536). After that the rule holds for them too.
+- Version: **0.4** (`MAJOR.MINOR`), a draft. It is not stable before 1.0. §15.15 says what may change within 0.4; every other change of the protocol gets a new MINOR and updates the vectors.
 - Owner: Kernel Lead. Changes go through a QUESTION or CHALLENGE to the Lead first (see `AGENTS.md`, "Protocol and interfaces").
-- Normative sources (ADRs live in `.forge/adr/` of the plugin repository Shaun-Z/paseo-agent-swarm): ADR 261208-034149 (identity and authorization), 261208-034150 (transport and wire), 261208-034151 (delivery and ledger), 261208-034152 (driver and operations); for 0.3 also 261208-201500 (Operator authentication) and 261209-140000 (phase 3, kernel-primary). If this file and an ADR disagree, the ADR wins; report the conflict to the Lead.
+- This file is the rule. The ADRs hold the decisions and their reasons; `AGENTS.md` says where they are. Where this file and an ADR disagree, that is a defect: an implementer follows this file and reports it to the Lead.
 - Layout: `SPEC.md` (this file, the core), `EXT-PASEO.md` (the Paseo migration extension, §15.12), `schema/` (JSON Schema 2020-12, one file per message family), `vectors/` (conformance vectors; see §10).
 
-The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. Sections marked **TBD (owner)** are to be filled by the named owner through a reviewed change. Until then, implementations MUST treat the behaviour as unsupported and reject it.
+The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
-## 1. Scope of 0.1
+## 1. Scope
 
-Version 0.1 covers a single node with local IPC. It defines:
+The protocol covers a single node with local IPC. A kernel carries messages between the members of a Swarm, whatever harness each of them runs in. The protocol defines:
 
-- framing;
-- the handshake and authentication;
-- the error model;
-- operator policy commit;
-- message admission and query;
-- the driver lease cycle;
-- events.
+- framing, the envelope, the handshake and authentication, and the error model;
+- how a Swarm, its policy and its members come to exist and end;
+- message admission, delivery and acknowledgement;
+- sessions, the drivers that own them, and pull-only sessions without a driver;
+- lifecycle intents, the work that a driver carries out in its harness;
+- events and the reads of the state;
+- the operator's passphrase and the commands of the `swarm-kernel` binary.
 
-Version 0.2 adds shadow comparison (§13). Version 0.3 adds the kernel-primary authority: Operator passphrase grants (§12.4–§12.5), the per-Swarm authority record and switch fence, kernel-owned member lifecycle, lifecycle intents and the authoritative reads (§14). Each version is the previous one plus its sections; §14.1 gives the negotiation rules. Version 0.4 (§15) is the exception: it is a new baseline, 0.3 with the Paseo-specific parts moved into the Paseo migration extension (§15.12) and the changes of §15 applied, and a 0.4 kernel offers no earlier version.
+`EXT-PASEO.md` defines an extension for Swarms of the Paseo plugin. A client that does not declare the capability `ext.paseo` (§5) needs nothing from it.
 
-It reserves, without defining:
+The protocol reserves, without defining:
 
 - network transport;
 - delegated credentials;
-- the `consumed` state;
-- multi-node identifiers in use;
+- multi-node identifiers in use (§15.17);
 - Project file services.
 
 ## 2. Identifiers
@@ -37,7 +36,7 @@ All identifiers are strings on the wire.
 |------|--------|-------|
 | `node_id` | `node_` + 26 chars Crockford base32 of 128 random bits | Stable across key rotation |
 | `project_id`, `swarm_id` | `proj_` / `swarm_` + 26 chars base32 (UUID bits) | Kernel-assigned |
-| `member_id` | Team definition member ID, `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, case-sensitive. This is the plugin's `TEAM_ID_PATTERN` (`shared/team-storage.ts`, used by `ResearchIdSchema` in `shared/research-team.ts`) plus a 64-character cap; the plugin trims whitespace before matching, the kernel does not trim. `role_id`, `team_id` and `thread_id` use the same pattern | Unique within a swarm |
+| `member_id` | Team definition member ID, `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, case-sensitive. The kernel does not trim whitespace; a client that wants it trimmed does so itself. `role_id`, `team_id` and `thread_id` use the same pattern | Unique within a swarm |
 | `session_id` | `sess_` + base32 | Paired with an integer `epoch` |
 | `message_id` | object `{swarm_id, origin_node, origin_seq}` | `origin_seq` is an unsigned integer ≥ 1, at most 2^53−1 so that it is exact in JSON and JavaScript |
 | `delivery_id` | `dlv_` + base32 | Stable across lease epochs |
@@ -55,19 +54,19 @@ Addresses are logical `{swarm_id, member_id}`. Paths, hostnames and native agent
    - invalid UTF-8 or lone surrogates (including escaped `\ud800`);
    - nesting deeper than 32 levels (the top-level object is level 1; every nested object or array adds one level, so depth 32 is accepted and 33 rejected);
    - a non-object top level.
-   Clients are not required to detect these (ADR 034150 §4).
+   Clients are not required to detect these.
 5. Size limits on fields are measured in decoded UTF-8 bytes.
 
-   | Field | Limit (UTF-8 bytes) | Plugin limit today | Other rules |
-   |-------|---------------------|--------------------|-------------|
-   | `body` | 1 – 196,608 | 65,536 JS code units | No U+0000 |
-   | `summary` | 1 – 480 | 160 JS code units | No C0/C1 controls (U+0000–U+001F, U+007F–U+009F), so no line breaks |
-   | `thread_title` | 1 – 240 | 80 JS code units | As `summary` |
-   | `reason` (driver outcomes) | 1 – 256 | — | As `summary` |
+   | Field | Limit (UTF-8 bytes) | Other rules |
+   |-------|---------------------|-------------|
+   | `body` | 1 – 196,608 | No U+0000 |
+   | `summary` | 1 – 480 | No C0/C1 controls (U+0000–U+001F, U+007F–U+009F), so no line breaks |
+   | `thread_title` | 1 – 240 | As `summary` |
+   | `reason` (driver outcomes) | 1 – 256 | As `summary` |
 
-   Each limit is 3 × the plugin's code-unit limit. A UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 units and 4 bytes), so every value the plugin accepts today fits. The kernel may accept longer pure-ASCII values than the plugin; the plugin's tool schema stays the agent-facing limit. No string field anywhere may contain U+0000. Trimming is the client's job; the kernel compares bytes as sent.
+   A UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 units and 4 bytes). So a client that counts in code units and allows a third of a limit (65,536 for `body`, 160 for `summary`, 80 for `thread_title`) never exceeds it. No string field anywhere may contain U+0000. Trimming is the client's job; the kernel compares bytes as sent.
 
-   The frame limit applies on top of field limits. JSON escaping can expand a control character to 6 bytes, so a `body` within its byte limit can still exceed `max_frame` when encoded. A client MUST check the encoded frame length before sending and fail locally; the kernel treats an oversized `L` as in rule 3. A body within the plugin's 65,536-unit limit encodes to at most 393,216 bytes and always fits.
+   The frame limit applies on top of field limits. JSON escaping can expand a control character to 6 bytes, so a `body` within its byte limit can still exceed `max_frame` when encoded. A client MUST check the encoded frame length before sending and fail locally; the kernel treats an oversized `L` as in rule 3. A `body` of at most 65,536 code units encodes to at most 393,216 bytes and always fits.
 6. When a frame violates rules 2–4, or its envelope carries no valid request `id`, the kernel closes the connection without writing a response, because no `id` exists to answer. A client treats such a close as `protocol_error` locally.
 
 ## 4. Envelope
@@ -82,16 +81,16 @@ Rules:
 
 - `id` is unique per connection among the requests in flight.
 - `params` and `result` MUST NOT contain credentials, except in `auth` params.
-- Unknown members in `params` MUST be rejected (`invalid_params`) in 0.1, except before authentication (§5).
+- Unknown members in `params` MUST be rejected (`invalid_params`), except before authentication (§5).
 - Envelope violations with a valid `id` (for example a `jsonrpc` member, both or neither of `result` and `error`) get `protocol_error`, then the connection closes.
 - A request whose `method` is not defined for the negotiated version is an envelope violation: `protocol_error`, then close. Versions are negotiated, so a conforming client never sends such a method; there is no separate "method not found" code. A defined method that the authenticated role may not call (§7) is an authorization denial: `forbidden`, and the connection stays open.
 
 ## 5. Handshake and authentication
 
-The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential before step 3.
+The order is mandatory. The client MUST NOT send any credential before step 3.
 
 1. Client → `hello` with params:
-   - `versions`: array of `"MAJOR.MINOR"`;
+   - `versions`: array of `"MAJOR.MINOR"`. A kernel of this version offers exactly `["0.4"]`, here and in its discovery file (§11);
    - `role`: one of `operator`, `driver`, `session` or `observer`;
    - `capabilities`: array;
    - `client_nonce`: 32 random bytes, base64url.
@@ -101,7 +100,7 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
    - `node_id`;
    - `server_nonce`;
    - `capabilities`;
-   - `max_frame`: chosen by the kernel alone, within 16384–1048576. In 0.1 the client cannot request a value; a client that cannot accept the chosen value closes the connection. This is the downward negotiation of ADR 034150 §4. `paseo.shadow.report` has no pages: an empty window's report takes less than 10 KB and the largest possible one less than 800 KB, so a kernel with a smaller `max_frame` may answer it `internal` (§7.1);
+   - `max_frame`: chosen by the kernel alone, within 16384–1048576. The client cannot request a value; a client that cannot accept the chosen value closes the connection;
    - `proof` = base64url(HMAC-SHA256(discovery_secret, transcript)).
 
    Transcript encoding. Let `F(x)` be `u32be(len(x)) ‖ x` and `L(list)` be `u32be(count) ‖ F(item₁) ‖ … ‖ F(itemₙ)`. Then:
@@ -118,13 +117,12 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
    - The kernel MUST send its `capabilities` sorted bytewise ascending and without duplicates.
    - `discovery_secret` is 32 random bytes, generated at each kernel start and written base64url into the discovery file next to `kernel_instance_id`. The HMAC key is the 32 decoded bytes.
    - base64url everywhere is RFC 4648 §5 without padding, canonical: decoders MUST reject padding, characters outside the alphabet and non-zero trailing bits.
-   - Field names in this section are normative; ADR 034150 §2 calls `version` `chosen_version`.
    - The client verifies, in order, before sending anything else:
      1. `kernel_instance_id` equals the one in the discovery file it read;
      2. `version` is in its own `versions`;
      3. `proof` equals its own HMAC, compared in constant time.
 
-   If no common version exists, the kernel returns the error `unsupported_version` with `data.supported`.
+   If `versions` does not contain `"0.4"`, the kernel returns the error `unsupported_version` with `data.supported: ["0.4"]` and the `message` `protocol 0.4 required`, and closes the connection. That comes before `auth`, so such a client sends no credential. A client that reads `versions` from the discovery file and finds no version it speaks MUST report "kernel unavailable: protocol version" without connecting.
 3. The client verifies `proof`. If verification fails, the client MUST close the connection without sending anything else. If it succeeds, the client sends `auth` with params `{"token": <base64url 32 bytes>}`.
 4. The kernel replies with the result `{principal}` or the error `unauthenticated`, then closes on error.
 
@@ -132,10 +130,19 @@ Additional rules:
 
 - The handshake MUST complete within a deadline: by default 5,000 ms from accepting the connection to sending the `auth` result. On expiry the kernel closes the connection without a response.
 - The kernel caps concurrent unauthenticated connections, by default at 16. It closes connections beyond the cap immediately without reading from them.
-- Roles `session` and `observer` are reserved in 0.1: the kernel answers their `auth` with `unauthenticated`. Version 0.2 defines `observer` (§13.2).
-- A `driver` declares its driver capabilities (ADR 034152 §1) in `hello.capabilities` as `ack`, `consumed`, `withdraw`, `occupancy`, `lifecycle` and `idempotent_deliver`. The kernel echoes the subset it accepts; `consumed` and `withdraw` are not accepted in 0.1. Unknown capability names are ignored, not echoed.
+- **Capabilities.** A client declares capabilities in `hello.capabilities`, and the kernel echoes the subset that it accepts. Names that it does not accept for the role, unknown ones included, are ignored and not echoed. A client uses what belongs to a capability only after the echo (§15.15).
+
+  | Capability | Roles | What it is for |
+  |---|---|---|
+  | `ack`, `occupancy` | driver | Echoed; no rule depends on them |
+  | `idempotent_deliver` | driver | §8 |
+  | `lifecycle`, `idempotent_lifecycle` | driver | Lifecycle intents (§14.7) |
+  | `availability` | driver, operator | Member availability (§14.15) |
+  | `ext.paseo` | operator, driver, observer | The extension of `EXT-PASEO.md`, which gives all its rules |
+
+  `consumed` and `withdraw` are reserved names and are not accepted. The role `session` has no capability yet.
 - Any method other than `hello` or `auth` before authentication completes is a protocol error.
-- The `Delegated` credential form is `auth` params `{"delegated": <string>}` (schema `auth.params`). In 0.1 the kernel rejects it with `unsupported_credential`.
+- The `Delegated` credential form is `auth` params `{"delegated": <string>}` (schema `auth.params`). The kernel rejects it with `unsupported_credential`.
 - Every error before authentication completes is followed by closing the connection. Schema violations in `hello` or `auth` params, including credential fields inside `hello`, get `protocol_error` rather than `invalid_params`.
 
 ## 6. Error codes
@@ -408,17 +415,17 @@ The discovery file is node-local operational data, not part of the wire protocol
 
 - Location: `<kernel home>/discovery.json`.
 - Permissions: owner-only (Unix 0600 in a 0700 kernel home; on Windows an ACL granting only the owner SID). A client MUST refuse a file that grants group or other access or is owned by another user, and MUST refuse a file larger than 4096 bytes.
-- Client checks on Unix (Lead ruling on verifier QUESTION-10), all before reading the contents; any failure is "kernel unavailable":
+- Client checks on Unix, all before reading the contents; any failure is "kernel unavailable":
   1. `lstat` the kernel home: it MUST be a directory (not a symlink), owned by the effective UID, with `mode & 0o077 == 0`. Ancestors of the kernel home are not checked.
   2. Open `discovery.json` with `O_NOFOLLOW` (a symlink is refused), then `fstat` the opened descriptor: a regular file, owned by the effective UID, `mode & 0o077 == 0`, size at most 4096 bytes. Read at most 4097 bytes from that descriptor, so a file that grows after `fstat` is still refused.
-  The kernel applies the same ownership and mode rules to its kernel home at start-up and refuses to start otherwise (ADR 034150 §2).
+  The kernel applies the same ownership and mode rules to its kernel home at start-up and refuses to start otherwise.
 - Lifecycle: the kernel writes it atomically (temporary file in the same directory, then rename) after it is listening, and removes it on clean shutdown. `discovery_secret` and `kernel_instance_id` change at every start.
 - Contents:
 
   ```json
   {
     "format": 1,
-    "versions": ["0.1"],
+    "versions": ["0.4"],
     "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock" },
     "kernel_instance_id": "inst_…",
     "pid": 4242,
@@ -427,9 +434,9 @@ The discovery file is node-local operational data, not part of the wire protocol
   ```
 
   - `format` is the file format version, independent of the protocol version. A client MUST treat an unknown `format` or any unknown member as "kernel unavailable" and connect to nothing.
-  - `endpoint` is a tagged union. `unix` carries an absolute `path`. `named_pipe` (Windows, reserved until the platform crate exists) carries `name`, a pipe name of the form `\\.\pipe\…`. Neither may contain C0 or C1 control characters, including NUL (QUESTION-11). Network transports never appear here: TypeScript clients reach only the local kernel (ADR 034150 §3).
+  - `endpoint` is a tagged union. `unix` carries an absolute `path`. `named_pipe` (Windows, reserved until the platform crate exists) carries `name`, a pipe name of the form `\\.\pipe\…`. Neither may contain C0 or C1 control characters, including NUL. Network transports never appear here: a client reaches only the kernel of its own machine.
   - `pid` is informational only (diagnostics and stale-file hints). Liveness and identity come from connecting and verifying the hello proof, never from the PID, because PIDs are reused.
-- A missing file, a refused connection or a missing endpoint is "kernel unavailable" (ADR 034152 §3). A proof that does not verify means the file is stale or foreign: the client sends nothing further (§5).
+- A missing file, a refused connection or a missing endpoint is "kernel unavailable". A proof that does not verify means the file is stale or foreign: the client sends nothing further (§5).
 - Clients MUST NOT log `discovery_secret`.
 
 ## 12. Local administration and the `swarm-kernel` binary
@@ -620,7 +627,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel principal revoke --leaked --id <principal_id>` | As `revoke`, and ends what a stolen token left, also when the principal is revoked already (§12.2 (e)). Prints the fields of `revoke` and those that `rotate --leaked` adds |
 | `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked", "credential_epoch"}]}` in creation order; never tokens or hashes |
 | `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}`; see below |
-| `swarm-kernel version` | Prints `{"version", "protocol_versions"}` |
+| `swarm-kernel version` | Prints `{"version", "protocol_versions"}`, with `protocol_versions: ["0.4"]` |
 | `swarm-kernel operator passphrase set --id <op_id>` | (§12.4) Only when the operator has no passphrase. Reads the new passphrase twice, shows a new recovery code once on the terminal, writes both hashes and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id> [--new-recovery-code]` | Reads the current passphrase (subject to backoff), then the new one twice. Keeps the recovery code unless `--new-recovery-code`. Deletes the operator's unconsumed grants, which were approved with the old passphrase. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
@@ -853,11 +860,9 @@ Status: draft for phase 3 (ADR 261209-140000, accepted ee08764; human decisions 
 
 In a `kernel`-authority Swarm the kernel decides and records; the plugin, as the authenticated Driver, performs the native effects (delivering prompts, creating and archiving sessions) only on kernel decisions. Where the two diverge, the kernel record wins and the divergence stays visible.
 
-### 14.1 Version 0.3
+### 14.1 Versions and error data
 
-- Version 0.3 was 0.2 plus §12.4, §12.5 and this section. Neither it nor a lower version is offered any more (§15.1), so no rule for a lower session is left. Every rule here is a rule of 0.4, as §15 changes it.
-- The driver capabilities `lifecycle` (§5) and `idempotent_lifecycle` (§14.7) are accepted.
-- The capability `availability` (§14.15) is accepted from the roles `driver` and `operator`. It is the only capability an operator can declare. On a connection for which the kernel did not echo it, the two methods of §14.15 get `forbidden` (no `data`) and no result carries a field that §14.15 adds: its shape is that of a kernel without this section. Values can still differ, because the state is the same for everyone: `expires_at_ms` of a held message is later, and `delivery.available` is not sent for messages that wait for an unavailable member.
+- Versions and capabilities are in §5.
 - **Error data.** `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of §14 and §15 MUST carry a reason of §14.13 or §15.11, except where a rule says that there is no `data`. Schema: `error.json`.
 
 ### 14.2 Swarm authority record, lookup and Driver attachment
@@ -1217,7 +1222,7 @@ For the verifier to derive (areas under `vectors/`; this list is the obligation,
 
 ### 14.15 Member availability
 
-Decision: ADR 261214-014600 (accepted 2026-12-14). `kernel` Swarms only. Every message here needs the capability `availability` (§14.1).
+`kernel` Swarms only. Every message here needs the capability `availability` (§5). On a connection for which the kernel did not echo it, the two methods of this section get `forbidden` (no `data`) and no result carries a field that this section adds: its shape is that of a kernel without this section. Values can still differ, because the state is the same for everyone: `expires_at_ms` of a held message is later, and `delivery.available` is not sent for messages that wait for an unavailable member.
 
 A session can be idle and still unable to work, for example while its account is at a usage limit. Every message handed to it then starts a turn that fails. The Driver therefore reports that a member cannot work, and the kernel keeps its messages. Availability is separate from occupancy (§7.1), from member state (§14.3) and from the state of a delivery (§8).
 
@@ -1318,12 +1323,7 @@ Unless this section says otherwise, the rules of §14 apply unchanged to `kernel
 
 ### 15.1 Version 0.4 and negotiation
 
-- A 0.4 kernel offers exactly `["0.4"]`, in its discovery file (`versions`) and in `hello`. It implements no rule of 0.1–0.3 that this section changes, and keeps no second set of semantics (ADR 261221-232657 Q4 A). Where a section before this one names a session of an earlier version, that is history.
-- A client whose `hello.versions` does not contain `"0.4"` gets `unsupported_version` with `data.supported: ["0.4"]`, then the connection closes (§5). The `message` reads `protocol 0.4 required`. That error comes before `auth`, so a 0.3 client sends no credential.
-- A client that reads `versions` from the discovery file and finds no version it speaks MUST report "kernel unavailable: protocol version" without connecting.
-- `swarm-kernel version` prints `protocol_versions: ["0.4"]`.
-- **Ledger.** Opening a ledger written by a 0.3 binary is defined in §15.13.
-- **Capabilities.** `hello.capabilities` gains `ext.paseo` (§15.12), which `operator`, `driver` and `observer` may declare. The kernel echoes it when it implements the extension. Every `paseo.*` method, the `observer` role and every extension field need the echo; without it they get `forbidden` (methods) or `invalid_params` (fields). Unknown capability names are still ignored.
+The versions that a kernel offers and the capabilities are in §5, `swarm-kernel version` in §12.3 and the ledgers of earlier versions in §15.13.
 
 ### 15.2 Principals and roles
 
@@ -1331,7 +1331,7 @@ Unless this section says otherwise, the rules of §14 apply unchanged to `kernel
 |---|---|---|
 | `operator` | `op_…` | `principal create --kind operator` (§12.3) |
 | `driver` | `drv_…` | `principal create --kind driver --operator …` (§12.3) |
-| `observer` | `obs_…` | As in §13.2; only with `ext.paseo` |
+| `observer` | `obs_…` | `principal create --kind observer --operator …`. Only a connection with the `ext.paseo` echo can have this role (`EXT-PASEO.md`) |
 | `session` | `cred_…` | `session.credential.issue` (§15.3) |
 
 `hello.role` MUST name the kind of the principal that the token belongs to. A token of another kind gets `unauthenticated`, as an unknown token does, and the error does not say which check failed.
