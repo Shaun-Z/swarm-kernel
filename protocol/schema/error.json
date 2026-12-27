@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:error",
   "title": "Swarm Kernel Protocol 0.4 — error object (SPEC §6)",
-  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it. `forbidden`, `conflict` and `invalid_params` may carry a reason (SPEC §15.11).",
+  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it. `forbidden`, `conflict` and `invalid_params` may carry a reason (SPEC §14.13).",
   "type": "object",
   "properties": {
     "code": {

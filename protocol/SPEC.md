@@ -967,7 +967,7 @@ Each Swarm has one persisted authority record. `swarm.status` shows it (§14.11)
 | `worker_generation` | The highest `worker_generation` accepted by `driver.attach` for this Swarm |
 | `placement_revision`, `placement` | Where the Project is, as an opaque reference (§15.8), and how often that changed |
 
-**Authority `native`.** `swarm.create` makes only Swarms with the authority `kernel` (§15.5), and nothing in the core changes that. A `native` Swarm belongs to the extension (`EXT-PASEO.md` §14.2). The methods of a driver and of a session get `conflict` / `not_kernel_authority` there, and so do `member.*`, `policy.commit`, `policy.get` and `intent.resolve`. The operator can still read its messages and settle what waits, with `message.get`, `message.list` and `delivery.resolve`. Entries of `driver.reconcile` and `driver.occupancy` for it are ignored.
+**Authority `native`.** `swarm.create` makes only Swarms with the authority `kernel` (§15.5), and nothing in the core changes that. A `native` Swarm belongs to the extension (`EXT-PASEO.md` §14.2). The methods of a driver and of a session get `conflict` / `not_kernel_authority` there, and so do `member.*`, `policy.commit`, `policy.get`, `intent.list`, `intent.resolve`, `lineage.get`, `swarm.status`, `session.open` and `session.end`. The operator can still read its messages and settle what waits, with `message.get`, `message.list` and `delivery.resolve`. Entries of `driver.reconcile` and `driver.occupancy` for it are ignored.
 
 **`swarm.list`** (operator, driver, observer; read-only, never creates). Params: `team_id?`, `cursor?`, `limit?` (default 50, at most 200). For an operator it lists the Swarms in the caller's scopes, oldest first: `{swarm_id, project_id, team_id, origin, registered_at_ms, authority, policy_revision, lineage_revision}`. A client that lost its own records finds its Swarms again with it. The kernel never says which Swarm belongs to which client: neither a single result nor a matching `team_id` is proof, so the human chooses.
 
@@ -1001,7 +1001,7 @@ For a `kernel`-authority Swarm:
 
 **`session.bind`** also follows these rules:
 
-- `intent_id` is required: the bind must complete a `dispatching` `create` or `reset` intent leased to the attached connection at the current `driver_epoch` for that member and generation (§14.2, §14.7). Otherwise `conflict` / `intent_required` or `intent_stale`. A plain bind, a hook or a label never registers an epoch.
+- `intent_id` is required: the bind must complete a `dispatching` `create` or `reset` intent leased to the caller's current attachment, for that member and generation (§14.7, §15.4). Otherwise `conflict` / `intent_required` or `intent_stale`. A plain bind, a hook or a label never registers an epoch.
 - The member must be a policy member or a non-terminated lineage member of the generation the intent names; otherwise `not_found`. For a policy member that the policy adopted (§14.8), an intent of its live generation from before the adoption is valid as well.
 - The first bind of an `admitted` member makes it `active` and raises `lineage_revision`, in the same transaction as the new epoch and the intent's `done`. The same holds for an adopted member whose generation is still `admitted`, whichever `create` completes, and for `session.open` (§15.4).
 - Binds and terminations are serialized by the store's single writer; each transaction re-reads the member state. A bind after a termination gets `not_found`; a termination after a bind revokes the new epoch.
@@ -1162,7 +1162,7 @@ The record lives where the Driver runs. A Driver that has lost its records so gi
 
 **`driver.reconcile`** also takes `intents`: evidence `{intent_id, lease_epoch, evidence}` per intent lease, with the durability requirements of §7.1:
 
-| Evidence | From `dispatching`, leased at the current `driver_epoch` | From `uncertain`, when the Driver declared `lifecycle` |
+| Evidence | From `dispatching`, leased to the current attachment | From `uncertain`, when the Driver declared `lifecycle` |
 |----------|----------------------------------------------------------|--------------------------------------------------------|
 | `done` for an `archive` or `cleanup` | `done` | `done` |
 | `done` for any other kind (the bind is missing) | Ignored, audited | Ignored, audited |
@@ -1170,7 +1170,7 @@ The record lives where the Driver runs. A Driver that has lost its records so gi
 | `not_attempted` | `pending`, `outcome_unknown` unchanged | Stays `uncertain` |
 | `unknown` | The lapse rule of `driver.intent_report` | No change |
 
-An entry counts only from the attached connection and with the intent's current `lease_epoch`. Entries for any other state, `pending` with `outcome_unknown` included, are ignored. Of several entries for one intent, the first with its current `lease_epoch` decides, also when it changes nothing. A lost connection has already lapsed its leases when the Driver is attached again (§14.2), so for `uncertain` the `driver_epoch` of the lease does not matter. An intent that may have run is pinned to one driver principal and kind, and only an attachment of that principal which declares the kind can settle it (§15.8). It needs the `lifecycle` capability, because only such a Driver can lease intents.
+An entry counts only from the attached connection and with the intent's current `lease_epoch`. Entries for any other state, `pending` with `outcome_unknown` included, are ignored. Of several entries for one intent, the first with its current `lease_epoch` decides, also when it changes nothing. A lost connection has already lapsed its leases when the Driver is attached again (§14.2), so for `uncertain` the `attach_epoch` of the lease does not matter. An intent that may have run is pinned to one driver principal and kind, and only an attachment of that principal which declares the kind can settle it (§15.8). It needs the `lifecycle` capability, because only such a Driver can lease intents.
 
 **`intent.resolve`** (operator; gated; bound facts in §12.4). Params: `intent_id`, `action` (`abandon` → `failed`; `retry` → `pending` with `outcome_unknown` kept and `expires_at_ms` renewed to now plus the lifetime of the kind, except that the `create` of a lineage member keeps its admission deadline), `accept_duplicate?`, `operation_id`. `retry` is only for `uncertain` intents and `abandon` for every open one (§15.8), else `conflict` / `intent_closed`. `retry` of an intent whose last lease did not declare `idempotent_lifecycle` requires `accept_duplicate: true`, else `conflict` / `accept_duplicate_required`. Audited.
 
@@ -1193,7 +1193,7 @@ An entry counts only from the attached connection and with the intent's current 
 
 **`member.reset`** (operator; not gated: token-only and audited). Params: `swarm_id`, `member_id`, `expected_session`, `replay_key`, `operation_id`. Issues one `reset` intent pinned to the member's **approved launch**: the `launch_digest` and `prompt_digest` of the last `create` or `reset` intent that completed for that member (and generation), persisted with the member when its bind completed. The kernel keeps only the launch of the latest such bind, so the answer does not depend on intents that retention removes. The request cannot supply digests, so a token-only reset cannot introduce a new launch; a member with no approved launch gets `conflict` / `launch_unknown`. It gets a launch with a `reset` entry of a gated `policy.commit` plan, which is also the way to new or changed digests; when that `reset` has completed, `member.reset` works again. The member must be a policy member or an `active` lineage member whose current session is `expected_session` (`conflict` / `revision_mismatch` otherwise). Result: `{"intent_id"}`. `queued` deliveries wait for the new epoch.
 
-**Placement.** `placement` and `placement_revision` of the authority record (§15.8) are set by `swarm.create` (§15.5). Beside them the ledger keeps **who set them**, and an intent gets that together with the placement. It is not on the wire; `principal rotate --leaked` needs it (§12.2).
+**Placement.** `placement` and `placement_revision` of the authority record (§15.8) are set by `swarm.create` (§15.5). Only `swarm.create` sets them, so an operator did.
 
 ### 14.9 Switch (online)
 
@@ -1254,7 +1254,7 @@ A client never substitutes the queue of a harness for it.
 
   A decision cannot rest on an outdated policy: it uses the current revisions in the same transaction.
 
-- **Driver trust (residual).** The kernel trusts the authenticated Driver's attestation of `from`, `parent` and `actor` sessions, its occupancy reports, its availability reports (§14.15) and its outcome reports (R1/A4, ATK-029 to ATK-031). `handed_off` means that the harness accepted the prompt, and never that a message was read. Every other value that a driver reports is a record only, whichever driver it is.
+- **Driver trust (residual).** The kernel trusts the authenticated Driver's attestation of `from`, `parent` and `actor` sessions, its occupancy reports, its availability reports (§14.15) and its outcome reports (R1/A4, ATK-029 to ATK-031). `handed_off` means that the harness accepted the prompt, and never that a message was read. Every other value that a driver reports about its harness, for example a count, a cap or a time, is a record only, whichever driver it is.
 - **What a harness does by itself (residual).** Tools with which agents of a harness message, start or stop each other without the kernel stay outside it. Finding such actions is the driver's concern, and the kernel never counts them as evidence.
 
 ### 14.13 Error reasons
@@ -1592,7 +1592,7 @@ A credential's effective grants at a request are the intersection of the member'
 
 ### 15.9 Consumed, inbox and acknowledgement
 
-- **Who produces `consumed`.** Only `message.ack` by a session principal of the recipient member. No driver report, reconcile evidence or operator action produces it. A driver's `handed_off` means "the harness accepted the prompt", not "the model read it". No driver can declare a capability `consumed`.
+- **Who produces `consumed`.** Only `message.ack` by a session principal of the recipient member. No driver report, reconcile evidence or operator action produces it. A driver's `handed_off` means "the harness accepted the prompt", not "the model read it". The kernel does not accept a capability `consumed` (§5).
 - **Transitions to `consumed`:** from `queued` (the agent pulled before a wake), `dispatching` (the lease closes; a later `driver.report` follows the terminal rule below), `handed_off` and `uncertain` (the acknowledgement is the evidence that settles it). Not from `expired` or `failed`. A held delivery (§14.15) is released by it.
 - **Terminal rule.** The acknowledgement closed the lease, so a late `driver.report` for a `consumed` delivery is not held to an open one. In this order: a driver that the delivery was not leased to gets `not_found`; a `lease_epoch` other than the last issued one gets `stale_lease`; `handed_off` returns `consumed` and changes nothing; anything else gets `conflict` and an audit event, as §7.1 does for other terminal states. A `driver.reconcile` entry for it is ignored, like every entry for a closed lease (§7.1), and the rest of the call proceeds. `delivery.resolve` on `consumed` gets `conflict`.
 - `consumed` counts as terminal everywhere: queue limits, FIFO (the pair's next message becomes the head), retention and `swarm.status` counts.
