@@ -162,23 +162,43 @@ Additional rules:
 | `corrupt_store` | Integrity failure detected; the operation is refused |
 | `internal` | Unexpected kernel failure; no details are leaked |
 
-## 7. Methods (0.1)
+## 7. Methods
 
-Each method lists the principals allowed to call it. Full schemas are in `schema/`: `<method>.params` and `<method>.result` in the family file named in §7.1, which also gives each method's rules.
+The table names the principals that may call each method, and where its rules are. The schemas are in `schema/`: `<method>.params` and `<method>.result` in the family file. `EXT-PASEO.md` adds the methods of the extension; all of them begin with `paseo.`.
 
-| Method | Caller | Purpose |
-|--------|--------|---------|
-| `policy.commit` | operator | Commit a reviewed policy snapshot. Params: `swarm_id`, `expected_revision`, `digest`, `policy`, `operation_id`. Result: `revision`, or a `conflict` error |
-| `policy.get` | operator | Read the current snapshot and its revision |
-| `paseo.swarm.register` | operator | Create or look up `project_id` and `swarm_id`, and record the Project location (node plus opaque locator). A method of the extension: no 0.1 session has it (§15.12) |
-| `session.bind` | driver | Register a member session: `swarm_id`, `member_id`, the driver binding, and the resulting `session_id` and `epoch`. Revokes the previous epoch |
-| `message.send` | driver (attesting a session), session (reserved) | Admit a message. Params: `swarm_id`, `from`, `to`, `thread_id`, `thread_title?`, `reply_to?`, `summary`, `tag?`, `body`, `idempotency_key`. Result: `message_id`, `state: "admitted"` |
-| `message.get` / `message.list` | operator, session (via attesting driver) | Read the messages visible to the caller (ADR 034151 §7); paginated by cursor |
-| `driver.lease` | driver | Claim deliverable work. Result: a list of `{delivery_id, lease_epoch, message, recipient}`, where `recipient` is `{member_id, session, binding}` |
-| `driver.report` | driver | Report `{delivery_id, lease_epoch, outcome}`, where `outcome` is `handed_off`, `refused{retryable}` or `uncertain`; a report for an old epoch gets `stale_lease` |
-| `driver.reconcile` | driver | After reconnecting, report per-delivery evidence plus session epochs and occupancy |
-| `driver.occupancy` | driver | Report per-session occupancy: `running`, `awaiting_permission`, `initializing` or `idle` |
-| `delivery.resolve` | operator | Move an `uncertain` delivery to `failed` (abandon) or `queued` (requeue), or end a `queued` one as `expired` (cancel), as §8 requires |
+| Method | Caller | Purpose | Schema family | Rules |
+|--------|--------|---------|---------------|-------|
+| `hello`, `auth` | everyone, before authentication | Handshake and authentication | `handshake.json` | §5 |
+| `swarm.create` | operator | Create a Swarm with its policy and, if wanted, its first intents | `policy.json` | §15.5 |
+| `swarm.list` | operator, driver, observer | The Swarms in the caller's scopes | `authority.json` | §14.2 |
+| `swarm.status` | operator, driver | Members, pools, drivers and what is open | `authority.json` | §14.11 |
+| `policy.commit` | operator | Commit a reviewed policy, with an Apply plan if wanted | `policy.json` | §7.1, §14.8, §15.6 |
+| `policy.get` | operator | The current policy and its revision; `not_found` if none has been committed | `policy.json` | §7.1 |
+| `operation.lookup` | operator, driver | Whether an earlier call was committed, and its result | `authority.json` | §14.2 |
+| `driver.attach`, `driver.detach` | driver | Begin and end the attachment to a Swarm | `authority.json`, `driver.json` | §14.2, §15.4 |
+| `driver.lease` | driver | Claim messages to hand off. Result: a list of `{delivery_id, lease_epoch, message, recipient}`, where `recipient` is `{member_id, session, binding}` | `driver.json` | §7.1 |
+| `driver.report` | driver | Report `{delivery_id, lease_epoch, outcome}`, where `outcome` is `handed_off`, `refused{retryable}` or `uncertain` | `driver.json` | §7.1 |
+| `driver.reconcile` | driver | After reconnecting: the evidence per delivery, and the epochs and occupancy of the sessions | `driver.json` | §7.1 |
+| `driver.occupancy` | driver | Report per session `running`, `awaiting_permission`, `initializing` or `idle`. It updates the current sessions; entries for stale or unknown sessions are ignored. The result is `{}` | `driver.json` | §7.1, `driver.lease` |
+| `driver.availability` | driver | Report that a member cannot take messages for a while | `availability.json` | §14.15 |
+| `driver.intents`, `driver.intent_report` | driver | Claim lifecycle work, and report what came of it | `lifecycle.json` | §14.7 |
+| `session.bind` | driver (attached, owner of the kind) | Give a member a new session: `session_id` and `epoch`. It replaces the previous one | `session.json` | §7.1, §15.4 |
+| `session.open` | operator | Give a member a pull-only session, without a driver | `session.json` | §15.4 |
+| `session.end` | driver; operator for its pull-only sessions | End a session | `session.json` | §15.4 |
+| `session.credential.issue`, `session.credential.revoke` | driver, operator | Give out and end the credential with which a session speaks for itself | `credential.json` | §15.3 |
+| `session.info` | session | What the session is and may do | `credential.json` | §15.3 |
+| `message.send` | driver (attesting the session in `from`), session | Admit a message. Result: `message_id`, `state: "admitted"` | `message.json` | §7.1 |
+| `message.get`, `message.list` | operator, driver (attesting the session in `viewer`), session | Read the messages visible to the caller, `message.list` in pages | `message.json` | §7.1 |
+| `message.inbox`, `message.ack` | session | Read the messages to the own member, and say which were received | `message.json` | §15.9 |
+| `delivery.resolve` | operator | Move an `uncertain` delivery to `failed` (abandon) or `queued` (requeue), or end a `queued` one as `expired` (cancel) | `delivery.json` | §7.1, §8 |
+| `member.spawn` | driver (attesting the session in `parent`) | Add a generated member, or propose it | `lifecycle.json` | §14.6 |
+| `member.approve`, `member.reject` | operator | Decide a proposal | `lifecycle.json` | §14.6 |
+| `member.terminate` | driver (scope `one`), operator (scopes `remove`, `stop_all`) | End members with everything below them | `lifecycle.json` | §14.6 |
+| `member.reset` | operator | Give a member a new native session with its approved launch | `lifecycle.json` | §14.8 |
+| `member.release` | operator | Call a member available again | `availability.json` | §14.15 |
+| `lineage.get`, `member.proposals`, `intent.list` | operator, driver | Read the generated members, the proposals and the intents | `lifecycle.json` | §14.6, §14.7 |
+| `intent.resolve` | operator | Settle an intent whose outcome is uncertain | `lifecycle.json` | §14.7 |
+| `capability.check` | driver (attesting the session in `actor`), session | Ask whether a member's grants allow something | `authority.json` | §14.11 |
 
 ### 7.1 Per-method rules
 
@@ -186,27 +206,12 @@ These rules apply to every method:
 
 - A request from a principal not listed for the method gets `forbidden`.
 - An operator or driver acts only on swarms in its scopes; other swarms get `not_found`. Scopes belong to the principal and are persisted with it; the kernel evaluates them per request. The `auth` result does not name them: an operator may have any number of Swarms, and one frame has a limit. A client reads them with `swarm.list` (§14.2).
-- `paseo.swarm.register` is exempt from the scope check. A natural-key hit on a swarm outside the caller's scopes gets `not_found`. A newly created swarm is added to the registering operator's scopes in the same transaction, and the change applies to the caller's current connection.
-- A driver may name a session in `from` or `viewer` only if that session was bound through the same driver principal. Any other session gets `not_found`, as if unknown (ADR 034151 §7: a driver credential never replaces the viewer's identity).
-- Methods that take `operation_id` are idempotent per (principal, method, `operation_id`). A retry with identical params returns the original result. The same `operation_id` with different params gets `conflict` / `operation_conflict`, for every such method (Lead #327); a session below 0.3 gets `conflict` without a reason.
+- `swarm.create` names no existing Swarm, so no scope is checked. A new Swarm is added to the scopes of its operator in the same transaction, and the change applies to the caller's current connection.
+- A driver may name a session in `from` or `viewer` only if that session was bound through the same driver principal. Any other session gets `not_found`, as if unknown: a driver credential never replaces the identity of the viewer.
+- Methods that take `operation_id` are idempotent per (principal, method, `operation_id`). A retry with identical params returns the original result. The same `operation_id` with different params gets `conflict` / `operation_conflict`, for every such method.
 - A session reference (`from`, `viewer`, `session`) must name a session bound in that swarm. An unknown session gets `not_found`. A known session whose epoch is not current gets `conflict`.
 - Results are sent only after the change they report is durably committed.
-- A response never exceeds the negotiated `max_frame`. `message.list` and `driver.lease` return fewer items than asked when the encoded result would not fit, but at least one, and `message.list` then carries `next_cursor`. So that every admitted message can be returned, `message.send` rejects with `invalid_params` a message whose encoding as the single item of a `driver.lease` result would exceed `max_frame`. A stored message can then fail to fit only if `max_frame` was lowered by configuration after its admission: `message.get` answers `internal` for it, `message.list` and `driver.lease` skip it (the delivery stays `queued` and expires at its deadline), and the connection stays open. A skipped item does not count against `max` or `limit`. The FIFO rule is unchanged: while the skipped delivery is `queued`, later messages of the same (sender, recipient) pair stay behind it until it expires or an operator cancels it; other pairs and recipients are unaffected. The same rule covers the policy (Lead ruling #1441): `policy.commit` rejects with `invalid_params` a policy whose `policy.get` result, encoded as it would be served, plus 512 bytes reserved for the response envelope, would exceed `max_frame` (the reserve `message.list` and `driver.lease` use). A stored policy can then fail to fit only after `max_frame` was lowered by configuration: `policy.get` and `paseo.swarm.handback.get` with `part: policy` answer `internal` with an operational note, the connection stays open, and every other read, including the other hand-back parts, is unaffected. `swarm.list`, `member.proposals`, `intent.list` and `paseo.shadow.windows` follow the same rule as `message.list`: fewer items when the encoded result would not fit, but at least one, and then `next_cursor`. Any other response that would exceed `max_frame` is answered `internal` with an operational note, and the connection stays open. For a method that changes state, `internal` does not mean that nothing was committed: a retry with the same `operation_id` never applies the change twice and returns the stored result once it fits. Until then `operation.lookup` also answers `internal`, never `absent`.
-
-| Method | Schema family | Rules |
-|--------|---------------|-------|
-| `hello`, `auth` | `handshake.json` | §5 |
-| `paseo.swarm.register` (§15.12) | `ext-paseo.json` | The natural key is (this node, `locator`, `team_id`): the same key returns the existing IDs with `created: false`. `locator` is opaque and never interpreted by the core |
-| `policy.commit` | `policy.json` | See the policy rules after this table |
-| `policy.get` | `policy.json` | Returns the current snapshot; `not_found` if none has been committed |
-| `session.bind` | `session.json` | See the session rules after this table |
-| `message.send` | `message.json` | See the message rules after this table |
-| `message.get`, `message.list` | `message.json` | See the read rules after this table |
-| `driver.lease` | `driver.json` | See the lease rules after this table |
-| `driver.report` | `driver.json` | See the report rules after this table |
-| `driver.reconcile` | `driver.json` | See the reconcile rules after this table |
-| `driver.occupancy` | `driver.json` | Updates the occupancy of current-epoch sessions. Entries for stale or unknown sessions are ignored. The result is `{}` |
-| `delivery.resolve` | `delivery.json` | See the resolve rules after this table |
+- A response never exceeds the negotiated `max_frame`. `message.list` and `driver.lease` return fewer items than asked when the encoded result would not fit, but at least one, and `message.list` then carries `next_cursor`. So that every admitted message can be returned, `message.send` rejects with `invalid_params` a message whose encoding as the single item of a `driver.lease` result would exceed `max_frame`. A stored message can then fail to fit only if `max_frame` was lowered by configuration after its admission: `message.get` answers `internal` for it, `message.list` and `driver.lease` skip it (the delivery stays `queued` and expires at its deadline), and the connection stays open. A skipped item does not count against `max` or `limit`. The FIFO rule is unchanged: while the skipped delivery is `queued`, later messages of the same (sender, recipient) pair stay behind it until it expires or an operator cancels it; other pairs and recipients are unaffected. The same rule covers the policy: `policy.commit` rejects with `invalid_params` a policy whose `policy.get` result, encoded as it would be served, plus 512 bytes reserved for the response envelope, would exceed `max_frame` (the reserve `message.list` and `driver.lease` use). A stored policy can then fail to fit only after `max_frame` was lowered by configuration: `policy.get` answers `internal` with an operational note, the connection stays open, and every other read is unaffected. `swarm.list`, `member.proposals` and `intent.list` follow the same rule as `message.list`: fewer items when the encoded result would not fit, but at least one, and then `next_cursor`. Any other response that would exceed `max_frame` is answered `internal` with an operational note, and the connection stays open. For a method that changes state, `internal` does not mean that nothing was committed: a retry with the same `operation_id` never applies the change twice and returns the stored result once it fits. Until then `operation.lookup` also answers `internal`, never `absent`.
 
 **`policy.commit`**
 
@@ -216,11 +221,11 @@ These rules apply to every method:
   - a member references an unknown role;
   - `orchestrator_member_id` is not a member;
   - a `parent_member_id` is unknown, or the parent links form a cycle.
-- `parent_member_id` is present only for generated members that have a recorded parent; the kernel narrows such a member's grants along its ancestor chain (ADR 034149). A member without `parent_member_id`, including a generated member whose parent was never recorded (for example one approved through the retired proposal flow), is bounded only by its own Role grants, which the human reviewed at Apply.
-- A `team.message` scope entry that names no current member is kept, not rejected. It matches nothing until a member with that ID exists, because scopes may name members that are spawned later. The plugin does not check scopes against members either (`shared/swarm-grants.ts:21`).
-- `grants` absent and `grants: []` are different (ADR 034149 §3 rule 1).
+- `parent_member_id` is present only for generated members that have a recorded parent; the kernel narrows such a member's grants along its ancestor chain. A member without `parent_member_id`, including a generated member whose parent was never recorded, is bounded only by its own Role grants, which the human reviewed at Apply.
+- A `team.message` scope entry that names no current member is kept, not rejected. It matches nothing until a member with that ID exists, because scopes may name members that are spawned later.
+- `grants` absent and `grants: []` are different: the first means the default rules (§15.6), the second no grant at all.
 - `digest` is recorded as provenance and is not recomputed.
-- `policy_digest` = `"sha256:"` + hex(SHA-256(JCS(policy))), where JCS is RFC 8785. Both runtimes can compute it, so shadow mode can compare.
+- `policy_digest` = `"sha256:"` + hex(SHA-256(JCS(policy))), where JCS is RFC 8785. A client can compute it too.
 - The result `revision` is the previous revision + 1.
 
 **`session.bind`**
@@ -235,25 +240,25 @@ The kernel checks the request in this order and admits it in one transaction:
 
 1. The `from` session is current; its member is the sender.
 2. `to` is a member of the current policy (`not_found`) and is not the sender (`invalid_params`).
-3. The sender may message `to` under the current policy (ADR 034149 §3): otherwise `forbidden`.
+3. The sender may message `to` under the current policy: otherwise `forbidden`.
 4. `reply_to`, if present, names a message that already exists and is visible to the sender (§7 read rules): otherwise `not_found`, whatever the reason.
 5. Idempotency: the key is (swarm, sender member, `idempotency_key`) within the window in §8.
    - A retry with the same request fingerprint returns the original result with `duplicate: true`, even if the `from` epoch has since changed.
    - A different fingerprint gets `conflict`.
    - The fingerprint is SHA-256 over the canonical form of `to`, `thread_id`, `thread_title`, `reply_to`, `summary`, `tag` and `body`. It is internal and never on the wire.
-6. Queue limits: otherwise `busy` with `retry_after_ms`. Limits count non-terminal deliveries (`queued`, `dispatching`, `uncertain`). Defaults, configurable per kernel: 256 per sender member, 256 per recipient member, 4,096 per swarm, 16,384 per kernel; `retry_after_ms` 1,000. The per-swarm limit may be lowered but not raised above 4,096: a configuration above it is refused at start, because the hand-back delivery cap (§14.10) rests on it.
+6. Queue limits: otherwise `busy` with `retry_after_ms`. Limits count non-terminal deliveries (`queued`, `dispatching`, `uncertain`). Defaults, configurable per kernel: 256 per sender member, 256 per recipient member, 4,096 per swarm, 16,384 per kernel; `retry_after_ms` 1,000. The per-swarm limit may be lowered but not raised above 4,096: a configuration above it is refused at start, because other limits rest on it (`EXT-PASEO.md` §14.10).
 
 Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit time + the policy's `expiry_minutes`, and creates the delivery in `queued`, all in one transaction. The answer's `state: "admitted"` says that the message was accepted and committed. It is not a delivery state (§8), and no delivery ever has it.
 
 **`message.get`, `message.list`**
 
-- An operator reads every message of its swarms and MUST NOT send `viewer` (`invalid_params`). A driver MUST send `viewer` (ADR 034151 §7).
+- An operator reads every message of its swarms and MUST NOT send `viewer` (`invalid_params`). A driver MUST send `viewer`.
 - A viewer sees exactly the messages its member sent or received. A `reply_to` ID inside a visible message is shown even if the referenced message is not visible.
 - `message.get` of any other message gets `not_found`.
 - `message.list` returns visible messages in ascending (`origin_node`, `origin_seq`) order, optionally filtered by `thread_id`.
   - `limit` defaults to 50; the maximum is 200.
   - `next_cursor` is present only when more messages exist.
-  - A cursor is opaque and valid only for the same params and the same principal. Every paged read follows this rule at every version (0.1–0.3): `message.list`, `swarm.list`, `intent.list`, `member.proposals`, `paseo.shadow.windows`, `paseo.shadow.stages`, `paseo.swarm.handback.get`, `paseo.swarm.mode.manifest` and the `swarm.status` member cursor. A cursor issued for other params or to another principal, including one with the same scopes, gets `invalid_params`, the existing invalid-cursor error. (Correction, Lead ruling #1693 D1: earlier text bound cursors to params only. A client that holds a cursor across a kernel upgrade gets `invalid_params` once and restarts the listing from the first page.) The binding is an unkeyed hash over a per-method label, the principal and the params, not a MAC, and it does not cover the position, so a client can construct a cursor with any position for its own principal and params (Lead ruling #1877). The kernel treats the position as untrusted input: a malformed one gets `invalid_params`, and scope, visibility and the per-page limits are applied to every row, so a constructed position only moves that caller's own page start or ends its listing early. Clients still treat cursors as opaque.
+  - A cursor is opaque and valid only for the same params and the same principal. Every paged read follows this rule: `message.list`, `message.inbox`, `swarm.list`, `intent.list`, `member.proposals` and the `swarm.status` member cursor. A cursor issued for other params or to another principal, including one with the same scopes, gets `invalid_params`, the existing invalid-cursor error. A client whose cursor gets it restarts the listing from the first page. The binding is an unkeyed hash over a per-method label, the principal and the params, not a MAC, and it does not cover the position, so a client can construct a cursor with any position for its own principal and params. The kernel treats the position as untrusted input: a malformed one gets `invalid_params`, and scope, visibility and the per-page limits are applied to every row, so a constructed position only moves that caller's own page start or ends its listing early. Clients still treat cursors as opaque.
 
 **`driver.lease`**
 
@@ -262,15 +267,15 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit
   - the head of their (sender member, recipient member) FIFO;
   - addressed to a recipient member with a current session bound through this driver;
   - within the cap of the recipient's pool, given the reported occupancy.
-- Concurrency follows `server/provider-queue.ts` so shadow comparisons line up. A pool absent from `concurrency.pools`, and a member without a pool, is uncapped (§15.6). A pool's occupied count is the number of its current sessions that are reported `running`, `awaiting_permission` or `initializing`, or that hold a `dispatching` delivery. A delivery to a recipient whose current session the driver last reported `running` or `awaiting_permission` needs no extra slot, because the harness queues it into that run (the plugin's `running` test, `server/team-messenger.ts` `sessionActivity`). Any other recipient needs its pool's occupied count to be below the cap, and counts itself in that count if it is occupied. That includes a recipient that is `initializing`, or occupied only by a `dispatching` hold or by the `running` a `handed_off` report sets (the plugin's `reserved` flag), as well as an `idle` one. (Ruling P2-8: before this, any occupied recipient bypassed the cap, which diverged from the native queue.)
+- Concurrency. A pool absent from `concurrency.pools`, and a member without a pool, is uncapped (§15.6). A pool's occupied count is the number of its current sessions that are reported `running`, `awaiting_permission` or `initializing`, or that hold a `dispatching` delivery. A delivery to a recipient whose current session the driver last reported `running` or `awaiting_permission` needs no extra slot, because the harness queues it into that run. Any other recipient needs its pool's occupied count to be below the cap, and counts itself in that count if it is occupied. That includes a recipient that is `initializing`, or occupied only by a `dispatching` hold or by the `running` a `handed_off` report sets, as well as an `idle` one: being occupied alone does not let a recipient past the cap.
   - A session that holds a `dispatching` delivery is occupied whatever occupancy the driver reports for it: an `idle` report does not free the slot while the outcome of the handoff is open.
-  - A `handed_off` report sets the recipient session's occupancy to `running` until the driver's next occupancy report for that session, so the slot stays taken between the handoff and the first report of the run (the plugin's `reserved` flag). After reporting `handed_off`, a driver MUST NOT report that session `idle` from an observation made before the handoff.
+  - A `handed_off` report sets the recipient session's occupancy to `running` until the driver's next occupancy report for that session, so the slot stays taken between the handoff and the first report of the run. After reporting `handed_off`, a driver MUST NOT report that session `idle` from an observation made before the handoff.
   - Any other exit from `dispatching` (refusal, lapse, reconcile) releases the delivery's hold; the reported occupancy applies again.
 - Fairness: within one recipient, heads of different sender FIFOs are leased round-robin across senders, so one sender cannot starve the others. Precisely: among the eligible sender heads for one recipient, the kernel picks the sender it leased to that recipient least recently (a sender never leased to counts as least recent), breaking ties by the head that is earliest in local admission order. The service order is kept per (recipient member) and survives restarts.
 - Local admission order is the order in which this kernel committed admissions: a total order across swarms that equals `origin_seq` order within one (swarm, origin node). The store persists it.
-- Selection order: the kernel selects one delivery at a time until `max` is reached or nothing is eligible. Each recipient's candidate is its round-robin choice; among the candidates of all recipients, the earliest in local admission order is selected (the plugin drains its outbox oldest first). A recipient whose candidate is blocked by the concurrency cap is skipped and does not block others. Eligibility, occupancy and the round-robin order are re-evaluated after each selection. The result lists deliveries in selection order.
-- Sender bounds in 0.1 are the per-sender queue limit (§7.1 `message.send` rule 6) plus this fairness rule. There is no admission rate limit, matching the plugin today; ledger growth is bounded by retention (P1-7). The kernel holds no proposal or spawn-intent rows in 0.1. Any later intent table MUST define its own caps in the same SPEC change that introduces it.
-- At lease time the kernel re-checks that the sender may still message the recipient under the current policy. The check is at member level: sender and recipient are members of the current policy, the sender's grants allow the recipient, and a generated sender's ancestor chain is still active (ADR 034149 §3). It does not require the admitting session epoch to be current, or the sender to have a current session: identity and FIFO are scoped to members so that a session reset does not drop admitted messages (ADR 034151 §2). While the sender's current session, or one above it, is only suspended (§15.4), its messages wait `queued`: they are neither leased nor settled by this check. The plugin today expires queued messages when either member was rebound to a different agent; this is an intended difference, to be listed as expected in shadow comparisons. A denial applies authorization loss (§8): `expired`, or `uncertain` when `outcome_unknown` is set.
+- Selection order: the kernel selects one delivery at a time until `max` is reached or nothing is eligible. Each recipient's candidate is its round-robin choice; among the candidates of all recipients, the earliest in local admission order is selected. A recipient whose candidate is blocked by the concurrency cap is skipped and does not block others. Eligibility, occupancy and the round-robin order are re-evaluated after each selection. The result lists deliveries in selection order.
+- A sender is bounded by the per-sender queue limit (`message.send` rule 6) and by this fairness rule. There is no limit on the rate of admissions, and only a configured retention period (§8) bounds the ledger.
+- At lease time the kernel re-checks that the sender may still message the recipient under the current policy. The check is at member level: sender and recipient are members of the current policy, the sender's grants allow the recipient, and a generated sender's ancestor chain is still active. It does not require the admitting session epoch to be current, or the sender to have a current session: identity and FIFO are scoped to members so that a session reset does not drop admitted messages. While the sender's current session, or one above it, is only suspended (§15.4), its messages wait `queued`: they are neither leased nor settled by this check. A denial applies authorization loss (§8): `expired`, or `uncertain` when `outcome_unknown` is set.
 - A `queued` delivery whose deadline has been reached (now ≥ `expires_at_ms`, with the time of the request) is not eligible. This comes before the check of its authorization: the lease leaves such a delivery as it is, and the next timer pass settles it by its deadline (§8). Until then it stays the head of its sender's FIFO, so later messages of that pair wait; other senders are not affected. The kernel MUST start a timer pass no later than 1 second after the end of the previous one, or directly after the request it is working on when that ends later. A pass handles every delivery that is due, so a lease finds a delivery in this condition only when its deadline was reached, or it came back to the queue, after the last pass began. Only a failed write makes the wait longer: the next pass tries again. A delivery in `dispatching` is not affected; its deadline is handled as before.
 - Each returned delivery moves to `dispatching` with `lease_epoch` one higher than before, in the same transaction, before the response is sent.
 - The kernel records the leasing driver and whether it had declared `idempotent_deliver` with each lease. That recorded capability governs every later transition of that lease: the lapse rule, also after a restart of the kernel (§14.2), and whether a retryable refusal clears `outcome_unknown`. A driver that reconnects with different capabilities does not change the rules for leases it already holds.
@@ -282,7 +287,7 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit
 **`driver.report`**
 
 - Accepted only from the driver that holds or last held the lease, for the delivery's current `lease_epoch`, while the delivery is `dispatching` or is `uncertain` because that lease lapsed. A report for any other epoch, or for a delivery that has returned to `queued`, gets `stale_lease`. A report for a delivery never leased to the caller gets `not_found`. Checks apply in this order: `not_found`, then `stale_lease`, then the terminal rule.
-- A lease closes when the delivery enters `queued` from any state (from `dispatching`, or by an Operator requeue from `uncertain`), or when a new lease is issued. A `queued` delivery never has an open lease. A report for a closed lease gets `stale_lease`, even if the delivery has since become `uncertain` through `queued` (deadline or lost authorization). Only a direct `dispatching` → `uncertain` lapse keeps the lease open for late reports; after an Operator requeue, the Operator has already accepted a possible duplicate (ADR 034151 §3), so a late report on the old lease is not applied.
+- A lease closes when the delivery enters `queued` from any state (from `dispatching`, or by an Operator requeue from `uncertain`), or when a new lease is issued. A `queued` delivery never has an open lease. A report for a closed lease gets `stale_lease`, even if the delivery has since become `uncertain` through `queued` (deadline or lost authorization). Only a direct `dispatching` → `uncertain` lapse keeps the lease open for late reports; after an Operator requeue, the Operator has already accepted a possible duplicate, so a late report on the old lease is not applied.
 - Terminal rule: a report whose outcome matches the current terminal state (`handed_off` for `handed_off`; `refused` with `retryable: false` for `failed`) returns that state unchanged, whatever produced the state (report, reconcile or operator). Outcomes are compared by kind and `retryable`; `reason` is free text and is not compared. Any other report on a terminal delivery gets `conflict`, and the kernel writes an audit event recording it (for example a `handed_off` report after an operator abandon is evidence of a possible delivery).
 - Outcomes from `dispatching`:
   - `handed_off` → `handed_off`;
@@ -1104,7 +1109,6 @@ An entry counts only from the attached connection and with the intent's current 
 - `publication`: `{publication_digest, binding_kind, replay_key}`. Apply's write of the Project configuration and prompt files becomes a `publish` intent; every `create` and `reset` of the plan depends on it, so no session reads files that were not published under the approved digest. The digest is over the canonical manifest of `{path, sha256}` pairs the plugin will write (paths stay inside the plugin; the kernel sees only the digest).
 - `workspace`: `{project_ref, binding_kind, replay_key}` (Restore only). Creates a `workspace` intent; every member intent of the plan and the `publish` intent depend on it. The plan's intents then carry `origin: restore`, and such a plan may not contain `archive` or `reset` entries (`invalid_params` / `plan_invalid`).
 
-
 - `create`: the member is in the new policy and has no current session and no non-terminal intent; needs both digests. This holds also for a member that the committed policy does not have: a live generated member that the policy adopts may be running, and a `create` would start a second agent for it.
 - `reset`: the member is in the new policy and `expected_session` is its current session; needs both digests.
 - `archive`: `expected_session` is the member's current session.
@@ -1154,7 +1158,6 @@ This section is in `EXT-PASEO.md`.
 - `as_of`.
 
 A client never substitutes the queue of a harness for it.
-
 
 - **Availability.** In a session with the capability `availability`, the row of a member that is not `available` also has `availability` (§14.15). It counts for the page size as every other part of the row: a page then holds fewer members, and one member always fits at the smallest `max_frame`.
 - **Member paging** (Lead ruling #1693 D3). Members are the policy members and every live (non-terminated) lineage member, ordered by `member_id`, at most 512 per page and fewer when the encoded result would exceed `max_frame` (at least one). `members_next_cursor` is present only when more members remain; the next page passes it as `member_cursor`. The cursor is bound to the params and the principal (§7.1). Every other part of the result (pools, intent counts, drivers, `as_of`) always covers the whole Swarm, on every page.
@@ -1589,23 +1592,7 @@ A credential's effective grants at a request are the intersection of the member'
 
 ### 15.10 Methods and roles in 0.4
 
-| Method | 0.4 callers | Change |
-|---|---|---|
-| `swarm.create` | operator | New (§15.5) |
-| `swarm.list`, `swarm.status`, `lineage.get`, `intent.list`, `operation.lookup` | as 0.3; `swarm.list` also driver and observer (§14.2) | Per-pool rows; member rows gain `owner`, `owner_attached` |
-| `policy.commit`, `policy.get` | operator | Format 2. On a `native` Swarm only on a connection with the `ext.paseo` echo (§15.12); without it `conflict` / `not_kernel_authority` |
-| `session.bind` | driver (owner, attached, kind declared) | Binding `{kind, handle}` |
-| `session.end`, `driver.detach` | driver (`session.end` also operator, for its pull-only sessions) | New (§15.4) |
-| `session.open` | operator | New: pull-only sessions (§15.4) |
-| `session.credential.issue`, `session.credential.revoke` | driver, operator | New (§15.3) |
-| `session.info`, `message.inbox`, `message.ack` | session | New (§15.3, §15.9) |
-| `message.send` | driver (`from` attested), session | `sender_auth` recorded |
-| `message.get`, `message.list` | operator, driver (`viewer`), session | — |
-| `driver.attach`, `driver.lease`, `driver.report`, `driver.reconcile`, `driver.occupancy`, `driver.intents`, `driver.intent_report`, `driver.availability` | driver | Per-driver attachment and ownership (§15.4) |
-| `member.spawn`, `member.terminate`, `member.approve`, `member.reject`, `member.proposals`, `member.reset`, `member.release`, `intent.resolve`, `delivery.resolve`, `capability.check` | as 0.3, plus session for `capability.check` | §15.6, §15.8 |
-| `swarm.register`, `swarm.mode.*`, `swarm.handback.*`, `shadow.*`, `placement.change`, `swarm.reconcile` | — | Not core methods in 0.4: see §15.12 |
-
-`not_kernel_primary` is renamed `not_kernel_authority`. A core method that 0.3 allowed on a never-switched `native` Swarm under 0.1 rules (`session.bind`, `message.send`, the lease cycle) gets `conflict` / `not_kernel_authority` on every `native` Swarm in 0.4. The native path decides there (§14.2), and no client sends kernel messages for such a Swarm. Operator reads (`policy.get`, `message.get`, `message.list`, `swarm.list`) stay available.
+The table of the methods and their callers is in §7. Which of them a `native` Swarm answers is in §14.2.
 
 ### 15.11 Errors and limits
 

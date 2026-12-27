@@ -448,6 +448,14 @@ What stands here holds beside the rule of the core with the same number.
 - `operator`, `driver` and `observer` may declare `ext.paseo`, and a kernel that implements the extension echoes it. Every `paseo.*` method, the `observer` role and every extension field need the echo; without it they get `forbidden` (methods) or `invalid_params` (fields).
 - `paseo.shadow.report` has no pages: an empty window's report takes less than 10 KB and the largest possible one less than 800 KB, so a kernel with a smaller `max_frame` may answer it `internal` (§7.1).
 
+**§7 Methods**
+
+- The methods are in §12.5 to §15.12 of this file, and their schemas in `ext-paseo.json`. An operator calls them, unless their section names another caller.
+- `paseo.swarm.register`: the natural key is (this node, `locator`, `team_id`). The same key returns the existing IDs with `created: false`; when that Swarm is outside the caller's scopes, the call gets `not_found`. `locator` is opaque and never interpreted by the core. The call is exempt from the scope check, as `swarm.create` is.
+- `policy.commit` and `policy.get` on a `native` Swarm need the echo of `ext.paseo`; without it they get `conflict` / `not_kernel_authority`.
+- **Sizes and pages.** `paseo.swarm.handback.get` with `part: policy` follows the rule of `policy.get` for a policy that no longer fits; the other parts are unaffected. `paseo.shadow.windows` follows the rule of `message.list`. The cursor rule of §7.1 also covers `paseo.shadow.windows`, `paseo.shadow.stages`, `paseo.swarm.handback.get` and `paseo.swarm.mode.manifest`.
+- **Sender rebound.** The native path expires a queued message when either member was rebound to a different agent. The kernel does not (§7.1, `driver.lease`): this is an intended difference, and a comparison lists it as expected.
+
 **§12.2 Principals and tokens**
 
 - When an operator registers a Swarm (`paseo.swarm.register`), the Swarm is added to the scopes of the operator and of every non-revoked driver and observer created under it, in the same transaction. So an operator also gets a Swarm by registering it as new. No Swarm is registered for an operator after its revocation or rotation committed.
