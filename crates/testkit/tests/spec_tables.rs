@@ -1,5 +1,6 @@
 //! SPEC-ONE-TEXT (kernel-dev): two tables of the specification say what the kernel does: the
-//! methods and their callers (§7), and the transitions of a delivery (§8).
+//! methods and their callers (§7), and the transitions of a delivery (§8). The contents name
+//! every section.
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 
@@ -110,5 +111,32 @@ mod tests {
             }
         }
         assert_eq!(said, is);
+    }
+
+    /// The contents name every section with its heading, once, or say that it is a pointer.
+    #[test]
+    fn the_contents_name_every_section_once() {
+        let headings: BTreeMap<&str, &str> = SPEC
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .filter_map(|l| l.trim_start_matches('#').trim_start().split_once(' '))
+            .filter(|(n, _)| n.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|(n, title)| (n.trim_end_matches('.'), title))
+            .collect();
+        let contents = SPEC.split_once("## Contents").expect("contents").1;
+        let contents = contents.split_once("\n## ").expect("an end").0;
+        let (listed, pointers) = contents.split_once("**Only a pointer").expect("pointers");
+        let mut found = BTreeMap::new();
+        for l in listed.lines().filter_map(|l| l.strip_prefix("- §")) {
+            let (n, title) = l.split_once(' ').expect("a title");
+            assert_eq!(found.insert(n, title), None, "§{n} twice");
+        }
+        for n in pointers.split('§').skip(1) {
+            let n = n.trim().trim_end_matches([',', '.']);
+            let title = headings.get(n).copied().unwrap_or_default();
+            assert_eq!(found.insert(n, title), None, "§{n} twice");
+        }
+        assert!(found.len() > 50, "the walk finds sections");
+        assert_eq!(found, headings);
     }
 }

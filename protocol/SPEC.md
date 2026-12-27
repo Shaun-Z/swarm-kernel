@@ -7,6 +7,69 @@
 
 The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
+## Contents
+
+A section keeps its number for ever, so the numbers do not say in which order to read. This does. Who writes a client of one kind reads the first part and the part of that kind.
+
+**Every client**
+
+- §1 Scope
+- §14 Swarms that the kernel decides for
+- §2 Identifiers
+- §3 Framing
+- §4 Envelope
+- §11 Discovery file
+- §5 Handshake and authentication
+- §15 Sessions, credentials, ownership and records
+- §15.2 Principals and roles
+- §6 Error codes
+- §14.1 Versions and error data
+- §14.13 Error reasons
+- §7 Methods
+- §7.1 Per-method rules
+- §8 Delivery state machine
+- §9 Events
+- §15.15 Changes within 0.4
+- §15.16 What a client tells its user, and what it repeats
+- §10 Conformance vectors
+
+**A client of an agent session**
+
+- §15.3 Session credentials
+- §15.7 Ceilings
+- §15.9 Consumed, inbox and acknowledgement
+
+**A driver**
+
+- §15.4 Bindings, drivers and session ownership
+- §14.2 Swarm authority record, lookup and Driver attachment
+- §14.3 Effective membership and member state
+- §14.7 Lifecycle intents
+- §15.8 Core intents and placement
+- §14.15 Member availability
+- §14.4 Lineage
+- §14.6 Member methods
+- §14.11 Capability checks, status, provenance and who sees which messages
+- §14.12 Authority separation and fail-closed rules
+
+**An operator and its tools**
+
+- §12 Local administration and the `swarm-kernel` binary
+- §12.1 Kernel home and files
+- §12.2 Principals and tokens
+- §12.3 Commands
+- §12.4 Operator passphrase and grants
+- §15.5 Creating a Swarm
+- §15.6 The policy: pools, contacts and grants
+- §14.5 `spawn_policy`
+- §14.8 Apply plan, reset and placement
+- §15.11 Limits and damaged records
+- §15.13 Ledgers
+- §12.6 Offline adoption
+- §15.17 Several devices
+
+**Only a pointer to another place:** §12.5, §13, §14.9, §14.10, §14.14, §15.1, §15.10, §15.12, §15.14.
+
 ## 1. Scope
 
 The protocol covers a single node with local IPC. A kernel carries messages between the members of a Swarm, whatever harness each of them runs in. The protocol defines:
@@ -441,7 +504,7 @@ Each vector is one JSON file under `vectors/<area>/`. It contains:
 - `input`: a frame byte sequence as hex, or a sequence of frames, or a sequence of operations;
 - `expected`: frames, error codes and the final state.
 
-Vectors are owned by the verifier and derived from this specification and the threat model. Implementations MUST NOT edit vectors to make them pass.
+Vectors are owned by the verifier and derived from this specification and the threat model. Implementations MUST NOT edit vectors to make them pass. What they have to cover is listed in `docs/vectors-needed.md`.
 
 ## 11. Discovery file
 
@@ -889,7 +952,7 @@ The schemas do not say which methods are gated; §12.4 does.
 ### 14.1 Versions and error data
 
 - Versions and capabilities are in §5.
-- **Error data.** `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of §14 and §15 MUST carry a reason of §14.13 or §15.11, except where a rule says that there is no `data`. Schema: `error.json`.
+- **Error data.** `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of §14 and §15 MUST carry a reason of §14.13, except where a rule says that there is no `data`. Schema: `error.json`.
 
 ### 14.2 Swarm authority record, lookup and Driver attachment
 
@@ -1209,20 +1272,7 @@ The `reason` of an intent that the kernel ended: `superseded`, `expired`, `depen
 
 ### 14.14 Conformance vectors needed
 
-For the verifier to derive (areas under `vectors/`; this list is the obligation, not the vectors):
-
-1. **Version** (`version/`): registration refs. The negotiation is in §15's list.
-2. **Grants** (`operator/`): pinned PHC for a fixed salt; request-digest canonicalization; grant consumed before execution and kept on failure; replay of a committed `operation_id` without a grant; future-issued and over-900 s rows denied; uniform `approval_required`; read-grant method set (a read grant authorizes no write and no other method; message reads need no grant); instance purge at start; gating table per authority, including passphrase-less operators on `native` Swarms unchanged and `member.terminate` never gated.
-3. **Authority and attachment** (`authority/`): `swarm.mode.get` revision 0 vs above 0; `swarm.list` bootstrap by `team_id` (never creates); `operation.lookup` committed vs absent; `swarm.register` registration refs and `swarm.list` returning them; gated `swarm.reconcile` (no grant refused; revision CAS; no authority change); `driver.attach` CAS; `worker_generation` lower (`stale_worker`, audited), equal (reattach) and higher (supersedes); attached-only methods from another connection (`not_attached`, `attachment_revoked`); connection close lapsing open leases with no revival on reconnect; `epoch_advanced` for old-epoch reports; a managed `native` Swarm refusing a retained Driver credential's send, bind, lease and report at 0.2 and 0.3.
-4. **Switch** (`switch/`): begin both directions; import set mismatch; parentless block; resulting digest; manifest digest and count; settle idempotency and caps; commit with `settlement_incomplete` (missing item, extra item, digest mismatch), `revision_mismatch`; only manifest items leased in `draining_out`; commit revoking the attachment and lapsing its leases; import `active`/`admitted`; message numbers (the kernel's counter lower, higher and equal, 0, the upper limit, missing and out-of-range values, abort, a refused, failed and repeated commit, another node's counter, and switch, messages, hand-back, second switch); draining-out before and after the deadline; abort; replay of each step by `operation_id`; shadow window closed at commit; `swarm.mode.manifest` pages reproducing begin's digest while states change, its cursor binding, the per-page read bound, the largest manifest within `max_frame`, `recorded` for `to: kernel`, and `transition_closed` after commit and abort.
-5. **Downgrade and hand-back** (CLI tests and `switch/`): `kernel_running` refusal; CAS; settlement; hand-back contents and digest (consumption fields excluded); `swarm.handback.get` paging; consume once, retry with the same consumer operation returns the same result, another consumer gets `already_consumed`; restart honours the record; `driver_epoch` advanced offline invalidates pre-downgrade reports.
-6. **Member methods** (`member/`): every check of §14.6 in order, each reason; `out_of_policy` absent, `refuse` and `propose`; a refused spawn (every reason in order, nothing stored, the same `operation_id` before and after a policy change); pending proposals closed by a commit to `refuse`; identical and differing repeat spawns; caps and rate with a fake clock; approve re-authorization; reject; terminate scopes, cascade order, the policy revision written by `stop_all` and its committer, and the operator scopes with the token alone.
-7. **Member state** (`member/`): sends to `admitted`, `terminated` and unbound `active` members; lease-time re-check after termination; bind/terminate interleavings; `never_bound` expiry.
-8. **Intents** (`intent/`): issue on spawn, approve, plan, reset, placement and terminate; `publish` and `workspace` dependencies and `dependency_failed`; `workspace` done setting placement; lease order and per-member rule; bind completing `create`/`reset`/`rebind`; `bind_required`; supersession with cleanup; lapse with and without `idempotent_lifecycle`; `intent.resolve`; reconcile evidence; expiry.
-9. **Apply plan** (`policy/`): `plan_incomplete`, `plan_invalid`, `member_busy`, `parent_removed` cascade, atomic result, `plan` refused on `native`, `generated_member_in_policy`.
-10. **Reads** (`authority/`): `capability.check` allow and deny with narrowing; `swarm.status` counts; Feed: operator reads token-only on `kernel` and managed `native` Swarms; viewer rules for drivers; cursor bound to params and principal.
-11. **Separation** (server tests): contrary observer facts and shadow stage data never change an authoritative decision; each row of the §14.12 fail-closed table.
-12. **Availability** (`availability/`): every row of the §14.15 change table; each check in order; repeated, late and old-epoch reports; the budget; one probe, its closing by refusal, lapse and `idle`, and its state over a restart; other members of the pool unaffected; FIFO kept; holding, release, hard end and "out, back, out again" with a fake clock, also with a policy of more than 24 hours and with `outcome_unknown`; a wall clock that went back over a restart; `member.release`; `swarm.status`, `message.send` and the audit events; sessions without the capability, which see the 0.3 fields of before; attach without it; a hand-back with held messages before its deadline, online and offline.
+This list is in `docs/vectors-needed.md` (§10).
 
 ### 14.15 Member availability
 
@@ -1774,38 +1824,7 @@ The first ledger of protocol 0.4 has schema version 24.
 
 ### 15.14 Conformance vectors needed
 
-For the verifier to derive (areas under `vectors/`; bodies come with the implementation tasks):
-
-1. **Version** (`version/`): `v04-only-offered` (discovery and `hello` offer exactly `["0.4"]`); `v03-client-refused` (`hello.versions ["0.3"]` → `unsupported_version`, `data.supported ["0.4"]`, close, no `auth` read); `ext-paseo-echo` (echoed only when declared; `paseo.*` without echo → `forbidden`); `observer-needs-ext`.
-2. **Credentials** (`credential/`): `issue-by-owner-driver`; `issue-by-operator-gated` (no grant → `approval_required`; the grant is consumed also when the call then fails; `operation_id` missing on an operator call or present on a driver call → `invalid_params`); `issue-by-operator-replay` (same `operation_id`: stored result with `credential_withheld`, no token, no grant needed; different params → `operation_conflict`); `issue-non-owned-session` (`not_found`); `issue-stale-epoch` (`conflict`); `issue-member-not-live`; `issue-native-swarm` (`not_kernel_authority`); `ceiling-exceeds` (wider than member, wider scope, extension capability not held → `ceiling_exceeds`); `ceiling-empty-receive-only` (R3: send refused and every `capability.check` not allowed; inbox and ack allowed, including the `exposed` mark and a settlement due for lost authorization and for a passed deadline); `ceiling-narrowing-after-issue` (member loses a grant → send refused); `limit-per-session` and `limit-per-swarm` (`credential_limit`); `token-once` (no result, audit or CLI output repeats it; retry issues a new ID); `role-kind-mismatch` (session token with `role: driver` → `unauthenticated`); `cred-spoofing` (unknown token, token of another Swarm, `from`/`viewer` supplied by a session principal → `invalid_params`); `expired`, `revoked-explicit`, `revoked-by-session-end`, `revoked-by-new-bind`, `revoked-by-termination`, `revoked-by-driver-revocation`, `survives-driver-rotation`, `revoked-by-archive-done` (each: next request `unauthenticated` and close; idle connection closed by the timer); `session-methods-only` (bind, lease, spawn, resolve → `forbidden`); `revoke-edges` (unknown, other-Swarm and non-owned IDs → `not_found` alike; repeat → `revoked: []`; detached owner may revoke); `close-on-commit` (connections close at the ending commit; expiry closes within 1,000 ms); `connection-cap` (5th connection `busy`).
-3. **Bindings and drivers** (`driver/`): `binding-kind-open` (dotted and reserved kinds accepted; invalid pattern `invalid_params`; `const paseo` gone); `bind-undeclared-kind` (`binding_kind_undeclared`); `binding-in-use`; `two-drivers-one-swarm` (both attached, each leases only to its own sessions); `lease-to-non-owner` (driver B never receives A's deliveries; B's report on A's lease → `not_found`); `attach-supersedes-same-principal-only`; `stale-worker-per-driver`; `detach-keeps-sessions` (close → sessions current, deliveries wait, reconnect continues); `detach-end-sessions`; `driver-revoked-ends-sessions`; `attach-limit`; `pool-cap-across-drivers`; `occupancy-non-owner-ignored`; `availability-attach-without-capability-per-driver` (only that driver's members' records end); `reattach-drops-kind-then-act` (the owner reattaches without a kind: lease, report, occupancy, credential issue and intent lease for a session of that kind are refused or skipped, deliveries wait, no other driver gains the session; declaring the kind again resumes); `attach-epoch-per-driver` (driver B attaches; A's open leases stay valid, A's reports are accepted; A's own reattach makes its old delivery leases `epoch_advanced` and old intent leases `stale_lease`; A's reconcile from the new attachment settles its own `uncertain` deliveries); `reattach-drops-kind-power-reducing` (`session.end`, revoke and detach still work for a session of a dropped kind); `bind-without-intent-no-takeover`; `detach-replay` (stored result after the attachment ended; a new detach → `not_attached`); `detach-end-sessions-edges` (credentials die, `uncertain` stays, reset expecting an ended session → `intent_stale`); `reserved-kind-by-third-party` (accepted; gains no session without a bind or a commit naming it); `as-of-carries-attach-epoch`.
-4. **Swarm creation** (`swarm/`): `create-kernel-authority`; `create-natural-key-hit` (`swarm_exists` in scope, `not_found` outside); `create-invalid-policy`; `create-plan-create-only` (other kinds → `invalid_params`; a plan naming a subset leaves the rest `admitted`); `create-format-1-refused`; `create-replay`; `extension-refuses-created-swarm` (`not_extension_swarm`).
-5. **Policy format 2** (`policy/`): `format-1-refused`; `pools-caps`; `member-without-pool-uncapped`; `orchestrator-optional`; `orchestrator-no-powers` (terminate without `swarm.terminate` refused, guide capability without grant refused); `swarm-terminate-grant`; `contact-members-topology`; `contact-members-invalid` (unknown member, duplicate, 17 entries → `invalid_params`); `swarm-terminate-generated-only`; `extension-capability-presence` (default rules never imply it; exact scope match); `extension-delegation-narrows` (spawn and ceiling with a wider extension scope refused); `parent-member-refused-on-kernel`.
-6. **Intents** (`intent/`): `member-reset-waits-for-detached-owner` (token-only `member.reset` while the owner is detached and another driver of the same kind is attached: the other driver never leases it; the owner's reattach leases it); `reset-pull-only-token-refused` (token-only `member.reset` of a member whose current session is pull-only, with an earlier driver launch on record → `kind_change_gated`, no intent); `reset-kind-change-token-refused` (any token-only reset whose pinned kind differs from the expected session's kind → `kind_change_gated`, no intent; the same change through a gated plan succeeds); `plan-reset-other-kind-moves` (gated plan with another kind is leased by that kind's driver, archive to the old owner); `create-leased-by-kind`; `bind-kind-must-match-intent`; `reset-by-other-driver-issues-archive-to-old-owner`; `archive-only-to-owner`; `cleanup-only-to-last-lessee`; `rebind-publish-workspace-not-core`.
-7. **Consumed** (`message/`): `ack-from-queued`, `ack-from-dispatching` (later `handed_off` report returns `consumed`; `refused` → `conflict`, audited), `ack-from-handed-off`, `ack-from-uncertain`, `ack-expired-closed`, `ack-other-member-not-found`, `ack-idempotent`, `ack-duplicate-ids` (`invalid_params`), `ack-past-deadline` (queued past deadline → `closed`, expired with the timer's audit; with `outcome_unknown` → `consumed`), `reconcile-entry-for-consumed-ignored`, `driver-cannot-consume` (no driver path produces it; `consumed` capability not echoed), `consumed-releases-fifo`, `inbox-states-and-order`, `inbox-visibility`, `inbox-available-event`.
-8. **Extension** (`ext-paseo/`): the 0.3 `authority/`, `switch/`, `shadow/` vectors re-keyed to `paseo.*` method names; `switch-commit-binding-kind-paseo` (a `driver_id` outside begin's `drivers` → `invalid_params`; the imported session's owner acts on it only after an attach declaring `paseo`); `native-policy-needs-echo` (`policy.commit` on a `native` Swarm without the echo → `not_kernel_authority`); `list-without-echo` (extension refs omitted); `swarm-reconcile-absent` (unknown method → `protocol_error`).
-9. **Pull and FIFO** (`message/`): `pull-only-open` (gated; `none` session owned by the operator; credential issued with one approval; replay withholds the token); `pull-only-never-leased`; `pull-only-no-pool-slot`; `driver-declares-none-refused`; `pull-only-replaced-no-archive`; `ack-out-of-order` (a pair's later message acknowledged first; the next lease skips the consumed one and keeps FIFO for the rest); `ack-while-lease-open` (the lease closes; the late `handed_off` returns `consumed`); `pushed-and-pulled-same-id`.
-10. **Ledger** (CLI tests): `refuse-older-ledger` (`ledger_incompatible`, no write; with and without Swarms; every ledger-opening command); `wrong-version-number` (`corrupt_store`).
-11. **Retired vectors.** 0.3 vectors of behaviour that 0.4 keeps are re-keyed (extension ones to `paseo.*`). Those of removed behaviour (`format: 1`, `provider`, `agent_id` bindings, core `paseo.read`, the Orchestrator rules, `swarm.reconcile`, 0.1 paths on `native` Swarms) are retired in H1-7 with the verifier and the Lead. At the end of H1 the schemas hold only 0.4 and the extension.
-12. **Separation**: no core decision reads extension state for a created Swarm (a server test, as §14.12's guard).
-13. **R2 additions** (from verifier-critical's REPORT, items 1–12 and notes):
-    - **Intent pinning** (`intent/`): `uncertain-create-pinned-to-lessee` (another driver of the same kind never leases it, reports on it or gives evidence for it); `pending-outcome-unknown-pinned`; `idempotent-refusal-unpins`; `pinned-cleanup-same-domain`; `pinned-principal-revoked-waits`.
-    - **Delivery domain** (`message/`): `handoff-unknown-then-owner-change` (queued with `outcome_unknown` → `uncertain` / `owner_changed` at the bind); `handoff-unknown-then-handle-change`; `uncertain-acked-by-recipient`; `old-domain-evidence-settles`. (R3 retired the R2 cases of a cross-domain requeue; item 14 replaces them.)
-    - **`session.open`** (`message/`): `open-cas-absence` (a ref when none, `null` when one); `open-member-busy` (leased or `uncertain` create/reset); `open-supersedes-pending-create`; `create-bind-into-existing-session-stale`; `pull-only-ends-on-removal-and-termination` (no `archive`).
-    - **Pre-delivery** (`message/`): `grant-removed-before-first-pull` (inbox settles and omits it; ack `closed`); `grant-removed-before-first-lease`; `overdue-before-timer` (inbox omits it, ack settles it); `history-hides-unexposed`; `history-keeps-exposed`; `failed-before-pull` (inbox omits, ack `closed`).
-    - **Created Swarms** (`swarm/`): `create-pre-creation-grant` (a grant without `swarm_id` authorizes only that request; another method's grant without `swarm_id` never matches); `created-downgrade-refused-wire`; `created-downgrade-refused-cli` (`swarm downgrade prepare` writes no request file; `swarm downgrade` refuses before the passphrase; nothing written); `created-receipt-unknown` (`swarm receipt show`/`consume` answer as for an unknown receipt); `created-adopt-no-switch`.
-    - **Proposals** (`policy/`): `proposal-identity-kind-and-pool` (requests that differ only in kind or in pool presence are different proposals); `approve-stale-kind-digest` (`digest_differs`); `approve-carries-kind-and-pool`.
-    - **Credentials** (`credential/`): `session-other-swarm-not-found` (no budget used); `gated-order-shape-before-gate` (no grant consumed); `gated-order-state-after-gate` (grant consumed); `expiry-persisted-against-clock-step`; `budget-survives-reissue`; `session-connections-reserve`; `issue-result-too-large` (nothing committed); `approve-summary-impersonation` (CLI).
-    - **Policy** (`policy/`): `pool-allowlist-omitted`; `ceiling-intersection` with the topology rows under a scoped ceiling and `[]`.
-    - **Pull-only lifecycle** (`intent/`): `session-end-cancels-pending-reset`; `session-end-fails-leased-reset-with-cleanup`; `evidence-after-owner-move-from-old-lessee`.
-    - **Extension contract** (`ext-paseo/`): `extension-intent-not-leased-without-echo`; `intent-list-filters-extension`; `registry-round-trip` (all schemas, all vectors).
-14. **R3 additions**:
-    - **Intents never cross domains** (`intent/`): `retry-keeps-domain` (`intent.resolve retry` with or without `accept_duplicate` leaves the intent pinned; another driver of the kind never leases it); `abandon-pinned-uncertain` (`failed` / `abandoned`, audit names the domain and the accepted risk, no `cleanup`); `abandon-dispatching-then-report` (the late `driver.intent_report` meets the terminal rule: `conflict`, audited); `abandon-pending-never-leased-cleanup`; `abandon-pending-outcome-unknown`; `abandon-then-new-intent` (recovery is a new `intent_id`; a report or evidence naming the old ID from the new domain changes nothing); `revoked-principal-pinned-then-abandon` (the transfer case of #104 item 1: a pinned intent of a revoked principal waits, is abandoned, and a gated plan issues a new `create` that another driver leases); `cleanup-stays-pinned-after-abandon`.
-    - **Deliveries never cross domains** (`message/`): `dispatching-at-bind-then-lapse` (a lease open when the session changes lapses afterwards: the delivery is stranded at the lapse, not requeued); `dispatching-at-bind-then-retryable-refusal-idempotent` (the refusal clears `outcome_unknown` in the domain: the delivery returns to `queued` unbound and is leased in the new domain); `dispatching-at-bind-then-retryable-refusal-non-idempotent` (stranded); `not-attempted-after-session-change` (stranded when `outcome_unknown` was set, `queued` otherwise); `stranded-not-leased-after-return` (the recipient returns to the same `(principal, kind, handle)`; the stranded delivery stays unleased); `same-handle-keeps-domain` (a reset by the same principal onto the same handle keeps a bound `queued` delivery leasable); `session-end-strands`; `pull-only-open-strands`; `stranded-deadline-expired` (`expired` with `outcome_unknown` kept; inbox omits it after the deadline; ack `closed`); `stranded-from-queued-evidence-ignored` (no open lease: evidence and a late report are ignored or `stale_lease`); `stranded-open-lease-evidence-settles` (direct lapse, evidence from the domain → `handed_off`); `stranded-requeue-refused` (`conflict` / `owner_changed`, also with `accept_duplicate`); `requeue-in-domain-allowed`; `stranded-abandon`; `stranded-acked`.
-    - **Receive right** (`credential/`): `ceiling-empty-receive-only` (item 2); `reply-to-unexposed-not-found` (a session's `reply_to` naming an unexposed inbound message gets `not_found`, the same as an unknown ID; after exposure it is accepted).
-    - **`session.open`** (`message/`): `open-admitted-member` (`active`, `lineage_revision` + 1, no `never_bound` later); `open-admitted-past-deadline` (`not_live`); `open-rebind-busy` (registered Swarm: a `rebind` that may have run → `member_busy`; a never-leased one is superseded); `open-result-too-large` (small `max_frame`: `invalid_params`, the old session, its credentials and the member's intents unchanged, the grant consumed); `archive-done-ends-only-named-current` (after a rebind of the member, the `archive` `done` ends nothing).
-    - **Creation** (`swarm/`): `create-operator-revoked-after-consume` (an offline revocation between the grant's consumption and the commit: `unauthenticated`, nothing created, no scope published); `create-approve-summary-authority` (CLI: the summary lists effective grants, pool caps, `spawn_policy` defaults and plan kinds).
-    - **Policy** (`policy/`): `split-scope` (delegation from the union of same-name grants at a link, core and extension).
+This list is in `docs/vectors-needed.md` (§10).
 
 ### 15.15 Changes within 0.4
 
