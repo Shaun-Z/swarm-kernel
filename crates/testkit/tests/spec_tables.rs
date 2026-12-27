@@ -1,8 +1,10 @@
-//! SPEC-ONE-TEXT (kernel-dev): two tables of the specification say what the kernel does: the
-//! methods and their callers (§7), and the transitions of a delivery (§8). The contents name
-//! every section.
+//! SPEC-ONE-TEXT and SPEC-TABLES (kernel-dev): tables of the specification say what the kernel
+//! does: the methods and their callers (§7), the evidence of a driver for its deliveries (§7.1),
+//! and the transitions of a delivery (§8). The contents name every section. Each test reads the
+//! cells of its table. A word that it does not know is an error.
 
-const SPEC: &str = include_str!("../../../protocol/SPEC.md");
+#[cfg(test)]
+mod spec;
 
 #[cfg(test)]
 mod tests {
@@ -14,37 +16,11 @@ mod tests {
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_proto::handshake::ClientRole;
 
-    use super::SPEC;
+    use serde_json::json;
+    use swarm_kernel_core::traits::{DeliveryRecord, OutboxStore as _};
+    use swarm_kernel_testkit::harness::SWARM;
 
-    /// The cells of the table below the line `header`.
-    fn table(header: &str) -> Vec<Vec<&'static str>> {
-        let rows = SPEC.split_once(header).expect("the table is there").1;
-        rows.lines()
-            .skip(2)
-            .take_while(|l| l.starts_with('|'))
-            .map(|l| l.trim_matches('|').split('|').map(str::trim).collect())
-            .collect()
-    }
-
-    /// The code words of a cell.
-    fn codes(cell: &str) -> Vec<&str> {
-        cell.split('`').skip(1).step_by(2).collect()
-    }
-
-    /// `text` without what stands in brackets.
-    fn outside(text: &str) -> String {
-        let mut depth = 0_u32;
-        let mut out = String::new();
-        for c in text.chars() {
-            match c {
-                '(' => depth = depth.saturating_add(1),
-                ')' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => out.push(c),
-                _ => {}
-            }
-        }
-        out
-    }
+    use super::spec::{ALICE, LEASE, SPEC, World, codes, evidence, outside, table};
 
     #[test]
     fn the_table_of_methods_is_what_the_kernel_allows() {
@@ -55,7 +31,7 @@ mod tests {
             ("observer", ClientRole::Observer),
         ];
         let mut said = BTreeMap::new();
-        for row in table("| Method | Caller | Purpose | Schema family | Rules |") {
+        for row in table("| Method | Caller | Purpose | Schema family | Rules |", 31) {
             let callers = outside(row[1]);
             let callers: BTreeSet<&str> = (ROLES.iter().map(|r| r.0))
                 .filter(|r| callers.split([' ', ',', ';']).any(|w| w == *r))
@@ -78,11 +54,11 @@ mod tests {
     #[test]
     fn the_table_of_states_is_what_a_delivery_does() {
         let mut said = BTreeSet::new();
-        for row in table("| From | What happens | To | `outcome_unknown` |") {
+        for row in table("| From | What happens | To | `outcome_unknown` |", 20) {
             let to = codes(row[2])[0];
             said.extend(codes(row[0]).into_iter().map(|from| (from, to)));
         }
-        let states: BTreeSet<&str> = table("| State | Meaning | Over |")
+        let states: BTreeSet<&str> = table("| State | Meaning | Over |", 7)
             .iter()
             .map(|row| codes(row[0])[0])
             .collect();
@@ -110,6 +86,122 @@ mod tests {
             }
         }
         assert_eq!(said, is);
+    }
+
+    /// A message to `bob` that the driver leased, and its lease.
+    struct Leased {
+        w: World,
+        id: String,
+        epoch: u64,
+    }
+
+    impl Leased {
+        /// The delivery in the state `from`. With `again`, it is leased for the second time, and
+        /// the first lease may have run. Nothing when a driver of this kind gets none there.
+        fn new(idempotent: bool, from: &str, again: bool) -> Option<Self> {
+            let mut can = vec!["ack"];
+            can.extend(idempotent.then_some("idempotent_deliver"));
+            let mut w = World::new(&can, &json!({}));
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": ALICE, "epoch": 1},
+                "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": "k"});
+            w.done("driver", 1, "message.send", &p);
+            let mut it = Self {
+                w,
+                id: String::new(),
+                epoch: 0,
+            };
+            it.lease();
+            if again {
+                it.w.after(LEASE);
+                if it.record().status.state == DeliveryState::Uncertain {
+                    let p = json!({"swarm_id": SWARM, "delivery_id": it.id,
+                        "action": "requeue", "accept_duplicate": true});
+                    it.w.operator("delivery.resolve", p);
+                }
+                it.lease();
+            }
+            if from == "uncertain" {
+                it.w.after(LEASE);
+            }
+            let now = it.record();
+            assert_eq!(now.status.outcome_unknown, again || from == "uncertain");
+            (now.status.state.as_str() == from).then_some(it)
+        }
+
+        fn lease(&mut self) {
+            let all = self.w.done("driver", 1, "driver.lease", &json!({"max": 1}));
+            let one = &all["leases"][0];
+            self.id = one["delivery_id"].as_str().expect("a lease").to_owned();
+            self.epoch = one["lease_epoch"].as_u64().expect("a number");
+        }
+
+        fn record(&self) -> DeliveryRecord {
+            let id = self.id.parse().expect("an ID");
+            let all = self.w.h.service.store().delivery(&id);
+            all.expect("read").expect("a delivery")
+        }
+
+        fn reconcile(&mut self, epoch: u64, evidence: &str) {
+            let p = json!({"sessions": [], "deliveries": [{"delivery_id": self.id,
+                "lease_epoch": epoch, "evidence": evidence}]});
+            self.w.done("driver", 1, "driver.reconcile", &p);
+        }
+    }
+
+    /// §7.1 "driver.reconcile": what each evidence does to a delivery. The schema names the
+    /// evidence that a driver can send.
+    #[test]
+    fn the_table_of_evidence_is_what_a_driver_can_prove() {
+        let rows = table("| Evidence | From `dispatching` | From `uncertain` |", 4);
+        let said: BTreeSet<_> = rows.iter().map(|r| codes(r[0])[0].to_owned()).collect();
+        assert_eq!(said, evidence("deliveries"));
+        let mut met = 0_u32;
+        for row in rows {
+            let proof = codes(row[0])[0];
+            for (from, cell) in [("dispatching", row[1]), ("uncertain", row[2])] {
+                for (idempotent, again) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let Some(mut it) = Leased::new(idempotent, from, again) else {
+                        assert!(idempotent && from == "uncertain", "{from}");
+                        continue;
+                    };
+                    met = met.saturating_add(1);
+                    let at = format!("{proof} {from} {idempotent} {again}");
+                    let before = it.record();
+                    let other = if again { 1 } else { 2 };
+                    it.reconcile(other, proof);
+                    assert_eq!(it.record(), before, "{at}: another lease");
+                    it.reconcile(it.epoch, proof);
+                    let after = it.record();
+                    let words = outside(cell);
+                    match words.trim() {
+                        "No change" | "Stays `uncertain`" => assert_eq!(after, before, "{at}"),
+                        "No change; the lease keeps its TTL" => {
+                            assert_eq!(after, before, "{at}");
+                            it.w.after(LEASE.saturating_sub(1));
+                            assert_eq!(it.record(), before, "{at}");
+                            it.w.after(1);
+                            assert_ne!(it.record(), before, "{at}");
+                        }
+                        to => {
+                            let (state, rest) = (codes(to)[0], to.split_once("`,"));
+                            assert_eq!(after.status.state.as_str(), state, "{at}");
+                            match rest.map(|r| r.1.trim()) {
+                                None => assert_eq!(to, format!("`{state}`")),
+                                Some("`outcome_unknown` unchanged") => assert_eq!(
+                                    after.status.outcome_unknown, before.status.outcome_unknown,
+                                    "{at}"
+                                ),
+                                Some(other) => panic!("{other}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(met, 24);
     }
 
     /// The contents name every section with its heading, once, or say that it is a pointer.
