@@ -111,12 +111,19 @@ mod tests {
             "epoch = -1",
             "member = '!'",
             "suspended = -1",
-            "state = 'x'",
-            "end_reason = 'x'",
-            "end_reason = 'terminated'",
+            // Also a session that is over, with this reason.
+            "+ 'x'",
+            "+ 'terminated'",
             "swarm_id = 'x'",
         ] {
-            let got = with(&format!("UPDATE sessions SET {set} {row}"));
+            let sql = match set.strip_prefix("+ ") {
+                None => format!("UPDATE sessions SET {set} {row}"),
+                Some(reason) => format!(
+                    "INSERT INTO past_sessions SELECT session_id, swarm_id, member, epoch, driver,
+                         binding, suspended, NULL, {reason}, NULL FROM sessions {row}"
+                ),
+            };
+            let got = with(&sql);
             if got.as_ref() != Ok(&sound) {
                 wrong.push(format!("{set}: {got:?}"));
             }

@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(done.unsettled, expected, "{damage:?}");
         let open: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE driver = ?1 AND ended_at IS NULL",
+                "SELECT COUNT(*) FROM sessions WHERE driver = ?1",
                 [DRV_A],
                 |r| r.get(0),
             )
@@ -405,7 +405,7 @@ mod tests {
             .unwrap();
         assert_eq!(done.unsettled, [SWARM.parse().unwrap()]);
         assert_eq!(work(&db), before);
-        let ended = "SELECT COUNT(*) FROM sessions WHERE end_reason = 'revoked'";
+        let ended = "SELECT COUNT(*) FROM past_sessions WHERE end_reason = 'revoked'";
         let n: i64 = db.query_row(ended, [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2, "alice's in both Swarms");
     }
@@ -414,7 +414,7 @@ mod tests {
     fn written(db: &Connection) -> Vec<i64> {
         [
             "SELECT COUNT(*) FROM principals WHERE revoked = 1",
-            "SELECT COUNT(*) FROM sessions WHERE ended_at IS NOT NULL",
+            "SELECT COUNT(*) FROM past_sessions WHERE ended_at IS NOT NULL",
             "SELECT COUNT(*) FROM audit",
             "SELECT COUNT(*) FROM grants WHERE attach_epoch > 0",
         ]

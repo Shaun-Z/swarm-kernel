@@ -19,6 +19,7 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::ended;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     use super::index_loss::lose;
@@ -35,12 +36,10 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000;
 
     /// What holds or gives power, and the condition for it.
-    const LIVE: [(&str, &str, &str); 7] = [
-        (
-            "sessions",
-            "session_id",
-            "ended_at IS NULL AND replaced_at IS NULL",
-        ),
+    const LIVE: [(&str, &str, &str); 8] = [
+        ("sessions", "session_id", "1"),
+        // It gives nothing, but the kernel compares with it before it gives anything.
+        ("past_sessions", "session_id", "0"),
         ("credentials", "credential_id", "state = 'live'"),
         ("lineage", "member_id", "state <> 'terminated'"),
         ("principals", "principal_id", "revoked = 0"),
@@ -116,8 +115,9 @@ mod tests {
             let store = h.service.store_mut();
             store.issue_credential(new, WallMs(NOW)).unwrap();
         }
+        earlier(&h);
         for to in ["kid", "pal"] {
-            let send = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+            let send = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 2},
                 "to": to, "thread_id": "t", "summary": "s", "body": "b",
                 "idempotency_key": to});
             call(&mut h, "driver_a", "message.send", &send).unwrap();
@@ -127,6 +127,21 @@ mod tests {
             assert_eq!(got["leases"].as_array().unwrap().len(), 1, "{got}");
         }
         h
+    }
+
+    /// Every member had a session before the one it has.
+    fn earlier(h: &H) {
+        raw(h)
+            .execute_batch(
+                "INSERT INTO past_sessions
+                     SELECT replace(session_id, '123456789A', '923456789A'), swarm_id, member, 1,
+                         driver, binding, 0, 5, 'exited', NULL FROM sessions;
+                 UPDATE sessions SET epoch = 2;
+                 UPDATE credentials SET epoch = 2;
+                 UPDATE used_members SET last_epoch = 2
+                     WHERE member_id IN (SELECT member FROM sessions)",
+            )
+            .unwrap();
     }
 
     fn id(n: u8) -> CredentialId {
@@ -289,15 +304,15 @@ mod tests {
         assert_eq!(distinct.len(), numbers.len(), "{numbers:?}");
     }
 
-    /// A session whose row cannot be read, beside each index of its table that lost the row
-    /// as well: the answer says that it may still run, or the request is refused.
+    /// A session whose row cannot be read, beside each index that lost the earlier session of
+    /// the member: the answer says that it may still run, or the request is refused.
     #[test]
     fn a_damaged_session_ends_beside_a_stale_index() {
-        let sessions = |(_, table, _): &(String, String, i64)| table == "sessions";
+        let sessions = |(_, table, _): &(String, String, i64)| table == "past_sessions";
         let (mut ended, mut refused) = (0, 0);
         for (index, table, row) in cases(&harness()).into_iter().filter(sessions) {
             let mut h = harness();
-            let whose = format!("SELECT member FROM sessions WHERE rowid = {row}");
+            let whose = format!("SELECT member FROM past_sessions WHERE rowid = {row}");
             if texts(&raw(&h), &whose) != ["kid"] {
                 continue;
             }
@@ -305,9 +320,8 @@ mod tests {
             if !lost(&h) {
                 continue;
             }
-            let damage =
-                format!("UPDATE sessions NOT INDEXED SET binding = x'00' WHERE rowid = {row}");
-            assert_eq!(raw(&h).execute(&damage, []).unwrap(), 1);
+            let damage = "UPDATE sessions SET binding = x'00' WHERE member = 'kid'";
+            assert_eq!(raw(&h).execute(damage, []).unwrap(), 1);
             let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
                 "operation_id": "stop"});
             // Refused, or true.
@@ -317,10 +331,8 @@ mod tests {
                 continue;
             };
             assert_eq!(r["unarchived_members"], json!(["kid"]), "{index}: {r}");
-            let open = format!(
-                "SELECT session_id FROM sessions NOT INDEXED WHERE rowid = {row} AND ended_at IS NULL"
-            );
-            assert_eq!(texts(&raw(&h), &open), [""; 0], "{index}");
+            let open = "SELECT session_id FROM sessions WHERE member = 'kid'";
+            assert_eq!(texts(&raw(&h), open), [""; 0], "{index}");
             ended += 1;
         }
         assert!(ended > refused, "ended {ended}, refused {refused}");
@@ -328,7 +340,7 @@ mod tests {
     }
 
     /// `kid` has ended, and a session of another Swarm uses its native object. The `archive` for
-    /// it is cancelled beside each index of the sessions that lost that one.
+    /// it is cancelled beside each index of the sessions that lost the one of `kid`.
     #[test]
     fn an_object_in_use_is_not_archived() {
         let world = || {
@@ -369,10 +381,10 @@ mod tests {
             texts(&raw(h), sql)
         };
         let mut stale = 0;
-        let whose = "SELECT CAST(rowid AS TEXT) FROM sessions WHERE member = 'zoe'";
+        let whose = "SELECT CAST(rowid AS TEXT) FROM past_sessions WHERE member = 'kid'";
         let sound = world();
         let row: i64 = texts(&raw(&sound), whose)[0].parse().unwrap();
-        let of = |(_, table, r): &(String, String, i64)| table == "sessions" && *r == row;
+        let of = |(_, table, r): &(String, String, i64)| table == "past_sessions" && *r == row;
         for (index, table, row) in cases(&sound).into_iter().filter(of) {
             let mut h = world();
             assert_eq!(state(&h), ["pending"]);
@@ -386,13 +398,18 @@ mod tests {
             )
             .unwrap();
             assert_eq!(r["intents"], json!([]), "{index}");
-            assert_eq!(state(&h), ["cancelled"], "{index}");
+            // Without the row of `kid` the `archive` waits.
+            assert!(
+                ["cancelled", "pending"].contains(&&*state(&h)[0]),
+                "{index}"
+            );
         }
-        assert!(stale > 2, "{stale}");
+        assert_eq!(stale, 2);
         // Nobody uses it: the `archive` goes out.
         let mut h = world();
-        let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'exited' WHERE member = 'zoe'";
-        assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+        raw(&h)
+            .execute_batch(&ended("member = 'zoe'", 1, "exited"))
+            .unwrap();
         call(
             &mut h,
             "driver_a",
@@ -442,7 +459,7 @@ mod tests {
         ends_the_same(
             |h| {
                 let p = json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "kid",
-                    "actor": {"session_id": LEAD, "epoch": 1}, "operation_id": "stop"});
+                    "actor": {"session_id": LEAD, "epoch": 2}, "operation_id": "stop"});
                 call(h, "driver_a", "member.terminate", &p).map(drop)
             },
             &[
@@ -458,7 +475,7 @@ mod tests {
     fn session_end() {
         ends_the_same(
             |h| {
-                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 2},
                     "reason": "exited", "operation_id": "end"});
                 call(h, "driver_a", "session.end", &p).map(drop)
             },
@@ -481,7 +498,7 @@ mod tests {
     fn revoke_the_credentials_of_a_session() {
         ends_the_same(
             |h| {
-                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1}});
+                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 2}});
                 call(h, "operator", "session.credential.revoke", &p).map(drop)
             },
             &[("credentials", 2)],
@@ -619,22 +636,25 @@ mod tests {
             end_kid(&mut h);
             let free = (vec!["archive kid".to_owned()], "dispatching".to_owned());
             assert_eq!(leased(&mut h), free);
-            let all = indexes(&sharing(swarm, "shared"), "sessions");
-            assert!(all.len() > 2, "{all:?}");
+            assert!(indexes(&h, "sessions").is_empty());
+            let all = indexes(&h, "past_sessions");
+            assert_eq!(all.len(), 2, "{all:?}");
             let (mut met, mut started) = (0, 0);
             for index in all.iter().map(Some).chain([None]) {
                 for early in [true, false] {
                     for start in [true, false] {
                         let mut h = sharing(swarm, "shared");
+                        if index.is_some() {
+                            earlier(&h);
+                        }
                         if !early {
                             end_kid(&mut h);
                         }
                         if let Some(index) = index {
-                            let row = format!(
-                                "SELECT CAST(rowid AS TEXT) FROM sessions WHERE session_id = '{PAL}'"
-                            );
-                            let row = texts(&raw(&h), &row)[0].parse().unwrap();
-                            lose(|| raw(&h), index, "sessions", row);
+                            let row = "SELECT CAST(rowid AS TEXT) FROM past_sessions
+                                WHERE member IN ('pal', 'zoe')";
+                            let row = texts(&raw(&h), row)[0].parse().unwrap();
+                            lose(|| raw(&h), index, "past_sessions", row);
                             met += i32::from(lost(&h));
                         }
                         if early {
@@ -658,8 +678,8 @@ mod tests {
                     }
                 }
             }
-            // The control starts twice; the others are the ones with a lost entry.
-            assert!(met > 4 && started > 2, "{met} {started}");
+            // Without a lost entry it starts twice; a start finds every lost one.
+            assert_eq!((met, started), (8, 2));
         }
         assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
     }

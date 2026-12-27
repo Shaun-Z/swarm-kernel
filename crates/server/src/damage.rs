@@ -34,6 +34,8 @@ pub(crate) struct Damaged {
     swarms: BTreeSet<SwarmId>,
     /// What marks no Swarm by itself, each kind or credential logged once.
     unnamed: BTreeSet<Damage>,
+    /// The lines of [`DamageStore::take_details`] that the log has.
+    details: BTreeSet<String>,
     /// Rows whose content the service could not decode, since the last
     /// [`Service::contain_damage`]. The store keeps its own list.
     met: RefCell<BTreeSet<Damage>>,
@@ -204,6 +206,11 @@ impl<S: Store> Service<S> {
                         ));
                     }
                 }
+            }
+        }
+        for line in self.store.take_details() {
+            if self.damaged.details.insert(line.clone()) {
+                self.notes.push(line);
             }
         }
         if marked {

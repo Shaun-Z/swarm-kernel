@@ -1,38 +1,72 @@
 //! The member IDs that a Swarm has used (SPEC §14.3): each names the same member for good.
 //! They are written with the policy or the lineage row that makes the member, and never
-//! deleted. Every write compares with the rows themselves; the table has no index.
+//! deleted. The table is its own index: the row is found by the member and the Swarm, and no
+//! copy of it can differ. Each row also has the epoch of the member's latest session.
+//!
+//! A search by the key proves only that a row is there. One changed byte in a key can hide
+//! other rows from it. So a name counts as free only after a read of the whole table
+//! ([`free_among`]).
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::asked::{self, AskedBy, Used};
-use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::ids::{Epoch, MemberId, SwarmId};
 use swarm_kernel_core::lineage::LineageMember;
 use swarm_kernel_core::traits::{StoreError, UsedId};
 
 use crate::SqliteStore;
-use crate::codec::{corrupt, parse, sql_err, uint};
-use crate::schema::is_member_id;
+use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
 
-/// What is stored with `member`. `None`: it has no row, or it has two.
+/// What is stored with `member`. `None`: it has no row.
 pub(crate) fn of(
     tx: &Connection,
     swarm: &SwarmId,
     member: &MemberId,
 ) -> Result<Option<Used>, StoreError> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT asked_by, restored FROM used_members NOT INDEXED
-             WHERE swarm_id = ?1 AND member_id = ?2 LIMIT 2",
+    tx.query_row(
+        "SELECT asked_by, restored FROM used_members WHERE swarm_id = ?1 AND member_id = ?2",
+        params![swarm.to_string(), member.as_str()],
+        |r| Ok(read(r, 0)),
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+}
+
+/// The epoch of the latest session of `member`, 0 when it never had one. `None`: the member has
+/// no row, or the number does not read.
+pub(crate) fn last_epoch(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<u64>, StoreError> {
+    let last: Option<Option<i64>> = c
+        .query_row(
+            "SELECT last_epoch FROM used_members WHERE swarm_id = ?1 AND member_id = ?2",
+            params![swarm.to_string(), member.as_str()],
+            |r| Ok(r.get(0).ok()),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let last = last.flatten().and_then(|n| uint(n).ok());
+    Ok(last.filter(|n| *n <= MAX_NUMBER))
+}
+
+/// Notes that `member` has its session with `epoch`.
+pub(crate) fn set_last_epoch(
+    tx: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+    epoch: Epoch,
+) -> Result<(), StoreError> {
+    let changed = tx
+        .execute(
+            "UPDATE used_members SET last_epoch = ?3
+             WHERE swarm_id = ?1 AND member_id = ?2 AND last_epoch < ?3",
+            params![swarm.to_string(), member.as_str(), int(epoch.get())?],
         )
         .map_err(|e| sql_err(&e))?;
-    let rows = stmt.query_map(params![swarm.to_string(), member.as_str()], |r| {
-        Ok(read(r, 0))
-    });
-    let rows: Result<Vec<Used>, _> = rows.map_err(|e| sql_err(&e))?.collect();
-    let mut rows = rows.map_err(|e| sql_err(&e))?;
-    let one = rows.pop();
-    Ok(one.filter(|_| rows.is_empty()))
+    if changed == 1 { Ok(()) } else { Err(corrupt()) }
 }
 
 /// The columns `asked_by` and `restored`, from the column `at` on. What cannot be read says
@@ -58,7 +92,7 @@ pub(crate) fn record_in(
     let names = params![swarm.to_string(), member.as_str()];
     let known: bool = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM used_members NOT INDEXED
+            "SELECT EXISTS (SELECT 1 FROM used_members
                  WHERE swarm_id = ?1 AND member_id = ?2)",
             names,
             |r| r.get(0),
@@ -68,7 +102,8 @@ pub(crate) fn record_in(
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO used_members (swarm_id, member_id, asked_by) VALUES (?1, ?2, ?3)",
+        "INSERT INTO used_members (swarm_id, member_id, asked_by, last_epoch)
+         VALUES (?1, ?2, ?3, 0)",
         params![swarm.to_string(), member.as_str(), to_store(asked_by)?],
     )
     .map_err(|e| sql_err(&e))
@@ -156,25 +191,22 @@ pub(crate) fn record_policy_in(
         members.insert(parse::<MemberId>(&member)?, parent);
     }
     let mut used: BTreeMap<MemberId, Used> = BTreeMap::new();
-    let mut stmt = tx
-        .prepare(
-            "SELECT member_id, asked_by, restored FROM used_members NOT INDEXED
-             WHERE swarm_id = ?1",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let mut rows = stmt.query([swarm.to_string()]).map_err(|e| sql_err(&e))?;
-    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        let id = r.get::<_, String>(0).ok();
-        if let Some(id) = id.and_then(|id| id.parse().ok()) {
-            used.entry(id)
-                .and_modify(|two| *two = Used::default())
-                .or_insert(read(r, 1));
+    let mut new = Vec::new();
+    for id in members.keys().chain(members.values().flatten()) {
+        if let Some(row) = of(tx, swarm, id)? {
+            used.insert(id.clone(), row);
+        } else {
+            new.push(id);
         }
+    }
+    // A record that only the key does not find would be written a second time.
+    if !new.is_empty() && free_among(tx, swarm, &new)?.contains(&UsedId::Yes) {
+        return Err(StoreError::corrupt());
     }
     for (member, asked_by) in asked::of_policy(&members, |id| used.get(id).cloned()) {
         if used.contains_key(&member) {
             tx.execute(
-                "UPDATE used_members NOT INDEXED SET asked_by = ?3
+                "UPDATE used_members SET asked_by = ?3
                  WHERE swarm_id = ?1 AND member_id = ?2",
                 params![swarm.to_string(), member.as_str(), to_store(&asked_by)?],
             )
@@ -207,7 +239,7 @@ pub(crate) fn restore_in(
         .map_err(|e| sql_err(&e))?;
     let now = now.filter(|n| *n >= 0).ok_or_else(corrupt)?;
     tx.execute(
-        "UPDATE used_members NOT INDEXED SET restored = ?3
+        "UPDATE used_members SET restored = ?3
          WHERE swarm_id = ?1 AND member_id = ?2 AND restored IS NULL
              AND asked_by IS NOT '[]'",
         params![swarm.to_string(), member.as_str(), now],
@@ -220,58 +252,121 @@ pub(crate) fn restore_in(
 /// a used ID (SPEC §14.3): of whoever is or was a member, or has a session, an intent or a
 /// message. A parent was a member when its child was admitted or proposed. An ID that was only
 /// proposed is not used.
-pub(crate) const NAMING_ROWS: [(&str, &str, &[&str]); 7] = [
+pub(crate) const NAMING_ROWS: [(&str, &str, &[&str]); 8] = [
     ("deliveries", "swarm", &["sender", "recipient"]),
     ("intents", "swarm_id", &["member_id"]),
     ("lanes", "swarm", &["sender", "recipient"]),
     ("lineage", "swarm_id", &["member_id", "parent_member_id"]),
+    ("past_sessions", "swarm_id", &["member"]),
     ("proposals", "swarm_id", &["parent_member_id"]),
     ("sessions", "swarm_id", &["member"]),
     ("spawn_history", "swarm_id", &["member_id"]),
 ];
 
+/// What the records say of each of `members`, after one read of the whole table.
+fn free_among(
+    c: &Connection,
+    swarm: &SwarmId,
+    members: &[&MemberId],
+) -> Result<Vec<UsedId>, StoreError> {
+    let own = swarm.to_string();
+    let mut found = vec![UsedId::No; members.len()];
+    let mut unreadable = false;
+    // `+` keeps SQLite from a search by the key.
+    let mut stmt = c
+        .prepare("SELECT +member_id, +swarm_id FROM used_members")
+        .map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let text = |at: usize| r.get_ref(at).ok().and_then(|v| v.as_str().ok());
+        let (name, of) = (text(0), text(1));
+        let is_own = of == Some(&own);
+        unreadable |= is_own && !name.is_some_and(|n| MemberId::parse(n).is_ok());
+        for (member, used) in members.iter().zip(&mut found) {
+            if name != Some(member.as_str()) {
+                continue;
+            }
+            if is_own {
+                *used = UsedId::Yes;
+            } else if *used == UsedId::No && !registered(c, of)? {
+                *used = UsedId::WithoutSwarm;
+            }
+        }
+    }
+    if unreadable {
+        for used in found.iter_mut().filter(|u| **u != UsedId::Yes) {
+            *used = UsedId::Unreadable;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the ledger has the Swarm with this ID.
+fn registered(c: &Connection, id: Option<&str>) -> Result<bool, StoreError> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM swarms NOT INDEXED WHERE swarm_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql_err(&e))
+}
+
 impl SqliteStore {
-    /// Whether `member` is a used ID of `swarm`. SQLite looks for rows that hide one and
-    /// returns none of them.
-    pub(crate) fn used(&self, swarm: &SwarmId, member: &MemberId) -> Result<UsedId, StoreError> {
-        let has = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
-            self.conn
-                .query_row(&format!("SELECT EXISTS ({sql})"), args, |r| {
-                    r.get::<_, bool>(0)
-                })
-                .map_err(|e| sql_err(&e))
+    /// Whether each of `members` is a used ID of `swarm`. The caller knows the policy. Where no
+    /// record has the ID, one row of the member is enough, whether it reads or not: its record
+    /// is lost.
+    pub(crate) fn used(
+        &self,
+        swarm: &SwarmId,
+        members: &[&MemberId],
+    ) -> Result<Vec<UsedId>, StoreError> {
+        let has = |sql: &str, member: &MemberId| {
+            let of = params![swarm.to_string(), member.as_str()];
+            let has = self.conn.query_row(sql, of, |r| r.get::<_, bool>(0));
+            has.map_err(|e| sql_err(&e))
         };
-        let (swarm, member) = (swarm.to_string(), member.as_str());
-        if has(
-            "SELECT 1 FROM used_members NOT INDEXED WHERE swarm_id = ?1 AND member_id = ?2",
-            params![swarm, member],
-        )? {
-            return Ok(UsedId::Yes);
+        let mut found = vec![UsedId::Yes; members.len()];
+        let mut unknown = Vec::new();
+        let record =
+            "SELECT EXISTS (SELECT 1 FROM used_members WHERE swarm_id = ?1 AND member_id = ?2)";
+        for (member, slot) in members.iter().zip(&mut found) {
+            if !has(record, member)? {
+                unknown.push((*member, slot));
+            }
         }
-        if has(
-            concat!(
-                "SELECT 1 FROM used_members NOT INDEXED WHERE swarm_id = ?1 AND NOT ",
-                is_member_id!("member_id")
-            ),
-            params![swarm],
-        )? {
-            return Ok(UsedId::Unreadable);
+        if unknown.is_empty() {
+            return Ok(found);
         }
-        if has(
-            "SELECT 1 FROM used_members AS u NOT INDEXED WHERE u.member_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM swarms AS w NOT INDEXED
-                                 WHERE w.swarm_id = u.swarm_id)",
-            params![member],
-        )? {
-            return Ok(UsedId::WithoutSwarm);
+        let names: Vec<&MemberId> = unknown.iter().map(|(member, _)| *member).collect();
+        for ((member, slot), used) in unknown
+            .into_iter()
+            .zip(free_among(&self.conn, swarm, &names)?)
+        {
+            *slot = match used {
+                // The read of the table finds a record that its key does not find.
+                UsedId::Yes => UsedId::Unreadable,
+                UsedId::No => {
+                    let mut lost = false;
+                    for rows in [
+                        "SELECT EXISTS (SELECT 1 FROM lineage WHERE swarm_id = ?1 AND member_id = ?2)",
+                        "SELECT EXISTS (SELECT 1 FROM sessions WHERE swarm_id = ?1 AND member = ?2)",
+                        "SELECT EXISTS (SELECT 1 FROM past_sessions WHERE swarm_id = ?1 AND member = ?2)",
+                    ] {
+                        lost = lost || has(rows, member)?;
+                    }
+                    if lost { UsedId::Yes } else { UsedId::No }
+                }
+                other => other,
+            };
         }
-        Ok(UsedId::No)
+        Ok(found)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::is_member_id;
 
     /// SQL and `MemberId` agree on what a member ID is.
     #[test]

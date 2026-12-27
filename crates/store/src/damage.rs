@@ -37,6 +37,10 @@ impl DamageStore for SqliteStore {
         self.damage.take()
     }
 
+    fn take_details(&self) -> BTreeSet<String> {
+        self.details.take()
+    }
+
     fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>) {
         // IDs are hex text with a prefix: nothing in them needs escaping.
         let ids: Vec<String> = swarms.iter().map(|s| format!("\"{s}\"")).collect();
@@ -141,6 +145,14 @@ impl SqliteStore {
                 Seen::Yes
             }),
             _ if e.is_missing() => Ok(Seen::Yes),
+            Of::Swarm(swarm, _) => {
+                let seen = self.record(of)?;
+                if let (Seen::Yes, Some(epochs)) = (&seen, e.epochs()) {
+                    let line = format!("swarm {swarm}: {epochs}");
+                    self.details.borrow_mut().insert(line);
+                }
+                Ok(seen)
+            }
             of => self.record(of),
         }
     }

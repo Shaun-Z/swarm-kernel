@@ -25,6 +25,9 @@ mod tests {
     use swarm_kernel_store::{OpenError, SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{self, Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::{
+        COUNT_EPOCHS, EVERY_SESSION, ended, old_page, reopened, replaced,
+    };
     use swarm_kernel_testkit::vectors::authority_harness;
 
     use super::index_loss::lose;
@@ -199,6 +202,19 @@ mod tests {
             rows.map(Result::unwrap).collect()
         }
 
+        /// Changes sessions with SQL of the testkit: how many current ones there are more, or
+        /// less, afterwards.
+        fn change(&self, sql: &str, more: i64) {
+            let count = |db: &Connection| -> i64 {
+                let sql = "SELECT count(*) FROM sessions";
+                db.query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            let db = self.db();
+            let before = count(&db);
+            db.execute_batch(sql).unwrap();
+            assert_eq!(count(&db).wrapping_sub(before), more, "{sql}");
+        }
+
         fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, Refused> {
             let on = ConnectionId(match who {
                 "a" => 1,
@@ -273,19 +289,22 @@ mod tests {
 
         /// The latest session of `member`, over or not.
         fn latest(&self, member: &str) -> Value {
-            let sql = "SELECT session_id, epoch FROM sessions WHERE member = ?1
-                       ORDER BY epoch DESC LIMIT 1";
+            let sql = format!(
+                "SELECT session_id, epoch FROM {EVERY_SESSION} WHERE member = ?1
+                 ORDER BY epoch DESC LIMIT 1"
+            );
             let read = |r: &rusqlite::Row<'_>| {
                 Ok(json!({"session_id": r.get::<_, String>(0)?, "epoch": r.get::<_, i64>(1)?}))
             };
-            self.db().query_row(sql, [member], read).unwrap()
+            self.db().query_row(&sql, [member], read).unwrap()
         }
 
         /// Whether the session is recorded as ended.
         fn ended(&self, session: &Value) -> bool {
-            let sql = "SELECT ended_at IS NOT NULL FROM sessions WHERE session_id = ?1";
+            let sql =
+                format!("SELECT ended_at IS NOT NULL FROM {EVERY_SESSION} WHERE session_id = ?1");
             let id = session["session_id"].as_str().unwrap();
-            self.db().query_row(sql, [id], |r| r.get(0)).unwrap()
+            self.db().query_row(&sql, [id], |r| r.get(0)).unwrap()
         }
 
         fn spawn(&mut self, who: &str, name: &str) {
@@ -307,10 +326,30 @@ mod tests {
 
         /// A kernel before schema 19 gave the name of a member that had ended to a new one.
         fn spawn_as_an_older_kernel(&mut self, name: &str) {
-            let sql = "DELETE FROM used_members WHERE member_id = ?1";
-            assert_eq!(self.db().execute(sql, [name]).unwrap(), 1);
+            const OF_A_GENERATION: [&str; 3] = ["lineage", "intents", "member_launch"];
+            let last =
+                format!("SELECT max(generation) || '' FROM lineage WHERE member_id = '{name}'");
+            let next = self.rows(&last)[0].parse::<u64>().unwrap().wrapping_add(1);
+            // This kernel gives a name to nobody else while any row says who had it. So the
+            // rows of the first holder have another name for the time of the spawn.
+            let rename = |from: &str, to: &str| {
+                let tables = OF_A_GENERATION.map(|t| (t, "member_id")).into_iter();
+                let sessions = ["sessions", "past_sessions"].map(|t| (t, "member"));
+                let sql = tables.chain(sessions).map(|(t, column)| {
+                    format!("UPDATE {t} SET {column} = '{to}' WHERE {column} = '{from}';")
+                });
+                sql.collect::<String>()
+            };
+            let away = rename(name, "first-holder");
+            let lost = format!("{away} DELETE FROM used_members WHERE member_id = '{name}'");
+            self.db().execute_batch(&lost).unwrap();
             self.spawn("a", name);
+            let later = OF_A_GENERATION
+                .map(|t| format!("UPDATE {t} SET generation = {next} WHERE member_id = '{name}';"));
+            let back = rename("first-holder", name);
             // As the upgrade of such a ledger leaves it.
+            let all = format!("{} {back} {COUNT_EPOCHS}", later.concat());
+            self.db().execute_batch(&all).unwrap();
             let again = format!("SELECT member_id FROM used_members WHERE member_id = '{name}'");
             assert_eq!(self.rows(&again), [name]);
         }
@@ -420,20 +459,24 @@ mod tests {
 
         /// An older kernel ended no session. A later one of the same member replaced it.
         fn as_an_older_kernel_left_it(&self) {
-            let sql = "UPDATE sessions AS s SET state = 'open', ended_at = NULL, end_reason = NULL,
-                           replaced_at = (SELECT s.ended_at FROM sessions AS t
-                               WHERE t.swarm_id = s.swarm_id AND t.member = s.member
-                                   AND t.epoch = s.epoch + 1)
-                           WHERE end_reason = 'authority_changed';
-                       UPDATE deliveries SET stranded = 0";
-            self.db().execute_batch(sql).unwrap();
+            let sql = format!(
+                "UPDATE past_sessions AS s SET replaced_at = ended_at, ended_at = NULL,
+                     end_reason = NULL
+                 WHERE end_reason = 'authority_changed'
+                     AND EXISTS (SELECT 1 FROM {EVERY_SESSION} AS t WHERE t.swarm_id = s.swarm_id
+                         AND t.member = s.member AND t.epoch = s.epoch + 1);
+                 {}
+                 UPDATE deliveries SET stranded = 0",
+                reopened("end_reason = 'authority_changed'")
+            );
+            self.db().execute_batch(&sql).unwrap();
         }
 
         fn sessions(&self) -> Vec<String> {
-            self.rows(
+            self.rows(&format!(
                 "SELECT member || epoch || ' ' || coalesce(ended_at, 'open') || ' '
-                     || coalesce(end_reason, '-') FROM sessions ORDER BY 1",
-            )
+                     || coalesce(end_reason, '-') FROM {EVERY_SESSION} ORDER BY 1"
+            ))
         }
 
         fn switch_params(&mut self, more: &Value) -> Value {
@@ -560,13 +603,9 @@ mod tests {
             let db = w.db();
             db.execute("DELETE FROM intents WHERE kind = 'archive'", [])
                 .unwrap();
-            let sql = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
-                       WHERE session_id = ?1";
             let id = old["session_id"].as_str().unwrap();
-            assert_eq!(db.execute(sql, [id]).unwrap(), 1);
-            let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'authority_changed'
-                       WHERE member = 'bob'";
-            assert_eq!(db.execute(sql, []).unwrap(), 1);
+            w.change(&reopened(&format!("session_id = '{id}'")), 1);
+            w.change(&ended("member = 'bob'", 1, "authority_changed"), -1);
             w.spawn_as_an_older_kernel("x");
             w
         }
@@ -683,8 +722,7 @@ mod tests {
             let (mut w, old) = without_x(Back::Online);
             w.spawn_as_an_older_kernel("x");
             w.as_an_older_kernel_left_it();
-            let open = "SELECT member || epoch FROM sessions
-                            WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+            let open = "SELECT member || epoch FROM sessions ORDER BY 1";
             assert_eq!(
                 w.rows(open),
                 ["bob1", "lead2", "x1", "y1"],
@@ -1192,8 +1230,7 @@ mod tests {
     fn a_change_of_authority_strands_every_bound_delivery() {
         for change in CHANGES {
             let (mut w, p) = World::before(change);
-            let sql = "UPDATE sessions SET state = 'ended', ended_at = 1, end_reason = 'lost' WHERE member = 'bob'";
-            assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+            w.change(&ended("member = 'bob'", 1, "lost"), -1);
             w.finish(change, &p).unwrap();
             for name in ["bob", "x"] {
                 assert_eq!(
@@ -1396,9 +1433,7 @@ mod tests {
         const STATES: &str = "SELECT recipient || ' ' || state FROM deliveries ORDER BY 1";
         let mut w = World::native_with_messages();
         // No session any more, as this kernel leaves it.
-        let over = "UPDATE sessions SET state = 'ended', ended_at = 1,
-            end_reason = 'authority_changed'";
-        assert_eq!(w.db().execute(over, []).unwrap(), 2);
+        w.change(&ended("true", 1, "authority_changed"), -2);
         w = w.restarted();
         assert_eq!(w.rows(STATES), ["bob dispatching", "lead queued"]);
         let (mut policy, revision) = w.policy();
@@ -1584,18 +1619,42 @@ mod tests {
                         |r| r.get(0),
                     )
                     .unwrap();
-                let old = w.rows(&format!(
-                    "SELECT quote({column}) FROM sessions WHERE rowid = {row}"
-                ));
+                // The end of a session that is open is a row of the sessions that are over.
+                let over = ["ended_at", "replaced_at"].contains(&column);
+                let old = if over {
+                    Vec::new()
+                } else {
+                    w.rows(&format!(
+                        "SELECT quote({column}) FROM sessions WHERE rowid = {row}"
+                    ))
+                };
                 let set = |w: &World, to: &str| {
                     let sql = format!("UPDATE sessions SET {column} = {to} WHERE rowid = {row}");
                     assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
                 };
-                set(&w, value);
+                let id = format!("session_id = '{BOB}'");
+                if over {
+                    let end = if column == "ended_at" {
+                        ended(&id, 5, "lost")
+                    } else {
+                        replaced(&id, 5)
+                    };
+                    w.change(&(end + &old_page(&id)), 0);
+                    let sql = format!("UPDATE past_sessions SET {column} = {value} WHERE {id}");
+                    assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
+                } else {
+                    set(&w, value);
+                }
                 let before = w.h.service.store().snapshot().unwrap();
-                assert_eq!(w.finish(change, &p).unwrap_err(), "corrupt_store", "{case}");
+                let r = w.finish(change, &p);
+                assert_eq!(r, Err("corrupt_store".to_owned()), "{case}");
                 assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
-                set(&w, &old[0]);
+                if over {
+                    let sql = format!("DELETE FROM past_sessions WHERE {id}");
+                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                } else {
+                    set(&w, &old[0]);
+                }
                 // The kernel serves a Swarm again only after a start.
                 let World { h, n } = w;
                 let mut w = World {
@@ -1605,7 +1664,7 @@ mod tests {
                 assert!(w.h.service.take_notes().is_empty(), "{case}");
                 w.finish(change, &p)
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
-                let open = w.rows("SELECT member FROM sessions WHERE ended_at IS NULL");
+                let open = w.rows("SELECT member FROM sessions");
                 let bound: &[&str] = if change == Change::Kernel {
                     &["lead"]
                 } else {
@@ -1653,10 +1712,8 @@ mod tests {
                     let old = w.latest("bob");
                     assert_eq!(old["session_id"], BOB);
                     w.commit(&[], "bob", None).unwrap();
-                    let open =
-                        "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
-                        WHERE session_id = ?1 AND end_reason = 'terminated'";
-                    assert_eq!(w.db().execute(open, [BOB]).unwrap(), 1);
+                    let his = format!("session_id = '{BOB}' AND end_reason = 'terminated'");
+                    w.change(&reopened(&his), 1);
                     let mut p = w.before_take_over(&[], &[LEAD_BACK]);
                     let set = |w: &World, to: &str| {
                         let sql = "UPDATE sessions SET swarm_id = ?1 WHERE session_id = ?2";
@@ -1696,7 +1753,9 @@ mod tests {
                     }
                     w.finish(Change::Kernel, &p)
                         .unwrap_or_else(|e| panic!("{case}: {e}"));
-                    let why = format!("SELECT end_reason FROM sessions WHERE session_id = '{BOB}'");
+                    let why = format!(
+                        "SELECT end_reason FROM {EVERY_SESSION} WHERE session_id = '{BOB}'"
+                    );
                     assert_eq!(w.rows(&why), ["authority_changed"], "{case}");
                     for who in ["a", "b"] {
                         w.attach(who);
@@ -1711,9 +1770,9 @@ mod tests {
     }
 
     /// The two directions beside an open row without a Swarm that names nobody of this one, or
-    /// nobody readably (#886), or whose end cannot be read: the hand-backs go on, the switch
-    /// does not. What a hand-back passed over ends at the next
-    /// switch after the repair.
+    /// nobody readably (#886): the hand-backs go on, the switch does not. What a hand-back
+    /// passed over ends at the next switch after the repair. A row that names a member of the
+    /// policy stops both, also when another row says that it is over.
     #[test]
     fn a_row_without_a_swarm_that_names_no_member_stops_only_the_switch() {
         let damages = [
@@ -1731,27 +1790,42 @@ mod tests {
                     assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
                 };
                 let over = format!(
-                    "SELECT coalesce(end_reason, 'open') FROM sessions WHERE session_id = '{BOB}'"
+                    "SELECT coalesce(end_reason, 'open') FROM {EVERY_SESSION}
+                     WHERE session_id = '{BOB}' ORDER BY ended_at"
                 );
-                set(&w, &format!("swarm_id = 'x', {damage}"));
-                if change == Change::Offline && damage.starts_with("ended_at") {
-                    // The end contradicts the state, which the offline command refuses anywhere.
-                    assert_eq!(w.finish(change, &p).unwrap_err(), "corrupt_store");
+                let id = format!("session_id = '{BOB}'");
+                let twice = damage.starts_with("ended_at");
+                if twice {
+                    // The row is open and over at once, and its end cannot be read.
+                    set(&w, "swarm_id = 'x'");
+                    w.change(&(ended(&id, 5, "lost") + &old_page(&id)), 0);
+                    let sql = format!("UPDATE past_sessions SET {damage} WHERE {id}");
+                    assert_eq!(w.loose().execute(&sql, []).unwrap(), 1, "{case}");
+                } else {
+                    set(&w, &format!("swarm_id = 'x', {damage}"));
+                }
+                if change != Change::Kernel && twice {
+                    // The row is open and names `bob`, whom the policy has.
+                    let r = w.finish(change, &p);
+                    assert_eq!(r, Err("corrupt_store".to_owned()), "{case}");
                     continue;
                 }
                 if change != Change::Kernel {
-                    w.finish(change, &p).unwrap();
+                    w.finish(change, &p)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
                     p = w.before_take_over(&[], &[LEAD_BACK]);
                 }
                 let before = w.h.service.store().snapshot().unwrap();
                 let r = w.finish(Change::Kernel, &p);
                 assert_eq!(r.unwrap_err(), "corrupt_store", "{case}");
                 assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
-                assert_eq!(w.rows(&over), ["open"], "{case}");
-                set(
-                    &w,
-                    &format!("swarm_id = '{SWARM}', member = 'bob', ended_at = NULL"),
-                );
+                let both: &[&str] = if twice { &["open", "lost"] } else { &["open"] };
+                assert_eq!(w.rows(&over), both, "{case}");
+                set(&w, &format!("swarm_id = '{SWARM}', member = 'bob'"));
+                if twice {
+                    let sql = format!("DELETE FROM past_sessions WHERE {id}");
+                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                }
                 let World { h, n } = w;
                 let mut w = World {
                     h: h.restart().unwrap(),
@@ -1810,8 +1884,7 @@ mod tests {
             "operation_id": "end-x"});
         w.done("operator", "member.terminate", &p);
         let db = w.db();
-        let reopen = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE member = 'x'";
-        assert_eq!(db.execute(reopen, []).unwrap(), 1);
+        w.change(&reopened("member = 'x'"), 1);
         let ended: i64 = db
             .query_row(
                 "SELECT terminated_at FROM lineage WHERE member_id = 'x'",
@@ -1867,8 +1940,7 @@ mod tests {
             "operation_id": "end-kid"});
         w.done("operator", "member.terminate", &p);
         let id = kid["session_id"].as_str().unwrap();
-        let reopen = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE session_id = ?1";
-        assert_eq!(w.db().execute(reopen, [id]).unwrap(), 1);
+        w.change(&reopened(&format!("session_id = '{id}'")), 1);
         let times = w.rows(
             "SELECT transition_id || ' ' || committed_at FROM paseo_swarm_transitions ORDER BY 1",
         );
@@ -1937,14 +2009,11 @@ mod tests {
     /// A session that is over cannot act again: its row stops no switch, whatever it names.
     #[test]
     fn a_row_without_a_swarm_that_is_over_stops_no_switch() {
-        for over in [
-            "state = 'ended', ended_at = 5, end_reason = 'archived'",
-            "replaced_at = 5",
-        ] {
+        let id = format!("session_id = '{BOB}'");
+        for over in [ended(&id, 5, "archived"), replaced(&id, 5)] {
             let (mut w, p) = World::before(Change::Kernel);
-            let sql = format!(
-                "UPDATE sessions SET swarm_id = 'x', member = '?', {over} WHERE session_id = '{BOB}'"
-            );
+            w.change(&over, -1);
+            let sql = format!("UPDATE past_sessions SET swarm_id = 'x', member = '?' WHERE {id}");
             assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{over}");
             w.finish(Change::Kernel, &p)
                 .unwrap_or_else(|e| panic!("{over}: {e}"));
@@ -1958,10 +2027,12 @@ mod tests {
         let mut w = World::new();
         w.hand_back(Back::Online);
         w.as_an_older_kernel_left_it();
-        let all = "SELECT session_id || swarm_id || member || epoch || driver || hex(binding) ||
-                   quote(ended_at) || quote(end_reason) || quote(replaced_at) FROM sessions
-                   ORDER BY rowid";
-        let before = w.rows(all);
+        let all = format!(
+            "SELECT session_id || swarm_id || member || epoch || driver || hex(binding) ||
+                 quote(ended_at) || quote(end_reason) || quote(replaced_at) FROM {EVERY_SESSION}
+             ORDER BY ended_at, replaced_at, row"
+        );
+        let before = w.rows(&all);
         assert_eq!(before.len(), 3);
         let World { h, n } = w;
         let mut w = World {
@@ -1969,9 +2040,9 @@ mod tests {
             n,
         };
         assert!(w.h.service.take_notes().is_empty());
-        assert_eq!(w.rows(all), before);
+        assert_eq!(w.rows(&all), before);
         w.take_over(&[], &[LEAD_BACK]).unwrap();
-        let open = w.rows("SELECT member || epoch FROM sessions WHERE ended_at IS NULL");
+        let open = w.rows("SELECT member || epoch FROM sessions");
         assert_eq!(open, ["lead2"]);
     }
 
@@ -3157,7 +3228,7 @@ mod tests {
             let of = table.clone();
             cases.push((table, Box::new(move |w| plant(w, &of, &column))));
         }
-        assert_eq!(cases.len(), 16);
+        assert_eq!(cases.len(), 17);
         for (table, set) in [
             ("swarm_authority", "driver_epoch = 1"),
             ("swarm_authority", "worker_generation = 1"),
@@ -3336,8 +3407,7 @@ mod tests {
 
         /// The current sessions of `lead` and `bob`, and the live credentials.
         fn power(&self) -> (Vec<String>, Vec<String>) {
-            let open = "SELECT member || ' ' || suspended FROM sessions
-                        WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+            let open = "SELECT member || ' ' || suspended FROM sessions ORDER BY 1";
             let live = "SELECT state FROM credentials WHERE state = 'live'";
             (self.rows(open), self.rows(live))
         }

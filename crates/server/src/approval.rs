@@ -243,6 +243,7 @@ impl<S: Store> Service<S> {
     fn members_with_a_past(&self, swarm: &SwarmId, next: &Policy) -> Result<Facts, KernelError> {
         let committed = self.committed_policy(swarm)?;
         let (mut adopted, mut returning) = (Vec::new(), Vec::new());
+        let mut new: Vec<&MemberId> = Vec::new();
         for m in next.members() {
             if committed
                 .as_ref()
@@ -258,9 +259,12 @@ impl<S: Store> Service<S> {
                 });
                 continue;
             }
-            const KIND: &str = "used member ID";
-            match self.store.used_id(swarm, &m.id)? {
-                UsedId::Yes => returning.push(m.id.clone()),
+            new.push(&m.id);
+        }
+        const KIND: &str = "used member ID";
+        for (id, used) in new.iter().zip(self.store.used_ids(swarm, &new)?) {
+            match used {
+                UsedId::Yes => returning.push((*id).clone()),
                 UsedId::No => {}
                 UsedId::Unreadable => return Err(self.damaged(swarm, KIND)),
                 UsedId::WithoutSwarm => return Err(self.damaged_unnamed(KIND)),

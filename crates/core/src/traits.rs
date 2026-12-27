@@ -64,10 +64,38 @@ impl FaultInjector for NoFaults {
 
 /// Can only be made by [`StoreError::corrupt`] and [`StoreError::missing`]: `clippy.toml`
 /// refuses those outside the stores, which record whose the damage is (SPEC §15.11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsound {
     missing: bool,
     unproven: Option<CredentialId>,
+    epochs: Option<Epochs>,
+}
+
+/// What a ledger says of the epochs of one member, in three places that must agree (SPEC §15.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Epochs {
+    pub member: MemberId,
+    /// Of its open session.
+    pub live: Option<u64>,
+    /// The highest one of its sessions that are over.
+    pub past: Option<u64>,
+    /// The one stored with its ID. `None`: the ID has no record, or the number does not read.
+    pub last: Option<u64>,
+}
+
+impl std::fmt::Display for Epochs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |n: Option<u64>| n.map_or_else(|| "none".to_owned(), |n| n.to_string());
+        write!(
+            f,
+            "the stored session epochs of member {} do not agree: open session {}, highest past \
+             session {}, last_epoch {}; no new session until they do",
+            self.member,
+            shown(self.live),
+            shown(self.past),
+            shown(self.last)
+        )
+    }
 }
 
 impl StoreError {
@@ -76,6 +104,7 @@ impl StoreError {
         StoreError::Corrupt(Unsound {
             missing: false,
             unproven: None,
+            epochs: None,
         })
     }
 
@@ -86,6 +115,7 @@ impl StoreError {
         StoreError::Corrupt(Unsound {
             missing: true,
             unproven: None,
+            epochs: None,
         })
     }
 
@@ -99,6 +129,26 @@ impl StoreError {
                 ..u
             }),
             other => other,
+        }
+    }
+
+    /// The same error, met because the epochs of a member do not agree: the operator's log
+    /// names them.
+    #[must_use]
+    pub fn with_epochs(self, epochs: Epochs) -> Self {
+        match self {
+            StoreError::Corrupt(u) => StoreError::Corrupt(Unsound {
+                epochs: Some(epochs),
+                ..u
+            }),
+            other => other,
+        }
+    }
+
+    pub const fn epochs(&self) -> Option<&Epochs> {
+        match self {
+            StoreError::Corrupt(u) => u.epochs.as_ref(),
+            _ => None,
         }
     }
 
@@ -411,6 +461,11 @@ pub trait DamageStore {
     /// Whether damage of `swarm` must look like a missing row to the current reader.
     /// Also when that cannot be read.
     fn conceals(&self, swarm: &SwarmId) -> bool;
+
+    /// What else the log says of the damage met since the last call, one line each.
+    fn take_details(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
 
     /// Records what an earlier [`Self::take_damage`] took.
     fn put_damage(&self, damage: BTreeSet<Damage>);
@@ -906,6 +961,9 @@ pub enum Lookups {
     /// In the tables, for a request that takes power away: an index that lost a row leaves
     /// nothing alive.
     Tables,
+    /// As [`Self::Tables`], for a revocation. A session that is current and over at once stops
+    /// it as little as it stops [`Self::PastDamage`].
+    Revocation,
     /// As [`Self::Tables`], for a request that does nothing else. The lists of intents,
     /// proposals and deliveries pass over a row that cannot be read, and record it. Such a
     /// row gives nobody power, and it waits for the repair.

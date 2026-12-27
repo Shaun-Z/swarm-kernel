@@ -29,6 +29,7 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::{Harness, NoTokens, Response, SWARM};
+    use swarm_kernel_testkit::session_rows::{COUNT_EPOCHS, replaced};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -214,14 +215,21 @@ mod tests {
             "UPDATE sessions SET epoch = 7 WHERE member = 'alice'",
             false,
         ),
+        // Open, and over as well.
         (
-            "sessions",
-            "UPDATE sessions SET ended_at = 1 WHERE member = 'kid'",
+            "past_sessions",
+            "INSERT INTO past_sessions (session_id, swarm_id, member, epoch, driver, binding,
+                 suspended, ended_at)
+             SELECT session_id, swarm_id, member, epoch, driver, binding, suspended, 1
+             FROM sessions WHERE member = 'kid'",
             false,
         ),
         (
-            "sessions",
-            "UPDATE sessions SET replaced_at = 1 WHERE member = 'kid'",
+            "past_sessions",
+            "INSERT INTO past_sessions (session_id, swarm_id, member, epoch, driver, binding,
+                 suspended, replaced_at)
+             SELECT session_id, swarm_id, member, epoch, driver, binding, suspended, 1
+             FROM sessions WHERE member = 'kid'",
             false,
         ),
         (
@@ -372,12 +380,15 @@ mod tests {
 
     /// `alice` gets a newer session.
     fn replace_alice(h: &H) {
+        let his = format!("session_id = '{ALICE}'");
         raw(h)
             .execute_batch(&format!(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                 SELECT '{NEXT}', swarm_id, member, 2, driver, 'open', 0, binding
-                 FROM sessions WHERE session_id = '{ALICE}';
-                 UPDATE sessions SET replaced_at = {NOW} WHERE session_id = '{ALICE}'"
+                "{}
+                 INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                 SELECT '{NEXT}', swarm_id, member, 2, driver, 0, binding
+                 FROM past_sessions WHERE {his};
+                 {COUNT_EPOCHS}",
+                replaced(&his, NOW)
             ))
             .unwrap();
     }
@@ -411,7 +422,8 @@ mod tests {
                 let r = call(&mut h, "operator", "member.terminate", &p);
                 assert!(r.ok().is_some(), "{epoch} {scope}: {r:?}");
                 assert_eq!(live(&h), [true, false], "{epoch} {scope}");
-                let sql = "SELECT count(*) FROM sessions WHERE member = 'kid' AND ended_at > 0";
+                let sql =
+                    "SELECT count(*) FROM past_sessions WHERE member = 'kid' AND ended_at > 0";
                 let ended: i64 = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
                 assert_eq!(ended, 1, "{epoch} {scope}");
             }

@@ -234,11 +234,17 @@ mod tests {
                 if rows.is_empty() {
                     return false;
                 }
-                let copy = format!("CREATE TABLE sound.{t} AS SELECT rowid AS r_, * FROM main.{t}");
-                db.execute_batch(&copy).unwrap();
                 let columns = columns(&db, t).join(", ");
+                let (row, r) = if t == NO_ROWID {
+                    ("", "")
+                } else {
+                    ("rowid AS r_, ", "r_, ")
+                };
+                let copy = format!("CREATE TABLE sound.{t} AS SELECT {row}* FROM main.{t}");
+                db.execute_batch(&copy).unwrap();
                 restore += &format!(
-                    "INSERT INTO main.{t} (rowid, {columns}) SELECT r_, {columns} FROM sound.{t};"
+                    "INSERT INTO main.{t} ({}{columns}) SELECT {r}{columns} FROM sound.{t};",
+                    r.replace("r_", "rowid")
                 );
                 true
             });
@@ -329,7 +335,9 @@ mod tests {
     ];
     /// The tables a credential rests on get every value in every row; of the others, one
     /// row gets the last three. (All values in all rows: 1,929 cases, three minutes.)
-    const IDENTITY: [&str; 3] = ["credentials", "principals", "sessions"];
+    const IDENTITY: [&str; 4] = ["credentials", "principals", "sessions", "past_sessions"];
+    /// The table whose rows have no number.
+    const NO_ROWID: &str = "used_members";
 
     /// Values of `VALUES` in every column of rows of `tables`, and each of the rows deleted.
     fn cases(db: &Connection, tables: &[String]) -> Vec<String> {
@@ -337,13 +345,31 @@ mod tests {
         for t in tables {
             let identity = IDENTITY.contains(&t.as_str());
             let (limit, skip) = if identity { (12, 0) } else { (1, 3) };
-            let rows = format!("SELECT CAST(rowid AS TEXT) FROM {t} LIMIT {limit}");
-            let rows = strings(db, &rows);
+            let of = if t == NO_ROWID {
+                "'member_id = ' || quote(member_id) || ' AND swarm_id = ' || quote(swarm_id)"
+            } else {
+                "'rowid = ' || rowid"
+            };
+            let rows = strings(db, &format!("SELECT {of} FROM {t} LIMIT {limit}"));
             for r in rows {
-                out.push(format!("DELETE FROM {t} WHERE rowid = {r}"));
+                out.push(format!("DELETE FROM {t} WHERE {r}"));
                 for c in columns(db, t) {
                     for v in VALUES.iter().skip(skip) {
-                        out.push(format!("UPDATE {t} SET {c} = {v} WHERE rowid = {r}"));
+                        out.push(format!("UPDATE {t} SET {c} = {v} WHERE {r}"));
+                    }
+                }
+                if t != "sessions" {
+                    continue;
+                }
+                // It is open, and over as well.
+                for c in ["ended_at", "end_reason", "replaced_at"] {
+                    for v in VALUES {
+                        out.push(format!(
+                            "INSERT INTO past_sessions (session_id, swarm_id, member, epoch, driver,
+                                 binding, suspended, {c})
+                             SELECT session_id, swarm_id, member, epoch, driver, binding,
+                                 suspended, {v} FROM sessions WHERE {r}"
+                        ));
                     }
                 }
             }
@@ -452,11 +478,8 @@ mod tests {
             (OP2, &["bob"]),
         ] {
             assert!(r.damage(sql));
-            let open = format!(
-                "SELECT CAST(rowid AS TEXT) FROM main.sessions AS s WHERE driver = '{id}'
-                 AND ended_at IS NULL AND (replaced_at IS NULL OR epoch = (SELECT MAX(epoch)
-                    FROM main.sessions AS t WHERE t.swarm_id = s.swarm_id AND t.member = s.member))"
-            );
+            let open =
+                format!("SELECT CAST(rowid AS TEXT) FROM main.sessions WHERE driver = '{id}'");
             if !r.revoke(id) {
                 // Only the principal's own row may stop it.
                 if !sql.contains(" principals ") {
@@ -560,8 +583,9 @@ mod tests {
         let c = columns(&r.db, "sessions").join(", ");
         let sql = format!(
             "BEGIN IMMEDIATE; DELETE FROM main.sessions; INSERT INTO main.sessions (rowid, {c})
-             SELECT r_, {c} FROM sound.sessions; COMMIT"
+             SELECT r_, {c} FROM sound.sessions; DELETE FROM main.past_sessions; COMMIT"
         );
+        assert!(!r.tables.iter().any(|t| t == "past_sessions"));
         r.db.execute_batch(&sql).unwrap();
         // A Swarm whose damage was met is served again only after a restart.
         assert!(r.restart());

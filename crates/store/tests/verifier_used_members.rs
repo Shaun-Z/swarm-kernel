@@ -15,6 +15,7 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::EVERY_SESSION;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -278,8 +279,7 @@ mod tests {
         fn session(&self, name: &str) -> Value {
             let sql = |what: &str| {
                 format!(
-                    "SELECT {what} FROM sessions WHERE swarm_id = '{SWARM}' AND member = '{name}'
-                     AND ended_at IS NULL AND replaced_at IS NULL"
+                    "SELECT {what} FROM sessions WHERE swarm_id = '{SWARM}' AND member = '{name}'"
                 )
             };
             let epoch: u64 = self.rows(&sql("CAST(epoch AS TEXT)"))[0].parse().unwrap();
@@ -408,13 +408,15 @@ mod tests {
         let holders = "SELECT quote(swarm_id) || quote(member_id) || quote(generation) ||
              quote(parent_member_id) || quote(state) || quote(admitted_at) || quote(terminated_at)
              || quote(terminated_reason) FROM lineage ORDER BY 1";
-        let sessions = "SELECT quote(session_id) || quote(member) || quote(epoch) ||
-             quote(ended_at) || quote(end_reason) FROM sessions ORDER BY 1";
-        let before = (w.rows(holders), w.rows(sessions));
+        let sessions = format!(
+            "SELECT quote(session_id) || quote(member) || quote(epoch) ||
+             quote(ended_at) || quote(end_reason) FROM {EVERY_SESSION} ORDER BY 1"
+        );
+        let before = (w.rows(holders), w.rows(&sessions));
         assert_eq!(before.0.len(), 4);
         w = w.restart();
         assert!(w.served(SWARM) && w.served(OTHER));
-        assert_eq!((w.rows(holders), w.rows(sessions)), before);
+        assert_eq!((w.rows(holders), w.rows(&sessions)), before);
         assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"]);
         assert_eq!(w.used(OTHER), ["bob", "lead"]);
         for name in ["kid", "late"] {
@@ -431,8 +433,9 @@ mod tests {
             "intent_id": create, "binding": {"kind": "paseo", "handle": "agent-late"}});
         w.done("a", "session.bind", &p);
         for (n, sends) in [(1, false), (2, true)] {
-            let sql =
-                format!("SELECT session_id FROM sessions WHERE member = 'kid' AND epoch = {n}");
+            let sql = format!(
+                "SELECT session_id FROM {EVERY_SESSION} WHERE member = 'kid' AND epoch = {n}"
+            );
             let from = json!({"session_id": w.rows(&sql)[0], "epoch": n});
             let p = json!({"swarm_id": SWARM, "from": from, "to": "lead", "thread_id": "t",
                 "summary": "s", "body": "b", "idempotency_key": format!("k{n}")});
@@ -544,9 +547,9 @@ mod tests {
                 ),
             ),
             (
-                "sessions",
+                "past_sessions",
                 copied(
-                    "sessions",
+                    "past_sessions",
                     "member = 'kid' AND epoch = 1",
                     &[
                         ("session_id", "'sess_7123456789ABCDEFGHJKMNPQRS'"),
@@ -609,12 +612,13 @@ mod tests {
                 let (table, column) = match place {
                     "lineage" | "intents" => (place, "member_id"),
                     "proposal parent" => ("proposals", "parent_member_id"),
-                    "sessions" => (place, "member"),
+                    "past_sessions" => (place, "member"),
                     "sender" | "recipient" => ("deliveries", place),
                     _ => ("lanes", place.split_once(' ').unwrap().1),
                 };
+                let last = i32::from(place == "past_sessions");
                 let record = format!(
-                    "INSERT INTO used_members VALUES ('{SWARM}', 'solo', '[\"{A}\"]', NULL)"
+                    "INSERT INTO used_members VALUES ('{SWARM}', 'solo', '[\"{A}\"]', NULL, {last})"
                 );
                 let w = World::old(&format!("{change}; {record}"));
                 w.one(&format!(
@@ -687,45 +691,33 @@ mod tests {
         }
     }
 
-    /// Runs `sql` on the used IDs as damage in the file does it: an index of the table keeps
-    /// what it had. `PRAGMA quick_check` does not see that.
-    fn behind_the_index(w: &World, sql: &str) {
-        let step = |change: &str| {
-            let db = w.db();
-            db.execute_batch("PRAGMA writable_schema = ON").unwrap();
-            let version: i64 = db
-                .query_row("PRAGMA schema_version", [], |r| r.get(0))
-                .unwrap();
-            let next = version.saturating_add(1);
-            db.execute_batch(&format!("{change}; PRAGMA schema_version = {next}"))
-                .unwrap();
-        };
-        let of = "FROM sqlite_schema WHERE tbl_name = 'used_members' AND type =";
-        let table = w.rows(&format!("SELECT quote(sql) {of} 'table'")).remove(0);
-        let indexes = w.rows(&format!(
-            "SELECT quote(name) || ', ''used_members'', ' || rootpage || ', ' || quote(sql)
-             {of} 'index'"
-        ));
-        step(&format!(
-            "DELETE {of} 'index'; UPDATE sqlite_schema SET sql = 'CREATE TABLE used_members
-                 (swarm_id TEXT NOT NULL, member_id TEXT NOT NULL, asked_by TEXT, restored INTEGER)
-                 STRICT'
-             WHERE name = 'used_members'"
-        ));
-        w.one(sql);
-        let mut back =
-            format!("UPDATE sqlite_schema SET sql = {table} WHERE name = 'used_members'");
-        for index in indexes {
-            back.push_str(&format!(
-                "; INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql)
-                     VALUES ('index', {index})"
-            ));
+    /// Changes a used ID of `SWARM` where it stands in the file, as damage does it: the row
+    /// keeps its place among the others. `PRAGMA quick_check` does not see that.
+    fn in_the_file(w: &World, from: &str, to: &str) {
+        assert_eq!(from.len(), to.len());
+        let busy = "PRAGMA wal_checkpoint(TRUNCATE)";
+        assert_eq!(w.db().query_row(busy, [], |r| r.get(0)), Ok(0));
+        let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let mut bytes = std::fs::read(&file).unwrap();
+        // The key of the row: the member and then the Swarm.
+        let key = format!("{from}{SWARM}").into_bytes();
+        let at: Vec<usize> = (bytes.windows(key.len()).enumerate())
+            .filter_map(|(at, w)| (w == key).then_some(at))
+            .collect();
+        assert!(!at.is_empty(), "{from}");
+        for at in at {
+            bytes[at..][..to.len()].copy_from_slice(to.as_bytes());
         }
-        step(&back);
-        assert_eq!(w.rows("PRAGMA quick_check"), ["ok"], "{sql}");
+        std::fs::write(&file, bytes).unwrap();
+        // A commit, so that no other connection goes on with the pages it has read.
+        w.one(&format!(
+            "UPDATE swarms SET swarm_id = swarm_id WHERE swarm_id = '{SWARM}'"
+        ));
+        assert_eq!(w.rows("PRAGMA quick_check"), ["ok"], "{from}");
+        assert!(w.used(SWARM).contains(&to.to_owned()), "{to}");
     }
 
-    /// One changed row, and the index still has the old name: the start does not serve the
+    /// One changed row at the place of the old name: the start does not serve the
     /// Swarm. Whoever is made afterwards is recorded.
     #[test]
     fn a_stale_index_hides_no_lost_record() {
@@ -735,25 +727,13 @@ mod tests {
             if name == "kid" {
                 w.end("kid");
             }
-            behind_the_index(
-                &w,
-                &format!(
-                    "UPDATE used_members SET member_id = 'elsewhere'
-                     WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
-                ),
-            );
+            in_the_file(&w, name, if name == "kid" { "kie" } else { "latf" });
             w = w.restart();
             assert!(!w.served(SWARM) && w.served(OTHER), "{name}");
         }
         let mut w = World::new("");
         w.spawn(SWARM, "new").unwrap();
-        behind_the_index(
-            &w,
-            &format!(
-                "UPDATE used_members SET member_id = 'elsewhere'
-                 WHERE swarm_id = '{SWARM}' AND member_id = 'new'"
-            ),
-        );
+        in_the_file(&w, "new", "nex");
         w.end("new");
         // The kernel that runs cannot know what the row said.
         if w.spawn(SWARM, "new").is_ok() {

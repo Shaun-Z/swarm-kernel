@@ -35,8 +35,8 @@ use crate::ext_paseo::intents::{
 use crate::ext_paseo::swarms::set_placement;
 use crate::ext_paseo::switch::last_authority_change;
 use crate::{
-    ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
-    commit_policy_in, points, push_audit, push_audit_of, record_operation, session_record,
+    AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
+    push_audit, push_audit_of, record_operation,
 };
 
 pub(crate) fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
@@ -925,10 +925,10 @@ impl SqliteStore {
         }
         let every = crate::used::to_store(&crate::used::every_driver(&tx)?)?;
         tx.execute(
-            "INSERT INTO used_members (swarm_id, member_id, asked_by)
-             SELECT swarm_id, member_id, ?1 FROM (SELECT swarm_id, member_id
+            "INSERT INTO used_members (swarm_id, member_id, asked_by, last_epoch)
+             SELECT swarm_id, member_id, ?1, 0 FROM (SELECT swarm_id, member_id
                      FROM lineage NOT INDEXED WHERE state = 'terminated'
-                 EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)",
+                 EXCEPT SELECT swarm_id, member_id FROM used_members)",
             [every],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1022,12 +1022,12 @@ impl LifecycleStore for SqliteStore {
         )
     }
 
-    fn used_id(
+    fn used_ids(
         &self,
         swarm: &SwarmId,
-        member: &MemberId,
-    ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
-        self.used(swarm, member)
+        members: &[&MemberId],
+    ) -> Result<Vec<swarm_kernel_core::traits::UsedId>, StoreError> {
+        self.used(swarm, members)
     }
 
     fn open_rows(
@@ -1060,9 +1060,8 @@ impl LifecycleStore for SqliteStore {
             let changed = last_authority_change(c, swarm)?;
             let mut stmt = c
                 .prepare(&format!(
-                    "WITH {ALL_SESSIONS}
-                     SELECT {SESSION_COLUMNS} FROM sessions AS s NOT INDEXED
-                     WHERE s.swarm_id = ?1 AND {current}
+                    "SELECT {} FROM sessions AS s
+                     WHERE s.swarm_id = ?1
                        AND (s.driver IN (SELECT principal_id FROM principals NOT INDEXED
                                 WHERE revoked = 1 AND token_hash IS NULL)
                          OR EXISTS (SELECT 1 FROM lineage AS l
@@ -1074,11 +1073,11 @@ impl LifecycleStore for SqliteStore {
                                   AND g.activated_epoch <= s.epoch)
                               AND (?2 > l.terminated_at) IS NOT TRUE))
                      ORDER BY s.member",
-                    current = session_current!("all_sessions")
+                    self.to().columns_of_many()
                 ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map(params![swarm.to_string(), changed], session_record)
+                .query_map(params![swarm.to_string(), changed], crate::live::record)
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).flatten()).collect()
         })

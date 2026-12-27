@@ -19,10 +19,10 @@ use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreEr
 use crate::codec::{corrupt, int, list_from, list_text, missing, parse, principal, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
+use crate::live::{self, To, past_rows};
 use crate::{
-    ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in,
-    parse_principal, points, principal_in, principal_live_in, push_audit, record_operation,
-    session_record,
+    AuditCtx, SqliteStore, live_principal_in, parse_principal, points, principal_in,
+    principal_live_in, push_audit, record_operation,
 };
 
 pub(crate) const COLUMNS: &str =
@@ -91,8 +91,8 @@ fn by_id(c: &Connection, by: &str, id: &CredentialId) -> Result<Option<Credentia
     .transpose()
 }
 
-/// The session `session` at `epoch` in `swarm`, if it is current ([`SESSION_CURRENT`],
-/// SPEC §15.4) and in force ([`SessionRecord::in_force`]): the write fence, the credentials
+/// The session `session` at `epoch` in `swarm`, if it is current ([`live`], SPEC §15.4) and
+/// in force ([`SessionRecord::in_force`]): the write fence, the credentials
 /// and their issue ask this. A removed member's rows are gone, so it is not current; neither is a row
 /// that cannot be read: nothing rests on it.
 fn in_force_in(
@@ -101,19 +101,8 @@ fn in_force_in(
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<Option<SessionRecord>, StoreError> {
-    c.query_row(
-        &format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions AS s
-                 WHERE s.session_id = ?1 AND s.swarm_id = ?2 AND s.epoch = ?3
-                   AND {SESSION_CURRENT}"
-        ),
-        params![session.to_string(), swarm.to_string(), int(epoch.get())?],
-        session_record,
-    )
-    .optional()
-    .map_err(|e| sql_err(&e))
-    .and_then(Option::transpose)
-    .map(|s| s.filter(SessionRecord::in_force))
+    let current = live::with_id(c, To::Act, &session.to_string())?;
+    Ok(current.filter(|s| s.swarm == *swarm && s.epoch == epoch && s.in_force()))
 }
 
 /// What cannot be read does not hold: a damaged record refuses instead of failing.
@@ -173,7 +162,7 @@ pub(crate) fn settle_in(
         swarm,
         at,
         &format!(
-            "WITH {ALL_SESSIONS}, {ALL_PRINCIPALS},
+            "WITH {ALL_PRINCIPALS},
              active AS MATERIALIZED (
                 SELECT member_id, activated_epoch FROM lineage NOT INDEXED
                 WHERE swarm_id = ?1 AND state = 'active'),
@@ -228,7 +217,7 @@ pub(crate) fn settle_revoked_in(
     let (targets, swarms) = (json(targets), json(swarms));
     let mut stmt = tx
         .prepare(&format!(
-            "WITH {ALL_SESSIONS}, {ALL_PRINCIPALS},
+            "WITH {ALL_PRINCIPALS},
              targets AS MATERIALIZED (SELECT value FROM json_each(?1)),
              touched AS MATERIALIZED (
                 SELECT value AS swarm FROM json_each(?2)
@@ -236,7 +225,9 @@ pub(crate) fn settle_revoked_in(
                     WHERE state = 'live' AND issued_by IN targets
                 UNION SELECT l.swarm_id FROM credentials AS l NOT INDEXED
                     WHERE l.state = 'live' AND l.session_id IN (
-                        SELECT session_id FROM sessions NOT INDEXED WHERE driver IN targets))
+                        SELECT session_id FROM sessions WHERE driver IN targets
+                        UNION ALL SELECT session_id FROM past_sessions NOT INDEXED
+                            WHERE driver IN targets))
              SELECT * FROM (
                 SELECT c.rowid AS id, c.expires_at, CASE
                     {ISSUER_REVOKED}
@@ -280,16 +271,13 @@ macro_rules! issuer_stored {
         )
     };
 }
+/// SQL: the session of the credential `c` is current.
 macro_rules! own_session_current {
-    ($from:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM ",
-            $from,
-            " AS s WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
-                  AND s.epoch = c.epoch AND ",
-            session_current!($from),
-            ")"
-        )
+    () => {
+        "EXISTS (SELECT 1 FROM sessions AS s WHERE s.session_id = c.session_id
+                  AND s.swarm_id = c.swarm_id AND s.epoch = c.epoch)
+          AND NOT EXISTS (SELECT 1 FROM past_sessions AS p INDEXED BY past_sessions_by_id
+                  WHERE p.session_id = c.session_id)"
     };
 }
 /// What ends a credential for good. Requests refused it before ([`stands_in`] is false
@@ -300,11 +288,13 @@ const ISSUER_REVOKED: &str = concat!(
     " THEN 'issuer_revoked'"
 );
 const SESSION_ENDED: &str = concat!(
-    "WHEN NOT ",
-    own_session_current!("all_sessions"),
-    " THEN 'session_ended'"
+    "WHEN NOT (",
+    own_session_current!(),
+    ") THEN 'session_ended'"
 );
-/// As [`ALL_SESSIONS`].
+/// SQL, in a `WITH`: every principal, read from the table and not through an index. What takes
+/// power away finds its rows this way: an index that lost a row must not leave anything alive
+/// that the answer says has ended (SPEC §15.11).
 const ALL_PRINCIPALS: &str = "all_principals AS MATERIALIZED (
     SELECT principal_id, revoked FROM principals NOT INDEXED)";
 
@@ -348,6 +338,7 @@ fn settle_by(
             before,
             past_damage,
             &mut policy_read,
+            at,
         ) {
             Ok(true) => out.push((row, expires_at, cause)),
             // Its issuer cannot be read, but it may be over for another reason. Left alive,
@@ -375,14 +366,12 @@ fn settle_by(
 /// Whether this write, at `at`, ended the session of the credential in `row`. That proves
 /// the end of the credential, whatever else cannot be read.
 fn session_ended_at(tx: &Connection, row: i64, at: WallMs) -> Result<bool, StoreError> {
-    tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sessions AS s NOT INDEXED
-             WHERE s.ended_at = ?2
-               AND s.session_id = (SELECT session_id FROM credentials WHERE rowid = ?1))",
-        params![row, int(at.0)?],
-        |r| r.get(0),
-    )
-    .map_err(|e| sql_err(&e))
+    let sql = "SELECT session_id FROM credentials WHERE rowid = ?1";
+    let session = tx.query_row(sql, [row], |r| Ok(r.get::<_, String>(0).ok()));
+    match session.map_err(|e| sql_err(&e))? {
+        Some(session) => live::ended_at(tx, &session, at),
+        None => Ok(false),
+    }
 }
 
 /// The ID of the credential in `row`, if it can be read.
@@ -437,6 +426,7 @@ fn proven(
     before: &BTreeSet<String>,
     past_damage: bool,
     policy_read: &mut bool,
+    at: WallMs,
 ) -> Result<bool, StoreError> {
     let (member, session, epoch, issuer): (String, String, i64, String) = tx
         .query_row(
@@ -468,9 +458,11 @@ fn proven(
                 policy_reads(tx, swarm)?;
                 *policy_read = true;
             }
-            match own_session(tx, &session) {
+            match own_session(tx, &session).map(|(s, _)| s) {
                 Ok(s) if s.member.as_str() == member && s.epoch.get() == uint(epoch)? => {}
                 Ok(_) => return Err(corrupt()),
+                // The row does not matter: this write ended the session.
+                Err(StoreError::Corrupt(_)) if live::ended_again(tx, &session, at)? => {}
                 // The member is over, whatever its session says: nobody may use the
                 // credential after a repair.
                 Err(StoreError::Corrupt(_)) if past_damage => {}
@@ -488,9 +480,10 @@ fn proven(
                 }
             }
         }
-        EndCause::SessionEnded => {
-            session_over(tx, swarm, &member, &session, epoch).map_err(named)?;
-        }
+        EndCause::SessionEnded => match session_over(tx, swarm, &member, &session, epoch) {
+            Err(StoreError::Corrupt(_)) if live::ended_again(tx, &session, at)? => {}
+            over => over.map_err(named)?,
+        },
         EndCause::Revoked => return Err(corrupt()),
     }
     Ok(true)
@@ -553,20 +546,16 @@ fn policy_reads(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
     }
 }
 
-/// The session a credential names. No kernel deletes one.
-fn own_session(c: &Connection, session: &str) -> Result<SessionRecord, StoreError> {
-    c.query_row(
-        &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
-        [session],
-        session_record,
-    )
-    .optional()
-    .map_err(|e| sql_err(&e))?
-    .ok_or_else(missing)?
+/// The session a credential names, and whether it is over. No kernel deletes one.
+fn own_session(c: &Connection, session: &str) -> Result<(SessionRecord, bool), StoreError> {
+    if let Some(live) = live::with_id(c, To::Act, session)? {
+        return Ok((live, false));
+    }
+    let past = live::past_with_id(c, session)?;
+    past.map(|s| (s, true)).ok_or_else(missing)
 }
 
-/// Whether the session of a credential reads as the one it was given for, and has ended
-/// or has a readable successor.
+/// Whether the session of a credential reads as the one it was given for, and is over.
 fn session_over(
     c: &Connection,
     swarm: &SwarmId,
@@ -574,15 +563,9 @@ fn session_over(
     session: &str,
     epoch: i64,
 ) -> Result<(), StoreError> {
-    let own = own_session(c, session)?;
-    if own.swarm != *swarm || own.member.as_str() != member || own.epoch.get() != uint(epoch)? {
-        return Err(corrupt());
-    }
-    if own.ended.is_some() {
-        return Ok(());
-    }
-    let latest = crate::current_session_of(c, "", swarm, &own.member)?;
-    if latest.is_some_and(|l| l.epoch > own.epoch) {
+    let (own, over) = own_session(c, session)?;
+    let given_for = own.swarm == *swarm && own.member.as_str() == member;
+    if given_for && own.epoch.get() == uint(epoch)? && over {
         Ok(())
     } else {
         Err(corrupt())
@@ -591,11 +574,16 @@ fn session_over(
 
 /// Whether the member of the credential `c` is a name that the audit may show
 /// ([`CredentialStore::named_member`]).
-const MEMBER_NAMED: &str = "COALESCE(
+const MEMBER_NAMED: &str = concat!(
+    "COALESCE(
     (SELECT s.member = c.member FROM sessions AS s
         WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id),
-    EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
-        WHERE u.swarm_id = c.swarm_id AND u.member_id = c.member))";
+    (SELECT s.member = c.member FROM ",
+    past_rows!("c.session_id"),
+    " AND s.swarm_id = c.swarm_id),
+    EXISTS (SELECT 1 FROM used_members AS u
+        WHERE u.swarm_id = c.swarm_id AND u.member_id = c.member))"
+);
 
 /// Writes the event of the credential in `row`, whose time had passed at `expires_at` before
 /// the write that noticed it. The rest of the row need not be readable.
@@ -696,7 +684,7 @@ pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<
 /// nothing has ended them. One that only waits for a repair counts.
 const COUNTED: &str = concat!(
     "c.state = 'live' AND c.expires_at > ?2 AND ",
-    own_session_current!("sessions"),
+    own_session_current!(),
     " AND ",
     issuer_stored!("principals")
 );

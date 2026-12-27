@@ -1237,20 +1237,26 @@ mod tests {
             } else {
                 World::<SqliteStore>::imported(false)
             };
+            let named = |notes: &[String], what: &str| notes.iter().any(|n| n.contains(what));
+            let w = if session {
+                w
+            } else {
+                // `up` has ended.
+                let table = if spawned { "sessions" } else { "past_sessions" };
+                damage(&w, &format!("DELETE FROM {table} WHERE member = '{up}'"), 1);
+                let (w, notes) = unserved(w);
+                assert!(named(&notes, " session "), "{notes:?}");
+                let sql =
+                    format!("UPDATE used_members SET last_epoch = 0 WHERE member_id = '{up}'");
+                damage(&w, &sql, 1);
+                w
+            };
             damage(
                 &w,
                 &format!("DELETE FROM lineage WHERE member_id = '{up}'"),
                 if spawned { 1 } else { 2 },
             );
-            if !session {
-                damage(
-                    &w,
-                    &format!("DELETE FROM sessions WHERE member = '{up}'"),
-                    1,
-                );
-            }
             let (mut w, notes) = unserved(w);
-            let named = |notes: &[String], what: &str| notes.iter().any(|n| n.contains(what));
             assert!(named(&notes, " lineage member row is damaged"), "{notes:?}");
             let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": below[0],
                 "operation_id": w.op()});
@@ -1751,8 +1757,9 @@ mod tests {
             // Nobody asked for a member that no switch brought.
             (list("own", "'[]'"), false),
             (list("own", "'x'"), false),
+            // A second record of one ID cannot be stored. This one may be of any ID.
             (
-                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', {b}, NULL)"),
+                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own ', {b}, NULL, 0)"),
                 false,
             ),
             // A request that waits.
@@ -1956,7 +1963,7 @@ mod tests {
                 false,
             ),
             (
-                format!("INSERT INTO used_members VALUES ('{SWARM}', 'own', '[]', NULL)"),
+                "UPDATE used_members SET swarm_id = 'x' WHERE member_id = 'own'".into(),
                 1,
                 false,
             ),

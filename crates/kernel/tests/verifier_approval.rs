@@ -21,6 +21,7 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore as _;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::reopened;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -2205,9 +2206,10 @@ mod tests {
             if members.len() == 2 {
                 let dir = w.h.service.store().temp_dir().unwrap();
                 let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
-                let open = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
-                    WHERE member = 'alice' AND end_reason = 'terminated'";
-                assert_eq!(db.execute(open, []).unwrap(), 1);
+                db.execute_batch(&reopened("member = 'alice' AND end_reason = 'terminated'"))
+                    .unwrap();
+                let open = "SELECT count(*) FROM sessions WHERE member = 'alice'";
+                assert_eq!(db.query_row(open, [], |r| r.get(0)), Ok(1));
             }
         }
         assert!(w.session("alice").is_some());

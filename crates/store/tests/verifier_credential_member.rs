@@ -88,9 +88,9 @@ mod tests {
         raw(&h)
             .execute_batch(&format!(
                 "INSERT INTO sessions SELECT '{GUEST}', '{SWARM2}', 'guest', epoch, driver, binding,
-                    state, ended_at, end_reason, replaced_at, suspended
+                    suspended
                  FROM sessions WHERE session_id = '{LEAD}';
-                 INSERT INTO used_members VALUES ('{SWARM2}', 'guest', '[]', NULL)"
+                 INSERT INTO used_members VALUES ('{SWARM2}', 'guest', '[]', NULL, 1)"
             ))
             .unwrap();
         h.clock.advance(SEEN - NOW);

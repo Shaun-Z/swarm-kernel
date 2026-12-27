@@ -52,7 +52,7 @@ mod tests {
 
     /// The tables of the kernel with their columns. None of them is for the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
-    const KERNEL_TABLES: [(&str, &str); 25] = [
+    const KERNEL_TABLES: [(&str, &str); 26] = [
         ("audit", "id at swarm delivery_id kind detail actor"),
         (
             "availability",
@@ -139,8 +139,12 @@ mod tests {
         ("seqs", "swarm node last"),
         (
             "sessions",
-            "session_id swarm_id member epoch driver binding ended_at \
-             end_reason replaced_at state suspended",
+            "session_id swarm_id member epoch driver binding suspended",
+        ),
+        (
+            "past_sessions",
+            "session_id swarm_id member epoch driver binding suspended ended_at \
+             end_reason replaced_at",
         ),
         ("spawn_history", "swarm_id member_id at"),
         (
@@ -149,7 +153,10 @@ mod tests {
              lineage_revision origin created_title created_placement placement_revision",
         ),
         ("swarms", "swarm_id project_id locator team_id"),
-        ("used_members", "swarm_id member_id asked_by restored"),
+        (
+            "used_members",
+            "swarm_id member_id asked_by restored last_epoch",
+        ),
     ];
 
     /// The methods of `AuthorityStore`. Those of the extension are in `SwitchStore`.

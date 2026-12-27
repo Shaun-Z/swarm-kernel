@@ -11,8 +11,9 @@ use crate::codec::{corrupt, sql_err, uint};
 use crate::start::terminal_states;
 
 /// The tables that only a kernel with the authority writes, with the column of the Swarm.
-const OF_THE_KERNEL: [(&str, &str); 16] = [
+const OF_THE_KERNEL: [(&str, &str); 17] = [
     ("sessions", "swarm_id"),
+    ("past_sessions", "swarm_id"),
     ("credentials", "swarm_id"),
     ("availability", "swarm_id"),
     ("lanes", "swarm"),

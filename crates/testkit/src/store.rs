@@ -2817,17 +2817,21 @@ impl LifecycleStore for MemoryStore {
         Ok(self.counted(rows))
     }
 
-    fn used_id(
+    fn used_ids(
         &self,
         swarm: &SwarmId,
-        member: &MemberId,
-    ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
-        let used = self.read()?.used.contains_key(&(*swarm, member.clone()));
-        Ok(if used {
-            swarm_kernel_core::traits::UsedId::Yes
-        } else {
-            swarm_kernel_core::traits::UsedId::No
-        })
+        members: &[&MemberId],
+    ) -> Result<Vec<swarm_kernel_core::traits::UsedId>, StoreError> {
+        let t = self.read()?;
+        let used = |m: &&MemberId| t.used.contains_key(&(*swarm, (*m).clone()));
+        let is = |m| {
+            if used(m) {
+                swarm_kernel_core::traits::UsedId::Yes
+            } else {
+                swarm_kernel_core::traits::UsedId::No
+            }
+        };
+        Ok(members.iter().map(is).collect())
     }
 
     fn latest_lineage(

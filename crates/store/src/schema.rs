@@ -45,8 +45,40 @@ pub(crate) fn make(c: &Connection, version: u32) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// SQL for whether the text `$name` is a member ID as `MemberId` reads one. A `GLOB` ends at a
+/// NUL, so the bytes are counted too.
+macro_rules! is_member_id {
+    ($name:literal) => {
+        concat!(
+            "(typeof(",
+            $name,
+            ") = 'text' AND length(",
+            $name,
+            ") BETWEEN 1 AND 64
+              AND length(CAST(",
+            $name,
+            " AS BLOB)) = length(",
+            $name,
+            ")
+              AND ",
+            $name,
+            " GLOB '[A-Za-z0-9]*' AND ",
+            $name,
+            " NOT GLOB '*[^A-Za-z0-9_-]*')"
+        )
+    };
+}
+
+pub(crate) use is_member_id;
+
 /// What a missing value would hide has a stored value of its own: `used`, `state`, 0 or an
 /// empty value. A missing value or row is then damage (SPEC §15.11).
+///
+/// `sessions` holds the current session of each member and nothing else, `past_sessions` every
+/// one that is over (SPEC §15.4). SQLite refuses to delete a row whose entry an index has lost,
+/// and that would stop a revocation. So `sessions` has no index, and the bind and the start
+/// see to it that no member and no ID is in it twice. `past_sessions` takes any value, so a
+/// damaged row can end too; the start checks its rows.
 ///
 /// The tables of the kernel itself. Those of the extension follow them.
 const CORE: &str = concat!(
@@ -197,28 +229,35 @@ CREATE TABLE used_members (
     swarm_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
     asked_by TEXT NOT NULL,
-    restored INTEGER CHECK (restored >= 0)
-) STRICT;
+    restored INTEGER CHECK (restored >= 0),
+    last_epoch INTEGER NOT NULL CHECK (last_epoch BETWEEN 0 AND 9007199254740991),
+    PRIMARY KEY (member_id, swarm_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE sessions (
-    session_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     swarm_id TEXT NOT NULL,
     member TEXT NOT NULL,
     epoch INTEGER NOT NULL,
     driver TEXT NOT NULL,
     binding BLOB NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'ended')),
-    ended_at INTEGER,
-    end_reason TEXT CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited',
-        'lost', 'detached', 'revoked', 'terminated', 'authority_changed')),
-    replaced_at INTEGER,
-    suspended INTEGER NOT NULL CHECK (suspended >= 0),
-    UNIQUE (swarm_id, member, epoch),
-    CHECK ((state = 'ended') = (ended_at IS NOT NULL)),
-    CHECK ((state = 'ended') = (end_reason IS NOT NULL))
+    suspended INTEGER NOT NULL CHECK (suspended >= 0)
 ) STRICT;
-CREATE INDEX sessions_open_by_driver ON sessions (driver)
-    WHERE state = 'open' AND replaced_at IS NULL;
+
+CREATE TABLE past_sessions (
+    session_id ANY,
+    swarm_id ANY,
+    member ANY,
+    epoch ANY,
+    driver ANY,
+    binding ANY,
+    suspended ANY,
+    ended_at ANY,
+    end_reason ANY,
+    replaced_at ANY
+) STRICT;
+CREATE INDEX past_sessions_by_id ON past_sessions (session_id);
+CREATE INDEX past_sessions_by_member ON past_sessions (swarm_id, member, epoch);
 
 CREATE TABLE credentials (
     credential_id TEXT PRIMARY KEY,
@@ -471,29 +510,3 @@ CREATE INDEX intents_by_member ON intents (swarm_id, member_id, seq);
 CREATE INDEX intents_by_member_state ON intents (swarm_id, member_id, state, seq);
 "
 );
-
-/// SQL for whether the text `$name` is a member ID as `MemberId` reads one. A `GLOB` ends at a
-/// NUL, so the bytes are counted too.
-macro_rules! is_member_id {
-    ($name:literal) => {
-        concat!(
-            "(typeof(",
-            $name,
-            ") = 'text' AND length(",
-            $name,
-            ") BETWEEN 1 AND 64
-              AND length(CAST(",
-            $name,
-            " AS BLOB)) = length(",
-            $name,
-            ")
-              AND ",
-            $name,
-            " GLOB '[A-Za-z0-9]*' AND ",
-            $name,
-            " NOT GLOB '*[^A-Za-z0-9_-]*')"
-        )
-    };
-}
-
-pub(crate) use is_member_id;

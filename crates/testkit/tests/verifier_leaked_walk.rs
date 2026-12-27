@@ -19,6 +19,7 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::EVERY_SESSION;
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -981,10 +982,12 @@ mod tests {
             assert_eq!(db.execute(sql, [SWARM, &lost]), Ok(1));
             assert!(!self.start().is_empty(), "{lost}\n{:#?}", self.trace);
             db.execute_batch(&format!(
-                "INSERT INTO used_members (swarm_id, member_id, asked_by, restored)
+                "INSERT INTO used_members (swarm_id, member_id, asked_by, restored, last_epoch)
                  VALUES ('{SWARM}', '{lost}',
                      (SELECT json_group_array(principal_id) FROM (SELECT principal_id FROM principals
-                         WHERE kind = 'driver' ORDER BY principal_id)), NULL);
+                         WHERE kind = 'driver' ORDER BY principal_id)), NULL,
+                     (SELECT coalesce(max(epoch), 0) FROM {EVERY_SESSION}
+                         WHERE swarm_id = '{SWARM}' AND member = '{lost}'));
                  UPDATE used_members SET asked_by =
                      (SELECT json_group_array(principal_id) FROM (SELECT principal_id FROM principals
                          WHERE kind = 'driver' ORDER BY principal_id))
@@ -2171,11 +2174,11 @@ mod tests {
         assert_eq!(w.lineage("y").as_deref(), Some("active"));
     }
 
-    /// Two rows of one ID contradict each other, and a running kernel has read none of them:
-    /// nobody can say who asked for a member below it, so none is spawned there, and the host
-    /// cannot bring one there with a policy.
+    /// The row of an ID cannot be read, and a running kernel has not read it: nobody can say who
+    /// asked for a member below it, so none is spawned there, and the host cannot bring one
+    /// there with a policy.
     #[test]
-    fn two_rows_of_a_parent_say_nothing() {
+    fn an_unreadable_row_of_a_parent_says_nothing() {
         for native in [false, true] {
             let mut w = World::<SqliteStore>::new(1, true);
             w.spawn_below("lead", "kid", "codex");
@@ -2183,7 +2186,8 @@ mod tests {
             if native {
                 w.hand_back();
             }
-            let sql = "INSERT INTO used_members VALUES (?1, 'kid', '[]', NULL)";
+            let sql = "UPDATE used_members SET asked_by = '[' WHERE swarm_id = ?1
+                AND member_id = 'kid'";
             assert_eq!(w.db().execute(sql, [SWARM]), Ok(1));
             if !native {
                 w.spawn_below("kid", "below", "codex");

@@ -164,7 +164,7 @@ mod tests {
                     self.count(&format!("SELECT COUNT(*) FROM principals WHERE {live}")),
                     self.count(&format!(
                         "SELECT COUNT(*) FROM sessions
-                         WHERE driver = '{d}' AND ended_at IS NULL AND replaced_at IS NULL"
+                         WHERE driver = '{d}'"
                     )),
                     self.count(&format!(
                         "SELECT COUNT(*) FROM credentials WHERE issued_by = '{d}' AND state = 'live'"
@@ -299,8 +299,8 @@ mod tests {
     fn a_session_behind_a_damaged_one_ends() {
         let home = home();
         home.damage(&format!(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding, replaced_at)
-             SELECT 'sess_3123456789ABCDEFGHJKMNPQRS', swarm_id, member, 7, driver, 'open', 0, x'00', 1
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+             SELECT 'sess_3123456789ABCDEFGHJKMNPQRS', swarm_id, member, 7, driver, 0, x'00'
              FROM sessions WHERE session_id = '{ALICE}'"
         ));
         let (ok, stderr) = home.revoke(DRV);
@@ -318,8 +318,7 @@ mod tests {
         let (ok, stderr) = home.revoke(OP);
         assert!(ok && stderr.contains(SWARM), "{stderr}");
         home.check_revoked(&[DRV, OTHER], "pull-only");
-        let open =
-            format!("SELECT COUNT(*) FROM sessions WHERE driver = '{OP}' AND ended_at IS NULL");
+        let open = format!("SELECT COUNT(*) FROM sessions WHERE driver = '{OP}'");
         assert_eq!(home.count(&open), 0);
     }
 

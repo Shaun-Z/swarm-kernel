@@ -1584,12 +1584,9 @@ impl<S: Store> Service<S> {
         let Some(members) = self.members(swarm)? else {
             return Ok(());
         };
-        let mut again = false;
-        for m in next.members() {
-            again |= members.policy.member(&m.id).is_none()
-                && self.store.used_id(swarm, &m.id)? != UsedId::No;
-        }
-        if !again {
+        let new = next.members().map(|m| &m.id);
+        let new: Vec<&MemberId> = new.filter(|m| members.policy.member(m).is_none()).collect();
+        if (self.store.used_ids(swarm, &new)?.iter()).all(|used| *used == UsedId::No) {
             return Ok(());
         }
         self.open_rows_are_sound(swarm)?;

@@ -29,6 +29,9 @@ mod tests {
     use swarm_kernel_testkit::harness::{Harness, Prepared, Response, SWARM as BAD};
     use swarm_kernel_testkit::in_parts;
     use swarm_kernel_testkit::parts::Part;
+    use swarm_kernel_testkit::session_rows::{
+        COUNT_EPOCHS, EVERY_SESSION, ended, reopened, replaced,
+    };
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -370,6 +373,117 @@ mod tests {
         c
     }
 
+    /// What only the row of a session that is over has.
+    const OF_AN_END: [&str; 3] = ["ended_at", "end_reason", "replaced_at"];
+
+    /// SQL: the current sessions that `row` names are over too, and `value` is the `column` of
+    /// their end: an old page of `sessions` is back. The comment says it as one change of one row,
+    /// which is what the tests go by ([`said`]).
+    fn also_over(column: &str, value: &str, row: &str) -> String {
+        const SAME: &str = "session_id, swarm_id, member, epoch, driver, binding, suspended";
+        format!(
+            "/* UPDATE sessions SET {column} = {value} WHERE {row} */ INSERT INTO past_sessions
+             ({SAME}, {column}) SELECT {SAME}, {value} FROM sessions WHERE {row}"
+        )
+    }
+
+    /// SQL: puts `to` into the current sessions that `row` names, see [`also_over`].
+    fn damaged_session(to: &str, row: &str) -> String {
+        match to.split_once(" = ") {
+            Some((column, value)) if OF_AN_END.contains(&column) => also_over(column, value, row),
+            _ => format!("UPDATE sessions SET {to} WHERE {row}"),
+        }
+    }
+
+    /// The one change that `sql` makes, as an `UPDATE`.
+    fn said(sql: &str) -> &str {
+        sql.strip_prefix("/* ")
+            .and_then(|s| s.split_once(" */"))
+            .map_or(sql, |(said, _)| said)
+    }
+
+    /// Runs `sql` and says how many rows it changed.
+    fn mend(h: &H, sql: &str) -> i64 {
+        let db = raw(h);
+        db.execute_batch(sql).unwrap();
+        db.query_row("SELECT total_changes()", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Puts `to` into the sessions that `row` names, whether they are over by now or not.
+    fn set_session(h: &H, to: &str, row: &str) -> i64 {
+        mend(
+            h,
+            &format!(
+                "UPDATE sessions SET {to} WHERE {row}; UPDATE past_sessions SET {to} WHERE {row}"
+            ),
+        )
+    }
+
+    /// Puts `value` into `column` of the session that `row` names in `table`, and says what takes
+    /// it back, whether the session is over by then or not. `None` when nothing changes.
+    fn damage_session(h: &H, table: &str, column: &str, value: &str, row: &str) -> Option<String> {
+        let db = raw(h);
+        let one = |sql: &str| -> String { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let id = one(&format!(
+            "SELECT quote(session_id) FROM {table} WHERE {row}"
+        ));
+        // Not over what the kernel has written since.
+        if table == "sessions" && OF_AN_END.contains(&column) {
+            let done =
+                value != "NULL" && db.execute(&also_over(column, value, row), []).unwrap() == 1;
+            return done.then(|| {
+                format!("DELETE FROM past_sessions WHERE session_id = {id} AND {column} IS {value}")
+            });
+        }
+        let was = one(&format!("SELECT quote({column}) FROM {table} WHERE {row}"));
+        let sql = format!("UPDATE {table} SET {column} = {value} WHERE {row}");
+        if was == value || db.execute(&sql, []).is_err() {
+            return None;
+        }
+        // `sessions` makes the value one of the type of the column, `past_sessions` keeps it.
+        let now = one(&format!(
+            "SELECT quote({column}) FROM {table} WHERE {}",
+            if column == "session_id" {
+                format!("session_id = CAST({value} AS TEXT) OR session_id IS {value}")
+            } else {
+                format!("session_id = {id}")
+            }
+        ));
+        let of = if column == "session_id" {
+            format!("session_id IS {now}")
+        } else {
+            format!("session_id = {id} AND {column} IS {now}")
+        };
+        if OF_AN_END.contains(&column) {
+            return Some(format!(
+                "UPDATE past_sessions SET {column} = {was} WHERE {of}"
+            ));
+        }
+        Some(format!(
+            "UPDATE sessions SET {column} = {was} WHERE {of};
+             UPDATE past_sessions SET {column} = {was} WHERE {of}"
+        ))
+    }
+
+    /// [`damage_session`] for the one row of any table that `row` names.
+    fn damage_row(h: &H, table: &str, column: &str, value: &str, row: &str) -> Option<String> {
+        if table.ends_with("sessions") {
+            return damage_session(h, table, column, value, row);
+        }
+        let db = raw(h);
+        let one = |what: &str| -> String {
+            let sql = format!("SELECT quote({what}) FROM {table} WHERE {row}");
+            db.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        let (was, id) = (one(column), one("rowid"));
+        let sql = format!("UPDATE {table} SET {column} = {value} WHERE rowid = {id}");
+        assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
+        Some(format!(
+            "UPDATE {table} SET {column} = {was} WHERE rowid = {id} AND {column} IS {value}"
+        ))
+    }
+
     /// Makes Swarms that were never under the kernel out of those whose ID is `LIKE` `swarms`:
     /// `native` with `mode_revision` 0, and without a row or a number that only a kernel with the
     /// authority writes (SPEC §15.11).
@@ -381,6 +495,7 @@ mod tests {
         for (table, column) in [
             ("paseo_swarm_transitions", "swarm_id"),
             ("sessions", "swarm_id"),
+            ("past_sessions", "swarm_id"),
             ("credentials", "swarm_id"),
             ("availability", "swarm_id"),
             ("lanes", "swarm"),
@@ -411,6 +526,7 @@ mod tests {
              placement_project = '', placement_workspace = '', placed_by = ''
              WHERE swarm_id LIKE ?1",
         );
+        db.execute_batch(COUNT_EPOCHS).unwrap();
     }
 
     /// Whether a log line says that a `kind` row of `BAD` is kept back while the Swarm is served
@@ -482,11 +598,10 @@ mod tests {
 
     #[track_caller]
     fn ok(r: &Response) -> Value {
-        Value::Object(
-            r.ok()
-                .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&r.raw)))
-                .clone(),
-        )
+        let Some(fine) = r.ok() else {
+            panic!("{}", String::from_utf8_lossy(&r.raw));
+        };
+        Value::Object(fine.clone())
     }
 
     fn lease(h: &mut H, max: usize) -> Vec<String> {
@@ -499,7 +614,7 @@ mod tests {
             .collect()
     }
 
-    const TABLES: [(&str, &str); 13] = [
+    const TABLES: [(&str, &str); 14] = [
         ("deliveries", "swarm"),
         ("messages", "swarm"),
         ("lanes", "swarm"),
@@ -509,6 +624,7 @@ mod tests {
         ("intents", "swarm_id"),
         ("proposals", "swarm_id"),
         ("sessions", "swarm_id"),
+        ("past_sessions", "swarm_id"),
         ("swarm_authority", "swarm_id"),
         ("paseo_swarms", "swarm_id"),
         ("paseo_shadow_windows", "swarm_id"),
@@ -698,13 +814,15 @@ mod tests {
                 "AND member = 'alice'",
                 true,
             ),
-            set(
-                "session",
-                "sessions",
-                "replaced_at = 5",
-                "AND member = 'alice'",
-                true,
-            ),
+            Damage {
+                kind: "session",
+                sql: damaged_session(
+                    "replaced_at = 5",
+                    &format!("swarm_id = '{BAD}' AND member = 'alice'"),
+                ),
+                by_tick: true,
+                named: true,
+            },
             set(
                 "session",
                 "sessions",
@@ -1670,6 +1788,15 @@ mod tests {
 
     // ------------------------------------------------ verifier, H1-5 group 0
 
+    /// What tells the rows of `table` apart. Two tables have no rowid.
+    fn row_key(table: &str) -> &'static str {
+        match table {
+            "paseo_handback_items" => "part || seq",
+            "used_members" => "member_id || swarm_id",
+            _ => "rowid",
+        }
+    }
+
     /// `sql` for every row of every table that holds rows of `BAD`, one column and value at
     /// a time. A value that moves a row to `GOOD` or gives it an ID of `GOOD` is no damage
     /// of `BAD` and is left out.
@@ -1699,12 +1826,7 @@ mod tests {
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
-            // `paseo_handback_items` has no rowid; its parts tell its rows apart.
-            let row_key = if *table == "paseo_handback_items" {
-                "part || seq"
-            } else {
-                "rowid"
-            };
+            let row_key = row_key(table);
             let mut rows = db
                 .prepare(&format!(
                     "SELECT quote({row_key}) FROM {table} WHERE {key} {whose}"
@@ -1715,8 +1837,18 @@ mod tests {
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
-            assert!(!rows.is_empty(), "{table}");
+            // Not in every world is a session over, and in some every one is.
+            assert!(!rows.is_empty() || table.ends_with("sessions"), "{table}");
             for row in rows {
+                if *table == "sessions" {
+                    for (column, value) in OF_AN_END
+                        .iter()
+                        .flat_map(|c| values.iter().map(move |v| (c, v)))
+                        .filter(|(_, value)| **value != "NULL")
+                    {
+                        out.push(also_over(column, value, &format!("rowid = {row}")));
+                    }
+                }
                 for column in &columns {
                     for value in values {
                         out.push(format!(
@@ -3365,7 +3497,7 @@ mod tests {
         for (kind, sql) in [
             (
                 "session",
-                format!("UPDATE sessions SET end_reason = 'x' WHERE swarm_id = '{BAD}'"),
+                damaged_session("end_reason = 'x'", &format!("swarm_id = '{BAD}'")),
             ),
             (
                 "principal",
@@ -5240,12 +5372,20 @@ mod tests {
             let mut refused = Refused::new();
             for sql in damages {
                 // `UPDATE t SET c = v WHERE k = row`
-                let (head, row) = sql.split_once(" WHERE ").unwrap();
+                let (head, row) = said(sql).split_once(" WHERE ").unwrap();
                 let (table, set) = head[7..].split_once(" SET ").unwrap();
-                let column = set.split_once(" = ").unwrap().0;
+                let (column, value) = set.split_once(" = ").unwrap();
                 let db = raw(&kernel.h);
-                let old = format!("SELECT quote({column}) FROM {table} WHERE {row}");
-                let old: String = db.query_row(&old, [], |r| r.get(0)).unwrap();
+                let back = if said(sql) == sql {
+                    let old = format!("SELECT quote({column}) FROM {table} WHERE {row}");
+                    let old: String = db.query_row(&old, [], |r| r.get(0)).unwrap();
+                    format!("UPDATE {table} SET {column} = {old} WHERE {row}")
+                } else {
+                    format!(
+                        "DELETE FROM past_sessions WHERE {column} IS {value}
+                             AND session_id = (SELECT session_id FROM sessions WHERE {row})"
+                    )
+                };
                 assert_eq!(db.execute(sql, []), Ok(1), "{sql}");
                 let differ = kernel.differences();
                 let clean = differ.is_empty();
@@ -5269,7 +5409,6 @@ mod tests {
                 {
                     out.push(format!("{sql}\n    log lines: {lines:?}"));
                 }
-                let back = format!("UPDATE {table} SET {column} = {old} WHERE {row}");
                 if !clean || db.execute(&back, []) != Ok(1) {
                     kernel = Strangers::new(begin, mark);
                 }
@@ -6777,7 +6916,7 @@ mod tests {
                 ("deliveries", "swarm", "state = 'x'"),
                 ("intents", "swarm_id", "state = 'x'"),
                 ("lineage", "swarm_id", "state = 'x'"),
-                ("sessions", "swarm_id", "end_reason = 'x'"),
+                ("sessions", "swarm_id", "epoch = -1"),
                 ("paseo_shadow_windows", "swarm_id", "state = 'x'"),
             ] {
                 cases.push(format!(
@@ -6787,6 +6926,14 @@ mod tests {
             assert!(cases.len() > 50, "{}", cases.len());
             let failed = sweep(&cases, |sql| {
                 let h = world();
+                if sql.contains("past_sessions") {
+                    let over = ended(
+                        &format!("swarm_id = '{BAD}' AND member = 'carol'"),
+                        NOW,
+                        "lost",
+                    );
+                    raw(&h).execute_batch(&over).unwrap();
+                }
                 change(&h, sql);
                 let refused = notes(&h) == Err(OpenError::Corrupt) && h.restart().is_err();
                 refused.then_some(()).ok_or_else(|| sql.clone())
@@ -7950,8 +8097,21 @@ mod tests {
         #[test]
         fn f3_a_session_belongs_to_the_member_of_its_credentials() {
             let bob = session(BAD, "bob");
+            // The epochs of both names agree, so only the credential shows it.
+            let another = || {
+                let h = harness();
+                raw(&h)
+                    .execute_batch(&format!(
+                        "INSERT INTO used_members SELECT swarm_id, 'x9', asked_by, restored, 1
+                             FROM used_members WHERE swarm_id = '{BAD}' AND member_id = 'bob';
+                         UPDATE used_members SET last_epoch = 0
+                             WHERE swarm_id = '{BAD}' AND member_id = 'bob'"
+                    ))
+                    .unwrap();
+                h
+            };
             let sql = format!("UPDATE sessions SET member = 'x9' WHERE session_id = '{bob}'");
-            found(harness, &sql, "session or credential");
+            found(another, &sql, "session or credential");
             // Whatever the state of the credential.
             let h = harness();
             change(
@@ -8154,16 +8314,13 @@ mod tests {
             let bob = session(BAD, "bob");
             for (prepare, sql, kind) in [
                 (
-                    format!(
-                        "UPDATE sessions SET state = 'ended', ended_at = {NOW}, end_reason = 'exited'
-                           WHERE session_id = '{bob}'"
-                    ),
-                    format!("UPDATE sessions SET ended_at = NULL WHERE session_id = '{bob}'"),
-                    "session",
+                    ended(&format!("session_id = '{bob}'"), NOW, "exited"),
+                    format!("UPDATE past_sessions SET ended_at = NULL WHERE session_id = '{bob}'"),
+                    "past session",
                 ),
                 (
                     String::new(),
-                    format!("UPDATE sessions SET replaced_at = 5 WHERE session_id = '{bob}'"),
+                    damaged_session("replaced_at = 5", &format!("session_id = '{bob}'")),
                     "session",
                 ),
                 (
@@ -8176,12 +8333,16 @@ mod tests {
                 ),
                 (
                     String::new(),
-                    format!("UPDATE paseo_shadow_windows SET state = 'open' WHERE swarm_id = '{BAD}'"),
+                    format!(
+                        "UPDATE paseo_shadow_windows SET state = 'open' WHERE swarm_id = '{BAD}'"
+                    ),
                     "shadow window",
                 ),
                 (
                     String::new(),
-                    format!("UPDATE paseo_shadow_windows SET closed_at = NULL WHERE swarm_id = '{BAD}'"),
+                    format!(
+                        "UPDATE paseo_shadow_windows SET closed_at = NULL WHERE swarm_id = '{BAD}'"
+                    ),
                     "shadow window",
                 ),
             ] {
@@ -9157,9 +9318,11 @@ mod tests {
                         };
                         raw(h).query_row(sql, p, row).ok()
                     };
-                    let last = "SELECT session_id, epoch FROM sessions
-                        WHERE swarm_id = ?1 AND member = ?2 ORDER BY epoch DESC LIMIT 1";
-                    let current = one(&h, last, &[&BAD, &member]);
+                    let last = format!(
+                        "SELECT session_id, epoch FROM {EVERY_SESSION}
+                         WHERE swarm_id = ?1 AND member = ?2 ORDER BY epoch DESC LIMIT 1"
+                    );
+                    let current = one(&h, &last, &[&BAD, &member]);
                     let what = match below(10) {
                         // A plan gives a configured member a new launch.
                         0 | 1 => {
@@ -9375,14 +9538,18 @@ mod tests {
             )
             .unwrap();
             change(h);
-            db.execute_batch(
-                "UPDATE sessions AS s SET state = 'open', ended_at = NULL, end_reason = NULL, replaced_at =
-                     (SELECT s.ended_at FROM sessions AS t WHERE t.swarm_id = s.swarm_id
-                          AND t.member = s.member AND t.epoch = s.epoch + 1)
-                     WHERE end_reason = 'authority_changed';
+            // Another one of the member replaced it, or it is open.
+            db.execute_batch(&format!(
+                "UPDATE past_sessions AS s SET replaced_at = ended_at, ended_at = NULL,
+                         end_reason = NULL
+                     WHERE end_reason = 'authority_changed'
+                         AND EXISTS (SELECT 1 FROM {EVERY_SESSION} AS t WHERE t.swarm_id = s.swarm_id
+                             AND t.member = s.member AND t.epoch = s.epoch + 1);
+                 {}
                  UPDATE deliveries SET stranded = 0
                      WHERE delivery_id NOT IN (SELECT delivery_id FROM old.stranded)",
-            )
+                reopened("end_reason = 'authority_changed'")
+            ))
             .unwrap();
         }
 
@@ -9392,15 +9559,12 @@ mod tests {
             let db = raw(h);
             db.execute_batch(
                 "ATTACH ':memory:' AS old; CREATE TABLE old.open AS
-                 SELECT session_id FROM sessions WHERE ended_at IS NULL",
+                 SELECT session_id FROM sessions",
             )
             .unwrap();
             let out = change(h);
-            db.execute_batch(
-                "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
-                     WHERE session_id IN (SELECT session_id FROM old.open)",
-            )
-            .unwrap();
+            db.execute_batch(&reopened("session_id IN (SELECT session_id FROM old.open)"))
+                .unwrap();
             out
         }
 
@@ -9584,11 +9748,11 @@ mod tests {
         fn sessions(h: &H) -> Vec<String> {
             let db = raw(h);
             let mut stmt = db
-                .prepare(
+                .prepare(&format!(
                     "SELECT member || ' ' || session_id || ' ' || coalesce(ended_at, '-')
-                     FROM sessions WHERE swarm_id = ?1 AND member IN ('x', 'y', 'bob')
-                     ORDER BY 1",
-                )
+                     FROM {EVERY_SESSION} WHERE swarm_id = ?1 AND member IN ('x', 'y', 'bob')
+                     ORDER BY 1"
+                ))
                 .unwrap();
             let rows = stmt.query_map([BAD], |r| r.get(0)).unwrap();
             rows.map(Result::unwrap).collect()
@@ -9670,10 +9834,7 @@ mod tests {
                         let mut h = world();
                         let left = raw(&h)
                             .execute(
-                                &format!(
-                                    "UPDATE sessions SET {damage} WHERE swarm_id = ?1
-                                     AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL"
-                                ),
+                                &damaged_session(damage, "swarm_id = ?1 AND member = ?2"),
                                 [BAD, name],
                             )
                             .unwrap();
@@ -9708,19 +9869,16 @@ mod tests {
         /// reason to name her. One that no longer says how old it is may be hers.
         #[test]
         fn an_active_member_ends_no_older_damaged_session_of_its_name() {
-            // The row that is damaged, whether `x` is named, and whether the left-over ends.
+            // The row that is damaged, whether `x` is named, and whether the left-over ends. The
+            // left-over is open again beside her own. Nothing rests on either of two current
+            // rows of one member (SPEC §15.4), so nobody is told to archive hers, and she is named.
             for (own, damage, named, ends) in [
-                (false, "replaced_at = NULL", false, false),
-                (false, "replaced_at = NULL, binding = x'00'", false, false),
+                (false, "", true, false),
+                (false, "binding = x'00'", true, false),
                 (true, "member = ''", true, false),
                 (true, "epoch = -1", true, false),
                 (true, "epoch = 0", true, false),
-                (
-                    false,
-                    "replaced_at = NULL, epoch = 9223372036854775807",
-                    true,
-                    true,
-                ),
+                (false, "epoch = 9223372036854775807", true, true),
             ] {
                 for how in ["remove", "stop_all"] {
                     let case = format!("own {own} {damage} {how}");
@@ -9734,9 +9892,14 @@ mod tests {
                         .unwrap();
                     let session = bind(&mut h, "x", "agent-9");
                     let new = session["session_id"].as_str().unwrap().to_owned();
-                    let sql = format!("UPDATE sessions SET {damage} WHERE session_id = ?1");
                     let row = if own { &new } else { &old };
-                    assert_eq!(raw(&h).execute(&sql, [row]).unwrap(), 1);
+                    let row = format!("session_id = '{row}'");
+                    if !own {
+                        assert_eq!(mend(&h, &reopened(&row)), 2, "{case}");
+                    }
+                    if !damage.is_empty() {
+                        assert_eq!(set_session(&h, damage, &row), 1, "{case}");
+                    }
                     let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
                     if how == "remove" {
                         p["target_member_id"] = json!("x");
@@ -9744,8 +9907,10 @@ mod tests {
                     let o = caller(&h, "operator");
                     let r = done(&mut h, &o, "member.terminate", &p);
                     let ended = |id: &str| -> bool {
-                        let sql = "SELECT ended_at IS NOT NULL FROM sessions WHERE session_id = ?1";
-                        raw(&h).query_row(sql, [id], |r| r.get(0)).unwrap()
+                        let sql = format!(
+                            "SELECT ended_at IS NOT NULL FROM {EVERY_SESSION} WHERE session_id = ?1"
+                        );
+                        raw(&h).query_row(&sql, [id], |r| r.get(0)).unwrap()
                     };
                     let expected = named.then(|| json!(["x"]));
                     assert_eq!(
@@ -9788,6 +9953,15 @@ mod tests {
         /// The worlds with the name whose earlier holder left a session behind. The later
         /// holder never bound, works with an agent of its own, or did so before.
         pub(super) fn left_over(n: usize) -> (&'static str, H) {
+            let name = if matches!(n, 2 | 5 | 8) { "bob" } else { "x" };
+            // Every copy of a world has the same session IDs.
+            (
+                name,
+                once(&format!("handed_back::left_over {n}"), || made(n).1),
+            )
+        }
+
+        fn made(n: usize) -> (&'static str, H) {
             let own = json!([{"member_id": "x", "driver_id": DRV,
                 "binding": {"kind": "paseo", "handle": "agent-2"}}]);
             let (name, mut h) = match n {
@@ -9800,7 +9974,7 @@ mod tests {
                 bind(&mut h, name, "agent-2");
             }
             if n >= 6 {
-                let (id, epoch) = session_in(&h, latest(&h, name));
+                let (id, epoch) = latest(&h, name);
                 let d = caller(&h, "driver");
                 let p = json!({"swarm_id": BAD, "operation_id": "exit", "reason": "exited",
                     "session": {"session_id": id, "epoch": epoch}});
@@ -9813,17 +9987,20 @@ mod tests {
         fn standing(h: &H) -> BTreeMap<String, String> {
             let db = raw(h);
             let mut all = BTreeMap::new();
+            let mut sqls = vec![format!(
+                "SELECT 'sessions ' || quote(session_id),
+                     quote(ended_at) || quote(end_reason) || quote(replaced_at) FROM {EVERY_SESSION}"
+            )];
+            // The ID tells a session apart, because its row goes to the other table when it ends.
             for (table, says) in [
-                (
-                    "sessions",
-                    "quote(ended_at) || quote(end_reason) || quote(replaced_at)",
-                ),
                 ("credentials", "quote(state)"),
                 ("lineage", "quote(state)"),
                 ("deliveries", "quote(state) || quote(stranded)"),
                 ("intents", "quote(kind) || quote(member_id) || quote(state)"),
             ] {
-                let sql = format!("SELECT '{table} ' || rowid, {says} FROM {table}");
+                sqls.push(format!("SELECT '{table} ' || rowid, {says} FROM {table}"));
+            }
+            for sql in sqls {
                 let mut stmt = db.prepare(&sql).unwrap();
                 let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
                 all.extend(rows.map(Result::<(String, String), _>::unwrap));
@@ -9887,16 +10064,13 @@ mod tests {
         }
 
         /// The latest session of `name`.
-        fn latest(h: &H, name: &str) -> i64 {
-            let sql = "SELECT rowid FROM sessions WHERE swarm_id = ?1 AND member = ?2
-                       ORDER BY epoch DESC";
-            raw(h).query_row(sql, [BAD, name], |r| r.get(0)).unwrap()
-        }
-
-        fn session_in(h: &H, row: i64) -> (String, i64) {
-            let sql = "SELECT session_id, epoch FROM sessions WHERE rowid = ?1";
+        fn latest(h: &H, name: &str) -> (String, i64) {
+            let sql = format!(
+                "SELECT session_id, epoch FROM {EVERY_SESSION} WHERE swarm_id = ?1 AND member = ?2
+                 ORDER BY epoch DESC"
+            );
             let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
-            raw(h).query_row(sql, [row], read).unwrap()
+            raw(h).query_row(&sql, [BAD, name], read).unwrap()
         }
 
         const HOW: [&str; 4] = ["remove", "stop_all", "session.end", "driver.detach"];
@@ -9906,13 +10080,15 @@ mod tests {
         fn unexplained(
             how: &str,
             damage: &str,
+            row: &str,
             did: &Did,
             sound: &Did,
             world: &World,
         ) -> Vec<&'static str> {
+            let damage = said(damage);
             let (table, rest) = damage["UPDATE ".len()..].split_once(" SET ").unwrap();
             let column = rest.split(' ').next().unwrap();
-            let row = format!("{table} {}", rest.rsplit(' ').next().unwrap());
+            let row = row.to_owned();
             let more: Vec<_> = did.changed.difference(&sound.changed).collect();
             let less: Vec<_> = sound.changed.difference(&did.changed).collect();
             // Another value that is allowed too: nothing shows that it is damage. This one effect
@@ -9997,6 +10173,23 @@ mod tests {
             left: String,
         }
 
+        /// The table and the number of the one row that `damage` changes.
+        fn place(damage: &str) -> (&str, &str) {
+            let (table, rest) = said(damage)["UPDATE ".len()..].split_once(' ').unwrap();
+            (table, rest.rsplit(' ').next().unwrap())
+        }
+
+        /// How [`standing`] names the row that `damage` changes.
+        fn stands_as(h: &H, damage: &str) -> String {
+            let (table, row) = place(damage);
+            if table == "lineage" {
+                return format!("{table} {row}");
+            }
+            let sql =
+                format!("SELECT 'sessions ' || quote(session_id) FROM {table} WHERE rowid = {row}");
+            raw(h).query_row(&sql, [], |r| r.get(0)).unwrap()
+        }
+
         /// Every single damage of a session or lineage row under a name whose earlier holder
         /// left a session behind.
         #[test]
@@ -10007,27 +10200,32 @@ mod tests {
             for world in 0..9 {
                 let (name, h) = left_over(world);
                 let left = latest(&left_over(world % 3).1, name);
-                let own = (world >= 3).then(|| format!("sessions {}", latest(&h, name)));
+                let own = (world >= 3).then(|| format!("sessions '{}'", latest(&h, name).0));
                 let mut older: BTreeSet<String> = {
-                    let sql = "SELECT 'sessions ' || rowid FROM sessions
-                               WHERE swarm_id = ?1 AND member = ?2";
+                    let sql = format!(
+                        "SELECT 'sessions ' || quote(session_id) FROM {EVERY_SESSION}
+                         WHERE swarm_id = ?1 AND member = ?2"
+                    );
                     let db = raw(&h);
-                    let mut stmt = db.prepare(sql).unwrap();
+                    let mut stmt = db.prepare(&sql).unwrap();
                     let rows = stmt.query_map([BAD, name], |r| r.get(0)).unwrap();
                     rows.map(Result::unwrap).collect()
                 };
                 older.retain(|r| own.as_ref() != Some(r));
                 let mut values = VALUES.to_vec();
                 values.extend(["-1", "0", "5", "''"]);
-                let of = [("sessions", "swarm_id"), ("lineage", "swarm_id")];
+                let of = [
+                    ("sessions", "swarm_id"),
+                    ("past_sessions", "swarm_id"),
+                    ("lineage", "swarm_id"),
+                ];
                 let mut damages = every_damage(&h, &of, &values);
                 damages.retain(|d| {
-                    let (table, rest) = d["UPDATE ".len()..].split_once(' ').unwrap();
-                    let row = rest.rsplit(' ').next().unwrap();
-                    let column = if table == "sessions" {
-                        "member"
-                    } else {
+                    let (table, row) = place(d);
+                    let column = if table == "lineage" {
                         "member_id"
+                    } else {
+                        "member"
                     };
                     let sql = format!("SELECT {column} FROM {table} WHERE rowid = {row}");
                     let whose: String = raw(&h).query_row(&sql, [], |r| r.get(0)).unwrap();
@@ -10035,19 +10233,18 @@ mod tests {
                 });
                 for (n, how) in HOW.iter().enumerate() {
                     let mut h = left_over(world).1;
-                    let of = session_in(&h, left);
-                    let did = end_beside(&mut h, name, how, &of);
+                    let did = end_beside(&mut h, name, how, &left);
                     assert!(
                         did.refused.is_none() && did.named.is_empty(),
                         "{world} {how}: {did:?}"
                     );
                     sound.push(did);
                     for d in &damages {
-                        cases.push((world, n, d.clone(), false, left));
-                        cases.push((world, n, d.clone(), true, left));
+                        cases.push((world, n, d.clone(), false, left.clone()));
+                        cases.push((world, n, d.clone(), true, left.clone()));
                     }
                 }
-                let left = format!("sessions {left}");
+                let left = format!("sessions '{}'", left.0);
                 assert!(older.contains(&left));
                 worlds.push(World {
                     name,
@@ -10060,8 +10257,9 @@ mod tests {
             let cases: Vec<_> = part_of(&cases);
             let failed = sweep(&cases, |(world, n, damage, restart, left)| {
                 let mut h = left_over(*world).1;
-                let left = session_in(&h, *left);
+                let row = stands_as(&h, damage);
                 assert_eq!(raw(&h).execute(damage, []).unwrap(), 1);
+                let now = stands_as(&h, damage);
                 if *restart {
                     let Ok(again) = h.restart() else {
                         return Ok(());
@@ -10069,8 +10267,12 @@ mod tests {
                     h = again;
                 }
                 let (how, sound) = (HOW[*n], &sound[world * HOW.len() + n]);
-                let did = end_beside(&mut h, worlds[*world].name, how, &left);
-                let wrong = unexplained(how, damage, &did, sound, &worlds[*world]);
+                let mut did = end_beside(&mut h, worlds[*world].name, how, left);
+                // The damage may be another ID.
+                if did.changed.remove(&now) {
+                    did.changed.insert(row.clone());
+                }
+                let wrong = unexplained(how, damage, &row, &did, sound, &worlds[*world]);
                 if wrong.is_empty() {
                     return Ok(());
                 }
@@ -10133,17 +10335,17 @@ mod tests {
                             let p = json!({"delivery_id": delivery, "lease_epoch": lease,
                                 "outcome": {"kind": "uncertain"}});
                             ok(&tell(&mut h, "driver", "driver.report", &p));
-                            let own = latest(&h, name);
+                            let own = latest(&h, name).0;
                             let old: (String, String, i64, String) = raw(&h)
                                 .query_row(
                                     "SELECT swarm_id, member, epoch, CAST(binding AS TEXT)
-                                     FROM sessions WHERE rowid = ?1",
-                                    [own],
+                                     FROM sessions WHERE session_id = ?1",
+                                    [&own],
                                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                                 )
                                 .unwrap();
-                            let sql = format!("UPDATE sessions SET {damage} WHERE rowid = {own}");
-                            assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                            let own = format!("session_id = '{own}'");
+                            assert_eq!(set_session(&h, damage, &own), 1);
                             if restart {
                                 // No Swarm has the name `x`: a kernel does not start then.
                                 let Ok(again) = h.restart() else {
@@ -10163,10 +10365,11 @@ mod tests {
                             let stranded: bool =
                                 raw(&h).query_row(sql, [&delivery], |r| r.get(0)).unwrap();
                             // Somebody repairs the row, and the driver goes on.
-                            let sql = "UPDATE sessions SET swarm_id = ?1, member = ?2, epoch = ?3
-                                       WHERE rowid = ?4";
-                            let p = (&old.0, &old.1, old.2, own);
-                            assert_eq!(raw(&h).execute(sql, p).unwrap(), 1);
+                            let (swarm, member, epoch, _) = &old;
+                            let undo = format!(
+                                "swarm_id = '{swarm}', member = '{member}', epoch = {epoch}"
+                            );
+                            assert_eq!(set_session(&h, &undo, &own), 1);
                             h = h.restart().unwrap();
                             let p = json!({"swarm_id": BAD, "worker_generation": 10,
                                 "binding_kinds": ["paseo"], "operation_id": "again"});
@@ -10223,9 +10426,8 @@ mod tests {
                     take_over(&mut h, &resulting, &json!([]), &json!([]));
                     spawn(&mut h, "second", "x", &who(5, 1));
                     if let Some(damage) = damage {
-                        let row = latest(&h, "x");
-                        let sql = format!("UPDATE sessions SET {damage} WHERE rowid = {row}");
-                        assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                        let row = format!("session_id = '{}'", latest(&h, "x").0);
+                        assert_eq!(set_session(&h, damage, &row), 1);
                     }
                     let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
                     if how == "remove" {
@@ -10278,14 +10480,7 @@ mod tests {
                     let sent = answer(&mut h, &d, "message.send", &p).0;
                     // Nobody can write to a member that never bound, so it has no delivery.
                     assert!(sent.contains("not_found"), "{sent}");
-                    let left: (String, u32) = raw(&h)
-                        .query_row(
-                            "SELECT session_id, epoch FROM sessions WHERE swarm_id = ?1
-                             AND member = ?2 ORDER BY epoch DESC",
-                            [BAD, name],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .unwrap();
+                    let left = latest(&h, name);
                     let kept = [
                         "intents",
                         "lineage",
@@ -10294,7 +10489,7 @@ mod tests {
                         "spawn_history",
                     ];
                     let before = kept.map(|t| rows(&h, t));
-                    let others = format!("sessions WHERE session_id <> '{}'", left.0);
+                    let others = format!("{EVERY_SESSION} WHERE session_id <> '{}'", left.0);
                     let beside = (rows(&h, &others), rows(&h, "credentials"));
                     let mut p = json!({"swarm_id": BAD, "operation_id": "end"});
                     if how == "session.end" {
@@ -10305,7 +10500,7 @@ mod tests {
                     }
                     let r = done(&mut h, &d, how, &p);
                     let ended = format!(
-                        "sessions WHERE session_id = '{}' AND ended_at IS NOT NULL",
+                        "past_sessions WHERE session_id = '{}' AND ended_at IS NOT NULL",
                         left.0
                     );
                     assert_eq!(rows(&h, &ended).len(), 1, "{name} {how}: {r}");
@@ -10329,8 +10524,9 @@ mod tests {
         use super::*;
 
         /// The rows that a commit reads first, and the IDs that the Swarm has used.
-        const TABLES: [(&str, &str); 6] = [
+        const TABLES: [(&str, &str); 7] = [
             ("sessions", "swarm_id"),
+            ("past_sessions", "swarm_id"),
             ("deliveries", "swarm"),
             ("proposals", "swarm_id"),
             ("intents", "swarm_id"),
@@ -10442,13 +10638,13 @@ mod tests {
         /// about it. Written from SPEC §15.11, not from the check.
         fn open(h: &H, table: &str, row: &str) -> bool {
             let over = match table {
-                "sessions" => {
+                "past_sessions" => {
                     "replaced_at >= 0 OR (ended_at >= 0 AND end_reason IN ('archived', 'exited',
                      'lost', 'terminated', 'revoked', 'detached', 'authority_changed'))"
                         .to_owned()
                 }
                 // It counts for as long as it is there.
-                "used_members" => "FALSE".to_owned(),
+                "sessions" | "used_members" => return true,
                 // The word alone does not say it: a row that is over has its time.
                 other => {
                     let of = STATES.iter().find(|(table, ..)| *table == other);
@@ -10533,6 +10729,7 @@ mod tests {
                     h
                 };
                 let served = starts(damaged());
+                let damage = said(damage);
                 let table = damage.split(' ').nth(1).unwrap();
                 let row = damage.rsplit(' ').next().unwrap();
                 let mut h = damaged();
@@ -10697,11 +10894,12 @@ mod tests {
         }
 
         /// A row that is over and names no Swarm hides nothing that could still happen. The next
-        /// start refuses the ledger for it, as before.
+        /// start refuses the ledger for it, as before. Only a past session leaves a gap in the
+        /// epochs of its member (SPEC §15.4), and the commit finds that.
         #[test]
         fn a_settled_row_without_a_swarm_stops_no_commit() {
             for (table, row) in [
-                ("sessions", "member = 'once'"),
+                ("past_sessions", "member = 'once'"),
                 ("intents", "state = 'done' AND member_id = 'once'"),
                 ("proposals", "state <> 'pending'"),
             ] {
@@ -10713,7 +10911,8 @@ mod tests {
                     .unwrap();
                 let sql = format!("UPDATE {table} SET swarm_id = 'x' WHERE {row}");
                 assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{table}");
-                assert_eq!(commit(&mut h, "once").code(), None, "{table}");
+                let gap = (table == "past_sessions").then_some("corrupt_store");
+                assert_eq!(commit(&mut h, "once").code(), gap, "{table}");
                 assert!(!starts(h), "{table}");
             }
         }
@@ -10874,7 +11073,7 @@ mod tests {
             let mut out = Vec::new();
             for sql in [
                 "SELECT 'session ' || member || ' ' || epoch || ' ' || ifnull(end_reason, 'open')
-                 FROM sessions WHERE swarm_id = $BAD ORDER BY member, epoch",
+                 FROM $EVERY WHERE swarm_id = $BAD ORDER BY member, epoch",
                 "SELECT 'delivery ' || sender || ' ' || recipient || ' ' || state || ' '
                      || outcome_unknown || ' ' || lease_open || ' ' || stranded
                  FROM deliveries WHERE swarm = $BAD ORDER BY seq",
@@ -10890,7 +11089,8 @@ mod tests {
                      || ifnull(terminated_reason, '')
                  FROM lineage WHERE swarm_id = $BAD ORDER BY 1",
             ] {
-                out.extend(rows(h, &sql.replace("$BAD", &format!("'{BAD}'"))));
+                let sql = sql.replace("$BAD", &format!("'{BAD}'"));
+                out.extend(rows(h, &sql.replace("$EVERY", EVERY_SESSION)));
             }
             out
         }
@@ -10975,6 +11175,16 @@ mod tests {
         }
 
         fn bind(h: &mut H, name: &str, operation: &str) -> Value {
+            let r = bind_answer(h, name, operation).0;
+            let r: Value = serde_json::from_str(&r).unwrap();
+            assert!(
+                r.get("result").is_some(),
+                "session.bind {name} {operation}: {r}"
+            );
+            r["result"]["session"].clone()
+        }
+
+        fn bind_answer(h: &mut H, name: &str, operation: &str) -> (String, Value) {
             let d = caller(h, "driver");
             let mut all = lease_intents(h);
             // The `create` of a name waits for the `archive` of its earlier holder.
@@ -10989,7 +11199,10 @@ mod tests {
             let p = json!({"swarm_id": BAD, "operation_id": operation, "member_id": name,
                 "intent_id": create["intent_id"],
                 "binding": {"kind": "paseo", "handle": format!("agent-{name}")}});
-            done(h, &d, "session.bind", &p)["session"].clone()
+            (
+                answer(h, &d, "session.bind", &p).0,
+                create["intent_id"].clone(),
+            )
         }
 
         fn bound() -> H {
@@ -11018,7 +11231,7 @@ mod tests {
                     h,
                     &format!(
                         "SELECT CAST({column} AS TEXT) FROM sessions
-                         WHERE swarm_id = '{BAD}' AND member = '{member}' AND ended_at IS NULL
+                         WHERE swarm_id = '{BAD}' AND member = '{member}'
                          ORDER BY epoch DESC"
                     ),
                 )
@@ -11105,38 +11318,21 @@ mod tests {
             let mut h = world();
             let mut repair = None;
             if let Some(b) = b {
-                let of = format!(
-                    "{} WHERE {} AND {}",
-                    b.table,
-                    if b.table == "deliveries" {
-                        "swarm"
-                    } else {
-                        "swarm_id"
-                    }
-                    .to_owned()
-                        + &format!(" = '{BAD}'"),
-                    b.row
-                );
-                let row: i64 = raw(&h)
-                    .query_row(&format!("SELECT rowid FROM {of}"), [], |r| r.get(0))
-                    .unwrap();
-                let one = format!("{} WHERE rowid = {row}", b.table);
-                let was = rows(&h, &format!("SELECT quote({}) FROM {one}", b.column)).remove(0);
-                let set = |value: &str| {
-                    format!(
-                        "UPDATE {} SET {} = {value} WHERE rowid = {row}",
-                        b.table, b.column
-                    )
+                let swarm = if b.table == "deliveries" {
+                    "swarm"
+                } else {
+                    "swarm_id"
                 };
-                assert_eq!(raw(&h).execute(&set(b.value), []).unwrap(), 1);
-                repair = Some(set(&was));
+                let of = &format!("{swarm} = '{BAD}' AND {}", b.row);
+                let undo = damage_row(&h, b.table, b.column, b.value, of);
+                repair = Some(undo.unwrap());
             }
             end(&mut h);
             if let Some(repair) = repair {
                 h = h.restart().unwrap();
                 let of = |h: &H, swarm: &str| h.service.is_served(&swarm.parse().unwrap());
                 assert!(of(&h, GOOD), "{repair}");
-                assert_eq!(raw(&h).execute(&repair, []).unwrap(), 1);
+                assert_eq!(mend(&h, &repair), 1);
                 if of(&h, BAD) {
                     let settled = whole(&h);
                     h = h.restart().unwrap();
@@ -11577,11 +11773,11 @@ mod tests {
             // As a new session of the member with the same native object leaves it.
             raw(&h)
                 .execute_batch(&format!(
-                    "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
-                     UPDATE t SET epoch = 2, session_id = '{}';
-                     UPDATE sessions SET state = 'ended', ended_at = {NOW}, end_reason = 'lost',
-                         replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
-                     INSERT INTO sessions SELECT * FROM t",
+                    "{}
+                     INSERT INTO sessions SELECT '{}', swarm_id, member, 2, driver, binding, 0
+                         FROM past_sessions WHERE swarm_id = '{BAD}' AND {N1};
+                     {COUNT_EPOCHS}",
+                    ended(&format!("swarm_id = '{BAD}' AND {N1}"), NOW, "lost"),
                     id("sess", BAD, 0)
                 ))
                 .unwrap();
@@ -11653,10 +11849,9 @@ mod tests {
             super::handed_back::policy(&mut h, "configured", Some(n1), "");
             raw(&h)
                 .execute_batch(&format!(
-                    "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
-                     UPDATE t SET epoch = 2, session_id = '{}', state = 'open', ended_at = NULL, end_reason = NULL;
-                     UPDATE sessions SET replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
-                     INSERT INTO sessions SELECT * FROM t",
+                    "INSERT INTO sessions SELECT '{}', swarm_id, member, 2, driver, binding, 0
+                         FROM past_sessions WHERE swarm_id = '{BAD}' AND {N1};
+                     {COUNT_EPOCHS}",
                     id("sess", BAD, 0)
                 ))
                 .unwrap();
@@ -11702,8 +11897,7 @@ mod tests {
                 let mut h = plain();
                 attach(&mut h, "attach-a");
                 let change = |h: &H, set: &str| {
-                    let sql = format!("UPDATE sessions SET {set} WHERE session_id = '{old}'");
-                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                    assert_eq!(set_session(h, set, &format!("session_id = '{old}'")), 1);
                 };
                 let sql = "DELETE FROM credentials WHERE swarm_id = ?1 AND member = 'dora'";
                 raw(&h).execute(sql, [BAD]).unwrap();
@@ -11761,7 +11955,7 @@ mod tests {
 
         /// `n1`, a child of the configured `dora`, or its child `mid`, with one session, with
         /// a second one after a reset, or with a pull-only one after its first has ended.
-        fn generations(who_has: &str, past: &str) -> H {
+        pub(super) fn generations(who_has: &str, past: &str) -> H {
             let mut h = plain();
             attach(&mut h, "attach-a");
             deeper(&mut h);
@@ -11825,7 +12019,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             // A switch gives `dora` a new session.
             let sql = format!(
                 "SELECT count(*) || '' FROM sessions WHERE swarm_id = '{BAD}'
-                     AND member = 'dora' AND ended_at IS NULL AND replaced_at IS NULL"
+                     AND member = 'dora'"
             );
             let dora = if rows(h, &sql) == ["1"] {
                 session_of(h, "dora")
@@ -11864,8 +12058,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let sent = message(&mut h, "lead", "n1", "uncertain");
                 let set = |h: &H, to: &str| {
                     let id = session["session_id"].as_str().unwrap();
-                    let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
-                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                    assert_eq!(set_session(h, to, &format!("session_id = '{id}'")), 1);
                 };
                 if !lost.is_empty() {
                     set(&h, lost);
@@ -11907,7 +12100,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         h,
                         &format!(
                             "SELECT session_id || quote(ended_at) || quote(end_reason)
-                             FROM sessions WHERE swarm_id <> '{BAD}' ORDER BY 1"
+                             FROM {EVERY_SESSION} WHERE swarm_id <> '{BAD}' ORDER BY 1"
                         ),
                     )
                 };
@@ -11915,7 +12108,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 assert!(!before.is_empty());
                 // A row that still names `n1` ended with it, whatever its epoch says.
                 let open = format!(
-                    "SELECT quote(end_reason) FROM sessions WHERE session_id = '{}'",
+                    "SELECT quote(end_reason) FROM {EVERY_SESSION} WHERE session_id = '{}'",
                     session["session_id"].as_str().unwrap()
                 );
                 let left = ["NULL"] == rows(&h, &open)[..];
@@ -11939,7 +12132,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let resulting = stored(&mut h);
                 let same = rows(
                     &h,
-                    "SELECT CAST(binding AS TEXT) FROM sessions WHERE member = 'n1'",
+                    &format!(
+                        "SELECT CAST(binding AS TEXT) FROM {EVERY_SESSION} WHERE member = 'n1'"
+                    ),
                 );
                 let same: Value = serde_json::from_str(&same[0]).unwrap();
                 let bound = json!([{"member_id": "n1", "driver_id": DRV, "binding": same}]);
@@ -12021,14 +12216,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let mut h = generations(who_has, past);
                 let session = session_of(&h, who_has);
                 let set = |h: &H, to: &str| {
-                    let sql = format!(
-                        "UPDATE sessions SET {column} = '{to}' WHERE session_id = {}",
-                        session["session_id"].to_string().replace('"', "'")
-                    );
-                    let db = raw(h);
-                    db.execute_batch("PRAGMA ignore_check_constraints = 1")
-                        .unwrap();
-                    assert_eq!(db.execute(&sql, []).unwrap(), 1, "{case}");
+                    let of = session["session_id"].to_string().replace('"', "'");
+                    // `past_sessions` takes a text as an epoch.
+                    let to = match column {
+                        "epoch" => format!("{column} = {to}"),
+                        _ => format!("{column} = '{to}'"),
+                    };
+                    let of = format!("session_id = {of}");
+                    assert_eq!(set_session(h, &to, &of), 1, "{case}");
                 };
                 set(&h, value);
                 let before = without_records(&h);
@@ -12056,10 +12251,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 } else {
                     assert!(r.contains("\"corrupt_store\""), "{case}: {r}");
                     same(&without_records(&h), &before, &case);
-                    // The ended session is the member's latest now, and nothing says that the
-                    // other row is of this Swarm. A replaced one cannot be the latest.
-                    let unmarked = column == "swarm_id" && past == "reopened";
-                    assert_eq!(served(&h), unmarked, "{case}");
+                    // Even where the lost row does not say that it is of this Swarm, the epochs
+                    // of the member do.
+                    assert!(!served(&h), "{case}");
                 }
                 let epoch = session["epoch"].to_string();
                 set(
@@ -12071,7 +12265,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     },
                 );
                 let mut h = h.restart().unwrap();
-                assert!(served(&h), "{case}");
+                assert!(served(&h), "{case}: {:?}", h.service.take_notes());
                 if !goes_on {
                     attach(&mut h, "attach-b");
                     let r = end_n1(&mut h, end, "end-2");
@@ -12155,12 +12349,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 assert!(r.contains("\"result\""), "{case}: {r}");
                 let second = bind(&mut h, "dora", "bind-dora");
                 let set = |h: &H, to: &str| {
-                    let sql = format!(
-                        "PRAGMA ignore_check_constraints = 1;
-                         UPDATE sessions SET epoch = {to} WHERE session_id = {}",
-                        second["session_id"].to_string().replace('"', "'")
-                    );
-                    raw(h).execute_batch(&sql).unwrap();
+                    let of = second["session_id"].to_string().replace('"', "'");
+                    let of = format!("session_id = {of}");
+                    assert_eq!(set_session(h, &format!("epoch = {to}"), &of), 1);
                 };
                 set(&h, &epoch.to_string());
                 let before = without_records(&h);
@@ -12439,8 +12630,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             let sql = format!(
                                 "UPDATE sessions SET driver = '{DRV}', binding = CAST(
                                      '{{\"kind\":\"paseo\",\"handle\":\"agent-{}\"}}' AS BLOB)
-                                 WHERE swarm_id = '{BAD}' AND member = '{}' AND ended_at IS NULL
-                                     AND replaced_at IS NULL",
+                                 WHERE swarm_id = '{BAD}' AND member = '{}'",
                                 self.n, self.who
                             );
                             assert_eq!(raw(&self.h).execute(&sql, []).unwrap(), 1);
@@ -12538,6 +12728,26 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 fn bind(&mut self) {
                     let op = self.op("bind");
                     bind(&mut self.h, self.who, &op);
+                }
+
+                /// Binds a session beside a damaged row of the name. `corrupt_store` is the one
+                /// refusal that is right, and it changes nothing. Then it names the
+                /// `create`.
+                fn try_bind(&mut self) -> Result<Option<Value>, String> {
+                    let op = self.op("bind");
+                    let all = format!(
+                        "SELECT quote(session_id) || quote(epoch) || quote(ended_at)
+                             || quote(replaced_at) FROM {EVERY_SESSION} ORDER BY 1"
+                    );
+                    let before = rows(&self.h, &all);
+                    let (r, p) = bind_answer(&mut self.h, self.who, &op);
+                    if r.contains("\"result\"") {
+                        return Ok(None);
+                    }
+                    if !r.contains("\"corrupt_store\"") || rows(&self.h, &all) != before {
+                        return Err(format!("session.bind: {r}"));
+                    }
+                    Ok(Some(p))
                 }
 
                 /// The owner of the session says that it is over.
@@ -12697,24 +12907,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             /// Puts `value` into `column` of the row of `session` and says what takes it back.
             /// `None` when the ledger does not take it.
             fn put(h: &H, session: &Value, column: &str, value: &str) -> Option<String> {
-                let id = session["session_id"].as_str().unwrap();
-                let sql = format!(
-                    "SELECT quote({column}) || ' ' || rowid FROM sessions WHERE session_id = '{id}'"
-                );
-                let was = rows(h, &sql).remove(0);
-                let (was, rowid) = was.rsplit_once(' ').unwrap();
-                let sql = format!("UPDATE sessions SET {column} = {value} WHERE rowid = {rowid}");
-                // A damaged disk keeps no `CHECK`.
-                let db = raw(h);
-                db.execute_batch("PRAGMA ignore_check_constraints = 1")
-                    .unwrap();
-                (was != value && db.execute(&sql, []).is_ok()).then(|| {
-                    format!(
-                        // Not over what the kernel has written since.
-                        "UPDATE sessions SET {column} = {was}
-                                 WHERE rowid = {rowid} AND {column} IS {value}"
-                    )
-                })
+                let of = format!("session_id = '{}'", session["session_id"].as_str().unwrap());
+                let sql = format!("SELECT count(*) FROM sessions WHERE {of}");
+                let current: bool = raw(h).query_row(&sql, [], |r| r.get(0)).unwrap();
+                let table = if current { "sessions" } else { "past_sessions" };
+                damage_session(h, table, column, value, &of)
             }
 
             /// Whether a start finds `bad` in the row. Another allowed value is no damage that
@@ -12731,7 +12928,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let w = World::new(history);
                 let session = w.session();
                 let mut out = Vec::new();
-                for column in rows(&w.h, "SELECT name FROM pragma_table_info('sessions')") {
+                for column in rows(&w.h, "SELECT name FROM pragma_table_info('past_sessions')") {
                     for value in [
                         "0",
                         "-1",
@@ -12745,7 +12942,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         "x'7b'",
                     ] {
                         if let Some(back) = put(&w.h, &session, &column, value) {
-                            assert_eq!(raw(&w.h).execute(&back, []).unwrap(), 1);
+                            assert_eq!(mend(&w.h, &back), 1);
                             let column = column.clone();
                             out.push(Bad { column, value });
                         }
@@ -12798,10 +12995,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 if refused && without_records(&w.h) != before {
                     return Err(format!("{case}: refused, and it changed something"));
                 }
-                raw(&w.h).execute(&back, []).unwrap();
+                mend(&w.h, &back);
                 let mut w = w.restart();
                 if !w.served() {
-                    return Err(format!("{case}: not served after the repair"));
+                    let notes = w.h.service.take_notes();
+                    return Err(format!("{case}: not served after the repair: {notes:?}"));
                 }
                 if refused {
                     let r = w.end(w.right(end));
@@ -12892,9 +13090,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             /// The sessions of the member that are over, by whatever ended them.
             fn over(w: &World) -> Vec<Value> {
                 let sql = format!(
-                    "SELECT session_id || ' ' || epoch FROM sessions WHERE swarm_id = '{BAD}'
-                         AND member = '{}' AND (ended_at IS NOT NULL OR replaced_at IS NOT NULL)
-                     ORDER BY epoch",
+                    "SELECT session_id || ' ' || epoch FROM past_sessions
+                         WHERE swarm_id = '{BAD}' AND member = '{}' ORDER BY epoch",
                     w.who
                 );
                 let of = |r: String| {
@@ -12938,6 +13135,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 };
                 let ended = w.end_of(right, &session).contains("\"result\"");
                 let mut free = ended && w.served();
+                let mut waits = None;
                 if free {
                     let op = w.op("attach");
                     attach(&mut w.h, &op);
@@ -12951,20 +13149,25 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         if w.served() || without_records(&w.h) != before {
                             return Err(format!("{case}: refused without a mark, or changed"));
                         }
-                        w = w.restart();
-                        if w.served() {
-                            return Err(format!("{case}: refused, and a start finds nothing"));
+                        // A row that names no Swarm stops the whole ledger.
+                        if bad.column != "swarm_id" {
+                            w = w.restart();
+                            if w.served() {
+                                return Err(format!("{case}: refused, and a start finds nothing"));
+                            }
                         }
                         free = false;
                     } else {
                         fine(&r);
-                        w.bind();
+                        // No session is bound where the epochs of the name do not agree. The
+                        // new holder gets one after the repair.
+                        waits = w.try_bind().map_err(|e| format!("{case}: {e}"))?;
+                        if waits.is_some() && w.served() {
+                            return Err(format!("{case}: not bound, and no mark"));
+                        }
                     }
                 }
-                if raw(&w.h).execute(&back, []).is_err() {
-                    // The new session took the epoch of the hidden one (S3 of #813).
-                    return Ok(());
-                }
+                mend(&w.h, &back);
                 let mut w = w.restart();
                 if !w.served() {
                     return Err(format!("{case}: not served after the repair"));
@@ -12975,10 +13178,24 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         return Err(format!("{case}: refused after the repair: {r}"));
                     }
                 }
-                for s in &old {
-                    let can = w.power(s);
-                    if !can.is_empty() {
-                        return Err(format!("{case}: {s} {can:?}, free {free}"));
+                for when in ["repaired", "bound"] {
+                    if when == "bound"
+                        && let Some(intent) = waits.take()
+                    {
+                        // Its lease is over, and the operator gives it out again.
+                        let op = w.op("retry");
+                        let p = json!({"intent_id": intent, "action": "retry",
+                            "accept_duplicate": true, "operation_id": op});
+                        approve(&mut w.h, "intent.resolve", &p, number(&op));
+                        let o = caller(&w.h, "operator");
+                        done(&mut w.h, &o, "intent.resolve", &p);
+                        w.bind();
+                    }
+                    for s in &old {
+                        let can = w.power(s);
+                        if !can.is_empty() {
+                            return Err(format!("{case}: {s} {can:?}, free {free}, {when}"));
+                        }
                     }
                 }
                 if free {
@@ -13051,7 +13268,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 };
                 let all = |w: &World| -> Vec<Value> {
                     let sql = format!(
-                        "SELECT session_id || ' ' || epoch FROM sessions
+                        "SELECT session_id || ' ' || epoch FROM {EVERY_SESSION}
                              WHERE swarm_id = '{BAD}' AND member = '{}' ORDER BY epoch",
                         w.who
                     );
@@ -13064,7 +13281,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 // The latest session, when it is open: only that one has a place in a plan.
                 let open = |w: &World| -> Option<Value> {
                     let sql = format!(
-                        "SELECT ended_at IS NULL AND replaced_at IS NULL FROM sessions
+                        "SELECT ended_at IS NULL AND replaced_at IS NULL FROM {EVERY_SESSION}
                              WHERE swarm_id = '{BAD}' AND member = '{}'
                              ORDER BY epoch DESC LIMIT 1",
                         w.who
@@ -13085,7 +13302,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                             .collect();
                         let r = commit(&mut w.h, &op, w.who, None, &json!(plan));
                         // Not every one that is open has a place in a plan.
-                        if r.contains("\"invalid_params\"") {
+                        if r.contains("\"invalid_params\"") && w.served() {
                             let op = w.op("end");
                             return commit(&mut w.h, &op, w.who, None, &json!([]));
                         }
@@ -13115,7 +13332,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     }
                     let ended = end(&mut w, how, latest.as_ref()).contains("\"result\"");
                     if let Some(back) = back {
-                        raw(&w.h).execute(&back, []).unwrap();
+                        mend(&w.h, &back);
                     }
                     let mut w = w.restart();
                     if !w.served() {
@@ -13312,21 +13529,26 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let db = raw(&h);
             // `agreed` comes later, by an approval.
             let here = |m: &str| m != "agreed" && (rich || m != "eve");
+            db.execute_batch(&format!(
+                "CREATE TEMP TABLE first AS SELECT driver, binding FROM sessions
+                     WHERE swarm_id = '{BAD}' AND member = 'lead';
+                 DELETE FROM sessions WHERE swarm_id = '{BAD}'"
+            ))
+            .unwrap();
             for (member, n, epoch) in WHO.into_iter().filter(|w| here(w.0)) {
-                let end = match (member, epoch) {
-                    ("bob", 1) => format!("'ended', {NOW}, 'lost', {NOW}"),
-                    ("carol" | "gone", _) => format!("'ended', {NOW}, 'lost', NULL"),
-                    _ => "'open', NULL, NULL, NULL".to_owned(),
-                };
+                let new = id("sess", BAD, n);
                 let sql = format!(
-                    "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
-                         suspended, state, ended_at, end_reason, replaced_at)
-                     SELECT '{}', '{BAD}', '{member}', {epoch}, driver, binding, 0, {end}
-                     FROM sessions WHERE swarm_id = '{BAD}' AND member = 'lead'",
-                    id("sess", BAD, n)
+                    "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
+                         suspended)
+                     SELECT '{new}', '{BAD}', '{member}', {epoch}, driver, binding, 0 FROM first"
                 );
                 db.execute(&sql, []).unwrap();
+                if matches!((member, epoch), ("bob", 1) | ("carol" | "gone", _)) {
+                    let over = ended(&format!("session_id = '{new}'"), NOW, "lost");
+                    db.execute_batch(&over).unwrap();
+                }
             }
+            db.execute_batch(COUNT_EPOCHS).unwrap();
             let sql = "UPDATE sessions SET driver = ?1 WHERE member = 'eve'";
             assert_eq!(db.execute(sql, [DRV3]).unwrap(), usize::from(rich));
             let grants = r#"[{"capability":"team.message","scope":["lead"]}]"#;
@@ -13436,11 +13658,22 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             v["result"].clone()
         }
 
-        /// Imitates the ledger of a kernel before schema 19, which kept no record of used IDs,
-        /// so that the next spawn can give `name` to a second holder as that kernel did.
-        pub(super) fn unknown_as_to_an_older_kernel(h: &H, name: &str) {
-            let sql = "DELETE FROM used_members WHERE swarm_id = ?1 AND member_id = ?2";
-            assert_eq!(raw(h).execute(sql, [BAD, name]).unwrap(), 1, "{name}");
+        /// The tables whose rows show that a name is used, and the column that has it.
+        const NAMING: [(&str, &str); 4] = [
+            ("used_members", "member_id"),
+            ("lineage", "member_id"),
+            ("sessions", "member"),
+            ("past_sessions", "member"),
+        ];
+
+        /// Gives everything that shows the use of `from` the name `to`.
+        fn renamed(h: &H, from: &str, to: &str) {
+            for (table, column) in NAMING {
+                let sql = format!(
+                    "UPDATE {table} SET {column} = ?3 WHERE swarm_id = ?1 AND {column} = ?2"
+                );
+                raw(h).execute(&sql, [BAD, from, to]).unwrap();
+            }
         }
 
         pub(super) fn is_used(h: &H, name: &str) -> bool {
@@ -13450,19 +13683,43 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         }
 
         /// Spawns the member of `p`. The name of an earlier one is refused, because it names the
-        /// same member for good (MEMBER-ID). Only the ledger of an older kernel has it a second
-        /// time, so this makes one. The name is recorded again, as after the upgrade of such a
-        /// ledger.
+        /// same member for good (MEMBER-ID). Only the ledger of a kernel before schema 19, which
+        /// kept no record of used IDs, has it a second time, so this makes one: the first holder
+        /// has another name while the second one is spawned. The record is that of both, as after
+        /// the upgrade of such a ledger.
         pub(super) fn spawned_as_by_an_older_kernel(h: &mut H, d: &Caller, p: &Value) {
+            const FIRST: &str = "first-holder";
             let name = p["member_id"].as_str().unwrap();
-            if is_used(h, name) {
+            let again = is_used(h, name);
+            if again {
                 let (e, ..) = answer(h, d, "member.spawn", p);
                 assert!(e.contains("\"member_exists\""), "{e}");
-                unknown_as_to_an_older_kernel(h, name);
+                renamed(h, name, FIRST);
             }
             let r = done(h, d, "member.spawn", p);
             assert_eq!(r["outcome"], "admitted", "{r}");
             assert!(is_used(h, name), "{name} is not recorded again");
+            if again {
+                let operation = p["operation_id"].as_str().unwrap();
+                let sql = format!(
+                    "CREATE TEMP TABLE next AS SELECT coalesce(max(generation), 0) + 1 AS n
+                         FROM lineage WHERE swarm_id = '{BAD}' AND member_id = '{FIRST}';
+                     UPDATE intents SET generation = (SELECT n FROM next)
+                         WHERE rowid = (SELECT max(rowid) FROM intents)
+                             AND swarm_id = '{BAD}' AND member_id = '{name}';
+                     UPDATE lineage SET generation = (SELECT n FROM next)
+                         WHERE swarm_id = '{BAD}' AND member_id = '{name}';
+                     UPDATE member_launch SET generation = (SELECT n FROM next)
+                         WHERE swarm_id = '{BAD}' AND member_id = '{name}';
+                     UPDATE operations SET result = CAST(replace(CAST(result AS TEXT),
+                             '\"generation\":1', '\"generation\":' || (SELECT n FROM next)) AS BLOB)
+                         WHERE method = 'member.spawn' AND operation_id = '{operation}';
+                     DELETE FROM used_members WHERE swarm_id = '{BAD}' AND member_id = '{FIRST}'"
+                );
+                raw(h).execute_batch(&sql).unwrap();
+                renamed(h, FIRST, name);
+                raw(h).execute_batch(COUNT_EPOCHS).unwrap();
+            }
         }
 
         pub(super) fn who(n: usize, epoch: u64) -> Value {
@@ -13854,9 +14111,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 }
                 // A driver knows the epochs as they are stored.
                 let stored: std::collections::BTreeMap<String, u64> = raw(h)
-                    .prepare(
-                        "SELECT session_id, epoch FROM sessions WHERE epoch BETWEEN 1 AND 1 << 52",
-                    )
+                    .prepare(&format!(
+                        "SELECT session_id, epoch FROM {EVERY_SESSION}
+                         WHERE epoch BETWEEN 1 AND 1 << 52"
+                    ))
                     .unwrap()
                     .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.unsigned_abs())))
                     .unwrap()
@@ -13965,9 +14223,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             fn resets(&mut self, h: &mut H) {
                 self.phase = "after a reset";
                 let o = caller(h, "operator");
-                let sql = "SELECT member, session_id, epoch FROM sessions WHERE swarm_id = ?1
-                     AND member IN ('made', 'agreed') AND epoch BETWEEN 1 AND 1 << 52 ORDER BY 1, 2";
-                for r in rows(h, sql, &[&BAD]) {
+                let sql = format!(
+                    "SELECT member, session_id, epoch FROM {EVERY_SESSION} WHERE swarm_id = ?1
+                     AND member IN ('made', 'agreed') AND epoch BETWEEN 1 AND 1 << 52 ORDER BY 1, 2"
+                );
+                for r in rows(h, &sql, &[&BAD]) {
                     let p = json!({"swarm_id": BAD, "member_id": r[0],
                         "expected_session": {"session_id": r[1], "epoch": r[2]},
                         "replay_key": format!("rk-reset-{}", r[0].as_str().unwrap_or("none")),
@@ -14069,7 +14329,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         near(self, format!("revokes credential row {}", r[0]));
                     }
                 }
-                for r in rows(h, "SELECT rowid, session_id, epoch FROM sessions", &[]) {
+                let sql = format!("SELECT row, session_id, epoch FROM {EVERY_SESSION}");
+                for r in rows(h, &sql, &[]) {
                     let who = json!({"session_id": r[1], "epoch": number(&r[2])});
                     let p = json!({"swarm_id": GOOD, "viewer": who});
                     if self.ask(h, &d, "message.list", &p).is_some() {
@@ -14555,9 +14816,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         .unwrap()
                         .map(Result::unwrap)
                         .collect();
-                    let rows: Vec<(i64, rusqlite::types::Value)> = db
+                    let row_key = row_key(&table);
+                    let rows: Vec<(String, rusqlite::types::Value)> = db
                         .prepare(&format!(
-                            "SELECT rowid, {column} FROM {table} WHERE {whose}"
+                            "SELECT quote({row_key}), {column} FROM {table} WHERE {whose}"
                         ))
                         .map(|mut s| {
                             s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -14623,15 +14885,18 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         }
                         let old: String = db
                             .query_row(
-                                &format!("SELECT quote({column}) FROM {table} WHERE rowid = ?1"),
-                                [row],
+                                &format!(
+                                    "SELECT quote({column}) FROM {table} WHERE {row_key} = {row}"
+                                ),
+                                [],
                                 |r| r.get(0),
                             )
                             .unwrap();
                         new.remove(&old);
                         for v in new {
-                            let sql =
-                                format!("UPDATE {table} SET {column} = {v} WHERE rowid = {row}");
+                            let sql = format!(
+                                "UPDATE {table} SET {column} = {v} WHERE {row_key} = {row}"
+                            );
                             // Only what the ledger takes.
                             db.execute_batch("BEGIN").unwrap();
                             let taken = db.execute(&sql, []).is_ok_and(|n| n == 1);
@@ -15136,6 +15401,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             "paseo_handbacks",
             "paseo_swarms",
             "sessions",
+            "past_sessions",
             "swarm_authority",
             "paseo_swarm_transitions",
             "paseo_switch_manifest",
@@ -15175,8 +15441,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let (nth, of) = var.split_once('/').unwrap();
             let (nth, of): (usize, usize) = (nth.parse().unwrap(), of.parse().unwrap());
             // The IDs of some rows are new in each world, so a part is made of rows.
-            let mut rows: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-            let row = |sql: &str| sql.rsplit(' ').next().unwrap().parse::<i64>().unwrap();
+            let mut rows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            // Numbers in their order.
+            let row = |sql: &str| format!("{:>6}", sql.rsplit(' ').next().unwrap());
             let mut cells = cells(&world());
             cells.retain(|(c, _)| {
                 tables.is_empty() || tables.contains(&c.split('.').next().unwrap())
@@ -15583,7 +15850,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                  AND name <> 'audit' ORDER BY name",
             ) {
                 let columns = list(&format!(
-                    "SELECT name || ' ' || type FROM pragma_table_info('{table}')"
+                    "SELECT name || ' ' || CASE
+                         WHEN type <> 'ANY' THEN type
+                         WHEN name = 'binding' THEN 'BLOB'
+                         WHEN name IN ('epoch', 'suspended', 'ended_at', 'replaced_at') THEN 'INTEGER'
+                         ELSE 'TEXT' END
+                     FROM pragma_table_info('{table}')"
                 ));
                 let columns: Vec<(&str, &str)> =
                     columns.iter().map(|c| c.split_once(' ').unwrap()).collect();
@@ -15689,7 +15961,14 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     vec![
                         (first("proposals", "state = 'approved'"), false),
                         (first("intents", "state = 'failed'"), false),
-                        (first("sessions", "end_reason = 'exited'"), false),
+                        (
+                            also_over(
+                                "end_reason",
+                                "'exited'",
+                                "swarm_id = $BAD AND member = 'lead'",
+                            ),
+                            false,
+                        ),
                         (first("lineage", "state = 'active'"), false),
                         (first("paseo_shadow_windows", "closed_at = NULL"), false),
                     ],
@@ -16411,7 +16690,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
             fn session_of(h: &H, member: &str) -> Value {
                 let sql = "SELECT session_id, epoch FROM sessions WHERE swarm_id = ?1
-                    AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL";
+                    AND member = ?2";
                 raw(h)
                     .query_row(sql, [BAD, member], |r| {
                         Ok(json!({"session_id": r.get::<_, String>(0)?, "epoch": r.get::<_, i64>(1)?}))
@@ -16499,7 +16778,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 for past in [Past::Imported, Past::Configured, Past::Given] {
                     let name = past.name();
                     let theirs = format!(
-                        "SELECT * FROM sessions WHERE swarm_id = $BAD AND member IN ('{name}', 'y')"
+                        "SELECT session_id, swarm_id, member, epoch, driver, binding, suspended,
+                             ended_at, end_reason, replaced_at FROM {EVERY_SESSION}
+                             WHERE swarm_id = $BAD AND member IN ('{name}', 'y') ORDER BY 1"
                     );
                     let generation = format!(
                         "SELECT state, terminated_reason FROM lineage WHERE swarm_id = $BAD
@@ -16533,10 +16814,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         } else {
                             let now: i64 = i64::try_from(h.clock.wall().0).unwrap();
                             let ended = format!(
-                                "Text(\"ended\")|Integer({now})|Text(\"authority_changed\")|Null|Integer(0)"
+                                "Integer(0)|Integer({now})|Text(\"authority_changed\")|Null"
                             );
-                            let end = |r: &String| match r
-                                .strip_suffix("Text(\"open\")|Null|Null|Null|Integer(0)")
+                            let end = |r: &String| match r.strip_suffix("Integer(0)|Null|Null|Null")
                             {
                                 Some(open) => format!("{open}{ended}"),
                                 None => r.clone(),
@@ -16680,7 +16960,19 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             })
         }
 
-        const RARE: [(&str, World); 3] = [
+        /// A session that a reset has replaced.
+        fn replaced_by_a_reset() -> H {
+            once("basis::replaced", || {
+                let h = super::left_over::generations("n1", "reset");
+                // Only the sessions are of interest here.
+                let sql = "DELETE FROM intents WHERE kind = 'reset' AND state = 'done' AND member_id = 'n1'";
+                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+                h
+            })
+        }
+
+        const RARE: [(&str, World); 4] = [
+            ("replaced", replaced_by_a_reset),
             ("rare values", rare),
             ("taken over", taken_over),
             ("compared", compared),
@@ -16884,7 +17176,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// Values that no start misses when they are lost, of every row or of those in one
         /// state, and what the loss gives.
-        const UNSEEN_NONE: [(&str, &str); 28] = [
+        const UNSEEN_NONE: [(&str, &str); 27] = [
             ("availability.probe", "one message more is tried"),
             // A late report of work that was given up is answered like one of work that failed,
             // without the audit event. State and power are the same.
@@ -16915,8 +17207,6 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("proposals.decided_by rejected", "a report"),
             ("proposals.decision_auth", "a report"),
             ("proposals.decision_grant", "a report"),
-            // The epoch says which session is the current one.
-            ("sessions.replaced_at ended", "it has ended"),
             // After a leaked token the messages of the operator's agent end too.
             ("used_members.restored", "more is ended"),
         ];
@@ -16946,14 +17236,15 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         panic!("{c}")
                     };
                     columns.insert(format!("{t}.{column}"));
+                    let row_key = row_key(t);
                     let rows = list(&format!(
-                        "SELECT min(rowid) || ' ' || {kind} FROM {t} WHERE {column} IS NOT NULL
+                        "SELECT quote(min({row_key})) || ' ' || {kind} FROM {t} WHERE {column} IS NOT NULL
                          GROUP BY {kind}"
                     ));
                     for row in rows {
                         let (row, kind) = row.split_once(' ').unwrap();
                         if seen.insert((t.to_owned(), column.to_owned(), kind.to_owned())) {
-                            let sql = format!("UPDATE {t} SET {column} = NULL WHERE rowid = {row}");
+                            let sql = format!("UPDATE {t} SET {column} = NULL WHERE {row_key} = {row}");
                             let of = format!("{t}.{column} {kind}");
                             cells.push((name, begin, t.to_owned(), of, sql));
                         }
@@ -17041,9 +17332,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         let mut sets = vec![format!("{key} = {owner}")];
                         sets.extend(other.iter().map(|o| format!("{key} = {owner}, {o} = NULL")));
                         for set in sets {
+                            let row = row_key(&table);
                             let sql = format!(
-                                "UPDATE {table} SET {set} WHERE rowid =
-                                     (SELECT min(rowid) FROM {table} WHERE {key} = '{BAD}')"
+                                "UPDATE {table} SET {set} WHERE {row} =
+                                     (SELECT min({row}) FROM {table} WHERE {key} = '{BAD}')"
                             );
                             cells.push((world, begin, table.clone(), sql));
                         }
@@ -18438,7 +18730,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "credentials SET member = ''",
             ] {
                 let mut h = plain();
-                let sql = format!("UPDATE {damage} WHERE member = 'gen' AND swarm_id = '{BAD}'");
+                let row = format!("member = 'gen' AND swarm_id = '{BAD}'");
+                let sql = match damage.strip_prefix("sessions SET ") {
+                    Some(to) => damaged_session(to, &row),
+                    None => format!("UPDATE {damage} WHERE {row}"),
+                };
                 assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1, "{sql}");
                 let before = live(&h);
                 let r = send(&mut h, "policy.commit");
@@ -18496,7 +18792,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let own =
                         |sql: &str| -> i64 { raw(&h).query_row(sql, [BAD], |r| r.get(0)).unwrap() };
                     let open = "SELECT count(*) FROM sessions WHERE swarm_id = ?1
-                        AND member = 'gen' AND ended_at IS NULL AND replaced_at IS NULL";
+                        AND member = 'gen'";
                     let archived = "SELECT count(*) FROM intents WHERE swarm_id = ?1
                         AND member_id = 'gen' AND kind = 'archive'";
                     assert_eq!((own(open), own(archived)), (0, 1), "{epoch} {write}");
@@ -18608,8 +18904,19 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let r = call(&mut h, "driver", "member.spawn", &p);
             assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
             assert_eq!(live(&h), before);
-            // Not refused for its name, in the ledger of an older kernel.
-            super::gains::unknown_as_to_an_older_kernel(&h, "gen");
+            // Any other row that names it is enough. Without all of them it is not refused for its
+            // name.
+            for table in ["used_members", "sessions"] {
+                let r = call(&mut h, "driver", "member.spawn", &p);
+                assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
+                let name = if table == "sessions" {
+                    "member"
+                } else {
+                    "member_id"
+                };
+                let sql = format!("DELETE FROM {table} WHERE swarm_id = ?1 AND {name} = 'gen'");
+                assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1, "{table}");
+            }
             let r = call(&mut h, "driver", "member.spawn", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert_eq!(live(&h), before);
@@ -18664,6 +18971,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 ("policies", "swarm_id"),
                 ("credentials", "swarm_id"),
                 ("sessions", "swarm_id"),
+                ("past_sessions", "swarm_id"),
                 ("swarm_authority", "swarm_id"),
                 ("paseo_swarms", "swarm_id"),
                 ("swarms", "swarm_id"),
@@ -18955,9 +19263,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 raw(&h).execute(sql, [BAD]).unwrap();
                 let of = id("sess", BAD, 5);
                 let member = |h: &H, to: &str| {
-                    let sql =
-                        format!("UPDATE sessions SET member = {to} WHERE session_id = '{of}'");
-                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                    let (to, of) = (format!("member = {to}"), format!("session_id = '{of}'"));
+                    assert_eq!(set_session(h, &to, &of), 1);
                 };
                 let commit = |h: &mut H, revision: usize, named: bool, plan: Value| {
                     let mut policy = wide(h);
@@ -19021,7 +19328,10 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// value says whom the request is about, who is alive, or who is below whom (SPEC
         /// §15.11).
         fn needs(what: &str, damage: &str, running: bool) -> bool {
-            let of = |c: &[&str]| c.iter().any(|c| damage.starts_with(&format!("UPDATE {c}")));
+            let of = |c: &[&str]| {
+                c.iter()
+                    .any(|c| said(damage).starts_with(&format!("UPDATE {c}")))
+            };
             // A login is over before the start of the sweep that marks the Swarm.
             if running && what != "principal revoke" && of(&["principals ", "swarms "]) {
                 return true;
@@ -19102,8 +19412,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut all = BTreeSet::new();
             for sql in [
                 "SELECT 'credential ' || rowid FROM credentials WHERE state = 'live'",
-                "SELECT 'session ' || rowid FROM sessions
-                     WHERE ended_at IS NULL AND replaced_at IS NULL",
+                "SELECT 'session ' || rowid FROM sessions",
                 "SELECT 'member ' || rowid FROM lineage WHERE state IN ('active', 'admitted')",
             ] {
                 let mut stmt = db.prepare(sql).unwrap();
@@ -19254,10 +19563,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     for what in ["remove", "stop_all"] {
                         for when in ["at once", "lapsed", "restarted"] {
                             let mut h = busy(what);
-                            let damage = format!(
-                                "UPDATE sessions SET {value} WHERE session_id = '{}'",
-                                id("sess", BAD, n)
-                            );
+                            let row = format!("session_id = '{}'", id("sess", BAD, n));
+                            let damage = damaged_session(value, &row);
                             assert_eq!(raw(&h).execute(&damage, []).unwrap(), 1);
                             if when == "lapsed" {
                                 h.clock.advance(LATER);
@@ -19362,25 +19669,16 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                                 ),
                             ];
                             assert_eq!(own.map(|sql| change(&h, &sql)), [1, 1]);
-                            let hers = format!("WHERE session_id = '{}'", id("sess", BAD, 2));
-                            let old: String = raw(&h)
-                                .query_row(
-                                    &format!("SELECT quote(binding) FROM sessions {hers}"),
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap();
-                            let sql = format!("UPDATE sessions SET {value} {hers}");
-                            assert_eq!(change(&h, &sql), 1);
+                            let hers = format!("session_id = '{}'", id("sess", BAD, 2));
+                            let (column, to) = value.split_once(" = ").unwrap();
+                            let undo = damage_session(&h, "sessions", column, to, &hers).unwrap();
                             if how == "session.end" {
                                 ok(&call(&mut h, "driver", how, &end(&who(2, 1), "e1")));
                             } else {
                                 ok(&call(&mut h, "driver", how, &detach));
                             }
                             if repaired {
-                                // The end itself is written over the other two values.
-                                let sql = format!("UPDATE sessions SET binding = {old} {hers}");
-                                assert_eq!(change(&h, &sql), 1);
+                                assert_eq!(mend(&h, &undo), 1, "{case}");
                                 h = h.restart().unwrap();
                                 // It also ends the open reset of the session that is over.
                                 h.tick().unwrap();
@@ -19442,7 +19740,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ] {
                 for restart in [false, true] {
                     let mut h = busy("session.end");
-                    let sql = format!("UPDATE sessions SET {damage} WHERE session_id = '{old}'");
+                    let sql =
+                        format!("UPDATE past_sessions SET {damage} WHERE session_id = '{old}'");
                     assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
                     if restart {
                         h = h.restart().unwrap();
@@ -19451,8 +19750,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let p = json!({"swarm_id": BAD, "session": who(7, 2), "reason": "exited",
                         "operation_id": "end"});
                     let r = call(&mut h, "driver", "session.end", &p);
-                    let open = "SELECT count(*) FROM sessions
-                                WHERE session_id = ?1 AND ended_at IS NULL";
+                    let open = "SELECT count(*) FROM sessions WHERE session_id = ?1";
                     let open: i64 = raw(&h).query_row(open, [&now], |r| r.get(0)).unwrap();
                     if r.code().is_some() || open != 0 {
                         let answer = String::from_utf8_lossy(&r.raw).into_owned();
@@ -19473,12 +19771,17 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "lineage ",
                 "credentials ",
                 "sessions ",
+                "past_sessions ",
                 "swarm_authority ",
                 "paseo_swarms ",
                 "intents ",
             ];
             let mut damages = swept();
-            damages.retain(|d| tables.iter().any(|t| d.starts_with(&format!("UPDATE {t}"))));
+            damages.retain(|d| {
+                tables
+                    .iter()
+                    .any(|t| said(d).starts_with(&format!("UPDATE {t}")))
+            });
             let sound = TAKING.map(|what| (what, taken(what)));
             let pairs = std::env::var("VERIFIER_PAIRS").map_or(12_000, |n| n.parse().unwrap());
             let cases: Vec<_> = part(pairs)
@@ -19526,10 +19829,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         #[test]
         fn a_lost_session_is_named_beside_an_older_one() {
             let mut silent = Vec::new();
-            for older in [
-                "replaced_at = 5",
-                "state = 'ended', ended_at = 5, end_reason = 'exited'",
-            ] {
+            for older in ["replaced", "exited"] {
                 for (what, lost) in [
                     ("remove", false),
                     ("stop_all", false),
@@ -19538,18 +19838,22 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 ] {
                     let mut h = busy(what);
                     let db = raw(&h);
-                    let find = "SELECT rowid FROM sessions WHERE member = 'gen' AND swarm_id = ?1
-                        AND ended_at IS NULL AND replaced_at IS NULL";
-                    let row: i64 = db.query_row(find, [BAD], |r| r.get(0)).unwrap();
+                    let row = format!("session_id = '{}'", id("sess", BAD, 6));
                     let new = id("sess", BAD, 9);
+                    let over = if older == "replaced" {
+                        replaced(&row, 5)
+                    } else {
+                        ended(&row, 5, older)
+                    };
+                    assert_eq!(mend(&h, &over), 2, "{older}");
                     let run = |sql: String| assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
-                    run(format!("UPDATE sessions SET {older} WHERE rowid = {row}"));
                     run(format!(
-                        "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                         SELECT '{new}', swarm_id, member, epoch + 1, driver, 'open', 0,
+                        "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                         SELECT '{new}', swarm_id, member, epoch + 1, driver, 0,
                              CAST(json_set(CAST(binding AS TEXT), '$.handle', 'later') AS BLOB)
-                         FROM sessions WHERE rowid = {row}"
+                         FROM past_sessions WHERE {row}"
                     ));
+                    db.execute_batch(COUNT_EPOCHS).unwrap();
                     if lost {
                         run(format!(
                             "UPDATE sessions SET member = '' WHERE session_id = '{new}'"
@@ -19557,8 +19861,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     }
                     drop(db);
                     let named = take(&mut h, what).unwrap();
-                    let open =
-                        "SELECT count(*) FROM sessions WHERE session_id = ?1 AND ended_at IS NULL";
+                    let open = "SELECT count(*) FROM sessions WHERE session_id = ?1";
                     let open: i64 = raw(&h).query_row(open, [&new], |r| r.get(0)).unwrap();
                     assert_eq!(open, i64::from(lost), "{older}, {what}");
                     let archive = "SELECT count(*) FROM intents WHERE kind = 'archive' AND expected_session = ?1";
@@ -19746,12 +20049,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     "intent_id": create_of(&mut h, "alice"), "binding": binding("alice-2")});
                 ok(&call(&mut h, "driver", "session.bind", &p));
                 // No request gives a generated member another native session yet.
-                let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                     SELECT ?2, swarm_id, member, epoch + 1, driver, 'open', 0, ?3 FROM sessions
+                let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                     SELECT ?2, swarm_id, member, epoch + 1, driver, 0, ?3 FROM past_sessions
                          WHERE swarm_id = ?1 AND member = 'again'";
                 let native = binding("again-2").to_string().into_bytes();
                 let new = (BAD, id("sess", BAD, 9), native);
                 assert_eq!(raw(&h).execute(sql, new).unwrap(), 1);
+                raw(&h).execute_batch(COUNT_EPOCHS).unwrap();
                 // What the fixture left waits no longer.
                 while leases(&mut h, |_| Some("handed_off")) > 0 {}
                 for state in ["uncertain", "lapsed", "dispatching", "queued"] {
@@ -19809,7 +20113,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "SELECT 'intent ' || kind || ' ' || coalesce(member_id, '-') || ' '
                      || coalesce(generation, '-') || ' ' || state || ' ' || coalesce(reason, '-')
                      || ' unknown ' || outcome_unknown || ' for ' || coalesce((SELECT s.member || s.epoch
-                         FROM sessions s WHERE s.session_id = expected_session), '-')
+                         FROM $EVERY s WHERE s.session_id = expected_session LIMIT 1), '-')
                      FROM intents WHERE swarm_id = ?1",
                 "SELECT 'delivery ' || d.sender || ' to ' || d.recipient || ' ' || json_extract(CAST(m.content AS TEXT), '$.summary') || d.seq
                      || ': ' || state || ' stranded ' || stranded || ' unknown ' || outcome_unknown
@@ -19817,13 +20121,13 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "SELECT 'proposal ' || member_id || ' ' || state FROM proposals WHERE swarm_id = ?1",
                 "SELECT 'session ' || member || epoch || ' ended ' || (ended_at IS NOT NULL) || ' '
                      || coalesce(end_reason, '-') || ' replaced ' || (replaced_at IS NOT NULL)
-                     FROM sessions WHERE swarm_id = ?1",
+                     FROM $EVERY WHERE swarm_id = ?1",
                 "SELECT 'credential ' || rowid || ' ' || member || ' ' || state || ' '
                      || coalesce(end_cause, '-') FROM credentials WHERE swarm_id = ?1",
                 "SELECT 'member ' || member_id || ' ' || generation || ' ' || state || ' '
                      || coalesce(terminated_reason, '-') FROM lineage WHERE swarm_id = ?1",
             ] {
-                let mut stmt = db.prepare(sql).unwrap();
+                let mut stmt = db.prepare(&sql.replace("$EVERY", EVERY_SESSION)).unwrap();
                 let found = stmt.query_map([BAD], |r| r.get::<_, String>(0)).unwrap();
                 all.extend(found.map(Result::unwrap));
             }
@@ -19947,7 +20251,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 // A live child keeps its session or its `create`.
                 "name" => {
                     let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE swarm_id = ?1
-                             AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL)
+                             AND member = ?2)
                          OR EXISTS (SELECT 1 FROM intents WHERE swarm_id = ?1 AND member_id = ?2
                              AND kind = 'create'
                              AND state IN ('pending', 'dispatching', 'uncertain'))";
@@ -20095,7 +20399,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         fn known(h: &H) -> Value {
             let of = |name: &str| {
                 let sql = "SELECT session_id, epoch FROM sessions WHERE swarm_id = ?1
-                     AND member = ?2 AND ended_at IS NULL";
+                     AND member = ?2";
                 let read = |r: &rusqlite::Row<'_>| {
                     Ok(json!({"session_id": r.get::<_, String>(0)?, "epoch": r.get::<_, i64>(1)?}))
                 };
@@ -20123,8 +20427,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             // Whose session has power.
             let sessions: Vec<(String, i64, String)> = {
                 let db = raw(h);
-                let sql = "SELECT session_id, epoch, member FROM sessions WHERE swarm_id = ?1 ORDER BY member, epoch";
-                let mut stmt = db.prepare(sql).unwrap();
+                let sql = format!(
+                    "SELECT session_id, epoch, member FROM {EVERY_SESSION} WHERE swarm_id = ?1
+                     ORDER BY member, epoch"
+                );
+                let mut stmt = db.prepare(&sql).unwrap();
                 let found = stmt
                     .query_map([BAD], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .unwrap();
@@ -20316,7 +20623,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         impl Damage {
             fn of(sql: &str) -> Self {
-                let (set, row) = sql.split_once(" WHERE ").unwrap();
+                let (set, row) = said(sql).split_once(" WHERE ").unwrap();
                 let set = set.strip_prefix("UPDATE ").unwrap();
                 let (table, set) = set.split_once(" SET ").unwrap();
                 let (column, value) = set.split_once(" = ").unwrap();
@@ -20341,18 +20648,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     value,
                     row,
                 } = self;
-                let sql = format!("SELECT quote({column}) FROM {table} WHERE {row}");
-                let was: String = raw(h).query_row(&sql, [], |r| r.get(0)).unwrap();
-                let id: i64 = raw(h)
-                    .query_row(&format!("SELECT rowid FROM {table} WHERE {row}"), [], |r| {
-                        r.get(0)
-                    })
-                    .unwrap();
-                let sql = format!("UPDATE {table} SET {column} = {value} WHERE rowid = {id}");
-                assert_eq!(raw(h).execute(&sql, []).unwrap(), 1, "{sql}");
-                format!(
-                    "UPDATE {table} SET {column} = {was} WHERE rowid = {id} AND {column} IS {value}"
-                )
+                // The row may have the value already.
+                damage_row(h, table, column, value, row).unwrap_or_default()
             }
         }
 
@@ -20424,7 +20721,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     let stranded = row.starts_with("delivery ")
                         && other != *row
                         && b.contains(&other)
-                        && ["sessions", "deliveries"].contains(&damage.table.as_str());
+                        && ["sessions", "past_sessions", "deliveries"]
+                            .contains(&damage.table.as_str());
                     // What was hidden from the end is left alone when its recipient has a session
                     // again (Lead #784), and reaches no other native session
                     // (`a_new_native_session_gets_no_message_that_may_have_arrived`).
@@ -20444,7 +20742,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     // A session that was over ends once more when the damage hides that.
                     let over = row.starts_with("session ")
                         && row.contains("ended 1")
-                        && damage.is("sessions", &["ended_at", "end_reason"]);
+                        && damage.is("past_sessions", &["ended_at", "end_reason"]);
                     if !stranded && !again && !over {
                         out.push(format!("{side} {row}"));
                     }
@@ -20531,15 +20829,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     return Err(format!("{case}: refused, and a start finds nothing"));
                 }
             }
-            if let Err(e) = raw(&h).execute(&repair, []) {
-                // The new session took the epoch of the hidden one (S3 of #813).
-                if e.to_string()
-                    .contains("sessions.swarm_id, sessions.member, sessions.epoch")
-                    && what.ends_with("bound")
-                    && damage.is("sessions", &["swarm_id", "member", "epoch"])
-                {
-                    return Ok(());
-                }
+            if let Err(e) = raw(&h).execute_batch(&repair) {
                 // The kernel did not see the damaged intent, and a new one has its number.
                 let taken = e.to_string().contains("intents.swarm_id, intents.seq");
                 assert!(
@@ -20657,8 +20947,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 let rows = stmt.query_map([BAD], |r| r.get(0)).unwrap();
                 rows.map(Result::unwrap).collect()
             };
-            let open = "SELECT member || ' ' || epoch FROM sessions WHERE swarm_id = ?1
-                 AND ended_at IS NULL AND replaced_at IS NULL";
+            let open = "SELECT member || ' ' || epoch FROM sessions WHERE swarm_id = ?1";
             let bound = "SELECT recipient || ' ' || state FROM deliveries WHERE swarm = ?1
                  AND state IN ('queued', 'dispatching', 'uncertain') AND stranded = 0
                  AND domain_handle IS NOT NULL";
@@ -20709,7 +20998,11 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// see `an_end_beside_any_damage_is_settled_after_the_repair`.
         #[allow(clippy::arithmetic_side_effects)] // As in a `#[test]` function.
         fn a_hand_back_before_the_first_start_leaves_nothing(p: Part) {
-            let tables = [("sessions", "swarm_id"), ("deliveries", "swarm")];
+            let tables = [
+                ("sessions", "swarm_id"),
+                ("past_sessions", "swarm_id"),
+                ("deliveries", "swarm"),
+            ];
             let mut values = VALUES.to_vec();
             values.extend(["-1", "0", "5", "''"]);
             let mut places: BTreeMap<(String, String, String), Vec<Damage>> = BTreeMap::new();
@@ -20757,7 +21050,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     // Nothing was passed over.
                     return Ok(());
                 }
-                raw(&h).execute(&repair, []).unwrap();
+                raw(&h).execute_batch(&repair).unwrap();
                 went_on.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let got = handed_back(h, &case)?;
                 let more: Vec<_> = got.difference(&sound[what]).collect();
@@ -20796,6 +21089,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         fn an_end_beside_any_damage_is_settled_after_the_repair(p: Part) {
             let tables = [
                 ("sessions", "swarm_id"),
+                ("past_sessions", "swarm_id"),
                 ("intents", "swarm_id"),
                 ("deliveries", "swarm"),
                 ("proposals", "swarm_id"),
@@ -20938,8 +21232,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 };
                 let old: String = raw(&h)
                         .query_row(
-                            "SELECT CAST(binding AS TEXT) FROM sessions WHERE swarm_id = ?1 AND member = 'bob'
-                                 AND ended_at IS NULL AND replaced_at IS NULL",
+                            "SELECT CAST(binding AS TEXT) FROM sessions WHERE swarm_id = ?1 AND member = 'bob'",
                             [BAD],
                             |r| r.get(0),
                         )
@@ -21013,7 +21306,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 if ["waits", "runs"].contains(&name) {
                     continue;
                 }
-                let of = format!("swarm_id = '{BAD}' AND member = '{name}' AND ended_at IS NULL");
+                let of = format!("swarm_id = '{BAD}' AND member = '{name}'");
                 for (column, value) in [
                     ("member", "''"),
                     ("swarm_id", "''"),
@@ -21086,8 +21379,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                     cases.extend([false, true].map(|marked| (*what, d.clone(), marked)));
                 }
             };
-            let of =
-                |m: &str| format!("swarm_id = '{BAD}' AND member = '{m}' AND ended_at IS NULL");
+            let of = |m: &str| format!("swarm_id = '{BAD}' AND member = '{m}'");
             // The session does not say whose it is (D1 of #760).
             add(
                 &["end bob", "detach"],
@@ -21188,8 +21480,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                         .unwrap();
                     let open = |h: &H, of: &str| -> Option<Value> {
                         let sql = "SELECT session_id, epoch FROM sessions WHERE swarm_id = ?1
-                             AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL
-                             ORDER BY epoch DESC";
+                             AND member = ?2 ORDER BY epoch DESC";
                         let read = |r: &rusqlite::Row<'_>| {
                             Ok(json!({"session_id": r.get::<_, String>(0)?,
                                 "epoch": r.get::<_, i64>(1)?}))
@@ -21268,11 +21559,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ];
             let member = |h: &H, name: &str, id: &Value, to: &str| {
                 let id = id.as_str().unwrap();
-                let sql = format!(
-                    "UPDATE sessions SET member = '{to}' WHERE session_id = '{id}'
-                         AND member IN ('{name}', '?{name}')"
+                let row = format!("session_id = '{id}' AND member IN ('{name}', '?{name}')");
+                assert_eq!(
+                    set_session(h, &format!("member = '{to}'"), &row),
+                    1,
+                    "{name}"
                 );
-                assert_eq!(raw(h).execute(&sql, []).unwrap(), 1, "{name}");
             };
             for (name, id) in &sessions {
                 member(&h, name, id, &format!("?{name}"));
@@ -21304,9 +21596,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         fn a_start_settles_nothing_in_a_native_swarm() {
             let h = super::gains::returned();
             // As a kernel before HANDED-BACK-SESSIONS left it: with its sessions open.
-            let open = "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL
-                 WHERE end_reason = 'authority_changed'";
-            assert!(raw(&h).execute(open, []).unwrap() > 0);
+            assert!(mend(&h, &reopened("end_reason = 'authority_changed'")) > 0);
             let ended = raw(&h).execute(
                 "UPDATE lineage SET state = 'terminated', terminated_reason = 'removed',
                      terminated_at = (SELECT max(committed_at) + 1 FROM paseo_swarm_transitions),

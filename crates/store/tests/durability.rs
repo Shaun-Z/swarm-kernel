@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, temp_store_dir};
     use swarm_kernel_testkit::fakes::Failpoints;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::session_rows::EVERY_SESSION;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -193,29 +194,42 @@ mod tests {
             ),
             0
         );
-        // H1-2 (Lead #224 N3): a bind marks the session it supersedes, so an open
-        // row below its member's latest epoch is marked replaced, and the latest
-        // row never is.
+        // H1-2 (Lead #224 N3): a bind moves the session it supersedes, so the one session of a
+        // member that may be current is its latest, and the latest is never a replaced one.
         assert_eq!(
             scalar(
                 "SELECT COUNT(*) FROM sessions s
-                    WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
-                      AND s.epoch < (SELECT MAX(t.epoch) FROM sessions t
-                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+                    WHERE EXISTS (SELECT 1 FROM past_sessions t WHERE t.epoch >= s.epoch
+                                     AND t.swarm_id = s.swarm_id AND t.member = s.member)
+                       OR EXISTS (SELECT 1 FROM sessions t WHERE t.rowid <> s.rowid
+                                     AND t.swarm_id = s.swarm_id AND t.member = s.member)"
             ),
             0
         );
         assert_eq!(
-            scalar(
-                "SELECT COUNT(*) FROM sessions s
+            scalar(&format!(
+                "SELECT COUNT(*) FROM past_sessions s
                     WHERE s.replaced_at IS NOT NULL
-                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
+                      AND s.epoch = (SELECT MAX(t.epoch) FROM {EVERY_SESSION} t
                                      WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
-            ),
+            )),
             0
+        );
+        // The epochs of every member are 1 to the last one, each once (SPEC §15.11).
+        assert_eq!(
+            scalar(&format!(
+                "SELECT COUNT(*) FROM used_members u
+                    WHERE (SELECT COUNT(*) || ' ' || COUNT(DISTINCT epoch) || ' '
+                               || COALESCE(MIN(epoch), 1) || ' ' || COALESCE(MAX(epoch), 0)
+                           FROM {EVERY_SESSION}
+                           WHERE swarm_id = u.swarm_id AND member = u.member_id)
+                       <> last_epoch || ' ' || last_epoch || ' 1 ' || last_epoch"
+            )),
+            0,
+            "epochs"
         );
         // H1-2 (Lead #168): no two current sessions of a Swarm share (owner, kind,
-        // handle). Current: the member's latest epoch, not ended, of a member whose
+        // handle). Current: in `sessions`, of a member whose
         // latest lineage generation (if any) is not terminated.
         assert_eq!(
             scalar(
@@ -224,10 +238,7 @@ mod tests {
                         json_extract(CAST(s.binding AS TEXT), '$.kind') AS kind,
                         json_extract(CAST(s.binding AS TEXT), '$.handle') AS handle
                     FROM sessions s
-                    WHERE s.ended_at IS NULL
-                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
-                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
-                      AND NOT EXISTS (SELECT 1 FROM lineage l
+                    WHERE NOT EXISTS (SELECT 1 FROM lineage l
                           WHERE l.swarm_id = s.swarm_id AND l.member_id = s.member
                             AND l.state = 'terminated'
                             AND l.generation = (SELECT MAX(g.generation) FROM lineage g
@@ -241,11 +252,11 @@ mod tests {
         // H1-4 (Lead #330 Q4): an operator owner means a pull-only binding (kind
         // `none`), and kind `none` means an operator owner.
         assert_eq!(
-            scalar(
-                "SELECT COUNT(*) FROM sessions
+            scalar(&format!(
+                "SELECT COUNT(*) FROM {EVERY_SESSION}
                     WHERE (json_extract(CAST(binding AS TEXT), '$.kind') IS 'none')
                        <> (substr(driver, 1, 3) = 'op_')"
-            ),
+            )),
             0,
             "a session owner does not fit its binding"
         );
@@ -1646,84 +1657,16 @@ mod tests {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(&format!(
             "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
-             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}', 'open', 0,
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}',  0,
                  CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));
-             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}', 'open', 0,
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}',  0,
                  CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));"
         ))
         .unwrap();
         drop(c);
         check_invariants(&path, None);
-    }
-
-    /// H1-2 N3 (Lead #224): `sessions_open_by_driver` holds only current sessions, so
-    /// the revocation read seeks it and touches one row per current session however
-    /// many epochs the driver replaced before. Without the replaced mark (control)
-    /// every replaced epoch is in the index.
-    #[test]
-    fn the_revocation_read_skips_replaced_sessions() {
-        use swarm_kernel_core::ids::DriverId;
-        use swarm_kernel_core::traits::ControlStore;
-        let dir = temp_store_dir().unwrap();
-        let _guard = DirGuard(dir.clone());
-        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
-        let path = dir.join(DB_FILE);
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');"
-        ))
-        .unwrap();
-        c.execute_batch("BEGIN").unwrap();
-        for epoch in 1..=300_u32 {
-            c.execute(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding,
-                    replaced_at)
-                 VALUES (?1, ?2, 'alice', ?3, ?4, 'open', 0, CAST('{\"kind\":\"paseo\",\"handle\":\"h\"}' AS BLOB),
-                    CASE WHEN ?3 < 300 THEN 1 END)",
-                rusqlite::params![
-                    format!("sess_{epoch:026}"),
-                    SWARM,
-                    epoch,
-                    DRV
-                ],
-            )
-            .unwrap();
-        }
-        c.execute_batch("COMMIT").unwrap();
-        let indexed = |c: &Connection| -> i64 {
-            c.query_row(
-                "SELECT COUNT(*) FROM sessions INDEXED BY sessions_open_by_driver
-                 WHERE driver = ?1 AND state = 'open' AND replaced_at IS NULL",
-                [DRV],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(indexed(&c), 1);
-        let plan: String = c
-            .query_row(
-                "EXPLAIN QUERY PLAN SELECT session_id FROM sessions AS s
-                 WHERE s.driver = 'd' AND s.state = 'open' AND s.replaced_at IS NULL",
-                [],
-                |r| r.get(3),
-            )
-            .unwrap();
-        assert!(plan.contains("sessions_open_by_driver"), "{plan}");
-        drop(c);
-        check_invariants(&path, None);
-        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let driver: DriverId = DRV.parse().unwrap();
-        let open = store.open_sessions_of(&driver).unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0].epoch.get(), 300);
-        drop(store);
-        // Control: without the mark the partial index holds every epoch.
-        let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE sessions SET replaced_at = NULL", [])
-            .unwrap();
-        assert_eq!(indexed(&c), 300);
     }
 
     /// An availability row that no kernel writes is reported as corrupt and never

@@ -11,6 +11,7 @@ pub mod growth;
 pub mod harness;
 pub mod parts;
 pub mod schema;
+pub mod session_rows;
 pub mod sim;
 pub mod spec_text;
 pub mod store;

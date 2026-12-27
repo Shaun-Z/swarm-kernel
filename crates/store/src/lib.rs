@@ -13,39 +13,6 @@
 //!
 //! Calls are blocking; the threading model belongs to the transport (P1-8).
 
-/// SQL: `s` is its member's latest session. `$from` is `sessions`, or `all_sessions` of
-/// [`ALL_SESSIONS`].
-macro_rules! session_latest {
-    ($from:literal) => {
-        concat!(
-            "s.epoch = (SELECT MAX(t.epoch) FROM ",
-            $from,
-            " AS t WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
-        )
-    };
-}
-/// SQL: `s` is a current session (SPEC §15.4): neither ended nor replaced, and its
-/// member's latest. The one definition, for requests and for whatever ends a credential
-/// (Lead #423). A request also refuses a row that [`session_record`] cannot read.
-macro_rules! session_current {
-    ($from:literal) => {
-        concat!(
-            "s.state = 'open' AND s.ended_at IS NULL AND s.replaced_at IS NULL AND ",
-            session_latest!($from)
-        )
-    };
-}
-const SESSION_CURRENT: &str = session_current!("sessions");
-const SESSION_LATEST: &str = session_latest!("sessions");
-/// SQL, in a `WITH`: every session, read from the table and not through an index. What
-/// takes power away finds its rows this way: an index that lost a row must not leave
-/// anything alive that the answer says has ended (SPEC §15.11).
-const ALL_SESSIONS: &str = "all_sessions AS MATERIALIZED (
-    SELECT session_id, swarm_id, member, epoch, state, ended_at, replaced_at
-    FROM sessions NOT INDEXED)";
-
-pub(crate) use session_latest;
-
 mod authority;
 mod availability;
 mod codec;
@@ -54,6 +21,7 @@ mod damage;
 mod ext_paseo;
 mod leaked;
 mod lifecycle;
+mod live;
 mod open;
 mod opening;
 mod operator;
@@ -63,6 +31,7 @@ mod start;
 mod used;
 
 use damage::Of;
+use live::{Over, To};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,8 +60,8 @@ use swarm_kernel_core::traits::{
     DamagedSession, DeliveryRecord, ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED,
     LedgerStore, Lookups, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord,
     OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport,
-    Revocation, SessionEnded, SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage,
-    StoredPrincipal, StoredPrincipals, SwarmRecord, TransitionWrite, WallMs, Whose,
+    Revocation, SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage, StoredPrincipal,
+    StoredPrincipals, SwarmRecord, TransitionWrite, WallMs, Whose,
 };
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
@@ -418,6 +387,8 @@ pub struct SqliteStore {
     fence_tripped: bool,
     /// Damaged rows met by reads since [`DamageStore::take_damage`].
     damage: std::cell::RefCell<BTreeSet<swarm_kernel_core::traits::Damage>>,
+    /// Lines for the log about it ([`DamageStore::take_details`]).
+    details: std::cell::RefCell<BTreeSet<String>>,
     /// The Swarms the lists over all Swarms and the retention passes leave out: a JSON
     /// array of their IDs, bound as a parameter.
     left_out: String,
@@ -554,16 +525,43 @@ fn create_owner_only(_path: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// SQL after the name of a table: read all of it, and no index.
-const NOT_INDEXED: &str = "NOT INDEXED";
-
 impl SqliteStore {
     /// SQL after the name of a table that a lookup reads ([`Lookups`]).
     fn by(&self) -> &'static str {
         match self.lookups {
             Lookups::Indexed => "",
-            Lookups::Tables | Lookups::PastDamage => NOT_INDEXED,
+            Lookups::Tables | Lookups::Revocation | Lookups::PastDamage => "NOT INDEXED",
         }
+    }
+
+    /// Why the lookups look for a session. Only a revocation and a request that does nothing
+    /// but take power away go on where a session is current and over at once.
+    fn to(&self) -> To {
+        match self.lookups {
+            Lookups::Indexed | Lookups::Tables => To::Act,
+            Lookups::Revocation | Lookups::PastDamage => To::End,
+        }
+    }
+
+    /// The current session of `member`, as the lookups want it.
+    fn current_in(
+        &self,
+        c: &Connection,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        live::of(c, self.to(), swarm, member)?
+            .map(|s| self.met_past_too(c, s))
+            .transpose()
+    }
+
+    /// The session `s`, and a mark for its Swarm when it is current and over at once: what takes
+    /// power away goes on past that ([`To::End`]).
+    fn met_past_too(&self, c: &Connection, s: SessionRecord) -> Result<SessionRecord, StoreError> {
+        if self.to() == To::End && live::is_also_past(c, &s)? && !self.hides(Some(s.swarm))? {
+            self.damaged(Some(s.swarm), "session");
+        }
+        Ok(s)
     }
 
     /// Opens or creates the database in `dir`, migrating it forward.
@@ -700,6 +698,7 @@ impl SqliteStore {
             relied: Vec::new(),
             fence_tripped: false,
             damage: Default::default(),
+            details: Default::default(),
             left_out: "[]".to_owned(),
             lookups: Lookups::Indexed,
             reader: None,
@@ -1972,23 +1971,6 @@ macro_rules! binding_parts {
 }
 pub(crate) use binding_parts;
 
-/// The columns [`session_record`] reads, from `sessions AS s`. The ninth says that the row
-/// contradicts itself: its member's latest session, not ended, yet marked as replaced, or a
-/// word that does not fit the time of the end.
-/// The last but one are the parts of the binding.
-const SESSION_COLUMNS: &str = concat!(
-    "s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.binding, s.ended_at, s.end_reason,
-     s.state IS NOT iif(s.ended_at IS NULL, 'open', 'ended')
-        OR (s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
-    session_latest!("sessions"),
-    "), ",
-    binding_parts!("s.binding"),
-    ", s.suspended"
-);
-
-/// How many columns [`SESSION_COLUMNS`] has. `suspended` is the last one.
-const SESSION_WIDTH: usize = 13;
-
 /// Whether the parts of a stored binding, from the column `first` on, are `{kind, handle}`.
 pub(crate) fn binding_reads(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<bool> {
     let kind: Option<String> = r.get(first)?;
@@ -1999,269 +1981,22 @@ pub(crate) fn binding_reads(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Re
         && handle.is_some_and(|h| Handle::parse(&h).is_ok()))
 }
 
-fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecord, StoreError>> {
-    let (id, swarm, member, epoch, driver, binding): (
-        String,
-        String,
-        String,
-        i64,
-        String,
-        Vec<u8>,
-    ) = (
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-    );
-    let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
-    let sound = !r.get::<_, bool>(8)? && binding_reads(r, 9)?;
-    let suspended: i64 = r.get(SESSION_WIDTH - 1)?;
-    Ok((|| {
-        if !sound {
-            return Err(corrupt());
-        }
-        // Both or neither (SPEC §15.4): anything else no kernel wrote.
-        let ended = match (ended_at, end_reason) {
-            (None, None) => None,
-            (Some(at), Some(reason)) => Some(SessionEnded {
-                at: WallMs(uint(at)?),
-                reason: SessionEndReason::parse(&reason).ok_or_else(corrupt)?,
-            }),
-            _ => return Err(corrupt()),
-        };
-        Ok(SessionRecord {
-            session_id: parse::<SessionId>(&id)?,
-            swarm: parse(&swarm)?,
-            member: parse(&member)?,
-            epoch: swarm_kernel_core::ids::Epoch::new(uint(epoch)?).map_err(|_| corrupt())?,
-            owner: SessionOwner::parse(&driver)
-                .filter(|o| {
-                    id.parse::<SessionId>()
-                        .is_ok_and(|sid| owner_fits_bytes(o, &sid, &binding))
-                })
-                .ok_or_else(corrupt)?,
-            binding,
-            ended,
-            suspended: Some(uint(suspended)?).filter(|n| *n > 0),
-        })
-    })())
-}
-
-fn current_session_of(
-    c: &Connection,
-    by: &str,
-    swarm: &SwarmId,
-    member: &MemberId,
-) -> Result<Option<SessionRecord>, StoreError> {
-    latest_session(&mut latest_sessions(c, by)?, swarm, member)
-}
-
-/// The statement of [`latest_session`]. To prepare it costs more than to run it.
-fn latest_sessions<'c>(c: &'c Connection, by: &str) -> Result<rusqlite::Statement<'c>, StoreError> {
-    c.prepare(&format!(
-        "SELECT {SESSION_COLUMNS} FROM sessions AS s {by} WHERE s.swarm_id = ?1 AND s.member = ?2
-         ORDER BY s.epoch DESC LIMIT 1"
-    ))
-    .map_err(|e| sql_err(&e))
-}
-
-fn latest_session(
-    statement: &mut rusqlite::Statement<'_>,
-    swarm: &SwarmId,
-    member: &MemberId,
-) -> Result<Option<SessionRecord>, StoreError> {
-    statement
-        .query_row(params![swarm.to_string(), member.as_str()], session_record)
-        .optional()
-        .map_err(|e| sql_err(&e))?
-        .transpose()
-}
-
-/// The latest session of each member that `driver` bound and that has not ended
-/// (SPEC §15.4), in every Swarm, read from the table ([`ALL_SESSIONS`]). The latest-epoch
-/// condition is a check of an invariant: a row not marked replaced is its member's latest
-/// (Lead #168). A row that cannot be read is left out ([`end_damaged_sessions`]).
-fn open_sessions_in(
-    c: &Connection,
-    owner: &SessionOwner,
-) -> Result<Vec<SessionRecord>, StoreError> {
-    let mut stmt = c
-        .prepare(&format!(
-            "WITH {ALL_SESSIONS}
-             SELECT {SESSION_COLUMNS} FROM sessions AS s NOT INDEXED
-             WHERE s.driver = ?1 AND {}
-             ORDER BY s.swarm_id, s.member",
-            session_current!("all_sessions")
-        ))
-        .map_err(|e| sql_err(&e))?;
-    let rows = stmt
-        .query_map([owner.to_string()], session_record)
-        .map_err(|e| sql_err(&e))?;
-    rows.map(|r| r.map_err(|e| sql_err(&e)).flatten())
-        .filter(|r| !matches!(r, Err(StoreError::Corrupt(_))))
-        .collect()
-}
-
-/// The open sessions of `swarm` whose member it never had: the name was changed into another
-/// one, or its record is lost. Whose they are nobody can say.
-fn open_sessions_without_record(
-    c: &Connection,
-    swarm: &SwarmId,
-) -> Result<Vec<DamagedSession>, StoreError> {
-    let mut stmt = c
-        .prepare(
-            "SELECT s.rowid, s.session_id, s.epoch, s.driver, s.member
-             FROM sessions AS s NOT INDEXED
-             WHERE s.swarm_id = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
-                     WHERE u.swarm_id = s.swarm_id AND u.member_id = s.member)",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let text = |r: &rusqlite::Row<'_>, at: usize| r.get::<_, String>(at).ok();
-    let rows = stmt
-        .query_map([swarm.to_string()], |r| {
-            // The caller has the row already when its name cannot be read.
-            let named = text(r, 4).is_some_and(|m| m.parse::<MemberId>().is_ok());
-            let epoch = r.get::<_, i64>(2).ok().and_then(|e| u64::try_from(e).ok());
-            Ok(named.then_some(DamagedSession {
-                row: r.get(0)?,
-                session_id: text(r, 1).and_then(|s| s.parse().ok()),
-                member: None,
-                epoch: epoch.and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
-                owner: text(r, 3).and_then(|o| SessionOwner::parse(&o)),
-            }))
-        })
-        .map_err(|e| sql_err(&e))?;
-    let rows: Result<Vec<_>, _> = rows.collect();
-    Ok(rows
-        .map_err(|e| sql_err(&e))?
-        .into_iter()
-        .flatten()
-        .collect())
-}
-
-/// The rows of `sessions` (as `s`) that `filter` selects, that are their member's latest or
-/// were never replaced, that have no readable end and that cannot be read. With them,
-/// whether one that `filter` selects can be read and is its member's latest.
-fn damaged_open_sessions(
-    c: &Connection,
-    filter: &str,
-    args: &[&dyn rusqlite::ToSql],
-) -> Result<(Vec<DamagedRow>, bool), StoreError> {
-    let mut stmt = c
-        .prepare(&format!(
-            "WITH {ALL_SESSIONS}
-             SELECT {SESSION_COLUMNS}, s.rowid, {latest}
-             FROM sessions AS s NOT INDEXED
-             WHERE {filter} AND (s.replaced_at IS NULL OR {latest})
-             ORDER BY s.rowid",
-            latest = session_latest!("all_sessions")
-        ))
-        .map_err(|e| sql_err(&e))?;
-    let mut rows = stmt.query(args).map_err(|e| sql_err(&e))?;
-    let mut damaged = Vec::new();
-    let mut readable = false;
-    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        if readably_ended(r, 6) {
-            continue;
-        }
-        let sound = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
-            Ok(_) => r
-                .get::<_, bool>(SESSION_WIDTH + 1)
-                .map_err(|e| sql_err(&e))?,
-            Err(StoreError::Corrupt(_)) => false,
-            Err(e) => return Err(e),
-        };
-        if sound {
-            readable = true;
-            continue;
-        }
-        let text = |i: usize| r.get::<_, String>(i).ok();
-        damaged.push(DamagedRow {
-            swarm: text(1).and_then(|s| s.parse().ok()),
-            session: DamagedSession {
-                row: r.get(SESSION_WIDTH).map_err(|e| sql_err(&e))?,
-                session_id: text(0).and_then(|s| s.parse().ok()),
-                member: text(2).and_then(|s| s.parse().ok()),
-                epoch: r
-                    .get::<_, i64>(3)
-                    .ok()
-                    .and_then(|e| u64::try_from(e).ok())
-                    .and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
-                owner: text(4).and_then(|s| SessionOwner::parse(&s)),
-            },
-        });
-    }
-    Ok((damaged, readable))
-}
-
-/// Whether a session row says readably that it has ended, by its `ended_at` in the column `at`
-/// and its `end_reason` in the next one.
-fn readably_ended(r: &rusqlite::Row<'_>, at: usize) -> bool {
-    matches!(r.get::<_, Option<i64>>(at), Ok(Some(t)) if t >= 0)
-        && matches!(r.get::<_, Option<String>>(at.saturating_add(1)), Ok(Some(reason))
-            if SessionEndReason::parse(&reason).is_some())
-}
-
-struct DamagedRow {
-    swarm: Option<SwarmId>,
-    session: DamagedSession,
-}
-
-/// Ends the damaged session `s` of `swarm`, with its audit event.
-fn end_damaged_session(
-    tx: &Tx<'_>,
-    s: &DamagedSession,
-    swarm: Option<&SwarmId>,
-    reason: SessionEndReason,
-    at: WallMs,
-) -> Result<(), StoreError> {
-    fn shown<T: std::fmt::Display>(value: Option<T>) -> String {
-        value.map_or_else(|| "unreadable".to_owned(), |v| v.to_string())
-    }
-    tx.execute(
-        "UPDATE sessions SET state = 'ended', ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
-        params![s.row, int(at.0)?, reason.as_str()],
-    )
-    .map_err(|e| sql_err(&e))?;
-    let ended = AuditEvent {
-        kind: "session.ended",
-        detail: format!(
-            "session {} member {} epoch {} driver {} reason {reason}",
-            shown(s.session_id),
-            shown(s.member.as_ref()),
-            shown(s.epoch.map(swarm_kernel_core::ids::Epoch::get)),
-            shown(s.owner),
-        ),
-    };
-    let ctx = AuditCtx {
-        at,
-        swarm,
-        delivery: None,
-    };
-    push_audit(tx, ctx, &ended)
-}
-
 /// Ends the open sessions of a revoked `owner` that its planned endings left, because
 /// their rows are damaged: whatever else cannot be read, the stored owner is `owner`
-/// (SPEC §15.4 "Damaged records", Lead #399). That is every row of `owner` that is its
-/// member's latest or was never replaced, and has no readable end (Lead #423). A row that
-/// can be read and is its member's latest was made after the endings were planned:
-/// `Conflict`.
+/// (SPEC §15.4 "Damaged records", Lead #399). A row that can be read was made after the
+/// endings were planned: `Conflict`.
 fn end_damaged_sessions(
     tx: &Tx<'_>,
     owner: &SessionOwner,
     at: WallMs,
     revocation: &mut Revocation,
 ) -> Result<(), StoreError> {
-    let (damaged, readable) = damaged_open_sessions(tx, "s.driver = ?1", &[&owner.to_string()])?;
+    let (damaged, readable) = live::damaged(tx, To::End, "s.driver = ?1", &[&owner.to_string()])?;
     if readable {
         return Err(StoreError::Conflict);
     }
-    for DamagedRow { swarm, session } in damaged {
-        end_damaged_session(tx, &session, swarm.as_ref(), SessionEndReason::Revoked, at)?;
+    for live::DamagedRow { swarm, session } in damaged {
+        live::end_damaged(tx, &session, swarm.as_ref(), SessionEndReason::Revoked, at)?;
         let ctx = AuditCtx {
             at,
             swarm: swarm.as_ref(),
@@ -2286,15 +2021,16 @@ pub(crate) fn end_damaged_in(
     end: &swarm_kernel_core::lineage::DamagedEnd,
     at: WallMs,
 ) -> Result<(), StoreError> {
-    let (rows, _) = damaged_open_sessions(
+    let (rows, _) = live::damaged(
         tx,
+        To::End,
         "s.rowid = ?1 AND s.swarm_id = ?2",
         &[&end.session.row, &swarm.to_string()],
     )?;
     if !matches!(&rows[..], [row] if row.session == end.session) {
         return Err(StoreError::Conflict);
     }
-    end_damaged_session(tx, &end.session, Some(swarm), end.reason, at)
+    live::end_damaged(tx, &end.session, Some(swarm), end.reason, at)
 }
 
 /// Commits one Swarm's part of a revocation. A record that turns out to be damaged
@@ -2577,20 +2313,12 @@ impl ControlStore for SqliteStore {
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read_by_id(
             "session",
-            "SELECT swarm_id FROM sessions WHERE session_id = ?1",
+            "SELECT swarm_id FROM sessions WHERE session_id = ?1
+             UNION ALL SELECT swarm_id FROM past_sessions WHERE session_id = ?1 LIMIT 1",
             &id.to_string(),
-            |c| {
-                c.query_row(
-                    &format!(
-                        "SELECT {SESSION_COLUMNS} FROM sessions AS s {} WHERE s.session_id = ?1",
-                        self.by()
-                    ),
-                    [id.to_string()],
-                    session_record,
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?
-                .transpose()
+            |c| match live::with_id(c, self.to(), &id.to_string())? {
+                None => live::past_with_id(c, &id.to_string()),
+                Some(s) => self.met_past_too(c, s).map(Some),
             },
         )?;
         self.count_rows(usize::from(row.is_some()));
@@ -2606,20 +2334,25 @@ impl ControlStore for SqliteStore {
             SessionsOf::One(id) => ("s.swarm_id = ?1 AND s.session_id = ?2", id.to_string()),
             SessionsOf::Member(m) => ("s.swarm_id = ?1 AND s.member = ?2", m.to_string()),
             SessionsOf::Owner(o) => ("s.swarm_id = ?1 AND s.driver = ?2", o.to_string()),
-            SessionsOf::Nobody => (
-                "s.swarm_id = ?1 AND s.replaced_at IS NULL AND ?2 = ''",
-                String::new(),
-            ),
-            SessionsOf::All => ("s.swarm_id = ?1 AND ?2 = ''", String::new()),
+            SessionsOf::Nobody | SessionsOf::All => ("s.swarm_id = ?1 AND ?2 = ''", String::new()),
         };
         let rows: Vec<DamagedSession> = self.read_for(swarm, "session", |c| {
-            let (rows, _) = damaged_open_sessions(c, filter, &[&swarm.to_string(), &key])?;
+            let (rows, _) = live::damaged(
+                c,
+                if matches!(of, SessionsOf::All) {
+                    To::Act
+                } else {
+                    To::End
+                },
+                filter,
+                &[&swarm.to_string(), &key],
+            )?;
             let rows = rows.into_iter().map(|r| r.session);
             if !matches!(of, SessionsOf::Nobody) {
                 return Ok(rows.collect());
             }
             let mut rows: Vec<_> = rows.filter(|s| s.member.is_none()).collect();
-            rows.extend(open_sessions_without_record(c, swarm)?);
+            rows.extend(live::without_record(c, swarm)?);
             Ok(rows)
         })?;
         if !rows.is_empty() {
@@ -2631,20 +2364,13 @@ impl ControlStore for SqliteStore {
 
     fn open_session_without_swarm(&self) -> Result<bool, StoreError> {
         self.read(Of::Nobody("session"), |c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT s.ended_at, s.end_reason FROM sessions AS s NOT INDEXED
-                     WHERE (s.replaced_at IS NULL OR s.replaced_at < 0)
-                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
-            while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-                if !readably_ended(r, 0) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sessions AS s
+                     WHERE NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
         })
     }
 
@@ -2652,9 +2378,8 @@ impl ControlStore for SqliteStore {
         self.read(Of::Nobody("session"), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT s.member, s.driver FROM sessions AS s NOT INDEXED
-                     WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
+                    "SELECT s.member, s.driver FROM sessions AS s
+                     WHERE NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
                 )
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
@@ -2682,29 +2407,7 @@ impl ControlStore for SqliteStore {
     }
 
     fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError> {
-        let row = self.read(Of::Nobody("session"), |c| {
-            c.query_row(
-                &format!(
-                    "SELECT swarm_id, epoch, driver FROM sessions {} WHERE session_id = ?1",
-                    self.by()
-                ),
-                [id.to_string()],
-                |r| {
-                    let swarm: Option<String> = r.get(0).ok();
-                    let epoch: Option<i64> = r.get(1).ok();
-                    let owner: Option<String> = r.get(2).ok();
-                    Ok(SessionKey {
-                        swarm: swarm.and_then(|s| s.parse().ok()),
-                        epoch: epoch
-                            .and_then(|e| u64::try_from(e).ok())
-                            .and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
-                        owner: owner.and_then(|o| SessionOwner::parse(&o)),
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))
-        })?;
+        let row = self.read(Of::Nobody("session"), |c| live::key(c, id))?;
         if let Some(k) = &row
             && (k.swarm.is_none() || k.epoch.is_none() || k.owner.is_none())
         {
@@ -2722,11 +2425,7 @@ impl ControlStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
-        let row = self
-            .read_for(swarm, "session", |c| {
-                current_session_of(c, self.by(), swarm, member)
-            })?
-            .filter(|s| s.ended.is_none());
+        let row = self.read_for(swarm, "session", |c| self.current_in(c, swarm, member))?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -2737,12 +2436,8 @@ impl ControlStore for SqliteStore {
         members: &[&MemberId],
     ) -> Result<Vec<Option<SessionRecord>>, StoreError> {
         let rows: Vec<Option<SessionRecord>> = self.read_for(swarm, "session", |c| {
-            let mut statement = latest_sessions(c, self.by())?;
             (members.iter())
-                .map(|m| {
-                    let latest = latest_session(&mut statement, swarm, m)?;
-                    Ok(latest.filter(|s| s.ended.is_none()))
-                })
+                .map(|m| self.current_in(c, swarm, m))
                 .collect()
         })?;
         self.count_rows(rows.iter().flatten().count());
@@ -2751,19 +2446,10 @@ impl ControlStore for SqliteStore {
 
     fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
         let rows: Vec<SessionRecord> = self.read_for(swarm, "session", |c| {
-            let mut stmt = c
-                .prepare(&format!(
-                    "WITH {ALL_SESSIONS}
-                     SELECT {SESSION_COLUMNS} FROM sessions AS s NOT INDEXED
-                     WHERE s.swarm_id = ?1 AND {}
-                     ORDER BY s.member",
-                    session_current!("all_sessions")
-                ))
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([swarm.to_string()], session_record)
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e)).flatten()).collect()
+            let rows = live::all_with(c, self.to(), "swarm_id", &swarm.to_string())?;
+            (rows.into_iter())
+                .map(|s| self.met_past_too(c, s?))
+                .collect()
         })?;
         self.count_rows(rows.len());
         Ok(rows)
@@ -2773,12 +2459,7 @@ impl ControlStore for SqliteStore {
         let open: i64 = self
             .conn
             .query_row(
-                &format!(
-                    "WITH {ALL_SESSIONS}
-                     SELECT COUNT(*) FROM sessions AS s NOT INDEXED
-                     WHERE s.swarm_id = ?1 AND {}",
-                    session_current!("all_sessions")
-                ),
+                "SELECT COUNT(*) FROM sessions WHERE swarm_id = ?1",
                 [swarm.to_string()],
                 |r| r.get(0),
             )
@@ -2793,7 +2474,10 @@ impl ControlStore for SqliteStore {
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read_for(swarm, "session", |c| {
-            current_session_of(c, self.by(), swarm, member)
+            match live::latest(c, self.to(), swarm, member)? {
+                Some(s) if s.ended.is_none() => self.met_past_too(c, s).map(Some),
+                latest => Ok(latest),
+            }
         })?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
@@ -2803,7 +2487,14 @@ impl ControlStore for SqliteStore {
         &self,
         owner: &SessionOwner,
     ) -> Result<Vec<SessionRecord>, StoreError> {
-        let rows = self.read(Of::All("session"), |c| open_sessions_in(c, owner))?;
+        let rows: Vec<SessionRecord> = self.read(Of::All("session"), |c| {
+            let rows = live::all_with(c, self.to(), "driver", &owner.to_string())?;
+            // One that cannot be read is found by `damaged_sessions`.
+            (rows.into_iter())
+                .filter(|s| !matches!(s, Err(StoreError::Corrupt(_))))
+                .map(|s| self.met_past_too(c, s?))
+                .collect()
+        })?;
         self.count_rows(rows.len());
         Ok(rows)
     }
@@ -2811,11 +2502,7 @@ impl ControlStore for SqliteStore {
     fn bindings_of(&self, driver: &DriverId) -> Result<Vec<BoundSession>, StoreError> {
         let rows = self.read(Of::All("session"), |c| {
             let mut stmt = c
-                .prepare(
-                    // An index that lost a session would let the `archive` of its agent go.
-                    "SELECT session_id, binding, swarm_id FROM sessions NOT INDEXED
-                     WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
-                )
+                .prepare("SELECT session_id, binding, swarm_id FROM sessions WHERE driver = ?1")
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map([driver.to_string()], |r| {
@@ -3041,25 +2728,12 @@ pub(crate) fn end_session_in(
     end: &swarm_kernel_core::lineage::SessionEnd,
     at: WallMs,
 ) -> Result<(), StoreError> {
-    let latest = current_session_of(tx, NOT_INDEXED, &end.swarm, &end.member)?;
-    let current = latest.is_some_and(|s| {
-        s.session_id == end.session_id && s.epoch == end.epoch && s.ended.is_none()
-    });
-    if !current {
+    let current = live::of(tx, To::End, &end.swarm, &end.member)?;
+    if !current.is_some_and(|s| s.session_id == end.session_id && s.epoch == end.epoch) {
         return Err(StoreError::Conflict);
     }
-    let changed = tx
-        .execute(
-            "UPDATE sessions NOT INDEXED SET state = 'ended', ended_at = ?2, end_reason = ?3
-             WHERE session_id = ?1 AND state = 'open'",
-            params![end.session_id.to_string(), int(at.0)?, end.reason.as_str()],
-        )
-        .map_err(|e| sql_err(&e))?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StoreError::Conflict)
-    }
+    let row = live::row_of(tx, &end.session_id)?;
+    live::end_row(tx, row, &Over::Ended(end.reason), at)
 }
 
 /// The compare-and-set epoch write of a bind (`LifecycleWrite::session`), inside a
@@ -3199,47 +2873,37 @@ pub(crate) fn bind_session_in(
         SessionOwner::Driver(d) => fence_driver(tx, &d)?,
         SessionOwner::Operator(o) => fence_principal(tx, &PrincipalRef::Operator(o))?,
     }
-    let previous = current_session_of(tx, "", &session.swarm, &session.member)?;
+    let previous = live::latest(tx, To::Act, &session.swarm, &session.member)?;
     let current = previous.as_ref().map_or(0, |s| s.epoch.get());
-    let suspended = previous.filter(|_| same_agent).and_then(|s| s.suspended);
     if current.checked_add(1) != Some(session.epoch.get()) {
         return Err(StoreError::Conflict);
     }
-    // The new epoch is the revocation: the previous session stays readable
-    // but is no longer current.
-    let inserted = tx
-        .execute(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, state,
-                 suspended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7) ON CONFLICT DO NOTHING",
-            params![
-                session.session_id.to_string(),
-                session.swarm.to_string(),
-                session.member.as_str(),
-                int(session.epoch.get())?,
-                session.owner.to_string(),
-                session.binding,
-                int(suspended.or(session.suspended).unwrap_or(0))?
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
-    if inserted != 1 {
+    // The new epoch is the revocation: the previous session stays readable but is no longer
+    // current.
+    if let Some(live) = live::of(tx, To::Act, &session.swarm, &session.member)? {
+        let row = live::row_of(tx, &live.session_id)?;
+        live::end_row(tx, row, &Over::Replaced, at)?;
+    }
+    let suspended = previous.filter(|_| same_agent).and_then(|s| s.suspended);
+    // The tables refuse no second row with one ID.
+    if live::key(tx, &session.session_id)?.is_some() {
         return Err(StoreError::Conflict);
     }
-    // The superseded current session, if any, leaves `sessions_open_by_driver`
-    // (Lead #224 N3). Earlier rows are already ended or marked.
     tx.execute(
-        "UPDATE sessions SET replaced_at = ?1
-         WHERE swarm_id = ?2 AND member = ?3 AND epoch < ?4
-           AND ended_at IS NULL AND replaced_at IS NULL",
+        "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, suspended)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            int(at.0)?,
+            session.session_id.to_string(),
             session.swarm.to_string(),
             session.member.as_str(),
-            int(session.epoch.get())?
+            int(session.epoch.get())?,
+            session.owner.to_string(),
+            session.binding,
+            int(suspended.or(session.suspended).unwrap_or(0))?
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    used::set_last_epoch(tx, &session.swarm, &session.member, session.epoch)?;
     faults.check(points::BIND_AFTER_EPOCH)?;
     push_audit(
         tx,
@@ -3934,6 +3598,7 @@ pub struct StoreMemory {
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     fence_tripped: bool,
     damage: BTreeSet<swarm_kernel_core::traits::Damage>,
+    details: BTreeSet<String>,
     left_out: String,
     lookups: Lookups,
     start_notes: Vec<String>,
@@ -3959,6 +3624,7 @@ impl SqliteStore {
             relied,
             fence_tripped,
             damage,
+            details,
             left_out,
             lookups,
             reader,
@@ -3971,6 +3637,7 @@ impl SqliteStore {
             relied,
             fence_tripped,
             damage: damage.into_inner(),
+            details: details.into_inner(),
             left_out,
             lookups,
             start_notes,
@@ -3990,6 +3657,7 @@ impl SqliteStore {
         store.relied = memory.relied;
         store.fence_tripped = memory.fence_tripped;
         store.damage = memory.damage.into();
+        store.details = memory.details.into();
         store.left_out = memory.left_out;
         store.lookups = memory.lookups;
         store.start_notes = memory.start_notes;
@@ -4051,6 +3719,30 @@ impl SqliteStore {
         authority::insert(&self.conn, &never_switched)
     }
 
+    /// Counts from now on the steps that the virtual machine of SQLite does for the store.
+    /// Unlike a time, their number is the same on every machine.
+    pub fn count_steps(&mut self) -> Result<Arc<std::sync::atomic::AtomicU64>, StoreError> {
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let new = Arc::clone(&count);
+        let handler = move || {
+            new.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))?;
+        Ok(count)
+    }
+
+    /// Stops the virtual machine of SQLite once, when it has done as many more steps as the
+    /// returned number says; 0 stops nothing. The statement that it is in then fails.
+    pub fn stop_at_step(&mut self) -> Result<Arc<std::sync::atomic::AtomicU64>, StoreError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let of = Arc::clone(&left);
+        let handler = move || of.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)) == Ok(1);
+        (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))?;
+        Ok(left)
+    }
+
     pub fn seed_policy(&mut self, p: &PolicyRecord) -> Result<(), StoreError> {
         // A fixture may plant a policy that cannot be read; it names nobody.
         let _ = used::record_policy_in(&self.conn, &p.swarm, &p.policy);
@@ -4073,37 +3765,92 @@ impl SqliteStore {
 
     pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
         self.seed_used(&s.swarm, &s.member)?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
-                   ended_at, end_reason, suspended, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, iif(?7 IS NULL, 'open', 'ended'))",
-                params![
-                    s.session_id.to_string(),
-                    s.swarm.to_string(),
-                    s.member.as_str(),
-                    int(s.epoch.get())?,
-                    s.owner.to_string(),
-                    s.binding,
-                    s.ended.map(|e| int(e.at.0)).transpose()?,
-                    s.ended.map(|e| e.reason.as_str()),
-                    int(s.suspended.unwrap_or(0))?,
-                ],
+        let sql = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
+            (self.conn.execute(sql, args)).map_err(|e| sql_err(&e))
+        };
+        let (id, swarm, member) = (s.session_id.to_string(), s.swarm.to_string(), &s.member);
+        let epoch = int(s.epoch.get())?;
+        for table in ["sessions", "past_sessions"] {
+            sql(
+                &format!(
+                    "DELETE FROM {table} WHERE session_id = ?1
+                         OR (swarm_id = ?2 AND member = ?3 AND epoch = ?4)"
+                ),
+                params![id, swarm, member.as_str(), epoch],
+            )?;
+        }
+        sql(
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, suspended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                swarm,
+                member.as_str(),
+                epoch,
+                s.owner.to_string(),
+                s.binding,
+                int(s.suspended.unwrap_or(0))?,
+            ],
+        )?;
+        if let Some(e) = s.ended {
+            let row = live::row_of(&self.conn, &s.session_id)?;
+            live::end_row(&self.conn, row, &Over::Ended(e.reason), e.at)?;
+        }
+        // As a bind would have left it: only the latest session can be current.
+        sql(
+            "UPDATE used_members SET last_epoch = max(last_epoch, ?3)
+             WHERE swarm_id = ?1 AND member_id = ?2",
+            params![swarm, member.as_str(), epoch],
+        )?;
+        let mut stmt = (self.conn)
+            .prepare(
+                "SELECT s.rowid FROM sessions AS s WHERE s.swarm_id = ?1 AND s.member = ?2
+                   AND s.epoch < (SELECT last_epoch FROM used_members
+                                    WHERE swarm_id = ?1 AND member_id = ?2)",
             )
             .map_err(|e| sql_err(&e))?;
-        // As a bind would have left it (Lead #224 N3): every open row below the
-        // member's latest epoch is replaced.
-        self.conn
-            .execute(
-                "UPDATE sessions SET replaced_at = 0
-                 WHERE swarm_id = ?1 AND member = ?2 AND ended_at IS NULL
-                   AND replaced_at IS NULL
-                   AND epoch < (SELECT MAX(epoch) FROM sessions
-                                WHERE swarm_id = ?1 AND member = ?2)",
-                params![s.swarm.to_string(), s.member.as_str()],
+        let earlier: Result<Vec<i64>, _> = stmt
+            .query_map(params![swarm, member.as_str()], |r| r.get(0))
+            .map_err(|e| sql_err(&e))?
+            .collect();
+        for row in earlier.map_err(|e| sql_err(&e))? {
+            live::end_row(&self.conn, row, &Over::Replaced, WallMs(0))?;
+        }
+        // A fixture names only the sessions it needs. The epochs before them had one too.
+        for before in 1..epoch.min(64) {
+            sql(
+                "INSERT INTO past_sessions
+                     SELECT ?5, ?1, ?2, ?3, ?6, ?7, 0, NULL, NULL, 0
+                     WHERE NOT EXISTS (SELECT 1 FROM past_sessions
+                             WHERE swarm_id = ?1 AND member = ?2 AND epoch = ?3)
+                         AND NOT EXISTS (SELECT 1 FROM sessions
+                             WHERE swarm_id = ?1 AND member = ?2 AND epoch = ?3)
+                         AND ?3 < ?4",
+                params![
+                    swarm,
+                    member.as_str(),
+                    before,
+                    epoch,
+                    self.filler_id(before)?,
+                    s.owner.to_string(),
+                    s.binding,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The ID of a session that no fixture names.
+    fn filler_id(&self, epoch: i64) -> Result<String, StoreError> {
+        let rows: i64 = (self.conn)
+            .query_row(
+                "SELECT coalesce(max(rowid), 0) FROM past_sessions",
+                [],
+                |r| r.get(0),
             )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
+            .map_err(|e| sql_err(&e))?;
+        let n = (u128::from(rows.unsigned_abs()) << 64) | u128::from(epoch.unsigned_abs());
+        Ok(SessionId::from_u128((0x7e57 << 112) | n).to_string())
     }
 
     pub fn remove_member_sessions(
@@ -4111,13 +3858,15 @@ impl SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "DELETE FROM sessions WHERE swarm_id = ?1 AND member = ?2",
-                params![swarm.to_string(), member.as_str()],
-            )
-            .map_err(|e| sql_err(&e))
-            .map(drop)
+        for sql in [
+            "DELETE FROM sessions WHERE swarm_id = ?1 AND member = ?2",
+            "DELETE FROM past_sessions WHERE swarm_id = ?1 AND member = ?2",
+            "UPDATE used_members SET last_epoch = 0 WHERE swarm_id = ?1 AND member_id = ?2",
+        ] {
+            let of = params![swarm.to_string(), member.as_str()];
+            self.conn.execute(sql, of).map_err(|e| sql_err(&e))?;
+        }
+        Ok(())
     }
 
     /// Records who committed the swarm's current policy (shadow `baseline_trusted`).
@@ -4270,6 +4019,7 @@ impl SqliteStore {
             "grants",
             "policies",
             "sessions",
+            "past_sessions",
             "lanes",
             "swarm_authority",
             "paseo_swarm_transitions",

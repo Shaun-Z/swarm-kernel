@@ -18,6 +18,9 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::session_rows::{
+        COUNT_EPOCHS, EVERY_SESSION, ended, replaced as over,
+    };
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -29,7 +32,8 @@ mod tests {
     const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
     const PAL: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
-    /// Damage of one column of a session row that says readably whose it is.
+    /// Damage of one column of a session row that says readably whose it is. The columns of an
+    /// end are only in `past_sessions`: there the open session has a second row with the value.
     const DAMAGE: [&str; 9] = [
         "binding = CAST('{}' AS BLOB)",
         "binding = x'00'",
@@ -139,10 +143,31 @@ mod tests {
         c
     }
 
+    /// Whether `set` damages only what `past_sessions` says of the open session. Its own row reads,
+    /// so whatever ends it does so as it ends a sound one.
+    fn reads(set: &str) -> bool {
+        ["ended_at", "end_reason", "replaced_at"]
+            .iter()
+            .any(|c| set.starts_with(c))
+    }
+
     /// Damages the session row of `session`, and returns the statement that repairs it.
     fn damage(h: &H, session: &str, set: &str) -> String {
+        const OF: &str = "session_id, swarm_id, member, epoch, driver, binding, suspended";
         let (column, broken) = set.split_once(" = ").unwrap();
         let db = raw(h);
+        if reads(set) {
+            let sql = format!(
+                "INSERT INTO past_sessions ({OF}, {column})
+                     SELECT {OF}, {broken} FROM sessions WHERE session_id = '{session}'"
+            );
+            assert_eq!(db.execute(&sql, []).unwrap(), 1, "{set}");
+            // The first row of the session there. What the kernel wrote itself stays.
+            return format!(
+                "DELETE FROM past_sessions WHERE rowid = {}",
+                db.last_insert_rowid()
+            );
+        }
         let old: String = db
             .query_row(
                 &format!("SELECT quote({column}) FROM sessions WHERE session_id = ?1"),
@@ -150,16 +175,18 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let sql = |set: &str| format!("UPDATE sessions SET {set} WHERE session_id = '{session}'");
-        assert_eq!(db.execute(&sql(set), []).unwrap(), 1, "{set}");
-        // Nobody repairs what the kernel wrote over the damage: the end of the session.
-        let damaged = match column {
-            "end_reason" => "ended_at IS NULL".to_owned(),
-            _ => format!("{column} IS {broken}"),
+        let sql = |table: &str, set: &str| {
+            format!("UPDATE {table} SET {set} WHERE session_id = '{session}'")
         };
-        sql(&format!(
-            "{column} = CASE WHEN {damaged} THEN {old} ELSE {column} END"
-        ))
+        assert_eq!(db.execute(&sql("sessions", set), []).unwrap(), 1, "{set}");
+        // Nobody repairs what the kernel wrote over the damage. The session may have ended.
+        let back =
+            format!("{column} = CASE WHEN {column} IS {broken} THEN {old} ELSE {column} END");
+        format!(
+            "{}; {}",
+            sql("sessions", &back),
+            sql("past_sessions", &back)
+        )
     }
 
     fn one(h: &H, sql: &str) -> Option<String> {
@@ -171,8 +198,8 @@ mod tests {
         one(
             h,
             &format!(
-                "SELECT CASE WHEN ended_at >= {NOW} THEN end_reason END FROM sessions
-                 WHERE session_id = '{session}'"
+                "SELECT max(CASE WHEN ended_at >= {NOW} THEN end_reason END)
+                 FROM {EVERY_SESSION} AS s WHERE session_id = '{session}'"
             ),
         )
     }
@@ -209,7 +236,9 @@ mod tests {
     /// The row is repaired while the kernel is stopped.
     fn repaired(h: H, repair: &str) -> H {
         let db = raw(&h);
-        assert_eq!(db.execute(repair, []).unwrap(), 1);
+        let was = db.total_changes();
+        db.execute_batch(repair).unwrap();
+        assert_eq!(db.total_changes().checked_sub(was), Some(1));
         drop(db);
         h.restart().unwrap()
     }
@@ -249,9 +278,11 @@ mod tests {
                 }
                 let first = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
                 assert_eq!(listed(&first, "terminated"), ["kid", "pal"], "{set}");
-                assert_eq!(listed(&first, "unarchived_members"), ["kid"], "{set}");
+                let unread: &[&str] = if reads(set) { &[] } else { &["kid"] };
+                assert_eq!(listed(&first, "unarchived_members"), unread, "{set}");
                 // The other member's native session is archived as ever.
-                assert_eq!(first["intents"].as_array().unwrap().len(), 1, "{set}");
+                let archives = first["intents"].as_array().unwrap().len();
+                assert_eq!(archives.checked_add(unread.len()), Some(2), "{set}");
                 for s in [KID, PAL] {
                     assert_eq!(end_of(&h, s).as_deref(), Some("terminated"), "{set}");
                 }
@@ -262,8 +293,16 @@ mod tests {
                     "{set}"
                 );
                 assert_eq!(audited(&h, "session.ended").len(), 2, "{set}");
-                assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
-                assert_eq!(audited(&h, "member.unarchived"), ["members kid"]);
+                let (unsettled, unarchived) = (
+                    audited(&h, "session.lifecycle_unsettled"),
+                    audited(&h, "member.unarchived"),
+                );
+                if reads(set) {
+                    assert!(unsettled.is_empty() && unarchived.is_empty(), "{set}");
+                } else {
+                    assert_eq!(unsettled, ["sessions 1"]);
+                    assert_eq!(unarchived, ["members kid"]);
+                }
                 // A repeat says the same.
                 let again = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
                 assert_eq!(again, first, "{set}");
@@ -434,7 +473,7 @@ mod tests {
                 assert_eq!(db.execute(sql, []).unwrap(), 1, "{case}");
                 drop(db);
                 let open = "SELECT count(*) || '' FROM sessions
-                            WHERE ended_at IS NULL AND member IN ('', 'other')";
+                            WHERE member IN ('', 'other')";
                 let left = one(&h, open);
                 let r = ok(&call(&mut h, "operator", "member.terminate", &p));
                 assert_eq!(r["unarchived_members"], json!(["kid"]), "{case}: {r:?}");
@@ -464,11 +503,8 @@ mod tests {
             ("member = 'earlier'", false),
             // Damaged, but of somebody else.
             ("member = 'earlier', epoch = -1", false),
-            (
-                "member = '', state = 'ended', ended_at = 6, end_reason = 'exited'",
-                false,
-            ),
-            ("member = '', replaced_at = 6", false),
+            ("member = '' and ended", false),
+            ("member = '' and replaced", false),
             // Pull-only: nothing native is behind it.
             (
                 "member = '', driver = 'op_0123456789ABCDEFGHJKMNPQRS'",
@@ -479,15 +515,27 @@ mod tests {
                 let case = format!("{sql} {}", p["scope"]);
                 let mut h = harness();
                 let db = raw(&h);
+                let (it, first) = (
+                    format!("session_id = '{new}'"),
+                    format!("session_id = '{KID}'"),
+                );
+                let (set, how) = sql.split_once(" and ").unwrap_or((sql, ""));
+                let end = match how {
+                    "ended" => ended(&it, 6, "exited"),
+                    "replaced" => over(&it, 6),
+                    _ => String::new(),
+                };
                 db.execute_batch(&format!(
                     "PRAGMA foreign_keys = OFF;
-                     INSERT INTO used_members VALUES ('{SWARM}', 'earlier', '[]', NULL);
-                     UPDATE sessions SET state = 'ended', ended_at = 5, end_reason = 'exited'
-                     WHERE session_id = '{KID}';
-                     INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                     SELECT '{new}', swarm_id, member, 2, driver, 'open', 0, binding FROM sessions
-                     WHERE session_id = '{KID}';
-                     UPDATE sessions SET {sql} WHERE session_id = '{new}'"
+                     INSERT INTO used_members VALUES ('{SWARM}', 'earlier', '[]', NULL, 0);
+                     {}
+                     INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                     SELECT '{new}', swarm_id, member, 2, driver, 0, binding FROM past_sessions
+                     WHERE {first};
+                     {COUNT_EPOCHS}
+                     UPDATE sessions SET {set} WHERE {it};
+                     {end}",
+                    ended(&first, 5, "exited")
                 ))
                 .unwrap();
                 drop(db);
@@ -513,9 +561,8 @@ mod tests {
             let mut h = harness();
             raw(&h)
                 .execute_batch(&format!(
-                    "UPDATE sessions SET state = 'ended', ended_at = 5, end_reason = 'exited'
-                     WHERE session_id = '{KID}';
-                     UPDATE lineage SET activated_epoch = {since} WHERE member_id = 'kid'"
+                    "{} UPDATE lineage SET activated_epoch = {since} WHERE member_id = 'kid'",
+                    ended(&format!("session_id = '{KID}'"), 5, "exited")
                 ))
                 .unwrap();
             let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
@@ -551,7 +598,13 @@ mod tests {
     /// intent for it is open: the driver ends it.
     #[test]
     fn a_damaged_session_with_an_open_archive_is_not_named() {
-        for (state, named) in [("pending", false), ("done", true)] {
+        for (state, set, named) in [
+            ("pending", "binding = x'00'", false),
+            ("done", "binding = x'00'", true),
+            // The row itself reads, so it gets its own archive.
+            ("pending", "end_reason = 'garbage'", false),
+            ("done", "end_reason = 'garbage'", false),
+        ] {
             for p in [stop_all(), remove_kid()] {
                 let mut h = harness();
                 raw(&h)
@@ -567,13 +620,13 @@ mod tests {
                          FROM sessions WHERE session_id = '{KID}'"
                     ))
                     .unwrap();
-                damage(&h, KID, "end_reason = 'garbage'");
+                damage(&h, KID, set);
                 let r = ok(&call(&mut h, "operator", "member.terminate", &p));
                 assert_eq!(end_of(&h, KID).as_deref(), Some("terminated"), "{state}");
                 assert_eq!(
                     r.contains_key("unarchived_members"),
                     named,
-                    "{state}: {r:?}"
+                    "{state} {set}: {r:?}"
                 );
             }
         }
@@ -596,12 +649,12 @@ mod tests {
         assert!(!r.contains_key("unarchived_members"));
         let mut h = harness();
         raw(&h)
-            .execute_batch(
+            .execute_batch(&format!(
                 "DELETE FROM credentials WHERE member = 'kid';
-                 DELETE FROM sessions WHERE member = 'kid';
+                 DELETE FROM sessions WHERE member = 'kid'; {COUNT_EPOCHS}
                  UPDATE lineage SET state = 'admitted', activated_at = NULL,
-                     activated_epoch = NULL WHERE member_id = 'kid'",
-            )
+                     activated_epoch = NULL WHERE member_id = 'kid'"
+            ))
             .unwrap();
         let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
         assert_eq!(listed(&r, "terminated").len(), 2);
@@ -638,7 +691,9 @@ mod tests {
             assert_eq!(ok(&r)["ended"], json!(true), "{set}");
             assert_eq!(end_of(&h, KID).as_deref(), Some("exited"), "{set}");
             assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
-            assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
+            let unsettled = audited(&h, "session.lifecycle_unsettled");
+            let expected: &[&str] = if reads(set) { &[] } else { &["sessions 1"] };
+            assert_eq!(unsettled, expected, "{set}");
             // A new call finds it ended. A repeat gets the first answer.
             assert_eq!(
                 ok(&call(&mut h, "driver_a", "session.end", &end))["ended"],
@@ -660,15 +715,13 @@ mod tests {
             for restart in [false, true] {
                 let case = format!("replaced {replaced}, restart {restart}");
                 let mut h = harness();
-                let (old, new) = if replaced { (KID, OTHER) } else { (OTHER, KID) };
+                let old = if replaced { KID } else { OTHER };
                 raw(&h)
                     .execute_batch(&format!(
                         "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE session_id = '{KID}';
-                         UPDATE t SET session_id = '{OTHER}', epoch = 9223372036854775807,
-                             replaced_at = 5;
-                         INSERT INTO sessions SELECT * FROM t;
-                         UPDATE sessions SET replaced_at = 5 WHERE session_id = '{old}';
-                         UPDATE sessions SET replaced_at = NULL WHERE session_id = '{new}'"
+                         UPDATE t SET session_id = '{OTHER}', epoch = 9223372036854775807;
+                         INSERT INTO sessions SELECT * FROM t; {}",
+                        over(&format!("session_id = '{old}'"), 5)
                     ))
                     .unwrap();
                 if restart {
@@ -776,8 +829,8 @@ mod tests {
         let mut h = harness();
         raw(&h)
             .execute_batch(&format!(
-                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                 SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver, 'open', 0,
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, suspended, binding)
+                 SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver, 0,
                      CAST('{{\"kind\":\"paseo\",\"handle\":\"far\"}}' AS BLOB)
                  FROM sessions WHERE session_id = '{KID}'"
             ))
@@ -1057,8 +1110,7 @@ mod tests {
                     let r = call(&mut h, who, method, p);
                     assert!(r.code().is_none(), "{case}: {:?}", r.code());
                     let left = format!(
-                        "SELECT CAST(count(*) AS TEXT) FROM sessions WHERE session_id = '{KID}'
-                         AND ended_at IS NULL"
+                        "SELECT CAST(count(*) AS TEXT) FROM sessions WHERE session_id = '{KID}'"
                     );
                     assert_eq!(one(&h, &left).as_deref(), Some("0"), "{case}");
                 }
@@ -1118,9 +1170,9 @@ mod tests {
         for state in ["uncertain", "queued"] {
             for (method, p) in [("session.end", &end), ("driver.detach", &detach)] {
                 for set in ["ended_at = 5", "ended_at = -1", "binding = x'00'"] {
-                    for newer in [false, true] {
+                    for newer in ["", "replaced", "beside"] {
                         let case = format!("{state} {method} {set} {newer}");
-                        if newer && method == "driver.detach" {
+                        if !newer.is_empty() && method == "driver.detach" {
                             continue;
                         }
                         let mut h = harness();
@@ -1132,20 +1184,37 @@ mod tests {
                                  lease_open = 0 WHERE recipient = 'kid'"
                         );
                         assert_eq!(db.execute(&lapsed, []).unwrap(), 1);
-                        if newer {
-                            // The old row does not say that it was replaced.
+                        damage(&h, KID, set);
+                        if !newer.is_empty() {
                             db.execute_batch(&format!(
                                 "CREATE TEMP TABLE t AS SELECT * FROM sessions
                                      WHERE session_id = '{KID}';
-                                 UPDATE t SET epoch = 2,
+                                 UPDATE t SET epoch = 2, binding = (SELECT binding FROM sessions
+                                         WHERE session_id = '{PAL}'),
                                      session_id = 'sess_3123456789ABCDEFGHJKMNPQRS';
-                                 INSERT INTO sessions SELECT * FROM t"
+                                 INSERT INTO sessions SELECT * FROM t;
+                                 {COUNT_EPOCHS}"
                             ))
                             .unwrap();
                         }
-                        damage(&h, KID, set);
-                        ok(&call(&mut h, "driver_a", method, p));
-                        let left = if newer {
+                        if newer == "replaced" {
+                            // The old row does not say readably that it was replaced.
+                            let it = format!("session_id = '{KID}'");
+                            let gone = if reads(set) {
+                                format!("DELETE FROM sessions WHERE {it}")
+                            } else {
+                                format!(
+                                    "{} UPDATE past_sessions SET replaced_at = NULL WHERE {it}",
+                                    over(&it, 5)
+                                )
+                            };
+                            db.execute_batch(&gone).unwrap();
+                        }
+                        let r = call(&mut h, "driver_a", method, p);
+                        assert_eq!(r.code(), None, "{case}: {r:?}");
+                        // With two current rows nobody can tell which one a delivery is for, and
+                        // none of them may get it twice.
+                        let left = if newer == "replaced" {
                             format!("{state} 1 0")
                         } else {
                             "uncertain 1 1".to_owned()
@@ -1210,8 +1279,12 @@ mod tests {
                 let read = json!({"swarm_id": SWARM});
                 let mut h = h.restart().unwrap();
                 ok(&call(&mut h, "operator", "swarm.status", &read));
-                let sql = format!("UPDATE {table} SET {set} WHERE {at}");
-                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{case}");
+                if table == "sessions" {
+                    damage(&h, PAL, set);
+                } else {
+                    let sql = format!("UPDATE {table} SET {set} WHERE {at}");
+                    assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{case}");
+                }
                 let mut h = h.restart().unwrap();
                 let r = call(&mut h, "operator", "swarm.status", &read);
                 assert_eq!(r.code(), Some("corrupt_store"), "{case}");

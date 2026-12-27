@@ -710,6 +710,8 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 
 **Since H1-7 (ledger schema 24):** the first kernel of protocol 0.4 refuses every ledger of schema 1 to 23 with `ledger_incompatible`, also an empty one, and changes nothing in it (SPEC §15.13). The upgrades described from here to "Schema 16" no longer exist. A Swarm under an older kernel is handed back with that kernel first, and the new kernel gets a new home.
 
+**Schema 24 was amended in H1-GROWTH-2**, without a new number. Sessions that are over are in a table of their own, `past_sessions`, and each used member ID also has the epoch of its latest session (SPEC §15.4). No release had schema 24 before. A kernel home that an earlier build with this number made is refused with "the tables of the ledger are not the ones this kernel makes", and nothing in its ledger changes. Make a new home for this build; the earlier build still opens the old one.
+
 **A new kernel version: the ledger cannot go back.** The kernel of REQ-1k (member availability, SPEC §14.15) writes ledger schema 13; the pinned kernel before it writes 12.
 
 - The first `serve` of the new binary changes the ledger to schema 13, in one transaction and without a question. With the kernel stopped, every other command of the new binary that opens the ledger does the same, also `principal list` and `swarm downgrade`, with the three exceptions below. Messages, sessions and all other records stay as they are.

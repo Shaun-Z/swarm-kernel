@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::EVERY_SESSION;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -194,12 +195,14 @@ mod tests {
 
         /// The latest session of `member`, over or not.
         fn latest(&self, member: &str) -> Value {
-            let sql = "SELECT session_id, epoch FROM sessions WHERE member = ?1
-                       ORDER BY epoch DESC LIMIT 1";
+            let sql = format!(
+                "SELECT session_id, epoch FROM {EVERY_SESSION} WHERE member = ?1
+                 ORDER BY epoch DESC LIMIT 1"
+            );
             let read = |r: &rusqlite::Row<'_>| {
                 Ok(json!({"session_id": r.get::<_, String>(0)?, "epoch": r.get::<_, i64>(1)?}))
             };
-            self.db().query_row(sql, [member], read).unwrap()
+            self.db().query_row(&sql, [member], read).unwrap()
         }
 
         fn spawn(&mut self, who: &str, name: &str) {

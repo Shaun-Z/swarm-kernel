@@ -19,6 +19,7 @@ mod tests {
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::{EVERY_SESSION, ended};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -147,6 +148,24 @@ mod tests {
 
     fn damage(h: &H, sql: &str) {
         assert_eq!(raw(h).execute(sql, []).unwrap(), 1, "{sql}");
+    }
+
+    /// The columns that only a session that is over has.
+    const OF_THE_END: [&str; 3] = ["ended_at", "end_reason", "replaced_at"];
+
+    /// SQL: the current session `id` with `value` in `column`. A session that is open has no
+    /// column for its end: there it is a second row, among those that are over.
+    fn session_with(column: &str, value: &str, id: &str) -> String {
+        if OF_THE_END.contains(&column) {
+            format!(
+                "INSERT INTO past_sessions (session_id, swarm_id, member, epoch, driver, binding,
+                     suspended, {column})
+                 SELECT session_id, swarm_id, member, epoch, driver, binding, suspended, {value}
+                 FROM sessions WHERE session_id = '{id}'"
+            )
+        } else {
+            format!("UPDATE sessions SET {column} = {value} WHERE session_id = '{id}'")
+        }
     }
 
     fn authenticates(h: &H, token: u8) -> bool {
@@ -299,10 +318,18 @@ mod tests {
             "'bob'",
             NOT_TEXT,
         ];
+        let of_the_end = OF_THE_END.map(str::to_owned);
+        let ends = of_the_end.iter().filter(|_| table == "sessions");
+        let columns: Vec<&String> = columns.iter().chain(ends).collect();
         let cases: Vec<String> = rows
             .iter()
             .flat_map(|r| columns.iter().map(move |c| (r, c)))
-            .flat_map(|(r, c)| values.map(|v| format!("{c} = {v} WHERE {key} = '{r}'")))
+            .flat_map(|(r, c)| {
+                values.map(|v| match table {
+                    "sessions" => session_with(c, v, r),
+                    _ => format!("UPDATE {table} SET {c} = {v} WHERE {key} = '{r}'"),
+                })
+            })
             .collect();
         // Every worker has its own ledger, so the cases run side by side.
         let totals = std::thread::scope(|scope| {
@@ -311,8 +338,7 @@ mod tests {
                     let own = cases.iter().skip(w).step_by(4);
                     scope.spawn(move || {
                         let mut r = Restored::new();
-                        own.map(|c| damaged_case(&mut r, &format!("UPDATE {table} SET {c}")))
-                            .fold([0; 3], sum)
+                        own.map(|c| damaged_case(&mut r, c)).fold([0; 3], sum)
                     })
                 })
                 .collect();
@@ -329,7 +355,8 @@ mod tests {
 
     #[test]
     fn a_revocation_ends_nothing_that_worked_sessions() {
-        sweep("sessions", "session_id", &[OLD, ALICE, BOB]);
+        sweep("sessions", "session_id", &[ALICE, BOB]);
+        sweep("past_sessions", "session_id", &[OLD]);
     }
 
     #[test]
@@ -378,10 +405,7 @@ mod tests {
             for n in 1..=4 {
                 assert_eq!(asks(&mut h, n, "sound"), [const { Ok(()) }; 4], "{case}");
             }
-            damage(
-                &h,
-                &format!("UPDATE sessions SET {case} WHERE session_id = '{ALICE}'"),
-            );
+            damage(&h, &session_with(column, value, ALICE));
             for n in [1, 2] {
                 assert_eq!(asks(&mut h, n, "damaged"), refused(), "{case}: {n}");
             }
@@ -400,12 +424,13 @@ mod tests {
                 "{case}"
             );
             h.service.revoke_principal(&who(IDLE)).unwrap();
-            let same = format!("SELECT {column} IS {value} FROM sessions WHERE session_id = ?1");
-            let same: bool = raw(&h).query_row(&same, [ALICE], |r| r.get(0)).unwrap();
-            assert!(same, "{case}");
             // One marked as ended or replaced has ended its credentials; one that only
             // cannot be read has not, and a repair brings them back.
-            let marked = ["replaced_at", "ended_at"].contains(&column);
+            let marked = OF_THE_END.contains(&column);
+            let table = if marked { "past_sessions" } else { "sessions" };
+            let same = format!("SELECT {column} IS {value} FROM {table} WHERE session_id = ?1");
+            let same: bool = raw(&h).query_row(&same, [ALICE], |r| r.get(0)).unwrap();
+            assert!(same, "{case}");
             for n in [1, 2] {
                 assert_eq!(!live(&h).contains(&hash(n)), marked, "{case}: {n}");
             }
@@ -442,15 +467,15 @@ mod tests {
             }
             let case = format!("{column} = {value}");
             let mut h = harness();
-            damage(
-                &h,
-                &format!("UPDATE sessions SET {case} WHERE session_id = '{ALICE}'"),
-            );
+            damage(&h, &session_with(column, value, ALICE));
             let row = |h: &H, id: &str| -> (Option<i64>, Option<String>, Option<i64>) {
                 raw(h)
                     .query_row(
-                        "SELECT ended_at, end_reason, replaced_at FROM sessions
-                         WHERE session_id = ?1",
+                        // The end that the revocation wrote is the newest one.
+                        &format!(
+                            "SELECT ended_at, end_reason, replaced_at FROM {EVERY_SESSION}
+                             WHERE session_id = ?1 ORDER BY row DESC LIMIT 1"
+                        ),
                         [id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
@@ -463,6 +488,9 @@ mod tests {
             assert!(ended_at.is_some_and(|at| at > 5), "{case}: {ended_at:?}");
             assert_eq!(reason.as_deref(), Some("revoked"), "{case}");
             assert_eq!(row(&h, OLD), old, "{case}");
+            let open = "SELECT count(*) FROM sessions WHERE session_id = ?1";
+            let open: i64 = raw(&h).query_row(open, [ALICE], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0, "{case}");
             assert_eq!(
                 live(&h).len(),
                 3,
@@ -475,17 +503,16 @@ mod tests {
     #[test]
     fn an_ended_session_keeps_its_end() {
         let mut h = harness();
+        let hers = format!("session_id = '{ALICE}'");
+        raw(&h).execute_batch(&ended(&hers, 7, "lost")).unwrap();
         damage(
             &h,
-            &format!(
-                "UPDATE sessions SET state = 'ended', ended_at = 7, end_reason = 'lost', binding = x'00'
-                 WHERE session_id = '{ALICE}'"
-            ),
+            &format!("UPDATE past_sessions SET binding = x'00' WHERE {hers}"),
         );
         h.service.revoke_principal(&who(DRV_A)).unwrap();
         let end: (i64, String) = raw(&h)
             .query_row(
-                "SELECT ended_at, end_reason FROM sessions WHERE session_id = ?1",
+                "SELECT ended_at, end_reason FROM past_sessions WHERE session_id = ?1",
                 [ALICE],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -650,15 +677,13 @@ mod tests {
         assert_eq!(asks(&mut h, 4, "sound"), [const { Ok(()) }; 4]);
         for value in ["-1", "0", "1700000000000"] {
             let mut h = harness();
-            damage(
-                &h,
-                &format!("UPDATE sessions SET replaced_at = {value} WHERE session_id = '{BOB}'"),
-            );
+            damage(&h, &session_with("replaced_at", value, BOB));
             assert_eq!(asks(&mut h, 4, "damaged"), refused(), "{value}");
             h.service.revoke_principal(&who(OP)).unwrap();
             let end: Option<String> = raw(&h)
                 .query_row(
-                    "SELECT end_reason FROM sessions WHERE session_id = ?1",
+                    "SELECT end_reason FROM past_sessions WHERE session_id = ?1
+                     ORDER BY rowid DESC LIMIT 1",
                     [BOB],
                     |r| r.get(0),
                 )
@@ -672,7 +697,7 @@ mod tests {
     #[test]
     fn power_is_removed_beside_a_damaged_session() {
         for (column, value) in SESSION_DAMAGE {
-            let sql = format!("UPDATE sessions SET {column} = {value} WHERE session_id = '{BOB}'");
+            let sql = session_with(column, value, BOB);
             let at = json!({"session_id": ALICE, "epoch": 2});
             for (label, method, params) in [
                 (

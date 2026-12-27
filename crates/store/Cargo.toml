@@ -14,7 +14,7 @@ rusqlite.workspace = true
 [features]
 # Fixture seeders and table dumps for tests. Enabled only by swarm-kernel-testkit;
 # never by a production crate.
-test-fixtures = []
+test-fixtures = ["rusqlite/hooks"]
 
 [lints]
 workspace = true

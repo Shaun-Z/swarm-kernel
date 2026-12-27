@@ -192,7 +192,7 @@ impl<S: Store> Service<S> {
         id: &PrincipalRef,
     ) -> Result<(Revocation, Vec<Event>), KernelError> {
         self.store.hold_writes()?;
-        self.store.look_up(Lookups::Tables);
+        self.store.look_up(Lookups::Revocation);
         let held = self.revoke_held(id);
         self.store.look_up(Lookups::Indexed);
         match &held {

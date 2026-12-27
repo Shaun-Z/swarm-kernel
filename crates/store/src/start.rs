@@ -6,19 +6,18 @@
 //! owner stays unknown, still refuses the start. The offline commands do not come here:
 //! they refuse a ledger that fails the check.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::asked::{self, AskedBy, Used};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::availability::EXPIRY_MAX_MS;
-use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
 use swarm_kernel_core::traits::{
-    AdmittedOnce, Damage, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
+    AdmittedOnce, Damage, Epochs, OpenRows, PrincipalRef, StoreError, Whose, policy_digest,
 };
 
 use crate::codec::{MAX_NUMBER, NO_POOL, Row, sql_err};
@@ -26,7 +25,7 @@ use crate::damage::Of;
 use crate::ext_paseo::start::{
     EXT_BROUGHT, EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
 };
-use crate::{OpenError, SqliteStore, parse_principal};
+use crate::{OpenError, SqliteStore, live, parse_principal};
 
 /// Whose the rows of a table are, and what rests on them.
 pub(crate) struct Table {
@@ -105,6 +104,7 @@ const TABLES: &[Table] = &[
     // earlier ones. So a damaged one stops no Swarm, whatever Swarm it names.
     of("operator_grants", "approval", Other::Row),
     of("operator_passphrase", "passphrase", Other::Row),
+    of_swarm("past_sessions", "past session", SWARM_ID),
     of_swarm("policies", "policy", SWARM_ID),
     of("principals", "principal", Other::Principal("principal_id")),
     of_swarm("proposals", "proposal", SWARM_ID),
@@ -241,7 +241,7 @@ pub(crate) enum Look<'a> {
     /// All of them, at a start.
     Ledger,
     /// The unsettled ones of one Swarm, by the tables of [`MEMBER_ROWS`]. A row whose state
-    /// cannot be read is one of them.
+    /// cannot be read is one of them. And all its past sessions.
     Open(&'a SwarmId),
 }
 
@@ -262,7 +262,8 @@ impl Look<'_> {
 
     /// Whether this looks at `table` at all.
     fn takes(self, table: &str) -> bool {
-        matches!(self, Self::Ledger) || MEMBER_ROWS.contains(&table)
+        // The end of a past session can be damaged so that nobody can say that it is over.
+        matches!(self, Self::Ledger) || MEMBER_ROWS.contains(&table) || table == "past_sessions"
     }
 
     /// SQL for whether a row of `table` is of the Swarm that this looks at, unsettled or not.
@@ -314,14 +315,10 @@ fn half_settled(table: &str) -> String {
 }
 
 /// SQL for whether a row of `table` waits for something, or does not say readably that it is
-/// over. A settled word alone does not say it: damage can make one of any state.
+/// over. Every row of `sessions` does: a session that is over is not there. A settled word alone does not say it: damage can make one of any state.
 pub(crate) fn unsettled(table: &str) -> String {
-    let over = match (table, settled(table)) {
-        (_, Some((words, time))) => format!("state IN ({words}) AND {time} IS NOT NULL"),
-        ("sessions", _) => format!(
-            "replaced_at >= 0 OR (state = 'ended' AND ended_at >= 0 AND end_reason IN ({}))",
-            list(SessionEndReason::ALL.iter().map(|r| r.as_str()))
-        ),
+    let over = match settled(table) {
+        Some((words, time)) => format!("state IN ({words}) AND {time} IS NOT NULL"),
         _ => "FALSE".to_owned(),
     };
     format!("NOT coalesce({over}, FALSE)")
@@ -424,6 +421,8 @@ impl SqliteStore {
         self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms, Look::Ledger)?;
         self.names_as_used(&swarms, Look::Ledger, &mut notes)?;
+        self.epochs_as_counted(&swarms, Look::Ledger, &mut notes)?;
+        self.found_by_index(&swarms, &mut notes)?;
         self.message_numbers(&swarms)?;
         self.open_deliveries_as_indexed(&swarms, &mut notes)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
@@ -495,9 +494,10 @@ impl SqliteStore {
         self.creates_as_approved(look)?;
         self.credentials_of_sessions(&swarms, look)?;
         self.names_as_used(&swarms, look, &mut Vec::new())?;
+        self.epochs_as_counted(&swarms, look, &mut Vec::new())?;
         // It may be the record of any ID.
         let sql = format!(
-            "SELECT {}, asked_by FROM used_members NOT INDEXED WHERE {}",
+            "SELECT {}, asked_by FROM used_members WHERE {}",
             crate::schema::is_member_id!("member_id"),
             look.of("used_members"),
         );
@@ -514,9 +514,10 @@ impl SqliteStore {
     }
 
     /// Records the Swarms with a value that breaks a `CHECK` or a `NOT NULL` in the tables of
-    /// [`MEMBER_ROWS`]. A start learns that from SQLite, which can only check the whole ledger.
+    /// [`MEMBER_ROWS`] or in the records of used IDs. A start learns that from SQLite, which can
+    /// only check the whole ledger.
     fn values_as_declared(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
-        for name in MEMBER_ROWS {
+        for name in MEMBER_ROWS.into_iter().chain(["used_members"]) {
             let table = table(name)?;
             let mut broken: Vec<String> = checks(&self.conn, table)?
                 .iter()
@@ -551,16 +552,12 @@ impl SqliteStore {
     ) -> Result<(), OpenError> {
         let mut used: BTreeSet<(String, String)> = BTreeSet::new();
         let sql = format!(
-            "SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE {}",
+            "SELECT swarm_id, member_id FROM used_members WHERE {}",
             look.of("used_members")
         );
         self.each(&sql, |row| {
             if let (Ok(swarm), Ok(member)) = (row.get(0), row.get(1)) {
-                // Two rows for one ID could say two things of it.
-                let id = swarms.registered_at(row, 0);
-                if !used.insert((swarm, member)) && id.is_some() {
-                    self.damaged(id, self::table("used_members")?.kind);
-                }
+                used.insert((swarm, member));
             }
             Ok(())
         })?;
@@ -625,6 +622,162 @@ impl SqliteStore {
                 line.push_str(&format!(" and {more} more"));
             }
             notes.push(line);
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms where the epochs of a member are not 1, 2 and so on up to `last_epoch`,
+    /// each once, with the current session as the last one. Every bind takes the next number and
+    /// nothing deletes a session, so a row that is lost, added or changed shows here. And those
+    /// with a session ID that is stored twice (SPEC §15.11).
+    fn epochs_as_counted(
+        &self,
+        swarms: &Swarms,
+        look: Look<'_>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
+        #[derive(Default)]
+        struct Of {
+            live: Vec<i64>,
+            past: Vec<i64>,
+            last: Option<i64>,
+        }
+        let mut members: BTreeMap<(SwarmId, String), Of> = BTreeMap::new();
+        let mut ids: BTreeMap<String, SwarmId> = BTreeMap::new();
+        let mut twice: BTreeSet<SwarmId> = BTreeSet::new();
+        for (table, over) in [("sessions", false), ("past_sessions", true)] {
+            let sql = format!(
+                "SELECT swarm_id, session_id, member, epoch FROM {table} NOT INDEXED WHERE {}",
+                look.of(table)
+            );
+            self.each(&sql, |row| {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                if let Ok(id) = row.get(1)
+                    && let Some(other) = ids.insert(id, swarm)
+                {
+                    twice.extend([swarm, other]);
+                }
+                // What does not read was marked by `rows_as_read`.
+                if let (Ok(member), Ok(epoch)) = (row.get(2), row.get(3)) {
+                    let of = members.entry((swarm, member)).or_default();
+                    let epochs = if over { &mut of.past } else { &mut of.live };
+                    epochs.push(epoch);
+                }
+                Ok(())
+            })?;
+        }
+        let sql = format!(
+            "SELECT swarm_id, member_id, last_epoch FROM used_members WHERE {}",
+            look.of("used_members")
+        );
+        self.each(&sql, |row| {
+            if let (Some(swarm), Ok(member), Ok(last)) =
+                (swarms.registered_at(row, 0), row.get(1), row.get(2))
+            {
+                members.entry((swarm, member)).or_default().last = Some(last);
+            }
+            Ok(())
+        })?;
+        for ((swarm, member), mut of) in members {
+            of.past.sort_unstable();
+            let all = of.past.iter().chain(&of.live);
+            let counted = all.zip(1_i64..).all(|(epoch, n)| *epoch == n)
+                && i64::try_from(of.past.len().saturating_add(of.live.len())).ok() == of.last;
+            if counted && of.live.len() < 2 {
+                continue;
+            }
+            self.damaged(Some(swarm), "session");
+            // A name that does not read is not shown, and one without a record has its own line.
+            if let (Ok(member), Some(last)) = (member.parse(), of.last) {
+                let shown = |n: Option<&i64>| n.and_then(|n| u64::try_from(*n).ok());
+                let epochs = Epochs {
+                    member,
+                    live: shown(of.live.iter().max()),
+                    past: shown(of.past.last()),
+                    last: shown(Some(&last)),
+                };
+                let stored = of.past.len().saturating_add(of.live.len());
+                notes.push(format!(
+                    "swarm {swarm}: {epochs} (stored sessions: {stored})"
+                ));
+            }
+        }
+        for swarm in twice {
+            self.damaged(Some(swarm), "session");
+            notes.push(format!("swarm {swarm}: a session ID is stored twice"));
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with a row of `past_sessions` or `used_members` that the kernel would
+    /// not find, because an index does not have it, or has another row in its place. A search
+    /// by the key of `used_members` can also miss a sound row, when the key of another one
+    /// was changed on the disk: `quick_check` says nothing of it.
+    fn found_by_index(&self, swarms: &Swarms, notes: &mut Vec<String>) -> Result<(), OpenError> {
+        type Entry = Vec<rusqlite::types::Value>;
+        let mut wrong: BTreeSet<(SwarmId, &'static str)> = BTreeSet::new();
+        for (index, columns) in [
+            ("past_sessions_by_id", "session_id"),
+            ("past_sessions_by_member", "swarm_id, member, epoch"),
+        ] {
+            let width = columns.split(',').count();
+            let entry = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Entry> {
+                (1..=width).map(|at| row.get(at)).collect()
+            };
+            let mut rows: HashMap<i64, Entry> = HashMap::new();
+            let sql = format!("SELECT rowid, {columns} FROM past_sessions NOT INDEXED");
+            self.each(&sql, |row| {
+                let at = row.get(0).map_err(|e| open_err(&e))?;
+                rows.insert(at, entry(row).map_err(|e| open_err(&e))?);
+                Ok(())
+            })?;
+            let mut other = BTreeSet::new();
+            // SQLite answers this from the entries alone and reads no row for it.
+            let sql = format!("SELECT rowid, {columns} FROM past_sessions INDEXED BY {index}");
+            self.each(&sql, |row| {
+                let at: i64 = row.get(0).map_err(|e| open_err(&e))?;
+                let entry = entry(row).map_err(|e| open_err(&e))?;
+                if rows.remove(&at) != Some(entry) {
+                    other.insert(at);
+                }
+                Ok(())
+            })?;
+            other.extend(rows.into_keys());
+            for at in other {
+                let sql = "SELECT swarm_id FROM past_sessions NOT INDEXED WHERE rowid = ?1";
+                let row = self
+                    .conn
+                    .query_row(sql, [at], |r| Ok(swarms.registered_at(r, 0)));
+                match row.optional().map_err(|e| open_err(&e))? {
+                    Some(swarm) => {
+                        wrong.insert((swarm.ok_or(OpenError::Corrupt)?, index));
+                    }
+                    // Whose the lost row was, the epochs of its member say.
+                    None => notes.push(format!(
+                        "the index {index} has an entry without a row of past_sessions"
+                    )),
+                }
+            }
+        }
+        let missed = "SELECT u.swarm_id FROM used_members AS u \
+             WHERE NOT EXISTS (SELECT 1 FROM used_members AS f \
+                     WHERE f.member_id = u.member_id AND f.swarm_id = u.swarm_id)";
+        self.each(missed, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            wrong.insert((swarm, "used_members"));
+            Ok(())
+        })?;
+        for (swarm, index) in wrong {
+            let (table, kind) = match index {
+                "used_members" => ("used_members", "used member ID"),
+                _ => ("past_sessions", "past session"),
+            };
+            self.damaged(Some(swarm), kind);
+            notes.push(if index == table {
+                format!("swarm {swarm}: a row of {table} is not found by its key")
+            } else {
+                format!("swarm {swarm}: the index {index} does not have the rows of {table}")
+            });
         }
         Ok(())
     }
@@ -862,11 +1015,14 @@ impl SqliteStore {
     /// store say what contradicts itself, so the start and the reads cannot differ. Of the
     /// deliveries only the unsettled ones are decoded: there may be very many others.
     fn rows_as_read(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
-        // A session's ninth column compares it with other rows, which happens below.
-        let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
+        // A start compares the sessions with each other in `epochs_as_counted`.
+        let sessions = match look {
+            Look::Ledger => live::ALONE,
+            Look::Open(_) => live::To::Act.columns_of_many(),
+        };
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
         let authority = crate::authority::authority_columns();
-        let tables: [Decoded<'_>; 9] = [
+        let tables: [Decoded<'_>; 10] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -874,8 +1030,11 @@ impl SqliteStore {
                 1,
                 |r| crate::credential::decode(r).is_ok(),
             ),
-            ("sessions AS s", &sessions, "session", 1, |r| {
-                read(crate::session_record(r))
+            ("sessions AS s", sessions, "session", 1, |r| {
+                read(live::record(r))
+            }),
+            ("past_sessions AS s", live::PAST, "past session", 1, |r| {
+                read(live::record(r))
             }),
             (
                 "lineage AS t",
@@ -957,32 +1116,6 @@ impl SqliteStore {
             if !matches!(crate::binding_reads(row, 1), Ok(true)) {
                 let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
                 self.damaged(Some(swarm), "intent");
-            }
-            Ok(())
-        })?;
-        // The latest session of a member is not one that another replaced.
-        let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
-        let of = look.of("sessions");
-        let sql = format!(
-            "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED WHERE {of}
-             GROUP BY 1, 2"
-        );
-        self.each(&sql, |row| {
-            if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2)) {
-                latest.insert((swarm, member), epoch);
-            }
-            Ok(())
-        })?;
-        let sql = format!(
-            "SELECT swarm_id, member, epoch FROM sessions NOT INDEXED
-             WHERE ended_at IS NULL AND replaced_at IS NOT NULL AND {of}"
-        );
-        self.each(&sql, |row| {
-            if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2))
-                && latest.get(&(swarm, member)) == Some(&epoch)
-            {
-                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-                self.damaged(Some(swarm), "session");
             }
             Ok(())
         })
@@ -1186,7 +1319,7 @@ impl SqliteStore {
     fn members_as_asked(&self, look: Look<'_>) -> Result<(), OpenError> {
         let mut used: BTreeMap<(String, String), Used> = BTreeMap::new();
         let sql = format!(
-            "SELECT swarm_id, member_id, asked_by, restored FROM used_members NOT INDEXED
+            "SELECT swarm_id, member_id, asked_by, restored FROM used_members
              WHERE {}",
             look.of("used_members")
         );
@@ -1339,7 +1472,7 @@ impl SqliteStore {
             look.of("lineage")
         ))?;
         known.extend(of(&format!(
-            "SELECT swarm_id, member_id FROM used_members NOT INDEXED
+            "SELECT swarm_id, member_id FROM used_members
              WHERE asked_by = '[]' AND {}",
             look.of("used_members")
         ))?);
@@ -1498,10 +1631,16 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        let sql = format!(
+        let mut sql = format!(
             "SELECT swarm_id, session_id, member, driver FROM sessions NOT INDEXED WHERE {}",
             look.at("sessions")
         );
+        if matches!(look, Look::Ledger) {
+            sql.push_str(
+                " UNION ALL SELECT swarm_id, session_id, member, driver
+                 FROM past_sessions NOT INDEXED",
+            );
+        }
         self.each(&sql, |row| {
             let (Ok(session), Ok(member), Ok(driver)) = (
                 row.get::<_, String>(1),
@@ -1991,8 +2130,10 @@ impl SqliteStore {
         // A rotation never gives a number twice, whatever this counter says, so one that is
         // too low is damage of the Swarm that has the higher number.
         let given = last.remove("suspension").ok_or(OpenError::Corrupt)?;
-        let sql =
-            format!("SELECT DISTINCT swarm_id FROM sessions NOT INDEXED WHERE suspended > {given}");
+        let sql = format!(
+            "SELECT swarm_id FROM sessions NOT INDEXED WHERE suspended > {given}
+                 UNION SELECT swarm_id FROM past_sessions NOT INDEXED WHERE suspended > {given}"
+        );
         self.each(&sql, |row| {
             if let Some(swarm) = swarms.registered_at(row, 0) {
                 self.damaged(Some(swarm), "session");
@@ -2340,6 +2481,14 @@ mod tests {
             }
             let rest = words.collect::<Vec<_>>().join(" ");
             let rest = rest.strip_prefix("AS t ").unwrap_or(&rest);
+            // The table is its own index: there is nothing beside it to read.
+            if table.starts_with("used_members") {
+                continue;
+            }
+            // This one compares the index itself with the table.
+            if rest.starts_with("INDEXED BY {index}") {
+                continue;
+            }
             assert!(rest.starts_with("NOT INDEXED"), "{table} {rest:.40}");
             found = found.checked_add(1).unwrap();
         }
@@ -2391,8 +2540,7 @@ mod tests {
                     policy_digest(policy.as_bytes())
                 ))
                 .unwrap();
-                let used =
-                    "INSERT INTO used_members VALUES (?1, 'a', '[]', NULL), (?1, 'b', '[]', NULL)";
+                let used = "INSERT INTO used_members VALUES (?1, 'a', '[]', NULL, 0), (?1, 'b', '[]', NULL, 0)";
                 c.execute(used, [SWARM]).unwrap();
                 c.execute("INSERT INTO meta VALUES ('node_id', ?1)", [NODE])
                     .unwrap();
@@ -2645,7 +2793,7 @@ mod tests {
                ('{S}', 'off', 0, '', '', '', '', '', '', 0);
              INSERT INTO meta VALUES ('node_id', '{NODE}');
              REPLACE INTO counters VALUES ('admission_order', 9), ('lease_order', 9);
-             INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL);
+             INSERT INTO used_members VALUES ('{S}', 'lead', '[]', NULL, 0);
              INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
                  committed_by)
                VALUES ('{S}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1,
@@ -2701,7 +2849,7 @@ mod tests {
             "NULL, NULL, NULL"
         };
         format!(
-            "INSERT INTO used_members VALUES ('{S}', '{name}', '[\"drv_2123456789ABCDEFGHJKMNPQRS\"]', NULL);
+            "INSERT INTO used_members VALUES ('{S}', '{name}', '[\"drv_2123456789ABCDEFGHJKMNPQRS\"]', NULL, 0);
              INSERT INTO lineage VALUES ('{S}', '{name}', 1, '{parent}', 'p',
                  CAST('null' AS BLOB), 1, '{state}', '{NODE}', 1, 1, 1, {over}, 0);"
         )
@@ -2825,9 +2973,13 @@ mod tests {
                 "INSERT INTO lanes VALUES ('{S}', 'lead', 'lead', 1);
                  INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);
                  UPDATE lineage SET counted = 1;
-                 INSERT INTO sessions VALUES ('sess_2123456789ABCDEFGHJKMNPQRS', '{S}', 'lead', 1,
+                 INSERT INTO past_sessions VALUES ('sess_2123456789ABCDEFGHJKMNPQRS', '{S}', 'lead', 1,
                      'drv_2123456789ABCDEFGHJKMNPQRS',
-                     CAST('{{\"kind\":\"paseo\",\"handle\":\"h\"}}' AS BLOB), 'ended', 2, 'exited', NULL, 0);
+                     CAST('{{\"kind\":\"paseo\",\"handle\":\"h\"}}' AS BLOB), 0, 2, 'exited', NULL);
+                 INSERT INTO sessions VALUES ('sess_3123456789ABCDEFGHJKMNPQRS', '{S}', 'lead', 2,
+                     'drv_2123456789ABCDEFGHJKMNPQRS',
+                     CAST('{{\"kind\":\"paseo\",\"handle\":\"h\"}}' AS BLOB), 0);
+                 UPDATE used_members SET last_epoch = 2 WHERE member_id = 'lead';
                  INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
                      depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
                      expires_at, settled_at, reason, exempt, binding_kind, placement, has_part)
@@ -2874,6 +3026,8 @@ mod tests {
                 let kept: String = name(&format!(
                     "SELECT asked_by FROM used_members WHERE member_id = '{was}'"
                 ));
+                let last = "SELECT last_epoch FROM used_members WHERE member_id = ?1";
+                let last: i64 = c.query_row(last, [&was], |r| r.get(0)).unwrap();
                 c.execute("DELETE FROM used_members WHERE member_id = ?1", [&was])
                     .unwrap();
                 let (marks, notes) = started(&dir);
@@ -2884,8 +3038,8 @@ mod tests {
                         .contains(&format!("{was:?} (named by row 1 of "))
                 );
                 c.execute(
-                    "INSERT INTO used_members VALUES (?1, ?2, ?3, NULL)",
-                    [S, &was, &kept],
+                    "INSERT INTO used_members VALUES (?1, ?2, ?3, NULL, ?4)",
+                    rusqlite::params![S, &was, &kept, last],
                 )
                 .unwrap();
                 assert_eq!(started(&dir), (vec![], vec![]), "{table} {column}");

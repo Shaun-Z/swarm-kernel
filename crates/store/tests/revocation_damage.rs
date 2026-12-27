@@ -231,7 +231,7 @@ mod tests {
         json!({
             "result": result,
             "revoked": rows("SELECT principal_id FROM principals WHERE revoked = 1 ORDER BY 1"),
-            "ended": rows("SELECT member FROM sessions WHERE ended_at IS NOT NULL ORDER BY 1"),
+            "ended": rows("SELECT member FROM past_sessions WHERE ended_at IS NOT NULL ORDER BY 1"),
             "credentials": rows("SELECT credential_id || ' ' || state || ' ' || COALESCE(end_cause, '')
                 || ' by ' || issued_by FROM credentials ORDER BY 1"),
         })

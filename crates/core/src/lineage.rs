@@ -943,13 +943,23 @@ pub trait LifecycleStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
-    /// Whether `swarm` has ever had `member`, as a policy member or a generated one. Every
-    /// write of a policy or a lineage row records it, and nothing deletes the record.
+    /// Whether `swarm` has ever had each of `members`, as a policy member or a generated one, in
+    /// their order. Every write of a policy or a lineage row records it, and nothing deletes the
+    /// record. All of them share one read of the records.
+    fn used_ids(
+        &self,
+        swarm: &SwarmId,
+        members: &[&MemberId],
+    ) -> Result<Vec<crate::traits::UsedId>, crate::traits::StoreError>;
+    /// [`Self::used_ids`] for one member.
     fn used_id(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
-    ) -> Result<crate::traits::UsedId, crate::traits::StoreError>;
+    ) -> Result<crate::traits::UsedId, crate::traits::StoreError> {
+        let mut used = self.used_ids(swarm, &[member])?;
+        used.pop().ok_or(crate::traits::StoreError::Unavailable)
+    }
     /// Whether a start would accept what waits in `swarm`: its unsettled rows, by the checks
     /// of the start itself. It marks nothing. A store without unreadable rows has none.
     fn open_rows(

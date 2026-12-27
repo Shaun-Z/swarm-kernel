@@ -9,6 +9,7 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::{ended, old_page};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -81,12 +82,30 @@ mod tests {
         (ids.collect(), found.map(|(.., detail)| detail).collect())
     }
 
-    fn damage(h: &H, set: &str) {
+    /// `row` is a value for the row of `zoe`, or whole statements.
+    fn damage(h: &H, row: &str) {
         let c = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
         c.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")
             .unwrap();
-        let sql = format!("UPDATE sessions SET {set} WHERE member = 'zoe'");
+        if row.ends_with(';') {
+            c.execute_batch(row).unwrap();
+            return;
+        }
+        let sql = format!("UPDATE sessions SET {row} WHERE member = 'zoe'");
         assert_eq!(c.execute(&sql, []).unwrap(), 1, "{sql}");
+    }
+
+    /// The session of `zoe` is over, and `past_sessions` says it with `set`.
+    fn over(set: &str) -> String {
+        format!(
+            "{} UPDATE past_sessions SET ended_at = NULL, end_reason = NULL, {set};",
+            ended("member = 'zoe'", 1, "exited")
+        )
+    }
+
+    /// The same, and the page of `sessions` from before is back.
+    fn both(set: &str) -> String {
+        format!("{} {}", over(set), old_page("member = 'zoe'"))
     }
 
     fn detail(by: &str) -> Vec<String> {
@@ -103,10 +122,13 @@ mod tests {
             ("member = '?'", "in another swarm"),
             ("epoch = 0", "in another swarm"),
             ("epoch = 9007199254740993", "in another swarm"),
-            ("state = 'x'", "in another swarm"),
-            ("state = 'ended'", "in another swarm"),
-            ("end_reason = 'x'", "in another swarm"),
-            ("end_reason = 'archived'", "in another swarm"),
+            (
+                &both("ended_at = 1, end_reason = 'exited'"),
+                "in another swarm",
+            ),
+            (&both("replaced_at = 1"), "in another swarm"),
+            (&both("end_reason = 'x'"), "in another swarm"),
+            (&both("end_reason = 'archived'"), "in another swarm"),
             ("suspended = -1", "in another swarm"),
             // Nobody knows whose session it is.
             ("swarm_id = 'x'", "another session"),
@@ -127,10 +149,10 @@ mod tests {
             "driver = 'x'",
             "binding = x'7b'",
             "binding = x''",
-            "ended_at = 1",
-            "ended_at = -1",
-            "replaced_at = 1",
-            "replaced_at = -1",
+            &over("ended_at = 1"),
+            &over("ended_at = -1"),
+            &over("replaced_at = 1"),
+            &over("replaced_at = -1"),
         ] {
             let mut h = harness();
             damage(&h, set);

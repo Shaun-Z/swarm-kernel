@@ -29,6 +29,7 @@ mod tests {
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::in_parts;
     use swarm_kernel_testkit::parts::Part;
+    use swarm_kernel_testkit::session_rows::COUNT_EPOCHS;
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -279,8 +280,9 @@ mod tests {
             .execute_batch(&format!(
                 "INSERT INTO policies ({}) SELECT {} FROM policies WHERE swarm_id = '{SWARM}';
                  DELETE FROM used_members WHERE swarm_id = '{SWARM2}';
-                 INSERT INTO used_members (swarm_id, member_id, asked_by)
-                 SELECT '{SWARM2}', member_id, asked_by FROM used_members",
+                 INSERT INTO used_members (swarm_id, member_id, asked_by, last_epoch)
+                 SELECT '{SWARM2}', member_id, asked_by, 0 FROM used_members;
+                 {COUNT_EPOCHS}",
                 columns.join(", "),
                 taken.join(", ")
             ))
@@ -531,10 +533,7 @@ mod tests {
 
     /// What still has power or can be handed out, as `table row`.
     const ALIVE: [(&str, &str); 6] = [
-        (
-            "sessions",
-            "ended_at IS NULL AND replaced_at IS NULL AND suspended = 0",
-        ),
+        ("sessions", "suspended = 0"),
         (
             "deliveries",
             "state IN ('admitted', 'queued', 'dispatching', 'uncertain')
@@ -1317,8 +1316,8 @@ mod tests {
                     taken.join(", ")
                 );
                 assert_eq!(db.execute(&sql, []), Ok(1));
-                let sql = "INSERT INTO used_members (swarm_id, member_id, asked_by)
-                    VALUES (?1, 'guest', ?2)";
+                let sql = "INSERT INTO used_members (swarm_id, member_id, asked_by, last_epoch)
+                    VALUES (?1, 'guest', ?2, 0)";
                 assert_eq!(
                     db.execute(
                         sql,
@@ -1491,8 +1490,8 @@ mod tests {
         put(&file, &cell, &was);
         let mut service = self::service(&dir).unwrap();
         assert_eq!(accept(&mut service), Ok((1, 0)));
-        let open_ones = "SELECT member FROM sessions WHERE swarm_id = ?1 AND ended_at IS NULL
-                         AND replaced_at IS NULL AND suspended = 0 ORDER BY member";
+        let open_ones =
+            "SELECT member FROM sessions WHERE swarm_id = ?1 AND suspended = 0 ORDER BY member";
         let db = open(&file);
         let mut q = db.prepare(open_ones).unwrap();
         let left: Vec<String> = q

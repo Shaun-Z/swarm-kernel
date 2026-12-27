@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_testkit::backend::FixtureStore as _;
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::session_rows::{EVERY_SESSION, reopened};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -246,7 +247,7 @@ mod tests {
 
         fn session(&self, member: &str) -> Value {
             let sql = format!(
-                "SELECT json_object('session_id', session_id, 'epoch', epoch) FROM sessions
+                "SELECT json_object('session_id', session_id, 'epoch', epoch) FROM {EVERY_SESSION}
                  WHERE member = '{member}' ORDER BY epoch DESC LIMIT 1"
             );
             let row = self.rows(&sql);
@@ -857,10 +858,7 @@ mod tests {
                     "generated members",
                     "SELECT count(*) FROM lineage WHERE state <> 'terminated'",
                 ),
-                (
-                    "sessions",
-                    "SELECT count(*) FROM sessions WHERE ended_at IS NULL",
-                ),
+                ("sessions", "SELECT count(*) FROM sessions"),
                 (
                     "intents",
                     "SELECT count(*) FROM intents WHERE state NOT IN ('done', 'failed')",
@@ -966,7 +964,7 @@ mod tests {
             }
             let left = "SELECT count(*) FROM lineage WHERE state <> 'terminated'";
             assert_eq!(w.number(left), 4);
-            let left = "SELECT count(*) FROM sessions WHERE ended_at IS NULL";
+            let left = "SELECT count(*) FROM sessions";
             assert_eq!(w.number(left), all.len() as u64);
             let window = field(&seen, "closes").contains("the open shadow window");
             assert_eq!(window, !again);
@@ -1050,19 +1048,17 @@ mod tests {
         let begun = w.done("operator", BEGIN, &p);
         assert!(w.commit(&begun, &[("lead", DRV)]).is_err());
         w.commit(&begun, &[]).unwrap();
-        assert_eq!(
-            w.number("SELECT count(*) FROM sessions WHERE ended_at IS NULL"),
-            0
-        );
+        assert_eq!(w.number("SELECT count(*) FROM sessions"), 0);
     }
 
     /// The tables that the text rests on.
-    const SHOWN: [&str; 10] = [
+    const SHOWN: [&str; 11] = [
         "policies",
         "swarm_authority",
         "paseo_swarms",
         "paseo_intents",
         "sessions",
+        "past_sessions",
         "lineage",
         "intents",
         "deliveries",
@@ -1113,6 +1109,28 @@ mod tests {
                         assert_eq!(db.execute(&back, []).unwrap(), 1);
                         tried += 1;
                     }
+                }
+            }
+            // A session that is open, and over as well.
+            for c in ["ended_at", "end_reason", "replaced_at"] {
+                for bad in ["'?'", "-1"] {
+                    let twice = format!(
+                        "INSERT INTO past_sessions (session_id, swarm_id, member, epoch, driver,
+                             binding, suspended, {c})
+                         SELECT session_id, swarm_id, member, epoch, driver, binding, suspended,
+                             {bad} FROM main.sessions ORDER BY rowid DESC LIMIT 1"
+                    );
+                    if db.execute(&twice, []).unwrap() == 0 {
+                        continue;
+                    }
+                    match w.shown(BEGIN, &p) {
+                        Ok(text) => assert_eq!(text, sound, "{c} = {bad} beside an open session"),
+                        Err(e) => assert!(!e.is_empty()),
+                    }
+                    let back = "DELETE FROM main.past_sessions
+                        WHERE rowid = (SELECT max(rowid) FROM main.past_sessions)";
+                    assert_eq!(db.execute(back, []).unwrap(), 1);
+                    tried += 1;
                 }
             }
             // Nothing is left of it.
@@ -1166,6 +1184,13 @@ mod tests {
             let off = "PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF";
             db.execute_batch(off).unwrap();
             db.execute(sql, []).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        }
+
+        fn batch(&self, sql: &str) {
+            let dir = self.h.service.store().temp_dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
+            db.execute_batch(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
 
         fn restarted(self) -> Self {
@@ -1536,15 +1561,15 @@ mod tests {
                 let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "gone",
                     "operation_id": w.op()});
                 w.done("operator", "member.terminate", &p);
-                for reopen in [
-                    "UPDATE sessions SET state = 'open', ended_at = NULL, end_reason = NULL WHERE member = 'gone'",
+                w.batch(&reopened("member = 'gone'"));
+                let reopen =
                     "UPDATE credentials SET state = 'live', state_at = NULL, end_cause = NULL
-                     WHERE member = 'gone'",
-                ] {
-                    assert_eq!(w.sql(reopen), 1);
-                }
-                let ended = "SELECT quote(end_reason) FROM sessions WHERE member = 'gone'";
-                let open = w.number("SELECT count(*) FROM sessions WHERE ended_at IS NULL");
+                     WHERE member = 'gone'";
+                assert_eq!(w.sql(reopen), 1);
+                let ended =
+                    &format!("SELECT quote(end_reason) FROM {EVERY_SESSION} WHERE member = 'gone'");
+                assert_eq!(w.rows(ended), ["NULL"], "{case}");
+                let open = w.number("SELECT count(*) FROM sessions");
                 let times = "SELECT CAST(rowid AS TEXT) || ' ' || committed_at FROM paseo_swarm_transitions";
                 let times = w.rows(times);
                 if let Some(sql) = damage {
@@ -1590,10 +1615,7 @@ mod tests {
                     ),
                 }
                 w.switched();
-                assert_eq!(
-                    w.number("SELECT count(*) FROM sessions WHERE ended_at IS NULL"),
-                    0
-                );
+                assert_eq!(w.number("SELECT count(*) FROM sessions"), 0);
                 let end = if restart {
                     "'terminated'"
                 } else {
@@ -1702,7 +1724,7 @@ mod tests {
         let (lineage, epoch) = numbers(&w);
         assert!(lineage > then.0 && epoch > then.1);
         let generated = w.number("SELECT count(*) FROM lineage WHERE state <> 'terminated'");
-        let sessions = w.number("SELECT count(*) FROM sessions WHERE ended_at IS NULL");
+        let sessions = w.number("SELECT count(*) FROM sessions");
         let begun = w.done("operator", BEGIN, &p);
         let sql = "SELECT detail FROM audit WHERE kind = 'swarm.mode.begin'";
         let event = w.rows(sql).remove(0);
@@ -1931,7 +1953,7 @@ mod tests {
                 }
             }
             for left in [
-                "SELECT count(*) FROM sessions WHERE ended_at IS NULL AND replaced_at IS NULL",
+                "SELECT count(*) FROM sessions",
                 "SELECT count(*) FROM proposals WHERE state = 'pending'",
                 "SELECT count(*) FROM swarm_authority WHERE authority = 'kernel'
                  AND swarm_id = (SELECT swarm_id FROM paseo_handbacks)",
@@ -2263,8 +2285,7 @@ mod tests {
         }
     }
 
-    const OPEN: &str = "SELECT member || ' ' || driver FROM sessions
-        WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+    const OPEN: &str = "SELECT member || ' ' || driver FROM sessions ORDER BY 1";
 
     impl World {
         /// A switch to `kernel` that gives these members a session. The drivers attach.
@@ -2303,7 +2324,7 @@ mod tests {
     fn only_what_the_commit_binds_is_open_afterwards() {
         for world in [World::never as Start, World::back] {
             let mut w = world();
-            let sessions = w.rows("SELECT session_id FROM sessions");
+            let sessions = w.rows(&format!("SELECT session_id FROM {EVERY_SESSION}"));
             let living = "SELECT member_id || ' ' || generation FROM lineage WHERE state <> 'terminated' ORDER BY 1";
             let lived = w.rows(living);
             w.comes(|_| (), &[("lead", DRV), ("bob", DRV_2)]);
@@ -2311,9 +2332,7 @@ mod tests {
                 w.rows(OPEN),
                 [format!("bob {DRV_2}"), format!("lead {DRV}")]
             );
-            let open = w.rows(
-                "SELECT session_id FROM sessions WHERE ended_at IS NULL AND replaced_at IS NULL",
-            );
+            let open = w.rows("SELECT session_id FROM sessions");
             assert!(open.iter().all(|s| !sessions.contains(s)));
             assert!(w.rows(living).iter().all(|m| !lived.contains(m)));
             assert_eq!(w.number("SELECT count(*) FROM intents WHERE state NOT IN ('done', 'failed', 'cancelled')"), 0);

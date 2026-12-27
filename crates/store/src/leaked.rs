@@ -27,8 +27,7 @@ use crate::credential::note_expired;
 use crate::damage::Of;
 use crate::ext_paseo::intents::{PLACED_COLUMNS, placed, with_parts};
 use crate::{
-    ALL_SESSIONS, AuditCtx, SqliteStore, lifecycle, parse_principal, points, push_audit,
-    readably_ended, stored_principal,
+    AuditCtx, SqliteStore, lifecycle, parse_principal, points, push_audit, stored_principal,
 };
 
 /// A principal that can issue a credential (SPEC §15.3): any other name is damage.
@@ -368,27 +367,25 @@ fn swarms(
 }
 
 fn sessions(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
-    let sql = format!(
-        "WITH {ALL_SESSIONS}
-         SELECT s.rowid, s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.ended_at,
-            s.end_reason, s.replaced_at IS NULL OR {}
-         FROM sessions AS s NOT INDEXED ORDER BY s.swarm_id, s.member, s.rowid",
-        crate::session_latest!("all_sessions")
-    );
-    each(tx, &sql, |r| {
-        let latest: Option<bool> = r.get(8).map_err(|e| sql_err(&e))?;
-        out.sessions.push(SessionRow {
-            key: key(r)?,
-            id: read(r, 1),
-            swarm: read(r, 2),
-            member: read(r, 3),
-            epoch: number(r, 4).and_then(|e| Epoch::new(e).ok()),
-            owner: (r.get::<_, String>(5).ok()).and_then(|o| SessionOwner::parse(&o)),
-            // An epoch that cannot be compared may be the latest one.
-            current: latest != Some(false) && !readably_ended(r, 6),
-        });
-        Ok(())
-    })
+    for (table, current) in [("sessions", true), ("past_sessions", false)] {
+        let sql = format!(
+            "SELECT s.rowid, s.session_id, s.swarm_id, s.member, s.epoch, s.driver
+             FROM {table} AS s NOT INDEXED ORDER BY s.swarm_id, s.member, s.rowid"
+        );
+        each(tx, &sql, |r| {
+            out.sessions.push(SessionRow {
+                key: key(r)?,
+                id: read(r, 1),
+                swarm: read(r, 2),
+                member: read(r, 3),
+                epoch: number(r, 4).and_then(|e| Epoch::new(e).ok()),
+                owner: (r.get::<_, String>(5).ok()).and_then(|o| SessionOwner::parse(&o)),
+                current,
+            });
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// The deliveries that are not settled or are `handed_off`, each with the content of its
@@ -594,7 +591,7 @@ fn members(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
     )?;
     each(
         tx,
-        "SELECT swarm_id, member_id, asked_by, restored FROM used_members NOT INDEXED",
+        "SELECT swarm_id, member_id, asked_by, restored FROM used_members",
         |r| {
             let (Some(swarm), Some(member)) = (read(r, 0), read(r, 1)) else {
                 out.used_unreadable = true;
@@ -620,7 +617,8 @@ fn suspension(tx: &Connection) -> Result<u64, StoreError> {
         .query_row(
             "SELECT max(value) FROM (
                 SELECT value FROM counters NOT INDEXED WHERE name = 'suspension'
-                UNION ALL SELECT suspended FROM sessions NOT INDEXED)
+                UNION ALL SELECT suspended FROM sessions
+                UNION ALL SELECT suspended FROM past_sessions NOT INDEXED)
              WHERE typeof(value) = 'integer' AND value BETWEEN 0 AND ?1",
             [int(MAX_NUMBER.saturating_sub(1))?],
             |r| r.get(0),
@@ -652,7 +650,7 @@ fn apply(
                     None => *number.insert(int(suspension(tx)?)?),
                 };
                 tx.execute(
-                    "UPDATE sessions NOT INDEXED SET suspended = ?2 WHERE rowid = ?1",
+                    "UPDATE sessions SET suspended = ?2 WHERE rowid = ?1",
                     params![row, n],
                 )
             }
@@ -821,15 +819,18 @@ impl SqliteStore {
         let mut out = self.read(Of::Nobody("credential"), |c| {
             let stored = stored_ids(c)?;
             let mut stmt = c
-                .prepare(
+                .prepare(concat!(
                     "SELECT c.credential_id, c.swarm_id, c.member, c.session_id, c.epoch,
                         c.ceiling, c.issued_by, c.issued_at, c.expires_at, c.state, c.state_at,
                         c.end_cause,
                         typeof(c.token_hash) = 'blob' AND length(c.token_hash) = 32,
                         EXISTS (SELECT 1 FROM sessions AS s
                             WHERE s.session_id = c.session_id AND s.member <> c.member)
-                     FROM credentials AS c NOT INDEXED",
-                )
+                        OR EXISTS (SELECT 1 FROM ",
+                    crate::live::past_rows!("c.session_id"),
+                    " AND s.member <> c.member)
+                     FROM credentials AS c NOT INDEXED"
+                ))
                 .map_err(|e| sql_err(&e))?;
             let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
             let mut out = Vec::new();
