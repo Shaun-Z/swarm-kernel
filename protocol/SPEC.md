@@ -982,6 +982,7 @@ A process of the same OS user can read the file (R1), and so can an agent with a
 
 - `status` is a fixed sentence about the kernel. What a member wrote stands only in `from_member`, and no error has any of it. Control, format and other invisible characters are written as `\uXXXX`.
 - A message ID is written `<origin_node>:<origin_seq>`. The Swarm is always that of the credential.
+- `outcome` in the result of `swarm_read` is a fixed sentence too. It says to the sender and to the recipient what became of the message, also when it ended (§15.16).
 - **Size.** No result is longer than `--result-bytes` (8,192 to 1,048,576; default 16,384). Every message of a page that the kernel returned is in the result of `swarm_inbox`. One whose body does not fit has `body: null`, and `swarm_read` returns the body in parts. When the kernel refuses a cursor, the list starts again from the first message, and the result says so when it lists a message. An empty list says that nothing waits only when the call had neither a thread nor a cursor that the kernel accepted; otherwise it says what it looked at.
 - **Limits.** The limits of the kernel for `summary`, `thread_title` and `body` (§3) count bytes of UTF-8. An error for a longer one names the input, its limit and its length.
 - **`swarm_ack`** passes on only messages whose body the process has given out completely, unless `unread_ok` is `true`. `swarm_inbox` and `swarm_read` never acknowledge.

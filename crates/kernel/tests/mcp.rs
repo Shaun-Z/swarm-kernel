@@ -69,6 +69,9 @@ mod tests {
             "queued",
             "to read a message is not to acknowledge it"
         );
+        let read = json!({"message_id": id});
+        let waits = bob.tool("swarm_read", read.clone());
+        assert_eq!(waits.v["outcome"], texts::IN_WAITS);
         assert_eq!(
             bob.tool("swarm_inbox", json!({})).items()[0]["seen_before"],
             true
@@ -82,6 +85,8 @@ mod tests {
         let ack = bob.tool("swarm_ack", json!({"message_ids": [id]}));
         assert_eq!(ack.v["results"][0]["result"], "acknowledged", "{ack:?}");
         assert_eq!(state(w, &id), "consumed");
+        let over = bob.tool("swarm_read", read);
+        assert_eq!(over.v["outcome"], texts::IN_READ);
         let empty = bob.tool("swarm_inbox", json!({}));
         assert_eq!(empty.status(), texts::INBOX_EMPTY);
         assert_eq!(empty.v["messages"], 0);
@@ -154,7 +159,30 @@ mod tests {
                 bob.tool("swarm_inbox", json!({})).items()[0]["seen_before"],
                 true
             );
+            let read = bob.tool("swarm_read", json!({"message_id": id}));
+            assert_eq!(read.v["outcome"], texts::IN_UNKNOWN, "{read:?}");
         }
+    }
+
+    /// What ended stays readable for its recipient, who then sees that it ended (SPEC §15.16).
+    #[test]
+    fn a_message_that_ended_says_so_to_whoever_reads_it() {
+        let mut w = Pair::new();
+        let (mut alice, mut bob) = (w.agent("alice"), w.agent("bob"));
+        let id = alice.send("bob", "text").id().to_owned();
+        assert_eq!(bob.tool("swarm_inbox", json!({})).items().len(), 1);
+        let p = json!({"swarm_id": w.swarm, "action": "cancel", "operation_id": "cancel",
+            "delivery_id": w.message(&id)["delivery"]["delivery_id"]});
+        let r = w.op.call("delivery.resolve", p).unwrap();
+        assert_eq!(
+            Value::Object(r),
+            json!({"state": "expired", "exposed": true})
+        );
+        let read = bob.tool("swarm_read", json!({"message_id": id}));
+        assert_eq!(read.v["from_member"]["body"], "text", "{read:?}");
+        assert_eq!(read.v["outcome"], texts::IN_ENDED);
+        let own = alice.tool("swarm_read", json!({"message_id": id}));
+        assert_eq!(own.v["outcome"], texts::OUT_ENDED);
     }
 
     // ---------------------------------------------------------- the credential

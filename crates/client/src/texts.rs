@@ -121,6 +121,10 @@ Do not repeat it. Tell your user, or whoever started you.";
     pub OUT_READ = "acknowledged by the recipient";
     pub OUT_UNREAD = "ended unread";
     pub OUT_ENDED = "ended; the recipient may have read it before";
+    pub IN_WAITS = "not acknowledged";
+    pub IN_READ = "acknowledged";
+    pub IN_ENDED = "ended without an acknowledgement; the sender may have sent it again";
+    pub IN_UNKNOWN = "in a state that this program does not know";
 }
 
 list! {

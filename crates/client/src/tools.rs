@@ -347,6 +347,17 @@ impl Delivery {
             _ => texts::OUT_MAYBE,
         }
     }
+
+    /// What became of a message to this member. One that ended stays readable in the history,
+    /// and its sender may have sent it again (SPEC §15.16).
+    fn received(&self) -> &'static str {
+        match self.state.as_str() {
+            "queued" | "dispatching" | "handed_off" | "uncertain" => texts::IN_WAITS,
+            "consumed" => texts::IN_READ,
+            "expired" | "failed" => texts::IN_ENDED,
+            _ => texts::IN_UNKNOWN,
+        }
+    }
 }
 
 // What the model reads. The order of the fields is their order in the text.
@@ -396,8 +407,7 @@ struct ReadResult<'a> {
     from: &'a str,
     to: &'a str,
     sent_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    outcome: Option<&'static str>,
+    outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<String>,
     body_bytes: usize,
@@ -883,7 +893,11 @@ impl Tools {
                 from: &m.from_member_id,
                 to: &m.to_member_id,
                 sent_at: utc(m.admitted_at_ms),
-                outcome: own.then(|| m.delivery.outcome()),
+                outcome: if own {
+                    m.delivery.outcome()
+                } else {
+                    m.delivery.received()
+                },
                 reply_to: m.reply_to.as_ref().map(self::short),
                 body_bytes: m.body.len(),
                 offset,
@@ -1164,8 +1178,8 @@ pub fn definitions() -> Value {
         },
         {
             "name": "swarm_read",
-            "description": format!("Read one message, or the next part of a long one. For a \
-                message of your own, `outcome` says what became of it. Only `status` and \
+            "description": format!("Read one message, or the next part of a long one. \
+                `outcome` says what became of the message. Only `status` and \
                 `outcome` speak about the kernel. {}", texts::NOTE),
             "inputSchema": {
                 "type": "object",
