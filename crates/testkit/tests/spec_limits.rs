@@ -443,7 +443,7 @@ mod tests {
         let pool = spawn_row("allowed_pools").1;
         for (name, other) in [("a", json!("q")), ("b", Value::Null)] {
             let r = spawn(&mut w, ALICE, name, &json!({"pool": other}));
-            assert_eq!(why(&r), [pool.clone()], "{other}");
+            assert_eq!(why(&r), [pool.as_str()], "{other}");
         }
 
         let rate = json!({"window_minutes": 3, "max_spawns": 2});
@@ -454,10 +454,10 @@ mod tests {
         assert_eq!(why(&spawn(&mut w, ALICE, "b", &json!({}))), ["admitted"]);
         // The first leaves the window when it is exactly three minutes old.
         w.after(3 * MINUTE - 2);
-        assert_eq!(why(&spawn(&mut w, ALICE, "c", &json!({}))), [over.clone()]);
+        assert_eq!(why(&spawn(&mut w, ALICE, "c", &json!({}))), [over.as_str()]);
         w.after(1);
         assert_eq!(why(&spawn(&mut w, ALICE, "c", &json!({}))), ["admitted"]);
-        assert_eq!(why(&spawn(&mut w, ALICE, "d", &json!({}))), [over]);
+        assert_eq!(why(&spawn(&mut w, ALICE, "d", &json!({}))), [over.as_str()]);
 
         // A proposal instead of the refusal, and what holds without a policy for spawns.
         let mut p = limits("auto_approve", json!(false));

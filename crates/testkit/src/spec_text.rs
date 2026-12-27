@@ -6,9 +6,8 @@ pub const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 /// number is fixed, so that no other heading and no other format makes a test of nothing.
 #[track_caller]
 pub fn table(header: &str, rows: usize) -> Vec<Vec<&'static str>> {
-    let mut parts = SPEC.split(header);
-    let below = parts.nth(1).expect("the table is there");
-    assert!(parts.next().is_none(), "one table: {header}");
+    let below = SPEC.split_once(header).map_or("", |(_, below)| below);
+    assert!(!below.contains(header), "one table: {header}");
     let all: Vec<Vec<_>> = below
         .lines()
         .skip(2)
