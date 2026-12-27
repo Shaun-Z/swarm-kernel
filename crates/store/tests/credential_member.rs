@@ -199,17 +199,25 @@ mod tests {
         }
     }
 
-    /// Without the session to compare with, the name is one that the Swarm has used.
+    /// Without a session of the Swarm to compare with, the name is one that the Swarm has used.
     #[test]
     fn beside_a_lost_session_the_name_is_one_of_the_swarm() {
+        let ways = [("sign-in", signs_in as Way), ("leaked token", leaks)];
+        let lost = [
+            "DELETE FROM sessions",
+            // One of another Swarm, whose member has the same name, says nothing here.
+            "UPDATE sessions SET swarm_id = 'swarm_1123456789ABCDEFGHJKMNPQRS',
+                member = (SELECT member FROM credentials LIMIT 1)",
+        ];
         for (member, shown) in [("lead", "lead"), (TOKEN, "unreadable")] {
-            for (way, act) in [("sign-in", signs_in as Way), ("leaked token", leaks)] {
+            for ((way, act), sql) in ways.iter().flat_map(|w| lost.map(|sql| (w, sql))) {
                 let mut h = harness();
-                let sql = "UPDATE credentials SET member = ?1";
-                assert_eq!(raw(&h).execute(sql, [member]).unwrap(), 2);
-                assert_eq!(raw(&h).execute("DELETE FROM sessions", []).unwrap(), 1);
+                let paste = "UPDATE credentials SET member = ?1";
+                assert_eq!(raw(&h).execute(paste, [member]).unwrap(), 2);
+                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
                 act(&mut h);
-                assert_eq!(named(&h), both(&["credential.expired"], shown), "{way}");
+                let shown = both(&["credential.expired"], shown);
+                assert_eq!(named(&h), shown, "{way}: {sql}");
             }
         }
     }

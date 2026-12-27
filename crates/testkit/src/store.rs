@@ -3398,16 +3398,17 @@ fn principal_live(t: &Tables, who: &PrincipalRef) -> Option<bool> {
     Some(!p.revoked && operator)
 }
 
-/// As `SqliteStore`: whether what the credential rests on holds now.
 /// As [`CredentialStore::named_member`] says.
 fn named_member(t: &Tables, c: &Credential) -> Option<MemberId> {
-    let named = match t.sessions.get(&c.session) {
+    let session = t.sessions.get(&c.session).filter(|s| s.swarm == c.swarm);
+    let named = match session {
         Some(s) => s.member == c.member,
         None => t.used.contains_key(&(c.swarm, c.member.clone())),
     };
     named.then(|| c.member.clone())
 }
 
+/// As `SqliteStore`: whether what the credential rests on holds now.
 fn credential_stands(t: &Tables, c: &Credential) -> bool {
     session_current_t(t, &c.swarm, &c.session, c.epoch)
         && t.sessions

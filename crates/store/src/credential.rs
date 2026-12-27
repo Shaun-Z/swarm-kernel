@@ -592,7 +592,8 @@ fn session_over(
 /// Whether the member of the credential `c` is a name that the audit may show
 /// ([`CredentialStore::named_member`]).
 const MEMBER_NAMED: &str = "COALESCE(
-    (SELECT s.member = c.member FROM sessions AS s WHERE s.session_id = c.session_id),
+    (SELECT s.member = c.member FROM sessions AS s
+        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id),
     EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
         WHERE u.swarm_id = c.swarm_id AND u.member_id = c.member))";
 
