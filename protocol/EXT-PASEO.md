@@ -113,7 +113,7 @@ Where the echo changes a shape, the core file refers to `ext-paseo.json` for the
 - `swarm downgrade prepare` refuses a created Swarm before it writes a request file.
 - `swarm downgrade` refuses it right after reading the request file: before the replay lookup, before it asks for the passphrase, and before any write.
 - `swarm receipt consume` and `swarm receipt show` need no rule of their own: a created Swarm never gets a hand-back record, so they answer as for an unknown receipt.
-- `swarm show` and `swarm adopt` stay available for created Swarms; adopting one never enables a switch. Offline adoption (§12.6) of a created Swarm moves its ownership to the adopter and nothing else; it never enables a native switch. A created Swarm has no native host to return to. When its sessions are lost, recovery goes through core plans: a gated `policy.commit` with `create` or `reset` entries, or `session.open`.
+- `swarm show` and `swarm adopt` stay available for created Swarms; adopting one never enables a switch. A created Swarm has no native host to return to. When its sessions are lost, recovery goes as `SPEC.md` §12.6 says.
 
 ### 12.5 Offline downgrade
 
@@ -461,7 +461,26 @@ What stands here holds beside the rule of the core with the same number.
 - When an operator registers a Swarm (`paseo.swarm.register`), the Swarm is added to the scopes of the operator and of every non-revoked driver and observer created under it, in the same transaction. So an operator also gets a Swarm by registering it as new. No Swarm is registered for an operator after its revocation or rotation committed.
 - Until another operator adopts an orphaned Swarm, nothing can switch it, close an open transition or downgrade it.
 - **After a leaked token of a driver** ("Then, in this order"): an operator sets the placement with `paseo.placement.change`. Instead of ending a member whose session nobody can replace, you can hand the Swarm back and switch again (§14.9): name only agents that you know in the bindings.
-- **A leaked token of a driver, Swarm with authority `native`:** what the holder did before the hand-back is in the hand-back record (§14.10) and with the native host.
+- **(b) A driver's token, Swarm with authority `native`.** The same as (a), with the differences below. Where the Swarm was switched before and is `native` again (`mode_revision` above 0), nothing is open, because the kernel refuses everything that a driver would do there (§14.2). What the holder did before the hand-back is in the hand-back record (§14.10) and with the native host.
+  - A sound ledger has no open session in a `native` Swarm. Where one is found, somebody changed the ledger, or a session row was repaired after the Swarm had left `kernel` authority. `principal rotate --leaked` suspends it too, names these Swarms (`native_suspended`, `SPEC.md` §12.3) and says that none of these sessions is to be accepted before somebody has looked at the ledger. An accepted one could do nothing: a `native` Swarm takes no request of a session, and the next switch to `kernel` ends every open session.
+  - `ends_with_parent` names only members of `kernel` Swarms.
+  - An open switch goes on.
+- **`rebind`, `publish` and `workspace` after a leaked token.** A `rebind` ends by the same rules as a `reset`, and has to be issued again, if you still want it. The `cleanup` for it closes no agent that a current session has, so the agent of a `rebind` goes on. It does not replace the agent, so it is no way to replace a suspended session. A placement that the driver reported is one from a `workspace` intent (§14.7). `intent.list` shows a `publish` or `workspace` as `done` that the holder reported and never did. After a false `workspace` the Swarm has the `placement` that the holder named, and later work goes there.
+- **Which members count, on a `native` Swarm and after a switch.** Beside the table in `SPEC.md` §12.2:
+
+  | How the ID came into the Swarm | Its list |
+  |---|---|
+  | A `policy.commit` on a `native` Swarm that names a new ID and gives it a parent | The list of the parent |
+  | A used ID that a switch imports | It keeps the list that it has |
+  | A used ID that a `policy.commit` on a `native` Swarm puts below a parent | Its own list, and that of the parent now. When the parent gets a longer list by the same policy, that one counts |
+
+  A switch to `kernel` clears no ID, because it cannot say whether the agent is a new one. So a member that the driver once asked for and that got a new agent while the Swarm was `native` is suspended when the token of that driver leaks, and a human who knows it accepts it.
+
+  A member that got such a `create` stays free when a later `native` policy gives it a parent. A member of the policy that no driver ever asked for has nothing to be freed from, and the ledger does not note its `create`: when a `native` policy puts it below a member that counts, it counts too.
+
+  **One case the lists do not show:** the native host started a member below one that the driver asked for, and no policy ever named it with that parent, for example because the host made it a member of its own first. The kernel then has it as one that nobody asked for.
+
+- **A changed policy** of a `native` Swarm that was never switched (operator without a passphrase; anywhere else it takes the passphrase): `policy.get` shows the revision and the content, and not who committed it.
 - **A leaked token of an operator:** the holder can also have committed a switch that the human had begun (`paseo.swarm.mode.get`: `last_transition`) or aborted it (then no switch is open, and nothing else shows it).
 - A switch can import a member without a session above one that has one (§14.9).
 

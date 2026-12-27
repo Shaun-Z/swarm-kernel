@@ -113,7 +113,7 @@ pub enum Command {
     Show {
         swarm: String,
     },
-    /// `swarm receipt show` (SPEC §12.3).
+    /// `swarm receipt show` (EXT-PASEO §12.5).
     ReceiptShow {
         receipt_id: String,
     },

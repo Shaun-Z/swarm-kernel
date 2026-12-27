@@ -625,7 +625,7 @@ impl<S: Store> Service<S> {
         })
     }
 
-    /// `swarm receipt show --receipt-id <id>` (SPEC §12.3): the whole record of any
+    /// `swarm receipt show --receipt-id <id>` (EXT-PASEO §12.5): the whole record of any
     /// downgrade, online or offline, with its digest and consumption state. The
     /// digest is recomputed from the rows; a mismatch is `corrupt_store`. Writes
     /// nothing.

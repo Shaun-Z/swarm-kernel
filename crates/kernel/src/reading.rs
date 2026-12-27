@@ -1,4 +1,4 @@
-//! `swarm show` and `swarm receipt show` (SPEC §12.3, "Reading without a kernel"): two
+//! `swarm show` and `swarm receipt show` (SPEC §12.3 and EXT-PASEO §12.5, "Reading without a kernel"): two
 //! commands that a program runs while the kernel cannot run. They read the ledger on a
 //! read-only connection in one read transaction, and every refusal starts with a stable
 //! code.
