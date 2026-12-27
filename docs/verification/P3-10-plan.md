@@ -285,7 +285,7 @@ before 10c.
   The schema `maxItems` (1,791 / 2,815 / 4,096) equal the constants and a test
   fails on drift; `MAX_NATIVE_MANIFEST` has no schema field.
 - The measured worst case, every field at its longest (lineage 8,717, intent
-  944, delivery 461 canonical bytes), is 20,157,763 bytes (about 19.2 MiB); a
+  944, delivery 476 canonical bytes), is 20,219,203 bytes (about 19.3 MiB); a
   proto test pins it.
 - The record builder and the `to: native` begin refuse an over-bound state with
   `invalid_params`, giving the counts and writing nothing (`over_cap`); at the
