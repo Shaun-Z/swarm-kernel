@@ -1,5 +1,6 @@
 //! The five tools of an agent: `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack` and
-//! `swarm_info`. What a tool returns is JSON text for a model. Only the field `status` and the
+//! `swarm_info`. A command of the same name (SPEC §12.8) does the same with the same code; only
+//! some sentences differ ([`Caller`]). What a tool returns is JSON text for a model. Only the field `status` and the
 //! fields beside it speak about the kernel; everything that a member wrote stands in
 //! `from_member`.
 
@@ -17,8 +18,9 @@ use swarm_kernel_proto::wire::{MessageIdWire, Tag};
 
 use crate::agent::{Agent, Done, Failed, Options, Why};
 use crate::connection::{Object, Refusal};
+use crate::end::End;
 use crate::memory::{Bodies, Content, Fate, Sends, content};
-use crate::texts;
+use crate::texts::{self, Caller, Words};
 use crate::time::utc;
 use crate::{escape, key};
 
@@ -35,6 +37,7 @@ const ONE_MORE: usize = 4_096;
 /// Text grows by the escape to at most three times its size, but U+007F to six times. A page
 /// where that is too much goes out with fewer bodies.
 const GROWTH: usize = 3;
+const SEND: &str = "swarm_send";
 const DEFAULT_THREAD: &str = "general";
 
 /// What a tool returns.
@@ -44,6 +47,8 @@ pub struct Answer {
     pub text: String,
     /// The tool did not do what it was asked for.
     pub is_error: bool,
+    /// The same for a script, in more groups.
+    pub end: End,
 }
 
 impl Answer {
@@ -51,13 +56,20 @@ impl Answer {
         Self {
             text: render(result),
             is_error: false,
+            end: End::Done,
         }
     }
 
-    fn error(status: &str) -> Self {
+    /// A call that did not end well, with one sentence about it.
+    pub fn error((status, end): (&str, End)) -> Self {
+        Self::failed(&json!({ "status": status }), end)
+    }
+
+    fn failed(result: &impl Serialize, end: End) -> Self {
         Self {
-            text: render(&json!({ "status": status })),
+            text: render(result),
             is_error: true,
+            end,
         }
     }
 }
@@ -77,60 +89,76 @@ enum Invalid {
         bytes: usize,
         max: usize,
     },
-    /// The tool has no such input.
-    Extra,
+    /// The tool has no input of this name.
+    Extra(String),
 }
 
 impl Invalid {
-    fn text(&self) -> String {
+    fn text(&self, caller: Caller, tool: &str) -> String {
+        let words = caller.words();
         match self {
             Self::Input(name) => format!(
-                "The input `{name}` is missing or not valid. See the input schema of this tool."
+                "The input `{}` is missing or not valid. {}",
+                caller.input(tool, name),
+                words.see
             ),
             Self::Long { name, bytes, max } => format!(
-                "The input `{name}` is too long: it has {bytes} bytes of UTF-8, and at most {max} \
-                 are allowed."
+                "The input `{}` is too long: it has {bytes} bytes of UTF-8, and at most {max} \
+                 are allowed.",
+                caller.input(tool, name)
             ),
-            Self::Extra => {
-                "This tool does not have one of these inputs. See its input schema.".to_owned()
+            // The caller of a command wrote the name itself, a moment ago.
+            Self::Extra(name) if caller == Caller::Command && is_name(name) => {
+                format!("There is no input `{name}`. {}", words.extra)
             }
+            Self::Extra(_) => words.extra.to_owned(),
         }
     }
 }
 
-impl From<Invalid> for Answer {
-    fn from(invalid: Invalid) -> Self {
-        Self::error(&format!("{} Nothing was sent.", invalid.text()))
-    }
+/// Whether this looks like the name of an input, so that an error may repeat it.
+fn is_name(text: &str) -> bool {
+    text.len() <= 32 && text.chars().all(|c| c.is_ascii_lowercase() || c == '_')
 }
 
-/// Why `swarm_send` did not come to `message.send`.
-enum Before {
+/// Why a call has no result.
+enum Stop {
     Invalid(Invalid),
+    /// It has no result and certainly did nothing.
     Why(Why),
     /// The kernel gave an answer that does not fit.
     NotOurs,
+    /// Everything else is said already.
+    Said(Answer),
 }
 
-impl From<Invalid> for Before {
+impl Stop {
+    fn say((status, end): (&str, End)) -> Self {
+        Self::Said(Answer::error((status, end)))
+    }
+
+    fn answer(self, caller: Caller, tool: &str) -> Answer {
+        match self {
+            Self::Invalid(invalid) => {
+                let (text, nothing) = (invalid.text(caller, tool), caller.words().nothing);
+                Answer::error((&format!("{text} {nothing}"), End::Input))
+            }
+            Self::Why(why) => refuse(&why),
+            Self::NotOurs => Answer::error((texts::NOT_OURS, End::Refused)),
+            Self::Said(answer) => answer,
+        }
+    }
+}
+
+impl From<Invalid> for Stop {
     fn from(invalid: Invalid) -> Self {
         Self::Invalid(invalid)
     }
 }
 
-impl From<Why> for Before {
+impl From<Why> for Stop {
     fn from(why: Why) -> Self {
         Self::Why(why)
-    }
-}
-
-impl From<Before> for Answer {
-    fn from(before: Before) -> Self {
-        match before {
-            Before::Invalid(invalid) => invalid.into(),
-            Before::Why(why) => refuse(&why),
-            Before::NotOurs => Self::error(texts::NOT_OURS),
-        }
     }
 }
 
@@ -147,7 +175,7 @@ struct Draft {
 }
 
 impl Draft {
-    fn new(mut args: Args) -> Result<Self, Invalid> {
+    fn new(mut args: Args, caller: Caller) -> Result<Self, Invalid> {
         let draft = Self {
             to: args.required("to")?,
             summary: args
@@ -160,7 +188,8 @@ impl Draft {
             title: args.text("thread_title", ThreadTitle::MAX_BYTES)?,
             tag: args.optional("tag")?,
             reply_to: args.optional("reply_to")?,
-            again: args.optional("again")?.unwrap_or_default(),
+            // A command does not know what was sent before, so it has no such input.
+            again: caller == Caller::Command || args.optional("again")?.unwrap_or_default(),
         };
         args.end().map(|()| draft)
     }
@@ -219,10 +248,9 @@ impl Args {
 
     /// Nothing may be left: an input that is silently ignored would mislead the model.
     fn end(self) -> Result<(), Invalid> {
-        if self.0.values().all(Value::is_null) {
-            Ok(())
-        } else {
-            Err(Invalid::Extra)
+        match self.0.into_iter().find(|(_, value)| !value.is_null()) {
+            None => Ok(()),
+            Some((name, _)) => Err(Invalid::Extra(name)),
         }
     }
 }
@@ -394,14 +422,9 @@ struct Sent<'a> {
 #[derive(Serialize)]
 struct Unknown<'a> {
     status: &'a str,
-    retry_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct AckUnknown<'a> {
-    status: &'a str,
+    retry_key: Option<&'a str>,
+    this_call: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
 }
@@ -415,6 +438,7 @@ struct Acknowledged<'a> {
 /// The tools of one agent, with what they remember.
 #[derive(Debug)]
 pub struct Tools {
+    caller: Caller,
     agent: Agent,
     result_bytes: usize,
     sends: Sends,
@@ -422,14 +446,30 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// `result_bytes` is brought into the range that the constants give.
+    /// The tools of an MCP server. `result_bytes` is brought into the range that the constants
+    /// give.
     pub fn new(options: Options, result_bytes: usize) -> Self {
+        Self::of(Caller::Tool, options, result_bytes)
+    }
+
+    /// The same for one command, which knows nothing of earlier calls: it does not hold back a
+    /// message that was sent before, and it acknowledges what it did not see read.
+    pub fn for_command(options: Options, result_bytes: usize) -> Self {
+        Self::of(Caller::Command, options, result_bytes)
+    }
+
+    fn of(caller: Caller, options: Options, result_bytes: usize) -> Self {
         Self {
+            caller,
             agent: Agent::new(options),
             result_bytes: result_bytes.clamp(MIN_RESULT_BYTES, MAX_RESULT_BYTES),
             sends: Sends::default(),
             bodies: Bodies::default(),
         }
+    }
+
+    fn words(&self) -> &'static Words {
+        self.caller.words()
     }
 
     pub fn agent(&mut self) -> &mut Agent {
@@ -440,23 +480,24 @@ impl Tools {
     pub fn call(&mut self, name: &str, input: Object) -> Option<Answer> {
         let args = Args(input);
         let done = match name {
-            "swarm_send" => self.send(args),
+            SEND => self.send(args),
             "swarm_inbox" => self.inbox(args),
             "swarm_read" => self.read(args),
             "swarm_ack" => self.ack(args),
             "swarm_info" => self.info(args),
             _ => return None,
         };
-        Some(done.unwrap_or_else(|error| error))
+        let caller = self.caller;
+        Some(done.unwrap_or_else(|stop| stop.answer(caller, name)))
     }
 
     /// The own Swarm. It is known from the first connection on.
-    fn swarm(&mut self, deadline: Instant) -> Result<Str<SwarmId>, Before> {
+    fn swarm(&mut self, deadline: Instant) -> Result<Str<SwarmId>, Stop> {
         if self.agent.identity().is_none() {
             self.ask(Method::SessionInfo, &json!({}), deadline)?;
         }
         let known = self.agent.identity().map(|i| i.swarm_id);
-        known.ok_or(Before::NotOurs)
+        known.ok_or(Stop::NotOurs)
     }
 
     /// A call of which nothing has to be known when it fails.
@@ -464,31 +505,39 @@ impl Tools {
         self.agent.call(method, params, deadline).map_err(|e| e.why)
     }
 
-    fn message(&mut self, id: &MessageIdWire, deadline: Instant) -> Result<Message, Before> {
+    fn message(&mut self, id: &MessageIdWire, deadline: Instant) -> Result<Message, Stop> {
         let mut done = self.ask(Method::MessageGet, &json!({ "message_id": id }), deadline)?;
         let found = done.result.remove("message").unwrap_or_default();
-        serde_json::from_value(found).map_err(|_| Before::NotOurs)
+        serde_json::from_value(found).map_err(|_| Stop::NotOurs)
     }
 
     // ------------------------------------------------------------------ send
 
-    fn send(&mut self, mut args: Args) -> Result<Answer, Answer> {
+    fn send(&mut self, mut args: Args) -> Result<Answer, Stop> {
         let retry_key: Option<String> = args.optional("retry_key")?;
         if retry_key.as_deref().is_some_and(|k| !key::is_ours(k)) {
-            return Err(Answer::error(texts::KEY_FOREIGN));
+            return Err(Stop::say((self.words().key_foreign, End::Input)));
         }
         let deadline = self.agent.deadline();
         // With a key from before, an earlier call may have stored the message already. Then no
         // failure says that nothing was sent, and every one gives the key back.
-        let unclear = |before: Before| match &retry_key {
-            None => before.into(),
-            Some(key) => match before {
-                Before::Invalid(i) => unknown(key, Some(&i.text())),
-                Before::Why(why) => unknown(key, texts::beside_unknown(&why)),
-                Before::NotOurs => unknown(key, Some(texts::NOT_OURS)),
-            },
+        let caller = self.caller;
+        let unclear = |stop: Stop| {
+            let Some(key) = &retry_key else { return stop };
+            let (this_call, reason) = match &stop {
+                Stop::Said(_) => return stop,
+                // A command speaks only of itself here. Its user has the key.
+                Stop::Invalid(_) if caller == Caller::Command => return stop,
+                Stop::Invalid(i) => (texts::CALL_INVALID, Some(i.text(caller, SEND))),
+                Stop::Why(why) => (
+                    texts::this_call(why, false),
+                    texts::beside_unknown(why).map(str::to_owned),
+                ),
+                Stop::NotOurs => (texts::CALL_NOT_OURS, Some(texts::NOT_OURS.to_owned())),
+            };
+            Stop::Said(unknown(caller, Some(key), this_call, reason.as_deref()))
         };
-        let draft = Draft::new(args).map_err(|i| unclear(i.into()))?;
+        let draft = Draft::new(args, caller).map_err(|i| unclear(i.into()))?;
 
         // The model repeats a call whose end it does not know. Under the same key and with the
         // same params the kernel stores it once. This comes first, because it asks the kernel
@@ -520,7 +569,7 @@ impl Tools {
         let known = params.get("idempotency_key").and_then(Value::as_str);
         let known = known.map(str::to_owned).or(retry_key);
         let Some(mut key) = known.or_else(key::new) else {
-            return Err(Answer::error(texts::NO_RANDOM));
+            return Err(Stop::say((texts::NO_RANDOM, End::Failed)));
         };
         if let Some(params) = params.as_object_mut() {
             params.insert("idempotency_key".into(), json!(key));
@@ -535,7 +584,7 @@ impl Tools {
                 return Ok(answer);
             }
             let Some(new) = key::new() else {
-                return Err(Answer::error(texts::NO_RANDOM));
+                return Err(Stop::say((texts::NO_RANDOM, End::Failed)));
             };
             key = new;
             before = false;
@@ -554,7 +603,7 @@ impl Tools {
     fn same_again(&self, same: &Content) -> Option<Answer> {
         let id = self.sends.stored(same, Instant::now())?;
         Some(Answer::ok(&Sent {
-            status: texts::SAME_AGAIN,
+            status: self.words().same_again,
             message_id: id,
             stored_at: None,
             waits_until: None,
@@ -562,7 +611,7 @@ impl Tools {
     }
 
     /// The params of `message.send` without a key.
-    fn params(&mut self, draft: &Draft, deadline: Instant) -> Result<Object, Before> {
+    fn params(&mut self, draft: &Draft, deadline: Instant) -> Result<Object, Stop> {
         let mut params = Map::new();
         params.insert("to".into(), json!(draft.to));
         params.insert("summary".into(), json!(draft.summary));
@@ -593,14 +642,14 @@ impl Tools {
         key: &str,
         done: &Done,
         deadline: Instant,
-    ) -> Result<Answer, Answer> {
+    ) -> Result<Answer, Stop> {
         #[derive(Deserialize)]
         struct Result {
             message_id: MessageIdWire,
             duplicate: bool,
         }
         let answer = Result::deserialize(Value::Object(done.result.clone()))
-            .map_err(|_| Answer::error(texts::STORED_SOMEHOW))?;
+            .map_err(|_| Stop::say((texts::STORED_SOMEHOW, End::Done)))?;
         let id = short(&answer.message_id);
         let fate = Fate::Stored(id.clone());
         self.sends.key_is_of(key, &same);
@@ -631,7 +680,7 @@ impl Tools {
         key: &str,
         params: Value,
         failed: &Failed,
-    ) -> Result<Answer, Answer> {
+    ) -> Result<Answer, Stop> {
         let you = self.agent.identity().map(|i| i.member_id.0.to_string());
         let to_self = you.as_deref() == params.get("to").and_then(Value::as_str);
         let refusal = match &failed.why {
@@ -640,7 +689,7 @@ impl Tools {
         };
         let reason = refusal.and_then(|r| r.reason.as_deref());
         if before && is_other_content(failed) {
-            return Err(Answer::error(texts::KEY_USED));
+            return Err(Stop::say((self.words().key_used, End::Refused)));
         }
         if refusal.is_some_and(|r| r.is(ErrorCode::Conflict)) && reason == Some("already_committed")
         {
@@ -648,28 +697,22 @@ impl Tools {
             self.sends.note(same, Fate::Unknown(params), Instant::now());
             return Ok(Answer::ok(&json!({ "status": texts::STORED_SOMEHOW })));
         }
-        // A kernel that failed, or that answers what this program does not know, may have
-        // stored the message.
-        let unclear = refusal.is_some_and(|r| {
-            matches!(
-                r.code,
-                None | Some(ErrorCode::Internal | ErrorCode::ProtocolError)
-            )
-        });
-        if failed.maybe_done || before || unclear {
+        if before || is_unclear(failed) {
             self.sends.note(same, Fate::Unknown(params), Instant::now());
-            return Err(unknown(key, texts::beside_unknown(&failed.why)));
+            return Err(Stop::Said(unclear(self.caller, Some(key), failed)));
         }
         Err(match refusal {
-            Some(r) if r.is(ErrorCode::NotFound) => Answer::error(texts::NO_MEMBER),
-            Some(r) if r.is(ErrorCode::InvalidParams) && to_self => Answer::error(texts::TO_SELF),
-            _ => refuse(&failed.why),
+            Some(r) if r.is(ErrorCode::NotFound) => Stop::say((texts::NO_MEMBER, End::Refused)),
+            Some(r) if r.is(ErrorCode::InvalidParams) && to_self => {
+                Stop::say((texts::TO_SELF, End::Input))
+            }
+            _ => Stop::Said(refuse(&failed.why)),
         })
     }
 
     // ------------------------------------------------------------------ inbox
 
-    fn inbox(&mut self, mut args: Args) -> Result<Answer, Answer> {
+    fn inbox(&mut self, mut args: Args) -> Result<Answer, Stop> {
         let thread: Option<Str<ThreadId>> = args.optional("thread_id")?;
         let mut cursor: Option<Cursor> = args.optional("cursor")?;
         let limit: Option<u8> = args.optional("limit")?;
@@ -715,7 +758,7 @@ impl Tools {
                     from_start = true;
                     continue;
                 }
-                Err(failed) => return Err(refuse(&failed.why)),
+                Err(failed) => return Err(failed.why.into()),
             };
             #[derive(Deserialize)]
             struct Page {
@@ -724,7 +767,7 @@ impl Tools {
             }
             let Ok(page) = Page::deserialize(Value::Object(page)) else {
                 if listed.is_empty() {
-                    return Err(Answer::error(texts::NOT_OURS));
+                    return Err(Stop::NotOurs);
                 }
                 break;
             };
@@ -739,14 +782,15 @@ impl Tools {
         let you = self.agent.identity().map(|i| i.member_id.0.to_string());
         // "Nothing waits" is certain only when the kernel was asked for everything. A cursor that
         // it refused does not count.
+        let words = self.words();
         let status = match (listed.is_empty(), from_start) {
-            (false, true) => texts::INBOX_FROM_START,
-            (false, false) => texts::INBOX,
+            (false, true) => words.inbox_from_start,
+            (false, false) => words.inbox,
             (true, _) => match (after && !from_start, thread.is_some()) {
                 (false, false) => texts::INBOX_EMPTY,
-                (true, false) => texts::NONE_AFTER,
-                (false, true) => texts::NONE_IN_THREAD,
-                (true, true) => texts::NONE_AFTER_IN_THREAD,
+                (true, false) => words.none_after,
+                (false, true) => words.none_in_thread,
+                (true, true) => words.none_after_in_thread,
             },
         };
         let head = render(&json!({
@@ -772,6 +816,7 @@ impl Tools {
         Ok(Answer {
             text,
             is_error: false,
+            end: End::Done,
         })
     }
 
@@ -816,7 +861,7 @@ impl Tools {
 
     // ------------------------------------------------------------------ read
 
-    fn read(&mut self, mut args: Args) -> Result<Answer, Answer> {
+    fn read(&mut self, mut args: Args) -> Result<Answer, Stop> {
         let id: ShortId = args.required("message_id")?;
         let offset: usize = args.optional("offset")?.unwrap_or_default();
         args.end()?;
@@ -824,7 +869,7 @@ impl Tools {
         let id = id.wire(self.swarm(deadline)?);
         let m = self.message(&id, deadline)?;
         let Some(rest) = m.body.get(offset..).filter(|rest| !rest.is_empty()) else {
-            return Err(Answer::error(texts::BAD_OFFSET));
+            return Err(Stop::say((self.words().bad_offset, End::Input)));
         };
         let own = self
             .agent
@@ -866,14 +911,17 @@ impl Tools {
         Ok(Answer {
             text,
             is_error: false,
+            end: End::Done,
         })
     }
 
     // ------------------------------------------------------------------ ack
 
-    fn ack(&mut self, mut args: Args) -> Result<Answer, Answer> {
+    fn ack(&mut self, mut args: Args) -> Result<Answer, Stop> {
         let ids: Vec<ShortId> = args.required("message_ids")?;
-        let unread_ok = args.optional::<bool>("unread_ok")?.unwrap_or_default();
+        // A command cannot know what an earlier one gave out.
+        let unread_ok = self.caller == Caller::Command
+            || args.optional::<bool>("unread_ok")?.unwrap_or_default();
         args.end()?;
         if !(1..=64).contains(&ids.len()) {
             return Err(Invalid::Input("message_ids").into());
@@ -899,16 +947,10 @@ impl Tools {
             let params = json!({ "message_ids": asked });
             let done = match self.agent.call(Method::MessageAck, &params, deadline) {
                 Ok(done) => done,
-                Err(failed) if failed.maybe_done => {
-                    return Err(Answer {
-                        text: render(&AckUnknown {
-                            status: texts::ACK_UNKNOWN,
-                            reason: texts::beside_unknown(&failed.why),
-                        }),
-                        is_error: true,
-                    });
+                Err(failed) if is_unclear(&failed) => {
+                    return Err(Stop::Said(unclear(self.caller, None, &failed)));
                 }
-                Err(failed) => return Err(refuse(&failed.why)),
+                Err(failed) => return Err(failed.why.into()),
             };
             #[derive(Deserialize)]
             struct One {
@@ -919,8 +961,10 @@ impl Tools {
             struct Results {
                 results: Vec<One>,
             }
-            let answer = Results::deserialize(Value::Object(done.result))
-                .map_err(|_| Answer::error(texts::ACK_UNKNOWN))?;
+            let answer = Results::deserialize(Value::Object(done.result)).map_err(|_| {
+                let this_call = texts::CALL_NOT_OURS;
+                Stop::Said(unknown(self.caller, None, this_call, Some(texts::NOT_OURS)))
+            })?;
             for one in answer.results {
                 let word = match one.result.as_str() {
                     "consumed" => "acknowledged",
@@ -943,23 +987,33 @@ impl Tools {
             meaning: BTreeMap<&'a str, &'a str>,
             results: Vec<Acknowledged<'a>>,
         }
-        let meaning = texts::ACK
-            .into_iter()
+        let meaning = self
+            .words()
+            .ack
+            .iter()
+            .copied()
             .filter(|(word, _)| results.iter().any(|(_, r)| r == word))
             .collect();
-        Ok(Answer::ok(&Out {
+        let end = if results.iter().any(|(_, r)| *r == "unknown") {
+            End::Unknown
+        } else {
+            End::Done
+        };
+        let mut answer = Answer::ok(&Out {
             status: texts::ACKNOWLEDGED,
             meaning,
             results: results
                 .into_iter()
                 .map(|(message_id, result)| Acknowledged { message_id, result })
                 .collect(),
-        }))
+        });
+        answer.end = end;
+        Ok(answer)
     }
 
     // ------------------------------------------------------------------ info
 
-    fn info(&mut self, args: Args) -> Result<Answer, Answer> {
+    fn info(&mut self, args: Args) -> Result<Answer, Stop> {
         args.end()?;
         #[derive(Deserialize)]
         struct Info {
@@ -968,11 +1022,8 @@ impl Tools {
             expires_at_ms: u64,
         }
         let deadline = self.agent.deadline();
-        let done = self
-            .ask(Method::SessionInfo, &json!({}), deadline)
-            .map_err(|why| refuse(&why))?;
-        let info = Info::deserialize(Value::Object(done.result))
-            .map_err(|_| Answer::error(texts::NOT_OURS))?;
+        let done = self.ask(Method::SessionInfo, &json!({}), deadline)?;
+        let info = Info::deserialize(Value::Object(done.result)).map_err(|_| Stop::NotOurs)?;
         #[derive(Serialize)]
         struct Out {
             status: &'static str,
@@ -994,16 +1045,46 @@ fn is_other_content(failed: &Failed) -> bool {
     matches!(&failed.why, Why::Refused(r) if r.is(ErrorCode::Conflict) && r.reason.is_none())
 }
 
-/// The end of a send of which nobody knows whether the message is stored.
-fn unknown(retry_key: &str, reason: Option<&str>) -> Answer {
-    Answer {
-        text: render(&Unknown {
-            status: texts::SEND_UNKNOWN,
-            retry_key,
-            reason,
-        }),
-        is_error: true,
-    }
+/// Whether the kernel may have carried out a call that changes something. A kernel that failed,
+/// or that answers what this program does not know, may have done so.
+fn is_unclear(failed: &Failed) -> bool {
+    let refusal = match &failed.why {
+        Why::Refused(r) => Some(r.code),
+        _ => None,
+    };
+    failed.maybe_done
+        || matches!(
+            refusal,
+            Some(None | Some(ErrorCode::Internal | ErrorCode::ProtocolError))
+        )
+}
+
+fn unclear(caller: Caller, retry_key: Option<&str>, failed: &Failed) -> Answer {
+    let this_call = texts::this_call(&failed.why, failed.maybe_done);
+    let reason = texts::beside_unknown(&failed.why);
+    unknown(caller, retry_key, this_call, reason)
+}
+
+/// The end of a call of which nobody knows whether the kernel carried it out: of a send with
+/// its key, or of an acknowledgement. `this_call` is one of the fixed values of SPEC §12.7.
+fn unknown(
+    caller: Caller,
+    retry_key: Option<&str>,
+    this_call: &str,
+    reason: Option<&str>,
+) -> Answer {
+    let words = caller.words();
+    let status = match retry_key {
+        Some(_) => words.send_unknown,
+        None => words.ack_unknown,
+    };
+    let result = Unknown {
+        status,
+        retry_key,
+        this_call,
+        reason,
+    };
+    Answer::failed(&result, End::Unknown)
 }
 
 /// The answer when a call has no result and certainly did nothing.
@@ -1016,13 +1097,10 @@ fn refuse(why: &Why) -> Answer {
         }) => Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
         _ => None,
     };
-    let status = texts::why(why);
+    let (status, end) = texts::ended(why);
     match wait {
-        None => Answer::error(status),
-        Some(ms) => Answer {
-            text: render(&json!({ "status": status, "wait_ms": ms })),
-            is_error: true,
-        },
+        None => Answer::error((status, end)),
+        Some(ms) => Answer::failed(&json!({ "status": status, "wait_ms": ms }), end),
     }
 }
 
