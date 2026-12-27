@@ -1516,6 +1516,8 @@ mod tests {
             "lease_epoch = 9007199254740992, in_history = 1",
             "lease_epoch = 9223372036854775807, in_history = 1",
             "stranded = 1",
+            // Whatever was shown is in history (SPEC §15.9).
+            "exposed = 1",
             "admission_order = 9007199254740992",
             "expires_at = 9007199254740992",
         ] {

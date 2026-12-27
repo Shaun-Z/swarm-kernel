@@ -1987,7 +1987,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `message.ack` settles deadlines without rechecking grants/deadline; after a
   policy narrowing or before the timer settles an overdue message, the pull
   plane still exposes the body, unlike `driver.lease`'s pre-delivery check.
-  Historical `get`/`list` access is conflated with pending delivery.
+  Historical `get`/`list` access is conflated with pending delivery. The
+  reverse harms too: a client that reads "never arrived" of a message that its
+  recipient has read sends it a second time.
 - **Preconditions**: pull path lacks the shared pre-delivery grant/deadline
   check; inbox/ack rely on timer state; revocation only cancels push.
 - **Impact**: Grant bypass / unauthorized read of queued bodies; overdue
@@ -2000,41 +2002,54 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   (`consumed` reserved to recipient credential; inbox may expose without a
   push lease or sender FIFO head; ack may settle past deadline ahead of timer):
   push and pull use the same authorization/deadline predicates for queued
-  deliveries and share common bookkeeping (exposed mark, auth-loss/deadline
+  deliveries and share common bookkeeping (history mark, auth-loss/deadline
   settlements, audit), in the inbox's own transaction, never widening
   authority; only the selected recipient's rows change and one delivery's
   expiry/auth-loss never affects a sender's other deliveries; inbox vs policy/
-  credential revocation ordered both ways (exposure committed while authorized
+  credential revocation ordered both ways (a listing committed while authorized
   creates history; later revocation does not erase history, but revoked
   credential cannot read after commit). `message.send` by a session with
-  `reply_to` uses the same visibility check as session `get`/`list` including
-  exposure: an unexposed inbound reference is indistinguishable from unknown
-  (`not_found`). A delivery is **exposed** at its first lease or first inbox
-  listing, recorded in that transaction;
+  `reply_to` uses the same visibility check as session `get`/`list`: an inbound
+  reference that is not in the member's history is indistinguishable from
+  unknown (`not_found`). A delivery has two marks, both stored and never taken
+  back (SPEC §15.9). It is **in history** from its first lease, inbox listing or
+  acknowledgement, recorded in that transaction; this mark alone decides what
+  the member can read. It is **`exposed`** once the kernel itself gave the
+  message to a session of its recipient (`message.inbox`, `message.get`,
+  `message.list`): the mark commits before the answer, and a call that cannot
+  write it gives out nothing. A lease does not expose. So a message that is
+  `queued`, `expired` or `failed` may have arrived exactly when `exposed` or
+  `outcome_unknown` is true (§15.16);
   `queued` deliveries are checked at every lease and inbox listing with
   §7.1's same deadline+authorization check; failure settles by §8
   authorization loss in that transaction (`expired`, or `uncertain` with
   `outcome_unknown`) and is not returned; inbox is explicitly not a pure read
-  (R2 `a9b8f0e`): it writes only exposed marks and settlements in its own
+  (R2 `a9b8f0e`): it writes only the two marks and settlements in its own
   transaction with audit; a repeated identical call may return fewer items,
   never an uncommitted state. `message.ack` checks authorization for every
   queued/dispatching/handed_off/uncertain ID first (failure `closed`;
   queued/dispatching settle per §8; handed_off/uncertain keep state), then
   queued deadline, then closed/already_consumed/consumed. History `get`/`list`
   never checks or changes state; for a session principal an addressed message
-  enters history only after exposed or acknowledged (before: `not_found`/omit),
-  stays once exposed whatever later state, and sent messages are always
+  that is not in history yet is `not_found` or omitted, one in history stays
+  there whatever its later state, and sent messages are always
   history; operator/`viewer` reads unchanged. Inbox pages are encoded-size
   bounded at `max_frame` as `message.list`; `message.send` admits only if the
   message fits as a single lease item and a single inbox item; after lowered
   `max_frame` an over-size item is skipped but can be acked by ID; ack result
-  ≤64 fixed entries. **Residual:** bodies already exposed or handed off
-  remain historical; same-UID store read is R1.
+  ≤64 fixed entries. **Residual:** bodies already in history or handed off
+  remain historical; same-UID store read is R1. A driver that shows its agent a
+  message and then reports it as not delivered, or shows what it read with
+  `viewer`, makes the kernel call that message undelivered: the kernel records
+  only what it gave out itself (§15.16).
 - **Conformance Vector Testable**: **Yes** — plan §14.4:
   grant-removed-before-first-pull (lease + inbox omit, ack closed/refused,
   historical get/list shows), revocation after exposure, overdue-before-timer,
   `outcome_unknown` preserve, push/pull agreement, capability.check agreement.
-- **Closing Evidence**: vectors + Rust tests in plan §14.4 and §8.
+- **Closing Evidence**: vectors + Rust tests in plan §14.4 and §8; for the two
+  marks `crates/testkit/tests/shown.rs` (random histories against a model, and a
+  lease that nobody reported), `crates/store/tests/inbox_failures.rs` (a mark
+  that cannot be written), and the vector `authority/handback-exposed`.
 
 #### `ATK-055`: Offline CLI or adoption escaping the created-Swarm (`origin=registered`) boundary
 

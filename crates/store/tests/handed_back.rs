@@ -2631,6 +2631,208 @@ mod tests {
         }
     }
 
+    /// A request for a sound record that meets damage of its Swarm keeps no record back, and
+    /// the log names the Swarm only. After the repair the record is there as before.
+    #[test]
+    fn damage_outside_a_record_keeps_no_record_back() {
+        let one = json!({"swarm_id": SWARM});
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            let (id, digest) = last_record(&mut w);
+            let before = w.done("operator", "paseo.swarm.mode.get", &one);
+            let was = w.rows("SELECT team_id FROM swarms").remove(0);
+            let set = |w: &World, team: &str| {
+                let sql = "UPDATE swarms SET team_id = ?1";
+                assert_eq!(w.loose().execute(sql, [team]).unwrap(), 1);
+            };
+            set(&w, "");
+            w.h.take_notes();
+            for (method, p) in of_record(&id, &digest) {
+                let e = w.call("operator", method, &p).unwrap_err();
+                assert_eq!(e.0, "corrupt_store", "{how:?}: {method} {p}");
+            }
+            let log = w.h.take_notes();
+            let of_swarm = |l: &String| l.contains("this swarm is not served until");
+            assert!(
+                log.len() == 1 && log.iter().all(of_swarm),
+                "{how:?}: {log:?}"
+            );
+            set(&w, &was);
+            let mut w = w.restarted();
+            // The test set-up adds a transition of its own to a Swarm without one.
+            let mut after = w.done("operator", "paseo.swarm.mode.get", &one);
+            if before.get("last_transition").is_none() {
+                after.as_object_mut().unwrap().remove("last_transition");
+            }
+            assert_eq!(after, before, "{how:?}");
+            let (method, p) = &of_record(&id, &digest)[0];
+            w.done("operator", method, p);
+        }
+    }
+
+    /// As above, but the damage is that of the operator who consumes the record. The Swarm and
+    /// its record are served as before, and the consumption works when the operator is repaired.
+    #[test]
+    fn damage_of_an_operator_keeps_no_record_back() {
+        let one = json!({"swarm_id": SWARM});
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            let (id, digest) = last_record(&mut w);
+            let before = w.done("operator", "paseo.swarm.mode.get", &one);
+            let operator = format!("principal_id = '{OP}'");
+            let sql = format!("SELECT CAST(epoch AS TEXT) FROM principals WHERE {operator}");
+            let was = w.rows(&sql).remove(0);
+            let set = |w: &World, epoch: &str| {
+                let sql = format!("UPDATE principals SET epoch = {epoch} WHERE {operator}");
+                assert_eq!(w.loose().execute(&sql, []).unwrap(), 1);
+            };
+            set(&w, "-1");
+            w.h.take_notes();
+            let all = of_record(&id, &digest);
+            let (method, consume) = all.last().unwrap();
+            for _ in 0..2 {
+                let e = w.call("operator", method, consume).unwrap_err();
+                assert_eq!(e.0, "corrupt_store", "{how:?}");
+            }
+            assert_eq!(kept_back(&mut w), 0, "{how:?}");
+            for (method, p) in &all[..PARTS.len()] {
+                w.done("operator", method, p);
+            }
+            let after = w.done("operator", "paseo.swarm.mode.get", &one);
+            assert_eq!(after, before, "{how:?}");
+            set(&w, &was);
+            w.done("operator", method, consume);
+        }
+    }
+
+    /// Damages one stored value after another while the kernel runs, and asks for the record in
+    /// each way. What the kernel says of the record then is what it says after a restart: no
+    /// sound record is kept back, and no record that a call met damage in is called sound.
+    ///
+    /// Every case of the tables of the record, and a part of the others: `VERIFIER_PART=n/of`
+    /// takes another part, and `0/1` all of them.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_running_kernel_says_of_a_record_what_a_start_says() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const VALUES: [&str; 8] = [
+            "'x'",
+            "NULL",
+            "-1",
+            "7",
+            "x'00'",
+            "$C + 1",
+            "$C - 1",
+            "CAST(replace(CAST($C AS TEXT), '1', '2') AS BLOB)",
+        ];
+        let one = json!({"swarm_id": SWARM});
+        let mut cases = Vec::new();
+        for how in BACK {
+            let mut w = World::new();
+            w.hand_back(how);
+            let tables = "SELECT name FROM sqlite_schema WHERE type = 'table'
+                          AND name NOT LIKE 'sqlite_%' ORDER BY name";
+            for table in w.rows(tables) {
+                let columns = format!("SELECT name FROM pragma_table_info('{table}')");
+                for column in w.rows(&columns) {
+                    for value in VALUES {
+                        let value = value.replace("$C", &column);
+                        for row in ["min", "max"] {
+                            cases.push((
+                                how,
+                                format!(
+                                    "UPDATE {table} SET {column} = {value}
+                                     WHERE rowid = (SELECT {row}(rowid) FROM {table})"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/25".into());
+        let (first, of) = part.split_once('/').unwrap();
+        let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
+        let (mut cases, others): (Vec<_>, Vec<_>) = cases
+            .into_iter()
+            .partition(|(_, sql)| sql.starts_with("UPDATE paseo_hand"));
+        assert!(cases.len() >= 200, "{}", cases.len());
+        cases.extend(others.into_iter().skip(first).step_by(of));
+        let [changed, kept, sound, refused, stopped] = [const { AtomicUsize::new(0) }; 5];
+        let next = AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let count = |of: &AtomicUsize| of.fetch_add(1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some((how, sql)) = cases.get(count(&next)) {
+                        let mut w = World::new();
+                        w.hand_back(*how);
+                        let (id, digest) = last_record(&mut w);
+                        let db = w.loose();
+                        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                        if !db.execute(sql, []).is_ok_and(|n| n > 0) {
+                            continue;
+                        }
+                        drop(db);
+                        count(&changed);
+                        // The last one consumes a record that is sound.
+                        let met = of_record(&id, &digest)
+                            .iter()
+                            .map(|(method, p)| w.call("operator", method, p))
+                            .filter(|r| r.as_ref().is_err_and(|e| e.0 == "corrupt_store"))
+                            .count();
+                        // The test set-up adds a transition of its own to a Swarm without one.
+                        let ask = |w: &mut World| {
+                            let mut mode = w.call("operator", "paseo.swarm.mode.get", &one)?;
+                            mode.as_object_mut().unwrap().remove("last_transition");
+                            Ok::<Value, Refused>(mode)
+                        };
+                        let running = ask(&mut w);
+                        let World { h, n } = w;
+                        let Ok(h) = h.restart() else {
+                            count(&stopped);
+                            continue;
+                        };
+                        let started = ask(&mut World { h, n });
+                        let (Ok(running), Ok(started)) = (&running, &started) else {
+                            // The Swarm itself is damaged: a start can find more than a call.
+                            count(&refused);
+                            if running.is_err() && started.is_ok() {
+                                let line = format!("{how:?} {sql}: {running:?}, then {started:?}");
+                                wrong.lock().unwrap().push(line);
+                            }
+                            continue;
+                        };
+                        let said = |mode: &Value| mode["handback_damaged"] == json!(true);
+                        count(if said(running) { &kept } else { &sound });
+                        // Without a call that met it, the damage can stay unseen until the start.
+                        let same = running == started || (met == 0 && !said(running));
+                        if !same {
+                            wrong.lock().unwrap().push(format!(
+                                "{how:?}, {met} calls met damage, {sql}: {running}, then {started}"
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+        let wrong = wrong.into_inner().unwrap();
+        let counts =
+            [&changed, &kept, &sound, &refused, &stopped].map(|n| n.load(Ordering::Relaxed));
+        println!("changed, kept back, sound, refused, not started: {counts:?}");
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
+    }
+
     /// Makes the digest of record `id` anew from its items.
     fn digest_anew(w: &World, id: &str) {
         let db = w.db();

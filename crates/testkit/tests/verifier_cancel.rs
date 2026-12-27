@@ -42,6 +42,7 @@ mod tests {
         the_audit_event_says_that_the_token_was_enough => audited;
         the_driver_hears_that_the_next_message_can_go => next;
         the_mark_stands_only_where_the_state_does_not_say_it => mark;
+        the_result_says_whether_the_kernel_gave_the_message_out => result;
     }
 
     fn seq(n: u64) -> Value {
@@ -254,6 +255,38 @@ mod tests {
             if state != "dispatching" {
                 assert_eq!(d["state"], json!(state));
             }
+        }
+    }
+
+    /// §15.9: the result has the mark `exposed` of the message, whether a driver had it or not.
+    /// That it is in the history of its recipient alone does not count.
+    fn result<S: FixtureStore>() {
+        for (leased, in_history, exposed) in [
+            (0, false, false),
+            (0, true, false),
+            (1, true, false),
+            (0, true, true),
+            (1, true, true),
+        ] {
+            let mut f = fixture(&["one"]);
+            let d = &mut f["deliveries"][0];
+            d["lease_epoch"] = json!(leased);
+            if leased == 1 {
+                d["lease_holder"] = json!("driver");
+            }
+            d["in_history"] = json!(in_history);
+            d["exposed"] = json!(exposed);
+            let mut h = harness::<S>(&f);
+            let r = ok(&call(&mut h, "operator", "delivery.resolve", &cancel(1)));
+            let at = format!("{leased} {in_history} {exposed}: {r}");
+            assert_eq!(r["state"], "expired", "{at}");
+            assert_eq!(r["exposed"] == true, exposed, "{at}");
+            let stored = h.record(&dlv(1).parse().unwrap()).unwrap();
+            assert_eq!(
+                (stored.in_history, stored.exposed),
+                (in_history, exposed),
+                "{at}"
+            );
         }
     }
 }
