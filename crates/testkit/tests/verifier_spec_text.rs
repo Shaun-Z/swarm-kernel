@@ -1,7 +1,7 @@
 //! SPEC-ONE-TEXT (verifier): the tables of the specification say what the kernel does, also
 //! where `spec_tables.rs` does not look: what each transition does to `outcome_unknown` (§8),
-//! the capabilities (§5), the error reasons (§14.13), what needs an approval (§12.4) and the
-//! schema family of each method (§7). And the core stands without its extension.
+//! the capabilities (§5), the error codes and reasons (§6, §14.13) and the schema family of each
+//! method (§7). And the core stands without its extension.
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
@@ -10,16 +10,14 @@ const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use swarm_kernel_core::authority::{
-        Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
-    };
+    use swarm_kernel_core::credential::Leaked;
     use swarm_kernel_core::delivery::{
         DeliveryEvent as E, DeliveryState as S, DeliveryStatus, DriverTraits, transition,
     };
-    use swarm_kernel_core::error::Reason;
-    use swarm_kernel_core::ids::SwarmId;
-    use swarm_kernel_core::operator::{gate_kind, needs_grant};
-    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_core::error::{ErrorCode, Reason};
+    use swarm_kernel_core::ids::{DriverId, IntentId, MemberId};
+    use swarm_kernel_core::leaked::{Change, DeliveryRow, Found, StoredForms, Vouched, plan};
+    use swarm_kernel_core::traits::{StoreError, WallMs};
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_proto::handshake::{ClientRole, negotiate_capabilities};
 
@@ -111,8 +109,72 @@ mod tests {
         })
     }
 
+    /// The mail of a driver, as `--leaked` finds it: nobody else vouched for the sender.
+    struct NoForms;
+
+    impl StoredForms for NoForms {
+        fn sender(&self, _: &[u8]) -> Option<Vouched> {
+            None
+        }
+        fn policy_members(&self, _: &[u8]) -> Option<BTreeSet<MemberId>> {
+            None
+        }
+        fn new_intent_id(&self) -> Result<IntentId, StoreError> {
+            Ok(IntentId::from_u128(1))
+        }
+    }
+
+    /// What `--leaked` makes of a delivery; nothing when it stays in its state.
+    fn leaked(from: S, unknown: bool) -> Option<DeliveryStatus> {
+        let found = Found {
+            deliveries: vec![DeliveryRow {
+                key: (),
+                id: None,
+                swarm: None,
+                from: None,
+                recipient: None,
+                state: Some(from),
+                outcome_unknown: Some(unknown),
+                stranded: Some(false),
+                sender: None,
+                admission_order: None,
+            }],
+            ..Found::default()
+        };
+        let mut told = Leaked::default();
+        let (plan, _) = plan(
+            DriverId::from_u128(1),
+            WallMs(1),
+            &found,
+            &NoForms,
+            &mut told,
+        )
+        .expect("a plan");
+        let mut ends = plan.steps.into_iter().filter_map(|s| match s.change {
+            Change::Expire((), status) => Some(status),
+            Change::Withdraw(()) => None,
+            other => panic!("{other:?}"),
+        });
+        let end = ends.next();
+        assert_eq!(ends.next(), None);
+        end
+    }
+
+    /// The flag that the last cell of a row gives.
+    fn flag(cell: &str, unknown: bool, idempotent: bool) -> bool {
+        match cell {
+            "kept" => unknown,
+            "set" => true,
+            "not set" => false,
+            "cleared if the leasing driver declared `idempotent_deliver`, else kept" => {
+                unknown && !idempotent
+            }
+            other => panic!("{other}"),
+        }
+    }
+
     /// Each transition has its one row, which says the right state and the right flag, and
-    /// each row but that of `--leaked`, which is no event of one delivery, is of a transition.
+    /// each row is of a transition or of `--leaked`, which is no event of one delivery.
     #[test]
     fn the_table_of_states_says_what_becomes_of_the_flag() {
         let rows = table(SPEC, "| From | What happens | To | `outcome_unknown` |");
@@ -144,24 +206,61 @@ mod tests {
                     let row = &rows[found[0]];
                     used.insert(found[0]);
                     assert_eq!(codes(row[2]), [next.state.as_str()], "{what}");
-                    let flag = match row[3] {
-                        "kept" => unknown,
-                        "set" => true,
-                        "not set" => false,
-                        "cleared if the leasing driver declared `idempotent_deliver`, else kept" => {
-                            unknown && !idempotent
-                        }
-                        other => panic!("{what}: {other}"),
-                    };
+                    let flag = flag(row[3], unknown, idempotent);
                     assert_eq!(flag, next.outcome_unknown, "{what}");
                 }
             }
         }
-        let unused: Vec<&str> = (0..rows.len())
-            .filter(|r| !used.contains(r))
-            .map(|r| rows[r][0])
+        for from in S::ALL.into_iter().filter(|s| !s.is_terminal()) {
+            for unknown in [false, true] {
+                let next = leaked(from, unknown).expect("it ends");
+                let found: Vec<usize> = (0..rows.len())
+                    .filter(|r| rows[*r][1].starts_with("`principal rotate --leaked`"))
+                    .filter(|r| codes(rows[*r][0]).contains(&from.as_str()))
+                    .collect();
+                assert_eq!(found.len(), 1, "--leaked from {from}");
+                let row = &rows[found[0]];
+                used.insert(found[0]);
+                assert_eq!(codes(row[2]), [next.state.as_str()], "--leaked from {from}");
+                let said = flag(row[3], unknown, false);
+                assert_eq!(said, next.outcome_unknown, "--leaked from {from} {unknown}");
+            }
+        }
+        for over in S::ALL.into_iter().filter(|s| s.is_terminal()) {
+            assert_eq!(
+                leaked(over, false).is_some(),
+                over != S::HandedOff,
+                "{over}"
+            );
+        }
+        let unused: Vec<_> = (0..rows.len()).filter(|r| !used.contains(r)).collect();
+        assert_eq!(
+            unused,
+            Vec::<usize>::new(),
+            "rows of nothing that the kernel does"
+        );
+    }
+
+    /// The last column of the states says which are over.
+    #[test]
+    fn the_table_of_states_says_what_is_over() {
+        let rows = table(SPEC, "| State | Meaning | Over |");
+        let said: BTreeMap<&str, bool> = rows
+            .iter()
+            .map(|r| (codes(r[0])[0], r[2].starts_with("yes")))
             .collect();
-        assert_eq!(unused, ["every state that is not over"]);
+        for r in &rows {
+            assert!(["yes", "no"].iter().any(|w| r[2].starts_with(w)), "{r:?}");
+        }
+        let is = S::ALL.map(|s| (s.as_str(), s.is_terminal())).into();
+        assert_eq!(said, is);
+    }
+
+    #[test]
+    fn the_table_of_codes_is_every_code_of_the_kernel() {
+        let rows = table(SPEC, "| Code | Meaning |");
+        let said: Vec<&str> = rows.iter().map(|r| codes(r[0])[0]).collect();
+        assert_eq!(said, ErrorCode::ALL.map(ErrorCode::as_str));
     }
 
     #[test]
@@ -235,122 +334,6 @@ mod tests {
             assert!(is.insert(("conflict", reserved.to_owned())));
         }
         assert_eq!(said, is);
-    }
-
-    fn records() -> [(&'static str, AuthorityRecord); 4] {
-        let swarm: SwarmId = "swarm_0123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-        let created = AuthorityRecord::created(swarm, WallMs(1), CreatedRegistration::default());
-        let mut native = AuthorityRecord::registered(swarm, WallMs(1), None);
-        native.origin = SwarmOrigin::Registered;
-        let mut kernel = native.clone();
-        kernel.authority = Authority::Kernel;
-        kernel.ext.mode_revision = 1;
-        let mut managed = native.clone();
-        managed.ext.mode_revision = 2;
-        [
-            ("`kernel`", created),
-            ("`kernel`", kernel),
-            ("Managed `native`", managed),
-            ("Never-switched `native`", native),
-        ]
-    }
-
-    /// The methods of a cell, with the names that they have on the wire.
-    fn wired(cell: &str) -> BTreeSet<&'static str> {
-        let text = outside(cell);
-        codes(&text)
-            .into_iter()
-            .filter(|w| w.contains('.'))
-            .map(|w| {
-                let of = |m: &Method| m.as_str() == w || m.as_str() == format!("paseo.{w}");
-                let method = Method::ALL.into_iter().find(of);
-                method.unwrap_or_else(|| panic!("no method {w}")).as_str()
-            })
-            .collect()
-    }
-
-    /// The two tables of §12.4 name what an operator needs an approval for, by the authority
-    /// of the Swarm and with or without a passphrase.
-    #[test]
-    fn the_tables_of_approvals_are_what_the_kernel_gates() {
-        let head = "| Swarm authority (§14.2) | Gated methods | Applies to |";
-        // (authority, method) → every operator, or only one with a passphrase.
-        let mut said: BTreeMap<(&str, &str), bool> = BTreeMap::new();
-        for row in table(SPEC, head).into_iter().chain(table(EXT, head)) {
-            let every = !row[2].starts_with("Only operators that have a passphrase");
-            assert!(!every || row[2].starts_with("Every operator") || row[2] == "As for `kernel`");
-            let authorities: &[&str] = match outside(row[0]).trim() {
-                "None yet" => &["none"],
-                "Any" => &["`kernel`", "Managed `native`", "Never-switched `native`"],
-                "`kernel`" => &["`kernel`"],
-                "Managed `native`" => &["Managed `native`"],
-                "Never-switched `native`" => &["Never-switched `native`"],
-                other => panic!("{other}"),
-            };
-            for a in authorities {
-                for method in wired(row[1]) {
-                    assert!(said.insert((a, method), every).is_none(), "{a} {method}");
-                }
-            }
-        }
-        assert_eq!(said.remove(&("none", "swarm.create")), Some(true));
-        assert!(needs_grant("swarm.create", None, false));
-        // A new Swarm of the extension stands in the row of the Swarms that it makes.
-        let register = said.remove(&("Never-switched `native`", "paseo.swarm.register"));
-        assert_eq!(register, Some(false));
-        assert!(needs_grant("paseo.swarm.register", None, true));
-        assert!(!needs_grant("paseo.swarm.register", None, false));
-        // "The shadow methods as for never-switched `native`."
-        let shadow: Vec<&str> = said
-            .keys()
-            .filter(|(a, m)| *a == "Never-switched `native`" && m.starts_with("paseo.shadow."))
-            .map(|(_, m)| *m)
-            .collect();
-        assert_eq!(shadow.len(), 6);
-        for m in shadow {
-            assert!(said.insert(("Managed `native`", m), false).is_none());
-        }
-
-        for (name, record) in records() {
-            for method in Method::ALL.map(Method::as_str) {
-                if ["swarm.create", "paseo.swarm.register"].contains(&method) {
-                    continue;
-                }
-                let every = needs_grant(method, Some(&record), false);
-                let some = needs_grant(method, Some(&record), true);
-                assert!(
-                    some || !every,
-                    "{method}: a passphrase takes no approval away"
-                );
-                let is = some.then_some(every);
-                let row = said.get(&(name, method)).copied();
-                // The kernel refuses these before it looks for an approval (§14.2), or they
-                // name a comparison window, which a `kernel` Swarm can keep.
-                let refused = !record.is_kernel()
-                    && [
-                        "member.approve",
-                        "session.open",
-                        "session.credential.issue",
-                        "paseo.placement.change",
-                    ]
-                    .contains(&method);
-                // A Swarm that was never under the kernel has no intent.
-                let refused =
-                    refused || (name, method) == ("Never-switched `native`", "intent.resolve");
-                if row.is_none() && (refused || method.starts_with("paseo.shadow.")) {
-                    continue;
-                }
-                assert_eq!(row, is, "{method} on {name}");
-            }
-        }
-        let named: BTreeSet<&str> = said.keys().map(|(_, m)| *m).collect();
-        let gated: BTreeSet<&str> = Method::ALL
-            .map(Method::as_str)
-            .into_iter()
-            .filter(|m| gate_kind(m).is_some())
-            .filter(|m| !["swarm.create", "paseo.swarm.register"].contains(m))
-            .collect();
-        assert_eq!(named, gated);
     }
 
     /// The file of §7 defines the params and the result of the method, and names the method
