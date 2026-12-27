@@ -17,6 +17,7 @@ use swarm_kernel_store::{Holder, NobodysLeft, OpenError, Shown, SqliteStore};
 
 use swarm_kernel_client::{mcp, tools::Tools};
 
+use swarm_kernel::agent;
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
 #[cfg(unix)]
@@ -43,6 +44,19 @@ fn main() -> ExitCode {
             complain(&e);
             return ExitCode::from(2);
         }
+    };
+    let invocation = match invocation {
+        // Its exit code says more than the others (SPEC §12.8).
+        Invocation {
+            home,
+            command: Command::Agent(call),
+        } => {
+            return agent::run(home.as_deref(), call).unwrap_or_else(|e| {
+                complain(&e);
+                ExitCode::from(2)
+            });
+        }
+        other => other,
     };
     match run(invocation) {
         Ok(()) => ExitCode::SUCCESS,
@@ -90,6 +104,9 @@ fn run(inv: Invocation) -> Result<(), String> {
             mcp::serve(input, &mut std::io::stdout().lock(), tools)
                 .map_err(|_| "cannot answer on stdout".to_owned())
         }
+        Command::Agent(_) => Err("this command runs elsewhere".into()),
+        Command::AgentKey => agent::new_key(),
+        Command::AgentHelp(command) => agent::help(command.as_deref()),
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),
         Command::List => {
             let home = home::resolve(inv.home.as_deref())?;

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde_json::{Map, Value, json};
 use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
 use swarm_kernel_proto::handshake::PrincipalKind;
 
@@ -17,11 +18,17 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 22] = [
+pub const COMMANDS: [(&str, Ledger); 28] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
     ("mcp", Ledger::No),
+    ("agent send", Ledger::No),
+    ("agent inbox", Ledger::No),
+    ("agent read", Ledger::No),
+    ("agent ack", Ledger::No),
+    ("agent info", Ledger::No),
+    ("agent key", Ledger::No),
     ("principal create", Ledger::Opens),
     ("principal rotate", Ledger::Opens),
     ("principal revoke", Ledger::Opens),
@@ -50,6 +57,11 @@ pub enum Command {
         credential_file: PathBuf,
         result_bytes: usize,
     },
+    /// One call of an agent (SPEC §12.8).
+    Agent(AgentCall),
+    AgentKey,
+    /// The help of one agent command, or of all.
+    AgentHelp(Option<String>),
     Create {
         kind: PrincipalKind,
         /// The parent operator of a driver or observer.
@@ -134,6 +146,25 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct AgentCall {
+    /// Without it, a variable names the file.
+    pub credential_file: Option<String>,
+    pub result_bytes: usize,
+    /// Lines for a human in place of JSON.
+    pub text: bool,
+    pub input: AgentInput,
+}
+
+/// The tool that does the work, and where its input is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentInput {
+    /// In the options.
+    Options(&'static str, Map<String, Value>),
+    /// One JSON object in this file, or on stdin.
+    Json(&'static str, Option<PathBuf>),
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum PassphraseAction {
     Set,
@@ -171,6 +202,19 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing session subcommand")?;
             (Some(*sub), opts)
         }
+        "agent" => {
+            let missing = "missing agent subcommand, see `swarm-kernel agent --help`";
+            let (sub, opts) = words.split_first().ok_or(missing)?;
+            let known = COMMANDS
+                .iter()
+                .any(|(name, _)| name.strip_prefix("agent ") == Some(*sub));
+            if opts == ["--help"] && known || *sub == "--help" && opts.is_empty() {
+                let of = known.then(|| (*sub).to_owned());
+                let command = Command::AgentHelp(of);
+                return Ok(Invocation { home, command });
+            }
+            (Some(*sub), opts)
+        }
         "operator" => match words.split_first() {
             Some((&"passphrase", rest)) => {
                 let (action, opts) = rest.split_first().ok_or("missing passphrase subcommand")?;
@@ -206,6 +250,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
                 | ("session", Some("accept"), "--all")
+                | (
+                    "agent",
+                    Some("send" | "inbox" | "read" | "ack" | "info"),
+                    "--text"
+                )
         )
     };
     let mut flags = Vec::new();
@@ -224,17 +273,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     if let [flag, _, ..] = flags[..] {
         return Err(format!("{flag} is repeated"));
     }
-    // The one option that may come more than once.
+    // The options that may come more than once.
+    let several = match (command, sub) {
+        ("session", Some("accept")) => Some("--member"),
+        ("agent", Some("ack")) => Some("--message-id"),
+        _ => None,
+    };
     let mut members = Vec::new();
     let mut opts = opts;
-    if (command, sub) == ("session", Some("accept")) {
+    if let Some(several) = several {
         let mut left = Vec::new();
         let mut it = opts.into_iter();
         while let Some(name) = it.next() {
             let value = it.next();
-            if name == "--member" {
-                let member = value.ok_or("--member needs a value")?.to_owned();
-                if members.contains(&member) {
+            if name == several {
+                let member = value.ok_or(format!("{several} needs a value"))?.to_owned();
+                if several == "--member" && members.contains(&member) {
                     return Err(format!("--member {member} is repeated"));
                 }
                 members.push(member);
@@ -245,7 +299,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         }
         opts = left;
     }
-    let options = options(&opts)?;
+    let options = options(&opts).map_err(|e| match command {
+        // It may be the text of a message, and errors get into logs.
+        "agent" if e.starts_with("unexpected") => {
+            "an argument is no option; the text of a message goes into the input".to_owned()
+        }
+        _ => e,
+    })?;
     let allow = |names: &[&str]| -> Result<(), String> {
         match options.keys().find(|k| !names.contains(k)) {
             Some(k) => Err(format!("unknown option {k}")),
@@ -277,20 +337,51 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             if !credential_file.is_absolute() {
                 return Err("--credential-file needs an absolute path".into());
             }
-            let allowed = MIN_RESULT_BYTES..=MAX_RESULT_BYTES;
-            let result_bytes = match get("--result-bytes").map(|n| n.parse()) {
-                None => RESULT_BYTES,
-                Some(Ok(n)) if allowed.contains(&n) => n,
-                Some(_) => {
-                    return Err(format!(
-                        "--result-bytes is {MIN_RESULT_BYTES} to {MAX_RESULT_BYTES}"
-                    ));
-                }
-            };
             Command::Mcp {
                 credential_file,
-                result_bytes,
+                result_bytes: result_bytes(get("--result-bytes"))?,
             }
+        }
+        ("agent", Some("key")) => {
+            allow(&[])?;
+            Command::AgentKey
+        }
+        ("agent", Some(sub)) => {
+            // Each option is the input of that name of the tool (SPEC §12.7).
+            let (tool, own): (_, &[&str]) = match sub {
+                "send" => ("swarm_send", &["--file"]),
+                "inbox" => ("swarm_inbox", &["--thread-id", "--cursor", "--limit"]),
+                "read" => ("swarm_read", &["--message-id", "--offset"]),
+                "ack" => ("swarm_ack", &[]),
+                "info" => ("swarm_info", &[]),
+                _ => return Err("unknown agent subcommand, see `swarm-kernel agent --help`".into()),
+            };
+            allow(&[&["--credential-file", "--result-bytes"], own].concat())?;
+            let input = if sub == "send" {
+                AgentInput::Json(tool, get("--file").map(PathBuf::from))
+            } else {
+                let mut input = Map::new();
+                for name in own {
+                    let Some(text) = get(name) else { continue };
+                    // What is no number goes on as it is, and is refused with the others.
+                    let value = match (*name, text.parse::<u64>()) {
+                        ("--limit" | "--offset", Ok(n)) => json!(n),
+                        _ => json!(text),
+                    };
+                    let name = name.trim_start_matches('-').replace('-', "_");
+                    input.insert(name, value);
+                }
+                if sub == "ack" {
+                    input.insert("message_ids".into(), json!(members));
+                }
+                AgentInput::Options(tool, input)
+            };
+            Command::Agent(AgentCall {
+                credential_file: get("--credential-file"),
+                result_bytes: result_bytes(get("--result-bytes"))?,
+                text: flags.contains(&"--text"),
+                input,
+            })
         }
         ("principal", Some("create")) => {
             allow(&["--kind", "--operator", "--token-file"])?;
@@ -456,6 +547,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     Ok(Invocation { home, command })
 }
 
+fn result_bytes(option: Option<String>) -> Result<usize, String> {
+    let allowed = MIN_RESULT_BYTES..=MAX_RESULT_BYTES;
+    match option.map(|n| n.parse()) {
+        None => Ok(RESULT_BYTES),
+        Some(Ok(n)) if allowed.contains(&n) => Ok(n),
+        Some(_) => Err(format!(
+            "--result-bytes is {MIN_RESULT_BYTES} to {MAX_RESULT_BYTES}"
+        )),
+    }
+}
+
 fn options<'a>(words: &[&'a str]) -> Result<BTreeMap<&'a str, &'a str>, String> {
     let mut out = BTreeMap::new();
     let mut it = words.iter();
@@ -507,6 +609,86 @@ mod tests {
         assert!(start(&[]).is_err());
         assert!(start(&["--credential-file", "run/c"]).is_err());
         assert!(start(&[&file[..], &["--token", "x"]].concat()).is_err());
+    }
+
+    #[test]
+    fn an_agent_command_passes_its_options_on_as_the_input_of_a_tool() {
+        let agent = |more: &[&str]| p(&[&["agent"], more].concat()).map(|i| i.command);
+        let call = |input| {
+            Ok(Command::Agent(AgentCall {
+                credential_file: None,
+                result_bytes: 16_384,
+                text: false,
+                input,
+            }))
+        };
+        let with = |tool, input: Value| {
+            call(AgentInput::Options(
+                tool,
+                input.as_object().unwrap().clone(),
+            ))
+        };
+        let json = |file: Option<&str>| call(AgentInput::Json("swarm_send", file.map(Into::into)));
+        assert_eq!(agent(&["send"]), json(None));
+        assert_eq!(agent(&["send", "--file", "a"]), json(Some("a")));
+        assert_eq!(agent(&["info"]), with("swarm_info", json!({})));
+        assert_eq!(
+            agent(&["inbox", "--limit", "7", "--thread-id", "8", "--cursor", "9"]),
+            with(
+                "swarm_inbox",
+                json!({"limit": 7, "thread_id": "8", "cursor": "9"})
+            )
+        );
+        assert_eq!(
+            agent(&["read", "--message-id", "n:1", "--offset", "x"]),
+            with("swarm_read", json!({"message_id": "n:1", "offset": "x"}))
+        );
+        assert_eq!(
+            agent(&["ack", "--message-id", "n:1", "--message-id", "n:1"]),
+            with("swarm_ack", json!({"message_ids": ["n:1", "n:1"]}))
+        );
+        let Ok(Command::Agent(all)) = agent(&[
+            "info",
+            "--text",
+            "--credential-file",
+            "/c",
+            "--result-bytes",
+            "8192",
+        ]) else {
+            panic!()
+        };
+        assert_eq!(all.credential_file.as_deref(), Some("/c"));
+        assert_eq!((all.result_bytes, all.text), (8_192, true));
+
+        assert_eq!(agent(&["key"]), Ok(Command::AgentKey));
+        assert_eq!(agent(&["--help"]), Ok(Command::AgentHelp(None)));
+        for (name, _) in COMMANDS {
+            if let Some(sub) = name.strip_prefix("agent ") {
+                let help = Command::AgentHelp(Some(sub.to_owned()));
+                assert_eq!(agent(&[sub, "--help"]), Ok(help));
+                assert!(crate::agent::HELP.iter().any(|(n, _)| *n == sub), "{sub}");
+            }
+        }
+        for bad in [
+            &[][..],
+            &["help"],
+            &["member"],
+            &["member", "--help"],
+            &["send", "text"],
+            &["send", "--body", "b"],
+            &["send", "--summary", "s"],
+            &["inbox", "--file", "f"],
+            &["inbox", "--limit"],
+            &["ack", "--message-id"],
+            &["ack", "--unread-ok", "true"],
+            &["read", "--message-id", "a", "--message-id", "b"],
+            &["info", "--text", "--text"],
+            &["info", "--result-bytes", "1"],
+            &["key", "--text"],
+            &["key", "--credential-file", "/c"],
+        ] {
+            assert!(agent(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ A section keeps its number for ever, so the numbers do not say in which order to
 
 - §15.3 Session credentials
 - §12.7 The MCP server of an agent
+- §12.8 The commands of an agent
 - §15.7 Ceilings
 - §15.9 Consumed, inbox and acknowledgement
 
@@ -710,7 +711,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
 
 ### 12.3 Commands
 
-The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [options]`: `--home` is a global option and comes before the command; command options come after it. Each option takes its value as the next argument (`--home /path`, not `--home=/path`), except `--new-recovery-code`, `--leaked` and `--all`, which take none. An unknown option, a repeated option (apart from `--member`) or a missing value is an error. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. No command prints a token except those that create one.
+The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [options]`: `--home` is a global option and comes before the command; command options come after it. Each option takes its value as the next argument (`--home /path`, not `--home=/path`), except `--new-recovery-code`, `--leaked`, `--all`, `--text` and `--help`, which take none. An unknown option, a repeated option (apart from `--member` and `--message-id` of `agent ack`) or a missing value is an error. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. Only the `agent` commands also print text for a human, and only they give each non-zero status a meaning (§12.8). No command prints a token except those that create one.
 
 | Command | Effect |
 |---------|--------|
@@ -728,6 +729,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}`; see below |
 | `swarm-kernel version` | Prints `{"version", "protocol_versions"}`, with `protocol_versions: ["0.4"]` |
 | `swarm-kernel mcp --credential-file <absolute path> [--result-bytes <n>]` | The MCP server of one agent on stdin and stdout, until its input ends (§12.7). Opens no ledger |
+| `swarm-kernel agent send\|inbox\|read\|ack\|info\|key` | What an agent does in its Swarm, one call for each command (§12.8) |
 | `swarm-kernel operator passphrase set --id <op_id>` | (§12.4) Only when the operator has no passphrase. Reads the new passphrase twice, shows a new recovery code once on the terminal, writes both hashes and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id> [--new-recovery-code]` | Reads the current passphrase (subject to backoff), then the new one twice. Keeps the recovery code unless `--new-recovery-code`. Deletes the operator's unconsumed grants, which were approved with the old passphrase. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
@@ -972,11 +974,90 @@ A process of the same OS user can read the file (R1), and so can an agent with a
 - **Limits.** The limits of the kernel for `summary`, `thread_title` and `body` (§3) count bytes of UTF-8. An error for a longer one names the input, its limit and its length.
 - **`swarm_ack`** passes on only messages whose body the process has given out completely, unless `unread_ok` is `true`. `swarm_inbox` and `swarm_read` never acknowledge.
 - **`swarm_send`** makes a new idempotency key for each message and repeats a call without an answer under the same key. When it is still unknown whether the message was stored, the result says so and has the key as `retry_key`; `unauthenticated` for a call on an open connection counts as unknown (§15.16). A repeat with that key within 7 days of the first call (§8) stores the message at most once. The process accepts only a key that this program made. A call with a `retry_key` never answers that nothing was sent: every failure gives the key back, except that the kernel has another message under it. When a repeat **without** a `retry_key` finds that another message has the key of the first call, the first call stored nothing, and the process sends this message once under a new key, unless it is one that the last sentence of this item holds back. While the process still knows the first call, a repeat may leave out `tag`, `thread_title` and `reply_to`. It may leave out `thread_id` too when it names the `retry_key` or the `reply_to`; otherwise a call without a thread means `general`. A call that names another thread or another `reply_to` than the first one, or a `reply_to` that the first one did not have, is a message of its own. It does not send the same recipient, thread, `reply_to`, summary and body again within 10 minutes unless `again` is `true`.
+- **`this_call`.** When the end of a `swarm_send` or `swarm_ack` is unknown, the result says in the field `this_call` what this call got, with one of the values below. An earlier attempt, also one of the same call, may have had another end. A caller repeats only where the table says so, and only a few times: a script that repeats on every unknown end would never stop.
+
+  | `this_call` | What this call got | Repeat |
+  |---|---|---|
+  | `no_answer` | No answer, and the kernel may have carried it out | yes |
+  | `not_reached` | The kernel was not reachable | yes |
+  | `busy`, `conflict`, `internal` | This error code (§6) | yes |
+  | every other code of §6 | This error code | no |
+  | `unknown_code` | An error code that the program does not know | no |
+  | `access_ended` | The credential was refused, or speaks for another session now | no |
+  | `no_credential` | There is no credential file that the program can use | no |
+  | `invalid_input` | The program refused the input | no |
+  | `too_large` | The call is too large for the kernel | no |
+  | `unreadable_answer` | An answer that does not fit the call | no |
 - A call takes at most about 10 seconds, with every repeat. A connection that is not used for 30 seconds is closed, because all sessions share a limited number (§15.3).
 
 **MCP.** One JSON-RPC 2.0 message per line of at most 1,048,576 bytes; a longer line and a batch are refused. The server serves the revisions 2024-11-05 to 2025-11-25, which begin with `initialize`, and 2026-07-28, in which every request names its version. It sends no request and no notification, and writes no log.
 
 The command is Unix-only so far: elsewhere no credential file passes the checks, and each tool says so.
+
+### 12.8 The commands of an agent
+
+`swarm-kernel agent <command>` is for an agent whose harness can run commands and has no MCP. Each command is one call of §12.7 in a process of its own:
+
+| Command | Tool | Input |
+|---|---|---|
+| `agent send [--file <path>]` | `swarm_send` | One JSON object with the inputs of the tool, each name once, on stdin or in the file. With `--file`, stdin is not read |
+| `agent inbox [--thread-id <id>] [--cursor <cursor>] [--limit <n>]` | `swarm_inbox` | The options |
+| `agent read --message-id <id> [--offset <n>]` | `swarm_read` | The options |
+| `agent ack --message-id <id> …` | `swarm_ack` | The option, once for each message |
+| `agent info` | `swarm_info` | None |
+| `agent key` | none | None. Prints `{"retry_key"}`. Needs no kernel and no credential |
+
+`agent --help` and `agent <command> --help` print the help as text. What §12.7 says of the credential file, the tools, the size of a result, the time of a call and `this_call` holds here too, and the JSON object is the same, with these differences:
+
+- A sentence names commands and options where that of a tool names tools and inputs. An input of `agent send` that does not exist is named, when it looks like a name.
+- **A command knows nothing of earlier ones.** `agent send` cannot notice that the same message was sent before, so running it twice stores two messages. A repeat after an unknown end needs the `retry_key`. `agent ack` acknowledges each message that it is given, whether its body was read or not. So the inputs `again` and `unread_ok` do not exist here.
+- `agent send` answers an input that the program itself refuses as refused also when it has a `retry_key`. The sentence then speaks only of this command: an earlier one may have stored a message under the key.
+
+**Input.** The arguments of a process can be read by the other users of the host. So no text of a message is an argument, and the commands other than `send` never read stdin. The `thread_id` of `agent inbox` is an argument. `agent send` takes at most 1,048,576 bytes and reads for at most 30 seconds, from stdin and from the file; the time of the call begins after that. When stdin is a terminal, it ends at once.
+
+**Credential.** `--credential-file <path>` or the variable `SWARM_KERNEL_CREDENTIAL_FILE` names the file, as an absolute path; an empty variable counts as none. When both are there and name different files, the command ends before it reads one. The commands use no token of an operator or driver and do not read `SWARM_KERNEL_TOKEN_FILE`. Every process that an agent starts inherits its variables: **another harness that the agent starts, with an agent of its own, then acts as this member**, and the kernel cannot tell the two apart. Whoever starts one removes the variable first.
+
+**Output.** One JSON object, bounded by `--result-bytes` (§12.7). `--text` prints the same as lines for a human: every line of the text of a member begins with `| `, at most 76 columns are used, and control, format and other invisible characters stand as `\uXXXX`. The bound counts the bytes of the JSON object. A wrong option is reported on stderr only. A stdout that is closed from the start counts as `/dev/null`: the caller wants no result.
+
+**A command that is killed** before it prints its result leaves nothing behind that says whether the message was stored. Whoever may be killed makes a key first, with `agent key`, and puts it into the input of `agent send`. The same command, run again within 7 days, then stores the message at most once. A key from `agent key` or `agent send` works in the MCP server too, and the other way round. With a `retry_key`, a refusal of the kernel has exit code 5 too: the command cannot know whether an earlier one stored the message.
+
+**Exit codes.** The last column speaks of this command only, not of earlier ones with the same `retry_key`.
+
+| Exit code | Meaning | Was something done? |
+|---|---|---|
+| 0 | Done. For `ack`: the kernel answered for every message, and `results` says what | yes |
+| 1 | The program failed, or it could not write the result of a command that only reads | no |
+| 2 | The program or the kernel refuses the input, an option or a variable | no |
+| 3 | The kernel refuses the call, and another try does not change that | no |
+| 4 | The kernel is not reachable, or refuses for a reason that can pass by itself | no |
+| 5 | The end is unknown (`this_call`), also when the result of a `send` or an `ack` that reached the kernel could not be written | unknown |
+| 6 | The access has ended, or there is no credential file that the program can use | no |
+
+`agent inbox` marks the messages that it lists as `exposed` (§15.9), whatever becomes of its output. They stay in the inbox until they are acknowledged.
+
+The exit code for each error code of the kernel, when the call itself gets it:
+
+| Error code | `send` | `ack` | `inbox`, `read`, `info` |
+|---|---|---|---|
+| `protocol_error` | 5 | 5 | 3 |
+| `unsupported_version` | 3 | 3 | 3 |
+| `unauthenticated` | 5 | 5 | 6 |
+| `unsupported_credential` | 6 | 6 | 6 |
+| `forbidden` | 3 | 3 | 3 |
+| `not_found` | 3 | 3 | 3 |
+| `invalid_params` | 2 | 2 | 2 |
+| `conflict` | 4 | 4 | 4 |
+| `busy` | 4 | 4 | 4 |
+| `stale_lease` | 3 | 3 | 3 |
+| `corrupt_store` | 3 | 3 | 3 |
+| `internal` | 5 | 5 | 4 |
+| any other | 5 | 5 | 3 |
+
+- `unauthenticated` at the `auth` of the connection is 6 for every command: the call was not made.
+- `conflict` with a reason (§14.13) is 3, except `transition_in_progress`. With the reason `already_committed`, `send` ends with 0: the message is stored.
+- `send` with a `retry_key` ends with 5 for every code but `conflict` without a reason. That is 3: the key belongs to a message with other content.
+
+The commands are Unix-only so far, as the MCP server is, except `agent key` and the help.
 
 ## 13. Shadow comparison
 

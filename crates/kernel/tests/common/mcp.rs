@@ -339,8 +339,15 @@ pub struct Every {
     pub after: u32,
     /// The kernel gets it.
     pub carry: bool,
-    /// The client gets this error in place of the answer.
+    /// The client gets this error in place of the answer, or the result in its field `result`.
     pub error: Value,
+}
+
+fn instead(id: &Value, error: &Value) -> Value {
+    match error.get("result") {
+        Some(result) => json!({"id": id, "result": result}),
+        None => json!({"id": id, "error": error}),
+    }
 }
 
 /// Stands between a client and the kernel, and can lose the answer to one call.
@@ -428,7 +435,7 @@ impl Relay {
                 ..
             }) = &every
             {
-                let answer = json!({"id": asked["id"], "error": error}).to_string();
+                let answer = instead(&asked["id"], error).to_string();
                 client.write_all(&frame(answer.as_bytes()))?;
                 continue;
             }
@@ -442,7 +449,7 @@ impl Relay {
                 client.write_all(&frame(&answer))?;
             };
             if let Some(Every { error, .. }) = every {
-                let answer = json!({"id": asked["id"], "error": error}).to_string();
+                let answer = instead(&asked["id"], &error).to_string();
                 client.write_all(&frame(answer.as_bytes()))?;
                 continue;
             }
