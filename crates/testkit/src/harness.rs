@@ -1257,13 +1257,14 @@ fn seed_messages<S: FixtureStore>(
                             .unwrap_or(false),
                     ),
                     withdrawn: false,
-                    exposed: d
-                        .get("exposed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(state == DeliveryState::Consumed)
+                    in_history: ["in_history", "exposed"]
+                        .iter()
+                        .any(|k| d.get(k).and_then(Value::as_bool).unwrap_or(false))
+                        || state == DeliveryState::Consumed
                         || d.get("lease_epoch")
                             .and_then(Value::as_u64)
                             .is_some_and(|e| e > 0),
+                    exposed: d.get("exposed").and_then(Value::as_bool).unwrap_or(false),
                     lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
                     lease_open: open,
                     lease_holder: holder,
@@ -1291,7 +1292,8 @@ fn seed_messages<S: FixtureStore>(
                     recipient: parse(recipient)?,
                     status: DeliveryStatus::new(DeliveryState::HandedOff, false),
                     withdrawn: false,
-                    exposed: true,
+                    in_history: true,
+                    exposed: false,
                     lease_epoch: 1,
                     // An open lease has a holder and a domain.
                     lease_open: any_driver.is_some() && domain.domain.is_some(),

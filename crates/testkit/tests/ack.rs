@@ -296,7 +296,7 @@ mod tests {
         for n in 1..=4 {
             let d = stored(&h, n);
             assert_eq!(state(&h, n), (DeliveryState::Consumed, false), "{n}");
-            assert!(d.exposed && !d.lease_open, "{n}");
+            assert!(d.in_history && !d.exposed && !d.lease_open, "{n}");
             assert_eq!(audits(&h, n), ["message.consumed"], "{n}");
         }
         let details = h.service.store().audit_details();
@@ -432,7 +432,8 @@ mod tests {
         }
     }
 
-    /// Only a `queued` delivery that the member was never shown is checked.
+    /// Only a `queued` delivery that is not in the member's history is checked. One that a driver
+    /// gave back (6) is there, although the kernel showed it to nobody.
     fn revoked<S: FixtureStore>() {
         let mut f = revoking();
         add(&mut f, 1, "bob", "queued", &json!({}));
@@ -440,13 +441,13 @@ mod tests {
         for (n, s) in (3..).zip(["dispatching", "handed_off", "uncertain"]) {
             add(&mut f, n, "bob", s, &json!({}));
         }
+        let given_back = json!({"in_history": true, "lease_epoch": 1});
+        add(&mut f, 6, "bob", "queued", &given_back);
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
-        let answers = ack(&mut h, &who, &[1, 2, 3, 4, 5]);
-        assert_eq!(
-            answers,
-            ["closed", "consumed", "consumed", "consumed", "consumed"]
-        );
+        let answers = ack(&mut h, &who, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(answers[0], "closed");
+        assert_eq!(answers[1..], ["consumed"; 5]);
         assert_eq!(state(&h, 1), (DeliveryState::Expired, false));
         assert!(!stored(&h, 1).exposed);
         assert_eq!(audits(&h, 1), ["delivery.authorization_lost"]);
@@ -733,22 +734,24 @@ mod tests {
                 "{action}"
             );
         }
-        // An abandoned one is `failed`, and the recipient may have read it all the same. Only
-        // the answer does not repeat it.
+        // An abandoned one is `failed`, and the recipient may have read it all the same: the
+        // mark of the unknown end says so. Only the answer does not repeat it.
         let mut p = canceling(1);
         p["action"] = json!("abandon");
         h.approve("operator", "delivery.resolve", &p).unwrap();
         let r = call(&mut h, "operator", "delivery.resolve", &p);
         assert_eq!(ok(&r), json!({"state": "failed"}));
         assert_eq!(announced(&r.events), [(dlv(1), "Failed".to_owned())]);
-        assert!(marks(&r.events)[0].1);
+        assert_eq!(marks(&r.events)[0], (true, false));
         let record = ok(&call(
             &mut h,
             "operator",
             "message.get",
             &json!({"message_id": seq(1)}),
         ));
-        assert_eq!(record["message"]["delivery"]["exposed"], json!(true));
+        let delivery = &record["message"]["delivery"];
+        assert_eq!(delivery["outcome_unknown"], json!(true));
+        assert_eq!(delivery.get("exposed"), None);
     }
 
     /// Lead #417 item 5: the frozen manifest keeps what it says, and the commit takes

@@ -347,6 +347,7 @@ mod tests {
                 sender: "alice".parse().unwrap(),
                 recipient: "bob".parse().unwrap(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                in_history: false,
                 exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
@@ -1847,7 +1848,7 @@ mod tests {
             db.execute_batch(&format!(
                 "PRAGMA ignore_check_constraints = ON;
                  UPDATE deliveries SET state = '{state}', lease_epoch = {epoch},
-                     lease_open = {open}, holder = {holder}, exposed = {epoch} > 0,
+                     lease_open = {open}, holder = {holder}, in_history = {epoch} > 0,
                      holder_driver_epoch = iif({holder} IS NULL, NULL, 1),
                      holder_attach_epoch = iif({holder} IS NULL, NULL, 1),
                      domain_driver = {holder}, domain_kind = iif({holder} IS NULL, NULL, 'paseo'),
@@ -1943,7 +1944,7 @@ mod tests {
         ] {
             c.execute(
                 "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
-                     terminal_at = iif(?1 IN ('expired', 'consumed'), 5, NULL), exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                     terminal_at = iif(?1 IN ('expired', 'consumed'), 5, NULL), in_history = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
                 [state, D1],
             )
             .unwrap();

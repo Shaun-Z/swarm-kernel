@@ -65,7 +65,7 @@ impl Decided {
 
 /// Whether a call whose transaction failed with `e` decides again: only when nothing
 /// but the stored state changed, and [`ROUNDS`] times at most.
-fn again(rounds: &mut usize, e: KernelError) -> Result<(), KernelError> {
+pub(super) fn again(rounds: &mut usize, e: KernelError) -> Result<(), KernelError> {
     match e {
         KernelError::Conflict(_) | KernelError::Refused(Reason::NotLive) => {
             *rounds = rounds.saturating_add(1);
@@ -80,7 +80,7 @@ fn again(rounds: &mut usize, e: KernelError) -> Result<(), KernelError> {
 
 impl OwnCredential {
     /// The audit event of what the credential did to a delivery.
-    fn audit(&self, kind: &'static str) -> AuditEvent {
+    pub(super) fn audit(&self, kind: &'static str) -> AuditEvent {
         let session = &self.session;
         let (id, epoch) = (session.session_id.0, session.epoch.get());
         audit(
@@ -371,7 +371,7 @@ impl<S: Store> Service<S> {
                 // It may have been handed off, so the deadline leaves it `uncertain`,
                 // and this call settles it. Both are one change of the row.
                 deadline_note = Some(w.audit);
-            } else if !d.exposed {
+            } else if !d.in_history {
                 // Nothing the member was shown is taken back by a later revocation.
                 match sender_allowed(members, live, &d) {
                     SenderCheck::Allowed(r) => relied = r,

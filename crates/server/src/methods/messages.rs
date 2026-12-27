@@ -2,14 +2,17 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::{Map, Value};
+
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::availability::Deadline;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
-use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DeliveryId, MemberId, MessageId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AdmittedOnce, PrincipalRef, StoreError, StoredMessage, WallMs, Whose,
+    Admission, AdmitOutcome, AdmittedOnce, ExposeWrite, PrincipalRef, StoreError, StoredMessage,
+    WallMs, Whose,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -21,6 +24,8 @@ use swarm_kernel_proto::wire::{
 use super::Outcome;
 use super::authority::SESSION_VIEWER;
 use super::availability::recipient_availability;
+use super::credential::OwnCredential;
+use super::inbox::again;
 
 /// The longest text around the message record of the only lease, and of the only item of
 /// an inbox (its fields beside the record, the sender's credential and `as_of`).
@@ -65,7 +70,7 @@ fn as_admitted(a: &AdmittedOnce) -> bool {
 
 /// Who reads: an operator sees every message of its swarms; a member sees what it
 /// sent or received (ADR 034151 §7). A session credential sees what its member sent,
-/// and what it received once that was exposed to it (SPEC §15.9 "History is not
+/// and what it received once that is in its history (SPEC §15.9 "History is not
 /// pending delivery").
 enum Viewer {
     Operator,
@@ -82,7 +87,7 @@ impl Viewer {
             }
             Viewer::Session(member) => {
                 m.delivery.sender == *member
-                    || (m.delivery.recipient == *member && m.delivery.exposed)
+                    || (m.delivery.recipient == *member && m.delivery.in_history)
             }
         }
     }
@@ -411,35 +416,78 @@ impl<S: Store> Service<S> {
 
     /// The viewer of a read request (SPEC §7.1 read rules): operators must not send
     /// `viewer`; drivers must, naming a current session they bound in `swarm`; a
-    /// session must not: it reads as its credential's member (§15.3).
+    /// session must not: it reads as its credential's member (§15.3), and that credential is
+    /// returned too.
     fn viewer(
         &mut self,
         caller: &Caller,
         swarm: &SwarmId,
         viewer: Option<&SessionRef>,
-    ) -> Result<Viewer, KernelError> {
+    ) -> Result<(Viewer, Option<OwnCredential>), KernelError> {
         viewer_shape(caller, viewer)?;
         match (caller.principal, viewer) {
-            (PrincipalRef::Operator(_), _) => Ok(Viewer::Operator),
-            (PrincipalRef::Driver(_), Some(v)) => Ok(Viewer::Member(
-                self.attested_session(caller, swarm, v)?.member,
-            )),
+            (PrincipalRef::Operator(_), _) => Ok((Viewer::Operator, None)),
+            (PrincipalRef::Driver(_), Some(v)) => {
+                let member = self.attested_session(caller, swarm, v)?.member;
+                Ok((Viewer::Member(member), None))
+            }
             (PrincipalRef::Session(_), _) => {
-                Ok(Viewer::Session(self.own_credential(caller)?.member))
+                let own = self.own_credential(caller)?;
+                Ok((Viewer::Session(own.member.clone()), Some(own)))
             }
             _ => Err(KernelError::Forbidden),
         }
     }
 
+    /// The mark of a message that its recipient gets for the first time (SPEC §15.9). Only a
+    /// session has an `own` credential: what an operator or a driver reads marks nothing.
+    fn first_shown(
+        own: Option<&OwnCredential>,
+        m: &StoredMessage,
+        at: WallMs,
+    ) -> Option<ExposeWrite> {
+        let own = own.filter(|o| m.delivery.recipient == o.member && !m.delivery.exposed)?;
+        Some(ExposeWrite {
+            delivery_id: m.delivery.delivery_id,
+            expected: m.delivery.status,
+            audit: own.audit("message.exposed"),
+            at,
+        })
+    }
+
+    /// `message.get`. The mark of a first reading commits before the answer, so a call that
+    /// cannot write it gives out nothing.
     pub(crate) fn message_get(&mut self, caller: &Caller, p: MessageGetParams) -> Outcome {
         let id = p.message_id.to_core().ok_or_else(not_found)?;
         // Shape errors first, so they do not depend on what exists.
         viewer_shape(caller, p.viewer.as_ref())?;
+        let mut rounds: usize = 0;
+        loop {
+            let (result, shown) = self.message_read(caller, &id, &p)?;
+            let Some(shown) = shown else {
+                return Ok((result, Vec::new()));
+            };
+            match self.store.expose(&[shown], &[]) {
+                Ok(()) => {
+                    self.committed()?;
+                    return Ok((result, Vec::new()));
+                }
+                Err(e) => again(&mut rounds, e.into())?,
+            }
+        }
+    }
+
+    fn message_read(
+        &mut self,
+        caller: &Caller,
+        id: &MessageId,
+        p: &MessageGetParams,
+    ) -> Result<(Map<String, Value>, Option<ExposeWrite>), KernelError> {
         self.in_scope(caller, &id.swarm)?;
-        let viewer = self.viewer(caller, &id.swarm, p.viewer.as_ref())?;
+        let (viewer, own) = self.viewer(caller, &id.swarm, p.viewer.as_ref())?;
         let stored = self
             .store
-            .message(&id)?
+            .message(id)?
             .filter(|m| viewer.sees(m))
             .ok_or_else(not_found)?;
         let (message, _) = self.decoded(&id.swarm, "message", record(&stored))?;
@@ -454,9 +502,11 @@ impl<S: Store> Service<S> {
             self.note_oversized(&stored.delivery, size);
             return Err(KernelError::Internal);
         }
-        Ok((result, Vec::new()))
+        Ok((result, Self::first_shown(own.as_ref(), &stored, now)))
     }
 
+    /// `message.list`. The marks of the messages on the page commit in one transaction before
+    /// the answer, as in `message.get`.
     pub(crate) fn message_list(&mut self, caller: &Caller, p: MessageListParams) -> Outcome {
         if !p.limit_valid() {
             return Err(invalid("limit must be 1-200"));
@@ -469,18 +519,45 @@ impl<S: Store> Service<S> {
             .as_ref()
             .map(|c| cursor::decode(c, swarm, tag))
             .transpose()?;
+        let mut rounds: usize = 0;
+        let noted = self.notes.len();
+        loop {
+            // Only the round that counts says what it passed over.
+            self.notes.truncate(noted);
+            let (result, shown) = self.message_page(caller, &p, after, tag)?;
+            if shown.is_empty() {
+                return Ok((to_object(&result)?, Vec::new()));
+            }
+            match self.store.expose(&shown, &[]) {
+                Ok(()) => {
+                    self.committed()?;
+                    return Ok((to_object(&result)?, Vec::new()));
+                }
+                Err(e) => again(&mut rounds, e.into())?,
+            }
+        }
+    }
+
+    fn message_page(
+        &mut self,
+        caller: &Caller,
+        p: &MessageListParams,
+        mut after: Option<MessageId>,
+        tag: [u8; 8],
+    ) -> Result<(MessageListResult, Vec<ExposeWrite>), KernelError> {
+        let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
-        let viewer = self.viewer(caller, &swarm, p.viewer.as_ref())?;
+        let (viewer, own) = self.viewer(caller, &swarm, p.viewer.as_ref())?;
         let limit = usize::from(p.limit.unwrap_or(MessageListParams::DEFAULT_LIMIT));
         // Read before the page, in the same service step (SPEC §14.11).
         let now = self.now();
         let as_of = Some(self.as_of_for(caller, &swarm, now)?);
         let mut page = Vec::new();
+        let mut shown = Vec::new();
         let mut more = false;
         let mut used = super::driver::RESPONSE_OVERHEAD.saturating_add(AS_OF_RESERVE);
         // As many as are missing, and one more to see whether there are more. When filters
         // leave most of them out, the next reads are larger.
-        let mut after = after;
         let mut read = 0usize;
         'pages: loop {
             let missing = limit.saturating_sub(page.len()).saturating_add(1);
@@ -517,6 +594,7 @@ impl<S: Store> Service<S> {
                     break 'pages;
                 }
                 used = used.saturating_add(size);
+                shown.extend(Self::first_shown(own.as_ref(), &m, now));
                 page.push((m.delivery.message_id, message));
             }
             if last {
@@ -532,6 +610,6 @@ impl<S: Store> Service<S> {
             next_cursor,
             as_of,
         };
-        Ok((to_object(&result)?, Vec::new()))
+        Ok((result, shown))
     }
 }

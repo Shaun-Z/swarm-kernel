@@ -162,11 +162,11 @@ mod tests {
             let mut h = harness::<S>(&fixture(&[state]));
             h.clock.advance(HOUR / 2);
             let before = stored(&h, 1).unwrap();
-            assert_eq!(before.exposed, state != "queued", "{state}");
+            assert_eq!(before.in_history, state != "queued", "{state}");
             ack(&mut h, 1);
             let d = stored(&h, 1).unwrap();
             assert_eq!(d.status.state, DeliveryState::Consumed, "{state}");
-            assert!(d.exposed && !d.lease_open, "{state}");
+            assert!(d.in_history && !d.exposed && !d.lease_open, "{state}");
             assert_eq!(d.lease_epoch, before.lease_epoch);
             h.clock.advance(10 * HOUR);
             assert_eq!(h.tick().unwrap(), [], "{state}");

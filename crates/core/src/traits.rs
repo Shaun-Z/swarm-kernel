@@ -245,8 +245,13 @@ pub struct DeliveryRecord {
     pub sender: MemberId,
     pub recipient: MemberId,
     pub status: DeliveryStatus,
-    /// The recipient may have seen it: it was leased, listed by `message.inbox` or
-    /// acknowledged (SPEC §15.9). Set in that transaction and never cleared.
+    /// It is in the history of its recipient: it was leased, listed by `message.inbox` or
+    /// acknowledged (SPEC §15.9). Set in that transaction and never cleared. A lease that its
+    /// driver gave back leaves it, so it does not say that the recipient could read the message.
+    pub in_history: bool,
+    /// The kernel itself gave the message to its recipient, in an answer to
+    /// `message.inbox`, `message.get` or `message.list` (SPEC §15.9). Written before that
+    /// answer and never cleared. Only a delivery `in_history` has it.
     pub exposed: bool,
     /// 0 until the first lease.
     pub lease_epoch: u64,
@@ -509,21 +514,20 @@ pub struct TransitionWrite {
 }
 
 impl TransitionWrite {
-    /// Whether the change shows the delivery to its recipient, or records that the
-    /// recipient has it (SPEC §15.9): a lease and an acknowledgement.
+    /// Whether the change puts the message into the history of its recipient (SPEC §15.9): a
+    /// lease and an acknowledgement.
     #[must_use]
-    pub fn exposes(&self) -> bool {
+    pub fn enters_history(&self) -> bool {
         self.lease.is_some() || self.next.state == DeliveryState::Consumed
     }
 }
 
-/// The first time `message.inbox` lists a delivery (SPEC §15.9): its mark, and nothing
-/// else about it.
+/// The first time that the kernel gives a message to its recipient (SPEC §15.9): the mark
+/// `exposed`, with `in_history`, and nothing else about the delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposeWrite {
     pub delivery_id: DeliveryId,
-    /// The stored status must still equal this one. A delivery that was ever leased has
-    /// its mark, so this is `queued`.
+    /// The stored status must still equal this one.
     pub expected: DeliveryStatus,
     pub audit: AuditEvent,
     pub at: WallMs,
@@ -581,7 +585,7 @@ pub trait OutboxStore {
         max: usize,
     ) -> Result<Vec<StoredMessage>, StoreError>;
 
-    /// Commits what one `message.inbox` does, in one transaction and all or nothing:
+    /// Commits what one read of a session does, in one transaction and all or nothing:
     /// `settled` as [`Self::apply`] does, and the marks of `exposed`, each a
     /// compare-and-set on the status ([`StoreError::Conflict`]) with its audit event.
     fn expose(

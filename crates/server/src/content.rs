@@ -134,8 +134,8 @@ pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unrea
     Ok((record, c))
 }
 
-/// Whether the recipient may have read the message although its state does not say so
-/// (SPEC §15.9), from its stored mark: the other states are those of a message that was handed over, or may be.
+/// Whether the kernel gave the message to its recipient although the state does not say so
+/// (SPEC §15.9), from the stored mark: the other states are those of a message that was handed over, or may be.
 pub fn exposed(mark: bool, state: swarm_kernel_core::delivery::DeliveryState) -> bool {
     use swarm_kernel_core::delivery::DeliveryState as S;
     mark && matches!(state, S::Queued | S::Expired | S::Failed)
@@ -189,6 +189,7 @@ mod tests {
                 sender: "a".parse().unwrap(),
                 recipient: "b".parse().unwrap(),
                 status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                in_history: true,
                 exposed: true,
                 lease_epoch: 1,
                 lease_open: false,

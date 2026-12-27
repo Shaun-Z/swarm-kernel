@@ -2102,7 +2102,7 @@ mod tests {
                 "step_expectations": [
                     {"name": "lease", "leases": [dlv(1)]},
                     {"name": "deliveries", "result_fields": {"deliveries": [
-                        handed_back(1, "queued", "failed", &json!({"exposed": true})),
+                        handed_back(1, "queued", "failed", &json!({})),
                         settled(2, json!({"exposed": true})),
                         handed_back(3, "uncertain", "uncertain", &json!({"outcome_unknown": true})),
                         settled(4, json!({"exposed": true})),

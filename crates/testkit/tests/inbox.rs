@@ -419,6 +419,7 @@ mod tests {
             assert_eq!(numbers(&ok(&r)), [1, 2]);
             assert!(r.events.is_empty(), "{:?}", r.events);
             let mut marked = before.clone();
+            marked.in_history = true;
             marked.exposed = true;
             assert_eq!(stored(&h, 1), marked);
             assert_eq!(audits(&h, 1), ["message.exposed"]);

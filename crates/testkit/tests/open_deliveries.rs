@@ -243,7 +243,7 @@ mod tests {
             ("delivery_id = 'x'", true),
             ("lease_epoch = -1", true),
             ("outcome_unknown = 7", true),
-            ("exposed = 0", true),
+            ("in_history = 0", true),
             ("holder = 'x'", true),
             ("stranded = 9", true),
             ("withdrawn = 5", true),

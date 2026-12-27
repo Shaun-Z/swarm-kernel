@@ -238,6 +238,99 @@ mod tests {
         assert_eq!(rows.1, done);
     }
 
+    /// Messages 1 and 2 are in bob's history, because a driver leased them and gave them back.
+    /// The kernel itself has not given them to him yet.
+    fn given_back() -> (H, Caller) {
+        let mut f = fixture();
+        for n in [1, 2, 3] {
+            add(
+                &mut f,
+                n,
+                "bob",
+                "queued",
+                &json!({"in_history": n < 3, "lease_epoch": 1}),
+            );
+        }
+        f["deliveries"][2]["lease_epoch"] = json!(0);
+        let mut h = harness(&f);
+        let who = bob(&mut h);
+        (h, who)
+    }
+
+    /// `message.get` and `message.list` commit the mark of a first reading before they answer:
+    /// when that fails, they give out nothing, and nothing is half written.
+    #[test]
+    fn a_read_that_cannot_write_its_mark_gives_out_nothing() {
+        let list = json!({"swarm_id": SWARM});
+        let one = json!({"message_id": seq(1)});
+        for (method, p, marked) in [("message.get", &one, 1), ("message.list", &list, 2)] {
+            for point in [
+                points::APPLY,
+                points::APPLY_AFTER_CAS,
+                points::APPLY_AFTER_AUDIT,
+                points::APPLY_COMMIT,
+            ] {
+                for nth in 0..marked {
+                    let (mut h, who) = given_back();
+                    let before = (all(&h), all_audits(&h));
+                    let hits = h.faults.hits(point);
+                    fail_nth(&h.faults, point, nth);
+                    let r = h.call(&who, method, p);
+                    if h.faults.hits(point) <= hits + nth {
+                        assert!(nth > 0, "{point}");
+                        continue;
+                    }
+                    assert_eq!(r.code(), Some("internal"), "{method} {point} {nth}");
+                    assert!(
+                        !String::from_utf8_lossy(&r.raw).contains("body"),
+                        "{method}"
+                    );
+                    let mut h = h.restart().unwrap();
+                    let after = (all(&h), all_audits(&h));
+                    assert_eq!(after, before, "{method} {point} {nth}");
+                    ok(&h.call(&who, method, p));
+                    for n in 1..=3 {
+                        assert_eq!(stored(&h, n).exposed, n <= marked, "{method} {n}");
+                    }
+                }
+            }
+            // The mark is there and the answer is lost: "may have read" stays true, and the
+            // next reading writes nothing.
+            let (mut h, who) = given_back();
+            h.faults.arm(AFTER_COMMIT, 1);
+            assert_eq!(h.call(&who, method, p).code(), Some("internal"), "{method}");
+            let mut h = h.restart().unwrap();
+            let rows = (all(&h), all_audits(&h));
+            assert!(stored(&h, 1).exposed, "{method}");
+            ok(&h.call(&who, method, p));
+            assert_eq!((all(&h), all_audits(&h)), rows, "{method}");
+        }
+    }
+
+    /// A state that changed right before the mark is read again, a few times at most.
+    #[test]
+    fn a_read_beside_another_change_reads_again() {
+        let list = json!({"swarm_id": SWARM});
+        let one = json!({"message_id": seq(1)});
+        let settle = "UPDATE deliveries SET state = 'failed', terminal_at = 1 WHERE seq = 1";
+        for (method, p) in [("message.get", &one), ("message.list", &list)] {
+            let (mut h, who) = given_back();
+            meddle(&h, 1, settle);
+            let r = ok(&h.call(&who, method, p));
+            let first = r.get("message").unwrap_or_else(|| &r["messages"][0]);
+            assert_eq!(first["delivery"]["state"], "failed", "{method} {r}");
+            assert!(stored(&h, 1).exposed, "{method}");
+            assert_eq!(audits(&h, 1), ["message.exposed"], "{method}");
+            // It changes before every try.
+            let (mut h, who) = given_back();
+            let flip = "UPDATE deliveries SET outcome_unknown = 1 - outcome_unknown WHERE seq = 1";
+            meddle(&h, 100, flip);
+            let r = h.call(&who, method, p);
+            assert_eq!(r.code(), Some("conflict"), "{method}");
+            assert!(!stored(&h, 1).exposed, "{method}");
+        }
+    }
+
     /// The `n`th check of `point` from now on fails, and no other.
     fn fail_nth(faults: &Arc<Failpoints>, point: &'static str, n: u64) {
         let f = faults.clone();

@@ -211,7 +211,8 @@ impl Row {
             sender: parse(&text(4)?)?,
             recipient: parse(&text(5)?)?,
             status: DeliveryStatus::new(state, flag(7)?),
-            exposed: flag(24)?,
+            in_history: flag(24)?,
+            exposed: flag(27)?,
             lease_epoch: num(8)?,
             lease_open: flag(9)?,
             lease_holder: holder,
@@ -232,9 +233,11 @@ impl Row {
         } else {
             record.status.state != DeliveryState::Dispatching
         };
-        // Whatever was leased or acknowledged was exposed (SPEC §15.9).
-        let exposure_consistent = record.exposed
-            || (record.lease_epoch == 0 && record.status.state != DeliveryState::Consumed);
+        // Whatever was leased, shown or acknowledged is in history (SPEC §15.9).
+        let history_consistent = record.in_history
+            || (record.lease_epoch == 0
+                && !record.exposed
+                && record.status.state != DeliveryState::Consumed);
         // Stranding leaves `queued` and `dispatching` for good (SPEC §15.9).
         let strand_consistent = !record.domain.stranded
             || !matches!(
@@ -242,13 +245,13 @@ impl Row {
                 DeliveryState::Queued | DeliveryState::Dispatching
             );
         // The time of the end comes with the end.
-        let end_consistent = optional(27)?.is_some() == record.status.state.is_terminal();
+        let end_consistent = optional(28)?.is_some() == record.status.state.is_terminal();
         let withdrawn_consistent =
             !record.withdrawn || record.status.state == DeliveryState::HandedOff;
         if record.deadline().is_consistent()
             && end_consistent
             && lease_consistent
-            && exposure_consistent
+            && history_consistent
             && strand_consistent
             && withdrawn_consistent
         {

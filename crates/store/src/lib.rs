@@ -1249,7 +1249,7 @@ const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
     domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch,
-    exposed, withdrawn, hold";
+    in_history, withdrawn, hold, exposed";
 
 fn query_deliveries(
     c: &Connection,
@@ -1317,7 +1317,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -1353,9 +1353,10 @@ fn insert_delivery(
             d.domain.stranded,
             d.domain.session.map(|l| l.session_id.to_string()),
             d.domain.session.map(|l| int(l.epoch)).transpose()?,
-            d.exposed,
+            d.in_history,
             d.withdrawn,
             codec::hold_word(d.hold),
+            d.exposed,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -1447,6 +1448,7 @@ impl LedgerStore for SqliteStore {
                 sender: a.sender.clone(),
                 recipient: a.recipient.clone(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                in_history: false,
                 exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
@@ -1887,7 +1889,7 @@ impl OutboxStore for SqliteStore {
                         return Err(StoreError::Conflict);
                     }
                     tx.execute(
-                        "UPDATE deliveries SET exposed = 1 WHERE delivery_id = ?1",
+                        "UPDATE deliveries SET in_history = 1, exposed = 1 WHERE delivery_id = ?1",
                         [w.delivery_id.to_string()],
                     )
                     .map_err(|e| sql_err(&e))?;
@@ -2906,7 +2908,7 @@ pub(crate) fn apply_transitions(
             "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                lease_open = ?5, holder = ?6, holder_idempotent = ?7,
                terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
-               holder_attach_epoch = ?10, exposed = ?11
+               holder_attach_epoch = ?10, in_history = ?11
              WHERE delivery_id = ?1",
             params![
                 w.delivery_id.to_string(),
@@ -2919,7 +2921,7 @@ pub(crate) fn apply_transitions(
                 terminal_at.map(|t| int(t.0)).transpose()?,
                 holder.map(|h| h.driver_epoch).map(int).transpose()?,
                 holder.map(|h| h.attach_epoch).map(int).transpose()?,
-                record.exposed || w.exposes(),
+                record.in_history || w.enters_history(),
             ],
         )
         .map_err(|e| sql_err(&e))?;
