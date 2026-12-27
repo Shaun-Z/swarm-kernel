@@ -918,7 +918,6 @@ impl Tools {
     }
 }
 
-/// The answer when a call has no result and certainly did nothing.
 /// The end of a send of which nobody knows whether the message is stored.
 fn unknown(retry_key: &str, reason: Option<&str>) -> Answer {
     Answer {
@@ -931,6 +930,7 @@ fn unknown(retry_key: &str, reason: Option<&str>) -> Answer {
     }
 }
 
+/// The answer when a call has no result and certainly did nothing.
 fn refuse(why: &Why) -> Answer {
     let wait = match why {
         Why::Refused(Refusal {
