@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, Disposition, DrainAtStart, HandbackConsume,
+    ADOPTED_ABORT_REASON, Adoption, Disposition, DrainAtStart, GIVEN_EVENTS, HandbackConsume,
     HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
     OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions, SettlementKind,
     SettlementRecord, SwitchCommit, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail,
-    TransitionPhase, TransitionRecord, adopter_in,
+    TransitionPhase, TransitionRecord, operator_given,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::operator::GrantId;
@@ -977,30 +977,20 @@ impl SwitchStore for SqliteStore {
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
         self.read(Of::Nobody("audit"), |c| {
-            let adopted: Option<String> = c
+            // The kernel is stopped when this runs: a scan of the audit is fine. A column that
+            // cannot be read names nobody.
+            let text = |r: &rusqlite::Row<'_>, i| r.get::<_, String>(i).unwrap_or_default();
+            let [created, registered, adopted] = GIVEN_EVENTS;
+            let last = c
                 .query_row(
-                    "SELECT detail FROM audit WHERE swarm = ?1 AND kind = ?2
-                     ORDER BY id DESC LIMIT 1",
-                    params![swarm.to_string(), ADOPTED_EVENT],
-                    |r| r.get(0),
+                    "SELECT kind, actor, detail FROM audit
+                     WHERE swarm = ?1 AND kind IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
+                    params![swarm.to_string(), created, registered, adopted],
+                    |r| Ok((text(r, 0), text(r, 1), text(r, 2))),
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            if let Some(detail) = adopted {
-                return Ok(adopter_in(&detail));
-            }
-            // The kernel is stopped when this runs: a scan of the registrations is fine.
-            let registered: Option<String> = c
-                .query_row(
-                    "SELECT principal FROM operations
-                     WHERE method = 'paseo.swarm.register' AND instr(CAST(result AS TEXT), ?1) > 0
-                     ORDER BY at, rowid LIMIT 1",
-                    [swarm.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            Ok(registered.and_then(|p| p.parse().ok()))
+            Ok(last.and_then(|(kind, actor, detail)| operator_given(&kind, &actor, &detail)))
         })
     }
 

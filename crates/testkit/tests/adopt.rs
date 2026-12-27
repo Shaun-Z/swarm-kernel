@@ -697,6 +697,76 @@ mod tests {
         assert_eq!(live(&k, &swarm()), [own]);
     }
 
+    /// A Swarm that `swarm.create` made for a new operator, who is then revoked.
+    fn created_and_orphaned<S: FixtureStore>() -> (Kit<S>, OperatorId, SwarmId) {
+        let mut k = Kit::<S>::new("native");
+        let maker = k.operator();
+        let caller = Caller::operator(maker, []);
+        k.h.principals.insert("maker".to_owned(), caller.clone());
+        let params = json!({"operation_id": "c1",
+            "registration": {"locator": "loc-c", "team_id": "team-c", "title": "A team",
+                "placement": "proj-1"},
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "plain"}],
+                "members": [{"member_id": "lead", "role_id": "plain"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "plan": []});
+        k.h.approve("maker", "swarm.create", &params).unwrap();
+        let r = k.h.call(&caller, "swarm.create", &params);
+        let made = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+        let s = made["swarm_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(k.revoke(maker), 1);
+        (k, maker, s)
+    }
+
+    /// SPEC §12.6: the record of an adoption also names who made the Swarm.
+    fn the_maker_of_a_created_swarm_is_the_previous_operator<S: FixtureStore>() {
+        let (mut k, maker, s) = created_and_orphaned::<S>();
+        let (b, c) = (k.operator(), k.operator());
+        let first = k.adopt(b, &s).unwrap();
+        assert_eq!(first.previous_operator.map(|p| p.0), Some(maker));
+        assert_eq!(k.revoke(b), 1);
+        let second = k.adopt(c, &s).unwrap();
+        assert_eq!(second.previous_operator.map(|p| p.0), Some(b));
+    }
+
+    /// The name comes from the audit, which is never pruned, and not from the stored
+    /// operations. An actor that is no operator or cannot be read is left out, and the
+    /// adoption goes on.
+    #[test]
+    fn the_previous_operator_is_the_actor_in_the_audit() {
+        let of = |sql: &str| {
+            let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
+            let dir = k.h.service.store().dir().unwrap().to_owned();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            // Damage, which the trigger against updates of the audit would stop.
+            let guard: String = db
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'audit_no_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute_batch(&format!("DROP TRIGGER audit_no_update; {sql}; {guard}"))
+                .unwrap();
+            let b = k.operator();
+            let record = k.adopt(b, &s).unwrap();
+            let named = record.previous_operator.map(|p| p.0);
+            assert!(named.is_none_or(|p| p == maker), "{named:?}");
+            named.is_some()
+        };
+        assert!(of("DELETE FROM operations"));
+        for actor in [
+            "'kernel'",
+            "'drv_0123456789ABCDEFGHJKMNPQRS'",
+            "''",
+            "CAST(x'ff' AS TEXT)",
+        ] {
+            let sql = format!("UPDATE audit SET actor = {actor} WHERE kind = 'swarm.created'");
+            assert!(!of(&sql), "{actor}");
+        }
+    }
+
     /// A `kernel` Swarm of `lead` and `alice`, whose sessions belong to the driver that
     /// goes with its operator. A message and a reset for `alice` are still open.
     fn with_open_work() -> Value {
@@ -1144,6 +1214,7 @@ mod tests {
         the_transaction_sees_principals_that_changed_since_the_view,
         a_second_run_recovers_from_a_crash,
         at_most_one_live_operator_has_a_swarm,
+        the_maker_of_a_created_swarm_is_the_previous_operator,
         the_recovery_is_a_hand_back_and_a_new_switch,
         a_managed_native_swarm_without_its_hand_back_is_damaged,
         only_its_own_traces_stop_a_switch,

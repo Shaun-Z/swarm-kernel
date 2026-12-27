@@ -171,7 +171,7 @@ impl<S: Store> Service<S> {
         }
         let names: Vec<String> = view.granted.iter().map(ToString::to_string).collect();
         let dash = |text: Option<String>| text.unwrap_or_else(|| "-".to_owned());
-        // `adopter_in` reads the operator back for the next adoption.
+        // `operator_given` reads the operator back for the next adoption.
         events.push(audit(
             ADOPTED_EVENT,
             format!(

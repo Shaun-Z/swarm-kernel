@@ -20,10 +20,10 @@ use swarm_kernel_core::credential::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, DrainAtStart, HandbackConsume, HandbackMeta, HandbackPart,
+    ADOPTED_ABORT_REASON, DrainAtStart, GIVEN_EVENTS, HandbackConsume, HandbackMeta, HandbackPart,
     HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
     SettlementRecord, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail, TransitionPhase,
-    TransitionRecord, adopter_in,
+    TransitionRecord, operator_given,
 };
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -1191,26 +1191,12 @@ impl SwitchStore for MemoryStore {
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
         let t = self.read()?;
-        let adopted = t
-            .audit
+        let given = |r: &&AuditRow| r.swarm == Some(*swarm) && GIVEN_EVENTS.contains(&r.event.kind);
+        Ok(t.audit
             .iter()
             .rev()
-            .find(|r| r.swarm == Some(*swarm) && r.event.kind == ADOPTED_EVENT);
-        if let Some(row) = adopted {
-            return Ok(adopter_in(&row.event.detail));
-        }
-        let id = swarm.to_string();
-        Ok(t.operations
-            .values()
-            .filter(|o| {
-                o.key.method == "paseo.swarm.register"
-                    && String::from_utf8_lossy(&o.result).contains(&id)
-            })
-            .min_by_key(|o| o.at)
-            .and_then(|o| match o.key.principal {
-                PrincipalRef::Operator(op) => Some(op),
-                _ => None,
-            }))
+            .find(given)
+            .and_then(|r| operator_given(r.event.kind, &r.actor.to_string(), &r.event.detail)))
     }
 
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {

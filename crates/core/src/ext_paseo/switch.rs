@@ -406,13 +406,21 @@ pub struct OfflineDowngrade {
 pub const ADOPTED_ABORT_REASON: &str = "operator_adopted";
 
 /// The audit event of an adoption. Its detail starts with `operator <op_id>`, which
-/// [`adopter_in`] reads back.
+/// [`operator_given`] reads back.
 pub const ADOPTED_EVENT: &str = "swarm.adopted";
 
-/// The adopter an [`ADOPTED_EVENT`] detail names.
-pub fn adopter_in(detail: &str) -> Option<OperatorId> {
-    let rest = detail.strip_prefix("operator ")?;
-    rest.split(' ').next()?.parse().ok()
+/// The audit events that give a Swarm to an operator. The last one of a Swarm says who had
+/// it last ([`operator_given`]).
+pub const GIVEN_EVENTS: [&str; 3] = ["swarm.created", "swarm.registered", ADOPTED_EVENT];
+
+/// The operator that an event of [`GIVEN_EVENTS`] gave the Swarm: an offline command writes
+/// the adoption, so its detail names the operator, and the others have it as their actor.
+pub fn operator_given(kind: &str, actor: &str, detail: &str) -> Option<OperatorId> {
+    if kind == ADOPTED_EVENT {
+        let rest = detail.strip_prefix("operator ")?;
+        return rest.split(' ').next()?.parse().ok();
+    }
+    actor.parse().ok()
 }
 
 /// The offline adoption's write (SPEC §12.6). In one transaction the store checks
@@ -550,9 +558,8 @@ pub trait SwitchStore {
     /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
     /// compared value changed or the transition is not open.
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError>;
-    /// Who had the Swarm before an adoption (SPEC §12.6): the adopter of its last
-    /// `swarm.adopted` audit event, otherwise the principal of the `paseo.swarm.register`
-    /// that created it. `None` when neither names an operator. Information only.
+    /// Who had the Swarm before an adoption (SPEC §12.6), by the last of its
+    /// [`GIVEN_EVENTS`]. `None` when that names no operator. Information only.
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
     /// The manifest a `to: native` switch froze at begin, by `item_ref`.
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError>;

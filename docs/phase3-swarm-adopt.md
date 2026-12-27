@@ -89,7 +89,7 @@ Printed once on stdout (`authority.json` `adopt_record`, not a wire result):
 - The audit event `swarm.adopted` keeps the same facts, plus `offline: true` and `auth_method: "token+passphrase"`.
 - If stdout cannot be written after the commit, the adoption stands. The command says so on stderr and exits 0, as `principal revoke`.
 
-**`previous_operator`** is the operator in the last `swarm.adopted` audit event of the Swarm, otherwise the principal of the stored `swarm.register` operation that created it. The kernel deletes neither today. It is information only and never part of a check. If neither can be read, the record and the event leave it out.
+**`previous_operator`** is the operator who got the Swarm last: the one in its last `swarm.adopted` audit event, otherwise the actor of the event that made it (`swarm.created` or `swarm.registered`). Retention never removes these events. It is information only and never part of a check. An actor that is no operator or cannot be read is left out of the record and of the event.
 
 ### Refusals
 
