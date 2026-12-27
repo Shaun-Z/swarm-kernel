@@ -383,7 +383,7 @@ mod tests {
         for _ in 0..2 {
             let d = stored(&h);
             assert_eq!(d.status.state, DeliveryState::Queued);
-            assert!(d.exposed && !d.lease_open);
+            assert!(d.in_history && !d.exposed && !d.lease_open);
             h = h.restart().unwrap();
         }
     }
@@ -403,7 +403,7 @@ mod tests {
         for point in at {
             let mut h = harness::<S>(Before::Queued);
             let was = stored(&h);
-            assert!(!was.exposed);
+            assert!(!was.in_history);
             h.faults.arm(point, 1);
             let r = call(&mut h, "driver", "driver.lease", &json!({"max": 8}));
             h.faults.disarm(point);
@@ -413,7 +413,8 @@ mod tests {
             attach(&mut h, "driver", 2);
             assert_eq!(leases(&mut h), 1, "{point}");
             let d = stored(&h);
-            assert!(d.exposed && d.lease_open && d.lease_epoch == 1, "{point}");
+            assert!(d.in_history && !d.exposed, "{point}");
+            assert!(d.lease_open && d.lease_epoch == 1, "{point}");
         }
     }
 

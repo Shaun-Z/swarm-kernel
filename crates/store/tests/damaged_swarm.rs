@@ -1512,9 +1512,9 @@ mod tests {
     fn a_lease_passes_over_deliveries_that_contradict_themselves() {
         for set in [
             // The last number the protocol has, so there is no next lease.
-            "lease_epoch = 9007199254740991, exposed = 1",
-            "lease_epoch = 9007199254740992, exposed = 1",
-            "lease_epoch = 9223372036854775807, exposed = 1",
+            "lease_epoch = 9007199254740991, in_history = 1",
+            "lease_epoch = 9007199254740992, in_history = 1",
+            "lease_epoch = 9223372036854775807, in_history = 1",
             "stranded = 1",
             "admission_order = 9007199254740992",
             "expires_at = 9007199254740992",
@@ -1534,7 +1534,7 @@ mod tests {
         // The epoch before the last one still leads to a lease.
         let mut h = harness();
         let sql = format!(
-            "UPDATE deliveries SET lease_epoch = 9007199254740990, exposed = 1
+            "UPDATE deliveries SET lease_epoch = 9007199254740990, in_history = 1
              WHERE seq = 3 AND swarm = '{BAD}'"
         );
         raw(&h).execute(&sql, []).unwrap();
@@ -4439,8 +4439,10 @@ mod tests {
             driver_principal(&h);
             // The fifth message was handed off, so its recipient has seen it.
             let attached = Attached::take(&db);
-            db.execute_batch("DELETE FROM grants; UPDATE deliveries SET exposed = 1 WHERE seq = 5")
-                .unwrap();
+            db.execute_batch(
+                "DELETE FROM grants; UPDATE deliveries SET in_history = 1 WHERE seq = 5",
+            )
+            .unwrap();
             for (kind, id, operator, swarm) in [
                 ("operator", OP, None, BAD),
                 ("driver", DRV, Some(OP), BAD),
@@ -7749,7 +7751,7 @@ mod tests {
                              decided_by = '{OP}' WHERE swarm_id = '{BAD}';
                          UPDATE intents SET state = 'failed', settled_at = {NOW}
                            WHERE swarm_id = '{BAD}';
-                         UPDATE deliveries SET state = 'consumed', exposed = 1
+                         UPDATE deliveries SET state = 'consumed', in_history = 1
                            WHERE swarm = '{BAD}' AND seq = 5"
                     ))
                     .unwrap();

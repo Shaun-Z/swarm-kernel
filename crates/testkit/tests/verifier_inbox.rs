@@ -224,9 +224,10 @@ mod tests {
         assert_eq!(d.status.state, after, "{n} {c:?}");
         assert_eq!(d.status.outcome_unknown, c.unknown, "{n} {c:?}");
         assert_eq!(d.exposed, c.exposed || shown, "{n} {c:?}");
+        assert_eq!(d.in_history, d.exposed, "{n} {c:?}");
         if after == c.state {
             let mut same = was.clone();
-            same.exposed = d.exposed;
+            (same.in_history, same.exposed) = (d.in_history, d.exposed);
             assert_eq!(d, same, "{n} {c:?}");
         }
     }
@@ -521,6 +522,7 @@ mod tests {
                 ][[0, 0, 1, 1, 2, 3, 4, 4, 5, 6, 7][dice.roll(11)]];
                 count(&mut met, kind, 1);
                 let mut listed = None;
+                let mut read = None;
                 match kind {
                     "inbox" | "next" => {
                         let mut p = json!({"limit": dice.roll(5).wrapping_add(1)});
@@ -616,7 +618,8 @@ mod tests {
                         let n = dice.roll(12);
                         let p = json!({"message_id": message(n)});
                         let r = h.call(&bob, "message.get", &p);
-                        assert_eq!(r.code().is_none(), before[n].exposed, "{seed} {step}");
+                        assert_eq!(r.code().is_none(), before[n].in_history, "{seed} {step}");
+                        read = r.code().is_none().then_some(n);
                         let r = h.call(&carol, "message.get", &p);
                         assert_eq!(r.code(), Some("not_found"));
                     }
@@ -627,10 +630,19 @@ mod tests {
                     let what =
                         format!("seed {seed} step {step} {kind} message {n}: {was:?} -> {is:?}");
                     assert!(is.exposed || !was.exposed, "a mark went: {what}");
+                    assert!(is.in_history || !was.in_history, "a mark went: {what}");
+                    // The kernel marks what it gives him, however he asks for it.
+                    let given = read == Some(n) || listed.as_ref().is_some_and(|l| l.contains(&n));
+                    assert_eq!(is.exposed, was.exposed || given, "{what}");
+                    if is.exposed && !was.exposed {
+                        seen.insert(n);
+                    }
                     let ended = |d: &DeliveryRecord| {
                         matches!(d.status.state, S::Consumed | S::Expired | S::Failed)
                     };
-                    assert!(!ended(was) || was == is, "an ended one changed: {what}");
+                    let mut same = was.clone();
+                    same.exposed = is.exposed;
+                    assert!(!ended(was) || same == *is, "an ended one changed: {what}");
                     if let Some(listed) = &listed {
                         let shown = listed.contains(&n);
                         assert!(!shown || !ended(is), "an ended one is listed: {what}");
@@ -638,14 +650,10 @@ mod tests {
                         let due = h.clock.wall() >= is.expires_at;
                         assert!(!shown || is.status.state != S::Queued || !due, "{what}");
                         // A listing marks what it shows and settles only queued ones.
-                        assert_eq!(is.exposed, was.exposed || shown, "{what}");
                         assert!(
                             was.status == is.status || (muted && was.status.state == S::Queued),
                             "{what}"
                         );
-                        if shown && !was.exposed {
-                            seen.insert(n);
-                        }
                     }
                 }
                 assert_eq!(marks, seen.len(), "seed {seed} step {step} {kind}");

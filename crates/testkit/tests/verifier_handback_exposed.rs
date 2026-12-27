@@ -273,7 +273,7 @@ mod tests {
 
     /// The record names every open delivery once, and says of each what `message.list` says of it
     /// afterwards. `open` are the messages that were open when the hand-back began, `seen` those
-    /// that somebody had been shown or handed. Counts what it met.
+    /// that the kernel had shown to bob. Counts what it met.
     fn check<St: FixtureStore>(
         h: &mut Harness<St>,
         record: &[Value],
@@ -370,7 +370,7 @@ mod tests {
     /// by, before the hand-back and, online, while it drains.
     fn histories<St: FixtureStore>() {
         let mut met = BTreeMap::new();
-        for seed in 1..=40_u64 {
+        for seed in 1..=200_u64 {
             let online = seed % 4 != 0;
             let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let cases: Vec<Case> = (0..10)
@@ -412,7 +412,6 @@ mod tests {
                         let r = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
                         for l in r["leases"].as_array().unwrap() {
                             let id = l["delivery_id"].as_str().unwrap();
-                            seen.extend((0..10).filter(|n| dlv(*n).to_string() == id));
                             leased.push((id.to_owned(), l["lease_epoch"].as_u64().unwrap()));
                         }
                     }
@@ -457,6 +456,7 @@ mod tests {
             ("expired", true),
             ("expired", false),
             ("failed", true),
+            ("failed", false),
             ("uncertain", false),
         ] {
             let n = met

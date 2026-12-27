@@ -218,7 +218,9 @@ mod tests {
         assert_eq!(d.status.outcome_unknown, c.unknown, "{c:?}");
         assert_eq!(d.lease_epoch, was.lease_epoch, "{c:?}");
         if after == S::Consumed {
-            assert!(d.exposed && !d.lease_open, "{c:?}");
+            assert!(d.in_history && !d.lease_open, "{c:?}");
+            // An acknowledgement shows nothing.
+            assert_eq!(d.exposed, c.exposed, "{c:?}");
         }
         if after == c.state {
             assert_eq!(&d, was, "{c:?}");

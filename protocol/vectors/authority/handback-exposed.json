@@ -2,7 +2,7 @@
   "id": "handback-exposed",
   "spec_section": "14.10",
   "applies_to": "kernel",
-  "description": "SPEC §14.10, §15.9 and §15.16 — the record of a hand-back says of each ended delivery whether the recipient may have read the message: exposed is true for one that message.inbox listed, also while the switch drains, and for one that the driver refused after a lease. It is absent for one that nobody saw, and for an uncertain one, whose state says it.",
+  "description": "SPEC §14.10, §15.9 and §15.16 — the record of a hand-back says of each ended delivery whether the recipient may have read the message: exposed is true for one that message.inbox listed, also while the switch drains. It is absent for one that nobody saw, for one that the driver leased and refused, because the kernel gave it to nobody, and for an uncertain one, whose state says it.",
   "expected": {
     "step_expectations": [
       {
@@ -17,7 +17,6 @@
           "deliveries": [
             {
               "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
-              "exposed": true,
               "from_member_id": "alice",
               "message_id": {
                 "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",

@@ -194,13 +194,12 @@ mod tests {
         }
         match step {
             MoveUncertain | MoveLapsed => all.push(("member_busy", &["policy.commit"])),
-            MoveDone | MoveByAnother => all.extend::<[Row; 6]>([
+            MoveDone | MoveByAnother => all.extend::<[Row; 5]>([
                 ("epoch", &["swarm.status", "intent.list"]),
                 ("superseded", &["intent.list"]),
                 ("owner_changed", &["delivery.resolve"]),
                 ("state", &["message.list", "message.state", "swarm.status"]),
                 ("stranded", &["message.list"]),
-                ("exposed", &["message.list"]),
             ]),
             MoveEndedUnderAnId => all.push(("operation_conflict", &["intent.resolve"])),
             PublishDone | PublishFails | PublishWaits => all.extend::<[Row; 2]>([
@@ -228,11 +227,10 @@ mod tests {
                 ("state", &["member.proposals"]),
                 ("proposal_closed", &["member.approve"]),
             ]),
-            AwayAndBack | AwayAndBackWithImport => all.extend::<[Row; 9]>([
+            AwayAndBack | AwayAndBackWithImport => all.extend::<[Row; 8]>([
                 ("driver_epoch", &["as_of", "swarm.status", "driver.attach"]),
                 ("attach_epoch", &["as_of", "swarm.status", "driver.attach"]),
                 ("stranded", &["message.list"]),
-                ("exposed", &["message.list"]),
                 ("epoch", &["swarm.status"]),
                 (
                     "lineage_revision",
