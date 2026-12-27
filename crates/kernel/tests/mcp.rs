@@ -447,6 +447,14 @@ mod tests {
         assert_eq!(got.status(), texts::KEY_USED, "{got:?}");
         assert_eq!(w.messages().len(), 8);
 
+        // The same words to two questions are two answers, also when both are stored.
+        for to in [&first, &there] {
+            let more = json!({"thread_id": "topic", "reply_to": to});
+            let got = alice.tool("send", short("Yes.", more));
+            assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
+        }
+        assert_eq!(w.messages().len(), 10);
+
         // Other content under the key: the stored message is not the new one.
         let key = lose(&mut alice, "e");
         let got = alice.tool("send", short("f", json!({"retry_key": key})));
@@ -456,13 +464,13 @@ mod tests {
             alice.tool("send", short("e", more)).status(),
             texts::KEY_USED
         );
-        assert_eq!(w.messages().len(), 9);
+        assert_eq!(w.messages().len(), 11);
         // Neither key nor thread, or `again`: a message of its own.
         for more in [json!({}), json!({"thread_id": "topic", "again": true})] {
             let got = alice.tool("send", short("e", more));
             assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
         }
-        assert_eq!(w.messages().len(), 11);
+        assert_eq!(w.messages().len(), 13);
     }
 
     /// Whoever cannot prove to be the kernel of the discovery file gets no token.
