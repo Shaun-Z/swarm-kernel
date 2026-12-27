@@ -1094,6 +1094,62 @@ mod tests {
 
     // ---------------------------------------------------------- refusals
 
+    /// An empty list says that nothing waits only when it looked at everything.
+    #[test]
+    fn an_empty_list_says_what_it_looked_at() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        for thread in ["one", "two"] {
+            for body in ["a", "b"] {
+                let input = json!({"to": "bob", "summary": "s", "body": body, "thread_id": thread});
+                assert!(!alice.tool("swarm_send", input).is_error);
+            }
+        }
+        let mut bob = w.agent("bob");
+        let empty = |bob: &mut Mcp, input: Value| {
+            let got = bob.tool("swarm_inbox", input);
+            assert_eq!((got.items().len(), got.is_error), (0, false), "{got:?}");
+            got.status().to_owned()
+        };
+        let ack = |bob: &mut Mcp, ids: Vec<Value>| {
+            let done = bob.tool("swarm_ack", json!({"message_ids": ids}));
+            assert_eq!(done.v["results"][0]["result"], "acknowledged", "{done:?}");
+        };
+        let ids = |got: &Got| -> Vec<Value> {
+            got.items()
+                .iter()
+                .map(|i| i["message_id"].clone())
+                .collect()
+        };
+        // The first message of a thread still waits, and the one behind the cursor does not.
+        let first = bob.tool("swarm_inbox", json!({"thread_id": "one", "limit": 1}));
+        let in_one = json!({"thread_id": "one", "cursor": first.v["cursor"]});
+        let page = bob.tool("swarm_inbox", in_one.clone());
+        assert_eq!(page.items().len(), 1);
+        ack(&mut bob, ids(&page));
+        assert_eq!(empty(&mut bob, in_one.clone()), texts::NONE_AFTER_IN_THREAD);
+        // The same without a thread.
+        let first = bob.tool("swarm_inbox", json!({"limit": 1}));
+        let after = json!({"cursor": first.v["cursor"]});
+        let page = bob.tool("swarm_inbox", after.clone());
+        assert_eq!(page.items().len(), 2);
+        ack(&mut bob, ids(&page));
+        assert_eq!(empty(&mut bob, after.clone()), texts::NONE_AFTER);
+        // Nothing waits in the second thread, but one message does in the first.
+        let two = json!({"thread_id": "two"});
+        assert_eq!(empty(&mut bob, two), texts::NONE_IN_THREAD);
+        // A cursor that the kernel refuses is as none. Here it belongs to other params.
+        let refused = json!({"thread_id": "two", "cursor": first.v["cursor"]});
+        assert_eq!(empty(&mut bob, refused), texts::NONE_IN_THREAD);
+        ack(&mut bob, ids(&first));
+        assert_eq!(empty(&mut bob, json!({})), texts::INBOX_EMPTY);
+        assert_eq!(
+            empty(&mut bob, json!({"cursor": in_one["cursor"]})),
+            texts::INBOX_EMPTY
+        );
+        assert_eq!(empty(&mut bob, after), texts::NONE_AFTER);
+    }
+
     /// The limits count bytes, and most of the world writes characters with more than one.
     #[test]
     fn a_text_that_is_too_long_is_told_its_length_in_bytes() {

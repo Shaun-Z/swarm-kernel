@@ -21,8 +21,8 @@ this program. Do not send it again.";
 pub const SAME_AGAIN: &str = "You sent exactly this a short time ago, and it is stored. Nothing \
 was sent now. To send it again, repeat the call with `again: true`.";
 pub const SEND_UNKNOWN: &str = "It is unknown whether the message was stored. To try again, \
-repeat the call with this `retry_key`: if you do this within 7 days, the kernel stores the \
-message at most once.";
+repeat the call with this `retry_key`: if you do this within 7 days of the first call, the \
+kernel stores the message at most once.";
 pub const ACK_UNKNOWN: &str =
     "It is unknown whether the messages are acknowledged. You can repeat the call.";
 pub const UNREACHABLE: &str = "The kernel is not reachable. Nothing was sent.";
@@ -67,6 +67,12 @@ pub const INBOX_FROM_START: &str = "The kernel did not accept the `cursor`, so t
 again with the first message that waits for you. You may have seen some of these messages. \
 Acknowledge each one with `swarm_ack` when you have taken it in.";
 pub const INBOX_EMPTY: &str = "No messages wait for you.";
+pub const NONE_AFTER: &str = "No messages wait for you after this `cursor`. Earlier ones may \
+still wait: call without `cursor` to see them.";
+pub const NONE_IN_THREAD: &str = "No messages wait for you in this thread. Others may wait: call \
+without `thread_id` to see them.";
+pub const NONE_AFTER_IN_THREAD: &str = "No messages wait for you in this thread after this \
+`cursor`. Others may wait: call without `cursor` and `thread_id` to see them.";
 pub const MESSAGE: &str = "This is the message.";
 pub const ACKNOWLEDGED: &str = "`results` says what became of each message.";
 pub const INFO: &str = "This is who you are in the swarm.";

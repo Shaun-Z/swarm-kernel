@@ -683,6 +683,7 @@ impl Tools {
         let mut listed: Vec<String> = Vec::new();
         let mut used = HEADER;
         let mut more = true;
+        let after = cursor.is_some();
         let mut from_start = false;
         while more && listed.len() < limit {
             let free = self.result_bytes.saturating_sub(used);
@@ -736,12 +737,20 @@ impl Tools {
             }
         }
         let you = self.agent.identity().map(|i| i.member_id.0.to_string());
-        let head = render(&json!({
-            "status": match (listed.is_empty(), from_start) {
-                (true, _) => texts::INBOX_EMPTY,
-                (false, true) => texts::INBOX_FROM_START,
-                (false, false) => texts::INBOX,
+        // "Nothing waits" is certain only when the kernel was asked for everything. A cursor that
+        // it refused does not count.
+        let status = match (listed.is_empty(), from_start) {
+            (false, true) => texts::INBOX_FROM_START,
+            (false, false) => texts::INBOX,
+            (true, _) => match (after && !from_start, thread.is_some()) {
+                (false, false) => texts::INBOX_EMPTY,
+                (true, false) => texts::NONE_AFTER,
+                (false, true) => texts::NONE_IN_THREAD,
+                (true, true) => texts::NONE_AFTER_IN_THREAD,
             },
+        };
+        let head = render(&json!({
+            "status": status,
         }));
         // Written by hand to have the short facts first: a harness that cuts a result cuts its
         // middle or its end.
