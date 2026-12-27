@@ -1053,9 +1053,9 @@ The exit code for each error code of the kernel, when the call itself gets it:
 | `internal` | 5 | 5 | 4 |
 | any other | 5 | 5 | 3 |
 
-- `unauthenticated` at the `auth` of the connection is 6 for every command: the call was not made.
+- `unauthenticated` at the `auth` of the connection is 6, because the call was not made. Only a `send` with a `retry_key` ends with 5.
 - `conflict` with a reason (§14.13) is 3, except `transition_in_progress`. With the reason `already_committed`, `send` ends with 0: the message is stored.
-- `send` with a `retry_key` ends with 5 for every code but `conflict` without a reason. That is 3: the key belongs to a message with other content.
+- `send` with a `retry_key` ends with 5 for every code, and also when the kernel is not reachable or no credential file can be used. There are two exceptions: `conflict` without a reason is 3, because the key belongs to a message with other content, and `conflict` with the reason `already_committed` is 0.
 
 The commands are Unix-only so far, as the MCP server is, except `agent key` and the help.
 
