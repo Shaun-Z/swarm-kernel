@@ -301,7 +301,7 @@ impl Mcp {
 
     pub fn send(&mut self, to: &str, body: &str) -> Got {
         self.tool(
-            "send",
+            "swarm_send",
             json!({"to": to, "summary": "a summary", "body": body}),
         )
     }
@@ -331,12 +331,25 @@ impl Drop for Mcp {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
+/// What happens to every call of one method.
+#[derive(Clone)]
+pub struct Every {
+    pub method: &'static str,
+    /// So many calls go through first.
+    pub after: u32,
+    /// The kernel gets it.
+    pub carry: bool,
+    /// The client gets this error in place of the answer.
+    pub error: Value,
+}
+
 /// Stands between a client and the kernel, and can lose the answer to one call.
 #[derive(Clone, Default)]
 pub struct Relay {
     /// The method, whether the client hears `unauthenticated`, and what runs before.
     lose: Arc<Mutex<Option<(String, bool, Hook)>>>,
     refuse: Arc<Mutex<Option<String>>>,
+    every: Arc<Mutex<Option<Every>>>,
     /// The connections that were opened and those that ended.
     pub opened: Arc<[AtomicU32; 2]>,
     /// The method of every request.
@@ -378,6 +391,11 @@ impl Relay {
         *self.refuse.lock().unwrap() = Some(method.to_owned());
     }
 
+    /// Holds until the next call of this function.
+    pub fn every(&self, every: Option<Every>) {
+        *self.every.lock().unwrap() = every;
+    }
+
     fn carry(&self, mut client: UnixStream, mut kernel: UnixStream) -> std::io::Result<()> {
         fn next(from: &mut UnixStream) -> std::io::Result<Vec<u8>> {
             let mut len = [0; 4];
@@ -397,6 +415,23 @@ impl Relay {
             if refused.is_some() {
                 return client.write_all(&frame(ended.as_bytes()));
             }
+            let every = match self.every.lock().unwrap().as_mut() {
+                Some(e) if e.method == method && e.after > 0 => {
+                    e.after = e.after.saturating_sub(1);
+                    None
+                }
+                e => e.filter(|e| e.method == method).cloned(),
+            };
+            if let Some(Every {
+                carry: false,
+                error,
+                ..
+            }) = &every
+            {
+                let answer = json!({"id": asked["id"], "error": error}).to_string();
+                client.write_all(&frame(answer.as_bytes()))?;
+                continue;
+            }
             kernel.write_all(&frame(&bytes))?;
             let answer = loop {
                 let answer = next(&mut kernel)?;
@@ -406,6 +441,11 @@ impl Relay {
                 }
                 client.write_all(&frame(&answer))?;
             };
+            if let Some(Every { error, .. }) = every {
+                let answer = json!({"id": asked["id"], "error": error}).to_string();
+                client.write_all(&frame(answer.as_bytes()))?;
+                continue;
+            }
             let mut lose = self.lose.lock().unwrap();
             if lose
                 .as_ref()

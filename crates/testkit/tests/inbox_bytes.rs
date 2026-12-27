@@ -276,14 +276,12 @@ mod tests {
         let at = page(&mut h, &who, &json!({"limit": 2})).next.unwrap();
         let p = json!({"limit": 2, "max_bytes": 1, "cursor": at});
         assert_eq!(page(&mut h, &who, &p).numbers, [3]);
-        // The other params are still part of it.
-        for p in [
-            json!({"max_bytes": 1, "cursor": at}),
-            json!({"limit": 2, "max_bytes": 1, "thread_id": "t", "cursor": at}),
-        ] {
-            let r = h.call(&who, "message.inbox", &p);
-            assert_eq!(r.code(), Some("invalid_params"), "{p}");
-        }
+        // `limit` can change too. The thread is still part of it.
+        let p = json!({"max_bytes": 1, "cursor": at});
+        assert_eq!(page(&mut h, &who, &p).numbers, [3]);
+        let p = json!({"limit": 2, "max_bytes": 1, "thread_id": "t", "cursor": at});
+        let r = h.call(&who, "message.inbox", &p);
+        assert_eq!(r.code(), Some("invalid_params"), "{p}");
     }
 
     /// With `limit`, a thread and `max_frame`, each for itself.

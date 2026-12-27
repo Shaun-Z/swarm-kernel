@@ -21,16 +21,19 @@ this program. Do not send it again.";
 pub const SAME_AGAIN: &str = "You sent exactly this a short time ago, and it is stored. Nothing \
 was sent now. To send it again, repeat the call with `again: true`.";
 pub const SEND_UNKNOWN: &str = "It is unknown whether the message was stored. To try again, \
-repeat the call with this `retry_key`: the kernel then stores the message at most once.";
+repeat the call with this `retry_key`: if you do this within 7 days, the kernel stores the \
+message at most once.";
 pub const ACK_UNKNOWN: &str =
     "It is unknown whether the messages are acknowledged. You can repeat the call.";
 pub const UNREACHABLE: &str = "The kernel is not reachable. Nothing was sent.";
-pub const ENDED: &str = "Your access to the swarm has ended. Tell your user. Do not retry.";
+pub const ENDED: &str =
+    "Your access to the swarm has ended. Tell your user, or whoever started you. Do not retry.";
 pub const NO_CREDENTIAL: &str = "This program cannot read its credential for the swarm. Tell \
-your user. Do not retry.";
-pub const TOO_OLD: &str = "This program is too old for the kernel. Tell your user.";
+your user, or whoever started you. Do not retry.";
+pub const TOO_OLD: &str =
+    "This program is too old for the kernel. Tell your user, or whoever started you.";
 pub const NOT_NOW: &str = "The kernel refuses this now. Do not repeat it at once. If it matters, \
-tell your user or try again later.";
+tell your user, or whoever started you, or try again later.";
 pub const LATER: &str = "The kernel has too much to do for this now. Try again later.";
 pub const TOO_LARGE: &str = "This is too large for the kernel. Nothing was sent.";
 pub const KEY_FOREIGN: &str = "Only a `retry_key` from an earlier result of this tool works. \
@@ -39,7 +42,7 @@ pub const KEY_USED: &str = "This `retry_key` belongs to a message with other con
 message is stored. Do not send that one again. Nothing was sent now. For another message, leave \
 `retry_key` out.";
 pub const NO_RANDOM: &str = "This program got no random numbers from the system. Nothing was \
-sent. Tell your user.";
+sent. Tell your user, or whoever started you.";
 pub const NO_MEMBER: &str = "There is no such member, or the message in `reply_to` is not visible \
 to you. Nothing was sent.";
 pub const NO_MESSAGE: &str = "There is no such message, or it is not visible to you.";
@@ -47,25 +50,28 @@ pub const BAD_OFFSET: &str = "The body has no such offset. Use the `next_offset`
 result.";
 pub const TO_SELF: &str = "You cannot write to yourself. Nothing was sent.";
 pub const NOT_OURS: &str = "The kernel gave an answer that does not fit this call. Tell your \
-user. Do not retry.";
+user, or whoever started you. Do not retry.";
 const INVALID: &str = "The kernel does not accept this input.";
 const CHANGING: &str = "The kernel did not do this, because something changed at the same time. \
 Try again once.";
-const DAMAGED: &str = "The kernel found damage in its records and refuses this. Tell your user. \
-Do not retry.";
+const DAMAGED: &str = "The kernel found damage in its records and refuses this. Tell your \
+user, or whoever started you. Do not retry.";
 const FAILED: &str = "The kernel failed in this call. Try again once later. If it fails again, \
-tell your user.";
+tell your user, or whoever started you.";
 const UNKNOWN_CODE: &str = "The kernel refused this for a reason that this program does not know. \
-Do not repeat it. Tell your user.";
+Do not repeat it. Tell your user, or whoever started you.";
 
-pub const INBOX: &str = "These messages wait for you. Acknowledge each one with `ack` when you \
-have taken it in.";
+pub const INBOX: &str = "These messages wait for you. Acknowledge each one with `swarm_ack` \
+when you have taken it in.";
+pub const INBOX_FROM_START: &str = "The kernel did not accept the `cursor`, so this list starts \
+again with the first message that waits for you. You may have seen some of these messages. \
+Acknowledge each one with `swarm_ack` when you have taken it in.";
 pub const INBOX_EMPTY: &str = "No messages wait for you.";
 pub const MESSAGE: &str = "This is the message.";
 pub const ACKNOWLEDGED: &str = "`results` says what became of each message.";
 pub const INFO: &str = "This is who you are in the swarm.";
 
-/// What `ack` says of one message, and what each word means.
+/// What `swarm_ack` says of one message, and what each word means.
 pub const ACK: [(&str, &str); 6] = [
     ("acknowledged", "It is not delivered to you again."),
     (
@@ -79,8 +85,8 @@ pub const ACK: [(&str, &str); 6] = [
     ("not_found", "There is no such message for you."),
     (
         "not_read",
-        "You have not read this message completely, so it is not acknowledged. Call `read`, or \
-         repeat with `unread_ok: true`.",
+        "You have not read this message completely, so it is not acknowledged. Call \
+         `swarm_read`, or repeat with `unread_ok: true`.",
     ),
     (
         "unknown",

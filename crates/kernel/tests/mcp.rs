@@ -8,7 +8,7 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufReader, Write as _};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -23,7 +23,7 @@ mod tests {
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_testkit::growth;
 
-    use super::common::mcp::{Got, Mcp, Pair, Relay, mode, private};
+    use super::common::mcp::{Every, Got, Mcp, Pair, Relay, mode, private};
     use super::common::{Client, HANG_LIMIT, code};
 
     fn state(w: &mut Pair, id: &str) -> String {
@@ -36,7 +36,7 @@ mod tests {
     /// alice sends, bob reads and acknowledges, and the ledger says so.
     fn exchange(w: &mut Pair, alice: &mut Mcp, bob: &mut Mcp) {
         let sent = alice.tool(
-            "send",
+            "swarm_send",
             json!({"to": "bob", "summary": "a question", "body": "How far\nare you?",
                 "thread_id": "work", "thread_title": "The work", "tag": "question"}),
         );
@@ -44,7 +44,7 @@ mod tests {
         assert!(sent.v["waits_until"].as_str().unwrap().ends_with('Z'));
         let id = sent.id().to_owned();
 
-        let inbox = bob.tool("inbox", json!({}));
+        let inbox = bob.tool("swarm_inbox", json!({}));
         assert_eq!(inbox.status(), texts::INBOX);
         assert_eq!(
             (&inbox.v["messages"], &inbox.v["you"]),
@@ -68,34 +68,37 @@ mod tests {
             "queued",
             "to read a message is not to acknowledge it"
         );
-        assert_eq!(bob.tool("inbox", json!({})).items()[0]["seen_before"], true);
+        assert_eq!(
+            bob.tool("swarm_inbox", json!({})).items()[0]["seen_before"],
+            true
+        );
 
         let answer = bob.tool(
-            "send",
+            "swarm_send",
             json!({"to": "alice", "summary": "an answer", "body": "Done.", "reply_to": id}),
         );
         assert!(!answer.is_error, "{answer:?}");
-        let ack = bob.tool("ack", json!({"message_ids": [id]}));
+        let ack = bob.tool("swarm_ack", json!({"message_ids": [id]}));
         assert_eq!(ack.v["results"][0]["result"], "acknowledged", "{ack:?}");
         assert_eq!(state(w, &id), "consumed");
-        let empty = bob.tool("inbox", json!({}));
+        let empty = bob.tool("swarm_inbox", json!({}));
         assert_eq!(empty.status(), texts::INBOX_EMPTY);
         assert_eq!(empty.v["messages"], 0);
-        let ack = bob.tool("ack", json!({"message_ids": [id]}));
+        let ack = bob.tool("swarm_ack", json!({"message_ids": [id]}));
         assert_eq!(
             ack.v["results"][0]["result"], "acknowledged_before",
             "{ack:?}"
         );
 
-        let own = alice.tool("read", json!({"message_id": id}));
+        let own = alice.tool("swarm_read", json!({"message_id": id}));
         assert_eq!(own.v["outcome"], texts::OUT_READ);
-        let inbox = alice.tool("inbox", json!({"thread_id": "work"}));
+        let inbox = alice.tool("swarm_inbox", json!({"thread_id": "work"}));
         assert_eq!(
             inbox.items()[0]["reply_to"],
             *id,
             "the thread is that of the question"
         );
-        let info = alice.tool("info", json!({}));
+        let info = alice.tool("swarm_info", json!({}));
         assert_eq!(
             (&info.v["you"], &info.v["swarm_id"]),
             (&json!("alice"), &json!(w.swarm))
@@ -144,9 +147,12 @@ mod tests {
             }
             // A state that nobody knows may mean that the message arrived.
             let id = alice.send("bob", "text").id().to_owned();
-            let own = alice.tool("read", json!({"message_id": id}));
+            let own = alice.tool("swarm_read", json!({"message_id": id}));
             assert_eq!(own.v["outcome"], texts::OUT_MAYBE, "{own:?}");
-            assert_eq!(bob.tool("inbox", json!({})).items()[0]["seen_before"], true);
+            assert_eq!(
+                bob.tool("swarm_inbox", json!({})).items()[0]["seen_before"],
+                true
+            );
         }
     }
 
@@ -159,7 +165,7 @@ mod tests {
         let refused = |w: &Pair, what: &str, file: &Path, status: &str| {
             let mut agent = Mcp::start(&w.home.path, file, &[]);
             let start = Instant::now();
-            let info = agent.tool("info", json!({}));
+            let info = agent.tool("swarm_info", json!({}));
             assert_eq!((info.status(), info.is_error), (status, true), "{what}");
             assert!(
                 start.elapsed() < Duration::from_secs(9),
@@ -208,7 +214,7 @@ mod tests {
         let reader = std::fs::File::open(&fifo).unwrap();
         both.unwrap().write_all(&good).unwrap();
         let mut agent = Mcp::start(&w.home.path, &fifo, &[]);
-        let info = agent.tool("info", json!({}));
+        let info = agent.tool("swarm_info", json!({}));
         assert_eq!(info.status(), texts::NO_CREDENTIAL, "a pipe with a token");
         drop(reader);
         refused(&w, "a directory", &w.dir(), texts::NO_CREDENTIAL);
@@ -225,7 +231,7 @@ mod tests {
         assert_eq!(w.messages().len(), 0);
         // The same bytes in a good place are taken.
         let mut agent = Mcp::start(&w.home.path, &place(&w, &good), &[]);
-        assert!(!agent.tool("info", json!({})).is_error);
+        assert!(!agent.tool("swarm_info", json!({})).is_error);
     }
 
     #[test]
@@ -242,7 +248,7 @@ mod tests {
         // it arrived, and the answer says so.
         let two = alice.send("bob", "two");
         assert!([texts::ENDED, texts::SEND_UNKNOWN].contains(&two.status()));
-        assert_eq!(alice.tool("info", json!({})).status(), texts::ENDED);
+        assert_eq!(alice.tool("swarm_info", json!({})).status(), texts::ENDED);
         assert_eq!(w.messages().len(), 1);
         private(&file, w.token("alice").0.as_bytes());
         assert!(!alice.send("bob", "two").is_error);
@@ -269,7 +275,7 @@ mod tests {
         w.killed();
         for _ in 0..2 {
             assert_eq!(alice.send("alice", "as bob").status(), texts::ENDED);
-            assert_eq!(alice.tool("inbox", json!({})).status(), texts::ENDED);
+            assert_eq!(alice.tool("swarm_inbox", json!({})).status(), texts::ENDED);
         }
         let senders = w.messages_after_restart();
         assert_eq!(senders, vec!["alice"; 6]);
@@ -283,7 +289,7 @@ mod tests {
         let relay = Relay::start(listener, w.home.socket());
         let file = w.file("alice");
         let mut alice = Mcp::start(&home, &file, &[]);
-        assert!(!alice.tool("info", json!({})).is_error);
+        assert!(!alice.tool("swarm_info", json!({})).is_error);
         private(&file, w.token("alice").0.as_bytes());
         relay.refuse("message.send");
         assert_eq!(alice.send("bob", "one").status(), texts::STORED_UNTIL);
@@ -305,7 +311,7 @@ mod tests {
         let relay = Relay::start(listener, w.home.socket());
         let file = w.file("alice");
         let mut alice = Mcp::start(&home, &file, &[]);
-        assert!(!alice.tool("info", json!({})).is_error);
+        assert!(!alice.tool("swarm_info", json!({})).is_error);
         // The file has nothing that the kernel accepts.
         relay.fence("message.send", ended(&file));
         let one = alice.send("bob", "one");
@@ -318,7 +324,10 @@ mod tests {
         let mut alice = Mcp::start(&home, &file, &[]);
         let again = json!({"to": "bob", "summary": "a summary", "body": "one",
             "retry_key": one.v["retry_key"]});
-        assert_eq!(alice.tool("send", again).status(), texts::STORED_EARLIER);
+        assert_eq!(
+            alice.tool("swarm_send", again).status(),
+            texts::STORED_EARLIER
+        );
         assert_eq!(w.messages().len(), 1);
 
         // With a new credential in the file, the same call finds the message.
@@ -332,15 +341,15 @@ mod tests {
         // The same for `ack`.
         let file = w.file("bob");
         let mut bob = Mcp::start(&home, &file, &[]);
-        let ids: Vec<Value> = bob.tool("inbox", json!({})).items().to_vec();
+        let ids: Vec<Value> = bob.tool("swarm_inbox", json!({})).items().to_vec();
         let ack = |i: usize| json!({"message_ids": [ids[i]["message_id"]]});
         let new = w.token("bob").0;
         let path = file.clone();
         relay.fence("message.ack", move || private(&path, new.as_bytes()));
-        let first = bob.tool("ack", ack(0));
+        let first = bob.tool("swarm_ack", ack(0));
         assert_eq!(first.v["results"][0]["result"], "acknowledged", "{first:?}");
         relay.fence("message.ack", ended(&file));
-        let second = bob.tool("ack", ack(1));
+        let second = bob.tool("swarm_ack", ack(1));
         assert_eq!(second.status(), texts::ACK_UNKNOWN);
         assert_eq!(second.v["reason"], texts::ENDED);
     }
@@ -361,7 +370,7 @@ mod tests {
             for (name, value) in more.as_object().unwrap() {
                 call[name] = value.clone();
             }
-            let got = alice.tool("send", call);
+            let got = alice.tool("swarm_send", call);
             assert_eq!((got.status(), got.is_error), (texts::SEND_UNKNOWN, true));
             assert_eq!(got.v["retry_key"], json!(key), "{got:?}");
             assert_eq!(got.v["reason"], reason, "{got:?}");
@@ -381,7 +390,7 @@ mod tests {
         let reply = || json!({"reply_to": first});
         fails(&mut other, reply(), Value::Null);
         std::fs::rename(&hidden, &found).unwrap();
-        assert!(!other.tool("info", json!({})).is_error);
+        assert!(!other.tool("swarm_info", json!({})).is_error);
         std::fs::remove_file(&file).unwrap();
         let mut other = Mcp::start(&home, &file, &[]);
         fails(&mut other, reply(), json!(texts::NO_CREDENTIAL));
@@ -404,7 +413,7 @@ mod tests {
         let good = std::fs::read(&file).unwrap();
         let lose = |alice: &mut Mcp, body: &str| {
             relay.fence("message.send", ended(&file));
-            let lost = alice.tool("send", full(body));
+            let lost = alice.tool("swarm_send", full(body));
             assert_eq!(lost.status(), texts::SEND_UNKNOWN);
             private(&file, &good);
             lost.v["retry_key"].clone()
@@ -417,60 +426,241 @@ mod tests {
             call
         };
         let key = lose(&mut alice, "a");
-        let got = alice.tool("send", short("a", json!({"retry_key": key})));
+        let got = alice.tool("swarm_send", short("a", json!({"retry_key": key})));
         assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
         let key = lose(&mut alice, "b");
         let more = json!({"retry_key": key, "thread_id": "topic", "tag": "report"});
-        let got = alice.tool("send", short("b", more));
+        let got = alice.tool("swarm_send", short("b", more));
         assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
         // Without the key: the thread, or the message it answers, names the earlier call.
         lose(&mut alice, "c");
-        let got = alice.tool("send", short("c", json!({"thread_id": "topic"})));
+        let got = alice.tool("swarm_send", short("c", json!({"thread_id": "topic"})));
         assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
         lose(&mut alice, "d");
-        let got = alice.tool("send", short("d", json!({"reply_to": first})));
+        let got = alice.tool("swarm_send", short("d", json!({"reply_to": first})));
         assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
         assert_eq!(w.messages().len(), 5);
         // A `reply_to` that the first call did not have makes another message.
         let there = short("there", json!({"thread_id": "topic"}));
-        let there = alice.tool("send", there).id().to_owned();
+        let there = alice.tool("swarm_send", there).id().to_owned();
         relay.fence("message.send", ended(&file));
-        let lost = alice.tool("send", short("x", json!({"thread_id": "topic"})));
+        let lost = alice.tool("swarm_send", short("x", json!({"thread_id": "topic"})));
         private(&file, &good);
         assert_eq!(w.messages().len(), 7);
         let mut more = json!({"reply_to": there});
-        let got = alice.tool("send", short("x", more.clone()));
+        let got = alice.tool("swarm_send", short("x", more.clone()));
         assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
         assert_eq!(w.messages().len(), 8);
         more["retry_key"] = lost.v["retry_key"].clone();
-        let got = alice.tool("send", short("x", more));
+        let got = alice.tool("swarm_send", short("x", more));
         assert_eq!(got.status(), texts::KEY_USED, "{got:?}");
         assert_eq!(w.messages().len(), 8);
 
         // The same words to two questions are two answers, also when both are stored.
         for to in [&first, &there] {
             let more = json!({"thread_id": "topic", "reply_to": to});
-            let got = alice.tool("send", short("Yes.", more));
+            let got = alice.tool("swarm_send", short("Yes.", more));
             assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
         }
         assert_eq!(w.messages().len(), 10);
 
         // Other content under the key: the stored message is not the new one.
         let key = lose(&mut alice, "e");
-        let got = alice.tool("send", short("f", json!({"retry_key": key})));
+        let got = alice.tool("swarm_send", short("f", json!({"retry_key": key})));
         assert_eq!(got.status(), texts::KEY_USED);
         let more = json!({"retry_key": key, "thread_id": "elsewhere"});
         assert_eq!(
-            alice.tool("send", short("e", more)).status(),
+            alice.tool("swarm_send", short("e", more)).status(),
             texts::KEY_USED
         );
         assert_eq!(w.messages().len(), 11);
         // Neither key nor thread, or `again`: a message of its own.
         for more in [json!({}), json!({"thread_id": "topic", "again": true})] {
-            let got = alice.tool("send", short("e", more));
+            let got = alice.tool("swarm_send", short("e", more));
             assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
         }
         assert_eq!(w.messages().len(), 13);
+    }
+
+    /// A client in this process.
+    fn tools(home: &Path, file: &Path) -> Tools {
+        Tools::new(Options::new(home.to_owned(), file.to_owned()), 0)
+    }
+
+    fn call(tools: &mut Tools, name: &str, input: &Value) -> Value {
+        let answer = tools.call(name, input.as_object().unwrap().clone());
+        serde_json::from_str(&answer.unwrap().text).unwrap()
+    }
+
+    /// The kernel fails in a send, and nobody knows whether it has stored the message.
+    fn unclear(carry: bool) -> Every {
+        Every {
+            method: "message.send",
+            after: 0,
+            carry,
+            error: json!({"code": "internal", "message": "m"}),
+        }
+    }
+
+    /// The key of a send with an unknown end goes to other words. Then the first words are
+    /// stored nowhere, and no answer may say that they are.
+    #[test]
+    fn a_key_that_went_to_other_words_does_not_hold_back_the_first() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let mut alice = tools(&home, &w.file("alice"));
+        let input = |body: &str| json!({"to": "bob", "summary": "s", "body": body});
+        for (n, b_is_known) in [(0, true), (1, false)] {
+            let [a, b] = ["a", "b"].map(|name| input(&format!("{name}{n}")));
+            relay.every(Some(unclear(false)));
+            let key = call(&mut alice, "swarm_send", &a)["retry_key"].clone();
+            let mut under_key = b.clone();
+            under_key["retry_key"] = key.clone();
+            relay.every((!b_is_known).then(|| unclear(true)));
+            let got = call(&mut alice, "swarm_send", &under_key);
+            let want = [texts::SEND_UNKNOWN, texts::STORED_UNTIL][usize::from(b_is_known)];
+            assert_eq!(got["status"], want);
+            if b_is_known {
+                // The key is taken, so the model does not get it back for the first words.
+                relay.every(Some(unclear(false)));
+                let got = call(&mut alice, "swarm_send", &a);
+                assert!(
+                    got["retry_key"].is_string() && got["retry_key"] != key,
+                    "{got}"
+                );
+            }
+            relay.every(None);
+            let got = call(&mut alice, "swarm_send", &a);
+            assert_eq!(got["status"], texts::STORED_UNTIL, "{got}");
+            assert_eq!(
+                call(&mut alice, "swarm_send", &a)["status"],
+                texts::SAME_AGAIN
+            );
+            // The other words have not lost their key on the way.
+            let got = call(&mut alice, "swarm_send", &b);
+            let want = [texts::STORED_EARLIER, texts::SAME_AGAIN][usize::from(b_is_known)];
+            assert_eq!(got["status"], want);
+        }
+        let bodies: Vec<Value> = w.messages().iter().map(|m| m["body"].clone()).collect();
+        assert_eq!(bodies, ["b0", "a0", "b1", "a1"]);
+    }
+
+    /// Sends under random keys and with random faults. Every answer is compared with the ledger.
+    fn random_words(seed: u64) -> Vec<String> {
+        const WORDS: [&str; 4] = ["a", "b", "c", "d"];
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let mut alice = tools(&home, &w.file("alice"));
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 11)
+                .unwrap()
+                .checked_rem(n)
+                .unwrap()
+        };
+        let mut wrong = Vec::new();
+        let mut others = 0_u32;
+        for round in 0..40 {
+            // The keys that came back, the words that each one stored, and the last key of each
+            // of the words.
+            let mut keys: Vec<String> = Vec::new();
+            let mut under: BTreeMap<String, &str> = BTreeMap::new();
+            let mut last: BTreeMap<&str, String> = BTreeMap::new();
+            // Words that went out under a second key: the model itself asked for two messages.
+            let mut twice: BTreeSet<&str> = BTreeSet::new();
+            let mut before: Vec<Value> = w.messages();
+            let start = before.len();
+            for step in 0..10 {
+                let words = WORDS[roll(4)];
+                let key =
+                    (!keys.is_empty() && roll(2) == 0).then(|| keys[roll(keys.len())].clone());
+                let fault = [None, Some(false), Some(true)][roll(3)];
+                let stored = |all: &[Value]| {
+                    all[start..]
+                        .iter()
+                        .filter(|m| m["summary"] == words)
+                        .count()
+                };
+                let had = stored(&before);
+                if let Some(key) = &key
+                    && (had > 0 || last.contains_key(words))
+                    && last.get(words) != Some(key)
+                {
+                    twice.insert(words);
+                }
+                let mut input =
+                    json!({"to": "bob", "summary": words, "body": format!("round {round}")});
+                if let Some(key) = &key {
+                    input["retry_key"] = json!(key);
+                }
+                relay.every(fault.map(unclear));
+                let got = call(&mut alice, "swarm_send", &input);
+                relay.every(None);
+                let all = w.messages();
+                let new = all.len().checked_sub(before.len()).unwrap();
+                let has = stored(&all);
+                let status = got["status"].as_str().unwrap();
+                let mut bad = |what: &str| {
+                    wrong.push(format!(
+                        "{what}: seed {seed} round {round} step {step}: {input} {fault:?} -> {got}"
+                    ));
+                };
+                if new > 1 || has.checked_sub(had) != Some(new) {
+                    bad("not one message with these words");
+                }
+                if new > 0 && had > 0 && key.is_none() && !twice.contains(words) {
+                    bad("stored a second time");
+                }
+                if got.to_string().contains("othing was") && new > 0 {
+                    bad("it was stored");
+                }
+                if let Some(back) = got["retry_key"].as_str() {
+                    if fault.is_none() {
+                        bad("unknown without a fault");
+                    }
+                    if new > 0 {
+                        under.insert(back.to_owned(), words);
+                    }
+                    if !keys.iter().any(|k| k == back) {
+                        keys.push(back.to_owned());
+                    }
+                    last.insert(words, back.to_owned());
+                } else if status == texts::KEY_USED {
+                    others = others.saturating_add(1);
+                    match &key {
+                        None => bad("speaks of a key that nobody named"),
+                        Some(key) if under.get(key) == Some(&words) => bad("these are its words"),
+                        Some(_) => {}
+                    }
+                } else {
+                    if has == 0 {
+                        bad("not stored");
+                    }
+                    if let Some(key) = &key
+                        && new > 0
+                    {
+                        under.insert(key.clone(), words);
+                    }
+                }
+                before = all;
+            }
+        }
+        assert!(others > 0, "no key went to other words");
+        wrong
+    }
+
+    #[test]
+    fn whatever_words_a_key_goes_to_the_answers_agree_with_the_ledger() {
+        let wrong: Vec<String> = std::thread::scope(|s| {
+            let runs = [1, 2, 3, 4].map(|seed| s.spawn(move || random_words(seed)));
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// Whoever cannot prove to be the kernel of the discovery file gets no token.
@@ -538,7 +728,7 @@ mod tests {
         let mut w = Pair::new();
         let mut fresh = w.agent("alice");
         let mut used = w.agent("bob");
-        assert!(!used.tool("info", json!({})).is_error);
+        assert!(!used.tool("swarm_info", json!({})).is_error);
         w.kernel.as_ref().unwrap().signal("STOP");
         let start = Instant::now();
         let (a, b) = std::thread::scope(|s| {
@@ -623,12 +813,12 @@ mod tests {
 
         relay.lose("message.ack", || {});
         let mut bob = w.agent("bob");
-        let ids: Vec<Value> = bob.tool("inbox", json!({})).items().to_vec();
+        let ids: Vec<Value> = bob.tool("swarm_inbox", json!({})).items().to_vec();
         let id = &ids[0]["message_id"];
         drop(bob);
         let file = w.file("bob");
         let mut bob = Mcp::start(&home, &file, &[]);
-        let ack = bob.tool("ack", json!({"message_ids": [id], "unread_ok": true}));
+        let ack = bob.tool("swarm_ack", json!({"message_ids": [id], "unread_ok": true}));
         assert_eq!(ack.v["results"][0]["result"], "acknowledged", "{ack:?}");
     }
 
@@ -641,7 +831,7 @@ mod tests {
         let file = w.dir().join("credential");
         private(&file, token.as_bytes());
         let mut alice = Mcp::start(&home, &file, &[]);
-        assert!(!alice.tool("info", json!({})).is_error);
+        assert!(!alice.tool("swarm_info", json!({})).is_error);
         w.revoke(&credential);
         private(&file, w.token("alice").0.as_bytes());
         // The answer gets lost, and the way to the kernel too.
@@ -650,27 +840,30 @@ mod tests {
         let (from, to) = (found.clone(), hidden.clone());
         relay.lose("message.send", move || std::fs::rename(from, to).unwrap());
         let one = json!({"to": "bob", "summary": "s", "body": "one"});
-        let lost = alice.tool("send", one.clone());
+        let lost = alice.tool("swarm_send", one.clone());
         assert_eq!(lost.status(), texts::SEND_UNKNOWN, "{lost:?}");
         let key = lost.v["retry_key"].clone();
         std::fs::rename(hidden, found).unwrap();
         // Another process, as after a restart of the harness.
         let mut alice = Mcp::start(&home, &file, &[]);
         let with = |key: &Value, body: &str| json!({"to": "bob", "summary": "s", "body": body, "retry_key": key});
-        let sent = alice.tool("send", with(&key, "one"));
+        let sent = alice.tool("swarm_send", with(&key, "one"));
         assert_eq!(sent.status(), texts::STORED_EARLIER, "{sent:?}");
         assert_eq!(
-            alice.tool("send", with(&key, "other")).status(),
+            alice.tool("swarm_send", with(&key, "other")).status(),
             texts::KEY_USED
         );
         for key in ["1", "rk1_00", ""] {
-            let sent = alice.tool("send", with(&json!(key), "new"));
+            let sent = alice.tool("swarm_send", with(&json!(key), "new"));
             assert_eq!(sent.status(), texts::KEY_FOREIGN);
         }
         assert_eq!(w.messages().len(), 1);
         // With the key of a call that may have been stored, a refusal proves nothing.
         let carol = json!({"to": "nobody", "summary": "s", "body": "b", "retry_key": key});
-        assert_eq!(alice.tool("send", carol).status(), texts::SEND_UNKNOWN);
+        assert_eq!(
+            alice.tool("swarm_send", carol).status(),
+            texts::SEND_UNKNOWN
+        );
 
         let first = alice.send("bob", "twice").id().to_owned();
         let same = alice.send("bob", "twice");
@@ -680,7 +873,7 @@ mod tests {
         );
         let mut again = json!({"to": "bob", "summary": "a summary", "body": "twice"});
         again["again"] = json!(true);
-        assert_ne!(alice.tool("send", again).id(), first);
+        assert_ne!(alice.tool("swarm_send", again).id(), first);
         assert_eq!(w.messages().len(), 3);
     }
 
@@ -719,7 +912,7 @@ mod tests {
                 "s".into()
             };
             let input = json!({"to": "bob", "summary": summary, "body": body});
-            let got = alice.tool("send", input);
+            let got = alice.tool("swarm_send", input);
             assert!(!got.is_error, "{i}: {got:?}");
             sent.push((got.id().to_owned(), body));
         }
@@ -727,7 +920,7 @@ mod tests {
         let mut unread = BTreeSet::new();
         let mut input = json!({});
         loop {
-            let page = bob.tool("inbox", input.clone());
+            let page = bob.tool("swarm_inbox", input.clone());
             check(&page, LIMIT);
             assert_eq!(page.v["messages"], page.items().len());
             assert!(page.raw.find("\"cursor\"").unwrap_or(0) < 200);
@@ -755,7 +948,7 @@ mod tests {
         assert_eq!(listed, all);
         assert!(unread.len() > 5 && unread.len() < 40, "{}", unread.len());
 
-        let ack = bob.tool("ack", json!({"message_ids": all}));
+        let ack = bob.tool("swarm_ack", json!({"message_ids": all}));
         check(&ack, 8_192);
         for one in ack.v["results"].as_array().unwrap() {
             let id = one["message_id"].as_str().unwrap();
@@ -769,18 +962,18 @@ mod tests {
         for (id, body) in sent.iter().filter(|(id, _)| unread.contains(id)) {
             let (mut text, mut offset) = (String::new(), json!(0));
             while !offset.is_null() {
-                let early = bob.tool("ack", json!({"message_ids": [id]}));
+                let early = bob.tool("swarm_ack", json!({"message_ids": [id]}));
                 assert_eq!(early.v["results"][0]["result"], "not_read");
-                let part = bob.tool("read", json!({"message_id": id, "offset": offset}));
+                let part = bob.tool("swarm_read", json!({"message_id": id, "offset": offset}));
                 check(&part, LIMIT);
                 text.push_str(part.v["from_member"]["body"].as_str().unwrap());
                 offset = part.v["next_offset"].clone();
             }
             assert!(text == *body, "{id}");
-            let ack = bob.tool("ack", json!({"message_ids": [id]}));
+            let ack = bob.tool("swarm_ack", json!({"message_ids": [id]}));
             assert_eq!(ack.v["results"][0]["result"], "acknowledged");
         }
-        assert_eq!(bob.tool("inbox", json!({})).v["messages"], 0);
+        assert_eq!(bob.tool("swarm_inbox", json!({})).v["messages"], 0);
     }
 
     /// A body can grow six times on its way out. It leaves room for the messages behind it,
@@ -799,9 +992,9 @@ mod tests {
             ] {
                 let input = json!({"to": "bob", "summary": summary, "body": body,
                     "thread_id": thread});
-                assert!(!alice.tool("send", input).is_error);
+                assert!(!alice.tool("swarm_send", input).is_error);
             }
-            let page = bob.tool("inbox", json!({"thread_id": thread}));
+            let page = bob.tool("swarm_inbox", json!({"thread_id": thread}));
             check(&page, 16_384);
             assert_eq!(page.items().len(), 2, "{n}");
             without += usize::from(page.items()[0]["from_member"]["body"].is_null());
@@ -820,7 +1013,7 @@ mod tests {
             let body = format!("{n}{}", "\u{ad}".repeat(700));
             assert!(!alice.send("bob", &body).is_error);
         }
-        let page = w.agent("bob").tool("inbox", json!({}));
+        let page = w.agent("bob").tool("swarm_inbox", json!({}));
         check(&page, 16_384);
         assert!((1..8).contains(&page.items().len()), "{page:?}");
         for item in page.items() {
@@ -828,7 +1021,131 @@ mod tests {
         }
     }
 
+    /// The tool asks the kernel for several small pages and puts them into one result.
+    #[test]
+    fn a_result_of_the_inbox_is_as_full_as_it_can_be() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let mut alice = w.agent("alice");
+        for n in 0..14 {
+            let body = format!("{n} {}", "y".repeat(1_000));
+            assert!(!alice.send("bob", &body).is_error);
+        }
+        let mut bob = Mcp::start(&home, &w.file("bob"), &[]);
+        let page = bob.tool("swarm_inbox", json!({}));
+        check(&page, 16_384);
+        assert_eq!(
+            (page.v["messages"].clone(), &page.v["more"]),
+            (json!(10), &json!(true))
+        );
+        let asked = relay.asked.lock().unwrap();
+        assert!(asked.iter().filter(|m| *m == "message.inbox").count() > 1);
+        drop(asked);
+        // Another `limit` goes on at the same place.
+        let rest = bob.tool(
+            "swarm_inbox",
+            json!({"cursor": page.v["cursor"], "limit": 2}),
+        );
+        assert_eq!(rest.status(), texts::INBOX);
+        let bodies: Vec<&str> = rest
+            .items()
+            .iter()
+            .map(|i| i["from_member"]["body"].as_str().unwrap())
+            .collect();
+        assert!(bodies.len() == 2 && bodies[0].starts_with("10 ") && bodies[1].starts_with("11 "));
+        assert_eq!(
+            bob.tool("swarm_inbox", json!({"limit": 7})).v["messages"],
+            7
+        );
+
+        // The kernel fails in the second page. The messages of the first are marked as shown, so
+        // they go out.
+        let mut bob = Mcp::start(&home, &w.file("bob"), &[]);
+        relay.every(Some(Every {
+            method: "message.inbox",
+            after: 1,
+            ..unclear(false)
+        }));
+        let part = bob.tool("swarm_inbox", json!({}));
+        relay.every(None);
+        assert_eq!((part.status(), part.is_error), (texts::INBOX, false));
+        assert!((1..10).contains(&part.items().len()), "{part:?}");
+        let rest = bob.tool("swarm_inbox", json!({"cursor": part.v["cursor"]}));
+        let next = format!("{} ", part.items().len());
+        let body = rest.items()[0]["from_member"]["body"].as_str().unwrap();
+        assert!(body.starts_with(&next));
+
+        // A cursor that the kernel refuses, here that of another credential.
+        let mut bob = w.agent("bob");
+        let again = bob.tool("swarm_inbox", json!({"cursor": page.v["cursor"]}));
+        assert_eq!(
+            (again.status(), again.is_error),
+            (texts::INBOX_FROM_START, false)
+        );
+        assert!(
+            again.items()[0]["from_member"]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("0 ")
+        );
+        check(&again, 16_384);
+    }
+
     // ---------------------------------------------------------- refusals
+
+    /// The limits count bytes, and most of the world writes characters with more than one.
+    #[test]
+    fn a_text_that_is_too_long_is_told_its_length_in_bytes() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        for (name, max) in [("summary", 480), ("thread_title", 240), ("body", 196_608)] {
+            let text = "\u{4e2d}".repeat(max / 3);
+            let mut input = json!({"to": "bob", "summary": "s", "body": "b"});
+            input[name] = json!(text);
+            let got = alice.tool("swarm_send", input.clone());
+            assert_eq!(got.status(), texts::STORED_UNTIL, "{name}");
+            input[name] = json!(text + "\u{4e2d}");
+            let got = alice.tool("swarm_send", input);
+            let want = format!(
+                "The input `{name}` is too long: it has {} bytes of UTF-8, and at most {max} are \
+                 allowed. Nothing was sent.",
+                max + 3
+            );
+            assert_eq!((got.status(), got.is_error), (want.as_str(), true));
+        }
+        assert_eq!(w.messages().len(), 3);
+        let tools = alice.ask("tools/list", json!({}))["result"]["tools"].clone();
+        let inputs = &tools[0]["inputSchema"]["properties"];
+        for (name, max) in [("summary", 480), ("thread_title", 240), ("body", 196_608)] {
+            let says = inputs[name]["description"].as_str().unwrap();
+            assert!(
+                says.contains(&format!("t most {max} bytes of UTF-8")),
+                "{says}"
+            );
+            assert_eq!(says.contains("without a line break"), name != "body");
+        }
+        assert_eq!(inputs["tag"]["type"], "string");
+    }
+
+    #[test]
+    fn a_kernel_with_too_much_to_do_says_how_long_to_wait() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let mut alice = Mcp::start(&home, &w.file("alice"), &[]);
+        let busy = json!({"code": "busy", "message": "m", "data": {"retry_after_ms": 60_000}});
+        relay.every(Some(Every {
+            error: busy,
+            ..unclear(false)
+        }));
+        let got = alice.send("bob", "one");
+        assert_eq!((got.status(), got.is_error), (texts::LATER, true));
+        assert_eq!(got.v["wait_ms"], 60_000);
+        relay.every(None);
+        assert_eq!(alice.send("bob", "one").status(), texts::STORED_UNTIL);
+        assert_eq!(w.messages().len(), 1);
+    }
 
     #[test]
     fn every_refusal_has_its_own_fixed_text() {
@@ -838,22 +1155,22 @@ mod tests {
         assert!(node.is_object());
         for (tool, input, status) in [
             (
-                "send",
+                "swarm_send",
                 json!({"to": "carol", "summary": "s", "body": "b"}),
                 texts::NOT_NOW,
             ),
             (
-                "send",
+                "swarm_send",
                 json!({"to": "nobody", "summary": "s", "body": "b"}),
                 texts::NO_MEMBER,
             ),
             (
-                "send",
+                "swarm_send",
                 json!({"to": "bob", "summary": "s", "body": "b"}),
                 texts::TO_SELF,
             ),
             (
-                "read",
+                "swarm_read",
                 json!({"message_id": "node_0123456789ABCDEFGHJKMNPQRS:1"}),
                 texts::NO_MESSAGE,
             ),
@@ -862,26 +1179,26 @@ mod tests {
             assert_eq!((got.status(), got.is_error), (status, true), "{input}");
         }
         for (tool, input, name) in [
-            ("send", json!({"summary": "s", "body": "b"}), "to"),
+            ("swarm_send", json!({"summary": "s", "body": "b"}), "to"),
             (
-                "send",
+                "swarm_send",
                 json!({"to": "alice", "summary": "a\nb", "body": "b"}),
                 "summary",
             ),
             (
-                "send",
+                "swarm_send",
                 json!({"to": "alice", "summary": "s", "body": ""}),
                 "body",
             ),
             (
-                "send",
+                "swarm_send",
                 json!({"to": "alice", "summary": "s", "body": "b", "tag": "x"}),
                 "tag",
             ),
-            ("read", json!({"message_id": "1"}), "message_id"),
-            ("inbox", json!({"limit": 0}), "limit"),
-            ("inbox", json!({"limit": 201}), "limit"),
-            ("ack", json!({"message_ids": []}), "message_ids"),
+            ("swarm_read", json!({"message_id": "1"}), "message_id"),
+            ("swarm_inbox", json!({"limit": 0}), "limit"),
+            ("swarm_inbox", json!({"limit": 201}), "limit"),
+            ("swarm_ack", json!({"message_ids": []}), "message_ids"),
         ] {
             let got = bob.tool(tool, input.clone());
             assert!(
@@ -889,13 +1206,13 @@ mod tests {
                 "{got:?}"
             );
         }
-        assert!(bob.tool("info", json!({"x": 1})).is_error);
+        assert!(bob.tool("swarm_info", json!({"x": 1})).is_error);
         assert!(
-            !bob.tool("inbox", json!({"thread_id": null, "cursor": null}))
+            !bob.tool("swarm_inbox", json!({"thread_id": null, "cursor": null}))
                 .is_error
         );
         // A cursor of another credential starts at the first page.
-        assert!(!bob.tool("inbox", json!({"cursor": "abc"})).is_error);
+        assert!(!bob.tool("swarm_inbox", json!({"cursor": "abc"})).is_error);
         assert_eq!(w.messages().len(), 0);
     }
 
@@ -943,11 +1260,20 @@ mod tests {
             .iter()
             .map(|t| &t["name"])
             .collect();
-        assert_eq!(names, ["send", "inbox", "read", "ack", "info"]);
+        assert_eq!(
+            names,
+            [
+                "swarm_send",
+                "swarm_inbox",
+                "swarm_read",
+                "swarm_ack",
+                "swarm_info"
+            ]
+        );
         for tool in list["tools"].as_array().unwrap() {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
-        let call = m.ask("tools/call", json!({"name": "info"}))["result"].clone();
+        let call = m.ask("tools/call", json!({"name": "swarm_info"}))["result"].clone();
         assert_eq!(
             (&call["resultType"], &call["isError"]),
             (&json!("complete"), &json!(false))
@@ -1062,7 +1388,8 @@ mod tests {
         let mut output = server;
         let served =
             std::thread::spawn(move || mcp::serve(input, &mut output, Tools::new(options, 0)));
-        let ask = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"info"}}"#;
+        let ask =
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_info"}}"#;
         for n in 1..=2 {
             client.write_all(ask).unwrap();
             client.write_all(b"\n").unwrap();

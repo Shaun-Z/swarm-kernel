@@ -1,6 +1,7 @@
-//! The five tools of an agent: `send`, `inbox`, `read`, `ack` and `info`. What a tool returns is
-//! JSON text for a model. Only the field `status` and the fields beside it speak about the
-//! kernel; everything that a member wrote stands in `from_member`.
+//! The five tools of an agent: `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack` and
+//! `swarm_info`. What a tool returns is JSON text for a model. Only the field `status` and the
+//! fields beside it speak about the kernel; everything that a member wrote stands in
+//! `from_member`.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -70,6 +71,12 @@ fn render(value: &impl Serialize) -> String {
 enum Invalid {
     /// This one is missing or not valid.
     Input(&'static str),
+    /// This text has more bytes than the kernel takes.
+    Long {
+        name: &'static str,
+        bytes: usize,
+        max: usize,
+    },
     /// The tool has no such input.
     Extra,
 }
@@ -79,6 +86,10 @@ impl Invalid {
         match self {
             Self::Input(name) => format!(
                 "The input `{name}` is missing or not valid. See the input schema of this tool."
+            ),
+            Self::Long { name, bytes, max } => format!(
+                "The input `{name}` is too long: it has {bytes} bytes of UTF-8, and at most {max} \
+                 are allowed."
             ),
             Self::Extra => {
                 "This tool does not have one of these inputs. See its input schema.".to_owned()
@@ -93,7 +104,7 @@ impl From<Invalid> for Answer {
     }
 }
 
-/// Why `send` did not come to `message.send`.
+/// Why `swarm_send` did not come to `message.send`.
 enum Before {
     Invalid(Invalid),
     Why(Why),
@@ -123,7 +134,7 @@ impl From<Before> for Answer {
     }
 }
 
-/// The input of `send` without its key.
+/// The input of `swarm_send` without its key.
 struct Draft {
     to: Str<MemberId>,
     summary: Summary,
@@ -139,10 +150,14 @@ impl Draft {
     fn new(mut args: Args) -> Result<Self, Invalid> {
         let draft = Self {
             to: args.required("to")?,
-            summary: args.required("summary")?,
-            body: args.required("body")?,
+            summary: args
+                .text("summary", Summary::MAX_BYTES)?
+                .ok_or(Invalid::Input("summary"))?,
+            body: args
+                .text("body", Body::MAX_BYTES)?
+                .ok_or(Invalid::Input("body"))?,
             thread: args.optional("thread_id")?,
-            title: args.optional("thread_title")?,
+            title: args.text("thread_title", ThreadTitle::MAX_BYTES)?,
             tag: args.optional("tag")?,
             reply_to: args.optional("reply_to")?,
             again: args.optional("again")?.unwrap_or_default(),
@@ -187,6 +202,19 @@ impl Args {
 
     fn required<T: DeserializeOwned>(&mut self, name: &'static str) -> Result<T, Invalid> {
         self.optional(name)?.ok_or(Invalid::Input(name))
+    }
+
+    /// A text with a limit in bytes. JSON Schema counts characters, so a model cannot know from
+    /// the schema alone that a text is too long.
+    fn text<T: DeserializeOwned>(
+        &mut self,
+        name: &'static str,
+        max: usize,
+    ) -> Result<Option<T>, Invalid> {
+        match self.0.get(name).and_then(Value::as_str).map(str::len) {
+            Some(bytes) if bytes > max => Err(Invalid::Long { name, bytes, max }),
+            _ => self.optional(name),
+        }
     }
 
     /// Nothing may be left: an input that is silently ignored would mislead the model.
@@ -412,11 +440,11 @@ impl Tools {
     pub fn call(&mut self, name: &str, input: Object) -> Option<Answer> {
         let args = Args(input);
         let done = match name {
-            "send" => self.send(args),
-            "inbox" => self.inbox(args),
-            "read" => self.read(args),
-            "ack" => self.ack(args),
-            "info" => self.info(args),
+            "swarm_send" => self.send(args),
+            "swarm_inbox" => self.inbox(args),
+            "swarm_read" => self.read(args),
+            "swarm_ack" => self.ack(args),
+            "swarm_info" => self.info(args),
             _ => return None,
         };
         Some(done.unwrap_or_else(|error| error))
@@ -476,7 +504,8 @@ impl Tools {
                 && named(params)
                 && draft.repeats(params, retry_key.is_some())
         });
-        let before = retry_key.is_some() || earlier.is_some();
+        let mut before = retry_key.is_some() || earlier.is_some();
+        let only_remembered = retry_key.is_none() && earlier.is_some();
         let mut params = match earlier.cloned() {
             Some(params) => params,
             None => Value::Object(self.params(&draft, deadline).map_err(unclear)?),
@@ -484,27 +513,52 @@ impl Tools {
         let same = content_of(&params);
         if !before
             && !draft.again
-            && let Some(Fate::Stored(id)) = self.sends.last(&same, Instant::now())
+            && let Some(answer) = self.same_again(&same)
         {
-            return Ok(Answer::ok(&Sent {
-                status: texts::SAME_AGAIN,
-                message_id: id,
-                stored_at: None,
-                waits_until: None,
-            }));
+            return Ok(answer);
         }
         let known = params.get("idempotency_key").and_then(Value::as_str);
         let known = known.map(str::to_owned).or(retry_key);
-        let Some(key) = known.or_else(key::new) else {
+        let Some(mut key) = known.or_else(key::new) else {
             return Err(Answer::error(texts::NO_RANDOM));
         };
         if let Some(params) = params.as_object_mut() {
             params.insert("idempotency_key".into(), json!(key));
         }
-        match self.agent.call(Method::MessageSend, &params, deadline) {
-            Ok(done) => self.stored(same, before, &done, deadline),
+        let mut result = self.agent.call(Method::MessageSend, &params, deadline);
+        if only_remembered && result.as_ref().is_err_and(is_other_content) {
+            // The model used the key of this send for other words, and those are stored under it.
+            // So this one is stored nowhere. Only this one is forgotten: another entry with the
+            // key may be the stored message.
+            self.sends.forget_unknown(&same);
+            if let Some(answer) = self.same_again(&same) {
+                return Ok(answer);
+            }
+            let Some(new) = key::new() else {
+                return Err(Answer::error(texts::NO_RANDOM));
+            };
+            key = new;
+            before = false;
+            if let Some(params) = params.as_object_mut() {
+                params.insert("idempotency_key".into(), json!(key));
+            }
+            result = self.agent.call(Method::MessageSend, &params, deadline);
+        }
+        match result {
+            Ok(done) => self.stored(same, before, &key, &done, deadline),
             Err(failed) => self.not_stored(same, before, &key, params, &failed),
         }
+    }
+
+    /// The answer when exactly this was stored a short time ago.
+    fn same_again(&self, same: &Content) -> Option<Answer> {
+        let id = self.sends.stored(same, Instant::now())?;
+        Some(Answer::ok(&Sent {
+            status: texts::SAME_AGAIN,
+            message_id: id,
+            stored_at: None,
+            waits_until: None,
+        }))
     }
 
     /// The params of `message.send` without a key.
@@ -536,6 +590,7 @@ impl Tools {
         &mut self,
         same: Content,
         before: bool,
+        key: &str,
         done: &Done,
         deadline: Instant,
     ) -> Result<Answer, Answer> {
@@ -548,6 +603,7 @@ impl Tools {
             .map_err(|_| Answer::error(texts::STORED_SOMEHOW))?;
         let id = short(&answer.message_id);
         let fate = Fate::Stored(id.clone());
+        self.sends.key_is_of(key, &same);
         self.sends.note(same, fate, Instant::now());
         // Only for the times. The message is stored, whatever this answers.
         let message = self.message(&answer.message_id, deadline).ok();
@@ -583,14 +639,14 @@ impl Tools {
             _ => None,
         };
         let reason = refusal.and_then(|r| r.reason.as_deref());
-        if refusal.is_some_and(|r| r.is(ErrorCode::Conflict)) {
-            if reason == Some("already_committed") {
-                self.sends.note(same, Fate::Unknown(params), Instant::now());
-                return Ok(Answer::ok(&json!({ "status": texts::STORED_SOMEHOW })));
-            }
-            if reason.is_none() && before {
-                return Err(Answer::error(texts::KEY_USED));
-            }
+        if before && is_other_content(failed) {
+            return Err(Answer::error(texts::KEY_USED));
+        }
+        if refusal.is_some_and(|r| r.is(ErrorCode::Conflict)) && reason == Some("already_committed")
+        {
+            self.sends.key_is_of(key, &same);
+            self.sends.note(same, Fate::Unknown(params), Instant::now());
+            return Ok(Answer::ok(&json!({ "status": texts::STORED_SOMEHOW })));
         }
         // A kernel that failed, or that answers what this program does not know, may have
         // stored the message.
@@ -627,6 +683,7 @@ impl Tools {
         let mut listed: Vec<String> = Vec::new();
         let mut used = HEADER;
         let mut more = true;
+        let mut from_start = false;
         while more && listed.len() < limit {
             let free = self.result_bytes.saturating_sub(used);
             if !listed.is_empty() && free < ONE_MORE {
@@ -654,6 +711,7 @@ impl Tools {
                 }) if cursor.is_some() && r.is(ErrorCode::InvalidParams) => {
                     // A cursor belongs to the credential, and that was renewed (D8).
                     cursor = None;
+                    from_start = true;
                     continue;
                 }
                 Err(failed) => return Err(refuse(&failed.why)),
@@ -679,7 +737,11 @@ impl Tools {
         }
         let you = self.agent.identity().map(|i| i.member_id.0.to_string());
         let head = render(&json!({
-            "status": if listed.is_empty() { texts::INBOX_EMPTY } else { texts::INBOX },
+            "status": match (listed.is_empty(), from_start) {
+                (true, _) => texts::INBOX_EMPTY,
+                (false, true) => texts::INBOX_FROM_START,
+                (false, false) => texts::INBOX,
+            },
         }));
         // Written by hand to have the short facts first: a harness that cuts a result cuts its
         // middle or its end.
@@ -918,6 +980,11 @@ impl Tools {
     }
 }
 
+/// The kernel has a message with other content under the key of this call.
+fn is_other_content(failed: &Failed) -> bool {
+    matches!(&failed.why, Why::Refused(r) if r.is(ErrorCode::Conflict) && r.reason.is_none())
+}
+
 /// The end of a send of which nobody knows whether the message is stored.
 fn unknown(retry_key: &str, reason: Option<&str>) -> Answer {
     Answer {
@@ -955,7 +1022,7 @@ pub fn definitions() -> Value {
     let id = json!({"type": "string", "description": "A `message_id` from an earlier result."});
     json!([
         {
-            "name": "send",
+            "name": "swarm_send",
             "description": "Send a message to another member of your swarm. The kernel stores it; \
                 the recipient reads it later. When a result is unknown, repeat the call with the \
                 `retry_key` of that result.",
@@ -963,14 +1030,19 @@ pub fn definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "to": {"type": "string", "description": "The member ID of the recipient."},
-                    "summary": {"type": "string", "minLength": 1, "maxLength": 480,
-                        "description": "One line: what this is about."},
-                    "body": {"type": "string", "minLength": 1, "maxLength": 196_608,
-                        "description": "The whole message."},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": Summary::MAX_BYTES,
+                        "description": format!("One line without a line break: what this is about. At \
+                            most {} bytes of UTF-8.", Summary::MAX_BYTES)},
+                    "body": {"type": "string", "minLength": 1, "maxLength": Body::MAX_BYTES,
+                        "description": format!("The whole message. At most {} bytes of UTF-8.",
+                            Body::MAX_BYTES)},
                     "thread_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
                         "description": "The topic. Left out: the thread of `reply_to`, or `general`."},
-                    "thread_title": {"type": "string", "minLength": 1, "maxLength": 240},
-                    "tag": {"enum": ["task", "question", "update", "report", "blocker", "decision"]},
+                    "thread_title": {"type": "string", "minLength": 1, "maxLength": ThreadTitle::MAX_BYTES,
+                        "description": format!("One line without a line break. At most {} bytes \
+                            of UTF-8.", ThreadTitle::MAX_BYTES)},
+                    "tag": {"type": "string",
+                        "enum": ["task", "question", "update", "report", "blocker", "decision"]},
                     "reply_to": id,
                     "retry_key": {"type": "string",
                         "description": "Only from an earlier result of this tool."},
@@ -982,11 +1054,11 @@ pub fn definitions() -> Value {
             }
         },
         {
-            "name": "inbox",
-            "description": format!("List the messages that wait for you. Nothing wakes you when \
-                one arrives, so call this at the start, between steps and before you finish. A \
-                message stays here until you acknowledge it with `ack`. A `body` of null did not \
-                fit: call `read`. Only `status` speaks about the kernel. {}", texts::NOTE),
+            "name": "swarm_inbox",
+            "description": format!("List the messages that wait for you. You may not be told \
+                when one arrives, so call this at the start, between steps and before you finish. A \
+                message stays here until you acknowledge it with `swarm_ack`. A `body` of null did \
+                not fit: call `swarm_read`. Only `status` speaks about the kernel. {}", texts::NOTE),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1000,7 +1072,7 @@ pub fn definitions() -> Value {
             }
         },
         {
-            "name": "read",
+            "name": "swarm_read",
             "description": format!("Read one message, or the next part of a long one. For a \
                 message of your own, `outcome` says what became of it. Only `status` and \
                 `outcome` speak about the kernel. {}", texts::NOTE),
@@ -1016,7 +1088,7 @@ pub fn definitions() -> Value {
             }
         },
         {
-            "name": "ack",
+            "name": "swarm_ack",
             "description": "Acknowledge messages when you have taken them in. They are not \
                 delivered to you again after that.",
             "inputSchema": {
@@ -1032,7 +1104,7 @@ pub fn definitions() -> Value {
             }
         },
         {
-            "name": "info",
+            "name": "swarm_info",
             "description": "Who you are in the swarm, and until when you have access.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }

@@ -41,12 +41,13 @@ pub(crate) enum Fate {
 pub(crate) struct Sends(VecDeque<(Instant, Content, Fate)>);
 
 impl Sends {
-    /// The last send of this content that is not too long ago.
-    pub(crate) fn last(&self, content: &Content, now: Instant) -> Option<&Fate> {
+    /// The ID of this content when it was stored not too long ago.
+    pub(crate) fn stored(&self, content: &Content, now: Instant) -> Option<&str> {
         let recent = |at: &Instant| now.saturating_duration_since(*at) < SEND_LIFE;
-        let mut newest_first = self.0.iter().rev();
-        let found = newest_first.find(|(at, c, _)| c == content && recent(at));
-        found.map(|(_, _, fate)| fate)
+        self.0.iter().rev().find_map(|(at, c, fate)| match fate {
+            Fate::Stored(id) if c == content && recent(at) => Some(id.as_str()),
+            _ => None,
+        })
     }
 
     /// The params of the newest send with an unknown end that `is_it` accepts. The first argument
@@ -65,8 +66,29 @@ impl Sends {
         })
     }
 
+    /// The kernel has this content under the key. So nothing else is stored under it.
+    pub(crate) fn key_is_of(&mut self, key: &str, content: &Content) {
+        self.0.retain(|(_, c, fate)| {
+            let other = match fate {
+                Fate::Unknown(params) => params.get("idempotency_key").and_then(Value::as_str),
+                Fate::Stored(_) => None,
+            };
+            c == content || other != Some(key)
+        });
+    }
+
+    /// This content is not stored under the key that its send with an unknown end had.
+    pub(crate) fn forget_unknown(&mut self, content: &Content) {
+        let unknown = |fate: &Fate| matches!(fate, Fate::Unknown(_));
+        self.0.retain(|(_, c, fate)| c != content || !unknown(fate));
+    }
+
+    /// The end of a send. An unknown one does not take away that the same was stored before.
     pub(crate) fn note(&mut self, content: Content, fate: Fate, now: Instant) {
-        self.0.retain(|(_, c, _)| *c != content);
+        self.forget_unknown(&content);
+        if matches!(fate, Fate::Stored(_)) {
+            self.0.retain(|(_, c, _)| *c != content);
+        }
         while self.0.len() >= SENDS {
             self.0.pop_front();
         }
@@ -130,19 +152,23 @@ mod tests {
         for i in 0..SENDS {
             sends.note(id(i), Fate::Stored(i.to_string()), start);
         }
-        assert!(sends.last(&id(0), start).is_some());
+        assert!(sends.stored(&id(0), start).is_some());
         sends.note(id(SENDS), Fate::Stored("new".into()), start);
-        assert!(sends.last(&id(0), start).is_none());
-        assert!(sends.last(&id(1), start).is_some());
+        assert!(sends.stored(&id(0), start).is_none());
+        assert!(sends.stored(&id(1), start).is_some());
         let later = |s| start.checked_add(Duration::from_secs(s)).unwrap();
-        assert!(sends.last(&id(1), later(599)).is_some());
-        assert!(sends.last(&id(1), later(600)).is_none());
+        assert!(sends.stored(&id(1), later(599)).is_some());
+        assert!(sends.stored(&id(1), later(600)).is_none());
         // The newer fate takes the place of the older one.
         sends.note(id(1), Fate::Stored("again".into()), later(599));
-        assert_eq!(
-            sends.last(&id(1), later(601)),
-            Some(&Fate::Stored("again".into()))
-        );
+        assert_eq!(sends.stored(&id(1), later(601)), Some("again"));
+        // An unknown end of a repeat does not hide that it is stored.
+        sends.note(id(1), Fate::Unknown(Value::Null), later(602));
+        assert!(sends.unknown(later(602), |_, _| true).is_some());
+        assert_eq!(sends.stored(&id(1), later(602)), Some("again"));
+        sends.forget_unknown(&id(1));
+        assert!(sends.unknown(later(602), |_, _| true).is_none());
+        assert_eq!(sends.stored(&id(1), later(602)), Some("again"));
     }
 
     #[test]

@@ -510,8 +510,6 @@ mod tests {
         let at = first["next_cursor"].clone();
         for (caller, p) in [
             (&second, json!({"limit": 1, "cursor": at})),
-            (&who, json!({"limit": 2, "cursor": at})),
-            (&who, json!({"cursor": at})),
             (&who, json!({"limit": 1, "thread_id": "t", "cursor": at})),
         ] {
             let r = try_inbox(&mut h, caller, &p);
@@ -525,6 +523,10 @@ mod tests {
         assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
         let r = inbox(&mut h, &who, &json!({"limit": 1, "cursor": at}));
         assert_eq!(numbers(&r), [2]);
+        // `limit` only says how long the page is.
+        for p in [json!({"limit": 2, "cursor": at}), json!({"cursor": at})] {
+            assert_eq!(numbers(&inbox(&mut h, &who, &p)), [2, 3], "{p}");
+        }
     }
 
     /// Retention removes the message a cursor names. The next page leaves out nothing that

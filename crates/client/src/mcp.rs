@@ -230,8 +230,8 @@ fn id_of(line: &[u8]) -> Option<Value> {
 const UNREADABLE: &str = "This request has text or a value that cannot be read, for example half \
 of a character that is written as two \\u escapes, or too many levels. Nothing was done.";
 
-const INSTRUCTIONS: &str = "Messages between the members of your swarm. Call `inbox` at the \
-start, between steps and before you finish.";
+const INSTRUCTIONS: &str = "Messages between the members of your swarm. Call `swarm_inbox` at \
+the start, between steps and before you finish.";
 
 fn server() -> Value {
     json!({"name": "swarm-kernel", "version": env!("CARGO_PKG_VERSION")})

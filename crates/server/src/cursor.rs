@@ -49,7 +49,8 @@ pub fn tag(principal: &PrincipalRef, params: &MessageListParams) -> Result<[u8; 
 }
 
 /// The tag binding a `message.inbox` cursor, of the same layout, to its credential and
-/// params. `max_bytes` can change from page to page.
+/// params. `max_bytes` and `limit` only say how long a page is, so they can change from page
+/// to page.
 pub fn inbox_tag(
     principal: &PrincipalRef,
     params: &MessageInboxParams,
@@ -57,6 +58,7 @@ pub fn inbox_tag(
     let mut unbound = params.clone();
     unbound.cursor = None;
     unbound.max_bytes = None;
+    unbound.limit = None;
     bound_tag(b"swarm-kernel/inbox-cursor/1", principal, &unbound)
 }
 
