@@ -130,8 +130,8 @@ impl Agent {
     ) -> Result<Done, Failed> {
         let mut maybe_done = false;
         let mut thrown_out = false;
-        // The last `busy`. A try that then only runs out of time does not take its place: the
-        // caller would hear that there is no kernel.
+        // The last `busy`, until a try may have arrived. A try that only runs out of time does
+        // not take its place: the caller would hear that there is no kernel.
         let mut busy = None;
         loop {
             let error = match self.attempt(method, params, deadline) {
@@ -159,6 +159,7 @@ impl Agent {
                 Attempt::ThrownOut if !thrown_out => {
                     thrown_out = true;
                     maybe_done = true;
+                    busy = None;
                     (Why::Ended, Duration::ZERO)
                 }
                 Attempt::ThrownOut => {
