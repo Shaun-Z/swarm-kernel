@@ -17,7 +17,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use swarm_kernel_client::agent::Options;
+    use swarm_kernel_client::agent::{Agent, Options, Why};
     use swarm_kernel_client::connection::{CallError, Connection, Stream};
     use swarm_kernel_client::discovery::Discovery;
     use swarm_kernel_client::texts;
@@ -26,7 +26,7 @@ mod tests {
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_proto::handshake::ClientRole;
 
-    use super::common::mcp::{Pair, mode, private};
+    use super::common::mcp::{Every, Pair, Relay, mode, private};
     use super::common::{frame, text};
 
     type Change = fn(&Value) -> String;
@@ -204,6 +204,62 @@ mod tests {
         });
         let (got, is_error) = call(&mut tools(&home, &file), "swarm_info", &json!({}));
         assert_eq!((text(&got["status"]), is_error), (texts::ENDED, true));
+    }
+
+    /// A `busy` from before an attempt that the kernel may have carried out is not what the call
+    /// got in the end (SPEC §12.7, `this_call`).
+    #[test]
+    fn a_busy_does_not_outlive_an_attempt_that_may_have_arrived() {
+        for thrown_out in [false, true] {
+            let mut w = Pair::new();
+            let file = w.file("alice");
+            let (home, listener) = w.detour("k.sock");
+            let relay = Relay::start(listener, w.home.socket());
+            let every = |carry, error| {
+                let (method, after) = ("message.send", 0);
+                relay.every(Some(Every {
+                    method,
+                    after,
+                    carry,
+                    error,
+                }));
+            };
+            every(
+                false,
+                json!({"code": "busy", "message": "x", "data": {"retry_after_ms": 1_000}}),
+            );
+            let mut options = Options::new(home, file);
+            options.call = Duration::from_millis(3_000);
+            let deadline = Instant::now() + options.call;
+            let failed = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !relay.asked.lock().unwrap().contains(&"message.send".into()) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // The answer is on its way, and the next attempt comes a second later.
+                    std::thread::sleep(Duration::from_millis(300));
+                    if thrown_out {
+                        every(true, json!({"code": "unauthenticated", "message": "x"}));
+                    } else {
+                        relay.every(None);
+                        relay.lose("message.send", || {});
+                    }
+                    let opened = relay.opened[0].load(Ordering::SeqCst);
+                    *relay.silent_after.lock().unwrap() = Some(opened);
+                });
+                let send = json!({"to": "bob", "thread_id": "general", "summary": "s", "body": "b",
+                    "idempotency_key": "one"});
+                Agent::new(options)
+                    .call(Method::MessageSend, &send, deadline)
+                    .unwrap_err()
+            });
+            assert_eq!(w.messages().len(), 1);
+            assert_eq!(
+                (&failed.why, failed.maybe_done),
+                (&Why::Unreachable, true),
+                "{thrown_out}"
+            );
+        }
     }
 
     /// `busy` without a time asks for no repeat (§4), so the model does not wait for one.
