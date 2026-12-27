@@ -43,6 +43,22 @@ impl Sends {
         found.map(|(_, _, fate)| fate)
     }
 
+    /// The params of the newest send with an unknown end that `is_it` accepts. The first argument
+    /// says whether it is not too long ago.
+    pub(crate) fn unknown(
+        &self,
+        now: Instant,
+        is_it: impl Fn(bool, &Value) -> bool,
+    ) -> Option<&Value> {
+        self.0.iter().rev().find_map(|(at, _, fate)| match fate {
+            Fate::Unknown(params) => {
+                let recent = now.saturating_duration_since(*at) < SEND_LIFE;
+                is_it(recent, params).then_some(params)
+            }
+            Fate::Stored(_) => None,
+        })
+    }
+
     pub(crate) fn note(&mut self, content: Content, fate: Fate, now: Instant) {
         self.0.retain(|(_, c, _)| *c != content);
         while self.0.len() >= SENDS {

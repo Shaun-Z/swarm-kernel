@@ -147,14 +147,17 @@ impl Agent {
                 }
                 Attempt::Unreachable => (Why::Unreachable, PAUSE),
                 // The credential ended while the connection was open. There may be a new one.
+                // The kernel says so in place of the result of a call that it has carried out,
+                // too (§15.16).
                 Attempt::ThrownOut if !thrown_out => {
                     thrown_out = true;
+                    maybe_done = true;
                     (Why::Ended, Duration::ZERO)
                 }
                 Attempt::ThrownOut => {
                     return Err(Failed {
                         why: Why::Ended,
-                        maybe_done,
+                        maybe_done: true,
                     });
                 }
                 Attempt::Final(Why::Refused(r)) if r.is(ErrorCode::Busy) => match r.retry_after {

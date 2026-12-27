@@ -334,7 +334,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 /// Stands between a client and the kernel, and can lose the answer to one call.
 #[derive(Clone, Default)]
 pub struct Relay {
-    lose: Arc<Mutex<Option<(String, Hook)>>>,
+    /// The method, whether the client hears `unauthenticated`, and what runs before.
+    lose: Arc<Mutex<Option<(String, bool, Hook)>>>,
     refuse: Arc<Mutex<Option<String>>>,
     /// The connections that were opened and those that ended.
     pub opened: Arc<[AtomicU32; 2]>,
@@ -362,7 +363,13 @@ impl Relay {
     /// The kernel gets the next call of `method` and answers it. Then `then` runs, and the
     /// connection ends without the answer.
     pub fn lose(&self, method: &str, then: impl FnOnce() + Send + 'static) {
-        *self.lose.lock().unwrap() = Some((method.to_owned(), Box::new(then)));
+        *self.lose.lock().unwrap() = Some((method.to_owned(), false, Box::new(then)));
+    }
+
+    /// As [`Self::lose`], but the client gets `unauthenticated` in place of the answer. So does
+    /// the kernel when a credential ends after the write (§15.16).
+    pub fn fence(&self, method: &str, then: impl FnOnce() + Send + 'static) {
+        *self.lose.lock().unwrap() = Some((method.to_owned(), true, Box::new(then)));
     }
 
     /// The next call of `method` gets `unauthenticated` instead of reaching the kernel, and the
@@ -384,11 +391,11 @@ impl Relay {
             let asked: Value = serde_json::from_slice(&bytes)?;
             let method = text(&asked["method"]).to_owned();
             self.asked.lock().unwrap().push(method.clone());
+            let error = json!({"code": "unauthenticated", "message": "ended"});
+            let ended = json!({"id": asked["id"], "error": error}).to_string();
             let refused = self.refuse.lock().unwrap().take_if(|m| *m == method);
             if refused.is_some() {
-                let error = json!({"code": "unauthenticated", "message": "ended"});
-                let answer = json!({"id": asked["id"], "error": error}).to_string();
-                return client.write_all(&frame(answer.as_bytes()));
+                return client.write_all(&frame(ended.as_bytes()));
             }
             kernel.write_all(&frame(&bytes))?;
             let answer = loop {
@@ -402,11 +409,14 @@ impl Relay {
             let mut lose = self.lose.lock().unwrap();
             if lose
                 .as_ref()
-                .is_some_and(|(method, _)| asked["method"] == **method)
+                .is_some_and(|(method, _, _)| asked["method"] == **method)
             {
-                let (_, then) = lose.take().unwrap();
+                let (_, say, then) = lose.take().unwrap();
                 drop(lose);
                 then();
+                if say {
+                    client.write_all(&frame(ended.as_bytes()))?;
+                }
                 return Ok(());
             }
             drop(lose);

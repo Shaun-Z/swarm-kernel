@@ -22,8 +22,8 @@ pub const SAME_AGAIN: &str = "You sent exactly this a short time ago, and it is 
 was sent now. To send it again, repeat the call with `again: true`.";
 pub const SEND_UNKNOWN: &str = "It is unknown whether the message was stored. To try again, \
 repeat the call with this `retry_key`: the kernel then stores the message at most once.";
-pub const ACK_UNKNOWN: &str = "The kernel did not answer. It is unknown whether the messages are \
-acknowledged. You can repeat the call.";
+pub const ACK_UNKNOWN: &str =
+    "It is unknown whether the messages are acknowledged. You can repeat the call.";
 pub const UNREACHABLE: &str = "The kernel is not reachable. Nothing was sent.";
 pub const ENDED: &str = "Your access to the swarm has ended. Tell your user. Do not retry.";
 pub const NO_CREDENTIAL: &str = "This program cannot read its credential for the swarm. Tell \
@@ -35,8 +35,9 @@ pub const LATER: &str = "The kernel has too much to do for this now. Try again l
 pub const TOO_LARGE: &str = "This is too large for the kernel. Nothing was sent.";
 pub const KEY_FOREIGN: &str = "Only a `retry_key` from an earlier result of this tool works. \
 Nothing was sent. For a new message, leave `retry_key` out.";
-pub const KEY_USED: &str = "This `retry_key` belongs to a message with other content. Nothing was \
-sent now. For a new message, leave `retry_key` out.";
+pub const KEY_USED: &str = "This `retry_key` belongs to a message with other content, and that \
+message is stored. Do not send that one again. Nothing was sent now. For another message, leave \
+`retry_key` out.";
 pub const NO_RANDOM: &str = "This program got no random numbers from the system. Nothing was \
 sent. Tell your user.";
 pub const NO_MEMBER: &str = "There is no such member, or the message in `reply_to` is not visible \

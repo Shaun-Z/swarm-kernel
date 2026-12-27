@@ -66,15 +66,108 @@ fn render(value: &impl Serialize) -> String {
     escape::json(&serde_json::to_string(value).unwrap_or_default())
 }
 
-/// The input `0` is missing or not valid.
-struct Invalid(&'static str);
+/// What is wrong with the input of a tool.
+enum Invalid {
+    /// This one is missing or not valid.
+    Input(&'static str),
+    /// The tool has no such input.
+    Extra,
+}
+
+impl Invalid {
+    fn text(&self) -> String {
+        match self {
+            Self::Input(name) => format!(
+                "The input `{name}` is missing or not valid. See the input schema of this tool."
+            ),
+            Self::Extra => {
+                "This tool does not have one of these inputs. See its input schema.".to_owned()
+            }
+        }
+    }
+}
 
 impl From<Invalid> for Answer {
-    fn from(Invalid(name): Invalid) -> Self {
-        Self::error(&format!(
-            "The input `{name}` is missing or not valid. See the input schema of this tool. \
-             Nothing was sent."
-        ))
+    fn from(invalid: Invalid) -> Self {
+        Self::error(&format!("{} Nothing was sent.", invalid.text()))
+    }
+}
+
+/// Why `send` did not come to `message.send`.
+enum Before {
+    Invalid(Invalid),
+    Why(Why),
+    /// The kernel gave an answer that does not fit.
+    NotOurs,
+}
+
+impl From<Invalid> for Before {
+    fn from(invalid: Invalid) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl From<Why> for Before {
+    fn from(why: Why) -> Self {
+        Self::Why(why)
+    }
+}
+
+impl From<Before> for Answer {
+    fn from(before: Before) -> Self {
+        match before {
+            Before::Invalid(invalid) => invalid.into(),
+            Before::Why(why) => refuse(&why),
+            Before::NotOurs => Self::error(texts::NOT_OURS),
+        }
+    }
+}
+
+/// The input of `send` without its key.
+struct Draft {
+    to: Str<MemberId>,
+    summary: Summary,
+    body: Body,
+    thread: Option<Str<ThreadId>>,
+    title: Option<ThreadTitle>,
+    tag: Option<Tag>,
+    reply_to: Option<ShortId>,
+    again: bool,
+}
+
+impl Draft {
+    fn new(mut args: Args) -> Result<Self, Invalid> {
+        let draft = Self {
+            to: args.required("to")?,
+            summary: args.required("summary")?,
+            body: args.required("body")?,
+            thread: args.optional("thread_id")?,
+            title: args.optional("thread_title")?,
+            tag: args.optional("tag")?,
+            reply_to: args.optional("reply_to")?,
+            again: args.optional("again")?.unwrap_or_default(),
+        };
+        args.end().map(|()| draft)
+    }
+
+    /// Whether an earlier send with these params is the same message. A model that repeats a
+    /// call often leaves out what it takes for unimportant, so only the four parts of
+    /// [`content`] count. A thread that is left out is that of the earlier send when the model
+    /// names its key or its `reply_to`.
+    fn repeats(&self, params: &Value, with_key: bool) -> bool {
+        let is = |name: &str, own: &str| params.get(name).and_then(Value::as_str) == Some(own);
+        let thread = match (&self.thread, self.reply_to) {
+            (Some(thread), _) => is("thread_id", &thread.0.to_string()),
+            (None, Some(id)) => params
+                .get("reply_to")
+                .and_then(|earlier| MessageIdWire::deserialize(earlier).ok())
+                .is_some_and(|earlier| short(&earlier) == short(&id.wire(earlier.swarm_id))),
+            (None, None) => with_key || is("thread_id", DEFAULT_THREAD),
+        };
+        thread
+            && is("to", &self.to.0.to_string())
+            && is("summary", self.summary.as_str())
+            && is("body", self.body.as_str())
     }
 }
 
@@ -87,23 +180,20 @@ impl Args {
             None | Some(Value::Null) => Ok(None),
             Some(v) => serde_json::from_value(v)
                 .map(Some)
-                .map_err(|_| Invalid(name)),
+                .map_err(|_| Invalid::Input(name)),
         }
     }
 
     fn required<T: DeserializeOwned>(&mut self, name: &'static str) -> Result<T, Invalid> {
-        self.optional(name)?.ok_or(Invalid(name))
+        self.optional(name)?.ok_or(Invalid::Input(name))
     }
 
     /// Nothing may be left: an input that is silently ignored would mislead the model.
-    fn end(self) -> Result<(), Answer> {
+    fn end(self) -> Result<(), Invalid> {
         if self.0.values().all(Value::is_null) {
             Ok(())
         } else {
-            Err(Answer::error(
-                "This tool does not have one of these inputs. See its input schema. Nothing was \
-                 sent.",
-            ))
+            Err(Invalid::Extra)
         }
     }
 }
@@ -268,6 +358,13 @@ struct Unknown<'a> {
 }
 
 #[derive(Serialize)]
+struct AckUnknown<'a> {
+    status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 struct Acknowledged<'a> {
     message_id: String,
     result: &'a str,
@@ -312,98 +409,85 @@ impl Tools {
     }
 
     /// The own Swarm. It is known from the first connection on.
-    fn swarm(&mut self, deadline: Instant) -> Result<Str<SwarmId>, Answer> {
+    fn swarm(&mut self, deadline: Instant) -> Result<Str<SwarmId>, Before> {
         if self.agent.identity().is_none() {
             self.ask(Method::SessionInfo, &json!({}), deadline)?;
         }
         let known = self.agent.identity().map(|i| i.swarm_id);
-        known.ok_or_else(|| Answer::error(texts::NOT_OURS))
+        known.ok_or(Before::NotOurs)
     }
 
     /// A call of which nothing has to be known when it fails.
-    fn ask(&mut self, method: Method, params: &Value, deadline: Instant) -> Result<Done, Answer> {
-        let done = self.agent.call(method, params, deadline);
-        done.map_err(|e| refuse(&e.why))
+    fn ask(&mut self, method: Method, params: &Value, deadline: Instant) -> Result<Done, Why> {
+        self.agent.call(method, params, deadline).map_err(|e| e.why)
     }
 
-    fn message(&mut self, id: &MessageIdWire, deadline: Instant) -> Result<Message, Answer> {
+    fn message(&mut self, id: &MessageIdWire, deadline: Instant) -> Result<Message, Before> {
         let mut done = self.ask(Method::MessageGet, &json!({ "message_id": id }), deadline)?;
         let found = done.result.remove("message").unwrap_or_default();
-        serde_json::from_value(found).map_err(|_| Answer::error(texts::NOT_OURS))
+        serde_json::from_value(found).map_err(|_| Before::NotOurs)
     }
 
     // ------------------------------------------------------------------ send
 
     fn send(&mut self, mut args: Args) -> Result<Answer, Answer> {
-        let to: Str<MemberId> = args.required("to")?;
-        let summary: Summary = args.required("summary")?;
-        let body: Body = args.required("body")?;
-        let thread: Option<Str<ThreadId>> = args.optional("thread_id")?;
-        let title: Option<ThreadTitle> = args.optional("thread_title")?;
-        let tag: Option<Tag> = args.optional("tag")?;
-        let reply_to: Option<ShortId> = args.optional("reply_to")?;
         let retry_key: Option<String> = args.optional("retry_key")?;
-        let again = args.optional::<bool>("again")?.unwrap_or_default();
-        args.end()?;
         if retry_key.as_deref().is_some_and(|k| !key::is_ours(k)) {
             return Err(Answer::error(texts::KEY_FOREIGN));
         }
-
         let deadline = self.agent.deadline();
-        let mut params = Map::new();
-        params.insert("to".into(), json!(to));
-        params.insert("summary".into(), json!(summary));
-        params.insert("body".into(), json!(body));
-        if let Some(title) = title {
-            params.insert("thread_title".into(), json!(title));
-        }
-        if let Some(tag) = tag {
-            params.insert("tag".into(), json!(tag));
-        }
-        let mut answered = None;
-        if let Some(id) = reply_to {
-            let id = id.wire(self.swarm(deadline)?);
-            params.insert("reply_to".into(), json!(id));
-            if thread.is_none() {
-                answered = Some(self.message(&id, deadline)?.thread_id);
-            }
-        }
-        let thread = thread
-            .map(|t| t.0.to_string())
-            .or(answered)
-            .unwrap_or_else(|| DEFAULT_THREAD.to_owned());
-        params.insert("thread_id".into(), json!(thread));
+        // With a key from before, an earlier call may have stored the message already. Then no
+        // failure says that nothing was sent, and every one gives the key back.
+        let unclear = |before: Before| match &retry_key {
+            None => before.into(),
+            Some(key) => match before {
+                Before::Invalid(i) => unknown(key, Some(&i.text())),
+                Before::Why(why) => unknown(key, texts::beside_unknown(&why)),
+                Before::NotOurs => unknown(key, Some(texts::NOT_OURS)),
+            },
+        };
+        let draft = Draft::new(args).map_err(|i| unclear(i.into()))?;
 
-        let same = content(&to.0.to_string(), &thread, summary.as_str(), body.as_str());
-        // With a key from before, an earlier call may have stored the message already.
-        let mut before = retry_key.is_some();
-        let mut key = retry_key;
-        if key.is_none() && !again {
-            match self.sends.last(&same, Instant::now()) {
-                Some(Fate::Stored(id)) => {
-                    return Ok(Answer::ok(&Sent {
-                        status: texts::SAME_AGAIN,
-                        message_id: id,
-                        stored_at: None,
-                        waits_until: None,
-                    }));
-                }
-                Some(Fate::Unknown(old)) => {
-                    // The model repeats a call whose end it does not know. Under the same key
-                    // the kernel stores it once.
-                    key = old
-                        .get("idempotency_key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if let Value::Object(old) = old {
-                        params = old.clone();
-                    }
-                    before = true;
-                }
-                None => {}
+        // The model repeats a call whose end it does not know. Under the same key and with the
+        // same params the kernel stores it once. This comes first, because it asks the kernel
+        // nothing.
+        let named = |params: &Value| match &retry_key {
+            Some(key) => {
+                params.get("idempotency_key").and_then(Value::as_str) == Some(key.as_str())
             }
+            None => !draft.again,
+        };
+        let earlier = self.sends.unknown(Instant::now(), |recent, params| {
+            (recent || retry_key.is_some())
+                && named(params)
+                && draft.repeats(params, retry_key.is_some())
+        });
+        let mut before = retry_key.is_some() || earlier.is_some();
+        let mut params = match earlier.and_then(Value::as_object).cloned() {
+            Some(params) => params,
+            None => self.params(&draft, deadline).map_err(unclear)?,
+        };
+        let part = |name| params.get(name).and_then(Value::as_str).unwrap_or_default();
+        let same = content(part("to"), part("thread_id"), part("summary"), part("body"));
+        match self.sends.last(&same, Instant::now()) {
+            Some(Fate::Stored(id)) if !before && !draft.again => {
+                return Ok(Answer::ok(&Sent {
+                    status: texts::SAME_AGAIN,
+                    message_id: id,
+                    stored_at: None,
+                    waits_until: None,
+                }));
+            }
+            // Only now the thread of `reply_to` is known.
+            Some(Fate::Unknown(old)) if named(old) => {
+                params = old.as_object().cloned().unwrap_or(params);
+                before = true;
+            }
+            _ => {}
         }
-        let Some(key) = key.or_else(key::new) else {
+        let known = params.get("idempotency_key").and_then(Value::as_str);
+        let known = known.map(str::to_owned).or(retry_key);
+        let Some(key) = known.or_else(key::new) else {
             return Err(Answer::error(texts::NO_RANDOM));
         };
         params.insert("idempotency_key".into(), json!(key));
@@ -412,6 +496,31 @@ impl Tools {
             Ok(done) => self.stored(same, before, &done, deadline),
             Err(failed) => self.not_stored(same, before, &key, params, &failed),
         }
+    }
+
+    /// The params of `message.send` without a key.
+    fn params(&mut self, draft: &Draft, deadline: Instant) -> Result<Object, Before> {
+        let mut params = Map::new();
+        params.insert("to".into(), json!(draft.to));
+        params.insert("summary".into(), json!(draft.summary));
+        params.insert("body".into(), json!(draft.body));
+        if let Some(title) = &draft.title {
+            params.insert("thread_title".into(), json!(title));
+        }
+        if let Some(tag) = &draft.tag {
+            params.insert("tag".into(), json!(tag));
+        }
+        let mut thread = draft.thread.as_ref().map(|t| t.0.to_string());
+        if let Some(id) = draft.reply_to {
+            let id = id.wire(self.swarm(deadline)?);
+            params.insert("reply_to".into(), json!(id));
+            if thread.is_none() {
+                thread = Some(self.message(&id, deadline)?.thread_id);
+            }
+        }
+        let thread = thread.unwrap_or_else(|| DEFAULT_THREAD.to_owned());
+        params.insert("thread_id".into(), json!(thread));
+        Ok(params)
     }
 
     fn stored(
@@ -484,15 +593,7 @@ impl Tools {
         });
         if failed.maybe_done || before || unclear {
             self.sends.note(same, Fate::Unknown(params), Instant::now());
-            let text = render(&Unknown {
-                status: texts::SEND_UNKNOWN,
-                retry_key: key,
-                reason: texts::beside_unknown(&failed.why),
-            });
-            return Err(Answer {
-                text,
-                is_error: true,
-            });
+            return Err(unknown(key, texts::beside_unknown(&failed.why)));
         }
         Err(match refusal {
             Some(r) if r.is(ErrorCode::NotFound) => Answer::error(texts::NO_MEMBER),
@@ -510,7 +611,7 @@ impl Tools {
         args.end()?;
         let limit = usize::from(limit.unwrap_or(50));
         if !(1..=200).contains(&limit) {
-            return Err(Invalid("limit").into());
+            return Err(Invalid::Input("limit").into());
         }
 
         let deadline = self.agent.deadline();
@@ -695,7 +796,7 @@ impl Tools {
         let unread_ok = args.optional::<bool>("unread_ok")?.unwrap_or_default();
         args.end()?;
         if !(1..=64).contains(&ids.len()) {
-            return Err(Invalid("message_ids").into());
+            return Err(Invalid::Input("message_ids").into());
         }
         let deadline = self.agent.deadline();
         let swarm = self.swarm(deadline)?;
@@ -719,7 +820,13 @@ impl Tools {
             let done = match self.agent.call(Method::MessageAck, &params, deadline) {
                 Ok(done) => done,
                 Err(failed) if failed.maybe_done => {
-                    return Err(Answer::error(texts::ACK_UNKNOWN));
+                    return Err(Answer {
+                        text: render(&AckUnknown {
+                            status: texts::ACK_UNKNOWN,
+                            reason: texts::beside_unknown(&failed.why),
+                        }),
+                        is_error: true,
+                    });
                 }
                 Err(failed) => return Err(refuse(&failed.why)),
             };
@@ -781,7 +888,9 @@ impl Tools {
             expires_at_ms: u64,
         }
         let deadline = self.agent.deadline();
-        let done = self.ask(Method::SessionInfo, &json!({}), deadline)?;
+        let done = self
+            .ask(Method::SessionInfo, &json!({}), deadline)
+            .map_err(|why| refuse(&why))?;
         let info = Info::deserialize(Value::Object(done.result))
             .map_err(|_| Answer::error(texts::NOT_OURS))?;
         #[derive(Serialize)]
@@ -801,6 +910,18 @@ impl Tools {
 }
 
 /// The answer when a call has no result and certainly did nothing.
+/// The end of a send of which nobody knows whether the message is stored.
+fn unknown(retry_key: &str, reason: Option<&str>) -> Answer {
+    Answer {
+        text: render(&Unknown {
+            status: texts::SEND_UNKNOWN,
+            retry_key,
+            reason,
+        }),
+        is_error: true,
+    }
+}
+
 fn refuse(why: &Why) -> Answer {
     let wait = match why {
         Why::Refused(Refusal {

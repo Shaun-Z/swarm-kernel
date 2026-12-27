@@ -291,6 +291,181 @@ mod tests {
         assert_eq!(relay.opened[0].load(Ordering::SeqCst), 2);
     }
 
+    /// Puts a token into the file that the kernel does not know, as after the end of a session.
+    fn ended(file: &Path) -> impl FnOnce() + Send + 'static + use<> {
+        let file = file.to_owned();
+        move || private(&file, swarm_kernel_proto::b64::encode(&[7; 32]).as_bytes())
+    }
+
+    /// `unauthenticated` takes nothing back: the kernel may have carried out the call (§15.16).
+    #[test]
+    fn unauthenticated_for_a_call_says_nothing_about_its_end() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let file = w.file("alice");
+        let mut alice = Mcp::start(&home, &file, &[]);
+        assert!(!alice.tool("info", json!({})).is_error);
+        // The file has nothing that the kernel accepts.
+        relay.fence("message.send", ended(&file));
+        let one = alice.send("bob", "one");
+        assert_eq!((one.status(), one.is_error), (texts::SEND_UNKNOWN, true));
+        assert_eq!(one.v["reason"], texts::ENDED);
+        assert!(!one.raw.contains("othing was sent"), "{one:?}");
+        assert_eq!(w.messages().len(), 1);
+        private(&file, w.token("alice").0.as_bytes());
+        // Another process, as after a restart of the harness.
+        let mut alice = Mcp::start(&home, &file, &[]);
+        let again = json!({"to": "bob", "summary": "a summary", "body": "one",
+            "retry_key": one.v["retry_key"]});
+        assert_eq!(alice.tool("send", again).status(), texts::STORED_EARLIER);
+        assert_eq!(w.messages().len(), 1);
+
+        // With a new credential in the file, the same call finds the message.
+        let new = w.token("alice").0;
+        let path = file.clone();
+        relay.fence("message.send", move || private(&path, new.as_bytes()));
+        let two = alice.send("bob", "two");
+        assert!([texts::STORED_UNTIL, texts::STORED].contains(&two.status()));
+        assert_eq!(w.messages().len(), 2);
+
+        // The same for `ack`.
+        let file = w.file("bob");
+        let mut bob = Mcp::start(&home, &file, &[]);
+        let ids: Vec<Value> = bob.tool("inbox", json!({})).items().to_vec();
+        let ack = |i: usize| json!({"message_ids": [ids[i]["message_id"]]});
+        let new = w.token("bob").0;
+        let path = file.clone();
+        relay.fence("message.ack", move || private(&path, new.as_bytes()));
+        let first = bob.tool("ack", ack(0));
+        assert_eq!(first.v["results"][0]["result"], "acknowledged", "{first:?}");
+        relay.fence("message.ack", ended(&file));
+        let second = bob.tool("ack", ack(1));
+        assert_eq!(second.status(), texts::ACK_UNKNOWN);
+        assert_eq!(second.v["reason"], texts::ENDED);
+    }
+
+    /// The key belongs to an earlier call that may have arrived. So nothing that stops this
+    /// one says that nothing was sent, and the key stays in the answer.
+    #[test]
+    fn a_retry_key_is_given_back_whatever_fails() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let _relay = Relay::start(listener, w.home.socket());
+        let file = w.file("alice");
+        let mut alice = Mcp::start(&home, &file, &[]);
+        let first = alice.send("bob", "first").id().to_owned();
+        let key = swarm_kernel_client::key::new().unwrap();
+        let fails = |alice: &mut Mcp, more: Value, reason: Value| {
+            let mut call = json!({"to": "bob", "summary": "s", "body": "b", "retry_key": key});
+            for (name, value) in more.as_object().unwrap() {
+                call[name] = value.clone();
+            }
+            let got = alice.tool("send", call);
+            assert_eq!((got.status(), got.is_error), (texts::SEND_UNKNOWN, true));
+            assert_eq!(got.v["retry_key"], json!(key), "{got:?}");
+            assert_eq!(got.v["reason"], reason, "{got:?}");
+            assert!(!got.raw.contains("othing was sent"), "{got:?}");
+        };
+        let input = "This tool does not have one of these inputs. See its input schema.";
+        fails(&mut alice, json!({"extra": 1}), json!(input));
+        let input = "The input `body` is missing or not valid. See the input schema of this tool.";
+        fails(&mut alice, json!({"body": 1}), json!(input));
+        let gone = json!({"reply_to": first.replace(":1", ":99")});
+        fails(&mut alice, gone, json!(texts::NOT_NOW));
+        let found = home.join("discovery.json");
+        let hidden = home.join("hidden");
+        std::fs::rename(&found, &hidden).unwrap();
+        // A process that does not know its Swarm, and one that has to ask for the thread.
+        let mut other = Mcp::start(&home, &file, &[]);
+        let reply = || json!({"reply_to": first});
+        fails(&mut other, reply(), Value::Null);
+        std::fs::rename(&hidden, &found).unwrap();
+        assert!(!other.tool("info", json!({})).is_error);
+        std::fs::remove_file(&file).unwrap();
+        let mut other = Mcp::start(&home, &file, &[]);
+        fails(&mut other, reply(), json!(texts::NO_CREDENTIAL));
+        assert_eq!(w.messages().len(), 1);
+    }
+
+    /// A model that repeats a call often leaves out what it takes for unimportant.
+    #[test]
+    fn a_repeat_with_less_input_is_the_same_message() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let file = w.file("alice");
+        let mut alice = Mcp::start(&home, &file, &[]);
+        let first = alice.send("bob", "first").id().to_owned();
+        let full = |body: &str| {
+            json!({"to": "bob", "summary": "s", "body": body, "tag": "task",
+            "thread_id": "topic", "thread_title": "A title", "reply_to": first})
+        };
+        let good = std::fs::read(&file).unwrap();
+        let lose = |alice: &mut Mcp, body: &str| {
+            relay.fence("message.send", ended(&file));
+            let lost = alice.tool("send", full(body));
+            assert_eq!(lost.status(), texts::SEND_UNKNOWN);
+            private(&file, &good);
+            lost.v["retry_key"].clone()
+        };
+        let short = |body: &str, more: Value| {
+            let mut call = json!({"to": "bob", "summary": "s", "body": body});
+            for (name, value) in more.as_object().unwrap() {
+                call[name] = value.clone();
+            }
+            call
+        };
+        let key = lose(&mut alice, "a");
+        let got = alice.tool("send", short("a", json!({"retry_key": key})));
+        assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
+        let key = lose(&mut alice, "b");
+        let more = json!({"retry_key": key, "thread_id": "topic", "tag": "report"});
+        let got = alice.tool("send", short("b", more));
+        assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
+        // Without the key: the thread, or the message it answers, names the earlier call.
+        lose(&mut alice, "c");
+        let got = alice.tool("send", short("c", json!({"thread_id": "topic"})));
+        assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
+        lose(&mut alice, "d");
+        let got = alice.tool("send", short("d", json!({"reply_to": first})));
+        assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
+        assert_eq!(w.messages().len(), 5);
+        // The first call names the thread, and the repeat a message in it.
+        let topic = |body: &str| short(body, json!({"thread_id": "topic"}));
+        let there = alice.tool("send", topic("there")).id().to_owned();
+        for with_key in [false, true] {
+            let body = format!("e {with_key}");
+            relay.fence("message.send", ended(&file));
+            let lost = alice.tool("send", topic(&body));
+            private(&file, &good);
+            let mut more = json!({"reply_to": there});
+            if with_key {
+                more["retry_key"] = lost.v["retry_key"].clone();
+            }
+            let got = alice.tool("send", short(&body, more));
+            assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
+        }
+        assert_eq!(w.messages().len(), 8);
+
+        // Other content under the key: the stored message is not the new one.
+        let key = lose(&mut alice, "e");
+        let got = alice.tool("send", short("f", json!({"retry_key": key})));
+        assert_eq!(got.status(), texts::KEY_USED);
+        let more = json!({"retry_key": key, "thread_id": "elsewhere"});
+        assert_eq!(
+            alice.tool("send", short("e", more)).status(),
+            texts::KEY_USED
+        );
+        assert_eq!(w.messages().len(), 9);
+        // Neither key nor thread, or `again`: a message of its own.
+        for more in [json!({}), json!({"thread_id": "topic", "again": true})] {
+            let got = alice.tool("send", short("e", more));
+            assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
+        }
+        assert_eq!(w.messages().len(), 11);
+    }
+
     /// Whoever cannot prove to be the kernel of the discovery file gets no token.
     #[test]
     fn a_kernel_without_the_proof_never_sees_the_token() {
@@ -625,6 +800,25 @@ mod tests {
             without += usize::from(page.items()[0]["from_member"]["body"].is_null());
         }
         assert!((1..20).contains(&without), "{without}");
+    }
+
+    /// The page is asked for with room for the usual growth of its text. So a message whose
+    /// body has room in a result goes out with it, and not without.
+    #[test]
+    fn a_page_of_text_that_grows_three_times_has_its_bodies() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        for n in 0..8 {
+            // Two bytes, and six in the result.
+            let body = format!("{n}{}", "\u{ad}".repeat(700));
+            assert!(!alice.send("bob", &body).is_error);
+        }
+        let page = w.agent("bob").tool("inbox", json!({}));
+        check(&page, 16_384);
+        assert!((1..8).contains(&page.items().len()), "{page:?}");
+        for item in page.items() {
+            assert!(item["from_member"]["body"].is_string(), "{item}");
+        }
     }
 
     // ---------------------------------------------------------- refusals
