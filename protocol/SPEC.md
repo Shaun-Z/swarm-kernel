@@ -276,7 +276,7 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit
 - Selection order: the kernel selects one delivery at a time until `max` is reached or nothing is eligible. Each recipient's candidate is its round-robin choice; among the candidates of all recipients, the earliest in local admission order is selected. A recipient whose candidate is blocked by the concurrency cap is skipped and does not block others. Eligibility, occupancy and the round-robin order are re-evaluated after each selection. The result lists deliveries in selection order.
 - A sender is bounded by the per-sender queue limit (`message.send` rule 6) and by this fairness rule. There is no limit on the rate of admissions, and only a configured retention period (§8) bounds the ledger.
 - At lease time the kernel re-checks that the sender may still message the recipient under the current policy. The check is at member level: sender and recipient are members of the current policy, the sender's grants allow the recipient, and a generated sender's ancestor chain is still active. It does not require the admitting session epoch to be current, or the sender to have a current session: identity and FIFO are scoped to members so that a session reset does not drop admitted messages. While the sender's current session, or one above it, is only suspended (§15.4), its messages wait `queued`: they are neither leased nor settled by this check. A denial applies authorization loss (§8): `expired`, or `uncertain` when `outcome_unknown` is set.
-- A `queued` delivery whose deadline has been reached (now ≥ `expires_at_ms`, with the time of the request) is not eligible. This comes before the check of its authorization: the lease leaves such a delivery as it is, and the next timer pass settles it by its deadline (§8). Until then it stays the head of its sender's FIFO, so later messages of that pair wait; other senders are not affected. The kernel MUST start a timer pass no later than 1 second after the end of the previous one, or directly after the request it is working on when that ends later. A pass handles every delivery that is due, so a lease finds a delivery in this condition only when its deadline was reached, or it came back to the queue, after the last pass began. Only a failed write makes the wait longer: the next pass tries again. A delivery in `dispatching` is not affected; its deadline is handled as before.
+- A `queued` delivery whose deadline has been reached (now ≥ `expires_at_ms`, with the time of the request) is not eligible. This comes before the check of its authorization: the lease leaves such a delivery as it is, and the next timer pass settles it by its deadline (§8). Until then it stays the head of its sender's FIFO, so later messages of that pair wait; other senders are not affected. The kernel MUST start a timer pass no later than 1 second after the end of the previous one, or directly after the request it is working on when that ends later. A pass handles every delivery that is due, so a lease finds a delivery in this condition only when its deadline was reached, or it came back to the queue, after the last pass began. Only a failed write makes the wait longer: the next pass tries again. A delivery in `dispatching` is not affected; its deadline makes it `uncertain` (§8).
 - Each returned delivery moves to `dispatching` with `lease_epoch` one higher than before, in the same transaction, before the response is sent.
 - The kernel records the leasing driver and whether it had declared `idempotent_deliver` with each lease. That recorded capability governs every later transition of that lease: the lapse rule, also after a restart of the kernel (§14.2), and whether a retryable refusal clears `outcome_unknown`. A driver that reconnects with different capabilities does not change the rules for leases it already holds.
 - `lease_ttl_ms` defaults to 120,000 (monotonic, in-process). A lease that lapses without a report is handled like an unknown outcome:
@@ -326,21 +326,48 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 
 ## 8. Delivery state machine
 
-The states are `queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired` and `consumed`. They and the allowed transitions are exactly those in ADR 034151 §3, with two additions: that ADR reserves `consumed`, and §15.9 says how a delivery reaches it; and `dispatching` also becomes `queued` by the reconcile evidence `not_attempted` (§7.1). A delivery is created as `queued` (§7.1). Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
+A delivery is created as `queued`, in the transaction that admits its message (§7.1).
 
-Each delivery carries a persisted `outcome_unknown` flag.
+| State | Meaning | Over |
+|-------|---------|------|
+| `queued` | Waits for a lease, or to be pulled by the recipient | no |
+| `dispatching` | A driver has it under an open lease | no |
+| `uncertain` | It may have been handed off, and nobody can say so yet | no |
+| `handed_off` | The harness accepted the prompt. That does not say that a model has read it | yes, except that the recipient can still acknowledge it |
+| `consumed` | A session of the recipient acknowledged the message (§15.9) | yes |
+| `failed` | The harness refused it for good, or an operator abandoned it | yes |
+| `expired` | It waited until its deadline, lost its authorization or was canceled. Nothing sends it any more | yes |
 
-- **Set:** when the delivery leaves `dispatching` without `handed_off` and without a definite refusal.
-- **Cleared:** only by a definite `refused{retryable}` report from a driver that declared `idempotent_deliver` (§7.1 `driver.report`). Nothing else clears it.
-- **Effect:** a `queued` delivery with `outcome_unknown = true` that passes its deadline, or loses authorization, MUST become `uncertain`, never `expired`. There are three exceptions: a stranded delivery at its deadline (§15.9), a message that an operator cancels (§7.1), and a message that the rotation of a stolen driver's token ends (§12.2). `principal rotate --leaked` makes every such delivery that is not terminal `expired`, whatever its state, with the flag kept: as `uncertain` it would be shown in the inbox, and could be requeued (§12.2).
+Each delivery carries a persisted flag `outcome_unknown`: an earlier lease may have handed it off. These are all transitions. Any other one MUST be refused, and recorded as an internal error if the kernel itself attempted it.
 
-Leaving `uncertain` is allowed only in these ways:
+| From | What happens | To | `outcome_unknown` |
+|------|--------------|----|-------------------|
+| `queued` | `driver.lease` (§7.1) | `dispatching` | kept |
+| `queued` | The deadline, or lost authorization (below); the flag is not set | `expired` | not set |
+| `queued` | The deadline, or lost authorization (below); the flag is set | `uncertain` | set |
+| `queued` | It is found outside its deduplication domain (§15.9 "Stranded"); only with the flag set | `uncertain`, stranded | set |
+| `queued` | An operator cancels it (§7.1) | `expired` | kept |
+| `dispatching` | Report or evidence `handed_off` | `handed_off` | kept |
+| `dispatching` | Report `refused` with `retryable: true` | `queued` | cleared if the leasing driver declared `idempotent_deliver`, else kept |
+| `dispatching` | Report `refused` with `retryable: false`, or evidence `refused` | `failed` | kept |
+| `dispatching` | Report `uncertain`, or the lease lapses; the leasing driver declared `idempotent_deliver` | `queued` | set |
+| `dispatching` | Report `uncertain`, or the lease lapses; it did not | `uncertain` | set |
+| `dispatching` | Evidence `not_attempted` | `queued` | kept |
+| `dispatching` | The deadline, or the authorization-loss rule (below) | `uncertain` | set |
+| `uncertain` | A late report for the lapsed lease, or evidence: `handed_off` | `handed_off` | kept |
+| `uncertain` | A late report `refused` with `retryable: false`, or evidence `refused` | `failed` | kept |
+| `uncertain` | An operator abandons it | `failed` | kept |
+| `uncertain` | An operator requeues it. Not when it is stranded (§15.9). When the last leasing driver did not declare `idempotent_deliver`, the request MUST carry `accept_duplicate: true`, and the kernel MUST write an audit event | `queued` | set |
+| `uncertain`, stranded | Its deadline (§15.9) | `expired` | kept |
+| `queued`, `dispatching`, `handed_off`, `uncertain` | The recipient's `message.ack` (§15.9) | `consumed` | kept |
+| every state that is not over | `principal rotate --leaked` or `principal revoke --leaked` ends what the holder of a stolen token left (§12.2) | `expired` | kept |
 
-- driver reconcile evidence, or a late `driver.report` for the lapsed lease (§7.1), → `handed_off` or `failed`;
-- operator abandon → `failed`;
-- the recipient's `message.ack` → `consumed` (§15.9);
-- the deadline of a stranded delivery (§15.9), or `--leaked` (§12.2) → `expired`;
-- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. Lease and reconcile rules are in ADR 034151 §5; a restart of the kernel follows §14.2 "Revocation".
+- **A bound delivery that leaves `dispatching`** for `queued` with the flag set is `uncertain` and stranded instead when it is outside its deduplication domain at that moment (§15.9).
+- **The authorization-loss rule.** A `queued` delivery that has lost its authorization, or that the kernel settles because its sender or recipient ended (§14.6), becomes `expired`, or `uncertain` when the flag is set. A `dispatching` one that the kernel settles this way becomes `uncertain`, whatever its driver declared. `uncertain` stays. The kernel never takes `queued` to `failed`. A sender that is only suspended has not lost its authorization: the delivery waits (§15.4).
+- **`expired` with the flag set.** Without the flag, `expired` says that the message was never handed off. So a `queued` delivery with the flag never expires by its deadline or by lost authorization. The table has three exceptions, which keep the flag: a canceled message, a stranded delivery at its deadline, and a message that `--leaked` ends. As `uncertain`, the last would be shown in the inbox and could be requeued.
+- **Why only an idempotent driver clears the flag.** Its harness recognises a repeated `delivery_id`, so its refusal shows that no earlier attempt was accepted. A refusal from another driver says nothing about an earlier lease.
+- The lease and reconcile rules are in §7.1, and what a restart of the kernel does to a lease is in §14.2 "Revocation".
+
 
 Defaults (configurable per kernel home):
 
@@ -357,7 +384,7 @@ Defaults (configurable per kernel home):
 | Write stall limit | 30,000 ms | A client that takes none of the bytes that wait for it for this long is closed. The time starts again whenever the operating system takes more bytes from the kernel. For that the client may first have to empty most of the socket's buffer, so one that reads very slowly can be closed too. Any other slow client stays connected as long as its answers fit in the outbound queue |
 | Close deadline | 5,000 ms | What a connection may still receive of the answers that were queued when the kernel closed it. After that they are dropped |
 | Drain deadline at shutdown | 5,000 ms | See §12.1 |
-| Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
+| Ledger retention | Unlimited (no pruning) | When set to N days, see the retention rules below |
 
 **A closed connection.** Whatever the reason, from the moment the kernel closes a connection it reads no further request from it, and its place under the connection caps is free at once, also when the client reads nothing. Requests it read before are carried out, and answers that are ready only then are lost. A connection that has not authenticated has the handshake deadline as its limit: the kernel serves it one request at a time and its answers are short. Other connections and the shutdown (§12.1) never wait for a client that does not read.
 
@@ -396,10 +423,12 @@ The actor is a record. The kernel decides nothing on it, and an actor that canno
 
 | Event | Recipient | Params |
 |-------|-----------|--------|
-| `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data |
+| `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data (§7.1) |
+| `lifecycle.available` | driver | Hint that `driver.intents` has work (§14.7) |
+| `inbox.available` | session | Hint that `message.inbox` may have more (§15.9) |
 | `message.state` | operator, the driver that attested the sender (none for a message sent with a session credential, §7.1) | `{message_id, delivery_id, state, outcome_unknown, stranded?, withdrawn?, exposed?}` (schema `events.json`) |
 
-Events are hints, not a reliable channel. The kernel emits them only after the change is committed, never before, but an event can be lost: the connection may drop, or the kernel may fail between the commit and the send. 0.1 has no event replay. The ledger is the source of truth: a client that needs the current state reads it (`message.get`, `message.list`, `driver.lease`, `driver.reconcile`), and MUST do so after (re)connecting. A driver MUST also poll `driver.lease` periodically instead of relying on `delivery.available`.
+Events are hints, not a reliable channel. The kernel emits them only after the change is committed, never before, but an event can be lost: the connection may drop, or the kernel may fail between the commit and the send. There is no event replay. The ledger is the source of truth: a client that needs the current state reads it (`message.get`, `message.list`, `driver.lease`, `driver.reconcile`), and MUST do so after (re)connecting. A driver MUST also poll `driver.lease` periodically instead of relying on `delivery.available`.
 
 ## 10. Conformance vectors
 
@@ -412,7 +441,7 @@ Each vector is one JSON file under `vectors/<area>/`. It contains:
 - `input`: a frame byte sequence as hex, or a sequence of frames, or a sequence of operations;
 - `expected`: frames, error codes and the final state.
 
-Vectors are owned by the verifier and derived from this specification and the threat model's V1-SEC criteria. Implementations MUST NOT edit vectors to make them pass.
+Vectors are owned by the verifier and derived from this specification and the threat model. Implementations MUST NOT edit vectors to make them pass.
 
 ## 11. Discovery file
 
@@ -1540,8 +1569,6 @@ A credential's effective grants at a request are the intersection of the member'
 - **Placement.** The authority record holds `placement`, an optional `opaque_ref` (1–128 bytes of the §13.3 `opaque_ref` pattern), with `placement_revision`. `create` and `reset` intents carry the placement current at issue and none when the Swarm has none. The kernel records and passes it on; it never interprets it. The extension's `{project_ref, workspace_ref}` (§15.12) is not a core shape.
 
 ### 15.9 Consumed, inbox and acknowledgement
-
-`consumed` (reserved since 0.1) becomes a terminal delivery state in 0.4.
 
 - **Who produces it.** Only `message.ack` by a session principal of the recipient member. No driver report, reconcile evidence or operator action produces it. A driver's `handed_off` keeps its meaning: "the harness accepted the prompt", not "the model read it". The driver capability `consumed` stays unaccepted.
 - **Transitions to `consumed`:** from `queued` (the agent pulled before a wake), `dispatching` (the lease closes; a later `driver.report` follows the terminal rule below), `handed_off` and `uncertain` (the acknowledgement is the evidence that settles it). Not from `expired` or `failed`. A held delivery (§14.15) is released by it.
