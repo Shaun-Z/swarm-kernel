@@ -313,19 +313,30 @@ mod tests {
     fn a_command_killed_at_any_time_leaves_at_most_one_message() {
         let mut w = Pair::new();
         let file = w.file("alice");
+        // The kills are spread over the time of a command that nobody disturbs, on this machine.
+        let mut undisturbed = Vec::new();
+        for n in 0..5 {
+            let start = Instant::now();
+            let input = note("bob", &format!("undisturbed {n}"));
+            assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
+            undisturbed.push(start.elapsed());
+        }
+        undisturbed.sort();
+        let step = undisturbed[2] / 40;
         let mut unfinished = 0;
-        for n in 0..40_u64 {
+        for n in 0..40_u32 {
             let mut input = note("bob", &format!("killed {n}"));
             input["retry_key"] = json!(new_key());
             let mut child = begin(agent(&w.home.path, &file, &["send"]), &input);
-            std::thread::sleep(Duration::from_micros(n * 700));
+            std::thread::sleep(step * n);
             child.kill().unwrap();
             let done = child.wait_with_output().unwrap();
             unfinished += usize::from(done.status.code().is_none());
             assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
-            assert_eq!(w.messages().len() as u64, n + 1);
+            assert_eq!(w.messages().len(), 5 + n as usize + 1);
         }
         // Some of them have to be caught in the middle, or this shows nothing.
+        println!("{unfinished} of 40 killed in the middle, {:?} apart", step);
         assert!(unfinished > 5, "{unfinished}");
     }
 
