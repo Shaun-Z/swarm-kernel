@@ -161,7 +161,7 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// terminates, and the [`configured`] ones before it, if it commits a policy.
 /// `principal revoke` uses [`settle_revoked_in`] instead.
 pub(crate) fn settle_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     swarm: &SwarmId,
     at: WallMs,
     before: &BTreeSet<String>,
@@ -215,7 +215,7 @@ pub(crate) fn settle_in(
 /// stops nothing (Lead #399). In those Swarms a credential whose own session or issuer
 /// has no readable record ends too, whoever issued it.
 pub(crate) fn settle_revoked_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     targets: &[PrincipalRef],
     swarms: &BTreeSet<SwarmId>,
     at: WallMs,
@@ -311,7 +311,7 @@ const ALL_PRINCIPALS: &str = "all_principals AS MATERIALIZED (
 /// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
 /// The answer is whether it met a damaged row and went on (`past_damage`).
 fn settle_by(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     swarm: &SwarmId,
     at: WallMs,
     query: &str,
@@ -592,7 +592,7 @@ fn session_over(
 /// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one
 /// audit event for all of them.
 fn mark_ended(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     swarm: Option<&SwarmId>,
     at: WallMs,
     ended: Vec<Ended>,
@@ -668,7 +668,7 @@ fn count(c: &Connection, filter: &str, key: &str, now: WallMs) -> Result<u64, St
 }
 
 pub(crate) fn issue_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     new: &NewCredential,
     now: WallMs,
 ) -> Result<(), StoreError> {

@@ -342,6 +342,49 @@ mod tests {
         assert_eq!(s.attempts(&op()), Ok(None));
     }
 
+    /// SPEC §8 "Audit": whoever only started a command is `local:cli`; the operator is the
+    /// actor once a secret proved it.
+    #[test]
+    fn an_operator_acts_from_its_verification_on() {
+        let (mut s, _h) = store("actor");
+        let code = set(&mut s);
+        let new = "a completely new passphrase";
+        let events = |f: &mut dyn FnMut(&mut SqliteStore)| {
+            // Every command is a process of its own.
+            let mut s = SqliteStore::open(s.dir().unwrap(), Arc::new(NoFaults)).unwrap();
+            let mark = s.audit_mark().unwrap();
+            f(&mut s);
+            let rows = s.audit_after(mark).unwrap();
+            rows.into_iter().map(|(k, a, _)| (k, a)).collect::<Vec<_>>()
+        };
+        let event = |kind: &str, actor: &str| (format!("operator.{kind}"), actor.to_owned());
+        let attempt = event("passphrase.attempt", "local:cli");
+        let wrong = events(&mut |s| {
+            let mut t = Script::new(&["not the current one", new, new]);
+            operator::change(s, &mut t, &random(), &op(), false, &|| WallMs(NOW)).unwrap_err();
+        });
+        assert_eq!(
+            wrong,
+            [attempt.clone(), event("passphrase.failed", "local:cli")]
+        );
+        let changed = events(&mut |s| {
+            let mut t = Script::new(&[PASS, new, new]);
+            operator::change(s, &mut t, &random(), &op(), false, &|| WallMs(NOW)).unwrap();
+        });
+        assert_eq!(changed, [attempt.clone(), event("passphrase.changed", OP)]);
+        let granted = events(&mut |s| {
+            let mut t = Script::new(&[new]);
+            approve(s, &mut t, &request(commit_params()), NOW, &mut Vec::new()).unwrap();
+        });
+        assert_eq!(granted, [attempt.clone(), event("grant.issued", OP)]);
+        let recovered = events(&mut |s| {
+            let mut t = Script::new(&[code.as_str(), PASS, PASS]);
+            let later = Seq(std::sync::atomic::AtomicU8::new(100));
+            operator::recover(s, &mut t, &later, &op(), &|| WallMs(NOW)).unwrap();
+        });
+        assert_eq!(recovered, [attempt, event("passphrase.recovered", OP)]);
+    }
+
     #[test]
     fn change_needs_the_current_passphrase_and_recover_the_recovery_code() {
         let (mut s, _h) = store("change");

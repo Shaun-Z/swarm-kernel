@@ -1377,7 +1377,8 @@ mod tests {
         let h = harness();
         let c = Connection::open(db(&h)).unwrap();
         c.execute(
-            "INSERT INTO audit (at, swarm, delivery_id, kind, detail) VALUES (1, NULL, NULL, 'x', '')",
+            "INSERT INTO audit (at, swarm, delivery_id, kind, detail, actor)
+             VALUES (1, NULL, NULL, 'x', '', 'kernel')",
             [],
         )
         .unwrap();

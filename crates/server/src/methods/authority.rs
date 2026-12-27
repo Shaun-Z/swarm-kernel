@@ -479,8 +479,16 @@ impl<S: Store> Service<S> {
     ///
     /// It applies to every authority: after a restart nothing else ends a lease. A
     /// failure holds up no other lease; it is noted, and the timer tries again.
-    pub(crate) fn revoke_leases(&mut self, swarm: &SwarmId) -> Vec<Event> {
-        let (events, failed) = self.lapse_revoked(swarm);
+    ///
+    /// `ended` are the attachments that the current call ended, each with its
+    /// `attach_epoch`. The lapse of their leases is the caller's; that of any other lease is
+    /// the kernel's, which only noticed it now (SPEC §8 "Audit").
+    pub(crate) fn revoke_leases(
+        &mut self,
+        swarm: &SwarmId,
+        ended: &[(DriverId, u64)],
+    ) -> Vec<Event> {
+        let (events, failed) = self.lapse_revoked(swarm, ended);
         if let Some(e) = failed {
             self.notes.push(format!(
                 "lease revocation for {swarm} failed ({}); retried by the timer",
@@ -491,10 +499,14 @@ impl<S: Store> Service<S> {
     }
 
     /// [`Self::revoke_leases`], with its first error instead of a note.
-    fn lapse_revoked(&mut self, swarm: &SwarmId) -> (Vec<Event>, Option<KernelError>) {
+    fn lapse_revoked(
+        &mut self,
+        swarm: &SwarmId,
+        ended: &[(DriverId, u64)],
+    ) -> (Vec<Event>, Option<KernelError>) {
         // Intent leases follow the same rule (§14.7).
         let intents = self.authority_of(swarm).and_then(|a| match a.is_kernel() {
-            true => self.revoke_intent_leases(swarm),
+            true => self.revoke_intent_leases(swarm, ended),
             false => Ok(()),
         });
         let mut failed = intents.err();
@@ -505,21 +517,41 @@ impl<S: Store> Service<S> {
             Ok(open) => open,
             Err(e) => return (Vec::new(), Some(failed.unwrap_or(e.into()))),
         };
-        let mut writes = Vec::new();
+        let (mut callers, mut kernels) = (Vec::new(), Vec::new());
         for d in open {
-            match self.plan_revoked(swarm, &d) {
-                Ok(w) => writes.extend(w),
+            let by_call = d
+                .lease_holder
+                .is_some_and(|h| ended.contains(&(h.driver, h.attach_epoch)));
+            match self.plan_revoked(swarm, &d, by_call) {
+                Ok(w) if by_call => callers.extend(w),
+                Ok(w) => kernels.extend(w),
                 Err(e) => failed = failed.or(Some(e)),
             }
         }
+        let (mut events, e) = self.commit_lapses(&callers);
+        failed = failed.or(e);
+        let (more, e) = self.as_kernel(|s| s.commit_lapses(&kernels));
+        events.extend(more);
+        (events, failed.or(e))
+    }
+
+    /// Runs `f`, whose writes are the kernel's own although a request makes them.
+    pub(crate) fn as_kernel<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.store.kernel_acts(true);
+        let out = f(self);
+        self.store.kernel_acts(false);
+        out
+    }
+
+    /// Commits `writes` together or, when that fails, each on its own, so that one that
+    /// cannot be written does not hold up the others.
+    fn commit_lapses(&mut self, writes: &[TransitionWrite]) -> (Vec<Event>, Option<KernelError>) {
         if writes.is_empty() {
-            return (Vec::new(), failed);
+            return (Vec::new(), None);
         }
-        let all = self.commit_transitions(&writes, Vec::new(), None);
-        let Err(e) = all else {
-            return (self.committed_events(&writes), failed);
+        let Err(e) = self.commit_transitions(writes, Vec::new(), None) else {
+            return (self.committed_events(writes), None);
         };
-        // Each on its own, so that one that cannot be written does not hold up the others.
         let mut events = Vec::new();
         if writes.len() > 1 {
             for w in writes.chunks(1) {
@@ -528,7 +560,7 @@ impl<S: Store> Service<S> {
                 }
             }
         }
-        (events, failed.or(Some(e)))
+        (events, Some(e))
     }
 
     /// The lapse of `d` when its lease is of no current attachment.
@@ -536,6 +568,7 @@ impl<S: Store> Service<S> {
         &self,
         swarm: &SwarmId,
         d: &DeliveryRecord,
+        by_call: bool,
     ) -> Result<Option<TransitionWrite>, KernelError> {
         // The stores refuse a `dispatching` delivery without a holder.
         let h = d.lease_holder.ok_or(KernelError::Internal)?;
@@ -545,8 +578,11 @@ impl<S: Store> Service<S> {
         let note = audit(
             "delivery.lapsed",
             format!(
-                "{} attachment {} attach_epoch {} revoked",
-                d.delivery_id, h.driver, h.attach_epoch
+                "{} attachment {} attach_epoch {} {}",
+                d.delivery_id,
+                h.driver,
+                h.attach_epoch,
+                if by_call { "revoked" } else { "gone" }
             ),
         );
         self.plan(d, DeliveryEvent::LeaseLapsed, holder_traits(d), note)
@@ -571,7 +607,7 @@ impl<S: Store> Service<S> {
             if self.is_damaged(&swarm) {
                 continue;
             }
-            events.extend(self.revoke_leases(&swarm));
+            events.extend(self.revoke_leases(&swarm, &[]));
         }
         events
     }
@@ -589,7 +625,7 @@ impl<S: Store> Service<S> {
                 continue;
             }
             // No note: a failure repeats with every pass until it is over.
-            events.extend(self.lapse_revoked(&s.swarm_id).0);
+            events.extend(self.lapse_revoked(&s.swarm_id, &[]).0);
             self.contain_damage();
         }
         events
@@ -947,6 +983,7 @@ impl<S: Store> Service<S> {
                 extension: caller.extension,
             },
         );
+        let superseded = previous.as_ref().map(|a| a.attach_epoch);
         if let Some(prev) = previous
             && prev.connection != connection
         {
@@ -955,7 +992,8 @@ impl<S: Store> Service<S> {
         self.attachments.revoked.remove(&(connection, swarm));
         // The attach is durable; a failed lapse is retried by the timer, and reports
         // under the old epoch are refused meanwhile.
-        let events = self.revoke_leases(&swarm);
+        let ended: Vec<(DriverId, u64)> = superseded.map(|e| (driver, e)).into_iter().collect();
+        let events = self.revoke_leases(&swarm, &ended);
         self.mark_leasable(&availability);
         self.committed()?;
         Ok((result, events))

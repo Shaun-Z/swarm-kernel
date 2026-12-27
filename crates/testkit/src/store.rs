@@ -44,11 +44,11 @@ use swarm_kernel_core::operator::{
     PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
-    ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED,
-    OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
-    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError,
-    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    Actor, Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore,
+    DeliveryRecord, ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults,
+    ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
+    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, Revocation,
+    SessionKey, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -111,13 +111,24 @@ struct Idem {
     delivery_id: DeliveryId,
 }
 
-/// An audit event as stored: the transaction's time, its swarm and delivery.
+/// An audit event as stored: the transaction's time, its swarm and delivery, and who
+/// made the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRow {
     pub at: WallMs,
     pub swarm: Option<SwarmId>,
     pub delivery: Option<DeliveryId>,
     pub event: AuditEvent,
+    pub actor: Actor,
+}
+
+/// An audit event of an open write; [`MemoryStore::write`] adds the actor to each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Noted {
+    at: WallMs,
+    swarm: Option<SwarmId>,
+    delivery: Option<DeliveryId>,
+    event: AuditEvent,
 }
 
 fn row(
@@ -126,8 +137,8 @@ fn row(
     delivery: Option<DeliveryId>,
     kind: &'static str,
     detail: String,
-) -> AuditRow {
-    AuditRow {
+) -> Noted {
+    Noted {
         at,
         swarm,
         delivery,
@@ -146,6 +157,8 @@ pub struct Tables {
     admitted: Vec<DeliveryId>,
     messages: BTreeMap<MessageId, (DeliveryId, WallMs, Vec<u8>)>,
     audit: Vec<AuditRow>,
+    /// The events of the open write; empty outside of one.
+    noted: Vec<Noted>,
     operations: BTreeMap<OperationKey, OperationRecord>,
     swarms: BTreeMap<SwarmId, SwarmRecord>,
     grants: BTreeSet<(PrincipalRef, SwarmId)>,
@@ -232,6 +245,10 @@ pub struct MemoryStore {
     rows_counter: std::sync::atomic::AtomicU64,
     /// The principal every write re-checks (Lead #275 D1), as `SqliteStore` does.
     fence: Option<swarm_kernel_core::traits::WriteFence>,
+    /// Who writes while no fence is set.
+    actor: Actor,
+    /// The kernel writes for itself, whatever the fence says.
+    kernel_acts: bool,
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     /// The secret that approves the next act of an operator.
     fence_tripped: bool,
@@ -261,6 +278,8 @@ impl MemoryStore {
             t: Tables::default(),
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             fence: None,
+            actor: Actor::LocalCli,
+            kernel_acts: false,
             relied: Vec::new(),
             fence_tripped: false,
             left_out: BTreeSet::new(),
@@ -334,6 +353,20 @@ impl MemoryStore {
         }
         let mut next = self.t.clone();
         let out = f(&mut next)?;
+        let actor = match self.fence {
+            _ if self.kernel_acts => Actor::Kernel,
+            Some(f) => Actor::Principal(f.principal),
+            None => self.actor,
+        };
+        for n in std::mem::take(&mut next.noted) {
+            next.audit.push(AuditRow {
+                actor: actor.of(n.event.kind),
+                at: n.at,
+                swarm: n.swarm,
+                delivery: n.delivery,
+                event: n.event,
+            });
+        }
         self.t = next;
         Ok(out)
     }
@@ -605,6 +638,7 @@ impl LedgerStore for MemoryStore {
                 origin_node: a.origin_node,
                 origin_seq: seq,
             };
+            let detail = a.audit_detail(&message_id);
             t.seqs.insert((a.swarm, a.origin_node), seq);
             t.idempotency.insert(
                 key,
@@ -642,12 +676,12 @@ impl LedgerStore for MemoryStore {
             t.admitted.push(a.delivery_id);
             t.messages
                 .insert(message_id, (a.delivery_id, a.admitted_at, a.content));
-            t.audit.push(row(
+            t.noted.push(row(
                 a.admitted_at,
                 Some(a.swarm),
                 Some(a.delivery_id),
                 "message.admitted",
-                String::new(),
+                detail,
             ));
             Ok(AdmitOutcome::Admitted {
                 message_id,
@@ -712,7 +746,7 @@ impl LedgerStore for MemoryStore {
             };
             // A pass that removed nothing writes no event (SPEC §8, b7513bd).
             if report.messages > 0 {
-                t.audit.push(row(
+                t.noted.push(row(
                     at,
                     None,
                     None,
@@ -920,7 +954,7 @@ impl OutboxStore for MemoryStore {
                     return Err(StoreError::Conflict);
                 }
                 record.exposed = true;
-                t.audit.push(AuditRow {
+                t.noted.push(Noted {
                     at: w.at,
                     swarm: Some(record.message_id.swarm),
                     delivery: Some(w.delivery_id),
@@ -944,7 +978,7 @@ impl OutboxStore for MemoryStore {
                 .ok_or(StoreError::Conflict)?
                 .message_id
                 .swarm;
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: Some(swarm),
                 delivery: Some(*id),
@@ -983,7 +1017,7 @@ impl AuthorityStore for MemoryStore {
             let record = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             record.driver_epoch = w.driver_epoch;
             record.worker_generation = w.worker_generation;
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at: w.operation.at,
                 swarm: Some(w.swarm),
                 delivery: None,
@@ -1023,7 +1057,7 @@ impl AuthorityStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.write(points::AUTHORITY_AUDIT, |t| {
             authority_of(t, swarm)?.ok_or(StoreError::Conflict)?;
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: Some(*swarm),
                 delivery: None,
@@ -1254,7 +1288,7 @@ impl SwitchStore for MemoryStore {
             }
             m.consumed = Some(w.consumption.clone());
             for event in &w.audit {
-                t.audit.push(AuditRow {
+                t.noted.push(Noted {
                     at: w.consumption.at,
                     swarm: Some(w.swarm),
                     delivery: None,
@@ -1531,7 +1565,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
         }
     }
     for event in &w.audit {
-        t.audit.push(AuditRow {
+        t.noted.push(Noted {
             at: w.at,
             swarm: Some(w.swarm),
             delivery: None,
@@ -1607,7 +1641,7 @@ impl ControlStore for MemoryStore {
                     t.grants.insert((d, swarm.swarm_id));
                 }
             }
-            t.audit.push(row(
+            t.noted.push(row(
                 operation.at,
                 Some(swarm.swarm_id),
                 None,
@@ -1773,14 +1807,14 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
                 .ok_or(StoreError::Exhausted)?;
             t.lanes.insert(lane, t.lease_counter);
         }
-        t.audit.push(AuditRow {
+        t.noted.push(Noted {
             at: w.at,
             swarm: Some(record.message_id.swarm),
             delivery: Some(w.delivery_id),
             event: w.audit.clone(),
         });
         if let Some(also) = &w.also_audit {
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at: w.at,
                 swarm: Some(record.message_id.swarm),
                 delivery: Some(w.delivery_id),
@@ -1828,7 +1862,7 @@ fn availability_in(t: &mut Tables, writes: &[AvailabilityWrite]) -> Result<(), S
             }
             set_deadline(record, &d.next)?;
         }
-        t.audit.extend(w.audit.iter().map(|event| AuditRow {
+        t.noted.extend(w.audit.iter().map(|event| Noted {
             at: w.at,
             swarm: Some(w.swarm),
             delivery: None,
@@ -1885,7 +1919,7 @@ fn commit_policy_in(
     if current.checked_add(1) != Some(policy.revision) {
         return Err(StoreError::Conflict);
     }
-    t.audit.push(row(
+    t.noted.push(row(
         at,
         Some(policy.swarm),
         None,
@@ -1958,12 +1992,12 @@ fn bind_in(
     {
         return Err(StoreError::Conflict);
     }
-    t.audit.push(row(
+    t.noted.push(row(
         at,
         Some(session.swarm),
         None,
         "session.bound",
-        format!("{} epoch {}", session.member, session.epoch.get()),
+        session.audit_detail(),
     ));
     t.current.insert(key, session.session_id);
     t.sessions.insert(session.session_id, session);
@@ -1971,8 +2005,17 @@ fn bind_in(
 }
 
 impl PrincipalStore for MemoryStore {
+    fn act_as(&mut self, actor: Actor) {
+        self.actor = actor;
+    }
+
+    fn kernel_acts(&mut self, on: bool) {
+        self.kernel_acts = on;
+    }
+
     fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
         self.fence = fence;
+        self.kernel_acts = false;
         self.relied.clear();
     }
 
@@ -2063,7 +2106,7 @@ impl PrincipalStore for MemoryStore {
                     revoked: false,
                 },
             );
-            t.audit.push(row(
+            t.noted.push(row(
                 at,
                 None,
                 None,
@@ -2156,7 +2199,7 @@ impl PrincipalStore for MemoryStore {
                 p.token_hash = None;
                 t.grants.retain(|(p, _)| *p != target);
                 forget_operator(t, &target);
-                t.audit.push(row(
+                t.noted.push(row(
                     at,
                     None,
                     None,
@@ -2288,7 +2331,7 @@ impl OperatorStore for MemoryStore {
             if t.passphrases.contains_key(&record.principal) {
                 return Err(StoreError::Conflict);
             }
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at: record.set_at,
                 swarm: None,
                 delivery: None,
@@ -2323,7 +2366,7 @@ impl OperatorStore for MemoryStore {
             r.changed_at = at;
             t.operator_grants
                 .retain(|_, g| g.principal != *operator || g.consumed_at.is_some());
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: None,
                 delivery: None,
@@ -2349,7 +2392,7 @@ impl OperatorStore for MemoryStore {
                 Ok(b) => b,
                 Err(ms) => return Ok(Booking::Wait(ms)),
             };
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at: now,
                 swarm: None,
                 delivery: None,
@@ -2365,7 +2408,9 @@ impl OperatorStore for MemoryStore {
             let attempts = t.attempts.entry(by.operator).or_default();
             *attempts = attempts.after_success(attempt);
             Ok(())
-        })
+        })?;
+        self.actor = self.actor.verified(by.operator);
+        Ok(())
     }
 
     fn issue_grant(
@@ -2380,7 +2425,7 @@ impl OperatorStore for MemoryStore {
             if t.operator_grants.contains_key(&grant.grant_id) {
                 return Err(StoreError::Conflict);
             }
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at: grant.issued_at,
                 swarm: None,
                 delivery: None,
@@ -2428,7 +2473,7 @@ impl OperatorStore for MemoryStore {
             for s in seen {
                 let now = t.sessions.get_mut(&s.session);
                 now.ok_or(StoreError::Conflict)?.suspended = None;
-                t.audit.push(AuditRow {
+                t.noted.push(Noted {
                     at,
                     swarm: Some(*swarm),
                     delivery: None,
@@ -2453,7 +2498,7 @@ impl OperatorStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.write(points::GRANT, |t| {
             t.operator_grants.remove(grant);
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: None,
                 delivery: None,
@@ -2473,7 +2518,7 @@ impl OperatorStore for MemoryStore {
             t.operator_grants.retain(|_, g| g.instance == instance);
             let removed = u64::try_from(before.saturating_sub(t.operator_grants.len()))
                 .map_err(|_| StoreError::Exhausted)?;
-            t.audit.push(row(
+            t.noted.push(row(
                 at,
                 None,
                 None,
@@ -2517,7 +2562,7 @@ impl OperatorStore for MemoryStore {
                 .filter(|g| g.consumed_at.is_none() && g.kind == GrantKind::Operation)
                 .ok_or(StoreError::Conflict)?;
             g.consumed_at = Some(at);
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: None,
                 delivery: None,
@@ -2529,7 +2574,7 @@ impl OperatorStore for MemoryStore {
 
     fn operator_audit(&mut self, audit: AuditEvent, at: WallMs) -> Result<(), StoreError> {
         self.write(points::AUDIT, |t| {
-            t.audit.push(AuditRow {
+            t.noted.push(Noted {
                 at,
                 swarm: None,
                 delivery: None,
@@ -3077,7 +3122,7 @@ fn create_swarm_in(
     for d in under {
         t.grants.insert((d, swarm.swarm_id));
     }
-    t.audit.push(row(
+    t.noted.push(row(
         at,
         Some(swarm.swarm_id),
         None,
@@ -3136,7 +3181,7 @@ fn end_sessions_only(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreErro
 }
 
 fn lifecycle_audit(t: &mut Tables, w: &LifecycleWrite) {
-    t.audit.extend(w.audit.iter().map(|event| AuditRow {
+    t.noted.extend(w.audit.iter().map(|event| Noted {
         at: w.at,
         swarm: Some(w.swarm),
         delivery: None,
@@ -3439,7 +3484,7 @@ fn rotate(
     p.token_hash = Some(token_hash);
     let epoch = p.epoch;
     forget_operator(t, id);
-    t.audit
+    t.noted
         .push(row(at, None, None, "principal.rotated", principal_name(id)));
     Ok(Some(epoch))
 }
@@ -3535,7 +3580,7 @@ fn end_leaked(
         out.issued,
         out.unknown_issuer
     );
-    t.audit
+    t.noted
         .push(row(at, None, None, "principal.leaked", detail));
     Ok(out)
 }
@@ -3736,7 +3781,7 @@ fn leaked_apply(t: &mut Tables, plan: leaked::Plan<Key>, at: WallMs) -> Result<(
             }
             _ => return Err(StoreError::Conflict),
         }
-        t.audit.push(AuditRow {
+        t.noted.push(Noted {
             at,
             swarm: step.swarm,
             delivery: step.delivery,
@@ -3764,7 +3809,7 @@ fn counted(t: &Tables, c: &Credential, now: WallMs) -> bool {
 }
 
 fn credential_audit(t: &mut Tables, at: WallMs, swarm: SwarmId, event: AuditEvent) {
-    t.audit.push(AuditRow {
+    t.noted.push(Noted {
         at,
         swarm: Some(swarm),
         delivery: None,
@@ -3988,6 +4033,7 @@ mod tests {
             swarm: SwarmId::from_u128(1),
             origin_node: NodeId::from_u128(2),
             sender: "alice".parse().unwrap(),
+            sender_session: (SessionId::from_u128(3), Epoch::new(1).unwrap()),
             recipient: "bob".parse().unwrap(),
             idempotency_key: key.parse().unwrap(),
             fingerprint: send_fingerprint(&fields),

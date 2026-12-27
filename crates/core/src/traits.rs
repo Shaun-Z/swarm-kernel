@@ -159,6 +159,8 @@ pub struct Admission {
     pub swarm: SwarmId,
     pub origin_node: NodeId,
     pub sender: MemberId,
+    /// The sender's session, for the audit event.
+    pub sender_session: (SessionId, Epoch),
     pub recipient: MemberId,
     pub idempotency_key: IdempotencyKey,
     pub fingerprint: Fingerprint,
@@ -174,6 +176,21 @@ pub struct Admission {
     /// Idempotency keys admitted before this time are outside the window (SPEC §8)
     /// and no longer match.
     pub remember_since: WallMs,
+}
+
+impl Admission {
+    /// The detail of `message.admitted`: what stays of the message after retention.
+    pub fn audit_detail(&self, message: &MessageId) -> String {
+        let (session, epoch) = &self.sender_session;
+        format!(
+            "origin_node {} origin_seq {} from {} session {session} epoch {} to {}",
+            message.origin_node,
+            message.origin_seq.get(),
+            self.sender,
+            epoch.get(),
+            self.recipient
+        )
+    }
 }
 
 /// Caps on non-terminal deliveries (`queued`, `dispatching`, `uncertain`) (SPEC §7.1
@@ -270,6 +287,63 @@ impl DeliveryRecord {
 pub struct AuditEvent {
     pub kind: &'static str,
     pub detail: String,
+}
+
+/// Who made the call that wrote an audit event (SPEC §8). It is a record: nothing decides
+/// on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actor {
+    /// The principal of the connection, or the operator whose secret an offline command
+    /// verified.
+    Principal(PrincipalRef),
+    /// An offline command that verified no operator.
+    LocalCli,
+    /// The kernel itself: its start, its timers and its retention.
+    Kernel,
+}
+
+/// The events that are the kernel's own, whoever makes the call that writes them: a time
+/// that ran out, which a call can be the first to notice, and what the kernel cleans up by
+/// itself. A lease that lapses is not here, because a call can also end it
+/// ([`PrincipalStore::kernel_acts`]).
+const KERNELS_OWN: [&str; 6] = [
+    "credential.expired",
+    "delivery.deadline",
+    "intent.expired",
+    "member.proposal_expired",
+    "operator.grant.purged",
+    "operator.passphrase.nobodys_deleted",
+];
+
+impl Actor {
+    /// The actor of an event of `kind` that a write of `self` records. Both stores ask
+    /// here, because one transaction can hold events of the caller and of the kernel.
+    pub fn of(self, kind: &str) -> Actor {
+        if KERNELS_OWN.contains(&kind) {
+            Actor::Kernel
+        } else {
+            self
+        }
+    }
+
+    /// The actor once an offline command has verified `operator`.
+    #[must_use]
+    pub fn verified(self, operator: OperatorId) -> Actor {
+        match self {
+            Actor::LocalCli => Actor::Principal(PrincipalRef::Operator(operator)),
+            actor => actor,
+        }
+    }
+}
+
+impl std::fmt::Display for Actor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Actor::Principal(id) => id.fmt(f),
+            Actor::LocalCli => f.write_str("local:cli"),
+            Actor::Kernel => f.write_str("kernel"),
+        }
+    }
 }
 
 /// An unreadable or contradictory stored row that a read met.
@@ -746,6 +820,17 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    /// The detail of `session.bound`.
+    pub fn audit_detail(&self) -> String {
+        format!(
+            "session {} member {} epoch {} kind {}",
+            self.session_id,
+            self.member,
+            self.epoch.get(),
+            crate::binding::stored_kind(&self.binding).unwrap_or("unknown")
+        )
+    }
+
     /// Whether this session, while it is its member's current one, gives the member power
     /// and gets its messages. The one place that decides it: whoever asks whether a member
     /// may act or receive asks this, and whoever only asks which session a member has
@@ -1113,9 +1198,17 @@ pub trait PrincipalStore {
     fn release_writes(&mut self, _commit: bool) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Names who writes while no [`WriteFence`] is set. A store starts as
+    /// [`Actor::LocalCli`]; a service that serves makes it [`Actor::Kernel`].
+    fn act_as(&mut self, actor: Actor);
+    /// While `on`, the writes are the kernel's own although a request makes them: it met a
+    /// lease that had lapsed before. The [`WriteFence`] still holds for them. Setting or
+    /// clearing the fence ends it.
+    fn kernel_acts(&mut self, on: bool);
     /// Sets or clears the [`WriteFence`] that every following write checks inside its
     /// own transaction (Lead #275 D1). The service sets it for the duration of one
-    /// request; writes made for nobody (the tick, recovery) run without one.
+    /// request; writes made for nobody (the tick, recovery) run without one. Its
+    /// principal is the [`Actor`] of the audit events of these writes.
     /// Also forgets the sessions of [`Self::rely_on_sessions`].
     fn set_write_fence(&mut self, fence: Option<WriteFence>);
     /// Names the sessions the authorization of the current request relied on (its

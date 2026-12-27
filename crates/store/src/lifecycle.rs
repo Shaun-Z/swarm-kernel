@@ -659,14 +659,14 @@ fn lineage_revision(tx: &Connection, swarm: &SwarmId) -> Result<u64, StoreError>
 /// What a revocation still does in a Swarm whose records are damaged: it ends the
 /// sessions and writes the audit events, and reads nothing else ([`LifecycleWrite`]
 /// `sessions_only`).
-pub(crate) fn end_sessions_in(tx: &Connection, w: &LifecycleWrite) -> Result<(), StoreError> {
+pub(crate) fn end_sessions_in(tx: &crate::Tx<'_>, w: &LifecycleWrite) -> Result<(), StoreError> {
     for end in &w.ended_sessions {
         crate::end_session_in(tx, end, w.at)?;
     }
     audit_in(tx, w)
 }
 
-fn audit_in(tx: &Connection, w: &LifecycleWrite) -> Result<(), StoreError> {
+fn audit_in(tx: &crate::Tx<'_>, w: &LifecycleWrite) -> Result<(), StoreError> {
     for event in &w.audit {
         push_audit(
             tx,
@@ -682,7 +682,7 @@ fn audit_in(tx: &Connection, w: &LifecycleWrite) -> Result<(), StoreError> {
 }
 
 pub(crate) fn commit_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn swarm_kernel_core::traits::FaultInjector,
     w: &LifecycleWrite,
 ) -> Result<(), StoreError> {

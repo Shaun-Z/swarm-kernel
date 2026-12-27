@@ -87,7 +87,7 @@ use swarm_kernel_core::leaked::StoredForms;
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, Damage, DamagedSession,
+    Actor, Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, Damage, DamagedSession,
     DeliveryRecord, ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, Lookups,
     MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
@@ -408,6 +408,10 @@ pub struct SqliteStore {
     held: bool,
     /// The principal every write re-checks in its transaction (Lead #275 D1).
     fence: Option<swarm_kernel_core::traits::WriteFence>,
+    /// Who writes while no fence is set.
+    actor: Actor,
+    /// The kernel writes for itself, whatever the fence says.
+    kernel_acts: bool,
     /// The sessions the current request's authorization relied on.
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     /// A write was refused by [`Self::fence`].
@@ -583,6 +587,7 @@ impl SqliteStore {
     /// rests on it (SPEC §15.11). See `start.rs`.
     pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
         let mut store = Self::unchecked(dir, faults, true)?;
+        store.actor = Actor::Kernel;
         store.check_to_serve()?;
         Ok(store)
     }
@@ -690,6 +695,8 @@ impl SqliteStore {
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
             fence: None,
+            actor: Actor::LocalCli,
+            kernel_acts: false,
             relied: Vec::new(),
             fence_tripped: false,
             damage: Default::default(),
@@ -922,7 +929,7 @@ impl SqliteStore {
         point: &'static str,
         commit: &'static str,
         of: Of<'_>,
-        f: impl FnOnce(&Connection, &dyn FaultInjector) -> Result<T, StoreError>,
+        f: impl FnOnce(&Tx<'_>, &dyn FaultInjector) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
         let mut fenced = false;
@@ -943,11 +950,16 @@ impl SqliteStore {
         point: &'static str,
         commit: &'static str,
         fenced: &mut bool,
-        f: impl FnOnce(&Connection, &dyn FaultInjector) -> Result<T, StoreError>,
+        f: impl FnOnce(&Tx<'_>, &dyn FaultInjector) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.faults.check(point)?;
         let faults = self.faults.clone();
         let fence = self.fence;
+        let actor = match fence {
+            _ if self.kernel_acts => Actor::Kernel,
+            Some(f) => Actor::Principal(f.principal),
+            None => self.actor,
+        };
         let relied = self.relied.clone();
         if self.held {
             // Inside the held transaction: a savepoint, so a failed write leaves the
@@ -958,7 +970,7 @@ impl SqliteStore {
                 return Err(e);
             }
             *fenced = true;
-            let out = f(&sp, faults.as_ref())?;
+            let out = f(&Tx { conn: &sp, actor }, faults.as_ref())?;
             faults.check(commit)?;
             sp.commit().map_err(|e| sql_err(&e))?;
             return Ok(out);
@@ -974,7 +986,7 @@ impl SqliteStore {
             return Err(e);
         }
         *fenced = true;
-        let out = f(&tx, faults.as_ref())?;
+        let out = f(&Tx { conn: &tx, actor }, faults.as_ref())?;
         faults.check(commit)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(out)
@@ -1057,6 +1069,20 @@ fn counter_next(tx: &Connection, name: &str) -> Result<u64, StoreError> {
     Ok(next)
 }
 
+/// The open transaction of a write, and who writes. An audit event is written through it
+/// only, so none is without its actor.
+struct Tx<'a> {
+    conn: &'a Connection,
+    actor: Actor,
+}
+
+impl std::ops::Deref for Tx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
 /// Context of an audit row: the transaction's wall time (kernel clock), its swarm and
 /// its delivery.
 struct AuditCtx<'a> {
@@ -1065,15 +1091,17 @@ struct AuditCtx<'a> {
     delivery: Option<&'a DeliveryId>,
 }
 
-fn push_audit(tx: &Connection, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<(), StoreError> {
+fn push_audit(tx: &Tx<'_>, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT INTO audit (at, swarm, delivery_id, kind, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO audit (at, swarm, delivery_id, kind, detail, actor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             int(ctx.at.0)?,
             ctx.swarm.map(ToString::to_string),
             ctx.delivery.map(ToString::to_string),
             audit.kind,
-            audit.detail
+            audit.detail,
+            tx.actor.of(audit.kind).to_string()
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -1384,7 +1412,7 @@ impl LedgerStore for SqliteStore {
                 },
                 &AuditEvent {
                     kind: "message.admitted",
-                    detail: String::new(),
+                    detail: a.audit_detail(&message_id),
                 },
             )?;
             faults.check(points::ADMIT_AFTER_AUDIT)?;
@@ -2108,7 +2136,7 @@ struct DamagedRow {
 
 /// Ends the damaged session `s` of `swarm`, with its audit event.
 fn end_damaged_session(
-    tx: &Connection,
+    tx: &Tx<'_>,
     s: &DamagedSession,
     swarm: Option<&SwarmId>,
     reason: SessionEndReason,
@@ -2147,7 +2175,7 @@ fn end_damaged_session(
 /// can be read and is its member's latest was made after the endings were planned:
 /// `Conflict`.
 fn end_damaged_sessions(
-    tx: &Connection,
+    tx: &Tx<'_>,
     owner: &SessionOwner,
     at: WallMs,
     revocation: &mut Revocation,
@@ -2177,7 +2205,7 @@ fn end_damaged_sessions(
 /// Ends one session that [`ControlStore::damaged_sessions`] returned. What changed since is
 /// a `Conflict`.
 pub(crate) fn end_damaged_in(
-    tx: &Connection,
+    tx: &Tx<'_>,
     swarm: &SwarmId,
     end: &swarm_kernel_core::lineage::DamagedEnd,
     at: WallMs,
@@ -2196,7 +2224,7 @@ pub(crate) fn end_damaged_in(
 /// Commits one Swarm's part of a revocation. A record that turns out to be damaged
 /// only here undoes that part, and the sessions end alone. Whether they did.
 fn commit_ending(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     w: &swarm_kernel_core::lineage::LifecycleWrite,
 ) -> Result<bool, StoreError> {
@@ -2766,7 +2794,7 @@ fn write_domain(
 /// The compare-and-set delivery transitions of [`OutboxStore::apply`], inside a
 /// caller's transaction (also used by lifecycle settlements).
 pub(crate) fn apply_transitions(
-    tx: &Connection,
+    tx: &Tx<'_>,
     faults: &dyn FaultInjector,
     writes: &[TransitionWrite],
 ) -> Result<(), StoreError> {
@@ -2858,7 +2886,7 @@ pub(crate) fn apply_transitions(
 /// caller's transaction (also used by `member.terminate` `stop_all`), for `operation`.
 /// With `keep_committer` the revision keeps the committer of the one it replaces.
 pub(crate) fn commit_policy_in(
-    tx: &Connection,
+    tx: &Tx<'_>,
     faults: &dyn FaultInjector,
     policy: &PolicyRecord,
     at: WallMs,
@@ -3004,7 +3032,7 @@ fn settle_project(tx: &Connection, swarm: &SwarmRecord) -> Result<(), StoreError
 /// [`StoreError::Revoked`] before any write; a natural-key hit, or another Project
 /// for the same locator, is [`StoreError::Conflict`].
 pub(crate) fn create_swarm_in(
-    tx: &Connection,
+    tx: &Tx<'_>,
     faults: &dyn FaultInjector,
     c: &swarm_kernel_core::traits::NewSwarm,
     at: WallMs,
@@ -3074,7 +3102,7 @@ pub(crate) fn create_swarm_in(
 }
 
 pub(crate) fn bind_session_in(
-    tx: &Connection,
+    tx: &Tx<'_>,
     faults: &dyn FaultInjector,
     session: &SessionRecord,
     same_agent: bool,
@@ -3138,7 +3166,7 @@ pub(crate) fn bind_session_in(
         },
         &AuditEvent {
             kind: "session.bound",
-            detail: format!("{} epoch {}", session.member, session.epoch.get()),
+            detail: session.audit_detail(),
         },
     )?;
     Ok(())
@@ -3278,7 +3306,7 @@ pub(crate) fn principal_in(
 /// The rotation of `id` in its transaction: its new epoch, or `None` if it is unknown or
 /// revoked.
 fn rotate_in(
-    tx: &Connection,
+    tx: &Tx<'_>,
     id: &PrincipalRef,
     token_hash: [u8; 32],
     at: WallMs,
@@ -3311,7 +3339,7 @@ fn rotate_in(
 }
 
 fn principal_audit(
-    tx: &Connection,
+    tx: &Tx<'_>,
     kind: &'static str,
     id: &PrincipalRef,
     at: WallMs,
@@ -3370,8 +3398,17 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
 }
 
 impl PrincipalStore for SqliteStore {
+    fn act_as(&mut self, actor: Actor) {
+        self.actor = actor;
+    }
+
+    fn kernel_acts(&mut self, on: bool) {
+        self.kernel_acts = on;
+    }
+
     fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
         self.fence = fence;
+        self.kernel_acts = false;
         self.relied.clear();
     }
 
@@ -4043,6 +4080,25 @@ impl SqliteStore {
             out.push((uint(at)?, swarm, delivery, kind));
         }
         Ok(out)
+    }
+
+    /// The number of the last audit row, for [`Self::audit_after`].
+    pub fn audit_mark(&self) -> Result<i64, StoreError> {
+        self.conn
+            .query_row("SELECT coalesce(max(id), 0) FROM audit", [], |r| r.get(0))
+            .map_err(|e| sql_err(&e))
+    }
+
+    /// Audit `(kind, actor, detail)` of the rows after `mark`, in commit order, for tests.
+    pub fn audit_after(&self, mark: i64) -> Result<Vec<(String, String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, actor, detail FROM audit WHERE id > ?1 ORDER BY id")
+            .map_err(|e| sql_err(&e))?;
+        let rows = stmt
+            .query_map([mark], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| sql_err(&e))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql_err(&e))
     }
 
     /// Audit `(kind, detail)` in commit order, for tests that check what a row holds

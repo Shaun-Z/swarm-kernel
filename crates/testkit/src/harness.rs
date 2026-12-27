@@ -235,6 +235,19 @@ pub fn merge(fixture: &Value, over: Option<&Value>) -> Value {
     out
 }
 
+/// The events that name the kernel also when a call of somebody wrote them. A new kind that
+/// belongs here has to be added by hand.
+const KERNELS_IN_A_CALL: [&str; 2] = ["credential.expired", "delivery.deadline"];
+
+/// Who the event is of: a lapse says itself whether the call ended the lease.
+fn is_the_kernels(kind: &str, detail: &str) -> bool {
+    match kind {
+        "delivery.lapsed" => !detail.ends_with(" revoked"),
+        "intent.lapsed" => !detail.contains(" attachment_revoked "),
+        _ => KERNELS_IN_A_CALL.contains(&kind),
+    }
+}
+
 pub struct Harness<S: FixtureStore = MemoryStore> {
     pub service: Service<S>,
     pub clock: Arc<ManualClock>,
@@ -735,7 +748,11 @@ impl<S: FixtureStore> Harness<S> {
                     // The events of another connection are not those of this call.
                     && !self.faults.hooked();
                 let before = gated.then(|| self.service.store().audit_details().len());
+                let mark = (!self.faults.hooked()).then(|| self.service.store().audit_mark());
                 let reply = self.service.handle(caller, method, params);
+                if let Some(mark) = mark {
+                    self.says_who(&caller.principal.to_string(), method.as_str(), mark);
+                }
                 let raw = conn.complete(id, &reply).unwrap_or_default();
                 let response = decode_response(raw, reply.events, false);
                 if let (Some(before), Some(result)) = (before, response.ok()) {
@@ -777,8 +794,26 @@ impl<S: FixtureStore> Harness<S> {
         );
     }
 
+    /// Every event after `mark` names `caller`, who made the call, or the kernel when it
+    /// tells of a time that ran out or a lease that lapsed (SPEC §8 "Audit").
+    fn says_who(&self, caller: &str, call: &str, mark: i64) {
+        for (kind, actor, detail) in self.service.store().audit_after(mark) {
+            let want = if is_the_kernels(&kind, &detail) {
+                "kernel"
+            } else {
+                caller
+            };
+            assert_eq!(actor, want, "the actor of {kind}, written by {call}");
+        }
+    }
+
     pub fn tick(&mut self) -> Result<Vec<Event>, String> {
-        self.service.tick().map_err(|e| e.to_string())
+        let mark = (!self.faults.hooked()).then(|| self.service.store().audit_mark());
+        let events = self.service.tick().map_err(|e| e.to_string());
+        if let Some(mark) = mark {
+            self.says_who("kernel", "the timer", mark);
+        }
+        events
     }
 
     pub fn status(&self, id: &DeliveryId) -> Option<DeliveryStatus> {

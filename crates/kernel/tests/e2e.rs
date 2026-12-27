@@ -531,6 +531,74 @@ mod tests {
         }
     }
 
+    /// SPEC §8 "Audit", with the real program: its offline commands, its start, its timer and
+    /// everybody with a connection.
+    #[test]
+    fn the_audit_names_who_did_it() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let mut s = setup(&home);
+        let issue = json!({"swarm_id": s.swarm, "session": s.alice, "ttl_ms": 60_000});
+        let issued = s.drv.call("session.credential.issue", issue).unwrap();
+        let credential = text(&issued["credential_id"]).to_owned();
+        let mut alice =
+            Client::connect_at(&home, "session", text(&issued["token"]), "0.4").unwrap();
+        let p = json!({"to": "bob", "thread_id": "t", "summary": "s", "body": SECRET_BODY,
+            "idempotency_key": "k1"});
+        alice.call("message.send", p).unwrap();
+        // The timer ends the leases of a driver that is gone.
+        s.drv.call("driver.lease", json!({"max": 1})).unwrap();
+        drop(s.drv);
+        // It reads one commit, so each look opens it.
+        let store = || SqliteStore::open_read_only(&home.path, Arc::new(NoFaults)).unwrap();
+        let all = || store().audit_after(0).unwrap();
+        let end = Instant::now() + HANG_LIMIT;
+        while !all().iter().any(|(kind, ..)| kind == "delivery.lapsed") {
+            assert!(Instant::now() < end, "{:?}", all());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (ok, _) = home.cli(&["principal", "revoke", "--id", &s.driver_id]);
+        assert!(ok);
+        let rows = all();
+        for (kind, actor) in [
+            ("principal.created", "local:cli"),
+            ("operator.grant.purged", "kernel"),
+            ("swarm.created", s.op_id.as_str()),
+            ("policy.committed", &s.op_id),
+            ("driver.attached", &s.driver_id),
+            ("intent.leased", &s.driver_id),
+            ("session.bound", &s.driver_id),
+            ("credential.issued", &s.driver_id),
+            ("message.admitted", &credential),
+            ("delivery.lapsed", "kernel"),
+            ("principal.revoked", "local:cli"),
+            ("session.ended", "local:cli"),
+        ] {
+            let of: Vec<&str> = rows
+                .iter()
+                .filter(|(k, ..)| k == kind)
+                .map(|(_, a, _)| a.as_str())
+                .collect();
+            assert!(
+                !of.is_empty() && of.iter().all(|a| *a == actor),
+                "{kind}: {of:?}"
+            );
+        }
+        for secret in [
+            SECRET_BODY,
+            text(&issued["token"]),
+            &s.driver_token,
+            &s.op_token,
+        ] {
+            let told = |(_, actor, detail): &(String, String, String)| {
+                actor.contains(secret) || detail.contains(secret)
+            };
+            assert!(!rows.iter().any(told));
+        }
+        kernel.signal("TERM");
+        assert!(kernel.wait().0);
+    }
+
     #[test]
     fn the_authenticated_cap_closes_after_auth_with_busy() {
         let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 1})));

@@ -15,7 +15,7 @@ use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::{AuditCtx, SqliteStore, points, push_audit, stored_principal};
 
-fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
+fn audit(tx: &crate::Tx<'_>, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
     push_audit(
         tx,
         AuditCtx {
@@ -164,7 +164,7 @@ fn set_attempts(tx: &Connection, op: &OperatorId, attempts: Attempts) -> Result<
 /// could be of nobody else (rotation and revocation, inside their transaction). Not for a
 /// driver or an observer: a passphrase that bears its ID is an operator's with a damaged name.
 pub(crate) fn forget_operator(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     operator: &OperatorId,
     at: WallMs,
 ) -> Result<(), StoreError> {
@@ -282,7 +282,7 @@ fn nobodys_and_holders(
 
 /// Deletes every passphrase that is nobody's when `operator` has just lost its own by a
 /// rotation or a revocation, unless it could be the one of another principal.
-fn forget_nobodys(tx: &Connection, operator: &OperatorId, at: WallMs) -> Result<(), StoreError> {
+fn forget_nobodys(tx: &crate::Tx<'_>, operator: &OperatorId, at: WallMs) -> Result<(), StoreError> {
     let (nobodys, holders) = nobodys_and_holders(tx, operator)?;
     if !holders.is_empty() {
         return Ok(());
@@ -623,7 +623,9 @@ impl OperatorStore for SqliteStore {
                 let attempts = read_attempts(tx, &by.operator)?.ok_or_else(corrupt)?;
                 set_attempts(tx, &by.operator, attempts.after_success(attempt))
             },
-        )
+        )?;
+        self.actor = self.actor.verified(by.operator);
+        Ok(())
     }
 
     fn issue_grant(

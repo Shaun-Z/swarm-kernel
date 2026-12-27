@@ -146,7 +146,8 @@ CREATE TABLE audit (
     swarm TEXT,
     delivery_id TEXT,
     kind TEXT NOT NULL,
-    detail TEXT NOT NULL
+    detail TEXT NOT NULL,
+    actor TEXT NOT NULL
 ) STRICT;
 CREATE INDEX audit_by_swarm ON audit (swarm, id) WHERE swarm IS NOT NULL;
 CREATE INDEX audit_by_delivery ON audit (delivery_id) WHERE delivery_id IS NOT NULL;

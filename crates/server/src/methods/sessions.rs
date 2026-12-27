@@ -152,8 +152,9 @@ impl<S: Store> Service<S> {
         self.commit_lifecycle_write(write)?;
         // The attachment ends after the commit, so its leases lapse. Its connection
         // is no longer attached (`not_attached`, not `attachment_revoked`).
+        let mut ended = Vec::new();
         if let Some(by_driver) = self.attachments.by_swarm.get_mut(&swarm) {
-            by_driver.remove(&driver);
+            ended.extend(by_driver.remove(&driver).map(|a| (driver, a.attach_epoch)));
             if by_driver.is_empty() {
                 self.attachments.by_swarm.remove(&swarm);
             }
@@ -163,7 +164,7 @@ impl<S: Store> Service<S> {
         if self.is_damaged(&swarm) {
             return Ok((result, Vec::new()));
         }
-        let events = self.revoke_leases(&swarm);
+        let events = self.revoke_leases(&swarm, &ended);
         Ok((result, events))
     }
 
@@ -211,18 +212,20 @@ impl<S: Store> Service<S> {
         for (swarm, freed) in woken {
             self.mark_lifecycle_available(swarm, freed);
         }
-        let mut swarms = BTreeSet::new();
+        let mut swarms: BTreeMap<SwarmId, Vec<(DriverId, u64)>> = BTreeMap::new();
         for (swarm, by_driver) in &mut self.attachments.by_swarm {
-            let before = by_driver.len();
-            by_driver.retain(|d, _| !drivers.contains(d));
-            if by_driver.len() != before {
-                swarms.insert(*swarm);
-            }
+            by_driver.retain(|d, a| {
+                let stays = !drivers.contains(d);
+                if !stays {
+                    swarms.entry(*swarm).or_default().push((*d, a.attach_epoch));
+                }
+                stays
+            });
         }
         self.attachments.by_swarm.retain(|_, m| !m.is_empty());
         let mut events = self.stranded_events(&stranded);
-        for swarm in swarms {
-            events.extend(self.revoke_leases(&swarm));
+        for (swarm, ended) in swarms {
+            events.extend(self.revoke_leases(&swarm, &ended));
         }
         Ok((revocation, events))
     }

@@ -438,7 +438,7 @@ fn counter_in(tx: &Connection, swarm: &SwarmId, c: &OwnCounter) -> Result<(), St
 }
 
 fn commit_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     c: &SwitchCommit,
@@ -506,7 +506,7 @@ fn commit_in(
 /// The offline downgrade (SPEC §12.5): the compare-and-set on the authority record,
 /// the open transition and the operator, then every write in this transaction.
 fn offline_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     o: &OfflineDowngrade,
@@ -648,7 +648,7 @@ fn refuse_created(tx: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
 }
 
 fn switch_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
 ) -> Result<(), StoreError> {

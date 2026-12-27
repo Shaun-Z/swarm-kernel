@@ -150,7 +150,7 @@ fn authority_from(
 }
 
 fn attach_in(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     w: &AttachWrite,
 ) -> Result<(), StoreError> {

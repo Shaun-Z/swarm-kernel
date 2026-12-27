@@ -56,6 +56,15 @@ pub fn owner_fits_bytes(owner: &SessionOwner, session: &SessionId, binding: &[u8
     }
 }
 
+/// The kind in stored binding bytes, for a text; nothing decides on it.
+pub fn stored_kind(bytes: &[u8]) -> Option<&str> {
+    let rest = std::str::from_utf8(bytes)
+        .ok()?
+        .strip_prefix("{\"kind\":\"")?;
+    let (kind, _) = rest.split_once('"')?;
+    BindingKind::parse(kind).is_ok().then_some(kind)
+}
+
 /// Whether stored binding bytes name the kind `none`. Bindings are written as
 /// canonical JSON with `kind` first.
 pub fn binding_bytes_pull_only(bytes: &[u8]) -> bool {

@@ -286,6 +286,10 @@ impl<S: Store> Service<S> {
             swarm,
             origin_node: self.config.node_id,
             sender,
+            sender_session: (
+                p.from.session_id.0,
+                p.from.epoch().ok_or(KernelError::Internal)?,
+            ),
             recipient: to.clone(),
             idempotency_key: p.idempotency_key.0.clone(),
             fingerprint,

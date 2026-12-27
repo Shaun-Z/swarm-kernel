@@ -85,7 +85,7 @@ fn delete_rows(s: &mut ShadowTables, w: &WindowId) -> (u64, u64) {
 }
 
 fn audit_row(t: &mut Tables, swarm: SwarmId, at: WallMs, a: &AuditEvent) {
-    t.audit
+    t.noted
         .push(row(at, Some(swarm), None, a.kind, a.detail.clone()));
 }
 

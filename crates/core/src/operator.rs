@@ -469,6 +469,11 @@ pub trait OperatorStore {
     /// an offline downgrade, an adoption) takes `by` too and compares it again in its own
     /// transaction, with the same error. A recovery code approves only a new passphrase: the
     /// other acts refuse it, also with this error.
+    ///
+    /// From then on it is this operator who acts, in place of [`Actor::LocalCli`]
+    /// (SPEC §8 "Audit").
+    ///
+    /// [`Actor::LocalCli`]: crate::traits::Actor::LocalCli
     fn rely_on_secret(&mut self, attempt: u64, by: &Verified) -> Result<(), StoreError>;
 
     /// Inserts a grant and writes `operator.grant.issued`.

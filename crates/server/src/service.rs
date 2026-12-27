@@ -30,9 +30,9 @@ use swarm_kernel_core::lineage::LifecycleStore;
 use swarm_kernel_core::operator::{Auth, OperatorStore};
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{
-    AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
-    LedgerStore, Lookups, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore,
-    PrincipalStore, RandomSource, Reader, ReliedSession, SessionRecord, StoreError,
+    Actor, AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord,
+    FaultInjector, LedgerStore, Lookups, MessageStore, MonoMs, OperationKey, OperationRecord,
+    OutboxStore, PrincipalStore, RandomSource, Reader, ReliedSession, SessionRecord, StoreError,
     TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
@@ -410,7 +410,8 @@ impl<S: Store> Service<S> {
         faults: Arc<dyn FaultInjector>,
         config: Config,
     ) -> Result<Self, KernelError> {
-        let service = Self::without_leases(store, clock, random, faults, config);
+        let mut service = Self::without_leases(store, clock, random, faults, config);
+        service.store.act_as(Actor::Kernel);
         for swarm in service.store.swarms()? {
             service.leased_before(&swarm.swarm_id)?;
         }
@@ -427,6 +428,7 @@ impl<S: Store> Service<S> {
         config: Config,
     ) -> Result<Self, KernelError> {
         let mut service = Self::without_leases(store, clock, random, faults, config);
+        service.store.act_as(Actor::Kernel);
         service.leased_at_start()?;
         Ok(service)
     }

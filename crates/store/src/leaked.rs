@@ -110,7 +110,7 @@ fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
 /// ends what [`leaked::plan`] says, and the credentials for its sessions. With `revoked`, those
 /// under an operator were revoked with it, so the output names them too.
 pub(crate) fn end_leaked(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     id: &PrincipalRef,
     at: WallMs,
@@ -635,7 +635,7 @@ fn suspension(tx: &Connection) -> Result<u64, StoreError> {
 
 /// Writes the plan, by row.
 fn apply(
-    tx: &Connection,
+    tx: &crate::Tx<'_>,
     faults: &dyn FaultInjector,
     plan: leaked::Plan<i64>,
     at: WallMs,

@@ -112,7 +112,7 @@ pub(crate) fn set_deadline(
 
 /// Applies `writes` inside a caller's transaction, each as a compare-and-set on the
 /// whole record and on the deadlines it changes, with their audit events.
-pub(crate) fn write_in(tx: &Connection, writes: &[AvailabilityWrite]) -> Result<(), StoreError> {
+pub(crate) fn write_in(tx: &crate::Tx<'_>, writes: &[AvailabilityWrite]) -> Result<(), StoreError> {
     for w in writes {
         if read(tx, &w.swarm, &w.member)? != w.expected {
             return Err(StoreError::Conflict);

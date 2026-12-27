@@ -646,9 +646,13 @@ impl<S: Store> Service<S> {
 
     /// Lapses every `dispatching` intent of `swarm` leased under a `driver_epoch`
     /// other than the current attachment's (SPEC §14.2 revocation, §14.7).
-    pub(crate) fn revoke_intent_leases(&mut self, swarm: &SwarmId) -> Result<(), KernelError> {
+    pub(crate) fn revoke_intent_leases(
+        &mut self,
+        swarm: &SwarmId,
+        ended: &[(DriverId, u64)],
+    ) -> Result<(), KernelError> {
         // Per driver (SPEC §15.4): only leases whose attachment is gone or superseded.
-        let stale: Vec<Intent> = self
+        let (callers, kernels): (Vec<Intent>, Vec<Intent>) = self
             .store
             .open_intents(swarm)?
             .into_iter()
@@ -658,12 +662,18 @@ impl<S: Store> Service<S> {
                         .lease
                         .is_some_and(|l| self.issued_to_current(swarm, l.principal, l.attach_epoch))
             })
-            .collect();
-        if stale.is_empty() {
-            return Ok(());
-        }
+            .partition(|i| {
+                i.lease
+                    .is_some_and(|l| ended.contains(&(l.principal, l.attach_epoch)))
+            });
         let now = self.wall_now();
-        self.lapse_intents(swarm, &stale, "attachment_revoked", now)
+        if !callers.is_empty() {
+            self.lapse_intents(swarm, &callers, "attachment_revoked", now)?;
+        }
+        if !kernels.is_empty() {
+            self.as_kernel(|s| s.lapse_intents(swarm, &kernels, "attachment_gone", now))?;
+        }
+        Ok(())
     }
 
     fn lapse_intents(

@@ -355,6 +355,19 @@ Retention rules, when a retention period is configured:
 - The audit log is append-only. Retention never deletes or rewrites audit events, including those about pruned messages; audit events hold identifiers, states, principals and times, never message content. Each pruning pass that removes at least one message adds one audit event with the count and the `origin_seq` range per (swarm, origin node); a pass that removes nothing writes nothing.
 - A pruning pass is bounded (default at most 1,000 messages per pass) so that it cannot stall timers; the remainder is pruned by later passes.
 
+**Audit.** Every audit event names its actor, who made the call that wrote it. The actor has one of four forms:
+
+- the ID of the principal of the connection (`op_…`, `drv_…`, `obs_…`);
+- the ID of the session credential (`cred_…`), when a session makes the call;
+- `local:cli` for an offline command (§12). From the moment such a command has verified the secret of an operator, that operator is the actor;
+- `kernel` for what the kernel does by itself: its start, its timers and its retention.
+
+All events that follow from a call have the caller as their actor: when an operator terminates a member, the events for its session and its messages name the operator, and when a driver attaches again or detaches, the lapse of the leases that this ends (§14.2) names the driver.
+
+What ended without the call names `kernel`, also when a call is the first to notice it: a time that ran out (`credential.expired`, `delivery.deadline`, `intent.expired`, `member.proposal_expired`), and the lapse of a lease that ran out or whose attachment was gone before, for example with an earlier kernel (`delivery.lapsed`, `intent.lapsed`). So does what the kernel cleans up by itself inside an offline command (`operator.passphrase.nobodys_deleted`, §12.4). One transaction can hold events of both.
+
+The actor is a record. The kernel decides nothing on it, and an actor that cannot be read stops neither a call nor the start.
+
 ## 9. Events
 
 | Event | Recipient | Params |

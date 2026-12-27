@@ -1877,6 +1877,9 @@ impl<S: Store> Service<S> {
         let now = self.now();
         let record = self.kernel_record(&swarm)?;
         let epoch = self.check_attached(caller, &record)?;
+        let attach_epoch = self
+            .attach_epoch_of(caller, &swarm)
+            .ok_or(KernelError::Internal)?;
         let max = p.max.map_or(DEFAULT_INTENT_BATCH, usize::from);
         if !(1..=MAX_INTENT_BATCH).contains(&max) {
             return Err(invalid("max must be 1-64"));
@@ -1938,9 +1941,7 @@ impl<S: Store> Service<S> {
                 driver_epoch: epoch,
                 idempotent: caller.idempotent_lifecycle,
                 principal: caller.driver_id().ok_or(KernelError::Internal)?,
-                attach_epoch: self
-                    .attach_epoch_of(caller, &swarm)
-                    .ok_or(KernelError::Internal)?,
+                attach_epoch,
             });
             let wire = self.intent_shown(caller, &next, &mut known)?;
             let size = serde_json::to_vec(&wire)
@@ -1965,7 +1966,7 @@ impl<S: Store> Service<S> {
             if !ids.is_empty() {
                 write.audit.push(audit(
                     "intent.leased",
-                    format!("driver_epoch {epoch} intents {}", ids.join(",")),
+                    format!("attach_epoch {attach_epoch} intents {}", ids.join(",")),
                 ));
             }
             let timers: Vec<(IntentId, u64)> = write
