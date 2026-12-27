@@ -30,6 +30,13 @@ pub struct MessageInboxParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub limit: Option<u8>,
+    /// The most bytes that the encoded `items` take, unless it is a single item.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_bytes: Option<Uint53>,
 }
 
 impl MessageInboxParams {
@@ -41,6 +48,7 @@ impl Limits for MessageInboxParams {
     fn within_limits(&self) -> bool {
         self.limit
             .is_none_or(|l| (1..=Self::MAX_LIMIT).contains(&l))
+            && self.max_bytes.is_none_or(|n| u64::from(n) > 0)
     }
 }
 

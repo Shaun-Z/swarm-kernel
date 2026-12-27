@@ -54,6 +54,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 200
+        },
+        "max_bytes": {
+          "description": "The most bytes that the array `items` of the result may take in the kernel's encoding. A single item may take more.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
         }
       },
       "required": [],

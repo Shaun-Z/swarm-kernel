@@ -70,6 +70,41 @@ impl PageBudget {
     }
 }
 
+/// The room for the encoded `items` of one page under the `max_bytes` of a request.
+#[derive(Debug)]
+pub(crate) struct ItemsBudget {
+    used: usize,
+    max_bytes: usize,
+}
+
+impl ItemsBudget {
+    /// The brackets of the array.
+    const EMPTY: usize = 2;
+
+    pub fn new(max_bytes: Option<u64>) -> Self {
+        Self {
+            used: Self::EMPTY,
+            max_bytes: max_bytes.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        }
+    }
+
+    /// Whether an item of `len` encoded bytes goes on this page, counting it if so. The
+    /// first one always does.
+    pub fn take(&mut self, len: usize) -> bool {
+        let first = self.used == Self::EMPTY;
+        // A comma before every item but the first.
+        let after = self
+            .used
+            .saturating_add(len)
+            .saturating_add(usize::from(!first));
+        if !first && after > self.max_bytes {
+            return false;
+        }
+        self.used = after;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

@@ -18,7 +18,7 @@ use swarm_kernel_proto::wire::MessageIdWire;
 use super::Outcome;
 use super::credential::OwnCredential;
 use super::driver::{SenderCheck, sender_allowed};
-use super::page::{PageBudget, encoded_len};
+use super::page::{ItemsBudget, PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::content::record;
 use crate::cursor;
@@ -165,6 +165,7 @@ impl<S: Store> Service<S> {
         };
         let limit = usize::from(p.limit.unwrap_or(MessageInboxParams::DEFAULT_LIMIT));
         let mut budget = PageBudget::new(&page.result, self.config.max_frame)?;
+        let mut listed = ItemsBudget::new(p.max_bytes.map(u64::from));
         let mut last = None;
         loop {
             let chunk = self
@@ -213,7 +214,9 @@ impl<S: Store> Service<S> {
                     self.note_oversized(&d, size);
                     continue;
                 }
-                if page.result.items.len() == limit || !budget.take(size) {
+                // An item above `max_bytes` ends the page. It is never skipped: the next page
+                // starts with it, alone if it has to be.
+                if page.result.items.len() == limit || !listed.take(size) || !budget.take(size) {
                     page.result.next_cursor =
                         last.map(|id| cursor::encode(tag, &id)).transpose()?;
                     return Ok(page);
