@@ -493,6 +493,9 @@ fn commit_in(
         if h.meta.swarm != w.swarm || h.meta.transition != Some(c.transition) {
             return Err(StoreError::Conflict);
         }
+        // The items say which messages were exposed when the record was made, and nothing here
+        // compares that with the marks of the deliveries. It is right as long as one thread
+        // carries out every request: a second writer could expose a message in between.
         insert_handback(tx, h)?;
     }
     close_transition(tx, &c.transition, TransitionPhase::Committed, w.at, None)?;
