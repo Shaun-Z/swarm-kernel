@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_client::agent::{Agent, Options, Why};
     use swarm_kernel_client::connection::{CallError, Connection, Stream};
     use swarm_kernel_client::discovery::Discovery;
+    use swarm_kernel_client::end::End;
     use swarm_kernel_client::texts;
     use swarm_kernel_client::token::Token;
     use swarm_kernel_client::tools::Tools;
@@ -260,6 +261,37 @@ mod tests {
                 "{thrown_out}"
             );
         }
+    }
+
+    /// The other way round: the kernel has carried out the first attempt, its answer is lost, and
+    /// then it is busy until the time is over. The refusal speaks of the last attempt only.
+    #[test]
+    fn a_busy_after_a_lost_answer_does_not_say_that_nothing_was_done() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        let (home, listener) = w.detour("k.sock");
+        let relay = Arc::new(Relay::start(listener, w.home.socket()));
+        let after = relay.clone();
+        relay.lose("message.send", move || {
+            after.every(Some(Every {
+                method: "message.send",
+                after: 0,
+                carry: false,
+                error: json!({"code": "busy", "message": "x", "data": {"retry_after_ms": 200}}),
+            }));
+        });
+        let mut options = Options::new(home, file);
+        options.call = Duration::from_millis(1_500);
+        let mut tools = Tools::for_command(options, 16_384);
+        let Value::Object(input) = json!({"to": "bob", "summary": "s", "body": "b"}) else {
+            unreachable!()
+        };
+        let answer = tools.call("swarm_send", input).unwrap();
+        assert_eq!(answer.end, End::Unknown, "{}", answer.text);
+        let v: Value = serde_json::from_str(&answer.text).unwrap();
+        assert_eq!(v["this_call"], "busy");
+        assert!(v["retry_key"].is_string());
+        assert_eq!(w.messages().len(), 1);
     }
 
     /// `busy` without a time asks for no repeat (§4), so the model does not wait for one.
