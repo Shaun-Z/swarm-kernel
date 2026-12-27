@@ -442,6 +442,76 @@ fn no_value_fits_two_forms() {
     assert!(!apart(r, (doc, &a), (doc, &b)));
 }
 
+/// The forms of an `anyOf` may overlap, so `no_value_fits_two_forms` does not look at them. Each
+/// is a decision: a `oneOf` that becomes an `anyOf` has to come into this list with a reason.
+#[test]
+fn every_any_of_has_a_reason() {
+    const REASONS: [(&str, &str); 10] = [
+        (
+            "authority/adopt_record/properties/granted/items",
+            "the prefix of an ID says what it names",
+        ),
+        (
+            "common/session_owner",
+            "the prefix of an ID says what it names",
+        ),
+        (
+            "ext-paseo/manifest_entry/properties/state",
+            "`kind` decides, and a word of both enums is over in both or in none",
+        ),
+        (
+            "ext-paseo/manifest_entry/properties/state_at_begin",
+            "`kind` decides, and a word of both enums is over in both or in none",
+        ),
+        (
+            "ext-paseo/paseo.swarm.mode.begin.params/allOf/0/else/not",
+            "a condition, not the forms of a value",
+        ),
+        (
+            "ext-paseo/paseo.swarm.mode.manifest.result/properties/items",
+            "only the empty list fits both",
+        ),
+        (
+            "lifecycle/driver.intents.result/properties/intents/items",
+            "the second one has the fields of the first and those of the extension",
+        ),
+        (
+            "lifecycle/intent.list.result/properties/intents/items",
+            "the second one has the fields of the first and those of the extension",
+        ),
+        (
+            "lifecycle/intent_outcome/oneOf/0",
+            "params: what fits both means the same",
+        ),
+        (
+            "policy/plan_entry/allOf/0/else/not",
+            "a condition, not the forms of a value",
+        ),
+    ];
+    fn look(at: &str, schema: &Value, out: &mut Vec<String>) {
+        if schema.get("anyOf").is_some_and(Value::is_array) {
+            out.push(at.to_owned());
+        }
+        match schema {
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, s)| look(&format!("{at}/{k}"), s, out)),
+            Value::Array(a) => {
+                let all = a.iter().enumerate();
+                all.for_each(|(n, s)| look(&format!("{at}/{n}"), s, out));
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (doc, name, schema) in Registry::get().definitions() {
+        let doc = doc.rsplit(':').next().unwrap();
+        look(&format!("{doc}/{name}"), schema, &mut found);
+    }
+    found.sort();
+    assert_eq!(found, REASONS.map(|(place, _)| place));
+}
+
 /// What tells the forms of a value in an answer apart. A later kernel may not give a form a
 /// field that another one has without a capability (SPEC §15.15), except in the data of an
 /// error. So a new form, or a field that moves, is a decision.
