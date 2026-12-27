@@ -266,6 +266,54 @@ pub struct Service<S: Store> {
     pub(crate) damaged: crate::damage::Damaged,
 }
 
+/// A second service for tests.
+#[cfg(feature = "test-fixtures")]
+impl<S: Store> Service<S> {
+    /// A service over `store` that remembers what this one does: the attachments, the timers
+    /// and the damage it has met. `store` has to hold the same ledger, and the clock has to
+    /// show the same time.
+    pub fn copy_over<T: Store>(
+        &self,
+        store: T,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        faults: Arc<dyn FaultInjector>,
+    ) -> Service<T> {
+        Service {
+            store,
+            clock,
+            random,
+            faults,
+            config: self.config,
+            wall: self.wall,
+            leases: self.leases.clone(),
+            occupancy: self.occupancy.clone(),
+            policies: self.policies.clone(),
+            available: self.available.clone(),
+            missed_wakes: self.missed_wakes.clone(),
+            lifecycle_available: self.lifecycle_available.clone(),
+            inbox_available: self.inbox_available.clone(),
+            intent_leases: self.intent_leases.clone(),
+            last_prune: self.last_prune,
+            last_lifecycle_prune: self.last_lifecycle_prune,
+            last_credential_prune: self.last_credential_prune,
+            notes: self.notes.clone(),
+            ext: self.ext.clone(),
+            attachments: self.attachments.clone(),
+            request_digest: self.request_digest,
+            auth: self.auth,
+            check_budget: self.check_budget.clone(),
+            report_budget: self.report_budget.clone(),
+            waits_checked: self.waits_checked,
+            started: self.started,
+            waits_noted: self.waits_noted,
+            stranded: self.stranded.clone(),
+            landed: self.landed.clone(),
+            damaged: self.damaged.clone(),
+        }
+    }
+}
+
 /// Holds the service while a request's [`WriteFence`] and [`Reader`] are set, and clears them
 /// when dropped, also when the request unwinds, so neither the tick nor any later
 /// write runs under a stale fence (Lead #307).

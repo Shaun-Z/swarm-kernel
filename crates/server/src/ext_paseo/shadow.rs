@@ -67,7 +67,7 @@ const PRUNE_BATCH: usize = 16;
 const DEFAULT_LIMIT: usize = 50;
 
 /// Per-observer token buckets (SPEC §13.7 rate), in thousandths of an observation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ShadowState {
     buckets: BTreeMap<ObserverId, (u64, MonoMs)>,
     /// Drops counted outside the service (the transport's queue share), per window.

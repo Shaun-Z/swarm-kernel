@@ -30,7 +30,7 @@ pub trait ExtStore: ShadowStore + SwitchStore {}
 impl<T: ShadowStore + SwitchStore> ExtStore for T {}
 
 /// What the extension keeps in memory.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ExtState {
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
     shadow: shadow::ShadowState,

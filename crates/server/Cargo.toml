@@ -18,5 +18,10 @@ sha2.workspace = true
 swarm-kernel-testkit = { path = "../testkit" }
 swarm-kernel-store = { path = "../store" }
 
+[features]
+# A copy of a running service for tests. Enabled only by swarm-kernel-testkit; never by a
+# production crate.
+test-fixtures = []
+
 [lints]
 workspace = true

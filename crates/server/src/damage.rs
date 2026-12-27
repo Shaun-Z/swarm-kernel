@@ -28,7 +28,7 @@ use crate::event::Event;
 use crate::service::{Service, Store, not_found};
 
 /// The damage this process has met.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Damaged {
     /// The marked Swarms.
     swarms: BTreeSet<SwarmId>,

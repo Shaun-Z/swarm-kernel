@@ -4,7 +4,7 @@
 //! [`Connection`], so envelope rules, role checks and params parsing are exercised.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::AuthorityRecord;
@@ -33,10 +33,11 @@ use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
 use swarm_kernel_server::{AdoptView, Caller, Config, Event, OfflineRequest, Service};
+use swarm_kernel_store::{SqliteStore, StoreMemory};
 
 use crate::audit_kinds::is_the_kernels;
-use crate::backend::FixtureStore;
-use crate::fakes::{Failpoints, ManualClock, SeededRandom};
+use crate::backend::{self, DirGuard, FixtureStore};
+use crate::fakes::{Failpoints, FixedRandom, ManualClock, SeededRandom};
 use crate::store::MemoryStore;
 
 /// A distinct token hash per fixture principal (no token is ever issued for it).
@@ -244,7 +245,80 @@ pub struct Harness<S: FixtureStore = MemoryStore> {
     pub node: NodeId,
     pub principals: BTreeMap<String, Caller>,
     next_id: u64,
-    _dir: Option<crate::backend::DirGuard>,
+    _dir: Option<DirGuard>,
+}
+
+/// A kernel in the middle of its work, of which every case of a test gets its own copy. To bring
+/// a kernel so far takes many commits, and each waits for the disk; a copy waits for none. A
+/// copy goes on as the kernel itself would have: with its ledger, and with everything that it
+/// keeps only in memory. What a case then does is written as always.
+pub struct Prepared {
+    ledger: Vec<u8>,
+    memory: StoreMemory,
+    // Only to keep the state of the service. The lock makes it usable from several threads.
+    service: Mutex<Service<MemoryStore>>,
+    clock: ManualClock,
+    swarm: SwarmId,
+    node: NodeId,
+    principals: BTreeMap<String, Caller>,
+    next_id: u64,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared").finish_non_exhaustive()
+    }
+}
+
+impl Harness<SqliteStore> {
+    /// Ends this kernel between two requests. No other connection may have the ledger open,
+    /// and no failpoint may be armed: a copy has none.
+    pub fn prepared(self) -> Result<Prepared, String> {
+        let service = self.service.copy_over(
+            MemoryStore::default(),
+            self.clock.clone(),
+            Arc::new(FixedRandom(0)),
+            Arc::new(Failpoints::new()),
+        );
+        let (ledger, memory) = backend::closed(self.service.into_store())?;
+        Ok(Prepared {
+            ledger,
+            memory,
+            service: Mutex::new(service),
+            clock: self.clock.copy(),
+            swarm: self.swarm,
+            node: self.node,
+            principals: self.principals,
+            next_id: self.next_id,
+        })
+    }
+}
+
+impl Prepared {
+    pub fn copy(&self) -> Result<Harness<SqliteStore>, String> {
+        let dir = DirGuard(backend::temp_store_dir()?);
+        backend::write_ledger(&dir.0, &self.ledger)?;
+        let faults = Arc::new(Failpoints::new());
+        let store = SqliteStore::open_as(&dir.0, faults.clone(), self.memory.clone())
+            .map_err(|e| e.to_string())?;
+        let clock = Arc::new(self.clock.copy());
+        let service = self.service.lock().map_err(|e| e.to_string())?.copy_over(
+            store,
+            clock.clone(),
+            Arc::new(SeededRandom::new(next_seed())),
+            faults.clone(),
+        );
+        Ok(Harness {
+            service,
+            clock,
+            faults,
+            swarm: self.swarm,
+            node: self.node,
+            principals: self.principals.clone(),
+            next_id: self.next_id,
+            _dir: Some(dir),
+        })
+    }
 }
 
 impl<S: FixtureStore> std::fmt::Debug for Harness<S> {
@@ -316,7 +390,7 @@ impl<S: FixtureStore> Harness<S> {
     ) -> Result<Self, String> {
         let faults = Arc::new(Failpoints::new());
         let store = S::create(faults.clone())?;
-        let dir = store.temp_dir().map(crate::backend::DirGuard);
+        let dir = store.temp_dir().map(DirGuard);
         Self::build(fixture, adjust, store, faults, dir)
     }
 
@@ -327,7 +401,7 @@ impl<S: FixtureStore> Harness<S> {
         adjust: impl FnOnce(&mut Config),
         store: S,
         faults: Arc<Failpoints>,
-        dir: Option<crate::backend::DirGuard>,
+        dir: Option<DirGuard>,
     ) -> Result<Self, String> {
         let mut h = Self::build(fixture, adjust, store, faults, dir)?;
         h.seed_grants(fixture)?;
@@ -339,7 +413,7 @@ impl<S: FixtureStore> Harness<S> {
         adjust: impl FnOnce(&mut Config),
         mut store: S,
         faults: Arc<Failpoints>,
-        dir: Option<crate::backend::DirGuard>,
+        dir: Option<DirGuard>,
     ) -> Result<Self, String> {
         let swarm: SwarmId = parse(SWARM)?;
         let node: NodeId = parse(NODE)?;

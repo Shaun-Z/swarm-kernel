@@ -3796,6 +3796,57 @@ impl PrincipalStore for SqliteStore {
 
 // ---------------------------------------------------------------- fixtures
 
+/// What an open store knows that its ledger does not say (test-only).
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Debug)]
+pub struct StoreMemory {
+    actor: Actor,
+    relied: Vec<swarm_kernel_core::traits::ReliedSession>,
+    fence_tripped: bool,
+    damage: BTreeSet<swarm_kernel_core::traits::Damage>,
+    left_out: String,
+    lookups: Lookups,
+    start_notes: Vec<String>,
+    seeded: BTreeSet<SwarmId>,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl SqliteStore {
+    /// Closes the store between two requests, and says what it knew.
+    pub fn into_memory(self) -> StoreMemory {
+        debug_assert!(!self.held && self.fence.is_none() && !self.kernel_acts);
+        StoreMemory {
+            actor: self.actor,
+            relied: self.relied,
+            fence_tripped: self.fence_tripped,
+            damage: self.damage.into_inner(),
+            left_out: self.left_out,
+            lookups: self.lookups,
+            start_notes: self.start_notes,
+            seeded: self.seeded,
+        }
+    }
+
+    /// Goes on over a copy of the ledger as the store of `memory` would have, without the
+    /// checks of a start.
+    pub fn open_as(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        memory: StoreMemory,
+    ) -> Result<Self, OpenError> {
+        let mut store = Self::unchecked(dir, faults, false)?;
+        store.actor = memory.actor;
+        store.relied = memory.relied;
+        store.fence_tripped = memory.fence_tripped;
+        store.damage = memory.damage.into();
+        store.left_out = memory.left_out;
+        store.lookups = memory.lookups;
+        store.start_notes = memory.start_notes;
+        store.seeded = memory.seeded;
+        Ok(store)
+    }
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     /// Grants `swarm` to the stored principal `who`, as registration does (test-only).

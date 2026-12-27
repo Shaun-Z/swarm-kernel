@@ -431,6 +431,23 @@ fn copy_empty_ledger(dir: &Path) -> Result<(), String> {
         std::fs::remove_dir_all(&dir).map_err(err)?;
         bytes
     });
+    write_ledger(dir, empty.as_ref().map_err(Clone::clone)?)
+}
+
+/// Closes the store and returns its whole ledger and what the store knew beside it. The last
+/// connection that closes moves everything into the one file, so none may be left.
+pub(crate) fn closed(
+    store: SqliteStore,
+) -> Result<(Vec<u8>, swarm_kernel_store::StoreMemory), String> {
+    let dir = store.dir().ok_or("store directory")?.to_path_buf();
+    let memory = store.into_memory();
+    if dir.join(format!("{DB_FILE}-wal")).exists() {
+        return Err("another connection has the ledger open".to_owned());
+    }
+    Ok((std::fs::read(dir.join(DB_FILE)).map_err(err)?, memory))
+}
+
+pub(crate) fn write_ledger(dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create_new(true);
     #[cfg(unix)]
@@ -439,7 +456,7 @@ fn copy_empty_ledger(dir: &Path) -> Result<(), String> {
         file.mode(0o600);
     }
     let mut file = file.open(dir.join(DB_FILE)).map_err(err)?;
-    std::io::Write::write_all(&mut file, empty.as_ref().map_err(Clone::clone)?).map_err(err)
+    std::io::Write::write_all(&mut file, bytes).map_err(err)
 }
 
 #[cfg(unix)]

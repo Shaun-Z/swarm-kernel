@@ -5,8 +5,9 @@
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -25,7 +26,7 @@ mod tests {
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::SqliteStore;
-    use swarm_kernel_testkit::harness::{Harness, Response, SWARM as BAD};
+    use swarm_kernel_testkit::harness::{Harness, Prepared, Response, SWARM as BAD};
     use swarm_kernel_testkit::in_parts;
     use swarm_kernel_testkit::parts::Part;
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -132,6 +133,94 @@ mod tests {
     }
 
     fn harness_of(fixture: &Value) -> H {
+        once(&fixture.to_string(), || filled_with(fixture))
+    }
+
+    /// The kernel that `make` prepares. That is done once in a process; every call then gets a
+    /// copy, which knows nothing of the others. `name` stands for everything `make` depends on.
+    fn once(name: &str, make: impl FnOnce() -> H) -> H {
+        type Made = Arc<OnceLock<Prepared>>;
+        static MADE: Mutex<BTreeMap<String, Made>> = Mutex::new(BTreeMap::new());
+        let made = {
+            let mut all = MADE.lock().unwrap();
+            all.entry(name.to_owned()).or_default().clone()
+        };
+        let made = made.get_or_init(|| make().prepared().unwrap());
+        made.copy().unwrap()
+    }
+
+    /// Every row of every table, as text, but for the hash of a random session token.
+    fn every_row(h: &H) -> Vec<String> {
+        let db = raw(h);
+        let rows = |sql: &str| -> Vec<String> {
+            let mut all = db.prepare(sql).unwrap();
+            let all = all.query_map([], |r| r.get(0)).unwrap();
+            all.map(Result::unwrap).collect()
+        };
+        let tables = rows(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite%'
+             ORDER BY name",
+        );
+        let mut out = Vec::new();
+        for t in tables {
+            let columns = rows(&format!(
+                "SELECT 'quote(\"' || name || '\")' FROM pragma_table_info('{t}')
+                 WHERE '{t}' <> 'credentials' OR name <> 'token_hash'"
+            ));
+            let row = columns.join(" || ' ' || ");
+            out.extend(rows(&format!(
+                "SELECT '{t} ' || {row} FROM \"{t}\" ORDER BY 1"
+            )));
+        }
+        out
+    }
+
+    /// The cases start on copies of a kernel that was prepared once. A copy does what that
+    /// kernel would have done, also where only its memory says what: the time of a lease, an
+    /// attachment, the damage it has met. And no copy sees what another did.
+    #[test]
+    fn a_copy_goes_on_as_the_kernel_itself() {
+        let f = fixture();
+        let goes_on = |mut h: H, damaged: bool| {
+            let mut seen = vec![format!("{:?}", every_row(&h))];
+            for ms in [1, 90_000, 20_000, 400_000, 90_000_000] {
+                let served = [BAD, GOOD].map(|s| h.service.is_served(&s.parse().unwrap()));
+                assert_eq!(served, [!damaged, true]);
+                h.clock.advance(ms);
+                seen.push(format!("{:?}", h.tick()));
+                seen.push(format!("{:?}", h.service.take_notes()));
+                seen.push(format!("{:?}", lease(&mut h, 5)));
+                seen.push(format!("{:?}", every_row(&h)));
+            }
+            seen
+        };
+        let damaged = |make: &dyn Fn() -> H| {
+            let mut h = make();
+            raw(&h)
+                .execute(
+                    "UPDATE deliveries SET state = 'x' WHERE swarm = ?1 AND seq = 1",
+                    [BAD],
+                )
+                .unwrap();
+            // The lease has some of its time left.
+            h.clock.advance(20_000);
+            let _ = h.tick();
+            assert!(!h.service.take_notes().is_empty());
+            h
+        };
+        let itself = || filled_with(&f);
+        let copy = || itself().prepared().unwrap().copy().unwrap();
+        let sound = goes_on(itself(), false);
+        assert_eq!(goes_on(copy(), false), sound);
+        let want = goes_on(damaged(&itself), true);
+        assert_ne!(want, sound);
+        let prepared = damaged(&itself).prepared().unwrap();
+        for _ in 0..2 {
+            assert_eq!(goes_on(prepared.copy().unwrap(), true), want);
+        }
+    }
+
+    fn filled_with(fixture: &Value) -> H {
         let mut h = authority_harness::<SqliteStore>(fixture).unwrap();
         for (n, expires) in [(1, NOW + 60_000), (2, NOW + 90_000), (3, NOW + 90_000_000)] {
             let new = NewCredential {
@@ -841,16 +930,18 @@ mod tests {
     }
 
     fn marked() -> H {
-        let mut h = harness();
-        raw(&h)
-            .execute(
-                &format!("UPDATE intents SET kind = 'x' WHERE swarm_id = '{BAD}'"),
-                [],
-            )
-            .unwrap();
-        h.tick().unwrap();
-        assert_eq!(h.service.take_notes().len(), 1);
-        h
+        once("marked", || {
+            let mut h = harness();
+            raw(&h)
+                .execute(
+                    &format!("UPDATE intents SET kind = 'x' WHERE swarm_id = '{BAD}'"),
+                    [],
+                )
+                .unwrap();
+            h.tick().unwrap();
+            assert_eq!(h.service.take_notes().len(), 1);
+            h
+        })
     }
 
     /// Lead #420, amendment 1: what only removes power goes on.
@@ -974,16 +1065,18 @@ mod tests {
 
     /// A marked Swarm whose rows are all sound again.
     fn repaired() -> H {
-        let mut h = harness();
-        let lane = |h: &H, position: i64| {
-            let sql = format!("UPDATE lanes SET position = {position} WHERE swarm = '{BAD}'");
-            raw(h).execute(&sql, []).unwrap();
-        };
-        lane(&h, -1);
-        lease(&mut h, 9);
-        assert!(!h.service.is_served(&BAD.parse().unwrap()));
-        lane(&h, 1);
-        h
+        once("repaired", || {
+            let mut h = harness();
+            let lane = |h: &H, position: i64| {
+                let sql = format!("UPDATE lanes SET position = {position} WHERE swarm = '{BAD}'");
+                raw(h).execute(&sql, []).unwrap();
+            };
+            lane(&h, -1);
+            lease(&mut h, 9);
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            lane(&h, 1);
+            h
+        })
     }
 
     /// The mark alone keeps the timer and a report away, although a deadline, a wait, a
@@ -1906,27 +1999,31 @@ mod tests {
     }
 
     fn to_native() -> H {
-        begun(&json!({"to": "native", "native_mode": "off"}), |_| ())
+        once("to_native", || {
+            begun(&json!({"to": "native", "native_mode": "off"}), |_| ())
+        })
     }
 
     /// `BAD` is `native` and on its way to `kernel`, with one settlement.
     fn to_kernel() -> H {
-        let policy: PolicyWire = serde_json::from_value(fixture()["policy"].clone()).unwrap();
-        let one = [("m1", SettlementKind::Message)];
-        let mut h = begun(
-            &json!({"to": "kernel",
-                "manifest_digest": manifest_digest(one.into_iter()).unwrap().as_str(),
-                "manifest_count": 1,
-                "placement": {"project_ref": "p", "workspace_ref": "w"},
-                "import": [], "parentless_generated": [],
-                "resulting_policy_digest": policy.digest().unwrap().as_str(),
-                "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
-            |h| never_switched(h, BAD),
-        );
-        let p = json!({"operation_id": "op-settle", "transition_id": transition(&h),
-            "items": [{"item_ref": "m1", "kind": "message", "disposition": "delivered"}]});
-        ok(&call(&mut h, "operator", "paseo.swarm.mode.settle", &p));
-        h
+        once("to_kernel", || {
+            let policy: PolicyWire = serde_json::from_value(fixture()["policy"].clone()).unwrap();
+            let one = [("m1", SettlementKind::Message)];
+            let mut h = begun(
+                &json!({"to": "kernel",
+                    "manifest_digest": manifest_digest(one.into_iter()).unwrap().as_str(),
+                    "manifest_count": 1,
+                    "placement": {"project_ref": "p", "workspace_ref": "w"},
+                    "import": [], "parentless_generated": [],
+                    "resulting_policy_digest": policy.digest().unwrap().as_str(),
+                    "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
+                |h| never_switched(h, BAD),
+            );
+            let p = json!({"operation_id": "op-settle", "transition_id": transition(&h),
+                "items": [{"item_ref": "m1", "kind": "message", "disposition": "delivered"}]});
+            ok(&call(&mut h, "operator", "paseo.swarm.mode.settle", &p));
+            h
+        })
     }
 
     /// The transition of `BAD` as its operator knows it, whatever the row says now.
@@ -1995,11 +2092,13 @@ mod tests {
 
     /// `BAD` was handed back to `native`.
     fn handed_back() -> H {
-        let mut h = to_native();
-        h.clock.advance(60_000);
-        let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
-        ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
-        h
+        once("handed_back", || {
+            let mut h = to_native();
+            h.clock.advance(60_000);
+            let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
+            ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
+            h
+        })
     }
 
     /// An item that is missing anywhere in a list, or has another number, is never
@@ -2074,27 +2173,29 @@ mod tests {
 
     /// Both Swarms with a launch, an earlier spawn, and a policy that lets `lead` spawn.
     fn launched() -> H {
-        let mut f = fixture();
-        f["policy"]["roles"][0]["grants"] = json!([{"capability": "team.message", "scope": "*"},
-            {"capability": "swarm.spawn"}]);
-        f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 6,
-            "max_depth": 2, "allowed_pools": ["codex"],
-            "rate": {"window_minutes": 10, "max_spawns": 2}});
-        let h = harness_of(&f);
-        let db = raw(&h);
-        db.execute_batch(&format!(
-            "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
-                 prompt_digest, binding_kind)
-               VALUES ('{BAD}', 'bob', 0, zeroblob(32), zeroblob(32), 'paseo');
-             UPDATE lineage SET counted = 1 WHERE member_id = 'gone';
-             INSERT INTO spawn_history VALUES ('{BAD}', 'gone', {NOW});"
-        ))
-        .unwrap();
-        copy(&db, "member_launch");
-        copy(&db, "spawn_history");
-        let mut h = h;
-        ok(&say(&mut h));
-        h
+        once("launched", || {
+            let mut f = fixture();
+            f["policy"]["roles"][0]["grants"] = json!([{"capability": "team.message", "scope": "*"},
+                {"capability": "swarm.spawn"}]);
+            f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 6,
+                "max_depth": 2, "allowed_pools": ["codex"],
+                "rate": {"window_minutes": 10, "max_spawns": 2}});
+            let h = harness_of(&f);
+            let db = raw(&h);
+            db.execute_batch(&format!(
+                "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+                     prompt_digest, binding_kind)
+                   VALUES ('{BAD}', 'bob', 0, zeroblob(32), zeroblob(32), 'paseo');
+                 UPDATE lineage SET counted = 1 WHERE member_id = 'gone';
+                 INSERT INTO spawn_history VALUES ('{BAD}', 'gone', {NOW});"
+            ))
+            .unwrap();
+            copy(&db, "member_launch");
+            copy(&db, "spawn_history");
+            let mut h = h;
+            ok(&say(&mut h));
+            h
+        })
     }
 
     /// The same message of `BAD` each time, so the second one is a duplicate.
@@ -3343,48 +3444,52 @@ mod tests {
 
     /// `BAD` is `native`, and its open window has recorded a send, a spawn and two facts.
     fn compared() -> H {
-        let h = harness();
-        never_switched(&h, "%");
-        raw(&h)
-            .execute_batch("DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;")
-            .unwrap();
-        let mut h = h.restart().unwrap();
-        let open = json!({"swarm_id": BAD, "observer": WATCHER, "operation_id": "open",
-            "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
-            "trust": {"host": "sandboxed", "operator_approved_baseline": true,
-                "members_sandboxed": true}});
-        let r = call(&mut h, "operator", "paseo.shadow.window.open", &open);
-        let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
-        let grants = json!([{"capability": "team.message", "scope": "*"}]);
-        let items = json!([
-            fact(1, "alice"),
-            fact(2, "lead"),
-            stage(3, "a", "capped_send", "submit", &json!({})),
-            stage(
-                4,
-                "b",
-                "spawn",
-                "submit",
-                &json!({"parent_member_id": "lead",
-                "provider": "codex", "requested_grants": grants, "proposal_ref": "p",
-                "new_member_id": "m1"})
-            ),
-        ]);
-        let p = json!({"window_id": window, "observations": items});
-        let r = ok(&call(&mut h, "observer", "paseo.shadow.submit", &p)).to_string();
-        assert_eq!(r.matches("recorded").count(), 4, "{r}");
-        let p = json!({"window_id": window, "gap_id": "g", "reason": "restart", "count": 1,
-            "from": NOW, "to": NOW});
-        ok(&call(&mut h, "observer", "paseo.shadow.gap", &p));
-        let db = raw(&h);
-        for (table, _) in COMPARED {
-            let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
-            db.execute(&sql, [&id("win", BAD, 1), &window]).unwrap();
-        }
-        // A count for one code.
-        let sql = "INSERT INTO paseo_shadow_aggregates VALUES (?1, 'spawn', 'submit', 'mismatch', 'c', 1)";
-        db.execute(sql, [id("win", BAD, 1)]).unwrap();
-        h.restart().unwrap()
+        once("compared", || {
+            let h = harness();
+            never_switched(&h, "%");
+            raw(&h)
+                .execute_batch(
+                    "DELETE FROM paseo_shadow_attempts; DELETE FROM paseo_shadow_windows;",
+                )
+                .unwrap();
+            let mut h = h.restart().unwrap();
+            let open = json!({"swarm_id": BAD, "observer": WATCHER, "operation_id": "open",
+                "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
+                "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                    "members_sandboxed": true}});
+            let r = call(&mut h, "operator", "paseo.shadow.window.open", &open);
+            let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
+            let grants = json!([{"capability": "team.message", "scope": "*"}]);
+            let items = json!([
+                fact(1, "alice"),
+                fact(2, "lead"),
+                stage(3, "a", "capped_send", "submit", &json!({})),
+                stage(
+                    4,
+                    "b",
+                    "spawn",
+                    "submit",
+                    &json!({"parent_member_id": "lead",
+                    "provider": "codex", "requested_grants": grants, "proposal_ref": "p",
+                    "new_member_id": "m1"})
+                ),
+            ]);
+            let p = json!({"window_id": window, "observations": items});
+            let r = ok(&call(&mut h, "observer", "paseo.shadow.submit", &p)).to_string();
+            assert_eq!(r.matches("recorded").count(), 4, "{r}");
+            let p = json!({"window_id": window, "gap_id": "g", "reason": "restart", "count": 1,
+                "from": NOW, "to": NOW});
+            ok(&call(&mut h, "observer", "paseo.shadow.gap", &p));
+            let db = raw(&h);
+            for (table, _) in COMPARED {
+                let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
+                db.execute(&sql, [&id("win", BAD, 1), &window]).unwrap();
+            }
+            // A count for one code.
+            let sql = "INSERT INTO paseo_shadow_aggregates VALUES (?1, 'spawn', 'submit', 'mismatch', 'c', 1)";
+            db.execute(sql, [id("win", BAD, 1)]).unwrap();
+            h.restart().unwrap()
+        })
     }
 
     const COMPARED: [(&str, &str); 7] = [
@@ -3672,10 +3777,12 @@ mod tests {
         }
 
         fn begin() -> H {
-            let h = harness();
-            copy(&raw(&h), "seqs");
-            driver_principal(&h);
-            h
+            once("start::begin", || {
+                let h = harness();
+                copy(&raw(&h), "seqs");
+                driver_principal(&h);
+                h
+            })
         }
 
         /// What `quick_check` says about the ledger, as an offline command asks it.
@@ -5232,51 +5339,53 @@ mod tests {
         /// `BAD` and `GOOD` with due comparison attempts, dropped frames that wait to be
         /// counted, and in `BAD` a new message whose hint waits for the interval.
         fn waiting() -> H {
-            let mut h = harness();
-            let db = raw(&h);
-            copy(&db, "seqs");
-            db.execute_batch(
-                "UPDATE counters SET value = 1000;
-                 UPDATE paseo_shadow_windows SET state = 'open', closed_at = NULL;
-                 INSERT INTO paseo_shadow_attempts SELECT window_id, 'm', state, next_deadline
-                   FROM paseo_shadow_attempts WHERE attempt_id = 'a';
-                 CREATE TEMP TABLE second AS SELECT * FROM paseo_shadow_windows;
-                 UPDATE second SET state = 'closed', closed_at = opened_at;
-                 CREATE TEMP TABLE due AS SELECT * FROM paseo_shadow_attempts;",
-            )
-            .unwrap();
-            // A second window of each Swarm, already closed, with the same attempts.
-            for swarm in [BAD, GOOD] {
-                let (one, two) = (id("win", swarm, 1), id("win", swarm, 2));
-                db.execute_batch(&format!(
-                    "UPDATE second SET window_id = '{two}' WHERE window_id = '{one}';
-                     INSERT INTO due SELECT '{two}', attempt_id, state, next_deadline FROM due
-                       WHERE window_id = '{one}'"
-                ))
+            once("strangers::waiting", || {
+                let mut h = harness();
+                let db = raw(&h);
+                copy(&db, "seqs");
+                db.execute_batch(
+                    "UPDATE counters SET value = 1000;
+                     UPDATE paseo_shadow_windows SET state = 'open', closed_at = NULL;
+                     INSERT INTO paseo_shadow_attempts SELECT window_id, 'm', state, next_deadline
+                       FROM paseo_shadow_attempts WHERE attempt_id = 'a';
+                     CREATE TEMP TABLE second AS SELECT * FROM paseo_shadow_windows;
+                     UPDATE second SET state = 'closed', closed_at = opened_at;
+                     CREATE TEMP TABLE due AS SELECT * FROM paseo_shadow_attempts;",
+                )
                 .unwrap();
-            }
-            db.execute_batch("INSERT INTO paseo_shadow_windows SELECT * FROM second")
-                .unwrap();
+                // A second window of each Swarm, already closed, with the same attempts.
+                for swarm in [BAD, GOOD] {
+                    let (one, two) = (id("win", swarm, 1), id("win", swarm, 2));
+                    db.execute_batch(&format!(
+                        "UPDATE second SET window_id = '{two}' WHERE window_id = '{one}';
+                         INSERT INTO due SELECT '{two}', attempt_id, state, next_deadline FROM due
+                           WHERE window_id = '{one}'"
+                    ))
+                    .unwrap();
+                }
+                db.execute_batch("INSERT INTO paseo_shadow_windows SELECT * FROM second")
+                    .unwrap();
 
-            h.clock.advance(5_000);
-            h.tick().unwrap();
-            // That pass settled the attempts: they are due again.
-            db.execute_batch(
-                "DELETE FROM paseo_shadow_attempts; INSERT INTO paseo_shadow_attempts SELECT * FROM due",
-            )
-            .unwrap();
-            let mut caller = h.caller("driver").unwrap().on(ConnectionId(1));
-            caller.credential_epoch = Some(1);
-            for swarm in [GOOD, BAD] {
-                let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
-                    "from": {"session_id": session(swarm, "alice"), "epoch": 1},
-                    "summary": "s", "body": "b", "idempotency_key": "waits"});
-                ok(&h.call(&caller, "message.send", &p));
-                let window = id("win", swarm, 1).parse().unwrap();
-                h.service
-                    .note_queue_share_drops(WATCHER.parse().unwrap(), window, 7);
-            }
-            h
+                h.clock.advance(5_000);
+                h.tick().unwrap();
+                // That pass settled the attempts: they are due again.
+                db.execute_batch(
+                    "DELETE FROM paseo_shadow_attempts; INSERT INTO paseo_shadow_attempts SELECT * FROM due",
+                )
+                .unwrap();
+                let mut caller = h.caller("driver").unwrap().on(ConnectionId(1));
+                caller.credential_epoch = Some(1);
+                for swarm in [GOOD, BAD] {
+                    let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
+                        "from": {"session_id": session(swarm, "alice"), "epoch": 1},
+                        "summary": "s", "body": "b", "idempotency_key": "waits"});
+                    ok(&h.call(&caller, "message.send", &p));
+                    let window = id("win", swarm, 1).parse().unwrap();
+                    h.service
+                        .note_queue_share_drops(WATCHER.parse().unwrap(), window, 7);
+                }
+                h
+            })
         }
 
         /// The comparison rows of both windows of `swarm`.
@@ -7281,16 +7390,18 @@ mod tests {
 
         /// A second operator with a driver, and no Swarm.
         pub(super) fn two_operators() -> H {
-            let mut h = harness();
-            let store = h.service.store_mut();
-            let (op, driver) = (OP2.parse().unwrap(), DRV2.parse().unwrap());
-            store
-                .create_principal(PrincipalRef::Operator(op), None, [7; 32], WallMs(NOW))
-                .unwrap();
-            store
-                .create_principal(PrincipalRef::Driver(driver), Some(op), [8; 32], WallMs(NOW))
-                .unwrap();
-            h
+            once("start_rules::two_operators", || {
+                let mut h = harness();
+                let store = h.service.store_mut();
+                let (op, driver) = (OP2.parse().unwrap(), DRV2.parse().unwrap());
+                store
+                    .create_principal(PrincipalRef::Operator(op), None, [7; 32], WallMs(NOW))
+                    .unwrap();
+                store
+                    .create_principal(PrincipalRef::Driver(driver), Some(op), [8; 32], WallMs(NOW))
+                    .unwrap();
+                h
+            })
         }
 
         /// The driver of an attachment is a live one that has the Swarm: a revocation deletes
@@ -7536,32 +7647,38 @@ mod tests {
 
         /// `BAD` with a rejected proposal, a failed launch and an acknowledged delivery.
         fn settled() -> H {
-            let h = harness();
-            raw(&h)
-                .execute_batch(&format!(
-                    "UPDATE proposals SET state = 'rejected', decided_at = {NOW},
-                         decided_by = '{OP}' WHERE swarm_id = '{BAD}';
-                     UPDATE intents SET state = 'failed', settled_at = {NOW}
-                       WHERE swarm_id = '{BAD}';
-                     UPDATE deliveries SET state = 'consumed', exposed = 1
-                       WHERE swarm = '{BAD}' AND seq = 5"
-                ))
-                .unwrap();
-            h
+            once("evidence::settled", || {
+                let h = harness();
+                raw(&h)
+                    .execute_batch(&format!(
+                        "UPDATE proposals SET state = 'rejected', decided_at = {NOW},
+                             decided_by = '{OP}' WHERE swarm_id = '{BAD}';
+                         UPDATE intents SET state = 'failed', settled_at = {NOW}
+                           WHERE swarm_id = '{BAD}';
+                         UPDATE deliveries SET state = 'consumed', exposed = 1
+                           WHERE swarm = '{BAD}' AND seq = 5"
+                    ))
+                    .unwrap();
+                h
+            })
         }
 
         /// `BAD` with a message that `alice` sent to `lead`.
         fn sent() -> H {
-            let mut h = harness();
-            ok(&say(&mut h));
-            h
+            once("evidence::sent", || {
+                let mut h = harness();
+                ok(&say(&mut h));
+                h
+            })
         }
 
         fn upgraded() -> H {
-            let mut h = to_kernel();
-            let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
-            ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
-            h
+            once("evidence::upgraded", || {
+                let mut h = to_kernel();
+                let p = json!({"operation_id": "op-commit", "transition_id": transition(&h)});
+                ok(&call(&mut h, "operator", "paseo.swarm.mode.commit", &p));
+                h
+            })
         }
 
         type World = fn() -> H;
@@ -8416,32 +8533,35 @@ mod tests {
         /// `asked` was approved and `auto` spawned; both have a session, and `alice` was
         /// reset twice.
         fn launched() -> H {
-            let mut f = fixture();
-            f["policy"]["roles"][0]["grants"] = json!([
-                {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
-            f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
-                "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose",
-                "rate": {"window_minutes": 10, "max_spawns": 9}});
-            let mut h = harness_of(&f);
-            let p = reviewed(&h);
-            approve(&mut h, "member.approve", &p, 1);
-            ok(&call(&mut h, "operator", "member.approve", &p));
-            let p = json!({"swarm_id": BAD,
-                "parent": {"session_id": session(BAD, "lead"), "epoch": 1}, "member_id": "auto",
-                "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                "prompt_digest": digest("cc"), "replay_key": "rk-auto", "binding_kind": "paseo", "pool": "codex",
-                "operation_id": "spawn"});
-            ok(&call(&mut h, "driver", "member.spawn", &p));
-            assert_eq!(bind_all(&mut h, "first"), ["alice", "asked", "auto"]);
-            h.clock.advance(1_000);
-            let of_alice = "SELECT session_id FROM sessions WHERE member = 'alice' AND epoch = 2";
-            let current: String = raw(&h).query_row(of_alice, [], |r| r.get(0)).unwrap();
-            let p = json!({"swarm_id": BAD, "member_id": "alice", "replay_key": "again",
-                "expected_session": {"session_id": current, "epoch": 2},
-                "operation_id": "again"});
-            ok(&call(&mut h, "operator", "member.reset", &p));
-            assert_eq!(bind_all(&mut h, "second"), ["alice"]);
-            h
+            once("evidence::launched", || {
+                let mut f = fixture();
+                f["policy"]["roles"][0]["grants"] = json!([
+                    {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
+                f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
+                    "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose",
+                    "rate": {"window_minutes": 10, "max_spawns": 9}});
+                let mut h = harness_of(&f);
+                let p = reviewed(&h);
+                approve(&mut h, "member.approve", &p, 1);
+                ok(&call(&mut h, "operator", "member.approve", &p));
+                let p = json!({"swarm_id": BAD,
+                    "parent": {"session_id": session(BAD, "lead"), "epoch": 1}, "member_id": "auto",
+                    "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                    "prompt_digest": digest("cc"), "replay_key": "rk-auto", "binding_kind": "paseo", "pool": "codex",
+                    "operation_id": "spawn"});
+                ok(&call(&mut h, "driver", "member.spawn", &p));
+                assert_eq!(bind_all(&mut h, "first"), ["alice", "asked", "auto"]);
+                h.clock.advance(1_000);
+                let of_alice =
+                    "SELECT session_id FROM sessions WHERE member = 'alice' AND epoch = 2";
+                let current: String = raw(&h).query_row(of_alice, [], |r| r.get(0)).unwrap();
+                let p = json!({"swarm_id": BAD, "member_id": "alice", "replay_key": "again",
+                    "expected_session": {"session_id": current, "epoch": 2},
+                    "operation_id": "again"});
+                ok(&call(&mut h, "operator", "member.reset", &p));
+                assert_eq!(bind_all(&mut h, "second"), ["alice"]);
+                h
+            })
         }
 
         /// The driver binds every member that an intent asks for.
@@ -9067,11 +9187,13 @@ mod tests {
 
         /// `x` works for a while with the agent `agent-1`.
         fn worked() -> H {
-            let mut h = plain();
-            attach(&mut h, "attach-1");
-            spawn(&mut h, "first", "x", &who(1, 1));
-            bind(&mut h, "x", "agent-1");
-            h
+            once("handed_back::worked", || {
+                let mut h = plain();
+                attach(&mut h, "attach-1");
+                spawn(&mut h, "first", "x", &who(1, 1));
+                bind(&mut h, "x", "agent-1");
+                h
+            })
         }
 
         /// The session that the `create` of `name` gives it.
@@ -9234,22 +9356,24 @@ mod tests {
         /// The native host gives the agent of `x` to the configured member `y`, and `x` is
         /// spawned again.
         fn agent_of_another() -> H {
-            let mut h = worked();
-            hand_back(&mut h);
-            policy(&mut h, "parent", Some(parent()), "dora");
-            let y = json!({"member_id": "y", "role_id": "boss", "pool": "codex"});
-            policy(&mut h, "with-y", Some(y), "");
-            let resulting = stored(&mut h);
-            let y = json!([{"member_id": "y", "driver_id": DRV,
-                "binding": {"kind": "paseo", "handle": "agent-1"}}]);
-            take_over(&mut h, &resulting, &json!([]), &y);
-            spawn(&mut h, "second", "x", &who(5, 1));
-            h
+            once("handed_back::agent_of_another", || {
+                let mut h = worked();
+                hand_back(&mut h);
+                policy(&mut h, "parent", Some(parent()), "dora");
+                let y = json!({"member_id": "y", "role_id": "boss", "pool": "codex"});
+                policy(&mut h, "with-y", Some(y), "");
+                let resulting = stored(&mut h);
+                let y = json!([{"member_id": "y", "driver_id": DRV,
+                    "binding": {"kind": "paseo", "handle": "agent-1"}}]);
+                take_over(&mut h, &resulting, &json!([]), &y);
+                spawn(&mut h, "second", "x", &who(5, 1));
+                h
+            })
         }
 
         /// `x` is imported without a binding.
         fn imported() -> H {
-            imported_with(&json!([]))
+            once("handed_back::imported", || imported_with(&json!([])))
         }
 
         fn imported_with(bindings: &Value) -> H {
@@ -9267,20 +9391,22 @@ mod tests {
         /// The configured `bob` leaves the policy on the native Swarm, and another `bob` is
         /// spawned later.
         fn configured() -> H {
-            let mut h = plain();
-            attach(&mut h, "attach-1");
-            hand_back(&mut h);
-            policy(&mut h, "parent", Some(parent()), "dora");
-            removed_as_before(&mut h, |h| policy(h, "without-bob", None, "bob"));
-            let resulting = stored(&mut h);
-            take_over(&mut h, &resulting, &json!([]), &json!([]));
-            spawn(&mut h, "second", "bob", &who(5, 1));
-            h
+            once("handed_back::configured", || {
+                let mut h = plain();
+                attach(&mut h, "attach-1");
+                hand_back(&mut h);
+                policy(&mut h, "parent", Some(parent()), "dora");
+                removed_as_before(&mut h, |h| policy(h, "without-bob", None, "bob"));
+                let resulting = stored(&mut h);
+                take_over(&mut h, &resulting, &json!([]), &json!([]));
+                spawn(&mut h, "second", "bob", &who(5, 1));
+                h
+            })
         }
 
         /// `x` is gone, and nobody has its name.
         fn retired() -> H {
-            retired_with(&|_| {})
+            once("handed_back::retired", || retired_with(&|_| {}))
         }
 
         /// As [`retired`], with something that happens before the switch back.
@@ -10065,50 +10191,54 @@ mod tests {
         /// `once` ended after it had a session; `soon` is admitted and waits for its first one.
         /// The Swarm has work in every state besides.
         fn world() -> H {
-            let mut h = plain();
-            attach(&mut h, "attach-n");
-            let p = json!({"swarm_id": BAD, "from": who(1, 1), "to": "alice", "thread_id": "t",
-                "summary": "s", "body": "b", "idempotency_key": "sent"});
-            ok(&tell(&mut h, "driver", "message.send", &p));
-            for name in ["once", "soon"] {
-                let p = json!({"swarm_id": BAD, "operation_id": name, "parent": who(1, 1),
-                    "member_id": name, "grants": [{"capability": "swarm.spawn"}],
-                    "request_digest": digest("aa"), "launch_digest": digest("bb"),
-                    "prompt_digest": digest("cc"), "replay_key": name, "binding_kind": "paseo", "pool": "codex"});
-                assert_eq!(
-                    ok(&tell(&mut h, "driver", "member.spawn", &p))["outcome"],
-                    "admitted"
-                );
-                if name == "soon" {
-                    continue;
+            once("name_again::world", || {
+                let mut h = plain();
+                attach(&mut h, "attach-n");
+                let p = json!({"swarm_id": BAD, "from": who(1, 1), "to": "alice", "thread_id": "t",
+                    "summary": "s", "body": "b", "idempotency_key": "sent"});
+                ok(&tell(&mut h, "driver", "message.send", &p));
+                for name in ["once", "soon"] {
+                    let p = json!({"swarm_id": BAD, "operation_id": name, "parent": who(1, 1),
+                        "member_id": name, "grants": [{"capability": "swarm.spawn"}],
+                        "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                        "prompt_digest": digest("cc"), "replay_key": name, "binding_kind": "paseo", "pool": "codex"});
+                    assert_eq!(
+                        ok(&tell(&mut h, "driver", "member.spawn", &p))["outcome"],
+                        "admitted"
+                    );
+                    if name == "soon" {
+                        continue;
+                    }
+                    let r = ok(&tell(
+                        &mut h,
+                        "driver",
+                        "driver.intents",
+                        &json!({"swarm_id": BAD}),
+                    ));
+                    let all = r["intents"].as_array().unwrap();
+                    let create = all.iter().find(|i| i["member_id"] == name).unwrap();
+                    let p = json!({"swarm_id": BAD, "operation_id": "bind", "member_id": name,
+                        "intent_id": create["intent_id"], "binding": {"kind": "paseo", "handle": "g"}});
+                    ok(&tell(&mut h, "driver", "session.bind", &p));
+                    let p = json!({"swarm_id": BAD, "operation_id": "end", "scope": "remove",
+                        "target_member_id": name});
+                    ok(&tell(&mut h, "operator", "member.terminate", &p));
                 }
-                let r = ok(&tell(
-                    &mut h,
-                    "driver",
-                    "driver.intents",
-                    &json!({"swarm_id": BAD}),
-                ));
-                let all = r["intents"].as_array().unwrap();
-                let create = all.iter().find(|i| i["member_id"] == name).unwrap();
-                let p = json!({"swarm_id": BAD, "operation_id": "bind", "member_id": name,
-                    "intent_id": create["intent_id"], "binding": {"kind": "paseo", "handle": "g"}});
-                ok(&tell(&mut h, "driver", "session.bind", &p));
-                let p = json!({"swarm_id": BAD, "operation_id": "end", "scope": "remove",
-                    "target_member_id": name});
-                ok(&tell(&mut h, "operator", "member.terminate", &p));
-            }
-            h
+                h
+            })
         }
 
         /// The same after the hand-back.
         fn native() -> H {
-            let mut h = world();
-            let to = json!({"to": "native", "native_mode": "off"});
-            let t = begin_switch(&mut h, "drain", &to);
-            h.clock.advance(60_000);
-            let p = json!({"operation_id": "back", "transition_id": t});
-            ok(&tell(&mut h, "operator", "paseo.swarm.mode.commit", &p));
-            h
+            once("name_again::native", || {
+                let mut h = world();
+                let to = json!({"to": "native", "native_mode": "off"});
+                let t = begin_switch(&mut h, "drain", &to);
+                h.clock.advance(60_000);
+                let p = json!({"operation_id": "back", "transition_id": t});
+                ok(&tell(&mut h, "operator", "paseo.swarm.mode.commit", &p));
+                h
+            })
         }
 
         type World = (&'static str, fn() -> H);
@@ -10658,10 +10788,12 @@ mod tests {
         }
 
         fn n1() -> H {
-            let mut h = plain();
-            attach(&mut h, "attach-a");
-            join(&mut h);
-            h
+            once("left_over::n1", || {
+                let mut h = plain();
+                attach(&mut h, "attach-a");
+                join(&mut h);
+                h
+            })
         }
 
         /// `lead` spawns `n1`, which may write to `lead` and spawn.
@@ -10705,9 +10837,11 @@ mod tests {
         }
 
         fn bound() -> H {
-            let mut h = n1();
-            bind(&mut h, "n1", "bind-n1");
-            h
+            once("left_over::bound", || {
+                let mut h = n1();
+                bind(&mut h, "n1", "bind-n1");
+                h
+            })
         }
 
         /// Generated members may have children.
@@ -12049,7 +12183,27 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             }
 
             impl World {
+                /// Each history is made once in a process, and every world is a copy.
                 fn new(history: &str) -> Self {
+                    type Rest = (&'static str, bool, bool, usize);
+                    static REST: Mutex<BTreeMap<String, Rest>> = Mutex::new(BTreeMap::new());
+                    let h = once(&format!("histories::{history}"), || {
+                        let w = Self::made(history);
+                        let rest = (w.who, w.configured, w.pull, w.n);
+                        REST.lock().unwrap().insert(history.to_owned(), rest);
+                        w.h
+                    });
+                    let (who, configured, pull, n) = REST.lock().unwrap()[history];
+                    World {
+                        h,
+                        who,
+                        configured,
+                        pull,
+                        n,
+                    }
+                }
+
+                fn made(history: &str) -> Self {
                     let mut h = plain();
                     attach(&mut h, "attach-a");
                     deeper(&mut h);
@@ -13107,14 +13261,16 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// Only the rows that somebody's power rests on, all of them written at once.
         pub(super) fn plain() -> H {
-            made(false)
+            once("gains::plain", || made(false))
         }
 
         /// The same with a past of real operations and a second driver.
         pub(super) fn world() -> H {
-            let mut h = made(true);
-            history(&mut h);
-            h
+            once("gains::world", || {
+                let mut h = made(true);
+                history(&mut h);
+                h
+            })
         }
 
         pub(super) fn done(h: &mut H, c: &Caller, method: &str, p: &Value) -> Value {
@@ -13315,25 +13471,29 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// `BAD` on its way to `native`.
         pub(super) fn draining() -> H {
-            let mut h = world();
-            begin_switch(
-                &mut h,
-                "drain",
-                &json!({"to": "native", "native_mode": "off"}),
-            );
-            h
+            once("gains::draining", || {
+                let mut h = world();
+                begin_switch(
+                    &mut h,
+                    "drain",
+                    &json!({"to": "native", "native_mode": "off"}),
+                );
+                h
+            })
         }
 
         /// `BAD` after it was handed back to `native`.
         pub(super) fn returned() -> H {
-            let mut h = world();
-            let to = json!({"to": "native", "native_mode": "off"});
-            let t = begin_switch(&mut h, "drain", &to);
-            h.clock.advance(60_000);
-            let o = caller(&h, "operator");
-            let p = json!({"operation_id": "returned", "transition_id": t});
-            done(&mut h, &o, "paseo.swarm.mode.commit", &p);
-            h
+            once("gains::returned", || {
+                let mut h = world();
+                let to = json!({"to": "native", "native_mode": "off"});
+                let t = begin_switch(&mut h, "drain", &to);
+                h.clock.advance(60_000);
+                let o = caller(&h, "operator");
+                let p = json!({"operation_id": "returned", "transition_id": t});
+                done(&mut h, &o, "paseo.swarm.mode.commit", &p);
+                h
+            })
         }
 
         fn message(h: &mut H, d: &Caller, n: usize, from: &Value, to: &str) {
@@ -15125,18 +15285,20 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         }
 
         fn sent() -> H {
-            let mut h = harness();
-            ok(&say(&mut h));
-            ok(&say_in(&mut h, GOOD));
-            h
+            once("beside::sent", || {
+                let mut h = harness();
+                ok(&say(&mut h));
+                ok(&say_in(&mut h, GOOD));
+                h
+            })
         }
 
         fn draining() -> H {
-            twice(to_native())
+            once("beside::draining", || twice(to_native()))
         }
 
         fn returned() -> H {
-            twice(handed_back())
+            once("beside::returned", || twice(handed_back()))
         }
 
         /// A ledger at rest, of which every case gets a copy.
@@ -16265,65 +16427,71 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// The values that no world above has.
         fn rare() -> H {
-            let h = super::gains::plain();
-            raw(&h)
-                .execute_batch(&format!(
-                    "INSERT OR REPLACE INTO availability
-                         SELECT swarm, recipient, 1, 'probing', 'overloaded', 'r', zeroblob(32), {NOW},
-                             {NOW}, NULL, NULL, delivery_id
-                         FROM deliveries WHERE swarm = '{BAD}' AND state = 'queued' LIMIT 1;
-                     UPDATE deliveries SET hold = 'held', hard_end = expires_at,
-                         held_remaining = 1000
-                         WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
-                             WHERE swarm = '{BAD}' AND state = 'queued');
-                     UPDATE deliveries SET hold = 'released', hard_end = expires_at
-                         WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
-                             WHERE swarm = '{GOOD}' AND state = 'queued');
-                     UPDATE intents SET kind = 'archive', origin = 'terminate',
-                         launch_digest = NULL, prompt_digest = NULL, binding =
-                             (SELECT binding FROM sessions WHERE swarm_id = '{BAD}' LIMIT 1)
-                         WHERE intent_id = (SELECT min(intent_id) FROM intents WHERE swarm_id = '{BAD}');
-                     INSERT INTO operator_passphrase
-                         SELECT principal_id, 'p', 'r', 1, 1, 1, 4, 5, {NOW} FROM principals
-                         WHERE kind = 'operator' AND revoked = 0;
-                     UPDATE principals SET has_passphrase = 1
-                         WHERE kind = 'operator' AND revoked = 0;
-                     UPDATE used_members SET restored = 1 WHERE asked_by <> '[]';"
-                ))
-                .unwrap();
-            h
+            once("basis::rare", || {
+                let h = super::gains::plain();
+                raw(&h)
+                    .execute_batch(&format!(
+                        "INSERT OR REPLACE INTO availability
+                             SELECT swarm, recipient, 1, 'probing', 'overloaded', 'r', zeroblob(32), {NOW},
+                                 {NOW}, NULL, NULL, delivery_id
+                             FROM deliveries WHERE swarm = '{BAD}' AND state = 'queued' LIMIT 1;
+                         UPDATE deliveries SET hold = 'held', hard_end = expires_at,
+                             held_remaining = 1000
+                             WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
+                                 WHERE swarm = '{BAD}' AND state = 'queued');
+                         UPDATE deliveries SET hold = 'released', hard_end = expires_at
+                             WHERE delivery_id = (SELECT max(delivery_id) FROM deliveries
+                                 WHERE swarm = '{GOOD}' AND state = 'queued');
+                         UPDATE intents SET kind = 'archive', origin = 'terminate',
+                             launch_digest = NULL, prompt_digest = NULL, binding =
+                                 (SELECT binding FROM sessions WHERE swarm_id = '{BAD}' LIMIT 1)
+                             WHERE intent_id = (SELECT min(intent_id) FROM intents WHERE swarm_id = '{BAD}');
+                         INSERT INTO operator_passphrase
+                             SELECT principal_id, 'p', 'r', 1, 1, 1, 4, 5, {NOW} FROM principals
+                             WHERE kind = 'operator' AND revoked = 0;
+                         UPDATE principals SET has_passphrase = 1
+                             WHERE kind = 'operator' AND revoked = 0;
+                         UPDATE used_members SET restored = 1 WHERE asked_by <> '[]';"
+                    ))
+                    .unwrap();
+                h
+            })
         }
 
         /// A hand-back that somebody has taken over.
         fn taken_over() -> H {
-            let h = handed_back();
-            let sql = "UPDATE paseo_handbacks SET state = 'consumed', consumed_at = created_at,
-                           consumer = 'x', consumer_operation_id = 'o'";
-            assert!(raw(&h).execute(sql, []).unwrap() > 0);
-            h
+            once("basis::taken_over", || {
+                let h = handed_back();
+                let sql = "UPDATE paseo_handbacks SET state = 'consumed', consumed_at = created_at,
+                               consumer = 'x', consumer_operation_id = 'o'";
+                assert!(raw(&h).execute(sql, []).unwrap() > 0);
+                h
+            })
         }
 
         /// One comparison window is closed and one discarded.
         fn compared() -> H {
-            let h = super::native_and_login::native(None);
-            for (swarm, set) in [
-                (
-                    BAD,
-                    "state = 'closed', closed_at = opened_at, close_operation = 'c'",
-                ),
-                (
-                    GOOD,
-                    "state = 'discarded', closed_at = opened_at, discarded_at = opened_at,
-                         discard_operation = 'd'",
-                ),
-            ] {
-                let sql = format!(
-                    "UPDATE paseo_shadow_windows SET {set}, observed_from = opened_at
-                     WHERE swarm_id = '{swarm}'"
-                );
-                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{swarm}");
-            }
-            h
+            once("basis::compared", || {
+                let h = super::native_and_login::native(None);
+                for (swarm, set) in [
+                    (
+                        BAD,
+                        "state = 'closed', closed_at = opened_at, close_operation = 'c'",
+                    ),
+                    (
+                        GOOD,
+                        "state = 'discarded', closed_at = opened_at, discarded_at = opened_at,
+                             discard_operation = 'd'",
+                    ),
+                ] {
+                    let sql = format!(
+                        "UPDATE paseo_shadow_windows SET {set}, observed_from = opened_at
+                         WHERE swarm_id = '{swarm}'"
+                    );
+                    assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{swarm}");
+                }
+                h
+            })
         }
 
         const RARE: [(&str, World); 3] = [
@@ -19301,102 +19469,104 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// may have run, that of `waits` has not, and `asked` waits for an approval. `top` and
         /// the configured `bob` each have a delivery in every open state.
         fn under_way() -> H {
-            let mut h = plain();
-            // The fixture gives everybody the native session of `lead`.
-            raw(&h)
-                .execute_batch(&format!(
-                    "UPDATE sessions SET binding = CAST('{{\"kind\":\"paseo\",\"handle\":\"agent-'
-                         || member || '\"}}' AS BLOB) WHERE swarm_id = '{BAD}'"
-                ))
-                .unwrap();
-            let sql = "SELECT policy FROM policies WHERE swarm_id = ?1";
-            let policy: Vec<u8> = raw(&h).query_row(sql, [BAD], |r| r.get(0)).unwrap();
-            let mut policy: Value = serde_json::from_slice(&policy).unwrap();
-            let all = json!([{"capability": "team.message", "scope": "*"},
-                {"capability": "swarm.spawn"}]);
-            for role in policy["roles"].as_array_mut().unwrap() {
-                role["grants"] = all.clone();
-            }
-            policy["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
-                "max_depth": 3, "allowed_pools": ["codex"], "out_of_policy": "propose"});
-            policy["concurrency"] = json!({"pools": {"codex": 90}, "expiry_minutes": 30});
-            let p = json!({"swarm_id": BAD, "expected_revision": 1, "digest": digest("dd"),
-                "policy": policy, "operation_id": "wide",
-                "plan": [{"action": "reset", "binding_kind": "paseo", "member_id": "dora", "expected_session": who(5, 1),
+            once("repair::under_way", || {
+                let mut h = plain();
+                // The fixture gives everybody the native session of `lead`.
+                raw(&h)
+                    .execute_batch(&format!(
+                        "UPDATE sessions SET binding = CAST('{{\"kind\":\"paseo\",\"handle\":\"agent-'
+                             || member || '\"}}' AS BLOB) WHERE swarm_id = '{BAD}'"
+                    ))
+                    .unwrap();
+                let sql = "SELECT policy FROM policies WHERE swarm_id = ?1";
+                let policy: Vec<u8> = raw(&h).query_row(sql, [BAD], |r| r.get(0)).unwrap();
+                let mut policy: Value = serde_json::from_slice(&policy).unwrap();
+                let all = json!([{"capability": "team.message", "scope": "*"},
+                    {"capability": "swarm.spawn"}]);
+                for role in policy["roles"].as_array_mut().unwrap() {
+                    role["grants"] = all.clone();
+                }
+                policy["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
+                    "max_depth": 3, "allowed_pools": ["codex"], "out_of_policy": "propose"});
+                policy["concurrency"] = json!({"pools": {"codex": 90}, "expiry_minutes": 30});
+                let p = json!({"swarm_id": BAD, "expected_revision": 1, "digest": digest("dd"),
+                    "policy": policy, "operation_id": "wide",
+                    "plan": [{"action": "reset", "binding_kind": "paseo", "member_id": "dora", "expected_session": who(5, 1),
+                        "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                        "replay_key": "r-dora"}]});
+                approve(&mut h, "policy.commit", &p, 1);
+                ok(&call(&mut h, "operator", "policy.commit", &p));
+                spawn(&mut h, "s-top", "top", &who(1, 1), &json!({"grants": all}));
+                let create = intents(&mut h)
+                    .into_iter()
+                    .find(|i| i["member_id"] == "top")
+                    .unwrap();
+                let p = json!({"swarm_id": BAD, "operation_id": "b-top", "member_id": "top",
+                    "intent_id": create["intent_id"], "binding": binding("top")});
+                let top = ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone();
+                spawn(&mut h, "s-runs", "runs", &top, &json!({}));
+                assert!(intents(&mut h).iter().any(|i| i["member_id"] == "runs"));
+                spawn(&mut h, "s-waits", "waits", &top, &json!({}));
+                spawn(&mut h, "s-asked", "new", &top, &json!({"pool": "claude"}));
+                // The first session of `alice` and of the generated `again` has ended, and another
+                // one is open: then an older one tells something about the epochs (D6 of #832).
+                spawn(
+                    &mut h,
+                    "s-again",
+                    "again",
+                    &who(1, 1),
+                    &json!({"grants": [{"capability": "team.message", "scope": "*"}]}),
+                );
+                for (name, first) in [("again", None), ("alice", Some(who(2, 1)))] {
+                    let first = first.unwrap_or_else(|| {
+                        let p = json!({"swarm_id": BAD, "operation_id": "b-again",
+                            "member_id": "again", "intent_id": create_of(&mut h, "again"),
+                            "binding": binding("again")});
+                        ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone()
+                    });
+                    let p = json!({"swarm_id": BAD, "session": first, "reason": "exited",
+                        "operation_id": format!("exit-{name}")});
+                    ok(&call(&mut h, "driver", "session.end", &p));
+                }
+                let create = json!([{"action": "create", "binding_kind": "paseo", "member_id": "alice",
                     "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                    "replay_key": "r-dora"}]});
-            approve(&mut h, "policy.commit", &p, 1);
-            ok(&call(&mut h, "operator", "policy.commit", &p));
-            spawn(&mut h, "s-top", "top", &who(1, 1), &json!({"grants": all}));
-            let create = intents(&mut h)
-                .into_iter()
-                .find(|i| i["member_id"] == "top")
-                .unwrap();
-            let p = json!({"swarm_id": BAD, "operation_id": "b-top", "member_id": "top",
-                "intent_id": create["intent_id"], "binding": binding("top")});
-            let top = ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone();
-            spawn(&mut h, "s-runs", "runs", &top, &json!({}));
-            assert!(intents(&mut h).iter().any(|i| i["member_id"] == "runs"));
-            spawn(&mut h, "s-waits", "waits", &top, &json!({}));
-            spawn(&mut h, "s-asked", "new", &top, &json!({"pool": "claude"}));
-            // The first session of `alice` and of the generated `again` has ended, and another
-            // one is open: then an older one tells something about the epochs (D6 of #832).
-            spawn(
-                &mut h,
-                "s-again",
-                "again",
-                &who(1, 1),
-                &json!({"grants": [{"capability": "team.message", "scope": "*"}]}),
-            );
-            for (name, first) in [("again", None), ("alice", Some(who(2, 1)))] {
-                let first = first.unwrap_or_else(|| {
-                    let p = json!({"swarm_id": BAD, "operation_id": "b-again",
-                        "member_id": "again", "intent_id": create_of(&mut h, "again"),
-                        "binding": binding("again")});
-                    ok(&call(&mut h, "driver", "session.bind", &p))["session"].clone()
-                });
-                let p = json!({"swarm_id": BAD, "session": first, "reason": "exited",
-                    "operation_id": format!("exit-{name}")});
-                ok(&call(&mut h, "driver", "session.end", &p));
-            }
-            let create = json!([{"action": "create", "binding_kind": "paseo", "member_id": "alice",
-                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "r-alice"}]);
-            commit(&mut h, "alice-2", "", None, &create).unwrap();
-            let p = json!({"swarm_id": BAD, "operation_id": "b-alice", "member_id": "alice",
-                "intent_id": create_of(&mut h, "alice"), "binding": binding("alice-2")});
-            ok(&call(&mut h, "driver", "session.bind", &p));
-            // No request gives a generated member another native session yet.
-            let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
-                 SELECT ?2, swarm_id, member, epoch + 1, driver, 'open', 0, ?3 FROM sessions
-                     WHERE swarm_id = ?1 AND member = 'again'";
-            let native = binding("again-2").to_string().into_bytes();
-            let new = (BAD, id("sess", BAD, 9), native);
-            assert_eq!(raw(&h).execute(sql, new).unwrap(), 1);
-            // What the fixture left waits no longer.
-            while leases(&mut h, |_| Some("handed_off")) > 0 {}
-            for state in ["uncertain", "lapsed", "dispatching", "queued"] {
-                for (to, from) in [
-                    ("top", who(1, 1)),
-                    ("bob", who(1, 1)),
-                    ("lead", top.clone()),
-                ] {
-                    let p = json!({"swarm_id": BAD, "from": from, "to": to, "thread_id": "open",
-                        "summary": state, "body": "b", "idempotency_key": format!("{state}-{to}")});
-                    ok(&call(&mut h, "driver", "message.send", &p));
+                    "replay_key": "r-alice"}]);
+                commit(&mut h, "alice-2", "", None, &create).unwrap();
+                let p = json!({"swarm_id": BAD, "operation_id": "b-alice", "member_id": "alice",
+                    "intent_id": create_of(&mut h, "alice"), "binding": binding("alice-2")});
+                ok(&call(&mut h, "driver", "session.bind", &p));
+                // No request gives a generated member another native session yet.
+                let sql = "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, state, suspended, binding)
+                     SELECT ?2, swarm_id, member, epoch + 1, driver, 'open', 0, ?3 FROM sessions
+                         WHERE swarm_id = ?1 AND member = 'again'";
+                let native = binding("again-2").to_string().into_bytes();
+                let new = (BAD, id("sess", BAD, 9), native);
+                assert_eq!(raw(&h).execute(sql, new).unwrap(), 1);
+                // What the fixture left waits no longer.
+                while leases(&mut h, |_| Some("handed_off")) > 0 {}
+                for state in ["uncertain", "lapsed", "dispatching", "queued"] {
+                    for (to, from) in [
+                        ("top", who(1, 1)),
+                        ("bob", who(1, 1)),
+                        ("lead", top.clone()),
+                    ] {
+                        let p = json!({"swarm_id": BAD, "from": from, "to": to, "thread_id": "open",
+                            "summary": state, "body": "b", "idempotency_key": format!("{state}-{to}")});
+                        ok(&call(&mut h, "driver", "message.send", &p));
+                    }
+                    let outcome = (state != "dispatching").then_some("uncertain");
+                    if state != "queued" {
+                        assert_eq!(leases(&mut h, |_| outcome), 3, "{state}");
+                    }
                 }
-                let outcome = (state != "dispatching").then_some("uncertain");
-                if state != "queued" {
-                    assert_eq!(leases(&mut h, |_| outcome), 3, "{state}");
-                }
-            }
-            // As the lapse of an idempotent driver leaves it.
-            let sql = "UPDATE deliveries SET state = 'queued', lease_open = 0
-                 WHERE swarm = ?1 AND state = 'uncertain' AND seq IN
-                     (SELECT seq FROM messages WHERE swarm = ?1
-                         AND json_extract(CAST(content AS TEXT), '$.summary') = 'lapsed')";
-            assert_eq!(raw(&h).execute(sql, [BAD]).unwrap(), 3);
-            h
+                // As the lapse of an idempotent driver leaves it.
+                let sql = "UPDATE deliveries SET state = 'queued', lease_open = 0
+                     WHERE swarm = ?1 AND state = 'uncertain' AND seq IN
+                         (SELECT seq FROM messages WHERE swarm = ?1
+                             AND json_extract(CAST(content AS TEXT), '$.summary') = 'lapsed')";
+                assert_eq!(raw(&h).execute(sql, [BAD]).unwrap(), 3);
+                h
+            })
         }
 
         /// The `create` of `name`, which the driver has leased or leases now.

@@ -76,7 +76,7 @@ struct Bucket {
     at: MonoMs,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Budget<K> {
     buckets: BTreeMap<K, Bucket>,
 }

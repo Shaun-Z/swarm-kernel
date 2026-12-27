@@ -57,7 +57,7 @@ pub(crate) struct Attachment {
 /// Volatile attachment state. Attachments belong to live connections, so a restart
 /// starts with none: every lease issued to an attachment lapses (no revival). The
 /// principals' `attach_epoch` numbers are stored (`grants`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Attachments {
     pub by_swarm: BTreeMap<SwarmId, BTreeMap<DriverId, Attachment>>,
     /// Connections whose attachment to a Swarm was superseded while they stayed open

@@ -24,6 +24,13 @@ impl ManualClock {
         }
     }
 
+    /// Another clock that shows the same time.
+    pub fn copy(&self) -> Self {
+        Self {
+            inner: Mutex::new(*lock(&self.inner)),
+        }
+    }
+
     /// Advances both clocks.
     pub fn advance(&self, ms: u64) {
         let mut g = lock(&self.inner);
