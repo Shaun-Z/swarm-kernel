@@ -878,7 +878,9 @@ mod tests {
             "kind = ''",
             "kind = CAST(x'ff' AS TEXT)",
             "actor = 'x'",
+            "actor = CAST(x'ff' AS TEXT)",
             "detail = ''",
+            "detail = CAST(x'ff' AS TEXT)",
             "swarm = 'x'",
             "swarm = NULL",
         ] {
