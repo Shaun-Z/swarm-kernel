@@ -219,6 +219,30 @@ mod tests {
         assert!(unfinished > 5, "{unfinished}");
     }
 
+    /// An input of the greatest size may make a frame that is too large for the kernel. This
+    /// program refuses it, so nothing was done.
+    #[test]
+    fn a_message_that_makes_too_large_a_frame_ends_with_two() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        // One byte of the body takes six in JSON.
+        let empty = note("bob", "").to_string().len();
+        let body = "\u{1}".repeat((1_048_576 - empty) / 6);
+        assert!(body.len() <= 196_608);
+        let done = send(&w.home.path, &file, &note("bob", &body));
+        assert_eq!(code(&done), 2, "{:?}", result(&done));
+        assert_eq!(
+            result(&done)["status"],
+            "This is too large for the kernel. Nothing was sent."
+        );
+        assert_eq!(w.messages().len(), 0);
+        // The kernel keeps room for its own fields (SPEC §7.1), so a little less is not enough.
+        let less = "\u{1}".repeat(body.len() - 1_000);
+        let done = send(&w.home.path, &file, &note("bob", &less));
+        assert_eq!(code(&done), 0, "{:?}", result(&done));
+        assert_eq!(w.messages().len(), 1);
+    }
+
     /// Every command beside the others with one credential: the kernel allows four connections.
     #[test]
     fn mixed_commands_at_once_end_in_time_and_none_loses_its_access() {
@@ -231,6 +255,9 @@ mod tests {
                 &note("alice", &format!("{round}")),
             ));
             let id = v["message_id"].as_str().unwrap().to_owned();
+            // A message is hidden from its recipient until a list has shown it (SPEC §15.9).
+            let listed = agent(&w.home.path, &file, &["inbox"]).output().unwrap();
+            assert_eq!(code(&listed), 0);
             let before = w.messages().len();
             let start = Instant::now();
             let commands = [
@@ -459,6 +486,15 @@ mod tests {
                 }
             }
         });
+        // To open a pipe on which nobody writes takes as long as the program lets it.
+        let pipe = fifo(&w);
+        let mut silent = agent(
+            &w.home.path,
+            &file,
+            &["send", "--file", pipe.to_str().unwrap()],
+        )
+        .spawn()
+        .unwrap();
         // The input ends after 22 s, and the kernel is there only 6 s later.
         let mut late = agent(&home, &file, &["send"])
             .stdin(Stdio::piped())
@@ -478,6 +514,16 @@ mod tests {
         let drip = drip.wait_with_output().unwrap();
         assert_eq!(code(&drip), 2, "{drip:?}");
         assert!((29..45).contains(&start.elapsed().as_secs()));
+        while silent.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(45) {
+                silent.kill().unwrap();
+                silent.wait().unwrap();
+                panic!("the opening of the file has no end");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let silent = silent.wait_with_output().unwrap();
+        assert_eq!(code(&silent), 2, "{silent:?}");
         let _ = stop.send(());
         dripping.join().unwrap();
         assert_eq!(w.messages().len(), 1);
