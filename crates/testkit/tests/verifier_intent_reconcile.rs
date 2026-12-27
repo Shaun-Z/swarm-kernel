@@ -405,8 +405,8 @@ mod tests {
             ]),
             &json!({
                 "step_expectations": [
-                    {"name": "rec", "result": {"resolved": [{"delivery_id": D1, "state": "handed_off"}],
-                        "stale_sessions": []}}],
+                    {"name": "rec", "result": {"resolved": [{"delivery_id": D1, "state": "handed_off",
+                        "outcome_unknown": true}], "stale_sessions": []}}],
                 "delivery_states": {D1: {"state": "handed_off", "outcome_unknown": true}},
                 "intents_of": {"alice": [
                     {"kind": "archive", "state": "done"},
