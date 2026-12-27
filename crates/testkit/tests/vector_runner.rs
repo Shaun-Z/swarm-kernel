@@ -345,7 +345,11 @@ mod tests {
             let words: Vec<&str> = name.split('.').collect();
             let dotted = words.len() > 1 && words.iter().all(|w| !w.is_empty());
             let before = before.trim_end();
-            let kind = before.ends_with("audit(") || before.ends_with("kind:");
+            // `leaked.rs` hands its events to `push(change, swarm, kind, text)`.
+            let statement = before.rsplit(';').next().unwrap_or_default();
+            let pushed = statement.contains("self.push(") && statement.ends_with("swarm,");
+            let places = ["audit(", "principal_audit(tx,", "kind:"];
+            let kind = pushed || places.iter().any(|p| before.ends_with(p));
             (dotted && name.chars().all(|c| word(c) || c == '.')).then_some((name, kind))
         });
         found.collect()
@@ -391,8 +395,9 @@ mod tests {
         let mut new = BTreeSet::new();
         for (name, kind) in found {
             others.retain(|other| *other != name);
-            let other =
-                NO_KINDS.contains(&name) || !kind && (methods.contains(name) || point(name));
+            // Two names of unit tests stand where a kind does; nothing else may.
+            let other = ["acme.chat", "team.message"].contains(&name)
+                || !kind && (NO_KINDS.contains(&name) || methods.contains(name) || point(name));
             if !table.contains(&name) && !other {
                 new.insert(name);
             }
