@@ -7,15 +7,18 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::DeliveryState;
-    use swarm_kernel_core::traits::DeliveryRecord;
+    use swarm_kernel_core::traits::{Clock as _, DeliveryRecord};
+    use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_server::{OfflineCheck, OfflineRequest};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
-    use swarm_kernel_testkit::harness::{Harness, NODE, Response, SWARM};
+    use swarm_kernel_testkit::harness::{Harness, NODE, Response, SWARM, offline_downgrade};
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -411,6 +414,223 @@ mod tests {
             no_report::<MemoryStore>(actions, end);
             no_report::<SqliteStore>(actions, end);
         }
+    }
+
+    /// How the kernel gets a lease back that nobody reported.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Out {
+        /// Not at all: the Swarm is handed back while the driver holds the lease.
+        Held,
+        Lapsed,
+        Replaced,
+        Revoked,
+        /// As [`Self::Held`], and the kernel restarted meanwhile.
+        HeldRestarted,
+        /// The kernel restarted, and the lease lapsed after it.
+        LapsedRestarted,
+    }
+
+    impl Out {
+        fn held(self) -> bool {
+            matches!(self, Self::Held | Self::HeldRestarted)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Back {
+        Online,
+        Offline,
+    }
+
+    /// Hands the Swarm back and returns what its record says of the deliveries.
+    fn hand_back<S: FixtureStore>(h: &mut Harness<S>, how: Back) -> Vec<Value> {
+        let admin = |h: &mut Harness<S>, method: &str, p: &Value| {
+            let c = h.caller("operator").unwrap().on(ConnectionId(3));
+            ok(&h.call(&c.with_extension(true), method, p))
+        };
+        let swarm = json!({"swarm_id": SWARM});
+        let now = admin(h, "paseo.swarm.mode.get", &swarm);
+        let mut p = json!({"swarm_id": SWARM, "operation_id": "back", "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": now["policy_revision"]});
+        match how {
+            Back::Online => {
+                p["to"] = json!("native");
+                p["drain_timeout_ms"] = json!(60_000);
+                p["host"] = json!({"control_revision": 1, "worker_ref": "w",
+                    "barrier": {"closed_at_ms": h.clock.wall().0, "workers_quiesced": true}});
+                h.approve("operator", "paseo.swarm.mode.begin", &p).unwrap();
+                let begun = admin(h, "paseo.swarm.mode.begin", &p);
+                h.clock.advance(61_000);
+                h.tick().unwrap();
+                let p = json!({"operation_id": "commit", "transition_id": begun["transition_id"]});
+                let done = admin(h, "paseo.swarm.mode.commit", &p);
+                let p = json!({"swarm_id": SWARM, "handback_id": done["handback_id"],
+                    "part": "deliveries"});
+                let r = admin(h, "paseo.swarm.handback.get", &p);
+                r["deliveries"].as_array().unwrap().clone()
+            }
+            Back::Offline => {
+                p["expected_lineage_revision"] = now["lineage_revision"].clone();
+                p["expected_placement_revision"] = now["record"]["placement_revision"].clone();
+                p["expected_driver_epoch"] = now["record"]["driver_epoch"].clone();
+                let digest = request_digest_bytes(DOWNGRADE_METHOD, p.as_object().unwrap());
+                let request = OfflineRequest {
+                    operator: OP.parse().unwrap(),
+                    params: serde_json::from_value(p).unwrap(),
+                    request_digest: digest.unwrap(),
+                };
+                let checked = h.service.offline_check(&request).unwrap();
+                let OfflineCheck::Proceed { operator_epoch } = checked else {
+                    panic!("a replay");
+                };
+                let done = offline_downgrade(&mut h.service, &request, operator_epoch).unwrap();
+                let done = serde_json::to_value(done).unwrap();
+                done["handback"]["deliveries"].as_array().unwrap().clone()
+            }
+        }
+    }
+
+    /// What `message.list` says of the only message: that it may have arrived, and that the
+    /// kernel gave it to nobody. Returns the state.
+    #[track_caller]
+    fn may_have_arrived<S: FixtureStore>(h: &mut Harness<S>, at: &str) -> String {
+        let p = json!({"swarm_id": SWARM});
+        let list = ok(&call(h, "operator", "message.list", &p));
+        let d = &list["messages"][0]["delivery"];
+        assert_eq!(d["outcome_unknown"], true, "{at}: {d}");
+        assert_eq!(d.get("exposed"), None, "{at}: {d}");
+        d["state"].as_str().unwrap().to_owned()
+    }
+
+    /// A driver leases a message that expires after `left`, and never says what became of it.
+    /// The lease ends by `out`, the operator does `action`, and the Swarm is handed back.
+    /// Returns the last state before the hand-back and the one after it.
+    fn lost_lease<S: FixtureStore>(
+        out: Out,
+        left: u64,
+        action: Option<&str>,
+        back: Option<Back>,
+    ) -> (String, String) {
+        let at = format!("{out:?} {left} {action:?} {back:?}");
+        let mut f = fixture();
+        let extra = json!({"expires_at_utc_ms": NOW.saturating_add(left)});
+        add(&mut f, 1, "bob", "queued", &extra);
+        let mut h = harness::<S>(&f);
+        let leased = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
+        assert_eq!(leased["leases"].as_array().unwrap().len(), 1, "{at}");
+        let again = json!({"swarm_id": SWARM, "worker_generation": 2,
+            "binding_kinds": ["paseo"], "operation_id": "again"});
+        match out {
+            Out::Held => {}
+            Out::Lapsed => {
+                h.clock.advance(HOUR / 4);
+                h.tick().unwrap();
+            }
+            Out::Replaced => {
+                ok(&call(&mut h, "driver", "driver.attach", &again));
+            }
+            Out::Revoked => {
+                let driver = h.principal_ref("driver").unwrap();
+                h.service.revoke_principal(&driver).unwrap();
+            }
+            Out::HeldRestarted => h = h.restart().unwrap(),
+            Out::LapsedRestarted => {
+                h = h.restart().unwrap();
+                h.clock.advance(HOUR / 4);
+                h.tick().unwrap();
+            }
+        }
+        if !out.held() {
+            assert_eq!(may_have_arrived(&mut h, &at), "uncertain", "{at}");
+        }
+        if let Some(action) = action {
+            let mut p = json!({"swarm_id": SWARM, "delivery_id": dlv(1), "action": action,
+                "operation_id": "resolve"});
+            if action == "requeue" {
+                p["accept_duplicate"] = json!(true);
+            }
+            h.approve("operator", "delivery.resolve", &p).unwrap();
+            let r = call(&mut h, "operator", "delivery.resolve", &p);
+            if (out, action) == (Out::Revoked, "requeue") {
+                // The session of the recipient ended with its driver (SPEC §15.9).
+                assert_eq!(r.code(), Some("conflict"), "{at}");
+            } else {
+                ok(&r);
+            }
+        }
+        let before = if out.held() {
+            "dispatching".to_owned()
+        } else {
+            may_have_arrived(&mut h, &at)
+        };
+        let Some(back) = back else {
+            return (before.clone(), before);
+        };
+        let record = hand_back(&mut h, back);
+        let after = may_have_arrived(&mut h, &at);
+        // The record names what was still open.
+        assert_eq!(record.len(), usize::from(before != "failed"), "{at}");
+        for d in record {
+            assert_eq!(d["state"]["after"], *after, "{at}: {d}");
+            assert_eq!(d["outcome_unknown"], true, "{at}: {d}");
+            assert_eq!(d.get("exposed"), None, "{at}: {d}");
+        }
+        (before, after)
+    }
+
+    /// Whichever way the kernel gets a lease back without a report, `outcome_unknown` alone says
+    /// that the message may have arrived, in `message.list` and in the record of a hand-back.
+    fn lost_leases<S: FixtureStore>() {
+        let mut met = BTreeSet::new();
+        for out in [
+            Out::Held,
+            Out::Lapsed,
+            Out::Replaced,
+            Out::Revoked,
+            Out::HeldRestarted,
+            Out::LapsedRestarted,
+        ] {
+            let actions = [None, Some("requeue"), Some("abandon")];
+            // While the driver holds the lease there is nothing to resolve.
+            let actions = if out.held() { &actions[..1] } else { &actions };
+            for left in [30_000, HOUR] {
+                for action in actions {
+                    for back in [None, Some(Back::Online), Some(Back::Offline)] {
+                        if out.held() && back.is_none() {
+                            continue;
+                        }
+                        let (before, after) = lost_lease::<S>(out, left, *action, back);
+                        met.insert(format!("{back:?}: {before} {after}"));
+                    }
+                }
+            }
+        }
+        let expected = [
+            "None: failed failed",
+            "None: queued queued",
+            "None: uncertain uncertain",
+            "Some(Offline): dispatching uncertain",
+            "Some(Offline): failed failed",
+            "Some(Offline): queued uncertain",
+            "Some(Offline): uncertain uncertain",
+            "Some(Online): dispatching uncertain",
+            "Some(Online): failed failed",
+            "Some(Online): queued uncertain",
+            // Its deadline passed, and the session that it was bound to had ended.
+            "Some(Online): uncertain expired",
+            "Some(Online): uncertain uncertain",
+        ];
+        assert!(met.iter().eq(expected), "{met:#?}");
+    }
+
+    #[test]
+    fn a_lost_lease_leaves_the_end_unknown_memory() {
+        lost_leases::<MemoryStore>();
+    }
+
+    #[test]
+    fn a_lost_lease_leaves_the_end_unknown_sqlite() {
+        lost_leases::<SqliteStore>();
     }
 
     #[test]
