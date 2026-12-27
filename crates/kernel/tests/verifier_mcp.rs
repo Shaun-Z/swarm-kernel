@@ -181,7 +181,7 @@ mod tests {
                         error,
                         times: 99,
                     }));
-                    let (v, raw, is_error) = alice.tool("send", &call);
+                    let (v, raw, is_error) = alice.tool("swarm_send", &call);
                     wire.set(None);
                     let stored = w.messages().len() - before;
                     assert_eq!(stored, usize::from(carry), "{at}");
@@ -208,7 +208,7 @@ mod tests {
                         }
                         // The key, in another process, finds the message or stores it once.
                         call["retry_key"] = v["retry_key"].clone();
-                        let (v, raw, _) = Agent::new(&home, &file, 5_000).tool("send", &call);
+                        let (v, raw, _) = Agent::new(&home, &file, 5_000).tool("swarm_send", &call);
                         let want = if carry {
                             texts::STORED_EARLIER
                         } else {
@@ -223,15 +223,15 @@ mod tests {
         // The other tools: a fixed text, and nothing of the error.
         let mut alice = Agent::new(&home, &file, 400);
         for (tool, method, input) in [
-            ("inbox", "message.inbox", json!({})),
-            ("info", "session.info", json!({})),
+            ("swarm_inbox", "message.inbox", json!({})),
+            ("swarm_info", "session.info", json!({})),
             (
-                "read",
+                "swarm_read",
                 "message.get",
                 json!({"message_id": short(&w.messages()[0])}),
             ),
             (
-                "ack",
+                "swarm_ack",
                 "message.ack",
                 json!({"message_ids": [short(&w.messages()[0])], "unread_ok": true}),
             ),
@@ -242,7 +242,10 @@ mod tests {
                 .chain(["later_code"])
             {
                 for data in &datas {
-                    assert!(!alice.tool("info", &json!({})).2, "{tool} {code} {data}");
+                    assert!(
+                        !alice.tool("swarm_info", &json!({})).2,
+                        "{tool} {code} {data}"
+                    );
                     let error = Some(error(code, data));
                     wire.set(Some(Act {
                         method,
@@ -310,7 +313,7 @@ mod tests {
         let mut first = Vec::new();
         for (thread, body) in [("t1", "x"), ("t1", "y"), ("t2", "z")] {
             let call = json!({"to": "bob", "summary": "first", "body": body, "thread_id": thread});
-            first.push(text(&alice.tool("send", &call).0["message_id"]).to_owned());
+            first.push(text(&alice.tool("swarm_send", &call).0["message_id"]).to_owned());
         }
         let mut open: Vec<(Value, String)> = Vec::new();
         let mut keys: BTreeMap<String, usize> = BTreeMap::new();
@@ -360,7 +363,7 @@ mod tests {
             };
             let had = w.messages().len();
             wire.set(Some(act.clone()));
-            let (v, raw, _) = alice.tool("send", &call);
+            let (v, raw, _) = alice.tool("swarm_send", &call);
             wire.set(None);
             let all = w.messages();
             let new = all.len().checked_sub(had).unwrap();
@@ -435,7 +438,7 @@ mod tests {
         let mut asked = Vec::new();
         for body in ["one?", "two?"] {
             let call = json!({"to": "bob", "summary": "q", "body": body, "thread_id": "t"});
-            asked.push(text(&alice.tool("send", &call).0["message_id"]).to_owned());
+            asked.push(text(&alice.tool("swarm_send", &call).0["message_id"]).to_owned());
         }
         let yes =
             |i: usize| json!({"to": "bob", "summary": "Yes", "body": "Yes.", "reply_to": asked[i]});
@@ -445,9 +448,12 @@ mod tests {
             error: None,
             times: 99,
         }));
-        assert_eq!(alice.tool("send", &yes(0)).0["status"], texts::SEND_UNKNOWN);
+        assert_eq!(
+            alice.tool("swarm_send", &yes(0)).0["status"],
+            texts::SEND_UNKNOWN
+        );
         wire.set(None);
-        let (v, raw, _) = alice.tool("send", &yes(1));
+        let (v, raw, _) = alice.tool("swarm_send", &yes(1));
         let all = w.messages();
         let m = all
             .iter()
@@ -468,7 +474,7 @@ mod tests {
             let body = format!("{i} {}", "y".repeat((i * 997) % 7_000));
             let call = json!({"to": "bob", "summary": "s", "body": body});
             sent.insert(
-                text(&alice.tool("send", &call).0["message_id"]).to_owned(),
+                text(&alice.tool("swarm_send", &call).0["message_id"]).to_owned(),
                 body,
             );
         }
@@ -502,7 +508,7 @@ mod tests {
                         w.revoke(&issued.remove(0));
                     }
                 }
-                let (v, raw, is_error) = bob.tool("inbox", &input);
+                let (v, raw, is_error) = bob.tool("swarm_inbox", &input);
                 assert!(raw.len() <= 16_384);
                 if is_error {
                     continue;
@@ -532,7 +538,7 @@ mod tests {
             if some.is_empty() {
                 break;
             }
-            let (v, raw, _) = bob.tool("ack", &json!({"message_ids": some}));
+            let (v, raw, _) = bob.tool("swarm_ack", &json!({"message_ids": some}));
             for one in v["results"].as_array().unwrap() {
                 let id = text(&one["message_id"]).to_owned();
                 match text(&one["result"]) {
@@ -540,7 +546,7 @@ mod tests {
                     "not_read" => {
                         // Never given out by this process.
                         assert!(!given.contains(&id), "{raw}");
-                        let (v, _, _) = bob.tool("read", &json!({"message_id": id}));
+                        let (v, _, _) = bob.tool("swarm_read", &json!({"message_id": id}));
                         assert_eq!(v["from_member"]["body"], json!(sent[&id]));
                     }
                     other => panic!("{other}: {raw}"),
@@ -566,7 +572,7 @@ mod tests {
         let mut old = Agent::new(&w.home.path.clone(), &file, 1_500);
         let mut other = Agent::new(&w.home.path.clone(), &file, 1_500);
         for a in [&mut old, &mut other] {
-            assert!(!a.tool("info", &json!({})).2);
+            assert!(!a.tool("swarm_info", &json!({})).2);
         }
         let swarm = w.swarm.clone();
         let p = json!({"swarm_id": swarm, "member_id": "alice", "replay_key": "again",
@@ -583,14 +589,18 @@ mod tests {
         private(&file, w.token("alice").0.as_bytes());
         let send = json!({"to": "bob", "summary": "s", "body": "as the new session"});
         for _ in 0..2 {
-            for (tool, input) in [("send", &send), ("inbox", &json!({})), ("info", &json!({}))] {
+            for (tool, input) in [
+                ("swarm_send", &send),
+                ("swarm_inbox", &json!({})),
+                ("swarm_info", &json!({})),
+            ] {
                 let (v, raw, is_error) = old.tool(tool, input);
                 assert!(is_error && raw.contains(texts::ENDED), "{tool}: {v}");
             }
         }
         assert_eq!(w.messages().len(), 0);
         let mut new = Agent::new(&w.home.path.clone(), &file, 5_000);
-        assert!(!new.tool("send", &send).2);
+        assert!(!new.tool("swarm_send", &send).2);
 
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         let policy = json!({"format": 2,
@@ -612,12 +622,15 @@ mod tests {
         private(&file, text(&token).as_bytes());
         // `new` has an open connection of the first Swarm; a new one would be of the second.
         let mut there = Agent::new(&w.home.path.clone(), &file, 5_000);
-        assert_eq!(there.tool("info", &json!({})).0["swarm_id"], json!(second));
-        let (v, _, is_error) = other.tool("info", &json!({}));
+        assert_eq!(
+            there.tool("swarm_info", &json!({})).0["swarm_id"],
+            json!(second)
+        );
+        let (v, _, is_error) = other.tool("swarm_info", &json!({}));
         assert!(is_error, "{v}");
         w.killed();
         let (v, raw, is_error) = new.tool(
-            "send",
+            "swarm_send",
             &json!({"to": "bob", "summary": "s", "body": "into the second"}),
         );
         assert!(is_error && raw.contains(texts::ENDED), "{v}");
@@ -631,7 +644,7 @@ mod tests {
         let mut m = w.agent("alice");
         let call = |id: u32, body: &str| {
             format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"send","arguments":{{"to":"bob","summary":"s","body":"{body}"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"swarm_send","arguments":{{"to":"bob","summary":"s","body":"{body}"}}}}}}"#
             )
         };
         let mut lost = Vec::new();
@@ -644,7 +657,7 @@ mod tests {
             (
                 4,
                 format!(
-                    r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"info","arguments":{{}},"_meta":{{"x":{deep}}}}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"swarm_info","arguments":{{}},"_meta":{{"x":{deep}}}}}}}"#
                 ),
             ),
             (5, call(5, r"nul \u0000")),
@@ -682,7 +695,7 @@ mod tests {
                     error: error.clone(),
                     times: 1,
                 }));
-                let _ = m.tool("info", json!({}));
+                let _ = m.tool("swarm_info", json!({}));
                 let _ = m.send("bob", method);
             }
         }
@@ -692,14 +705,14 @@ mod tests {
             assert!(!has(&bytes, &token), "{name}");
         }
         let _ = m.tool(
-            "send",
+            "swarm_send",
             json!({"to": token, "summary": "s", "body": "b", "retry_key": token}),
         );
-        let _ = m.tool("read", json!({"message_id": token}));
+        let _ = m.tool("swarm_read", json!({"message_id": token}));
         m.write(token.as_bytes());
         let _ = m.line();
         std::fs::write(&file, format!("{token}x\n")).unwrap();
-        let _ = m.tool("info", json!({}));
+        let _ = m.tool("swarm_info", json!({}));
         let out = m.end();
         assert!(!out.contains(&token), "{out}");
         assert!(!out.contains(file.to_str().unwrap()), "{out}");

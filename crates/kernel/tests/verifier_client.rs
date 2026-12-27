@@ -129,7 +129,7 @@ mod tests {
         for (n, (what, change)) in changes.into_iter().enumerate() {
             let mut alice = tools(&home, &file);
             forger.next("message.send", change);
-            let (got, is_error) = call(&mut alice, "send", &message(what));
+            let (got, is_error) = call(&mut alice, "swarm_send", &message(what));
             assert!(!is_error, "{what}: {got}");
             let stored = w.messages();
             assert_eq!(stored.len(), n + 1, "{what}: stored once");
@@ -145,16 +145,16 @@ mod tests {
         let mut w = Pair::new();
         let (alice, bob) = (w.file("alice"), w.file("bob"));
         let (forger, home) = Forger::new(&w);
-        let (sent, _) = call(&mut tools(&home, &alice), "send", &message("a"));
+        let (sent, _) = call(&mut tools(&home, &alice), "swarm_send", &message("a"));
         let mut bob = tools(&home, &bob);
-        call(&mut bob, "inbox", &json!({}));
+        call(&mut bob, "swarm_inbox", &json!({}));
         forger.next("message.ack", |v| {
             let mut v = v.clone();
             v["result"]["results"][0]["result"] = json!("later_word");
             v.to_string()
         });
         let ids = json!({"message_ids": [sent["message_id"]]});
-        let (got, _) = call(&mut bob, "ack", &ids);
+        let (got, _) = call(&mut bob, "swarm_ack", &ids);
         assert_eq!(got["results"][0]["result"], "unknown", "{got}");
     }
 
@@ -165,7 +165,7 @@ mod tests {
         let file = w.file("alice");
         let (forger, home) = Forger::new(&w);
         let mut alice = tools(&home, &file);
-        let (sent, _) = call(&mut alice, "send", &message("a"));
+        let (sent, _) = call(&mut alice, "swarm_send", &message("a"));
         let input = json!({"message_id": sent["message_id"]});
         let changes: [(Change, &str); 4] = [
             (|v| ended(v, false, false), texts::OUT_UNREAD),
@@ -175,7 +175,7 @@ mod tests {
         ];
         for (n, (change, outcome)) in changes.into_iter().enumerate() {
             forger.next("message.get", change);
-            let (got, _) = call(&mut alice, "read", &input);
+            let (got, _) = call(&mut alice, "swarm_read", &input);
             assert_eq!(got["outcome"], outcome, "{n}");
         }
     }
@@ -202,7 +202,7 @@ mod tests {
             v["result"]["principal"]["kind"] = json!("later_kind");
             v.to_string()
         });
-        let (got, is_error) = call(&mut tools(&home, &file), "info", &json!({}));
+        let (got, is_error) = call(&mut tools(&home, &file), "swarm_info", &json!({}));
         assert_eq!((text(&got["status"]), is_error), (texts::ENDED, true));
     }
 
@@ -213,11 +213,11 @@ mod tests {
         let file = w.file("alice");
         let (forger, home) = Forger::new(&w);
         let mut alice = tools(&home, &file);
-        call(&mut alice, "info", &json!({}));
+        call(&mut alice, "swarm_info", &json!({}));
         forger.next("message.inbox", |v| {
             json!({"id": v["id"], "error": {"code": "busy", "message": "m"}}).to_string()
         });
-        let (_, is_error) = call(&mut alice, "inbox", &json!({}));
+        let (_, is_error) = call(&mut alice, "swarm_inbox", &json!({}));
         assert!(is_error, "a repeat would have found the inbox");
     }
 
@@ -321,7 +321,7 @@ mod tests {
         let secret = text(&w.home.discovery()["discovery_secret"]).to_owned();
         let token = Token::read(&file).unwrap();
         let mut alice = tools(&w.home.path, &file);
-        assert!(!call(&mut alice, "info", &json!({})).1);
+        assert!(!call(&mut alice, "swarm_info", &json!({})).1);
         let found = Discovery::read(&w.home.path).unwrap();
         let shown = format!("{token:?} {token:#?} {alice:?} {found:?}");
         let bytes = format!("{:?}", swarm_kernel_proto::b64::decode_32(&secret).unwrap());
