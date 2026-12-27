@@ -314,7 +314,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 
 ## 8. Delivery state machine
 
-The states are `queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired` and `consumed`. They and the allowed transitions are exactly those in ADR 034151 §3, with one addition: that ADR reserves `consumed`, and §15.9 says how a delivery reaches it. A delivery is created as `queued` (§7.1). Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
+The states are `queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired` and `consumed`. They and the allowed transitions are exactly those in ADR 034151 §3, with two additions: that ADR reserves `consumed`, and §15.9 says how a delivery reaches it; and `dispatching` also becomes `queued` by the reconcile evidence `not_attempted` (§7.1). A delivery is created as `queued` (§7.1). Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
 
 Each delivery carries a persisted `outcome_unknown` flag.
 

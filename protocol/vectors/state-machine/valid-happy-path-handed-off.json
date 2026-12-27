@@ -2,7 +2,7 @@
   "id": "state-machine-valid-happy-path-handed-off",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "Happy-path delivery transitions: queued -> dispatching(lease_epoch=1) -> handed_off (terminal in 0.1). [V1-SEC-10, ATK-016]",
+  "description": "Happy-path delivery transitions: queued -> dispatching(lease_epoch=1) -> handed_off, which only the recipient's message.ack changes, to consumed (SPEC §15.9). [V1-SEC-10, ATK-016]",
   "input": {
     "driver_capabilities": [
       "ack"

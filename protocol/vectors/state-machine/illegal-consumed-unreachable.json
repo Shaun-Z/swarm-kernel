@@ -1,8 +1,8 @@
 {
   "id": "state-machine-illegal-consumed-unreachable",
-  "spec_section": "1, 8",
+  "spec_section": "8, 15.9",
   "applies_to": "kernel",
-  "description": "Per R4 and SPEC §8, consumed is reserved and unreachable in 0.1: all 7 transitions into consumed and all 7 transitions out of consumed MUST be refused. [V1-SEC-10, ATK-016]",
+  "description": "No driver report, no reconcile evidence, no timer and no operator action leads to consumed, and nothing leads out of it: all 7 transitions into consumed and all 7 transitions out of consumed MUST be refused for them. Only the recipient's message.ack leads to consumed, from queued, dispatching, handed_off and uncertain (SPEC §15.9), and this vector does not cover it. [V1-SEC-10, ATK-016]",
   "input": {
     "transitions": [
       {

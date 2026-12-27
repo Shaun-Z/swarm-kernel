@@ -2,7 +2,7 @@
   "id": "state-machine-illegal-from-terminal-states",
   "spec_section": "8",
   "applies_to": "kernel",
-  "description": "Terminal states (handed_off, failed, expired) MUST reject all 21 transitions to every state in 0.1, including handed_off -> expired and handed_off -> consumed (R4). [V1-SEC-10, ATK-008, ATK-016]",
+  "description": "Terminal states (handed_off, failed, expired) MUST reject all 21 transitions to every state, whatever a driver, a timer or an operator does, including handed_off -> expired. Only the recipient's message.ack leads to consumed (SPEC §15.9), and this vector does not cover it. [V1-SEC-10, ATK-008, ATK-016]",
   "input": {
     "transitions": [
       {
