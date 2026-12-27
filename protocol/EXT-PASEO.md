@@ -220,7 +220,7 @@ The second look is needed because each command releases the lock when it exits. 
 
 **After restart.** `serve` honours the committed authority record: the Swarm is `native`, every kernel-primary method for it is refused (§14.2), and nothing settled by the downgrade is replayed. A store whose integrity cannot be verified makes the command fail (`corrupt_store`) and changes nothing. Tampering with the store by a same-user process is the R1 residual.
 
-## 13. Shadow comparison (version 0.2, draft)
+## 13. Shadow comparison
 
 Status: draft for phase 2. Sources: the plugin-side design `docs/phase2-shadow-design.md` and the Lead rulings recorded with it. The schemas are in `schema/ext-paseo.json`.
 
@@ -631,6 +631,11 @@ An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
 - The delegation rule applies at the import too. Parentless members exist only in imports, which refuse them (`parentless_member`).
 - `parent_member_id` is allowed in the policy of a `native` Swarm.
 
+**§15.9 Consumed, inbox and acknowledgement**
+
+- A hand-back leaves out a `consumed` delivery like every other one that is over.
+- A change of the Swarm's authority strands every bound delivery of the Swarm in its transaction, whatever its domain (§14.9 "The earlier period ends"). It settles the `dispatching` deliveries first, which ends their leases, and strands them in the same transaction.
+
 **§15.11 Limits and damaged records**
 
 - **Limits.** `bindings` and `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 5 (a closed set); settlement items at most 256 per call and 16,384 per transition; hand-back `intents` at most 2,815, `lineage` at most 1,791 and `deliveries` at most 4,096; one open transition per Swarm; `drain_timeout_ms` 1,000–3,600,000; `last_native_seq` at most 2^40, far above any real ledger (a host beyond it cannot switch).
@@ -679,6 +684,30 @@ An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
 - **Reads and writes.** A switch and a downgrade read all deliveries of the Swarm, and so notice damage in one that ended. The commit of a switch looks for what it ends in the tables, never by an index. For the store limit of §13.4, one window adds at most what a full window may hold. The timer pass closes comparison windows beside a damaged Swarm as it does everything else. `paseo.swarm.register` answers `not_found` like `swarm.create` when the stored Project of its locator cannot be read.
 - **After the repair,** a session whose generation a switch retired (`switch_retired`), or whose generation ended before the last switch to `kernel`, is left alone (§14.9).
 - **A command on one Swarm reads no other.** `swarm downgrade`, `swarm downgrade prepare` and `swarm receipt consume` run beside a damaged Swarm, as long as the ledger passes the check at the start. `swarm downgrade prepare` refuses with `corrupt_store` while a stored grant names no Swarm, like `swarm adopt`.
+
+**§15.13 Ledgers**
+
+- A Swarm that is under a kernel whose ledger this one refuses goes back to its host first, with the kernel that wrote the ledger (§12.5). Keep that kernel and its home until the host has consumed the hand-back record, because this kernel cannot show it.
+
+**§15.15 Changes within 0.4**
+
+- **Closed objects** of the extension, beside those of the core. A `policy` also stands in a hand-back.
+
+- `lineage_record`: a generated member in a hand-back.
+- `paseo_binding`: a binding of the extension.
+- `paseo_placement`: the placement of a Swarm of the extension.
+- `manifest_entry`: an item that a switch still has to settle.
+- `handback_header`: the header of a hand-back.
+- `handback_intent`: an intent in a hand-back.
+- `handback_delivery`: a delivery in a hand-back.
+- `trust`: what an operator says about the host of a comparison window.
+- `window_scope`: what a comparison window protects.
+- `native`: what the native path decided.
+- `capture`: the place of an observation in its run.
+
+**§15.17 Several devices**
+
+- A copy of a kernel home is no way back after a `swarm downgrade` either. The copy still says `kernel`, and two sides would own one Swarm. To repeat the downgrade in the copy does not help: it makes another hand-back, with another `receipt_id` and digest.
 
 **§12.6 Offline adoption**
 
