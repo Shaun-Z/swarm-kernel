@@ -329,6 +329,10 @@ mod tests {
                 if dice.roll(2) == 0 {
                     with_key = true;
                     call["retry_key"] = json!(key);
+                    // The model keeps the key and says it in other words.
+                    if dice.roll(3) == 0 {
+                        call["body"] = json!(*dice.one(&["one", "two"]));
+                    }
                 }
                 call
             } else {
@@ -371,6 +375,9 @@ mod tests {
             if raw.contains("othing was sent") && new != 0 {
                 wrong.push(format!("it was sent: {at}"));
             }
+            if status == texts::KEY_USED && !with_key {
+                wrong.push(format!("it named no key: {at}"));
+            }
             if let Some(id) = v["message_id"].as_str() {
                 assert!(
                     STORED.contains(&status.as_str()) || status == texts::SAME_AGAIN,
@@ -410,7 +417,7 @@ mod tests {
     #[test]
     fn whatever_gets_lost_send_says_what_the_ledger_holds() {
         let wrong: Vec<String> = std::thread::scope(|s| {
-            let runs: Vec<_> = (1..=4)
+            let runs: Vec<_> = (1..=8)
                 .map(|seed| s.spawn(move || random_sends(seed)))
                 .collect();
             runs.into_iter().flat_map(|r| r.join().unwrap()).collect()

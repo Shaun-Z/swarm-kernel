@@ -1,6 +1,6 @@
 //! `max_bytes` of `message.inbox` (SPEC §15.9) from the text alone (H2 P0, verifier): the
-//! reader changes `max_bytes` from page to page, over messages of every state, with
-//! `limit`, `thread_id` and a small `max_frame`. The lengths of the items come from the
+//! reader changes `max_bytes` and `limit` from page to page, over messages of every state,
+//! with `thread_id` and a small `max_frame`. The lengths of the items come from the
 //! bytes that a second, equal kernel answers. On both stores, without Paseo.
 
 #[cfg(test)]
@@ -236,7 +236,6 @@ mod tests {
     fn one_reader<S: FixtureStore>(r: &mut Numbers, met: &mut Met) {
         let all = mailbox(r);
         let thread = r.of(&[None, None, Some("t"), Some("u")]);
-        let limit = r.of(&[None, None, None, Some(1), Some(2), Some(3)]);
         let lengths = lengths::<S>(&all, thread);
         let (mut h, who) = kernel::<S>(&all);
         let mut seen: Vec<usize> = Vec::new();
@@ -246,10 +245,13 @@ mod tests {
             if let Some(t) = thread {
                 p["thread_id"] = json!(t);
             }
-            if let Some(l) = limit {
-                p["limit"] = json!(l);
-            }
             loop {
+                // A cursor stays valid when either bound changes.
+                let limit = r.of(&[None, None, None, Some(1), Some(2), Some(3)]);
+                p.as_object_mut().unwrap().remove("limit");
+                if let Some(l) = limit {
+                    p["limit"] = json!(l);
+                }
                 // At the length of the next few items, one less or one more, or anything.
                 let run: Vec<usize> = (rest.iter().take(1 + r.below(4)))
                     .map(|i| i.1[round])
