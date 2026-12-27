@@ -2101,6 +2101,132 @@ mod tests {
         }
     }
 
+    /// One damaged value anywhere in the ledger, beside a record that is there or lost, met by a
+    /// kernel that runs and by the next start. `mode.get` may refuse, but it never gives another
+    /// record or another number than the last hand-back had, and never says both that the record
+    /// is there and that it is lost. A lost record is never passed over in silence.
+    /// Every case of the two tables that the number rests on, and a part of the others:
+    /// `VERIFIER_PART=n/of` takes another part, and `0/1` all of them.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn no_damaged_value_gives_another_record_or_number() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const VALUES: [&str; 7] = ["'x'", "NULL", "-1", "7", "x'00'", "$C + 1", "$C - 1"];
+        let one = json!({"swarm_id": SWARM});
+        let mut cases = Vec::new();
+        for how in BACK {
+            let w = handed_back_twice(how);
+            let tables = "SELECT name FROM sqlite_schema WHERE type = 'table'
+                          AND name NOT LIKE 'sqlite_%' ORDER BY name";
+            for table in w.rows(tables) {
+                let columns = format!("SELECT name FROM pragma_table_info('{table}')");
+                for column in w.rows(&columns) {
+                    for value in VALUES {
+                        let value = value.replace("$C", &column);
+                        for last in ["min", "max"] {
+                            let sql = format!(
+                                "UPDATE {table} SET {column} = {value}
+                                 WHERE rowid = (SELECT {last}(rowid) FROM {table})"
+                            );
+                            cases.extend([(how, false, sql.clone()), (how, true, sql)]);
+                        }
+                    }
+                }
+            }
+        }
+        let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/25".into());
+        let (first, of) = part.split_once('/').unwrap();
+        let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
+        let always = |sql: &str| {
+            sql.starts_with("UPDATE seqs ") || sql.starts_with("UPDATE paseo_handed_back ")
+        };
+        let (mut cases, others): (Vec<_>, Vec<_>) =
+            cases.into_iter().partition(|(_, _, sql)| always(sql));
+        assert!(cases.len() >= 400, "{}", cases.len());
+        cases.extend(others.into_iter().skip(first).step_by(of));
+        // What the last hand-back of `w` really left.
+        let truth = |w: &mut World| {
+            let mode = w.done("operator", "paseo.swarm.mode.get", &one);
+            let id = mode["last_handback"]["handback_id"].clone();
+            let sql = "SELECT CAST(json_extract(CAST(canonical AS TEXT), '$.last_origin_seq') AS
+                           TEXT) FROM paseo_handback_items
+                       WHERE part = 'header' AND handback_id = '$ID'";
+            let last = w.rows(&sql.replace("$ID", id.as_str().unwrap())).remove(0);
+            let last: u64 = last.parse().unwrap();
+            assert!(last > 0);
+            (id, json!(last))
+        };
+        let [changed, refused, numbers, stopped] = [const { AtomicUsize::new(0) }; 4];
+        let next = AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let count = |of: &AtomicUsize| of.fetch_add(1, Ordering::Relaxed);
+        let look = |w: &mut World, (id, last): &(Value, Value), lost: bool, what: &str| {
+            let Ok(mode) = w.call("operator", "paseo.swarm.mode.get", &one) else {
+                count(&refused);
+                return;
+            };
+            let said = mode["handback_damaged"] == json!(true);
+            let record = mode.get("last_handback").map(|r| &r["handback_id"]);
+            let number = mode.get("last_origin_seq");
+            let native = mode["record"]["authority"] == json!("native");
+            let right = said != record.is_some()
+                && record.is_none_or(|r| r == id && !lost)
+                && number.is_none_or(|n| n == last && said)
+                && native;
+            if number.is_some() {
+                count(&numbers);
+            }
+            if !right {
+                wrong
+                    .lock()
+                    .unwrap()
+                    .push(format!("lost {lost}, {what}: {mode}"));
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some((how, lost, sql)) = cases.get(count(&next)) {
+                        let mut w = handed_back_twice(*how);
+                        let own = truth(&mut w);
+                        if *lost {
+                            lose_the_last_record(&w);
+                        }
+                        let db = w.loose();
+                        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                        if !db.execute(sql, []).is_ok_and(|n| n > 0) {
+                            continue;
+                        }
+                        drop(db);
+                        count(&changed);
+                        look(&mut w, &own, *lost, &format!("{how:?}, running, {sql}"));
+                        let World { h, n } = w;
+                        match h.restart() {
+                            Ok(h) => {
+                                let what = format!("{how:?}, started, {sql}");
+                                look(&mut World { h, n }, &own, *lost, &what);
+                            }
+                            Err(_) => {
+                                count(&stopped);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let wrong = wrong.into_inner().unwrap();
+        let counts = [&changed, &refused, &numbers, &stopped].map(|n| n.load(Ordering::Relaxed));
+        println!("changed, refused, with a number, not started: {counts:?}");
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
+    }
+
     /// Every attach takes the new `driver_epoch` of the Swarm as its number (SPEC §15.4). So no
     /// number is given twice, and none is above `driver_epoch`, whatever happens in between: a
     /// switch in either direction, an offline downgrade, a rotation after a leak, a restart, and

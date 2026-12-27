@@ -8699,6 +8699,20 @@ mod tests {
             bound
         }
 
+        /// A kernel that runs says so in the log when the ID of a hand-back cannot be read, and
+        /// `mode.get` says that the record is lost.
+        #[test]
+        fn a_record_without_a_readable_id_is_in_the_log() {
+            let mut h = handed_back();
+            change(&h, "UPDATE paseo_handbacks SET handback_id = 'x'");
+            let c = caller_of(&h, "operator", true);
+            let p = json!({"swarm_id": BAD});
+            let (raw, lines, _) = answer(&mut h, &c, "paseo.swarm.mode.get", &p);
+            assert!(raw.contains("\"handback_damaged\":true"), "{raw}");
+            assert!(says_kept_back(&lines, "handback"), "{lines:?}");
+            assert!(served(&h, BAD) && served(&h, GOOD));
+        }
+
         /// A hand-back is of the Swarm, the switch and the ID that its header names. One
         /// that names the other Swarm is kept back, and its operator reads and consumes
         /// nothing of it, whether the kernel started with it or meets it while it runs.
