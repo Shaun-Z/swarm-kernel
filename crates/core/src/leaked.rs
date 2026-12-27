@@ -47,7 +47,7 @@ pub struct SessionRow<K> {
     pub member: Option<MemberId>,
     pub epoch: Option<Epoch>,
     pub owner: Option<SessionOwner>,
-    /// It has not readably ended, and it is the latest of its member or was never replaced.
+    /// It is in the table of the current sessions (SPEC §15.4).
     pub current: bool,
 }
 
