@@ -607,7 +607,7 @@ impl<S: Store> Service<S> {
         Ok(items)
     }
 
-    /// `swarm show --swarm <id>` (SPEC §12.5): the `paseo.swarm.mode.get` and `policy.get`
+    /// `swarm show --swarm <id>` (SPEC §12.3): the `paseo.swarm.mode.get` and `policy.get`
     /// results of any Swarm in the ledger. The caller's store gives one snapshot. Writes
     /// nothing.
     pub fn swarm_show(&self, swarm: &SwarmId) -> Result<SwarmShowOutput, KernelError> {
@@ -625,7 +625,7 @@ impl<S: Store> Service<S> {
         })
     }
 
-    /// `swarm receipt show --receipt-id <id>` (SPEC §12.5): the whole record of any
+    /// `swarm receipt show --receipt-id <id>` (SPEC §12.3): the whole record of any
     /// downgrade, online or offline, with its digest and consumption state. The
     /// digest is recomputed from the rows; a mismatch is `corrupt_store`. Writes
     /// nothing.

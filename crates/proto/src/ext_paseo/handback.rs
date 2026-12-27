@@ -457,10 +457,10 @@ pub struct SwarmShowOutput {
     pub policy: Option<PolicyGetResult>,
 }
 
-/// The most bytes `swarm show` prints (SPEC §12.5): a committed policy fits a frame.
+/// The most bytes `swarm show` prints (SPEC §12.3): a committed policy fits a frame.
 pub const MAX_SWARM_SHOW_BYTES: usize = 1_114_112;
 
-/// The most bytes `swarm receipt show` and `swarm receipt consume` print (SPEC §12.5):
+/// The most bytes `swarm receipt show` and `swarm receipt consume` print (SPEC §12.3):
 /// the items of §14.10, one policy and the envelope.
 pub const MAX_RECEIPT_SHOW_BYTES: usize = 25_165_824;
 

@@ -1,4 +1,4 @@
-//! `swarm show` and `swarm receipt show` (SPEC §12.5, "Reading without a kernel"): two
+//! `swarm show` and `swarm receipt show` (SPEC §12.3, "Reading without a kernel"): two
 //! commands that a program runs while the kernel cannot run. They read the ledger on a
 //! read-only connection in one read transaction, and every refusal starts with a stable
 //! code.
@@ -19,7 +19,7 @@ use swarm_kernel_store::{OpenError, SqliteStore};
 use crate::home::{self, Lock, LockState};
 use crate::{downgrade, os};
 
-/// Why one of the two commands printed nothing: a row of the table in SPEC §12.5.
+/// Why one of the two commands printed nothing: a row of the table in SPEC §12.3.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// `<code>: <text>`.

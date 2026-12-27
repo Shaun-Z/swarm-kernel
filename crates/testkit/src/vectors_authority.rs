@@ -86,7 +86,7 @@
 //!   read; a committed re-run answers from its record. The result is the printed
 //!   `handback_record`.
 //! - `{name, swarm_show: {params: {swarm_id}}}`: `swarm-kernel swarm show` (SPEC
-//!   §12.5); the result is the printed `swarm_show_record`.
+//!   §12.3); the result is the printed `swarm_show_record`.
 //! - `{name, receipt_show: {params: {handback_id}}}` and `{name, receipt_consume:
 //!   {params: {handback_id, swarm_id, operation_id, handback_digest,
 //!   consumer_operation_id}}}`: `swarm receipt show` and `swarm receipt consume`

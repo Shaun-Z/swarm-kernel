@@ -1250,7 +1250,7 @@ mod tests {
         assert!(!ok && next.iter().any(|n| stderr.contains(n)), "{stderr}");
     }
 
-    /// The two reading commands (SPEC §12.5, P3-39) beside the real kernel and after it
+    /// The two reading commands (SPEC §12.3, P3-39) beside the real kernel and after it
     /// was killed: the output is what the kernel answered last. They leave the `-wal` to
     /// the next `serve`, which starts as if nobody had read the ledger.
     #[test]
