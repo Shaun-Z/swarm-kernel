@@ -359,7 +359,8 @@ fn evidence_needs_the_domain_principal_and_its_kind() {
                 {"name": "other_principal", "result": none},
                 {"name": "other_kind", "result": none},
                 {"name": "domain", "result": {"resolved": [
-                    {"delivery_id": D1, "state": "handed_off"}], "stale_sessions": []}}
+                    {"delivery_id": D1, "state": "handed_off", "outcome_unknown": true}],
+                    "stale_sessions": []}}
             ],
             "delivery_states": {D1: {"state": "handed_off", "stranded": false}}
         }),
@@ -693,7 +694,8 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         ]);
         let (late, after) = if open {
             (
-                json!({"name": "late", "result": {"state": "handed_off"}}),
+                json!({"name": "late",
+                    "result": {"state": "handed_off", "outcome_unknown": true}}),
                 json!({"state": "handed_off", "outcome_unknown": true, "stranded": true}),
             )
         } else {
@@ -723,7 +725,8 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         ]);
         let none = json!({"resolved": [], "stale_sessions": []});
         let owner = if open {
-            json!({"resolved": [{"delivery_id": D1, "state": "handed_off"}], "stale_sessions": []})
+            json!({"resolved": [{"delivery_id": D1, "state": "handed_off", "outcome_unknown": true}],
+                "stale_sessions": []})
         } else {
             none.clone()
         };

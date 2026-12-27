@@ -367,8 +367,9 @@ mod tests {
     /// A driver leases a message and never says what became of it. Whatever ends the message or
     /// lets it wait again, `outcome_unknown` says that it may have arrived: in the message, and
     /// in each answer of `delivery.resolve` (SPEC §7.1), also when the call is repeated or
-    /// looked up. `steps`: what happens then, and the state after it.
-    fn no_report<S: FixtureStore>(idempotent: bool, steps: &[(&str, &str)]) {
+    /// looked up. `exposed`: the inbox had shown it before. `steps`: what happens then, and the
+    /// state after it.
+    fn no_report<S: FixtureStore>(idempotent: bool, exposed: bool, steps: &[(&str, &str)]) {
         let mut f = fixture();
         if idempotent {
             let has = &mut f["principals"]["driver"]["capabilities"];
@@ -376,7 +377,7 @@ mod tests {
                 .unwrap()
                 .push(json!("idempotent_deliver"));
         }
-        add(&mut f, 1, "bob", "queued", &json!({}));
+        add(&mut f, 1, "bob", "queued", &json!({"exposed": exposed}));
         let mut h = harness::<S>(&f);
         let leased = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
         assert_eq!(leased["leases"].as_array().unwrap().len(), 1, "{leased}");
@@ -384,7 +385,9 @@ mod tests {
         h.tick().unwrap();
         let first = if idempotent { "queued" } else { "uncertain" };
         for (i, (step, state)) in [("lapse", first)].iter().chain(steps).enumerate() {
-            let at = format!("{idempotent} {steps:?} {i}");
+            let at = format!("{idempotent} {exposed} {steps:?} {i}");
+            // `uncertain` says enough without it.
+            let shown = (exposed && *state != "uncertain").then_some(json!(true));
             match *step {
                 "lapse" => {}
                 "wait" => {
@@ -399,7 +402,10 @@ mod tests {
                         p["accept_duplicate"] = json!(true);
                     }
                     h.approve("operator", "delivery.resolve", &p).unwrap();
-                    let want = json!({"state": state, "outcome_unknown": true});
+                    let mut want = json!({"state": state, "outcome_unknown": true});
+                    if let Some(shown) = &shown {
+                        want["exposed"] = shown.clone();
+                    }
                     for time in ["first", "again"] {
                         let r = ok(&call(&mut h, "operator", "delivery.resolve", &p));
                         assert_eq!(r, want, "{at} {time}");
@@ -412,7 +418,7 @@ mod tests {
             let p = json!({"message_id": seq(1)});
             let m = ok(&call(&mut h, "operator", "message.get", &p));
             let d = &m["message"]["delivery"];
-            let want = (&json!(state), &json!(true), None);
+            let want = (&json!(state), &json!(true), shown.as_ref());
             let got = (&d["state"], &d["outcome_unknown"], d.get("exposed"));
             assert_eq!(got, want, "{at}");
         }
@@ -431,8 +437,10 @@ mod tests {
             (true, &[wait, abandon]),
             (true, &[wait, requeue, cancel]),
         ] {
-            no_report::<MemoryStore>(idempotent, steps);
-            no_report::<SqliteStore>(idempotent, steps);
+            for exposed in [false, true] {
+                no_report::<MemoryStore>(idempotent, exposed, steps);
+                no_report::<SqliteStore>(idempotent, exposed, steps);
+            }
         }
     }
 

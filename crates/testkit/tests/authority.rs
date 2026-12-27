@@ -417,7 +417,7 @@ fn close_and_supersede_lapse_leases_without_revival() {
                 {"name": "leased", "leases": [DLV]},
                 {"name": "old_report", "error_code": "conflict", "error_reason": "attachment_revoked"},
                 {"name": "new_report", "error_code": "conflict", "error_reason": "epoch_advanced"},
-                {"name": "reconcile", "result_fields": {"resolved": [{"delivery_id": DLV, "state": "handed_off"}]}}
+                {"name": "reconcile", "result_fields": {"resolved": [{"delivery_id": DLV, "state": "handed_off", "outcome_unknown": true}]}}
             ],
             "delivery_states": {DLV: {"state": "handed_off", "outcome_unknown": true}}
         }),
