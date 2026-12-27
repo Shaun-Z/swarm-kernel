@@ -1144,11 +1144,11 @@ This section is in `EXT-PASEO.md`.
 
 This section is in `EXT-PASEO.md`.
 
-### 14.11 Capability checks, status, provenance and the Feed view proof
+### 14.11 Capability checks, status, provenance and who sees which messages
 
-**Provenance (`as_of`).** Results of `message.get`, `message.list`, `swarm.status`, `lineage.get`, `intent.list`, `capability.check` and `swarm.mode.manifest` for a Swarm carry `as_of`: `{mode_revision, policy_revision, lineage_revision, placement_revision, driver_epoch, attach_epoch?, read_at_ms}`, all read in the same transaction as the result. `mode_revision` is there only with the `ext.paseo` echo (§15.12). Each page carries its own `as_of`; a client that caches pages keeps them per `as_of`. `attach_epoch` is there only for an attached Driver and is that of its own attachment. When it is missing after a `driver.attach`, another connection has taken over or the attachment has ended.
+**Provenance (`as_of`).** Results of `message.get`, `message.list`, `swarm.status`, `lineage.get`, `intent.list` and `capability.check` for a Swarm carry `as_of`: `{policy_revision, lineage_revision, placement_revision, driver_epoch, attach_epoch?, read_at_ms}`, all read in the same transaction as the result. Each page carries its own `as_of`; a client that caches pages keeps them per `as_of`. `attach_epoch` is there only for an attached Driver and is that of its own attachment. When it is missing after a `driver.attach`, another connection has taken over or the attachment has ended.
 
-**`capability.check`** (driver). Params: `swarm_id`, `actor` (`session_ref`), `capability` (a grant capability, `schema/policy.json`), `scope?` (one string, 1–1,024 bytes as `string_scope` items), `purpose` (`model_guide.read`, `model_guide.propose`, `other`; recorded only). The actor must be current and belong to a policy member or an `active` lineage member (`forbidden` / `not_live`). The kernel evaluates the actor's effective grants (§14.3) for the capability and scope under the current revisions. Result: `{allowed, actor_epoch, as_of}`; `allowed: false` carries no reason on the wire (the reason is recorded only in the audit event). Read-only apart from one audit event per evaluated call (actor, capability, purpose, SHA-256 of `scope`, outcome). The plugin uses it for model-guide reads and proposals and repeats it immediately before each effect it gates, comparing `as_of`; the human's guide review stays host-local.
+**`capability.check`** (driver). Params: `swarm_id`, `actor` (`session_ref`), `capability` (a grant capability, `schema/policy.json`), `scope?` (one string, 1–1,024 bytes as `string_scope` items), `purpose` (an opaque string of 1–64 bytes, §15.6; recorded only). The actor must be current and belong to a policy member or an `active` lineage member (`forbidden` / `not_live`). The kernel evaluates the actor's effective grants (§14.3) for the capability and scope under the current revisions. Result: `{allowed, actor_epoch, as_of}`; `allowed: false` carries no reason on the wire (the reason is recorded only in the audit event). Read-only apart from one audit event per evaluated call (actor, capability, purpose, SHA-256 of `scope`, outcome). A caller that gates an effect of its own with the answer asks again immediately before the effect and compares `as_of`.
 
 - **Evaluation**. The invariant: `capability.check` never answers `allowed: true` where the operation it describes would be refused, and, for `team.message`, never answers `false` where `message.send` would admit. Rule (a) runs over the actor's live chain (the actor and, for a generated member, each ancestor), and every link must pass:
   - (a) `team.message` with `scope`: the scope is the recipient's `member_id`, and the answer is `message.send`'s own decision (§7.1 steps 2–3), computed by the same kernel function: the recipient is a policy member or an `active` lineage member and not the actor, and the policy allows the pair, including the topology exception of §15.6 (a generated member may message its direct parent and every `contact_members` entry while its chain is live, given at least one explicit `team.message` grant of its own). A scope that is not a member ID, an unreachable recipient or the actor itself is `allowed: false` (`message.send` answers `invalid_params`, `not_found` or `invalid_params` there). `team.message` without `scope` and every other capability: omitted grants allow what they imply (§15.6). With explicit grants, a grant of that capability must exist; a question without `scope` is allowed by any such grant; with `scope`, by an unscoped grant or one whose scope list contains the string exactly. An extension capability needs an explicit grant.
@@ -1173,47 +1173,45 @@ A client never substitutes the queue of a harness for it.
 - **Pools.** One row per pool that has a configured cap, a non-terminal delivery or a reported occupied session; at most 64 rows. A Swarm that would need more is answered `internal` with an operational note. The same holds when the rows of pools and drivers do not fit into `max_frame`: at their longest (64 pools and 16 drivers with 8 kinds each) they take about 24,000 bytes, so only a kernel with a `max_frame` below 32,768 can get there.
 - **Bounded reads.** The result is computed in one transaction from point and index reads, the same reads as the `driver.lease` view: the policy and the live lineage (at most the §14.4 lineage cap, 1,791), the Swarm's non-terminal deliveries (at most the per-Swarm queue limit, 4,096), one lineage point read per distinct recipient that is no longer a member, its open intents (at most 1,024), the current sessions of pending recipients and of reported busy sessions, and one current-session point read per member on the page (at most 512). It never reads message bodies, terminal deliveries or retired lineage generations.
 
-**Feed view proof**. On a `kernel` Swarm and on a managed `native` Swarm:
+**Who sees which messages:**
 
-- An operator's `message.get` and `message.list` are token-only (§12.4) and return every message of the Swarm; this is the Operator Feed. Both results carry `as_of`. A cursor carries no authority and is valid only for the same params and the same principal. The plugin must not show this unfiltered view to a member; a member-scoped view uses the viewer proof below.
-- A driver reads with `viewer` (§7.1), which must be the current session of a policy member or an `active` lineage member of a `kernel` Swarm; the viewer sees exactly its own member's messages. On a managed `native` Swarm drivers cannot read: a `message.get` or `message.list` with `viewer` is refused like a driver write (`conflict` / `not_kernel_authority`, §14.2). On a `kernel` Swarm a read with `viewer` is accepted only on the attached connection (§14.2). A request with `viewer` from an operator or a session gets `invalid_params` before any of this, whatever the Swarm (§7.1).
-- No other proof of a member viewer is accepted: a member ID, native agent ID or plugin RPC field never stands in for one.
+- An operator's `message.get` and `message.list` are token-only (§12.4) and return every message of the Swarm. Both results carry `as_of`. A cursor carries no authority and is valid only for the same params and the same principal. A client must not show this unfiltered view to a member; a view for one member uses the proof below.
+- A driver reads with `viewer` (§7.1), which must be the current session of a policy member or an `active` lineage member of a `kernel` Swarm; the viewer sees exactly its own member's messages. On a `native` Swarm drivers cannot read (`conflict` / `not_kernel_authority`, §14.2). A read with `viewer` is accepted only on the attached connection (§14.2). A request with `viewer` from an operator or a session gets `invalid_params` before any of this, whatever the Swarm (§7.1).
+- No other proof of a member viewer is accepted: a member ID, the ID of an agent in its harness or a field of another program never stands in for one.
 
 ### 14.12 Authority separation and fail-closed rules
 
-- **No shadow input.** No authoritative decision reads shadow windows, observations, comparisons, the simulated lineage or Observer facts, and no shadow evaluator code path decides for a `kernel` Swarm. An observer calling any method of this section except `swarm.list` gets `forbidden`. No contrary Observer fact can enter for a `kernel` Swarm: `shadow.window.open`, `shadow.submit` and `shadow.gap` on a `kernel` Swarm get `conflict` / `not_native`, also for a window still recorded as open. `shadow.window.close` adds no facts and stays allowed. Outside the shadow module, the only reads of shadow state are the window lookups that gate the switch itself (`swarm.mode.set`, `operator approve` and the switch's open-window check), never a decision for a `kernel` Swarm; a server test guards this list.
-- **Drain** is `driver.lease` (§7.1) on kernel state only: the kernel's queue order, FIFO and round-robin, its own `dispatching` holds and the authenticated Driver's occupancy reports as the concurrency input. Plugin-reported `cap`, `running`, `position` or `reserved` values are never read.
-- **Expiry** uses the kernel's clock and the `expires_at_ms` that the kernel set, at admission or by the rule of §14.15. Plugin-reported points in time are never read; `retry_after_ms` (§14.15) is a duration, and the kernel bounds it.
-- **Fail closed.** Each shadow `incomplete` cause maps to a refusal, never to an allow:
+- **Drain** is `driver.lease` (§7.1) on kernel state only: the kernel's queue order, FIFO and round-robin, its own `dispatching` holds and the authenticated Driver's occupancy reports as the concurrency input. A cap, a position or a count that a driver reports beside them is never read.
+- **Expiry** uses the kernel's clock and the `expires_at_ms` that the kernel set, at admission or by the rule of §14.15. Points in time that a driver reports are never read; `retry_after_ms` (§14.15) is a duration, and the kernel bounds it.
+- **Fail closed.** What is missing or cannot be read leads to a refusal, never to an allow:
 
-| Shadow cause | Authoritative counterpart |
-|---|---|
-| `facts_missing` | A known session that is not current: a `parent` or `actor` gets `forbidden` / `not_live`; a sender gets `conflict` (stale epoch, §7.1). A session reference the kernel never bound gets `not_found` (§7.1). A recipient without a session is queued, never delivered without a lease |
-| `lineage_unknown` | A member in neither the policy nor the lineage: `not_found` (recipient, target, bind) or `forbidden` / `not_live` (sender, parent, actor; a sender's current session whose member is in neither gets `not_live`, not the stale-epoch `conflict`) |
-| `proposal_missing` | `member.approve` of an unknown proposal: `not_found`. The approval gate (§12.4) runs first: without a valid grant the call gets `forbidden` / `approval_required` before the proposal is looked up |
-| `baseline_missing` | No committed policy: every method that needs one gets `not_found` |
-| `snapshot_drift`, `policy_stale` | Not applicable: authoritative decisions use the current revisions in the same transaction |
-| `scope_*` | Not applicable: placement comes from the authority record (§14.8) |
-| `evaluator_unavailable` | `internal`; nothing is committed |
+  | What is missing | What the kernel answers |
+  |---|---|
+  | The current session | A known session that is not current: a `parent` or `actor` gets `forbidden` / `not_live`; a sender gets `conflict` (stale epoch, §7.1). A session reference the kernel never bound gets `not_found` (§7.1). A recipient without a session is queued, never delivered without a lease |
+  | The member | A member in neither the policy nor the lineage: `not_found` (recipient, target, bind) or `forbidden` / `not_live` (sender, parent, actor; a sender's current session whose member is in neither gets `not_live`, not the stale-epoch `conflict`) |
+  | The proposal | `member.approve` of an unknown proposal: `not_found`. The approval gate (§12.4) runs first: without a valid grant the call gets `forbidden` / `approval_required` before the proposal is looked up |
+  | The policy | No committed policy: every method that needs one gets `not_found` |
+  | The means to decide | `internal`; nothing is committed |
 
-- **Driver trust (residual).** The kernel trusts the authenticated Driver's attestation of `from`, `parent` and `actor` sessions, its occupancy reports, its availability reports (§14.15) and its outcome reports (R1/A4, ATK-029 to ATK-031). `handed_off` means Paseo accepted the prompt; without a declared `consumed` the kernel never marks a message read.
-- **Native bypass (residual).** Native `send_agent_prompt` and native lifecycle tools stay outside the kernel. Their detection is a plugin concern and never counts as kernel evidence.
+  A decision cannot rest on an outdated policy: it uses the current revisions in the same transaction.
 
-### 14.13 Errors, reasons and limits
+- **Driver trust (residual).** The kernel trusts the authenticated Driver's attestation of `from`, `parent` and `actor` sessions, its occupancy reports, its availability reports (§14.15) and its outcome reports (R1/A4, ATK-029 to ATK-031). `handed_off` means that the harness accepted the prompt, and never that a message was read. Every other value that a driver reports is a record only, whichever driver it is.
+- **What a harness does by itself (residual).** Tools with which agents of a harness message, start or stop each other without the kernel stay outside it. Finding such actions is the driver's concern, and the kernel never counts them as evidence.
 
-The `data.reason` values of this version (`schema/error.json`; §15.11 adds those of §15, and §15.15 says what a client does with one that it does not know):
+### 14.13 Error reasons
+
+All values of `data.reason` in the core (`schema/error.json`; §15.15 says what a client does with one that it does not know):
 
 | Code | Reasons |
 |---|---|
-| `forbidden` | `approval_required`, `not_live`, `not_granted`, `delegation_exceeds`, `invalid_chain`, `not_ancestor`, `configured_target`, `spawn_refused` (with its `reasons`, §14.6) |
-| `conflict` | `not_kernel_authority`, `not_native`, `transition_in_progress`, `transition_closed`, `already_in_mode`, `revision_mismatch`, `not_attached`, `attachment_revoked`, `stale_worker`, `epoch_advanced`, `launch_unknown`, `member_exists`, `member_busy`, `proposal_exists`, `proposal_closed`, `digest_differs`, `import_mismatch`, `parentless_member`, `settlement_incomplete`, `drain_pending`, `intent_required`, `intent_stale`, `intent_closed`, `bind_required`, `replay_key_in_use`, `already_consumed`, `operation_conflict`, `depth_exceeded`, `accept_duplicate_required`, `operator_live` (only printed by `swarm adopt`, §12.6; no method returns it), `capability_required` and `already_committed` (§15.15) |
-| `invalid_params` | `self_target`, `generated_member_in_policy`, `plan_incomplete`, `plan_invalid`, `binding_unknown` |
+| `forbidden` | `approval_required`, `not_live`, `not_granted`, `delegation_exceeds`, `invalid_chain`, `not_ancestor`, `configured_target`, `spawn_refused` (with its `reasons`, §14.6), `ceiling_exceeds`, `binding_kind_undeclared` |
+| `conflict` | `not_kernel_authority`, `transition_in_progress`, `revision_mismatch`, `not_attached`, `attachment_revoked`, `stale_worker`, `epoch_advanced`, `launch_unknown`, `member_exists`, `member_busy`, `proposal_exists`, `proposal_closed`, `digest_differs`, `intent_required`, `intent_stale`, `intent_closed`, `bind_required`, `replay_key_in_use`, `operation_conflict`, `depth_exceeded`, `accept_duplicate_required`, `swarm_exists`, `binding_in_use`, `kind_change_gated`, `owner_changed` (`delivery.resolve requeue` of a stranded delivery or outside its domain, §15.9), `operator_live` (only printed by `swarm adopt`, §12.6; no method returns it), `capability_required` and `already_committed` (§15.15) |
+| `invalid_params` | `self_target`, `generated_member_in_policy`, `plan_incomplete`, `plan_invalid` |
+| `busy` | `credential_limit` |
 
-`not_found` and `busy` have the shapes of §6. A `forbidden` reason never reveals resources of another Swarm (§6).
+`not_found` has the shape of §6, and so has `busy` in every other case. A `forbidden` reason never reveals resources of another Swarm (§6).
 
-The `reason` of an intent that the kernel ended: `switch_abandoned`, `downgraded`, `superseded`, `expired`, `dependency_failed`, `abandoned` (§15.8). It appears in `intent.list`, in audit events and in the settlement results. The audit event of a delivery also names `member_terminated` (§14.6) and `owner_changed` (§15.9).
-
-Limits introduced by this section (all constants): the §14.4 caps; 8 intents per member and 1,024 per Swarm (§14.7); `plan`, `bindings`, `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 5 (a closed set); settlement items at most 256 per call and 16,384 per transition; `driver.intents` `max` at most 64; one attached connection per Swarm and Driver (§15.4); hand-back `intents` at most 2,815, `lineage` at most 1,791 and `deliveries` at most 4,096; 512 open exempt intents before member additions and counted intents get `busy`; `depends_on` at most 2; one open transition per Swarm; one availability record per member, `retry_after_ms` at most 604,800,000, held messages until their hard end (24 hours from admission, or the deadline set at admission if that is later), and 20 + 1 per minute `unavailable` reports per member (§14.15); `drain_timeout_ms` 1,000–3,600,000; `last_native_seq` at most 2^40, far above any real ledger (a host beyond it cannot switch); grants at most 900 s.
+The `reason` of an intent that the kernel ended: `superseded`, `expired`, `dependency_failed`, `abandoned` (§15.8). It appears in `intent.list`, in audit events and in the settlement results. The audit event of a delivery also names `member_terminated` (§14.6) and `owner_changed` (§15.9). `EXT-PASEO.md` §14.13 has the reasons that only the extension gives.
 
 ### 14.14 Conformance vectors needed
 
@@ -1252,7 +1250,7 @@ A session can be idle and still unable to work, for example while its account is
 - `state`: `available` or `unavailable`;
 - with `unavailable` only: `reason`, required, one of `usage_limit`, `content_refused`, `overloaded`, `network`, `signed_out`, `runtime_lost`, `unknown`; and `retry_after_ms?` (0–604,800,000).
 
-Any other member of params, such as a provider text, is `invalid_params`. The method stays allowed during `draining_out` (§14.9). Result: `{"state", "duplicate"}`, with `state` the state after the call (`available`, `unavailable` or `probing`).
+Any other member of params, such as a provider text, is `invalid_params`. Result: `{"state", "duplicate"}`, with `state` the state after the call (`available`, `unavailable` or `probing`).
 
 - **Checks, in order;** the first that fails decides: the params (`invalid_params`), Swarm in scope (`not_found`), authority and attachment (§14.2), capability, session (`not_found` when unknown, of another Swarm or not bound by this Driver; `conflict` when its epoch is not current), `report_id` (**Repeat**), budget. Only a report that passes all of them and changes the record takes a token, when the change is stored. A repeat, a refused report, one whose change could not be stored and every `available` take none, so a repeat gets its answer also when the budget is used up.
 - **Meaning.** `unavailable`: the last turn of this session failed for a cause outside the member's work. `available`: a turn of this session completed. A canceled turn proves neither, and the Driver reports nothing for it. Assistant text is never evidence.
@@ -1270,18 +1268,17 @@ Any other member of params, such as a provider text, is `invalid_params`. The me
 | any | `unavailable` report | `unavailable`, with the new reason, time and `report_id`. `since` keeps its value when a record exists |
 | `unavailable` | `retry_after_ms` is over | `probing` |
 | `unavailable` | `member.release` by an Operator | `probing` |
-| `unavailable`, `probing` | `session.bind` gives the member a new session (reset, rebind, replacement) | `probing` for the new session, with no probe open |
+| `unavailable`, `probing` | `session.bind` gives the member a new session (reset, replacement) | `probing` for the new session, with no probe open |
 | `unavailable`, `probing` | `available` report | `available` |
 | `unavailable`, `probing` | the member is terminated or removed from the policy | record deleted; its deliveries follow §14.3. A later member with the same ID starts without a record |
 | `unavailable`, `probing` | `driver.attach` by a connection without the capability `availability` | `available` |
-| `unavailable`, `probing` | the Swarm becomes `native` (§14.9, §12.5) | record deleted; its deliveries are settled there |
 
 Only a good turn makes a member `available` while its Driver supports this section; every other end of the wait leads to `probing`. `retry_after_ms: 0` means `probing` at once, in the transaction of the report, with two audit events: `member.unavailable`, then `member.probing` with the cause `time`. A report for an earlier session gets `conflict` and changes nothing, so a late report cannot stop a new session.
 
 **Probe.** In `probing`, `driver.lease` gives the member one delivery, chosen as in §7.1, and records it as the open probe in the same transaction. While a probe is open, the member gets no other delivery, whatever its occupancy.
 
 - `available` ends `probing`, and all other messages can be leased. `unavailable` starts a new wait.
-- The probe closes, and the member stays in `probing`, in two cases. First, when its delivery becomes `queued` or `failed`, for whatever reason. Second, while its delivery is `handed_off` or `uncertain`, at the first `idle` entry for the member's current session that the kernel applies after that change, by `driver.occupancy` or `driver.reconcile`. An `idle` while the delivery is still `dispatching` closes nothing. `driver.reconcile` applies its delivery evidence before its session entries, so an `idle` in the same call as `handed_off` closes the probe. In 0.4 an acknowledged probe (`consumed`, §15.9) follows the second case: the member's turn may still be running. Closing is stored in the ledger, so a restart neither reopens nor loses a probe.
+- The probe closes, and the member stays in `probing`, in two cases. First, when its delivery becomes `queued` or `failed`, for whatever reason. Second, while its delivery is `handed_off` or `uncertain`, at the first `idle` entry for the member's current session that the kernel applies after that change, by `driver.occupancy` or `driver.reconcile`. An `idle` while the delivery is still `dispatching` closes nothing. `driver.reconcile` applies its delivery evidence before its session entries, so an `idle` in the same call as `handed_off` closes the probe. An acknowledged probe (`consumed`, §15.9) follows the second case: the member's turn may still be running. Closing is stored in the ledger, so a restart neither reopens nor loses a probe.
 - Of all deliveries, only the one that is the open probe can close it. Late evidence, a lapse, a deadline or `delivery.resolve` for any other delivery, also for an earlier probe that is still `uncertain`, has its normal effect on that delivery and none on the probe.
 - At its deadline a probe in `dispatching` becomes `uncertain` (§8), so the second case applies. The next lease may then give one more.
 - The kernel cannot see when the Driver looked. That an `idle` is newer than the handoff is the Driver's duty (§7.1 `driver.lease`: no `idle` from an observation made before the handoff; after a reconnect it looks again). An `idle` that breaks this rule, or a repeated one after a later probe, closes a probe too early and costs at most one more message for each such entry. Independent of the Driver, at most one probe is open at any time.
@@ -1298,8 +1295,8 @@ Only a good turn makes a member `available` while its Driver supports this secti
 - **Hard end.** The later of the admission time + 24 hours and the `expires_at_ms` set at admission. It is set once and never moves. (A policy may allow more than 24 hours; holding never shortens that.)
 - **Release.** When the record ends, every held delivery that is not terminal, whatever its state, is released: `expires_at_ms` becomes the earlier of now + `remaining` and the hard end, and the hold is over.
 - **Again.** If the member goes out again, its `queued` deliveries are held with their new `remaining`. So only time in which a delivery is not held is used up. A delivery that was released while `dispatching` is not held again before it returns to `queued`; until then its time runs. A change between `unavailable` and `probing` moves nothing.
-- The §8 rules at the deadline are unchanged: a `queued` delivery becomes `expired`, or `uncertain` with `outcome_unknown`; a `dispatching` one `uncertain`. The deadline is reached when now ≥ `expires_at_ms`. From then on `driver.lease` gives the delivery to nobody, also before the timer pass has settled it (§7.1). So an Operator may requeue an `uncertain` delivery after its deadline, but the next timer pass makes it `uncertain` again. The state machine has no new state.
-- What the kernel gives to others at an expiry is also unchanged: the state, the audit event of the deadline and `message.state` (§9). Telling the sending member and the user is the task of the host.
+- The §8 rules at the deadline are unchanged: a `queued` delivery becomes `expired`, or `uncertain` with `outcome_unknown`; a `dispatching` one `uncertain`. The deadline is reached when now ≥ `expires_at_ms`. From then on `driver.lease` gives the delivery to nobody, also before the timer pass has settled it (§7.1). So an Operator may requeue an `uncertain` delivery after its deadline, but the next timer pass makes it `uncertain` again.
+- What the kernel gives to others at an expiry is also unchanged: the state, the audit event of the deadline and `message.state` (§9). Telling the sending member and the user is the task of the driver.
 - `expires_at_ms` in delivery views is the current value, so for a held message the latest possible end.
 
 Example, 30 minutes to live, admitted at 10:00. The member is out from 10:10 (20 minutes left) to 13:00: the new end is 13:20. It is out again from 13:05 (15 minutes left) to 15:00: the new end is 15:15. Without a good turn it ends at 10:00 the next day.
@@ -1312,12 +1309,12 @@ Each change of one member writes at most the deliveries that wait for it, and a 
 
 - **`swarm.status`**, for operators and drivers: the member's row has `availability`: `{"state", "reason", "for_ms", "retry_after_ms"?, "held"}`. `for_ms` is the time since the member went out, `retry_after_ms` the rest of the wait (only with `unavailable`), and `held` the number of `queued` deliveries to the member. (`queued_in` also counts `dispatching` and `uncertain` ones.) Both are durations at `as_of.read_at_ms`.
 - **`message.send`**: when the recipient is not `available`, the result also has `recipient_availability`: `{"state", "retry_after_ms"?}`, read in the admission's transaction. It is not part of the stored result: a duplicate retry shows the current state. The reason is left out, because it can tell one member about the account of another. The Driver MUST NOT add it to what it tells the sending member.
-- **Audit events**, with member, session epoch and cause: `member.unavailable` (reason, `retry_after_ms`, held deliveries), `member.probing` (`time`, `operator`, `new_session`), `member.available` (`turn`, `driver_without_availability`, `switched`, `downgraded`, `terminated`, `removed`). A `duplicate` and a call without effect write none. The deadline changes of the deliveries are part of these events and get none of their own.
+- **Audit events**, with member, session epoch and cause: `member.unavailable` (reason, `retry_after_ms`, held deliveries), `member.probing` (`time`, `operator`, `new_session`), `member.available` (`turn`, `driver_without_availability`, `terminated`, `removed`). A `duplicate` and a call without effect write none. The deadline changes of the deliveries are part of these events and get none of their own.
 - A policy or lineage revision never changes.
 
 **After a (re)connect**, a Driver that declared the capability reads `swarm.status` and compares. It goes by the last turn of the member's current session that ended as completed or failed. Completed: it reports `available` when the member has a record. Failed: it reports `unavailable`, also when the member has a record, because the reason or the wait may be newer. For the failure the kernel already knows, the same `report_id` changes nothing. The kernel ends no record by itself because a connection closed.
 
-**A Driver that is gone.** An unreachable Driver cannot report anything, so this is never a value of `driver.availability`. It is a separate fact that only the kernel can set. Version 0.3 does not define it: a Swarm has one attached Driver, nothing is leased while it is away, and `swarm.status` shows whether one is attached. The member field `driver_gone_for_ms` is reserved and never sent.
+**A Driver that is gone.** An unreachable Driver cannot report anything, so this is never a value of `driver.availability`. Nothing is leased to its sessions while it is away, and `swarm.status` shows whether the owner of a session is attached (`owner_attached`, §14.11). The member field `driver_gone_for_ms` is reserved and never sent.
 
 ## 15. Harness-neutral core (version 0.4, draft)
 
@@ -1599,17 +1596,24 @@ A credential's effective grants at a request are the intersection of the member'
 
 The table of the methods and their callers is in §7. Which of them a `native` Swarm answers is in §14.2.
 
-### 15.11 Errors and limits
+### 15.11 Limits and damaged records
 
-The `data.reason` values of this section (`error.json`):
+The error reasons are in §14.13. The limits are constants, unless §8 names them as configurable:
 
-| Code | Reasons |
+| What | Limit |
 |---|---|
-| `forbidden` | `ceiling_exceeds`, `binding_kind_undeclared` |
-| `conflict` | `not_kernel_authority`, `not_extension_swarm`, `swarm_exists`, `binding_in_use`, `kind_change_gated`, `owner_changed` (`delivery.resolve requeue` of a stranded delivery or outside its domain, §15.9), `open_deliveries` (`paseo.swarm.mode.begin` and `.commit` with `to: kernel`, §14.9; `data` has `count` and `expires_at_ms`) |
-| `busy` | `credential_limit` (0.4 lets `busy` carry `data.reason` for this one case) |
+| Members, lineage and proposals | §14.4 |
+| Intents | 8 per member and 1,024 per Swarm; member additions and counted intents get `busy` while 512 exempt intents are open (§14.7); `depends_on` at most 2; `driver.intents` `max` at most 64 |
+| `plan` of a `policy.commit` | 512 entries |
+| Attachments | One attached connection per Swarm and Driver (§15.4); 16 attachment records per Swarm, stored, attached or not (§15.4); 8 binding kinds per attachment |
+| Credentials | 4 per session and 1,024 per Swarm; `ttl_ms` 60,000–604,800,000; 4 connections per credential; 8,192 revoked or expired records per Swarm (§15.3) |
+| Session connections | Together at most the authenticated connection cap minus 16 (§15.3) |
+| Availability | One record per member; `retry_after_ms` at most 604,800,000; held messages until their hard end (24 hours from admission, or the deadline set at admission if that is later); 20 + 1 per minute `unavailable` reports per member (§14.15) |
+| `message.ack` | 64 IDs |
+| Policy | `contact_members` 16; extension capability names as §15.6; `purpose` 64 bytes |
+| Approvals | 900 s (§12.4) |
 
-**A message without a Swarm stops every switch to `kernel`** (`corrupt_store`, §14.9). It is a row of `deliveries` that is not over and whose `swarm` is no Swarm of the ledger. The log names the kind of the row, `delivery`. The kernel that runs goes on, but no kernel starts with such a ledger. To repair it, stop the kernel and give the row the Swarm of its message, which has the same `delivery_id`:
+**A message without a Swarm.** A row of `deliveries` that is not over and whose `swarm` is no Swarm of the ledger: the kernel that runs goes on, but no kernel starts with such a ledger. The log names the kind of the row, `delivery`. To repair it, stop the kernel and give the row the Swarm of its message, which has the same `delivery_id`:
 
 ```sql
 UPDATE deliveries SET swarm =
@@ -1617,13 +1621,7 @@ UPDATE deliveries SET swarm =
 WHERE swarm NOT IN (SELECT swarm_id FROM swarms);
 ```
 
-After it the message is one from before the hand-back, as in the next paragraph. When the statement fails, the message is lost too: take both rows from a copy of the ledger.
-
-**Messages that stop a switch to `kernel`** (`open_deliveries`, §14.9). They are `queued` or `dispatching` rows of `deliveries` in a `native` Swarm, from before a hand-back that passed over them. They end by themselves at their deadline, `data.expires_at_ms` at the latest. An operator who does not want to wait ends a `queued` one with `delivery.resolve` and `cancel` (§7.1). Only for one that `cancel` refuses, because it is `dispatching`: with the kernel stopped, set `expires_at` of these rows to a time that has passed, and `hard_end` to the same value where it is not NULL. The next timer pass ends them by the normal rule (§8): `queued` becomes `expired`, or `uncertain` where `outcome_unknown` is set. None is sent.
-
-Renamed in 0.4 (the complete list): the error reason `not_kernel_primary` → `not_kernel_authority`; the spawn reason `provider` → `pool` (§14.5, in `spawn_refused` `reasons` and in proposals); the `swarm.status` per-provider rows → per-pool rows (`provider` → `pool`); in the extension's shadow data, `provider_counts` → `pool_counts`, with the same values keyed by pool. Two settlement reasons are new: `owner_changed` (§15.9 "Deduplication domain", with the stranded mark) and `abandoned` (an intent ended by `intent.resolve abandon`, §15.8). No other delivery, intent or settlement reason changes.
-
-New limits (constants unless named in §8 as configurable): credentials 4 per session and 1,024 per Swarm; credential `ttl_ms` 60,000–604,800,000; 4 connections per credential; 16 attachment records per Swarm (stored, attached or not; §15.4); 8 binding kinds per attachment; `contact_members` 16; extension capability names as §15.6; `message.ack` 64 IDs; `purpose` 64 bytes; 8,192 revoked or expired credential records per Swarm (§15.3); session connections together at most the authenticated connection cap minus 16 (§15.3).
+When the statement fails, the message is lost too: take both rows from a copy of the ledger.
 
 **A damaged Swarm.** Damage of one Swarm's records stops that Swarm and no other. When the kernel reads a stored row that is unreadable or contradicts itself, it marks the Swarm the row belongs to and logs one line with the Swarm's ID and the kind of row, never its content. Only such a row sets the mark: not a missing row, not a failed or refused write, and nothing a request says.
 - **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again, unless the check at the start (below) finds the damage, until the damaged row is met again. Repair the ledger while the kernel is stopped.

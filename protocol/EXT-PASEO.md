@@ -564,6 +564,39 @@ What stands here holds beside the rule of the core with the same number.
 - **`member.reset`** gets `conflict` / `launch_unknown` for every member after a switch to `kernel`, which deletes the launches of earlier periods (§14.9).
 - **Placement.** The authority record holds `placement` (`{project_ref, workspace_ref}`, opaque references as in §13.3 `scope`) and `placement_revision`, first set by the switch commit (§14.9). Beside it the ledger keeps **who set it**: an operator, a switch, or a driver with the `workspace` intent that it reported. An intent gets that together with the placement. It is not on the wire; `principal rotate --leaked` needs it (§12.2). **`paseo.placement.change`** (operator; gated). Params: `swarm_id`, `expected_placement_revision`, `placement`, `rebind` (0–512 `{member_id, expected_session, replay_key}`), `operation_id`. Commits the new placement and revision and one `rebind` intent per entry; each completes through `session.bind` with a new epoch. Work leased to the old epochs follows §7.1; nothing is resent into the new placement by the kernel. Result: `{placement_revision, intents}`.
 
+**§14.11 Checks, status, provenance and who sees which messages**
+
+- With the echo `as_of` also has `mode_revision`. The result of `paseo.swarm.mode.manifest` carries `as_of` too.
+- `capability.check`: the plugin uses it for model-guide reads and proposals, with the `purpose` `model_guide.read` and `model_guide.propose`. The human's guide review stays host-local.
+- The rules on who sees which messages hold on a managed `native` Swarm as well. The operator's reads are the plugin's Feed. A driver's read with `viewer` is refused there like a driver write.
+
+**§14.12 Authority separation and fail-closed rules**
+
+- **No shadow input.** No authoritative decision reads shadow windows, observations, comparisons, the simulated lineage or Observer facts, and no shadow evaluator code path decides for a `kernel` Swarm. An observer calling any method of this section except `swarm.list` gets `forbidden`. No contrary Observer fact can enter for a `kernel` Swarm: `shadow.window.open`, `shadow.submit` and `shadow.gap` on a `kernel` Swarm get `conflict` / `not_native`, also for a window still recorded as open. `shadow.window.close` adds no facts and stays allowed. Outside the shadow module, the only reads of shadow state are the window lookups that gate the switch itself (`swarm.mode.set`, `operator approve` and the switch's open-window check), never a decision for a `kernel` Swarm; a server test guards this list.
+- `capability.check`, `driver.lease` and the other decisions never read what the plugin reports for a comparison (`cap`, `running`, `position`, `reserved`). Each `incomplete` cause of a comparison (§13.5) has its refusal in the kernel: `facts_missing` the missing session, `lineage_unknown` the missing member, `proposal_missing` the missing proposal, `baseline_missing` the missing policy, `evaluator_unavailable` the answer `internal`. `snapshot_drift` and `policy_stale` cannot happen, and neither can `scope_*`: the placement comes from the authority record (§14.8).
+- `handed_off` means that Paseo accepted the prompt. The native bypass of Paseo is `send_agent_prompt` with its lifecycle tools; detecting it is a concern of the plugin (ATK-035).
+
+**§14.13 Error reasons**
+
+| Code | Reasons that only the extension gives |
+|---|---|
+| `conflict` | `not_native`, `not_extension_swarm`, `transition_closed`, `already_in_mode`, `import_mismatch`, `parentless_member`, `settlement_incomplete`, `drain_pending`, `already_consumed`, `open_deliveries` (`paseo.swarm.mode.begin` and `.commit` with `to: kernel`, §14.9; `data` has `count` and `expires_at_ms`) |
+| `invalid_params` | `binding_unknown` |
+
+An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
+
+**§14.15 Member availability**
+
+- `driver.availability` stays allowed during `draining_out` (§14.9).
+- A `rebind` gives the member a new session like a reset: `probing`, with no probe open.
+- When the Swarm becomes `native` (§14.9, §12.5), the record is deleted and the deliveries are settled there. The audit event `member.available` then has the cause `switched` or `downgraded`.
+
+**§15.11 Limits and damaged records**
+
+- **Limits.** `bindings` and `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 5 (a closed set); settlement items at most 256 per call and 16,384 per transition; hand-back `intents` at most 2,815, `lineage` at most 1,791 and `deliveries` at most 4,096; one open transition per Swarm; `drain_timeout_ms` 1,000–3,600,000; `last_native_seq` at most 2^40, far above any real ledger (a host beyond it cannot switch).
+- **A message without a Swarm** also stops every switch to `kernel` (`corrupt_store`, §14.9). After the repair that §15.11 describes, the message is one from before the hand-back, as in the next point.
+- **Messages that stop a switch to `kernel`** (`open_deliveries`, §14.9). They are `queued` or `dispatching` rows of `deliveries` in a `native` Swarm, from before a hand-back that passed over them. They end by themselves at their deadline, `data.expires_at_ms` at the latest. An operator who does not want to wait ends a `queued` one with `delivery.resolve` and `cancel` (§7.1). Only for one that `cancel` refuses, because it is `dispatching`: with the kernel stopped, set `expires_at` of these rows to a time that has passed, and `hard_end` to the same value where it is not NULL. The next timer pass ends them by the normal rule (§8): `queued` becomes `expired`, or `uncertain` where `outcome_unknown` is set. None is sent.
+
 **§12.6 Offline adoption**
 
 - **An open switch.** Step 3 also shows the open transition that will be aborted, and step 4 also compares it, or its absence, with what was shown. Step 4 closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches.
