@@ -44,8 +44,8 @@ use swarm_kernel_core::operator::{
     PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{
-    Actor, Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore,
-    DeliveryRecord, ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults,
+    Actor, Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, BoundSession,
+    ControlStore, DeliveryRecord, ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults,
     ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, Revocation,
     SessionKey, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
@@ -1734,10 +1734,15 @@ impl ControlStore for MemoryStore {
         Ok(self.counted(rows))
     }
 
-    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError> {
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<BoundSession>, StoreError> {
         let rows = open_sessions_in(self.read()?, &SessionOwner::Driver(*driver));
         let rows = self.counted(rows).into_iter();
-        Ok(rows.map(|s| (s.session_id, s.binding)).collect())
+        let bound = |s: SessionRecord| BoundSession {
+            session: s.session_id,
+            swarm: Some(s.swarm),
+            binding: s.binding,
+        };
+        Ok(rows.map(bound).collect())
     }
 
     fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError> {

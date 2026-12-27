@@ -1021,11 +1021,12 @@ pub trait ControlStore {
     fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
         self.open_sessions_owned_by(&crate::binding::SessionOwner::Driver(*driver))
     }
-    /// The ID and the binding of every current session that `driver` owns, in every Swarm, by
-    /// index. Only an `archive` that is about to be leased asks (SPEC §14.7): it must not end
-    /// what one of them uses. A row whose ID or binding cannot be read says nothing and is
-    /// left out, unrecorded: it may be another Swarm's, and the start marks that one.
-    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError>;
+    /// Every current session that `driver` owns, in every Swarm, with what it is bound to.
+    /// Only an `archive` that is about to be leased asks (SPEC §14.7): it must not end what
+    /// one of them uses. A row whose ID or binding cannot be read says nothing and is left
+    /// out, unrecorded: it may be another Swarm's, and the start marks that one. For the same
+    /// reason no other column of the row can make the answer fail.
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<BoundSession>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// The current sessions of `swarm`, by member (SPEC §15.4). A change of authority ends
@@ -1035,6 +1036,16 @@ pub trait ControlStore {
     /// How many [`Self::open_sessions`] returns, without reading them one by one. A row that
     /// cannot be read may be counted.
     fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError>;
+}
+
+/// What [`ControlStore::bindings_of`] says of a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundSession {
+    pub session: SessionId,
+    /// `None` when the row does not say it readably.
+    pub swarm: Option<SwarmId>,
+    /// The stored binding, as JSON.
+    pub binding: Vec<u8>,
 }
 
 /// An accepted `driver.attach` (SPEC §14.2): a compare-and-set on the authority

@@ -87,12 +87,12 @@ use swarm_kernel_core::leaked::StoredForms;
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Actor, Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, Damage, DamagedSession,
-    DeliveryRecord, ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, Lookups,
-    MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
-    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
-    SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage, SwarmRecord, TransitionWrite,
-    WallMs, Whose,
+    Actor, Admission, AdmitOutcome, AdmittedOnce, AuditEvent, BoundSession, ControlStore, Damage,
+    DamagedSession, DeliveryRecord, ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED,
+    LedgerStore, Lookups, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord,
+    OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport,
+    Revocation, SessionEnded, SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage,
+    SwarmRecord, TransitionWrite, WallMs, Whose,
 };
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
@@ -2742,26 +2742,34 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
-    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError> {
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<BoundSession>, StoreError> {
         let rows = self.read(Of::All("session"), |c| {
             let mut stmt = c
                 .prepare(
                     // An index that lost a session would let the `archive` of its agent go.
-                    "SELECT session_id, binding FROM sessions NOT INDEXED
+                    "SELECT session_id, binding, swarm_id FROM sessions NOT INDEXED
                      WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
                 )
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map([driver.to_string()], |r| {
-                    Ok((r.get::<_, String>(0).ok(), r.get::<_, Vec<u8>>(1).ok()))
+                    Ok((
+                        r.get::<_, String>(0).ok(),
+                        r.get::<_, Vec<u8>>(1).ok(),
+                        r.get::<_, String>(2).ok(),
+                    ))
                 })
                 .map_err(|e| sql_err(&e))?;
             let mut read = Vec::new();
             for row in rows {
-                if let (Some(id), Some(binding)) = row.map_err(|e| sql_err(&e))?
-                    && let Ok(id) = id.parse()
+                if let (Some(id), Some(binding), swarm) = row.map_err(|e| sql_err(&e))?
+                    && let Ok(session) = id.parse()
                 {
-                    read.push((id, binding));
+                    read.push(BoundSession {
+                        session,
+                        swarm: swarm.and_then(|s| s.parse().ok()),
+                        binding,
+                    });
                 }
             }
             Ok(read)

@@ -30,7 +30,7 @@ use swarm_kernel_core::lineage::{
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{
-    OpenRows, PolicyRecord, SessionRecord, SessionsOf, UsedId, WallMs, policy_digest,
+    BoundSession, OpenRows, PolicyRecord, SessionRecord, SessionsOf, UsedId, WallMs, policy_digest,
 };
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
@@ -1890,7 +1890,7 @@ impl<S: Store> Service<S> {
         let mut ready = self.readiness(&record, &intents, now)?;
         let mut known = KnownSeen::new();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let mut in_use: Option<Vec<(SessionId, DriverBinding)>> = None;
+        let mut in_use: Option<Vec<(BoundSession, DriverBinding)>> = None;
         let mut used = RESPONSE_OVERHEAD;
         let mut ids = Vec::new();
         for i in &intents {
@@ -1909,16 +1909,15 @@ impl<S: Store> Service<S> {
                 };
                 let binding = self.archived(&swarm, i)?;
                 let named = i.expected_session.map(|s| s.session_id);
-                let other = |(id, b): &&(SessionId, DriverBinding)| {
-                    Some(*id) != named && Some(b) == binding.as_ref()
+                let other = |(s, b): &&(BoundSession, DriverBinding)| {
+                    Some(s.session) != named && Some(b) == binding.as_ref()
                 };
                 if let Some((user, _)) = sessions.iter().find(other) {
                     // The audit of a Swarm names nothing of another one.
-                    let here = self.store.session(user)?.is_some_and(|s| s.swarm == swarm);
-                    let by = if here {
-                        format!("session {user}")
-                    } else {
-                        "in another swarm".to_owned()
+                    let by = match user.swarm {
+                        Some(s) if s == swarm => format!("session {}", user.session),
+                        Some(_) => "in another swarm".to_owned(),
+                        None => "another session".to_owned(),
                     };
                     write.found.push(audit(
                         "intent.superseded",
@@ -2074,11 +2073,17 @@ impl<S: Store> Service<S> {
     }
 
     /// The current sessions of `driver` in every Swarm, with what each is bound to.
-    fn in_use_by(&self, driver: &DriverId) -> Result<Vec<(SessionId, DriverBinding)>, KernelError> {
+    fn in_use_by(
+        &self,
+        driver: &DriverId,
+    ) -> Result<Vec<(BoundSession, DriverBinding)>, KernelError> {
         let rows = self.store.bindings_of(driver)?.into_iter();
         // One that cannot be read says nothing, as in the store.
         Ok(rows
-            .filter_map(|(id, b)| Some((id, serde_json::from_slice(&b).ok()?)))
+            .filter_map(|s| {
+                let binding = serde_json::from_slice(&s.binding).ok()?;
+                Some((s, binding))
+            })
             .collect())
     }
 
