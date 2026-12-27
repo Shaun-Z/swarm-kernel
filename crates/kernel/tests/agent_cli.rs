@@ -944,7 +944,14 @@ mod tests {
             .unwrap();
         let args = ["send", "--file", fifo.to_str().unwrap()];
         let in_file = alice.command(&args).spawn().unwrap();
-        for child in [on_stdin, in_file] {
+        for mut child in [on_stdin, in_file] {
+            // A command without this limit would wait for ever, and the test with it.
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(45) {
+                    child.kill().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let ran = Ran::of(child.wait_with_output().unwrap());
             assert_eq!((ran.code, ran.status()), (2, texts::INPUT_LATE));
             let took = start.elapsed();

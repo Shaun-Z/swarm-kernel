@@ -297,24 +297,30 @@ mod tests {
 
     #[test]
     fn the_credential_has_one_source_or_two_that_agree() {
+        // A path without a drive is not absolute on Windows.
+        let (a, b) = if cfg!(windows) {
+            (r"C:\a", r"C:\b")
+        } else {
+            ("/a", "/b")
+        };
         let file = |option: Option<&str>, variable: Option<&str>| {
             credential_file(option.map(str::to_owned), variable.map(Into::into))
         };
         for (option, variable) in [
-            (Some("/a"), None),
-            (None, Some("/a")),
-            (Some("/a"), Some("/a")),
-            (Some("/a"), Some("")),
+            (Some(a), None),
+            (None, Some(a)),
+            (Some(a), Some(a)),
+            (Some(a), Some("")),
         ] {
-            assert_eq!(file(option, variable), Ok("/a".into()));
+            assert_eq!(file(option, variable), Ok(a.into()));
         }
         for (option, variable) in [
             (None, None),
             (None, Some("")),
-            (Some("/a"), Some("/b")),
+            (Some(a), Some(b)),
             (Some("a"), None),
             (Some(""), None),
-            (Some(""), Some("/a")),
+            (Some(""), Some(a)),
             (None, Some("a")),
         ] {
             assert!(file(option, variable).is_err(), "{option:?} {variable:?}");

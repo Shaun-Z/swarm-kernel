@@ -612,9 +612,11 @@ mod tests {
     #[test]
     fn an_mcp_server_needs_an_absolute_path_and_a_size_in_range() {
         let start = |more: &[&str]| p(&[&["mcp"], more].concat()).map(|i| i.command);
-        let file = ["--credential-file", "/run/c"];
+        // "/run/c" has no drive and is therefore not absolute on Windows.
+        let path = if cfg!(windows) { r"C:\run\c" } else { "/run/c" };
+        let file = ["--credential-file", path];
         let mcp = |result_bytes| Command::Mcp {
-            credential_file: "/run/c".into(),
+            credential_file: path.into(),
             result_bytes,
         };
         assert_eq!(start(&file), Ok(mcp(16_384)));
