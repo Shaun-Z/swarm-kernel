@@ -15,7 +15,6 @@ use swarm_kernel_core::ids::{Epoch, MemberId, SwarmId};
 use swarm_kernel_core::lineage::LineageMember;
 use swarm_kernel_core::traits::{StoreError, UsedId};
 
-use crate::SqliteStore;
 use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
 
 /// What is stored with `member`. `None`: it has no row.
@@ -80,7 +79,8 @@ pub(crate) fn read(r: &Row<'_>, at: usize) -> Used {
     }
 }
 
-/// Records `member` as used, when it is not yet, with who asked for it. When nobody can say who
+/// Records `member` as used, when it is not yet, with who asked for it. It comes before the row
+/// that makes the member, for that row has the ID as well. When nobody can say who
 /// asked, a row above the member is damaged, and the member is not taken in: its own row would
 /// say nothing that a repair could still find out.
 pub(crate) fn record_in(
@@ -101,6 +101,21 @@ pub(crate) fn record_in(
     if known {
         return Ok(());
     }
+    // A lost record is not written again: the new one would say that nothing is lost. Only the
+    // other places are asked here, on purpose: whoever gives an ID has asked [`among`] in the
+    // same request, and a second read of all records would find nothing else.
+    if elsewhere(tx, swarm, member)? != UsedId::No {
+        return Err(StoreError::corrupt());
+    }
+    insert(tx, swarm, member, asked_by)
+}
+
+fn insert(
+    tx: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+    asked_by: &AskedBy,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO used_members (swarm_id, member_id, asked_by, last_epoch)
          VALUES (?1, ?2, ?3, 0)",
@@ -153,15 +168,22 @@ pub(crate) fn record_member_in(
     record_in(tx, &m.swarm, &m.member_id, &asked_by)
 }
 
-/// Whether the committed policy of `swarm` names `member`.
-fn in_policy(tx: &Connection, swarm: &SwarmId, member: &MemberId) -> Result<bool, StoreError> {
-    tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM policies AS p,
-                 json_each(CAST(p.policy AS TEXT), '$.members') AS m
-             WHERE p.swarm_id = ?1 AND json_extract(m.value, '$.member_id') = ?2)",
+/// Whether the committed policy of `swarm` names `member`. `None`: nobody can say.
+fn in_policy(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<bool>, StoreError> {
+    c.query_row(
+        "SELECT CASE WHEN json_valid(CAST(p.policy AS TEXT)) THEN
+             EXISTS (SELECT 1 FROM json_tree(CAST(p.policy AS TEXT), '$.members') AS m
+                 WHERE m.key = 'member_id' AND m.atom = ?2) END
+         FROM policies AS p WHERE p.swarm_id = ?1",
         params![swarm.to_string(), member.as_str()],
         |r| r.get(0),
     )
+    .optional()
+    .map(|named| named.unwrap_or(Some(false)))
     .map_err(|e| sql_err(&e))
 }
 
@@ -199,8 +221,7 @@ pub(crate) fn record_policy_in(
             new.push(id);
         }
     }
-    // A record that only the key does not find would be written a second time.
-    if !new.is_empty() && free_among(tx, swarm, &new)?.contains(&UsedId::Yes) {
+    if among(tx, swarm, &new)?.iter().any(|u| *u != UsedId::No) {
         return Err(StoreError::corrupt());
     }
     for (member, asked_by) in asked::of_policy(&members, |id| used.get(id).cloned()) {
@@ -211,10 +232,8 @@ pub(crate) fn record_policy_in(
                 params![swarm.to_string(), member.as_str(), to_store(&asked_by)?],
             )
             .map_err(|e| sql_err(&e))?;
-        } else if in_policy(tx, swarm, &member)? {
-            return Err(StoreError::corrupt());
         } else {
-            record_in(tx, swarm, &member, &asked_by)?;
+            insert(tx, swarm, &member, &asked_by)?;
         }
     }
     Ok(())
@@ -311,56 +330,64 @@ fn registered(c: &Connection, id: Option<&str>) -> Result<bool, StoreError> {
     .map_err(|e| sql_err(&e))
 }
 
-impl SqliteStore {
-    /// Whether each of `members` is a used ID of `swarm`. The caller knows the policy. Where no
-    /// record has the ID, one row of the member is enough, whether it reads or not: its record
-    /// is lost.
-    pub(crate) fn used(
-        &self,
-        swarm: &SwarmId,
-        members: &[&MemberId],
-    ) -> Result<Vec<UsedId>, StoreError> {
-        let has = |sql: &str, member: &MemberId| {
-            let of = params![swarm.to_string(), member.as_str()];
-            let has = self.conn.query_row(sql, of, |r| r.get::<_, bool>(0));
-            has.map_err(|e| sql_err(&e))
-        };
-        let mut found = vec![UsedId::Yes; members.len()];
-        let mut unknown = Vec::new();
-        let record =
-            "SELECT EXISTS (SELECT 1 FROM used_members WHERE swarm_id = ?1 AND member_id = ?2)";
-        for (member, slot) in members.iter().zip(&mut found) {
-            if !has(record, member)? {
-                unknown.push((*member, slot));
-            }
-        }
-        if unknown.is_empty() {
-            return Ok(found);
-        }
-        let names: Vec<&MemberId> = unknown.iter().map(|(member, _)| *member).collect();
-        for ((member, slot), used) in unknown
-            .into_iter()
-            .zip(free_among(&self.conn, swarm, &names)?)
-        {
-            *slot = match used {
-                // The read of the table finds a record that its key does not find.
-                UsedId::Yes => UsedId::Unreadable,
-                UsedId::No => {
-                    let mut lost = false;
-                    for rows in [
-                        "SELECT EXISTS (SELECT 1 FROM lineage WHERE swarm_id = ?1 AND member_id = ?2)",
-                        "SELECT EXISTS (SELECT 1 FROM sessions WHERE swarm_id = ?1 AND member = ?2)",
-                        "SELECT EXISTS (SELECT 1 FROM past_sessions WHERE swarm_id = ?1 AND member = ?2)",
-                    ] {
-                        lost = lost || has(rows, member)?;
-                    }
-                    if lost { UsedId::Yes } else { UsedId::No }
-                }
-                other => other,
-            };
-        }
-        Ok(found)
+/// What the other places say of `member`, which has no record of its own: the policy, the
+/// lineage, the current and the past sessions.
+fn elsewhere(c: &Connection, swarm: &SwarmId, member: &MemberId) -> Result<UsedId, StoreError> {
+    let policy = in_policy(c, swarm, member)?;
+    if policy == Some(true) {
+        return Ok(UsedId::Lost);
     }
+    for rows in [
+        "SELECT EXISTS (SELECT 1 FROM lineage WHERE swarm_id = ?1 AND member_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE swarm_id = ?1 AND member = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM past_sessions WHERE swarm_id = ?1 AND member = ?2)",
+    ] {
+        let of = params![swarm.to_string(), member.as_str()];
+        if c.query_row(rows, of, |r| r.get(0))
+            .map_err(|e| sql_err(&e))?
+        {
+            return Ok(UsedId::Lost);
+        }
+    }
+    Ok(policy.map_or(UsedId::Unreadable, |_| UsedId::No))
+}
+
+/// Whether each of `members` is a used ID of `swarm`. Everybody asks here, for one source alone
+/// can have lost the ID: its record, the policy, the lineage, or a session, current or over.
+/// One row is enough, whether it reads or not.
+pub(crate) fn among(
+    c: &Connection,
+    swarm: &SwarmId,
+    members: &[&MemberId],
+) -> Result<Vec<UsedId>, StoreError> {
+    let has = |sql: &str, member: &MemberId| {
+        let of = params![swarm.to_string(), member.as_str()];
+        c.query_row(sql, of, |r| r.get::<_, bool>(0))
+            .map_err(|e| sql_err(&e))
+    };
+    let mut found = vec![UsedId::Yes; members.len()];
+    let mut unknown = Vec::new();
+    let record =
+        "SELECT EXISTS (SELECT 1 FROM used_members WHERE swarm_id = ?1 AND member_id = ?2)";
+    for (member, slot) in members.iter().zip(&mut found) {
+        if !has(record, member)? {
+            unknown.push((*member, slot));
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(found);
+    }
+    let names: Vec<&MemberId> = unknown.iter().map(|(member, _)| *member).collect();
+    let read = free_among(c, swarm, &names)?;
+    for ((member, slot), used) in unknown.into_iter().zip(read) {
+        *slot = match used {
+            // The read of the table finds a record that its key does not find.
+            UsedId::Yes => UsedId::Unreadable,
+            UsedId::No => elsewhere(c, swarm, member)?,
+            other => other,
+        };
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

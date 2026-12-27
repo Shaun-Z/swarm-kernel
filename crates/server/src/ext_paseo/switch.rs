@@ -359,6 +359,7 @@ impl<S: Store> Service<S> {
         if generated != import {
             return Err(refused(Reason::ImportMismatch));
         }
+        self.have_records(&swarm, &policy)?;
         if !k.parentless_generated.is_empty() {
             return Err(refused(Reason::ParentlessMember));
         }
@@ -1039,6 +1040,13 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// Refuses a switch while a member of the committed `policy` has no record as a used ID: the
+    /// import would write a new one, which says nothing of who asked for the member.
+    fn have_records(&self, swarm: &SwarmId, policy: &PolicyWire) -> Result<(), KernelError> {
+        let ids: Vec<&MemberId> = policy.members.iter().map(|m| &m.member_id.0).collect();
+        self.used_among(swarm, &ids).map(drop)
+    }
+
     /// The members that a commit toward `kernel` imports from `policy`, by ID: each as its
     /// next generation, not bound yet, and its latest one until now, terminated or not (one
     /// indexed read per import, P3-10b3).
@@ -1049,6 +1057,7 @@ impl<S: Store> Service<S> {
         now: WallMs,
     ) -> Result<Vec<(LineageMember, Option<LineageMember>)>, KernelError> {
         let depths = import_depths(policy).ok_or_else(|| self.damaged(swarm, "policy"))?;
+        self.have_records(swarm, policy)?;
         let mut imports = Vec::new();
         for m in &policy.members {
             let Some(parent) = &m.parent_member_id else {

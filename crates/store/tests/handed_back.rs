@@ -3502,4 +3502,194 @@ mod tests {
         assert_ne!(w.latest("lead"), old);
         nothing(&mut w, &old, &["conflict stale_session", "conflict"]);
     }
+
+    // --------------------------------------------- a used ID whose own record is lost
+
+    /// The request is refused, the Swarm is marked, and nothing writes the record again: the
+    /// next start finds the loss too.
+    fn finds_the_loss(mut w: World, method: &str, name: &str, p: &Value) {
+        let case = format!("{method} {name}");
+        let lost = format!("SELECT member_id FROM used_members WHERE member_id = '{name}'");
+        assert_eq!(w.rows(&lost), [""; 0], "{case}");
+        let who = if method == "member.spawn" {
+            "a"
+        } else {
+            "operator"
+        };
+        let corrupt = Err(refused("corrupt_store", ""));
+        assert_eq!(w.call(who, method, p), corrupt, "{case}");
+        for restarted in [false, true] {
+            if restarted {
+                w = w.restarted();
+            }
+            let status = w.call("operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            assert_eq!(status, corrupt, "{case} {restarted}");
+            assert_eq!(w.rows(&lost), [""; 0], "{case} {restarted}");
+        }
+    }
+
+    impl World {
+        fn lose(&self, name: &str) {
+            let sql = format!("DELETE FROM used_members WHERE member_id = '{name}'");
+            assert_eq!(self.db().execute(&sql, []).unwrap(), 1, "{name}");
+        }
+
+        /// What `lead` asks for `name`.
+        fn ask(&mut self, name: &str) -> Value {
+            let op = self.op();
+            json!({"swarm_id": SWARM, "operation_id": op, "parent": self.latest("lead"),
+                "member_id": name, "grants": [], "request_digest": digest("aa"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"), "replay_key": op,
+                "binding_kind": "paseo", "pool": "p"})
+        }
+
+        fn remove(&mut self, name: &str) {
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": name,
+                "operation_id": self.op()});
+            self.done("operator", "member.terminate", &p);
+        }
+    }
+
+    /// `carol` is only in the policy: she never had a session. `x` is only in the lineage and
+    /// the sessions.
+    #[test]
+    fn a_spawn_finds_a_lost_record() {
+        for name in ["carol", "x"] {
+            let mut w = World::new();
+            let carol = json!({"member_id": "carol", "role_id": "worker", "pool": "p"});
+            w.commit(&[carol], "", Some(json!([]))).unwrap();
+            w.remove("x");
+            let p = w.ask(name);
+            assert_eq!(
+                w.call("a", "member.spawn", &p),
+                Err(refused("conflict", "member_exists"))
+            );
+            w.lose(name);
+            let p = w.ask(name);
+            finds_the_loss(w, "member.spawn", name, &p);
+        }
+    }
+
+    #[test]
+    fn an_approval_finds_a_lost_record() {
+        for lost in [false, true] {
+            let mut w = World::new();
+            w.remove("x");
+            let (mut policy, revision) = w.policy();
+            policy["spawn_policy"]["auto_approve"] = json!(false);
+            policy["spawn_policy"]["out_of_policy"] = json!("propose");
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op(), "plan": []});
+            w.gated("policy.commit", &p).unwrap();
+            let p = w.ask("z");
+            let r = w.done("a", "member.spawn", &p);
+            assert_eq!(r["outcome"], "pending", "{r}");
+            let p = json!({"swarm_id": SWARM, "proposal_id": r["proposal"]["proposal_id"],
+                "proposal_digest": r["proposal"]["proposal_digest"], "operation_id": w.op()});
+            w.approve("member.approve", &p);
+            if !lost {
+                w.done("operator", "member.approve", &p);
+                continue;
+            }
+            // Somebody had the name, and only the lineage still says so.
+            w.change(
+                "UPDATE lineage SET member_id = 'z' WHERE member_id = 'x'",
+                0,
+            );
+            finds_the_loss(w, "member.approve", "z", &p);
+        }
+    }
+
+    /// For a name that comes back, for one that the policy adopts, and for one that stays.
+    #[test]
+    fn a_policy_finds_a_lost_record() {
+        for (name, live) in [("x", false), ("x", true), ("bob", true)] {
+            let mut w = World::new();
+            if !live {
+                w.remove("x");
+            }
+            let (mut policy, revision) = w.policy();
+            let x = json!({"member_id": "x", "role_id": "worker", "pool": "p"});
+            policy["members"].as_array_mut().unwrap().push(x);
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op(), "plan": []});
+            w.approve("policy.commit", &p);
+            w.lose(name);
+            finds_the_loss(w, "policy.commit", name, &p);
+        }
+    }
+
+    /// The policy of the native time named `new` below `lead`; nothing else has that ID.
+    #[test]
+    fn a_switch_to_the_kernel_finds_a_lost_record() {
+        let new = json!({"member_id": "new", "role_id": "worker", "pool": "p",
+            "parent_member_id": "lead"});
+        for name in ["new", "bob"] {
+            for begun in [false, true] {
+                let mut w = World::new();
+                w.hand_back(Back::Online);
+                w.commit(std::slice::from_ref(&new), "", None).unwrap();
+                let (method, p) = if begun {
+                    let p = w.before_take_over(&["new"], &[LEAD_BACK]);
+                    ("paseo.swarm.mode.commit", p)
+                } else {
+                    ("paseo.swarm.mode.begin", w.take_over_request(&["new"]))
+                };
+                w.lose(name);
+                finds_the_loss(w, method, name, &p);
+            }
+        }
+    }
+
+    /// What SPEC §15.11 says that nothing reports: the record was the only place that still
+    /// had the ID.
+    #[test]
+    fn an_id_that_only_its_lost_record_had_is_new() {
+        for generated in [false, true] {
+            for restarted in [false, true] {
+                let mut w = World::new();
+                if generated {
+                    w.spawn("a", "carol");
+                    w.remove("carol");
+                    for _ in 0..3 {
+                        w.h.clock.advance(31 * 24 * 60 * 60_000);
+                        w.h.tick().unwrap();
+                    }
+                } else {
+                    let carol = json!({"member_id": "carol", "role_id": "worker", "pool": "p"});
+                    w.commit(&[carol], "", Some(json!([]))).unwrap();
+                    w.commit(&[], "carol", Some(json!([]))).unwrap();
+                }
+                let p = w.ask("carol");
+                let taken = Err(refused("conflict", "member_exists"));
+                assert_eq!(w.call("a", "member.spawn", &p), taken);
+                w.lose("carol");
+                if restarted {
+                    w = w.restarted();
+                    w.attach("a");
+                }
+                w.spawn("a", "carol");
+                w = w.restarted();
+                w.done("operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            }
+        }
+    }
+
+    /// A former member whose lineage was pruned is still known by its record, so a switch
+    /// imports it.
+    #[test]
+    fn a_switch_imports_a_former_member_without_lineage() {
+        let mut w = World::new();
+        w.remove("x");
+        for _ in 0..3 {
+            w.h.clock.advance(31 * 24 * 60 * 60_000);
+            w.h.tick().unwrap();
+        }
+        let left = "SELECT member_id FROM lineage";
+        assert_eq!(w.rows(left), [""; 0]);
+        w.hand_back(Back::Online);
+        w.commit(&[generated_x()], "", None).unwrap();
+        w.take_over(&["x"], &[LEAD_BACK]).unwrap();
+        assert_eq!(w.rows(left), ["x"]);
+    }
 }

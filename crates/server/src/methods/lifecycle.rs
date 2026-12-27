@@ -1559,20 +1559,29 @@ impl<S: Store> Service<S> {
     }
 
     /// Whether an agent may not give `member` to somebody new: a used ID names the same
-    /// member for good (SPEC §14.3). When a damaged record may be the one of this ID, nobody
-    /// can say, and the request is refused.
+    /// member for good (SPEC §14.3).
     fn is_used(&self, swarm: &SwarmId, member: &MemberId) -> Result<bool, KernelError> {
+        Ok(self.used_among(swarm, &[member])?.contains(&true))
+    }
+
+    /// Which of `members` are used IDs of `swarm` (SPEC §14.3). An ID whose record is lost, or
+    /// may be the one of a damaged record, is damage of the Swarm: the request is refused, and
+    /// nothing writes the record again.
+    pub(crate) fn used_among(
+        &self,
+        swarm: &SwarmId,
+        members: &[&MemberId],
+    ) -> Result<Vec<bool>, KernelError> {
         const KIND: &str = "used member ID";
-        // The policy names it, so its record is lost if it has none.
-        if (self.committed_policy(swarm)?).is_some_and(|p| p.member(member).is_some()) {
-            return Ok(true);
-        }
-        match self.store.used_id(swarm, member)? {
-            UsedId::Yes => Ok(true),
-            UsedId::No => Ok(false),
-            UsedId::Unreadable => Err(self.damaged(swarm, KIND)),
-            UsedId::WithoutSwarm => Err(self.damaged_unnamed(KIND)),
-        }
+        let used = self.store.used_ids(swarm, members)?;
+        (used.into_iter())
+            .map(|used| match used {
+                UsedId::Yes => Ok(true),
+                UsedId::No => Ok(false),
+                UsedId::Lost | UsedId::Unreadable => Err(self.damaged(swarm, KIND)),
+                UsedId::WithoutSwarm => Err(self.damaged_unnamed(KIND)),
+            })
+            .collect()
     }
 
     /// Refuses a policy that gives a used member ID again, to a member that comes back or to a
@@ -1588,9 +1597,14 @@ impl<S: Store> Service<S> {
         let Some(members) = self.members(swarm)? else {
             return Ok(());
         };
-        let new = next.members().map(|m| &m.id);
-        let new: Vec<&MemberId> = new.filter(|m| members.policy.member(m).is_none()).collect();
-        if (self.store.used_ids(swarm, &new)?.iter()).all(|used| *used == UsedId::No) {
+        // The members that stay are asked for too: the commit refuses one without a record.
+        let ids: Vec<&MemberId> = next.members().map(|m| &m.id).collect();
+        let used = self.used_among(swarm, &ids)?;
+        let mut new = ids
+            .iter()
+            .zip(used)
+            .filter(|(m, _)| members.policy.member(m).is_none());
+        if new.all(|(_, used)| !used) {
             return Ok(());
         }
         self.open_rows_are_sound(swarm)?;

@@ -18898,33 +18898,33 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         /// A member that begins proves no end of one with its name whose record is not there.
         #[test]
         fn a_spawn_ends_no_credential_of_a_missing_member() {
-            let mut h = plain();
-            let sql = format!("DELETE FROM lineage WHERE member_id = 'gen' AND swarm_id = '{BAD}'");
-            assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
-            let before = live(&h);
-            let p = json!({"swarm_id": BAD, "operation_id": "op", "parent": who(1, 1),
-                "member_id": "gen", "grants": [], "request_digest": digest("aa"),
-                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
-                "replay_key": "rk-gen", "binding_kind": "paseo", "pool": "codex"});
-            let r = call(&mut h, "driver", "member.spawn", &p);
-            assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
-            assert_eq!(live(&h), before);
-            // Any other row that names it is enough. Without all of them it is not refused for its
-            // name.
-            for table in ["used_members", "sessions"] {
+            // The record of the ID is enough. When it is lost too, the session still shows that
+            // the ID was used, and that is damage. Without any of them the spawn is refused for
+            // the credential.
+            let rows = [
+                ("lineage", "member_id"),
+                ("used_members", "member_id"),
+                ("sessions", "member"),
+            ];
+            for lost in 1..=rows.len() {
+                let mut h = plain();
+                for (table, name) in &rows[..lost] {
+                    let sql = format!("DELETE FROM {table} WHERE swarm_id = ?1 AND {name} = 'gen'");
+                    assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1, "{table}");
+                }
+                let before = live(&h);
+                let p = json!({"swarm_id": BAD, "operation_id": "op", "parent": who(1, 1),
+                    "member_id": "gen", "grants": [], "request_digest": digest("aa"),
+                    "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                    "replay_key": "rk-gen", "binding_kind": "paseo", "pool": "codex"});
                 let r = call(&mut h, "driver", "member.spawn", &p);
-                assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
-                let name = if table == "sessions" {
-                    "member"
+                if lost == 1 {
+                    assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
                 } else {
-                    "member_id"
-                };
-                let sql = format!("DELETE FROM {table} WHERE swarm_id = ?1 AND {name} = 'gen'");
-                assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1, "{table}");
+                    assert_eq!(r.code(), Some("corrupt_store"), "{lost}");
+                }
+                assert_eq!(live(&h), before, "{lost}");
             }
-            let r = call(&mut h, "driver", "member.spawn", &p);
-            assert_eq!(r.code(), Some("corrupt_store"));
-            assert_eq!(live(&h), before);
         }
 
         /// The same for a credential that names an earlier session of its member than the one

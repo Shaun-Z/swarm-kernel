@@ -945,7 +945,8 @@ pub trait LifecycleStore {
     ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
     /// Whether `swarm` has ever had each of `members`, as a policy member or a generated one, in
     /// their order. Every write of a policy or a lineage row records it, and nothing deletes the
-    /// record. All of them share one read of the records.
+    /// record. The policy, the lineage and the sessions are asked too, so this one answer is
+    /// enough. All of them share one read of the records.
     fn used_ids(
         &self,
         swarm: &SwarmId,

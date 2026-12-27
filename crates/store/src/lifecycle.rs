@@ -713,7 +713,6 @@ pub(crate) fn commit_in(
         if m.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        upsert_lineage(tx, m)?;
         // One that nobody asked for here has its row since the policy that named it.
         let askers = w.asked.get(&m.member_id).cloned().flatten();
         match crate::used::record_member_in(tx, m, &askers) {
@@ -722,6 +721,7 @@ pub(crate) fn commit_in(
             Err(StoreError::Corrupt(_)) if m.state == LineageState::Terminated => {}
             done => done?,
         }
+        upsert_lineage(tx, m)?;
     }
     for member in &w.restored {
         crate::used::restore_in(tx, &w.swarm, member)?;
@@ -1031,7 +1031,7 @@ impl LifecycleStore for SqliteStore {
         swarm: &SwarmId,
         members: &[&MemberId],
     ) -> Result<Vec<swarm_kernel_core::traits::UsedId>, StoreError> {
-        self.used(swarm, members)
+        crate::used::among(&self.conn, swarm, members)
     }
 
     fn open_rows(

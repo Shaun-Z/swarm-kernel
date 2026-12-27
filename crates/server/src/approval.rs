@@ -17,7 +17,6 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy};
-use swarm_kernel_core::traits::UsedId;
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::lifecycle::ResolveAction;
 
@@ -243,8 +242,9 @@ impl<S: Store> Service<S> {
     fn members_with_a_past(&self, swarm: &SwarmId, next: &Policy) -> Result<Facts, KernelError> {
         let committed = self.committed_policy(swarm)?;
         let (mut adopted, mut returning) = (Vec::new(), Vec::new());
-        let mut new: Vec<&MemberId> = Vec::new();
-        for m in next.members() {
+        let ids: Vec<&MemberId> = next.members().map(|m| &m.id).collect();
+        let used = self.used_among(swarm, &ids)?;
+        for (m, used) in next.members().zip(used) {
             if committed
                 .as_ref()
                 .is_some_and(|c| c.member(&m.id).is_some())
@@ -259,15 +259,8 @@ impl<S: Store> Service<S> {
                 });
                 continue;
             }
-            new.push(&m.id);
-        }
-        const KIND: &str = "used member ID";
-        for (id, used) in new.iter().zip(self.store.used_ids(swarm, &new)?) {
-            match used {
-                UsedId::Yes => returning.push((*id).clone()),
-                UsedId::No => {}
-                UsedId::Unreadable => return Err(self.damaged(swarm, KIND)),
-                UsedId::WithoutSwarm => return Err(self.damaged_unnamed(KIND)),
+            if used {
+                returning.push(m.id.clone());
             }
         }
         // The facts of these members may come from a row that contradicts itself. The commit

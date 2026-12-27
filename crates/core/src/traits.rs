@@ -934,6 +934,9 @@ pub struct SessionEnded {
 pub enum UsedId {
     No,
     Yes,
+    /// It has no record, but the policy, the lineage or a session of the Swarm has the ID. So it
+    /// is used, and its record is lost.
+    Lost,
     /// Not found, but a record of the Swarm cannot be read, and it may be the one.
     Unreadable,
     /// Not found, but a record with this ID names no Swarm of the ledger.
