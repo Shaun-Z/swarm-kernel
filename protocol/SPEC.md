@@ -475,7 +475,7 @@ Retention rules, when a retention period is configured:
 
 **An event names the caller only if this call caused it.** All that follows from a call is caused by it: when an operator terminates a member, the events for its session and its messages name the operator, and when a driver attaches again or detaches, the lapse of the leases that this ends (§14.2) names the driver. What had ended before the call names `kernel`, also when the detail gives the reason:
 
-- a time that ran out: `credential.expired`, `delivery.deadline`, `intent.expired`, `member.proposal_expired`;
+- a time that ran out: `credential.expired`, `delivery.deadline`, `intent.expired`, `member.proposal_expired`. Such a time counts from when the kernel records it. A call that ends the thing before that, for another reason, is the cause. An expired credential is the exception: it always gets `credential.expired`;
 - `delivery.authorization_lost`: the authorization of a waiting message was lost before;
 - `delivery.lapsed` and `intent.lapsed` of a lease that ran out, or whose attachment was gone before, for example with an earlier kernel;
 - `delivery.stranded` `after lease`: `driver.lease` meets a delivery whose recipient got another session before;
@@ -483,7 +483,7 @@ Retention rules, when a retention period is configured:
 - `member.proposal_superseded` of a member that was `admitted another way` before;
 - what the kernel cleans up by itself: `operator.passphrase.nobodys_deleted` inside an offline command (§12.4), and `operator.grant.purged`, the grants of an earlier kernel that a start deletes.
 
-One transaction can hold events of both. An event of a Swarm names no session, member or ID of another Swarm.
+One transaction can hold events of both. An event of a Swarm names no session, member or ID of another Swarm. An event of a credential names its member only when that is the member of the credential's session or, if the session is lost, an ID that the Swarm has used. Otherwise it says `unreadable`.
 
 `kernel` and `local:cli` mean the node that holds the log. An export of the log names that node, so that logs of several nodes can be read together.
 
