@@ -807,8 +807,7 @@
       }
     },
     "audit_counts": {
-      "swarm.handback.consumed": 1,
-      "swarm.handback.get": 0
+      "swarm.handback.consumed": 1
     }
   }
 }
