@@ -2008,6 +2008,8 @@ Clients of many harnesses use one kernel, and they are not updated at the same t
 | A new error `code`, a change of meaning, a new required param, a param that gets stricter; a method, an event, a field or a value that goes | needs a new protocol version | is refused in the handshake |
 | What a role of today sends and gets in `hello` and `auth` | does not change: both come before the echo. A new role or a new form of a credential may come, because no client of today uses it | does not meet it |
 
+**A `conflict` without a reason** as the answer to the `message.send` of a session has one meaning, also in a later 0.4 kernel: the `idempotency_key` belongs to a message with other content (§8). A client then knows that nothing was stored for this call, and may send the message once under a new key. So the kernel gives every other `conflict` there a reason. Otherwise a message could be stored twice.
+
 **Values with several forms.** Some values have more than one form (`oneOf` or `anyOf` in the schemas). A new field must not make one form look like another:
 
 - **In a result or an event**, a field that another form of the same value has counts as a new shape, so the kernel gives it to a form only for a capability. A field that no form has is allowed, as in the table. A client ignores a field only when no form of the value has it. Then it chooses a form that the rest fits exactly: the form has every field that is left, and every field that it requires is there. A client that ignored fields form by form would lose one without a word.

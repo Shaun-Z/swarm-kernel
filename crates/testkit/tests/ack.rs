@@ -55,6 +55,7 @@ mod tests {
         a_held_delivery_is_released => held;
         an_operator_cannot_resolve_it => resolve;
         a_drain_accepts_it => drain;
+        a_conflict_of_a_send_without_a_reason_means_the_key => conflicts;
         an_operator_cancels_a_message_that_waits => cancel;
         only_a_waiting_message_is_canceled => cancel_refused;
     }
@@ -805,5 +806,80 @@ mod tests {
         // The credential ended with the kernel's authority.
         let r = try_ack(&mut h, &who, &[seq(1)]);
         assert_eq!(r.code(), Some("unauthenticated"));
+    }
+    /// A client takes a `conflict` without a reason for "this key belongs to another message"
+    /// and sends once under a new key (SPEC §15.15). So a session gets one for nothing else.
+    fn conflicts<S: FixtureStore>() {
+        let begin = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "drain_timeout_ms": 600_000,
+            "host": {"control_revision": 7, "worker_ref": "w",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
+        let mut f = fixture();
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "paseo.swarm.mode.begin", "swarm_id": SWARM, "operation_id": "begin",
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
+        let mut h = harness::<S>(&f);
+        let p = json!({"swarm_id": SWARM, "session": {"session_id": sess("bob"), "epoch": 1}});
+        let issued = ok(&call(&mut h, "driver", "session.credential.issue", &p));
+        let id = issued["credential_id"].as_str().unwrap().parse().unwrap();
+        let mut who = Caller::session(id, SWARM.parse().unwrap()).on(ConnectionId(9));
+        who.credential_epoch = Some(1);
+        let note = |to: &str, body: &str, key: &str| {
+            json!({"to": to, "thread_id": "t", "summary": "s", "body": body,
+                "idempotency_key": key})
+        };
+        // The code and the reason of every call that a kernel can refuse now.
+        let every = |h: &mut Harness<S>| -> Vec<(Option<String>, Option<String>)> {
+            let mut unknown = note("alice", "x", "reply");
+            unknown["reply_to"] = seq(99);
+            [
+                note("alice", "one", "key"),
+                note("alice", "two", "key"),
+                note("alice", "three", "other"),
+                note("nobody", "x", "nobody"),
+                note("bob", "x", "self"),
+                unknown,
+            ]
+            .iter()
+            .map(|p| {
+                let r = h.call(&who, "message.send", p);
+                let r: Value = serde_json::from_slice(&r.raw).unwrap();
+                let text = |v: &Value| v.as_str().map(str::to_owned);
+                (
+                    text(&r["error"]["code"]),
+                    text(&r["error"]["data"]["reason"]),
+                )
+            })
+            .collect()
+        };
+        let own =
+            |code: &str, reason: Option<&str>| (Some(code.to_owned()), reason.map(str::to_owned));
+        let refused = [
+            own("not_found", None),
+            own("invalid_params", None),
+            own("not_found", None),
+        ];
+        let served = [(None, None), own("conflict", None), (None, None)];
+        assert_eq!(every(&mut h), [&served[..], &refused[..]].concat());
+        // While a switch drains, nothing new is taken, and the refusal has its reason.
+        let begun = ok(&call(&mut h, "operator", "paseo.swarm.mode.begin", &begin));
+        let draining = every(&mut h);
+        let reason = own("conflict", Some("transition_in_progress"));
+        assert!(draining.contains(&reason), "{draining:?}");
+        for got in &draining {
+            assert_ne!(*got, own("conflict", None), "{draining:?}");
+        }
+        // After it the credential is over.
+        h.clock.advance(600_000);
+        h.tick().unwrap();
+        let commit = json!({"operation_id": "commit", "transition_id": begun["transition_id"]});
+        ok(&call(
+            &mut h,
+            "operator",
+            "paseo.swarm.mode.commit",
+            &commit,
+        ));
+        assert_eq!(every(&mut h), vec![own("unauthenticated", None); 6]);
     }
 }
