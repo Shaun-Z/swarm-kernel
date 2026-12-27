@@ -53,7 +53,7 @@ mod tests {
     /// The tables of the kernel with their columns. None of them is for the extension.
     /// `policies.digest` is a value of the client that the kernel only stores.
     const KERNEL_TABLES: [(&str, &str); 25] = [
-        ("audit", "id at swarm delivery_id kind detail"),
+        ("audit", "id at swarm delivery_id kind detail actor"),
         (
             "availability",
             "swarm_id member_id epoch state reason report_id report_digest \

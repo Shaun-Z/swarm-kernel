@@ -242,7 +242,7 @@ const KERNELS_IN_A_CALL: [&str; 2] = ["credential.expired", "delivery.deadline"]
 /// Who the event is of: a lapse says itself whether the call ended the lease.
 fn is_the_kernels(kind: &str, detail: &str) -> bool {
     match kind {
-        "delivery.lapsed" => !detail.ends_with(" revoked"),
+        "delivery.lapsed" => detail.split(' ').all(|word| word != "revoked"),
         "intent.lapsed" => !detail.contains(" attachment_revoked "),
         _ => KERNELS_IN_A_CALL.contains(&kind),
     }
