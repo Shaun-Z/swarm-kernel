@@ -3814,16 +3814,37 @@ pub struct StoreMemory {
 impl SqliteStore {
     /// Closes the store between two requests, and says what it knew.
     pub fn into_memory(self) -> StoreMemory {
-        debug_assert!(!self.held && self.fence.is_none() && !self.kernel_acts);
+        // Every field stands here, so that a new one does not compile before somebody has
+        // decided whether a copy needs it.
+        let Self {
+            conn: _,
+            faults: _,
+            path: _,
+            // It counts since the store was opened, and a copy is opened anew.
+            rows_counter: _,
+            held,
+            fence,
+            actor,
+            kernel_acts,
+            relied,
+            fence_tripped,
+            damage,
+            left_out,
+            lookups,
+            reader,
+            start_notes,
+            seeded,
+        } = self;
+        debug_assert!(!held && fence.is_none() && !kernel_acts && reader.is_none());
         StoreMemory {
-            actor: self.actor,
-            relied: self.relied,
-            fence_tripped: self.fence_tripped,
-            damage: self.damage.into_inner(),
-            left_out: self.left_out,
-            lookups: self.lookups,
-            start_notes: self.start_notes,
-            seeded: self.seeded,
+            actor,
+            relied,
+            fence_tripped,
+            damage: damage.into_inner(),
+            left_out,
+            lookups,
+            start_notes,
+            seeded,
         }
     }
 
