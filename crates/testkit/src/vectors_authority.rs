@@ -892,6 +892,76 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
     Ok(v)
 }
 
+/// The audit kinds that an expectation may name. A misspelled kind with the count 0 would check
+/// nothing. `vector_runner.rs` compares the list with the sources of the kernel.
+pub const AUDIT_KINDS: [&str; 58] = [
+    "capability.checked",
+    "credential.ended",
+    "credential.issued",
+    "credential.revoked",
+    "delivery.authorization_lost",
+    "delivery.deadline",
+    "delivery.downgraded",
+    "delivery.lapsed",
+    "delivery.leased",
+    "delivery.member_terminated",
+    "delivery.resolved",
+    "delivery.stranded",
+    "delivery.switch_abandoned",
+    "driver.attach.stale_worker",
+    "driver.attached",
+    "driver.detached",
+    "driver.reconcile",
+    "driver.report",
+    "driver.report.conflict",
+    "intent.abandoned",
+    "intent.dependency_failed",
+    "intent.done",
+    "intent.issued",
+    "intent.lapsed",
+    "intent.leased",
+    "intent.reconcile",
+    "intent.reconcile.ignored",
+    "intent.refused",
+    "intent.refused.cleanup",
+    "intent.report_after_abandon",
+    "intent.resolve",
+    "intent.superseded",
+    "member.available",
+    "member.probing",
+    "member.proposal_expired",
+    "member.proposal_superseded",
+    "member.reject",
+    "member.reset",
+    "member.spawn",
+    "member.terminate",
+    "member.terminated",
+    "member.unarchived",
+    "member.unavailable",
+    "message.admitted",
+    "operator.grant.consumed",
+    "operator.grant.purged",
+    "placement.change",
+    "policy.plan",
+    "principal.revoked",
+    "session.bound",
+    "session.ended",
+    "session.opened",
+    "swarm.created",
+    "swarm.handback.consumed",
+    "swarm.mode.abort",
+    "swarm.mode.begin",
+    "swarm.mode.commit",
+    "swarm.mode.settle",
+];
+
+fn audit_kinds(want: &Map<String, Value>) -> R {
+    match want.keys().find(|k| !AUDIT_KINDS.contains(&k.as_str())) {
+        Some(k) => Err(format!("no audit kind {k:?}: see AUDIT_KINDS")),
+        None => Ok(()),
+    }
+}
+
 fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     // H1-3: `swarm_count: n`, the Swarms in the store ("nothing created"), and
     // `origins: {swarm_id: "created" | "registered"}` (SPEC §15.5), as stored.
@@ -966,6 +1036,7 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
         }
     }
     if let Some(want) = e.get("audit_counts").and_then(Value::as_object) {
+        audit_kinds(want)?;
         let rows = h.service.store().audit_view();
         for (kind, n) in want {
             let count = rows.iter().filter(|r| r.3 == *kind).count();
@@ -979,6 +1050,7 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     // Lead #243: the delivery each audit row of a kind links to, sorted; `null` is a
     // row with no delivery.
     if let Some(want) = e.get("audit_deliveries").and_then(Value::as_object) {
+        audit_kinds(want)?;
         let rows = h.service.store().audit_view();
         for (kind, w) in want {
             let mut got: Vec<Value> = rows
@@ -998,6 +1070,7 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     // `includes` string and no `excludes` string, with at most `max_detail_bytes`
     // bytes of detail; `count` (optional) is the number of such rows.
     if let Some(want) = e.get("audit_details").and_then(Value::as_object) {
+        audit_kinds(want)?;
         let rows = h.service.store().audit_details();
         for (kind, w) in want {
             let known = ["count", "includes", "excludes", "max_detail_bytes"];

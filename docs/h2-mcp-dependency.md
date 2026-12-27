@@ -1,6 +1,6 @@
 # H2-DEP: how `swarm-kernel mcp` speaks MCP
 
-Task H2-DEP (Lead #97), P2, no code. Author `kernel-dev`, 2026-12-22. Host `shared-x86-host` (x86_64 Linux), toolchain 1.100.1.
+Task H2-DEP (Lead #97), P2, no code. Author `kernel-dev`, 2026-12-22. The shared x86_64 host (Linux), toolchain 1.100.1.
 
 Evidence labels follow `docs/harness-surfaces.md`: **[Obs]** seen here, **[Doc]** from a document, **[Asm]** inferred or unknown.
 

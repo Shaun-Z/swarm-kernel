@@ -40,7 +40,7 @@ use swarm_kernel_core::lineage::{
     IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS,
     Proposal, ProposalState, SessionPin, SpawnReason, TerminationReason,
 };
-use swarm_kernel_core::traits::WallMs;
+use swarm_kernel_core::traits::{UsedId, WallMs};
 use swarm_kernel_proto::text::Digest;
 use swarm_kernel_proto::wire::GrantWire;
 
@@ -562,6 +562,11 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                 })
                 .collect();
             let w = w.as_array().ok_or("intents_of entry")?;
+            // Without this a misspelled ID with no intents would check nothing.
+            let used = store.used_id(&swarm, &parse(id)?);
+            if w.is_empty() && used.map_err(|e| e.to_string())? == UsedId::No {
+                return Err(format!("intents_of: the Swarm never had a member {id:?}"));
+            }
             check(&format!("intents of {id}: count"), mine.len(), w.len())?;
             for (n, (got, want)) in mine.iter().zip(w).enumerate() {
                 for (k, v) in want.as_object().ok_or("intent expectation")? {

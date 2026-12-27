@@ -305,9 +305,18 @@ mod tests {
         assert_eq!(inbox(agent), Vec::<Value>::new());
     }
 
-    /// `agent` sends, and only `driver` gets the message to hand off.
-    fn delivers(w: &mut World, agent: &mut Client, to: &str, key: &str, by_b: bool) -> Value {
+    /// `agent` sends to `reader`, the member `to`, and only its driver gets the message to hand
+    /// off. The reader does not see it before.
+    fn delivers(
+        w: &mut World,
+        agent: &mut Client,
+        (reader, to): (&mut Client, &str),
+        key: &str,
+        by_b: bool,
+    ) -> Value {
         let sent = agent.call("message.send", mail(to, key)).unwrap();
+        let swarm = w.swarm.clone();
+        assert!(!keys(reader, &swarm).contains(&key.to_owned()), "{key}");
         let (one, other) = if by_b {
             (&mut w.b, &mut w.a)
         } else {
@@ -343,10 +352,10 @@ mod tests {
         let (mut alice, mut bob) = (w.agent(&alice), w.agent(&bob));
 
         // A question and its answer, over both drivers.
-        let question = delivers(&mut w, &mut alice, "bob", "question", true);
+        let question = delivers(&mut w, &mut alice, (&mut bob, "bob"), "question", true);
         reads(&mut bob, "alice", "question");
         assert_eq!(w.delivery(&question)["state"], "consumed");
-        delivers(&mut w, &mut bob, "alice", "answer", false);
+        delivers(&mut w, &mut bob, (&mut alice, "alice"), "answer", false);
         reads(&mut alice, "bob", "answer");
 
         // alice has a driver of the kind fake-a. Her new member gets one of the kind fake-b.
@@ -370,9 +379,9 @@ mod tests {
         w.b.start(&work[0]);
         let (helper, helper_credential) = w.token(true, "helper", &json!({}));
         let mut helper = w.agent(&helper);
-        delivers(&mut w, &mut alice, "helper", "order", true);
+        delivers(&mut w, &mut alice, (&mut helper, "helper"), "order", true);
         reads(&mut helper, "alice", "order");
-        delivers(&mut w, &mut helper, "alice", "result", false);
+        delivers(&mut w, &mut helper, (&mut alice, "alice"), "result", false);
         reads(&mut alice, "helper", "result");
 
         // The operator sees everything, and each agent its own.
@@ -648,7 +657,7 @@ mod tests {
         assert_eq!(w.a.sessions["alice"], alice_session);
         let (alice, _) = w.token(false, "alice", &json!({}));
         let mut alice = w.agent(&alice);
-        delivers(&mut w, &mut alice, "bob", "after", true);
+        delivers(&mut w, &mut alice, (&mut bob, "bob"), "after", true);
         reads(&mut bob, "alice", "after");
         assert_eq!(keys(&mut w.op, &swarm), ["after", "real"]);
         w.hides_every_secret();

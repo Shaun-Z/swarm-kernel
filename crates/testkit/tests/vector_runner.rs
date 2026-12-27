@@ -7,7 +7,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_testkit::vectors::{
-        CASE_EXPECTATIONS, Vector, Verdict, load_all, run, vectors_dir,
+        AUDIT_KINDS, CASE_EXPECTATIONS, Vector, Verdict, load_all, run, vectors_dir,
     };
 
     /// These say that a check is made. The runner makes it for `true` only, so `false` would
@@ -261,5 +261,63 @@ mod tests {
             tried += 1;
         }
         assert!(tried > 5, "{tried}");
+    }
+
+    /// A misspelled name would be right about "none of these", which most of them expect.
+    #[test]
+    fn a_misspelled_audit_kind_or_member_without_intents_fails_the_vector() {
+        let (mut kinds, mut members) = (0, 0);
+        for v in load_all(&vectors_dir()).unwrap() {
+            if run(&v) != Verdict::Passed {
+                continue;
+            }
+            for (expected, at) in places(&v, true) {
+                let of = at.rsplit('/').next().unwrap();
+                let audits = of.starts_with("audit_");
+                if !audits && of != "intents_of" {
+                    continue;
+                }
+                let old = side(&mut v.clone(), expected).pointer(&at).unwrap().clone();
+                for (name, want) in old.as_object().unwrap() {
+                    if !audits && *want != json!([]) {
+                        continue;
+                    }
+                    let mut v = v.clone();
+                    let place = side(&mut v, expected).pointer_mut(&at).unwrap();
+                    let place = place.as_object_mut().unwrap();
+                    let want = place.remove(name).unwrap();
+                    place.insert(format!("{name}z"), want);
+                    let said = run(&v);
+                    let why = if audits { "no audit kind" } else { "never had" };
+                    let refused = matches!(&said, Verdict::Failed(e) if e.contains(why));
+                    assert!(refused, "{} {at} {name}: {said:?}", v.id);
+                    *(if audits { &mut kinds } else { &mut members }) += 1;
+                }
+            }
+        }
+        assert!(kinds > 100 && members > 5, "{kinds} {members}");
+    }
+
+    /// The runner knows no audit kind that the kernel does not have.
+    #[test]
+    fn the_audit_kinds_are_those_of_the_kernel() {
+        fn read(dir: &std::path::Path, out: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read(&path, out);
+                } else {
+                    out.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut sources = String::new();
+        for name in ["core", "store", "server", "kernel"] {
+            read(&crates.join(name).join("src"), &mut sources);
+        }
+        let mut unknown = AUDIT_KINDS.to_vec();
+        unknown.retain(|k| !sources.contains(&format!("\"{k}\"")));
+        assert!(unknown.is_empty(), "{unknown:?}");
     }
 }
