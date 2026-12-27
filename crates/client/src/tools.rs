@@ -31,7 +31,8 @@ pub const MAX_RESULT_BYTES: usize = 1_048_576;
 const HEADER: usize = 1_024;
 /// Below this, no further page is asked for: a message without its body may take so much.
 const ONE_MORE: usize = 4_096;
-/// Text grows by the escape to at most three times its size.
+/// Text grows by the escape to at most three times its size, but U+007F to six times. A page
+/// where that is too much goes out with fewer bodies.
 const GROWTH: usize = 3;
 const DEFAULT_THREAD: &str = "general";
 

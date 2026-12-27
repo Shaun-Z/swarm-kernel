@@ -16,10 +16,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use swarm_kernel_client::agent::Options;
+    use swarm_kernel_client::agent::{Agent, Options, Why};
     use swarm_kernel_client::escape::is_invisible;
     use swarm_kernel_client::tools::Tools;
     use swarm_kernel_client::{mcp, texts};
+    use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_testkit::growth;
 
     use super::common::mcp::{Got, Mcp, Pair, Relay, mode, private};
@@ -201,6 +202,15 @@ mod tests {
             .status();
         assert!(made.unwrap().success());
         refused(&w, "a pipe", &fifo, texts::NO_CREDENTIAL);
+        // One that holds a good token and then ends: it is the kind of file that decides. The
+        // reader keeps what is in it.
+        let both = std::fs::File::options().read(true).write(true).open(&fifo);
+        let reader = std::fs::File::open(&fifo).unwrap();
+        both.unwrap().write_all(&good).unwrap();
+        let mut agent = Mcp::start(&w.home.path, &fifo, &[]);
+        let info = agent.tool("info", json!({}));
+        assert_eq!(info.status(), texts::NO_CREDENTIAL, "a pipe with a token");
+        drop(reader);
         refused(&w, "a directory", &w.dir(), texts::NO_CREDENTIAL);
 
         let unknown = swarm_kernel_proto::b64::encode(&[7; 32]);
@@ -228,13 +238,26 @@ mod tests {
         assert!(!alice.send("bob", "one").is_error);
         // While the old one is in the file, the access has ended; it is not remembered.
         w.revoke(&id);
-        assert_eq!(alice.send("bob", "two").status(), texts::ENDED);
+        // The kernel may close the connection while the call goes out. Then nobody knows whether
+        // it arrived, and the answer says so.
+        let two = alice.send("bob", "two");
+        assert!([texts::ENDED, texts::SEND_UNKNOWN].contains(&two.status()));
+        assert_eq!(alice.tool("info", json!({})).status(), texts::ENDED);
+        assert_eq!(w.messages().len(), 1);
         private(&file, w.token("alice").0.as_bytes());
         assert!(!alice.send("bob", "two").is_error);
         // Renewed before the old one ends: the call does not notice.
-        let (next, _) = w.token("alice");
+        let (next, id) = w.token("alice");
         private(&file, next.as_bytes());
         assert!(!alice.send("bob", "three").is_error);
+        // The one of the open connection ends, and the file already has the next one.
+        w.revoke(&id);
+        let (next, id) = w.token("alice");
+        private(&file, next.as_bytes());
+        assert!(!alice.send("bob", "four").is_error);
+        private(&file, w.token("alice").0.as_bytes());
+        w.revoke(&id);
+        assert!(!alice.send("bob", "five").is_error);
         // Another member's.
         let bobs = w.token("bob").0;
         private(&file, bobs.as_bytes());
@@ -249,7 +272,64 @@ mod tests {
             assert_eq!(alice.tool("inbox", json!({})).status(), texts::ENDED);
         }
         let senders = w.messages_after_restart();
-        assert_eq!(senders, vec!["alice"; 4]);
+        assert_eq!(senders, vec!["alice"; 6]);
+    }
+
+    /// The kernel refuses a call on an open connection, and the file already has a new token.
+    #[test]
+    fn a_call_that_meets_the_end_of_its_credential_goes_on_with_the_next_one() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let file = w.file("alice");
+        let mut alice = Mcp::start(&home, &file, &[]);
+        assert!(!alice.tool("info", json!({})).is_error);
+        private(&file, w.token("alice").0.as_bytes());
+        relay.refuse("message.send");
+        assert_eq!(alice.send("bob", "one").status(), texts::STORED_UNTIL);
+        assert_eq!(w.messages().len(), 1);
+        assert_eq!(relay.opened[0].load(Ordering::SeqCst), 2);
+    }
+
+    /// Whoever cannot prove to be the kernel of the discovery file gets no token.
+    #[test]
+    fn a_kernel_without_the_proof_never_sees_the_token() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        for wrong in ["", "discovery_secret", "kernel_instance_id"] {
+            let (home, listener) = w.detour("k.sock");
+            let relay = Relay::start(listener, w.home.socket());
+            let path = home.join("discovery.json");
+            let mut found: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            match wrong {
+                "discovery_secret" => {
+                    found[wrong] = json!(swarm_kernel_proto::b64::encode(&[7; 32]));
+                }
+                "kernel_instance_id" => {
+                    let id = found[wrong].as_str().unwrap();
+                    let last = if id.ends_with('0') { "1" } else { "0" };
+                    found[wrong] = json!(format!("{}{last}", &id[..id.len() - 1]));
+                }
+                _ => {}
+            }
+            private(&path, found.to_string().as_bytes());
+            let mut options = Options::new(home, file.clone());
+            options.call = Duration::from_millis(1_500);
+            let deadline = Instant::now() + options.call;
+            let mut agent = Agent::new(options);
+            let got = agent.call(Method::SwarmList, &json!({}), deadline);
+            let asked = relay.asked.lock().unwrap().clone();
+            assert!(asked.iter().any(|m| m == "hello"), "{wrong}");
+            // With the right file the token goes out, so this test can see it.
+            assert_eq!(
+                asked.iter().any(|m| m == "auth"),
+                wrong.is_empty(),
+                "{wrong}"
+            );
+            if !wrong.is_empty() {
+                assert_eq!(got.unwrap_err().why, Why::Unreachable, "{wrong}");
+            }
+        }
     }
 
     // ---------------------------------------------------------- lost and repeated
@@ -521,6 +601,32 @@ mod tests {
         assert_eq!(bob.tool("inbox", json!({})).v["messages"], 0);
     }
 
+    /// A body can grow six times on its way out. It leaves room for the messages behind it,
+    /// which the kernel has marked as shown.
+    #[test]
+    fn a_body_that_grows_leaves_room_for_the_next_messages() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        let mut bob = w.agent("bob");
+        let mut without = 0;
+        for n in (2_100..2_700_usize).step_by(30) {
+            let thread = format!("t{n}");
+            for (summary, body) in [
+                ("s".to_owned(), "\u{7f}".repeat(n)),
+                ("\u{e0042}".repeat(120), "b".to_owned()),
+            ] {
+                let input = json!({"to": "bob", "summary": summary, "body": body,
+                    "thread_id": thread});
+                assert!(!alice.tool("send", input).is_error);
+            }
+            let page = bob.tool("inbox", json!({"thread_id": thread}));
+            check(&page, 16_384);
+            assert_eq!(page.items().len(), 2, "{n}");
+            without += usize::from(page.items()[0]["from_member"]["body"].is_null());
+        }
+        assert!((1..20).contains(&without), "{without}");
+    }
+
     // ---------------------------------------------------------- refusals
 
     #[test]
@@ -671,7 +777,14 @@ mod tests {
     fn a_line_that_is_no_request_is_answered_and_the_next_one_works() {
         let mut w = Pair::new();
         let mut m = w.agent("alice");
-        let long = format!("{{\"a\":\"{}\"}}", "x".repeat(1_048_576));
+        // Good requests, so only the length can be what is refused.
+        let ping = |len: usize| {
+            let start = r#"{"jsonrpc":"2.0","id":7,"method":"ping","x":""#;
+            format!("{start}{}\"}}", "x".repeat(len - start.len() - 2))
+        };
+        let long = ping(mcp::MAX_LINE + 1);
+        let longest = ping(mcp::MAX_LINE);
+        assert_eq!(longest.len(), 1_048_576);
         for (line, code) in [
             (&b"not json"[..], -32_700),
             (b"\xff\xfe", -32_700),
@@ -699,6 +812,8 @@ mod tests {
             let e = m.line();
             assert_eq!(e["error"]["code"], code, "{e}");
         }
+        m.write(longest.as_bytes());
+        assert_eq!(m.line()["id"], 7);
         for line in [
             &br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#[..],
             br#"{"jsonrpc":"2.0","id":5,"result":{}}"#,

@@ -335,8 +335,11 @@ type Hook = Box<dyn FnOnce() + Send>;
 #[derive(Clone, Default)]
 pub struct Relay {
     lose: Arc<Mutex<Option<(String, Hook)>>>,
+    refuse: Arc<Mutex<Option<String>>>,
     /// The connections that were opened and those that ended.
     pub opened: Arc<[AtomicU32; 2]>,
+    /// The method of every request.
+    pub asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Relay {
@@ -362,6 +365,12 @@ impl Relay {
         *self.lose.lock().unwrap() = Some((method.to_owned(), Box::new(then)));
     }
 
+    /// The next call of `method` gets `unauthenticated` instead of reaching the kernel, and the
+    /// connection ends, as when its credential has just ended.
+    pub fn refuse(&self, method: &str) {
+        *self.refuse.lock().unwrap() = Some(method.to_owned());
+    }
+
     fn carry(&self, mut client: UnixStream, mut kernel: UnixStream) -> std::io::Result<()> {
         fn next(from: &mut UnixStream) -> std::io::Result<Vec<u8>> {
             let mut len = [0; 4];
@@ -371,9 +380,17 @@ impl Relay {
             Ok(payload)
         }
         loop {
-            let asked = next(&mut client)?;
-            kernel.write_all(&frame(&asked))?;
-            let asked: Value = serde_json::from_slice(&asked)?;
+            let bytes = next(&mut client)?;
+            let asked: Value = serde_json::from_slice(&bytes)?;
+            let method = text(&asked["method"]).to_owned();
+            self.asked.lock().unwrap().push(method.clone());
+            let refused = self.refuse.lock().unwrap().take_if(|m| *m == method);
+            if refused.is_some() {
+                let error = json!({"code": "unauthenticated", "message": "ended"});
+                let answer = json!({"id": asked["id"], "error": error}).to_string();
+                return client.write_all(&frame(answer.as_bytes()));
+            }
+            kernel.write_all(&frame(&bytes))?;
             let answer = loop {
                 let answer = next(&mut kernel)?;
                 let v: Value = serde_json::from_slice(&answer)?;
