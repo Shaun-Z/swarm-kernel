@@ -9,6 +9,7 @@ mod common;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::io::{Read as _, Write as _};
     use std::os::unix::ffi::OsStringExt as _;
@@ -24,6 +25,7 @@ mod tests {
     use super::common::mcp::{Every, Pair, Relay, mode, private};
 
     const FILE: &str = "SWARM_KERNEL_CREDENTIAL_FILE";
+    const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 
     fn agent(home: &Path, file: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
@@ -178,6 +180,114 @@ mod tests {
     }
 
     // ------------------------------------------------------------ one key, many processes
+
+    /// The words for which the table of SPEC §12.7 says "yes" are the words that the result and
+    /// the help name for a repeat, and every word that a result has stands in the table.
+    #[test]
+    fn the_result_and_the_help_advise_a_repeat_for_the_words_of_the_specification() {
+        let quoted = |text: &str| -> BTreeSet<String> {
+            let words = text.split('`').skip(1).step_by(2);
+            words.map(str::to_owned).collect()
+        };
+        let table = SPEC.split("| `this_call` |").nth(1).unwrap();
+        let rows = table.lines().map(str::trim);
+        let rows: Vec<Vec<&str>> = rows
+            .skip(2)
+            .take_while(|row| row.starts_with('|'))
+            .map(|row| row.trim_matches('|').split(" | ").map(str::trim).collect())
+            .collect();
+        let of = |answer: &str| -> BTreeSet<String> {
+            let rows = rows.iter().filter(|row| row.last() == Some(&answer));
+            rows.flat_map(|row| quoted(row[0])).collect()
+        };
+        let (repeat, never) = (of("yes"), of("no"));
+        let clear = |row: &Vec<&str>| matches!(row.last(), Some(&("yes" | "no")));
+        assert!(rows.len() > 10 && rows.iter().all(clear), "{rows:?}");
+        assert!(
+            repeat.is_disjoint(&never) && repeat.len() == 5,
+            "{repeat:?}"
+        );
+
+        // From "only when `this_call` is" to "and only a few times", with or without quotes.
+        let advised = |text: &str| -> BTreeSet<String> {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let from = text.split("when `this_call` is ").nth(1).unwrap();
+            let list = from.split(" or internal").next().unwrap();
+            let list = list.split(" or `internal`").next().unwrap();
+            let words = list.split([',', ' ', '`']).filter(|word| !word.is_empty());
+            words
+                .map(str::to_owned)
+                .chain(["internal".to_owned()])
+                .collect()
+        };
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        let (home, relay) = relay(&w);
+        for command in ["send", "ack"] {
+            let help = agent(&home, &file, &[command, "--help"]).output().unwrap();
+            let help = String::from_utf8(help.stdout).unwrap();
+            assert_eq!(advised(&help), repeat, "{command}");
+        }
+        for (reason, word) in [
+            (json!(null), None),
+            (json!("transition_in_progress"), Some("conflict")),
+            (json!("capability_required"), Some("lasting_conflict")),
+            (json!("of_tomorrow"), Some("lasting_conflict")),
+        ] {
+            relay.every(Some(Every {
+                method: "message.send",
+                after: 0,
+                carry: false,
+                error: json!({"code": "conflict", "message": "m", "data": {"reason": reason}}),
+            }));
+            let mut input = note("bob", "one");
+            input["retry_key"] = json!(new_key());
+            let v = result(&send(&home, &file, &input));
+            assert_eq!(v["this_call"].as_str(), word, "{v}");
+            let Some(word) = word else { continue };
+            assert!(repeat.contains(word) || never.contains(word), "{word}");
+            assert_eq!(advised(v["status"].as_str().unwrap()), repeat, "{v}");
+        }
+    }
+
+    /// A `reason` that is `null` or absent is no reason: with a key, the key is of another message.
+    /// Anything else that is there is a reason, and nothing claims then that a message is stored.
+    #[test]
+    fn a_conflict_has_a_reason_only_when_one_is_there() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        let (home, relay) = relay(&w);
+        let words = |done: &Output| result(done)["status"].as_str().unwrap().to_owned();
+        for (data, reason) in [
+            (None, false),
+            (Some(json!(null)), false),
+            (Some(json!({})), false),
+            (Some(json!({"reason": null})), false),
+            (Some(json!({"reason": false})), true),
+            (Some(json!({"reason": {}})), true),
+        ] {
+            let mut error = json!({"code": "conflict", "message": "m"});
+            if let Some(data) = &data {
+                error["data"] = data.clone();
+            }
+            relay.every(Some(Every {
+                method: "message.send",
+                after: 0,
+                carry: false,
+                error,
+            }));
+            let alone = send(&home, &file, &note("bob", "one"));
+            assert_eq!(code(&alone), if reason { 3 } else { 4 }, "{data:?}");
+            let mut again = note("bob", "one");
+            again["retry_key"] = json!(new_key());
+            let again = send(&home, &file, &again);
+            assert_eq!(code(&again), if reason { 5 } else { 3 }, "{data:?}");
+            assert_eq!(words(&again).contains("other content"), !reason, "{data:?}");
+            let this_call = result(&again).get("this_call").cloned();
+            assert_eq!(this_call, reason.then(|| json!("lasting_conflict")));
+        }
+        assert_eq!(w.messages().len(), 0);
+    }
 
     #[test]
     fn a_key_makes_one_message_from_ten_commands_at_once() {
