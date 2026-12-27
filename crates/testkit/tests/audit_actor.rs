@@ -16,7 +16,7 @@ mod tests {
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, NODE, Response, SWARM};
-    use swarm_kernel_testkit::store::MemoryStore;
+    use swarm_kernel_testkit::store::{MemoryStore, points};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -50,6 +50,7 @@ mod tests {
         an_expired_credential_is_the_kernels => expired;
         a_lease_that_a_call_ends_is_the_callers => revoked;
         a_lease_that_was_gone_before_is_the_kernels => gone;
+        one_call_can_meet_leases_of_both => mixed;
         a_lease_that_runs_out_is_the_kernels => ran_out;
         no_secret_is_in_an_event => secrets;
     }
@@ -75,7 +76,7 @@ mod tests {
                 "thread_id": "t", "summary": "s", "body": "b", "admitted_at_utc_ms": NOW}])
         };
         let member = |m: &str| json!({"member_id": m, "role_id": "w", "pool": "codex"});
-        let bound = |n: u64, m: &str| json!({"session_id": sess(n), "member_id": m, "driver_id": DRV, "epoch": 1});
+        let bound = |n: u64, m: &str, of: &str| json!({"session_id": sess(n), "member_id": m, "driver_id": of, "epoch": 1});
         let f = json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {"format": 2, "orchestrator_member_id": "alice",
@@ -93,7 +94,7 @@ mod tests {
                     "capabilities": ["ack", "lifecycle", "availability"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}},
-            "sessions": [bound(1, "alice"), bound(2, "bob"), bound(3, "kid")],
+            "sessions": [bound(1, "alice", DRV), bound(2, "bob", DRV), bound(3, "kid", OTHER)],
             "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "codex",
                 "depth": 1, "state": "active", "activated_epoch": 1}],
             "messages": messages, "deliveries": deliveries, "grants": []
@@ -328,6 +329,31 @@ mod tests {
             let attached = rows.iter().find(|(k, ..)| k == "driver.attached").unwrap();
             assert_eq!(attached.1, id);
         }
+    }
+
+    /// The driver is gone, and the lapse of its intent could not be written. The other one
+    /// leaves: its own lease ends by its call, and the older one only is met by it.
+    fn mixed<S: FixtureStore>() {
+        let mut h = leased::<S>();
+        attach(&mut h, "other", 1);
+        ok(&call(&mut h, "driver", "message.send", &sends("k2", "kid")));
+        let lease = ok(&call(&mut h, "other", "driver.lease", &json!({"max": 1})));
+        assert_eq!(lease["leases"].as_array().unwrap().len(), 1);
+        h.faults.arm(points::LIFECYCLE, 1);
+        let rows = written(&mut h, |h| {
+            h.service.connection_closed(ConnectionId(1));
+        });
+        assert_eq!(named(&rows), [("delivery.lapsed", "kernel")]);
+        let rows = written(&mut h, |h| {
+            let p = json!({"swarm_id": SWARM, "end_sessions": false, "operation_id": "detach"});
+            ok(&call(h, "other", "driver.detach", &p));
+        });
+        let [(i, intent), (d, delivery)] = lapses(&rows)[..] else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((i, d), ("kernel", OTHER), "{rows:?}");
+        assert!(intent.contains(" attachment_gone "), "{intent}");
+        assert!(delivery.ends_with(" revoked"), "{delivery}");
     }
 
     fn ran_out<S: FixtureStore>() {
