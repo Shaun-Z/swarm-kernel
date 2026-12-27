@@ -192,7 +192,8 @@ Exit code, and what this command did:
   0  Done. For ack, the kernel answered for every message.
   1  This program failed. Nothing was done.
   2  The input or an option is wrong. Nothing was done.
-  3  The kernel refuses this, and another try does not help. Nothing was done.
+  3  The kernel refuses this. Nothing was done. Another try right away does not help; the
+     sentence in the result says more.
   4  The kernel is not reachable or has too much to do. Nothing was done. Try again later.
   5  It is not known whether it was done. `this_call` in the result says what happened.
   6  Your access has ended, or the credential file cannot be used. Nothing was done.
@@ -266,8 +267,8 @@ Acknowledges messages when you have taken them in. They are not delivered to you
 command does not check whether you have read them: read the whole body first.
   --message-id <id>  A `message_id` from an earlier result. At most 64 of them.
 Exit code 0 means that the kernel answered for every message; `results` says what became of
-each. After exit code 5 you can run it again when `this_call` is no_answer, busy, conflict or
-internal, but only a few times.
+each. After exit code 5 you can run it again when `this_call` is no_answer, not_reached, busy,
+conflict or internal, but only a few times.
 See `swarm-kernel agent --help` for the other options and the exit codes.
 ";
 

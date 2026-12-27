@@ -9,7 +9,7 @@ pub enum End {
     Failed,
     /// The input was refused, by this program or by the kernel.
     Input,
-    /// The kernel refused, and another try does not change that.
+    /// The kernel refused, and another try right away does not change that.
     Refused,
     /// The kernel was not reachable, or it refused for a reason that can pass by itself.
     Later,

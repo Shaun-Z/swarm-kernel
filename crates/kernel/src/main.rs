@@ -37,8 +37,7 @@ fn protocol_versions() -> Vec<String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let invocation = match cli::parse(&args) {
+    let invocation = match cli::arguments().and_then(|args| cli::parse(&args)) {
         Ok(i) => i,
         Err(e) => {
             complain(&e);

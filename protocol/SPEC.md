@@ -1028,7 +1028,7 @@ The command is Unix-only so far: elsewhere no credential file passes the checks,
 | 0 | Done. For `ack`: the kernel answered for every message, and `results` says what | yes |
 | 1 | The program failed, or it could not write the result of a command that only reads | no |
 | 2 | The program or the kernel refuses the input, an option or a variable | no |
-| 3 | The kernel refuses the call, and another try does not change that | no |
+| 3 | The kernel refuses the call. Another try right away does not help; the sentence in the result says more | no |
 | 4 | The kernel is not reachable, or refuses for a reason that can pass by itself | no |
 | 5 | The end is unknown (`this_call`), also when the result of a `send` or an `ack` that reached the kernel could not be written | unknown |
 | 6 | The access has ended, or there is no credential file that the program can use | no |

@@ -3,6 +3,7 @@
 //! unknown option, a repeated option or a missing value is an error.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
@@ -47,6 +48,21 @@ pub const COMMANDS: [(&str, Ledger); 28] = [
     ("swarm show", Ledger::Opens),
     ("swarm receipt show", Ledger::Opens),
     ("swarm receipt consume", Ledger::Opens),
+];
+
+/// What an error of an `agent` command may name: the options of all of them, and the two inputs
+/// that only the tools have (SPEC §12.8).
+const AGENT_OPTIONS: [&str; 10] = [
+    "--credential-file",
+    "--result-bytes",
+    "--file",
+    "--thread-id",
+    "--cursor",
+    "--limit",
+    "--message-id",
+    "--offset",
+    "--again",
+    "--unread-ok",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -179,6 +195,14 @@ pub struct Invocation {
     pub command: Command,
 }
 
+/// The arguments of this process, without the program name. The error does not repeat one.
+pub fn arguments() -> Result<Vec<String>, String> {
+    let texts = std::env::args_os().skip(1).map(OsString::into_string);
+    texts
+        .collect::<Result<_, _>>()
+        .map_err(|_| "an argument is not UTF-8".into())
+}
+
 /// Parses `args` (without the program name).
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
     let mut rest = args.iter().map(String::as_str).peekable();
@@ -299,13 +323,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         }
         opts = left;
     }
-    let options = options(&opts).map_err(|e| match command {
-        // It may be the text of a message, and errors get into logs.
-        "agent" if e.starts_with("unexpected") => {
-            "an argument is no option; the text of a message goes into the input".to_owned()
-        }
-        _ => e,
-    })?;
+    // Errors get into logs, and what stands here may be the text of a message. So the errors for
+    // an agent repeat no word that is not in the list.
+    let strange = |name: &&str| !AGENT_OPTIONS.contains(name);
+    if command == "agent" && opts.iter().step_by(2).any(strange) {
+        return Err(
+            "an argument is no option of `swarm-kernel agent`, see `swarm-kernel agent --help`; \
+             the text of a message goes into the input"
+                .into(),
+        );
+    }
+    let options = options(&opts)?;
     let allow = |names: &[&str]| -> Result<(), String> {
         match options.keys().find(|k| !names.contains(k)) {
             Some(k) => Err(format!("unknown option {k}")),
@@ -687,7 +715,10 @@ mod tests {
             &["key", "--text"],
             &["key", "--credential-file", "/c"],
         ] {
-            assert!(agent(bad).is_err(), "{bad:?}");
+            let error = agent(bad).unwrap_err();
+            let words = ["member", "help", "body", "summary"];
+            let repeated = words.iter().find(|w| error.contains(&format!("--{w} ")));
+            assert_eq!(repeated, None, "{bad:?}: {error}");
         }
     }
 
