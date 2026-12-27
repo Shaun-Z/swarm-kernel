@@ -8,7 +8,7 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::sync::mpsc::channel;
@@ -1235,6 +1235,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_running_command_shows_no_token() {
+        use std::io::Read as _;
+
         let mut w = Pair::new();
         let alice = Shell::new(&mut w, "alice");
         let (home, relay) = relay(&w);
