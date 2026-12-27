@@ -636,6 +636,49 @@ An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
 - **Limits.** `bindings` and `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 5 (a closed set); settlement items at most 256 per call and 16,384 per transition; hand-back `intents` at most 2,815, `lineage` at most 1,791 and `deliveries` at most 4,096; one open transition per Swarm; `drain_timeout_ms` 1,000–3,600,000; `last_native_seq` at most 2^40, far above any real ledger (a host beyond it cannot switch).
 - **A message without a Swarm** also stops every switch to `kernel` (`corrupt_store`, §14.9). After the repair that §15.11 describes, the message is one from before the hand-back, as in the next point.
 - **Messages that stop a switch to `kernel`** (`open_deliveries`, §14.9). They are `queued` or `dispatching` rows of `deliveries` in a `native` Swarm, from before a hand-back that passed over them. They end by themselves at their deadline, `data.expires_at_ms` at the latest. An operator who does not want to wait ends a `queued` one with `delivery.resolve` and `cancel` (§7.1). Only for one that `cancel` refuses, because it is `dispatching`: with the kernel stopped, set `expires_at` of these rows to a time that has passed, and `hard_end` to the same value where it is not NULL. The next timer pass ends them by the normal rule (§8): `queued` becomes `expired`, or `uncertain` where `outcome_unknown` is set. None is sent.
+- **What the check at the start also compares.** These mark the Swarm too:
+  - What the migration extension keeps beside a Swarm or an intent (§15.12) is not there although the row of the kernel says that it is, or the other way round. A registered Swarm has a row in `paseo_swarms` and a created one has none; an intent says with `has_part` whether it has one in `paseo_intents`. Not only the start compares them: each request that reads both gets `corrupt_store`. Otherwise a lost row would read as a Swarm that nobody ever switched, which needs no approval (§12.4), or as work without a place. A part that names another Swarm marks both at the start. One that belongs to no intent is found only by the start. Put the row back from a copy of the ledger. Without a copy, set `has_part` to 0 for an intent that has ended; nothing is carried out by it any more. Delete a part that belongs to no intent.
+  - A committed switch (§14.8) has the time of its commit and no other has it; an open one has no closing time, and a closed one has it. The direction and the deadline of an open switch are the ones that its `paseo.swarm.mode.begin` asked for. In every phase, so are its Swarm, its `operation_id` and the four revisions it began at; if the Swarm differs, both Swarms are marked.
+  - The manifest of an open switch to `native` does not have the `manifest_digest` and `manifest_count` that its `paseo.swarm.mode.begin` answered. `paseo.swarm.mode.commit` compares them again and gets `corrupt_store`.
+  - The authority or the `mode_revision` of a Swarm is not what its last change left: a committed switch or an offline downgrade (§12.5), each of which raises the revision by one. The revision says which was the last, never a clock. A Swarm without either has revision 0 and the authority of its origin: `native` when it was registered, `kernel` when it was created.
+  - A placement was set by a driver (§14.8), but the `workspace` intent that this names, as long as it is stored, is not one of the Swarm that this driver reported as `done`. Or it is recorded who set a placement, and there is none.
+  - The items of a hand-back record are not the ones that its `handback_digest` was made of.
+  - A hand-back record is stored under another Swarm, `transition_id` or `handback_id` than its header names. If the Swarm differs, both Swarms are marked. `paseo.swarm.handback.get` and `paseo.swarm.handback.consume` compare it again and get `corrupt_store`; they mark the other Swarm only if the caller has it.
+  - A registered Swarm that is `native` with `mode_revision` 0, so one that was never under the kernel, has a row in `sessions`, `credentials`, `availability`, `lanes`, `seqs`, `messages`, `deliveries`, `idempotency`, `lineage`, `member_launch`, `spawn_history`, `proposals`, `intents`, `paseo_intents` or `paseo_handbacks`, whatever its state; or its `driver_epoch`, `worker_generation`, `lineage_revision` or `placement_revision` is not 0, it has a placement, or a grant for it has an `attach_epoch` other than 0. No kernel writes any of these, so the ledger was changed, or the record of a switch was lost. The log names the tables. Put the ledger back from a copy. Without a copy, only a human who is sure that the Swarm was never under the kernel removes them. First revoke the principals that the rows name, or rotate them with `--leaked`: both work beside the mark. A rotation without `--leaked` ends no session. Then, with the kernel stopped:
+
+    ```sql
+    DELETE FROM idempotency WHERE swarm = '<swarm_id>';
+    DELETE FROM deliveries WHERE swarm = '<swarm_id>';
+    DELETE FROM messages WHERE swarm = '<swarm_id>';
+    DELETE FROM lanes WHERE swarm = '<swarm_id>';
+    DELETE FROM seqs WHERE swarm = '<swarm_id>';
+    DELETE FROM availability WHERE swarm_id = '<swarm_id>';
+    DELETE FROM credentials WHERE swarm_id = '<swarm_id>';
+    DELETE FROM sessions WHERE swarm_id = '<swarm_id>';
+    DELETE FROM member_launch WHERE swarm_id = '<swarm_id>';
+    DELETE FROM spawn_history WHERE swarm_id = '<swarm_id>';
+    DELETE FROM lineage WHERE swarm_id = '<swarm_id>';
+    DELETE FROM proposals WHERE swarm_id = '<swarm_id>';
+    DELETE FROM paseo_intents WHERE swarm_id = '<swarm_id>';
+    DELETE FROM intents WHERE swarm_id = '<swarm_id>';
+    DELETE FROM paseo_handbacks WHERE swarm_id = '<swarm_id>';
+    UPDATE swarm_authority SET driver_epoch = 0, worker_generation = 0, lineage_revision = 0,
+        placement_revision = 0 WHERE swarm_id = '<swarm_id>';
+    UPDATE paseo_swarms SET placement_project = '', placement_workspace = '', placed_by = ''
+        WHERE swarm_id = '<swarm_id>';
+    UPDATE grants SET attach_epoch = 0, worker_generation = 0, kinds = ''
+        WHERE swarm_id = '<swarm_id>';
+    ```
+  - A consumed hand-back or a closed comparison window has no time or no reason, or one of them that is not over has it.
+- **Who asked for a member** (§12.2). The list of who asked is compared with that of the parent also for a member that a switch brought. That it lacks a driver of an approved proposal, or names nobody, is compared only for a member that no switch brought. In a `native` Swarm no list is compared with that of the parent, because a parent can get a longer list while the Swarm is `native`. That is also why the list of a member that has ended is not compared with that of its parent.
+- A parent that only a policy brought has a lineage row only while a switch had imported it.
+- A lost authority record cannot be written from what the other rows say, because a wrong authority or `mode_revision` could take away the approval (§12.4).
+- An open `rebind` is compared, and settled after the repair, like a `reset`.
+- The comparison of the manifest of an open switch may fail at the start, as that of a pending proposal, because `paseo.swarm.mode.commit` repeats it. Of the stored answers, the check also reads that of an open `paseo.swarm.mode.begin`.
+- The passphrase of an operator that seems to have none matters more here: without a passphrase an operator acts on a `native` Swarm without an approval (§12.4). `swarm downgrade` asks for the passphrase and then answers as for a wrong one, like `swarm adopt`.
+- **Reads and writes.** A switch and a downgrade read all deliveries of the Swarm, and so notice damage in one that ended. The commit of a switch looks for what it ends in the tables, never by an index. For the store limit of §13.4, one window adds at most what a full window may hold. The timer pass closes comparison windows beside a damaged Swarm as it does everything else. `paseo.swarm.register` answers `not_found` like `swarm.create` when the stored Project of its locator cannot be read.
+- **After the repair,** a session whose generation a switch retired (`switch_retired`), or whose generation ended before the last switch to `kernel`, is left alone (§14.9).
+- **A command on one Swarm reads no other.** `swarm downgrade`, `swarm downgrade prepare` and `swarm receipt consume` run beside a damaged Swarm, as long as the ledger passes the check at the start. `swarm downgrade prepare` refuses with `corrupt_store` while a stored grant names no Swarm, like `swarm adopt`.
 
 **§12.6 Offline adoption**
 
