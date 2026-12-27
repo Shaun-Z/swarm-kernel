@@ -980,14 +980,16 @@ A process of the same OS user can read the file (R1), and so can an agent with a
   |---|---|---|
   | `no_answer` | No answer, and the kernel may have carried it out | yes |
   | `not_reached` | The kernel was not reachable | yes |
-  | `busy`, `conflict`, `internal` | This error code (§6) | yes |
+  | `busy`, `internal` | This error code (§6) | yes |
+  | `conflict` | This error code without a reason, or with the reason `transition_in_progress` (§14.13) | yes |
+  | `lasting_conflict` | `conflict` with any other reason, also with one that the program does not know. `reason` in the result says more | no |
   | every other code of §6 | This error code | no |
   | `unknown_code` | An error code that the program does not know | no |
   | `access_ended` | The credential was refused, or speaks for another session now | no |
   | `no_credential` | There is no credential file that the program can use | no |
   | `invalid_input` | The program refused the input | no |
   | `too_large` | The call is too large for the kernel | no |
-  | `unreadable_answer` | An answer that does not fit the call | no |
+  | `unreadable_answer` | An answer that does not fit the call. For `swarm_ack` also one that leaves a message out or has a word for it that the program does not know: then `results` is there too and says `unknown` for that message | no |
 - A call takes at most about 10 seconds, with every repeat. A connection that is not used for 30 seconds is closed, because all sessions share a limited number (§15.3).
 
 **MCP.** One JSON-RPC 2.0 message per line of at most 1,048,576 bytes; a longer line and a batch are refused. The server serves the revisions 2024-11-05 to 2025-11-25, which begin with `initialize`, and 2026-07-28, in which every request names its version. It sends no request and no notification, and writes no log.
@@ -1018,6 +1020,8 @@ The command is Unix-only so far: elsewhere no credential file passes the checks,
 **Credential.** `--credential-file <path>` or the variable `SWARM_KERNEL_CREDENTIAL_FILE` names the file, as an absolute path; an empty variable counts as none. When both are there and name different files, the command ends before it reads one. The commands use no token of an operator or driver and do not read `SWARM_KERNEL_TOKEN_FILE`. Every process that an agent starts inherits its variables: **another harness that the agent starts, with an agent of its own, then acts as this member**, and the kernel cannot tell the two apart. Whoever starts one removes the variable first.
 
 **Output.** One JSON object, bounded by `--result-bytes` (§12.7). `--text` prints the same as lines for a human: every line of the text of a member begins with `| `, at most 76 columns are used, and control, format and other invisible characters stand as `\uXXXX`. The bound counts the bytes of the JSON object. A wrong option is reported on stderr only. A stdout that is closed from the start counts as `/dev/null`: the caller wants no result.
+
+**Sandboxes.** The commands need access to the credential file and to the socket of the kernel: a sandbox that forbids the socket looks like a kernel that is not reachable (exit code 4), and that does not pass by itself.
 
 **A command that is killed** before it prints its result leaves nothing behind that says whether the message was stored. Whoever may be killed makes a key first, with `agent key`, and puts it into the input of `agent send`. The same command, run again within 7 days, then stores the message at most once. A key from `agent key` or `agent send` works in the MCP server too, and the other way round. With a `retry_key`, a refusal of the kernel has exit code 5 too: the command cannot know whether an earlier one stored the message.
 

@@ -85,7 +85,10 @@ impl Refusal {
                 .get("code")
                 .and_then(Value::as_str)
                 .and_then(ErrorCode::parse),
-            reason: field("reason").and_then(Value::as_str).map(str::to_owned),
+            // One that is no text is there all the same, and not one that this client knows.
+            reason: field("reason")
+                .filter(|reason| !reason.is_null())
+                .map(|reason| reason.as_str().unwrap_or_default().to_owned()),
             retry_after: field("retry_after_ms")
                 .and_then(Value::as_u64)
                 .map(Duration::from_millis),

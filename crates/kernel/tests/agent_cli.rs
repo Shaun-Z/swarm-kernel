@@ -25,6 +25,7 @@ mod tests {
 
     const FILE: &str = "SWARM_KERNEL_CREDENTIAL_FILE";
     const SPEC: &str = include_str!("../../../protocol/SPEC.md");
+    const ERRORS: &str = include_str!("../../../protocol/schema/error.json");
 
     /// An agent that can run commands.
     #[derive(Clone)]
@@ -549,6 +550,114 @@ mod tests {
         }
     }
 
+    /// Every reason that the schema has for a `conflict`, also those of the extension.
+    fn conflict_reasons() -> Vec<String> {
+        let schema: Value = serde_json::from_str(ERRORS).unwrap();
+        let mut found = Vec::new();
+        for one in schema["$defs"]["conflict_data"]["oneOf"]
+            .as_array()
+            .unwrap()
+        {
+            let reason = &one["properties"]["reason"];
+            let list = reason["enum"].as_array().cloned();
+            for name in list.unwrap_or_else(|| vec![reason["const"].clone()]) {
+                found.push(name.as_str().unwrap().to_owned());
+            }
+        }
+        assert!(found.len() > 30, "{found:?}");
+        found
+    }
+
+    /// What the result of a send says when the kernel answered it with a `conflict`. With a key
+    /// the end is unknown, and a repeat is advised only for what passes by itself.
+    fn check_conflict(reason: &Value, key: Option<&str>, v: &Value, end: Option<i32>) {
+        let at = format!("{reason} {key:?} {v} {end:?}");
+        let name = reason.as_str().unwrap_or("not a text");
+        let alone = match name {
+            "transition_in_progress" => (texts::NOT_NOW, 4),
+            "capability_required" => (texts::TOO_OLD, 3),
+            "already_committed" => (texts::STORED_SOMEHOW, 0),
+            _ => (texts::NOT_NOW, 3),
+        };
+        let Some(key) = key.filter(|_| name != "already_committed") else {
+            assert_eq!(v["status"], alone.0, "{at}");
+            assert!(end.is_none_or(|end| end == alone.1), "{at}");
+            assert_eq!(v.get("this_call"), None, "{at}");
+            return;
+        };
+        assert!(end.is_none_or(|end| end == 5), "{at}");
+        assert_eq!(v["retry_key"], json!(key), "{at}");
+        if name == "transition_in_progress" {
+            assert_eq!(v["this_call"], "conflict", "{at}");
+        } else {
+            assert_eq!(v["this_call"], "lasting_conflict", "{at}");
+            assert_eq!(v["reason"], alone.0, "{at}");
+        }
+    }
+
+    #[test]
+    fn only_a_conflict_that_can_pass_is_told_as_one_to_repeat() {
+        let mut w = Pair::new();
+        let alice = Shell::new(&mut w, "alice");
+        let mut reasons: Vec<Value> = conflict_reasons().into_iter().map(Value::from).collect();
+        reasons.extend([json!("a_later_reason"), json!(""), json!(5), json!(["x"])]);
+        std::thread::scope(|s| {
+            // Two parts: the kernel limits the connections of one credential.
+            for part in reasons.chunks(reasons.len().div_ceil(2)) {
+                let (home, relay) = relay(&w);
+                let alice = alice.through(&home);
+                s.spawn(move || {
+                    let mut mcp = Mcp::start(&home, &alice.file, &[]);
+                    for reason in part {
+                        let error =
+                            json!({"code": "conflict", "message": "m", "data": {"reason": reason}});
+                        relay.every(every("message.send", error));
+                        for key in [None, Some(key::new().unwrap())] {
+                            let key = key.as_deref();
+                            let mut call = note("bob", &format!("{reason}{key:?}"));
+                            if let Some(key) = key {
+                                call["retry_key"] = json!(key);
+                            }
+                            let ran = alice.send(&call);
+                            check_conflict(reason, key, &ran.v, Some(ran.code));
+                            let got = mcp.tool("swarm_send", call);
+                            check_conflict(reason, key, &got.v, None);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(w.messages().len(), 0);
+    }
+
+    /// The first answer is lost and the repeat of the same call meets a lasting `conflict`.
+    #[test]
+    fn a_lasting_conflict_after_a_lost_answer_is_not_told_as_one_to_repeat() {
+        let mut w = Pair::new();
+        let id = w.agent("bob").send("alice", "one").id().to_owned();
+        let alice = Shell::new(&mut w, "alice");
+        for (reason, this_call, said) in [
+            ("a_later_reason", "lasting_conflict", json!(texts::NOT_NOW)),
+            ("transition_in_progress", "conflict", Value::Null),
+        ] {
+            for method in ["message.send", "message.ack"] {
+                let (home, relay) = relay(&w);
+                let through = alice.through(&home);
+                let error = json!({"code": "conflict", "message": "m", "data": {"reason": reason}});
+                let next = relay.clone();
+                relay.lose(method, move || next.every(every(method, error)));
+                let ran = if method == "message.send" {
+                    through.send(&note("bob", reason))
+                } else {
+                    through.run(&["ack", "--message-id", &id])
+                };
+                assert_eq!(ran.code, 5, "{ran:?}");
+                assert_eq!(ran.v["this_call"], this_call, "{ran:?}");
+                assert_eq!(ran.v["reason"], said, "{ran:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_acknowledgement_is_done_only_when_the_kernel_answered_for_every_message() {
         let mut w = Pair::new();
@@ -581,9 +690,11 @@ mod tests {
             // An answer that says too little is told for each message, an unreadable one for all.
             let whole = ran.v.get("results").is_some();
             assert_eq!(whole, results.is_array(), "{ran:?}");
-            if !whole {
-                assert_eq!(ran.v["this_call"], "unreadable_answer");
-            }
+            let this_call = (code == 5).then(|| json!("unreadable_answer"));
+            assert_eq!(ran.v.get("this_call"), this_call.as_ref(), "{ran:?}");
+            let input = json!({"message_ids": ids, "unread_ok": true});
+            let got = Mcp::start(&home, &alice.file, &[]).tool("swarm_ack", input);
+            assert_eq!(got.v.get("this_call"), this_call.as_ref(), "{got:?}");
         }
         assert_eq!(alice.run(&args).code, 0);
     }

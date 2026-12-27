@@ -286,6 +286,14 @@ pub fn why(why: &Why) -> &'static str {
 pub const CALL_INVALID: &str = "invalid_input";
 /// What it says when the kernel gave an answer that does not fit.
 pub const CALL_NOT_OURS: &str = "unreadable_answer";
+/// What it says for a `conflict` that does not pass by itself.
+const CALL_LASTING: &str = "lasting_conflict";
+
+/// Whether this is a `conflict` that another try does not end. A reason that the program does
+/// not know counts as one.
+fn is_lasting_conflict(refusal: &Refusal) -> bool {
+    refusal.is(ErrorCode::Conflict) && refused(refusal).1 != End::Later
+}
 
 /// What a call got whose end is unknown, as one of the fixed values of SPEC §12.7: the error
 /// code of a refusal, or what happened instead.
@@ -297,6 +305,7 @@ pub fn this_call(why: &Why, maybe_done: bool) -> &'static str {
         Why::NoCredential => "no_credential",
         Why::TooOld => ErrorCode::UnsupportedVersion.as_str(),
         Why::TooLarge => "too_large",
+        Why::Refused(r) if is_lasting_conflict(r) => CALL_LASTING,
         Why::Refused(r) => r.code.map_or("unknown_code", ErrorCode::as_str),
     }
 }
@@ -305,6 +314,8 @@ pub fn this_call(why: &Why, maybe_done: bool) -> &'static str {
 pub fn beside_unknown(w: &Why) -> Option<&'static str> {
     match w {
         Why::Ended | Why::NoCredential | Why::TooOld => Some(why(w)),
+        // None of its sentences says that nothing was stored.
+        Why::Refused(r) if is_lasting_conflict(r) => Some(why(w)),
         Why::Refused(r) => match r.code {
             Some(ErrorCode::Forbidden | ErrorCode::NotFound) => Some(NOT_NOW),
             Some(ErrorCode::Busy) => Some(LATER),
@@ -356,10 +367,10 @@ mod tests {
 
     #[test]
     fn a_repeat_is_advised_for_what_can_pass_by_itself() {
-        let refusal = |code| {
+        let refusal = |code, reason: Option<&str>| {
             Why::Refused(Refusal {
                 code,
-                reason: None,
+                reason: reason.map(str::to_owned),
                 retry_after: Some(Duration::ZERO),
             })
         };
@@ -371,8 +382,18 @@ mod tests {
             Why::TooLarge,
         ]
         .into_iter()
-        .chain(ErrorCode::ALL.map(|c| refusal(Some(c))))
-        .chain([refusal(None)]);
+        .chain(ErrorCode::ALL.map(|c| refusal(Some(c), None)))
+        .chain([refusal(None, None)])
+        .chain(
+            [
+                "transition_in_progress",
+                "capability_required",
+                "not_kernel_authority",
+                "a_later_reason",
+                "",
+            ]
+            .map(|r| refusal(Some(ErrorCode::Conflict), Some(r))),
+        );
         for why in whys {
             for maybe_done in [false, true] {
                 let word = format!("`{}`", this_call(&why, maybe_done));

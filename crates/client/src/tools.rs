@@ -984,6 +984,8 @@ impl Tools {
         #[derive(Serialize)]
         struct Out<'a> {
             status: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            this_call: Option<&'a str>,
             meaning: BTreeMap<&'a str, &'a str>,
             results: Vec<Acknowledged<'a>>,
         }
@@ -994,13 +996,15 @@ impl Tools {
             .copied()
             .filter(|(word, _)| results.iter().any(|(_, r)| r == word))
             .collect();
-        let end = if results.iter().any(|(_, r)| *r == "unknown") {
-            End::Unknown
+        // The answer left a message out, or has a word that this program does not know.
+        let (this_call, end) = if results.iter().any(|(_, r)| *r == "unknown") {
+            (Some(texts::CALL_NOT_OURS), End::Unknown)
         } else {
-            End::Done
+            (None, End::Done)
         };
         let mut answer = Answer::ok(&Out {
             status: texts::ACKNOWLEDGED,
+            this_call,
             meaning,
             results: results
                 .into_iter()

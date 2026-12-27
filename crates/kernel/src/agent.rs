@@ -194,7 +194,8 @@ Exit code, and what this command did:
   2  The input or an option is wrong. Nothing was done.
   3  The kernel refuses this. Nothing was done. Another try right away does not help; the
      sentence in the result says more.
-  4  The kernel is not reachable or has too much to do. Nothing was done. Try again later.
+  4  The kernel is not reachable or has too much to do. Nothing was done. Try again later. In
+     a sandbox that forbids the socket of the kernel, every try ends like this.
   5  It is not known whether it was done. `this_call` in the result says what happened.
   6  Your access has ended, or the credential file cannot be used. Nothing was done.
 A command takes at most about 10 seconds, and send up to 30 more to read its input.

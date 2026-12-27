@@ -121,7 +121,8 @@ fn fold(out: &mut String, before: &str, line: &str) {
         let shown = escape::json(c.encode_utf8(&mut [0; 4]));
         // A character outside ASCII may be two columns wide.
         let wide = if shown.is_ascii() { shown.len() } else { 2 };
-        if width.saturating_add(wide) > WIDTH {
+        // What follows the last space may be too long for a row by itself.
+        while width.saturating_add(wide) > WIDTH && !row.is_empty() {
             let (at, until) = space.take().unwrap_or((row.len(), width));
             let rest = row.split_off(at);
             for part in [before, &row, "\n"] {
@@ -183,6 +184,54 @@ mod tests {
         assert!(got.lines().count() == 3, "{got}");
         assert!(got.lines().all(|l| l.trim_end().ends_with("word")), "{got}");
         assert_eq!(got.split_whitespace().count(), 41);
+    }
+
+    /// A space, then an escape, then a long word: the row after the fold can be full again.
+    #[test]
+    fn no_text_makes_a_line_too_wide() {
+        let mut state = 7_u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        let mut folded = 0;
+        for _ in 0..3_000 {
+            let mut body = String::new();
+            for _ in 0..=next(12) {
+                let piece = ["a", " ", "漢", "\u{202e}", "\u{1b}", "\n", "\\"][next(7)];
+                body.push_str(&piece.repeat(1 + next(80)));
+            }
+            let json = serde_json::json!({"items": [{"from_member": {"body": body}}]});
+            let got = lines(&json.to_string());
+            let mut text = String::new();
+            for line in got.lines() {
+                let columns: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+                assert!(columns <= WIDTH, "{columns} {line:?} {body:?}");
+                folded += usize::from(columns > WIDTH - 6);
+                if let Some(own) = line.strip_prefix("    | ") {
+                    text.push_str(own);
+                }
+            }
+            // Only spaces and the ends of lines may be lost.
+            let shown: String = body
+                .split('\n')
+                .map(|line| {
+                    line.chars()
+                        .map(|c| escape::json(c.encode_utf8(&mut [0; 4])).to_string())
+                        .collect::<String>()
+                })
+                .collect();
+            let plain = |s: &str| s.replace(' ', "");
+            let text = plain(&text);
+            assert_eq!(
+                text.strip_prefix("body:").unwrap(),
+                plain(&shown),
+                "{body:?}"
+            );
+        }
+        assert!(folded > 3_000, "{folded}");
     }
 
     #[test]
