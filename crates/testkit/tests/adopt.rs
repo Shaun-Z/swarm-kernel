@@ -802,6 +802,9 @@ mod tests {
             "DELETE FROM audit WHERE kind = 'swarm.created'".to_owned(),
             later("swarm", "'swarm.adopted'"),
             later("swarm", "CAST(x'ff' AS TEXT)"),
+            later("swarm", "'x'"),
+            later("swarm", "''"),
+            later("NULL", "'x'"),
             later("'x'", "kind"),
             later("NULL", "kind"),
         ] {
@@ -809,10 +812,18 @@ mod tests {
             let got = adopted_after(&mut k, &s, &sql);
             assert_eq!(got, Err(ErrorCode::CorruptStore), "{sql}");
         }
-        // The same event of another Swarm says nothing about this one.
-        let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
-        let sql = later(&format!("'{SWARM}'"), "kind");
-        assert_eq!(adopted_after(&mut k, &s, &sql), Ok(maker));
+        // An event of another Swarm says nothing about this one, and neither does one of a kind
+        // that gives nobody a Swarm.
+        let other = format!("'{SWARM}'");
+        for sql in [
+            later(&other, "kind"),
+            later(&other, "'x'"),
+            later("swarm", "'policy.committed'"),
+            later("NULL", "'principal.created'"),
+        ] {
+            let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
+            assert_eq!(adopted_after(&mut k, &s, &sql), Ok(maker), "{sql}");
+        }
     }
 
     /// Only a revocation takes a Swarm away from an operator. One that is live has lost its

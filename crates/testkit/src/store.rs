@@ -20,10 +20,10 @@ use swarm_kernel_core::credential::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, DrainAtStart, GIVEN_EVENTS, HandbackConsume, HandbackMeta, HandbackPart,
-    HandbackRecord, HandedBack, ManifestItem, ModeChange, OFFLINE_ABORT_REASON, OwnCounter,
-    Registration, Revisions, SettlementRecord, SwitchStep, SwitchStore, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord, operator_given,
+    ADOPTED_ABORT_REASON, DrainAtStart, HandbackConsume, HandbackMeta, HandbackPart,
+    HandbackRecord, HandedBack, Handover, ManifestItem, ModeChange, OFFLINE_ABORT_REASON,
+    OwnCounter, Registration, Revisions, SettlementRecord, SwitchStep, SwitchStore, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord, gave, operator_given,
 };
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -1193,11 +1193,10 @@ impl SwitchStore for MemoryStore {
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
         let t = self.read()?;
-        let given = |r: &&AuditRow| r.swarm == Some(*swarm) && GIVEN_EVENTS.contains(&r.event.kind);
-        Ok(t.audit
-            .iter()
-            .rev()
-            .find(given)
+        let said = |r: &AuditRow| gave(swarm, r.swarm, Some(r.event.kind));
+        let last = t.audit.iter().rev().find(|r| said(r) != Handover::No);
+        Ok(last
+            .filter(|r| said(r) == Handover::Yes)
             .and_then(|r| operator_given(r.event.kind, &r.actor.to_string(), &r.event.detail)))
     }
 

@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord, PlacementOrigin};
 use swarm_kernel_core::ext_paseo::switch::{
-    ADOPTED_ABORT_REASON, Adoption, Disposition, DrainAtStart, GIVEN_EVENTS, HandbackConsume,
-    HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, HandedBack, ManifestItem,
-    ModeChange, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions, SettlementKind,
-    SettlementRecord, SwitchCommit, SwitchStep, SwitchStore, SwitchWrite, TransitionDetail,
-    TransitionPhase, TransitionRecord, operator_given,
+    ADOPTED_ABORT_REASON, Adoption, Disposition, DrainAtStart, HandbackConsume,
+    HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord, HandedBack, Handover,
+    ManifestItem, ModeChange, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Revisions,
+    SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchStore, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord, gave, operator_given,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::operator::GrantId;
@@ -1015,27 +1015,26 @@ impl SwitchStore for SqliteStore {
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
         self.read(Of::Nobody("audit"), |c| {
             // The kernel is stopped when this runs: a scan of the audit is fine.
-            let [created, registered, adopted] = GIVEN_EVENTS;
             let mut stmt = c
                 .prepare(
-                    "SELECT swarm, kind, actor, detail FROM audit NOT INDEXED
-                     WHERE swarm = ?1 OR kind IN (?2, ?3, ?4) ORDER BY id DESC",
+                    "SELECT swarm, kind, actor, detail FROM audit NOT INDEXED ORDER BY id DESC",
                 )
                 .map_err(|e| sql_err(&e))?;
-            let mut rows = stmt
-                .query(params![swarm.to_string(), created, registered, adopted])
-                .map_err(|e| sql_err(&e))?;
+            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
             while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
                 let text = |i| row.get::<_, String>(i).ok();
                 let of = text(0).and_then(|s| s.parse::<SwarmId>().ok());
-                let (Some(of), Some(kind)) = (of, text(1)) else {
-                    return Ok(None);
-                };
-                if of == *swarm && GIVEN_EVENTS.contains(&kind.as_str()) {
-                    let (Some(actor), Some(detail)) = (text(2), text(3)) else {
-                        return Ok(None);
-                    };
-                    return Ok(operator_given(&kind, &actor, &detail));
+                let kind = text(1);
+                match gave(swarm, of, kind.as_deref()) {
+                    Handover::No => {}
+                    Handover::Doubt => return Ok(None),
+                    Handover::Yes => {
+                        let (Some(kind), Some(actor), Some(detail)) = (kind, text(2), text(3))
+                        else {
+                            return Ok(None);
+                        };
+                        return Ok(operator_given(&kind, &actor, &detail));
+                    }
                 }
             }
             Ok(None)

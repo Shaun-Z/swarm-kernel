@@ -6,6 +6,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
+    use swarm_kernel_core::ext_paseo::other_events::OTHER_EVENTS;
+    use swarm_kernel_core::ext_paseo::switch::GIVEN_EVENTS;
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_testkit::audit_kinds::AUDIT_KINDS;
     use swarm_kernel_testkit::vectors::{
@@ -364,6 +366,8 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     read(&path, out);
+                } else if path.ends_with("ext_paseo/other_events.rs") {
+                    // A list of the kinds: no event is written there.
                 } else {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
@@ -384,6 +388,9 @@ mod tests {
             table.is_sorted_by(|a, b| a < b),
             "one entry for a kind, in order"
         );
+        let mut listed = [&OTHER_EVENTS[..], &GIVEN_EVENTS].concat();
+        listed.sort_unstable();
+        assert_eq!(listed, table, "each kind gives a Swarm to somebody or not");
         let found = dotted(&sources);
         let mut gone = table.clone();
         gone.retain(|kind| found.iter().all(|(name, _)| name != kind));

@@ -2,6 +2,7 @@
 //! kernel (SPEC §14.9), its settlements, the hand-back record and the registration and
 //! placement refs that the migration extension stores. Pure.
 
+use super::other_events::OTHER_EVENTS;
 use crate::authority::{AuthMethod, Authority, PlacementOrigin, UnknownName, text_enum};
 use crate::ids::{
     HandbackId, MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId,
@@ -442,6 +443,30 @@ pub fn operator_given(kind: &str, actor: &str, detail: &str) -> Option<OperatorI
     actor.parse().ok()
 }
 
+/// What an audit event says about who has a Swarm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// Nothing: it is of another Swarm, or of a kind that gives none.
+    No,
+    /// It gave the Swarm to somebody ([`operator_given`]).
+    Yes,
+    /// It may have: its kind is none of the kernel, or cannot be read, or it does not say of
+    /// which Swarm it is.
+    Doubt,
+}
+
+/// What the event of `kind` about the Swarm `of` says about `swarm`. `None` is what cannot be
+/// read.
+pub fn gave(swarm: &SwarmId, of: Option<SwarmId>, kind: Option<&str>) -> Handover {
+    if kind.is_some_and(|k| OTHER_EVENTS.contains(&k)) || of.is_some_and(|of| of != *swarm) {
+        Handover::No
+    } else if of.is_some() && kind.is_some_and(|k| GIVEN_EVENTS.contains(&k)) {
+        Handover::Yes
+    } else {
+        Handover::Doubt
+    }
+}
+
 /// The offline adoption's write (SPEC §12.6). In one transaction the store checks
 /// that the Swarm's authority, revisions, `driver_epoch` and open transition are the
 /// ones given, that `operator` is not revoked and still at `operator_epoch`, that no
@@ -578,8 +603,8 @@ pub trait SwitchStore {
     /// compared value changed or the transition is not open.
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError>;
     /// Who got the Swarm last (SPEC §12.6), by the last of its [`GIVEN_EVENTS`]. `None` when
-    /// there is none, when it names no operator, and when a later event may be one: its kind or
-    /// its Swarm cannot be read.
+    /// there is none, when it names no operator, and when a later event may be one
+    /// ([`Handover::Doubt`]).
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
     /// What the last hand-back of `swarm` left, when it is certain that `last_origin_seq` is the
     /// highest number of its node: the row can be read, the node's counter is the same (no

@@ -4,6 +4,7 @@
 //! extension capability (SPEC §15.6): whether a member may read or propose the model
 //! guide is the presence of `paseo:read` or `paseo:swarm.propose`.
 
+pub mod other_events;
 pub mod plan;
 pub mod shadow;
 pub mod switch;
