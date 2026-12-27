@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_proto::frame::{MAX_FRAME, PRE_AUTH_MAX_FRAME};
+use swarm_kernel_proto::frame::PRE_AUTH_MAX_FRAME;
 
 use crate::schema::Registry;
 
@@ -346,6 +346,7 @@ fn pump(
     mut change: impl FnMut(Vec<u8>) -> Vec<Vec<u8>>,
 ) {
     use std::io::{Read as _, Write as _};
+    use swarm_kernel_proto::frame::MAX_FRAME;
     let mut copy = || -> std::io::Result<()> {
         loop {
             let mut head = [0; 4];

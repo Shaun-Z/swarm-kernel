@@ -688,8 +688,7 @@ mod tests {
         ("intents", "depends_on", "empty"),
     ];
 
-    #[test]
-    fn a_repair_brings_nothing_of_the_holder_back() {
+    fn a_repair_brings_nothing_of_the_holder_back(p: Part) {
         let sound = sound();
         let file = sound.dir.join("ledger.sqlite3");
         let db = open(&file);
@@ -699,7 +698,10 @@ mod tests {
                 &db,
                 &format!("SELECT name FROM pragma_table_info('{table}')"),
             );
-            let rows = texts(&db, &format!("SELECT CAST(rowid AS TEXT) FROM {table}"));
+            let rows = texts(
+                &db,
+                &format!("SELECT CAST(rowid AS TEXT) FROM {table} ORDER BY rowid"),
+            );
             for row in &rows {
                 for column in &columns {
                     let cell = (table, row.parse().unwrap(), column.clone());
@@ -723,6 +725,7 @@ mod tests {
                 }
             }
         }
+        let cases = p.take(cases);
         let of_swarm = swarms(&db);
         drop(db);
         let wrong = Mutex::new(Vec::new());
@@ -770,7 +773,10 @@ mod tests {
             }
         });
         // The others are values that no kernel opens.
-        assert!(ran.load(Ordering::Relaxed) > 3000, "{ran:?}");
+        // More than 3000 over all parts.
+        let ran = ran.load(Ordering::Relaxed);
+        assert!(ran.saturating_mul(p.of) > 3000, "{ran}");
+        println!("{ran} of {} cases", cases.len());
         let wrong = wrong.into_inner().unwrap();
         assert!(
             wrong.is_empty(),
@@ -779,6 +785,8 @@ mod tests {
             &wrong[..wrong.len().min(80)]
         );
     }
+
+    in_parts!(a_repair_brings_nothing_of_the_holder_back: part_0 part_1 part_2 part_3 part_4);
 
     /// Work for a member that ended, or a member whose work ended, that damage kept open: the
     /// start after the repair closes it before a driver is offered it.
@@ -793,7 +801,7 @@ mod tests {
             );
             let rows = format!(
                 "SELECT CAST(rowid AS TEXT) FROM {table}
-                 WHERE member_id IN ('a-direct', 'a-approved')"
+                 WHERE member_id IN ('a-direct', 'a-approved') ORDER BY rowid"
             );
             for row in texts(&db, &rows) {
                 for column in &columns {

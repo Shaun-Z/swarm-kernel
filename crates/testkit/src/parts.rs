@@ -11,6 +11,10 @@ pub struct Part {
 impl Part {
     /// Every `of`-th case, beginning with number `n`. The parts together are the whole list,
     /// each case once.
+    ///
+    /// Every part is a test in a process of its own and makes the list anew, so the list must
+    /// have the same order each time. Sort what comes from random IDs, and give a query an
+    /// `ORDER BY`: otherwise one case runs twice and another one never.
     pub fn take<T>(self, cases: Vec<T>) -> Vec<T> {
         let cases = cases.into_iter().enumerate();
         cases

@@ -1183,7 +1183,7 @@ mod tests {
         all_sequences(false, steps(3), p);
     }
 
-    in_parts!(who_can_act_after_any_sequence_of_changes: part_0 part_1);
+    in_parts!(who_can_act_after_any_sequence_of_changes: part_0 part_1 part_2 part_3 part_4);
 
     fn who_can_act_after_any_sequence_from_a_native_swarm(p: Part) {
         all_sequences(true, steps(3), p);
@@ -1429,8 +1429,7 @@ mod tests {
 
     /// Beside an open session that cannot be read, a change of authority is refused and
     /// changes nothing. After the repair it does what it does in a sound Swarm.
-    #[test]
-    fn no_change_goes_past_a_session_that_cannot_be_read() {
+    fn no_change_goes_past_a_session_that_cannot_be_read(p: Part) {
         let mut cases = Vec::new();
         for (old, how) in [
             (false, 'b'),
@@ -1453,7 +1452,7 @@ mod tests {
                 }
             }
         }
-        let cases = part(cases);
+        let cases = p.take(part(cases));
         let did = sweep(&cases, |(old, how, name, column, value, restart)| {
             let mut w = if *old {
                 from_before(*how)
@@ -1508,6 +1507,8 @@ mod tests {
         });
         println!("{did} of {}", cases.len());
     }
+
+    in_parts!(no_change_goes_past_a_session_that_cannot_be_read: part_0 part_1 part_2);
 
     /// How somebody leaves the policy and the lineage beside the hidden row.
     const LEAVES: [&str; 4] = ["", "remove", "stop_all", "policy"];
@@ -1728,8 +1729,7 @@ mod tests {
     /// member on `native`, and nothing else says then whose session it is. A hand-back is
     /// refused only when it names somebody who is a member; what it passes over ends at the
     /// next switch.
-    #[test]
-    fn no_switch_goes_past_a_session_that_names_no_swarm() {
+    fn no_switch_goes_past_a_session_that_names_no_swarm(p: Part) {
         let mut cases = Vec::new();
         for native in [false, true] {
             for most in 0..=steps(2) {
@@ -1738,7 +1738,7 @@ mod tests {
                 }
             }
         }
-        let cases = part(cases);
+        let cases: Vec<_> = part(cases).into_iter().enumerate().collect();
         let world = |native: bool, steps: &str| {
             let w = if native {
                 World::native()
@@ -1750,18 +1750,26 @@ mod tests {
             Some(w)
         };
         let count = std::sync::Mutex::new(BTreeMap::<String, u32>::new());
-        sweep(&cases, |(native, steps)| {
+        sweep(&cases, |(n, (native, steps))| {
             let Some(w) = world(*native, steps) else {
                 return Ok(false);
             };
-            let (kernel, open) = (w.kernel, w.open());
+            let (kernel, mut open) = (w.kernel, w.open());
+            // The parts count the same rows, and the IDs of sessions are random.
+            open.sort();
             let of: Vec<bool> = open.iter().map(|(m, ..)| w.is_member(m)).collect();
             drop(w);
+            // The sequences take very different times, so each part has a share of every one.
+            let mut n = *n;
             for ((name, epoch, _), member) in open.iter().zip(of) {
                 for (to, hows) in [("x", ['b', 'n']), (NOWHERE, ['o', 'k'])] {
                     let how = hows[usize::from(!kernel)];
                     for leave in LEAVES {
                         for late in 0..3 {
+                            n = n.wrapping_add(1);
+                            if n.checked_rem(p.of) != Some(p.n) {
+                                continue;
+                            }
                             let w = world(*native, steps).unwrap();
                             let all = w.open();
                             let same = |s: &&(String, u64, String)| s.0 == *name && s.1 == *epoch;
@@ -1780,6 +1788,8 @@ mod tests {
         });
         println!("CASES {:?}", count.into_inner().unwrap());
     }
+
+    in_parts!(no_switch_goes_past_a_session_that_names_no_swarm: part_0 part_1 part_2 part_3 part_4);
 
     /// What a row without a Swarm may have lost besides, and whether it still says that the
     /// session is over. Without a readable end the row is open.
