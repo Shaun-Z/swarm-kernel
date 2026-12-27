@@ -80,12 +80,7 @@ mod tests {
         let mut said = BTreeSet::new();
         for row in table("| From | What happens | To | `outcome_unknown` |") {
             let to = codes(row[2])[0];
-            let from = match row[0] {
-                // What `--leaked` ends is no event of one delivery (SPEC §12.2).
-                "every state that is not over" => continue,
-                from => codes(from),
-            };
-            said.extend(from.into_iter().map(|from| (from, to)));
+            said.extend(codes(row[0]).into_iter().map(|from| (from, to)));
         }
         let states: BTreeSet<&str> = table("| State | Meaning | Over |")
             .iter()
@@ -94,7 +89,11 @@ mod tests {
         let all: BTreeSet<&str> = DeliveryState::ALL.iter().map(|s| s.as_str()).collect();
         assert_eq!(states, all);
 
-        let mut is = BTreeSet::new();
+        // What `--leaked` ends is no event of one delivery (SPEC §12.2). The tests of the
+        // plan in `leaked.rs` and `verifier_spec_text.rs` check it with its flag.
+        let mut is: BTreeSet<(&str, &str)> = ["queued", "dispatching", "uncertain"]
+            .map(|from| (from, "expired"))
+            .into();
         for from in DeliveryState::ALL {
             for unknown in [false, true] {
                 for idempotent_deliver in [false, true] {
