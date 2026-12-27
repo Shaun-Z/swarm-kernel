@@ -2002,6 +2002,158 @@ mod tests {
         );
     }
 
+    /// The delivery ID of message `n` of [`exposure_fixture`].
+    fn dlv(n: u64) -> String {
+        format!("dlv_{n}123456789ABCDEFGHJKMNPQRS")
+    }
+
+    /// Open deliveries: 1 waits and nobody saw it, 2 waits in the thread that bob is going to
+    /// read, 3 may have been handed over, 4 waits and was shown before, and 5 waits again after
+    /// it may have been handed over: it ends `uncertain`, which says enough.
+    fn exposure_fixture() -> Value {
+        let mut f = fixture();
+        let mut messages: Vec<Value> = (1..=5).map(|n| message(n, "alice", "bob")).collect();
+        messages[1]["thread_id"] = json!("read");
+        messages[2]["to_member_id"] = json!("lead");
+        let mut deliveries: Vec<Value> = (1..=5).map(|n| delivery(&dlv(n), n)).collect();
+        deliveries[2]["state"] = json!("uncertain");
+        deliveries[2]["outcome_unknown"] = json!(true);
+        deliveries[2]["lease_epoch"] = json!(1);
+        for n in [3, 4] {
+            deliveries[n]["exposed"] = json!(true);
+        }
+        deliveries[4]["outcome_unknown"] = json!(true);
+        deliveries[4]["lease_epoch"] = json!(1);
+        f["messages"] = json!(messages);
+        f["deliveries"] = json!(deliveries);
+        f
+    }
+
+    /// bob logs in and lists the messages of one thread. He acknowledges none.
+    fn bob_reads() -> [Value; 2] {
+        let issue = json!({"swarm_id": SWARM, "ceiling": [],
+            "session": {"session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": 1}});
+        [
+            driver("issue", "session.credential.issue", issue),
+            json!({"name": "inbox", "session_of": "issue", "method": "message.inbox",
+                "params": {"thread_id": "read"}}),
+        ]
+    }
+
+    /// One item of `deliveries` in a hand-back record. `fields` are its last ones.
+    fn handed_back(n: u64, before: &str, after: &str, fields: &Value) -> Value {
+        let to = if n == 3 { "lead" } else { "bob" };
+        let mut item = json!({"delivery_id": dlv(n),
+            "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": n},
+            "from_member_id": "alice", "to_member_id": to,
+            "state": {"before": before, "after": after}, "outcome_unknown": false});
+        merge_into(&mut item, fields);
+        item
+    }
+
+    fn merge_into(item: &mut Value, fields: &Value) {
+        for (name, value) in fields.as_object().unwrap() {
+            item[name] = value.clone();
+        }
+    }
+
+    /// The record of a hand-back says which of the ended messages the recipient may have read
+    /// (SPEC §15.16): the state alone does not. Here the driver drains one of them, which is
+    /// refused, and bob reads another while the switch waits.
+    #[test]
+    fn a_handback_names_every_message_that_may_have_been_read() {
+        let b = begin_params("op-b");
+        let mut f = exposure_fixture();
+        grant(&mut f, &b);
+        let [issue, inbox] = bob_reads();
+        let refused = json!({"delivery_id": dlv(1), "lease_epoch": 1,
+            "outcome": {"kind": "refused", "retryable": false, "reason": "no"}});
+        let settled = |n, more: Value| {
+            let mut fields = json!({"reason": "switch_abandoned"});
+            merge_into(&mut fields, &more);
+            handed_back(n, "queued", "expired", &fields)
+        };
+        f["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(message(6, "lead", "alice"));
+        f["deliveries"]
+            .as_array_mut()
+            .unwrap()
+            .push(delivery(&dlv(6), 6));
+        let mut unseen = settled(6, json!({}));
+        unseen["from_member_id"] = json!("lead");
+        unseen["to_member_id"] = json!("alice");
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                issue,
+                step("b", "operator", "paseo.swarm.mode.begin", b),
+                inbox,
+                driver("lease", "driver.lease", json!({"max": 1})),
+                driver("report", "driver.report", refused),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                get("deliveries", "operator", "deliveries"),
+                {"name": "show", "receipt_show": {"params": {
+                    "use_results": {"handback_id": "c.handback_id"}}}}
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "lease", "leases": [dlv(1)]},
+                    {"name": "deliveries", "result_fields": {"deliveries": [
+                        handed_back(1, "queued", "failed", &json!({"exposed": true})),
+                        settled(2, json!({"exposed": true})),
+                        handed_back(3, "uncertain", "uncertain", &json!({"outcome_unknown": true})),
+                        settled(4, json!({"exposed": true})),
+                        handed_back(5, "queued", "uncertain", &json!({"outcome_unknown": true,
+                            "reason": "switch_abandoned"})),
+                        unseen
+                    ]}},
+                    {"name": "show", "result_fields": {
+                        "handback.deliveries.1.exposed": true}}
+                ]
+            }),
+        );
+    }
+
+    /// The same after an offline downgrade, which leaves nothing but the record. What
+    /// `swarm receipt show` prints is the same record, and its digest still fits.
+    #[test]
+    fn an_offline_handback_names_every_message_that_may_have_been_read() {
+        let [issue, inbox] = bob_reads();
+        let settled = |n, more: Value| {
+            let mut fields = json!({"reason": "downgraded"});
+            merge_into(&mut fields, &more);
+            handed_back(n, "queued", "expired", &fields)
+        };
+        run(
+            json!({"fixture": exposure_fixture(), "steps": [
+                attach(),
+                issue,
+                inbox,
+                offline("d", dparams("op-d", 0, 1)),
+                {"name": "show", "receipt_show": {"params": {
+                    "use_results": {"handback_id": "d.handback.header.handback_id"}}}},
+                receipt_consume("consume", "d", "op-d", "op-consume")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "d", "result_fields": {"handback.deliveries": [
+                        settled(1, json!({})),
+                        settled(2, json!({"exposed": true})),
+                        handed_back(3, "uncertain", "uncertain", &json!({"outcome_unknown": true})),
+                        settled(4, json!({"exposed": true})),
+                        handed_back(5, "queued", "uncertain", &json!({"outcome_unknown": true,
+                            "reason": "downgraded"}))
+                    ]}},
+                    {"name": "show", "same_result_as": "d"},
+                    {"name": "consume", "result_has": ["consumed"]}
+                ]
+            }),
+        );
+    }
+
     /// Every compare-and-set field refuses with `revision_mismatch`; an
     /// already-`native` Swarm (also one with an open `fencing_in` transition) with
     /// `already_in_mode` (Lead ruling #1506 item 2); the same `operation_id` with

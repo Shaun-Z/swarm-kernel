@@ -45,6 +45,7 @@ use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
 
 use crate::caller::Caller;
+use crate::content::exposed;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
 use crate::methods::Outcome;
@@ -889,15 +890,10 @@ impl<S: Store> Service<S> {
                 outcome_unknown: i.outcome_unknown,
             })?);
         }
-        let settled_now: BTreeMap<DeliveryId, (StateWire, bool)> = write
+        let settled_now: BTreeMap<DeliveryId, (DeliveryState, bool)> = write
             .deliveries
             .iter()
-            .map(|w| {
-                (
-                    w.delivery_id,
-                    (StateWire::from(w.next.state), w.next.outcome_unknown),
-                )
-            })
+            .map(|w| (w.delivery_id, (w.next.state, w.next.outcome_unknown)))
             .collect();
         let mut delivery_items: Vec<Vec<u8>> = Vec::with_capacity(reported_deliveries.len());
         for d in reported_deliveries {
@@ -914,15 +910,19 @@ impl<S: Store> Service<S> {
             let (after, unknown) = settled_now
                 .get(&d.delivery_id)
                 .copied()
-                .unwrap_or((StateWire::from(d.status.state), d.status.outcome_unknown));
+                .unwrap_or((d.status.state, d.status.outcome_unknown));
             delivery_items.push(canon(&HandbackDeliveryWire {
                 delivery_id: Str(d.delivery_id),
                 message_id: MessageIdWire::from_core(d.message_id).ok_or(KernelError::Internal)?,
                 from_member_id: Str(d.sender.clone()),
                 to_member_id: Str(d.recipient.clone()),
-                state: BeforeAfter { before, after },
+                state: BeforeAfter {
+                    before,
+                    after: StateWire::from(after),
+                },
                 reason: abandoned.contains(&d.delivery_id).then_some(Str(reason)),
                 outcome_unknown: unknown,
+                exposed: exposed(d.exposed, after),
             })?);
         }
         if delivery_items.len() > MAX_HANDBACK_DELIVERIES {

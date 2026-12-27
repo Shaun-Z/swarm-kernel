@@ -23,6 +23,7 @@ use crate::ext_paseo::switch::{SettledCount, SwarmModeGetResult};
 use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
 use crate::wire::{
     DriverBinding, GrantWire, MessageIdWire, PolicyGetResult, PolicyWire, SessionRef, StateWire,
+    marked, unmarked,
 };
 
 // Hand-back caps (SPEC §14.10; Lead rulings #1510, #1516, #1519). They hold by
@@ -77,8 +78,8 @@ use crate::wire::{
 //
 // Size (measured by `the_worst_case_record_fits_the_documented_size`, every field
 // at its longest): a lineage record is at most 8,717 canonical bytes (8,192 of them
-// grants), an intent 944 and a delivery 461. At the caps the record is at most
-// 1,791 * 8,717 + 2,815 * 944 + 4,096 * 461 = 20,157,763 bytes (about 19.2 MiB).
+// grants), an intent 944 and a delivery 476. At the caps the record is at most
+// 1,791 * 8,717 + 2,815 * 944 + 4,096 * 476 = 20,219,203 bytes (about 19.3 MiB).
 // The online commit holds the items once (they move into the store write), besides the
 // Swarm's stored lineage rows and intents it reads to build them.
 
@@ -262,6 +263,9 @@ pub struct HandbackDeliveryWire {
     )]
     pub reason: Option<Str<SettlementReason>>,
     pub outcome_unknown: bool,
+    /// The recipient may have read it, which `state.after` does not say (SPEC §15.9).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub exposed: bool,
 }
 
 /// The stored record: what `handback_digest` covers.
@@ -532,7 +536,7 @@ mod tests {
                     "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                     "from_member_id": "lead", "to_member_id": "kid",
                     "state": state("queued", "expired"), "reason": "switch_abandoned",
-                    "outcome_unknown": false},
+                    "outcome_unknown": false, "exposed": true},
                 {"delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
                     "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
                     "from_member_id": "kid", "to_member_id": "lead",
@@ -674,7 +678,7 @@ mod tests {
             "from_member_id": member, "to_member_id": member,
             "state": {"before": delivery_state, "after": delivery_state},
             "reason": longest(SettlementReason::ALL, SettlementReason::as_str),
-            "outcome_unknown": false}));
+            "outcome_unknown": false, "exposed": true}));
         // Any one item fits a page at the minimum `max_frame` (P3-23), beside the
         // fields around the items and the 512 bytes kept for the response envelope.
         let around = serde_json::to_vec(&SwarmHandbackGetResult::Deliveries {

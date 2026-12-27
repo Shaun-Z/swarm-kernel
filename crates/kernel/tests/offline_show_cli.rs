@@ -97,8 +97,8 @@ mod tests {
                 "to_member_id": "bob", "admitted_at_utc_ms": NOW}],
             "deliveries": [{"delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
                 "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
-                "state": "queued", "outcome_unknown": false, "lease_epoch": 0,
-                "lease_open": false, "expires_at_utc_ms": NOW + 1_800_000}]
+                "state": "queued", "outcome_unknown": false, "exposed": true,
+                "lease_epoch": 0, "lease_open": false, "expires_at_utc_ms": NOW + 1_800_000}]
         })
     }
 
@@ -462,6 +462,10 @@ mod tests {
         assert_eq!(out.json(), record);
         assert_eq!(out.stdout, format!("{record}\n"));
         assert_eq!(record["consumed"], Value::Null);
+        // The message ended, and bob may have read it.
+        let delivery = &record["handback"]["deliveries"][0];
+        assert_eq!(delivery["state"]["after"], "expired");
+        assert_eq!(delivery["exposed"], json!(true));
         let consumed = home.consume(&record, "c-1").json();
         assert_eq!(consumed["consumed"]["consumer_operation_id"], json!("c-1"));
         assert_eq!(

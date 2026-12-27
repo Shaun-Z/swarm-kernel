@@ -1321,6 +1321,10 @@
         },
         "outcome_unknown": {
           "type": "boolean"
+        },
+        "exposed": {
+          "description": "Present when state.after is queued, expired or failed and the recipient may have read the message (SPEC §15.9).",
+          "const": true
         }
       },
       "required": [
