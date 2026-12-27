@@ -3399,6 +3399,15 @@ fn principal_live(t: &Tables, who: &PrincipalRef) -> Option<bool> {
 }
 
 /// As `SqliteStore`: whether what the credential rests on holds now.
+/// As [`CredentialStore::named_member`] says.
+fn named_member(t: &Tables, c: &Credential) -> Option<MemberId> {
+    let named = match t.sessions.get(&c.session) {
+        Some(s) => s.member == c.member,
+        None => t.used.contains_key(&(c.swarm, c.member.clone())),
+    };
+    named.then(|| c.member.clone())
+}
+
 fn credential_stands(t: &Tables, c: &Credential) -> bool {
     session_current_t(t, &c.swarm, &c.session, c.epoch)
         && t.sessions
@@ -3496,7 +3505,8 @@ fn settle_by(
             };
         }
         if expired {
-            credential_audit(t, at, *swarm, c.expired_event());
+            let member = named_member(t, &c);
+            credential_audit(t, at, *swarm, c.expired_event(member.as_ref()));
             continue;
         }
         let n = counts.entry(cause.as_str()).or_default();
@@ -3881,6 +3891,10 @@ impl CredentialStore for MemoryStore {
         Ok(session_current_t(self.read()?, swarm, session, epoch))
     }
 
+    fn named_member(&self, credential: &Credential) -> Result<Option<MemberId>, StoreError> {
+        Ok(named_member(self.read()?, credential))
+    }
+
     fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
         Ok(credential_stands(self.read()?, credential))
     }
@@ -3917,13 +3931,14 @@ impl CredentialStore for MemoryStore {
                 .collect();
             let mut moved = Vec::new();
             for id in named {
+                let member = t.credentials.get(&id).and_then(|(c, _)| named_member(t, c));
                 let event = {
                     let Some((c, _)) = t.credentials.get_mut(&id) else {
                         return Err(StoreError::Conflict);
                     };
                     if c.expired_at(at) {
                         c.state = CredentialState::Expired { at };
-                        c.expired_event()
+                        c.expired_event(member.as_ref())
                     } else {
                         c.state = CredentialState::Revoked {
                             at,

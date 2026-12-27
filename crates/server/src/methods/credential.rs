@@ -4,6 +4,8 @@
 //! random source, hashed for the store, and never written to the operation store,
 //! the audit log, a note or an error.
 
+use std::collections::BTreeMap;
+
 use swarm_kernel_core::authz::{Decision, ceiling_delegable, effective_grants};
 use swarm_kernel_core::binding::SessionOwner;
 use swarm_kernel_core::credential::{
@@ -14,7 +16,7 @@ use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{Effective, LineageState};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    MonoMs, PrincipalRef, ReliedSession, SessionRecord, StoreError, WallMs,
+    AuditEvent, MonoMs, PrincipalRef, ReliedSession, SessionRecord, StoreError, WallMs,
 };
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::credential::{
@@ -391,13 +393,25 @@ impl<S: Store> Service<S> {
                     })?
             }
         };
+        // A name that cannot be told apart from something pasted into the column is not shown,
+        // and it does not stop the revocation.
+        let ending = match which {
+            Revoke::One(id) => self.store.credential(&id).map(|c| c.into_iter().collect()),
+            Revoke::Session(s) => self.store.live_credentials(&swarm, &s),
+        };
+        let named: BTreeMap<_, _> = ending
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| Some((c.credential_id, self.store.named_member(c).ok()??)))
+            .collect();
         let mut revoked = self.store.revoke_credentials(&swarm, which, now, &|c| {
+            let member = named.get(&c.credential_id).map(MemberId::as_str);
             audit(
                 "credential.revoked",
                 format!(
                     "credential {} member {} session {}/{} by {who}",
                     c.credential_id,
-                    c.member,
+                    member.unwrap_or("unreadable"),
                     c.session,
                     c.epoch.get()
                 ),
@@ -622,6 +636,11 @@ impl<S: Store> Service<S> {
         !self.is_damaged(swarm) && matches!(self.session_live(id, None), Ok(true))
     }
 
+    fn expired_event(&self, c: &Credential) -> AuditEvent {
+        let member = self.store.named_member(c).ok().flatten();
+        c.expired_event(member.as_ref())
+    }
+
     /// Records the first observation of `id`'s expiry at `now` (SPEC §15.3): from
     /// then on it stays dead whatever the clock does. A failed write is left to the
     /// timer; the credential is refused either way.
@@ -630,7 +649,7 @@ impl<S: Store> Service<S> {
             return;
         };
         if c.state == CredentialState::Live && c.expired_at(now) {
-            let event = c.expired_event();
+            let event = self.expired_event(&c);
             let _ = self.store.expire_credential(id, now, event);
         }
     }
@@ -639,7 +658,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn credential_tick(&mut self, now: WallMs, mono: MonoMs) {
         if let Ok(due) = self.store.credentials_expiring(now, EXPIRE_BATCH) {
             for c in due {
-                let event = c.expired_event();
+                let event = self.expired_event(&c);
                 let _ = self.store.expire_credential(&c.credential_id, now, event);
             }
         }

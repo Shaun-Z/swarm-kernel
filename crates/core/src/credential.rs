@@ -132,11 +132,12 @@ impl Credential {
         now.0 >= self.expires_at.0
     }
 
-    /// The audit event of its recorded expiry.
-    pub fn expired_event(&self) -> AuditEvent {
+    /// The audit event of its recorded expiry. `member` is what
+    /// [`CredentialStore::named_member`] says.
+    pub fn expired_event(&self, member: Option<&MemberId>) -> AuditEvent {
         expired_event(
             Some(&self.credential_id),
-            Some(&self.member),
+            member,
             Some(&self.session),
             Some(self.epoch),
             self.expires_at,
@@ -144,7 +145,8 @@ impl Credential {
     }
 }
 
-/// The audit event of a recorded expiry. `None` is a value that the store cannot read.
+/// The audit event of a recorded expiry. `None` is a value that the store cannot read, or a
+/// member that is not the one of the session.
 pub fn expired_event(
     id: Option<&CredentialId>,
     member: Option<&MemberId>,
@@ -351,6 +353,10 @@ pub trait CredentialStore {
     /// one, and its issuer may act ([`crate::traits::PrincipalStore::live_principal`]).
     /// The write fence of a session principal asks the same.
     fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError>;
+    /// The member of `credential` as an audit event may name it: the one of its session, or,
+    /// when that cannot be read, an ID that its Swarm has used. `None` is anything else. A token
+    /// that somebody pasted into the column reads as a name, and the audit is never pruned.
+    fn named_member(&self, credential: &Credential) -> Result<Option<MemberId>, StoreError>;
     /// Creates a credential in one transaction with its audit event and, for an
     /// operator call, the operation. Re-checks that the session is current and the
     /// issuer may act, and counts the limits at `now`.

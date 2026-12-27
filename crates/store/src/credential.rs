@@ -12,7 +12,7 @@ use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
     PER_SESSION, PER_SWARM, Revoke, ended_event, expired_event, lasts,
 };
-use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, LineageState};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
@@ -589,6 +589,13 @@ fn session_over(
     }
 }
 
+/// Whether the member of the credential `c` is a name that the audit may show
+/// ([`CredentialStore::named_member`]).
+const MEMBER_NAMED: &str = "COALESCE(
+    (SELECT s.member = c.member FROM sessions AS s WHERE s.session_id = c.session_id),
+    EXISTS (SELECT 1 FROM used_members AS u NOT INDEXED
+        WHERE u.swarm_id = c.swarm_id AND u.member_id = c.member))";
+
 /// Writes the event of the credential in `row`, whose time had passed at `expires_at` before
 /// the write that noticed it. The rest of the row need not be readable.
 pub(crate) fn note_expired(
@@ -602,7 +609,11 @@ pub(crate) fn note_expired(
     }
     let event = tx
         .query_row(
-            "SELECT credential_id, member, session_id, epoch FROM credentials WHERE rowid = ?1",
+            &format!(
+                "SELECT c.credential_id, CASE WHEN {MEMBER_NAMED} THEN c.member END,
+                    c.session_id, c.epoch
+                 FROM credentials AS c WHERE c.rowid = ?1"
+            ),
             [row],
             |r| {
                 let epoch = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
@@ -801,6 +812,16 @@ impl CredentialStore for SqliteStore {
         Ok(uncertain_is_none(current.map(Some))? == Some(true))
     }
 
+    fn named_member(&self, credential: &Credential) -> Result<Option<MemberId>, StoreError> {
+        let named = self.conn.query_row(
+            &format!("SELECT {MEMBER_NAMED} FROM credentials AS c WHERE c.credential_id = ?1"),
+            [credential.credential_id.to_string()],
+            |r| r.get::<_, bool>(0),
+        );
+        let named = named.optional().map_err(|e| sql_err(&e))?;
+        Ok((named == Some(true)).then(|| credential.member.clone()))
+    }
+
     fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
         // As `stands_in`, with the damage recorded: a session row is its Swarm's, an
         // issuer's nobody's.
@@ -883,19 +904,16 @@ impl CredentialStore for SqliteStore {
                     if changed != 1 {
                         return Err(StoreError::Conflict);
                     }
-                    push_audit(
-                        tx,
-                        AuditCtx {
-                            at,
-                            swarm: Some(swarm),
-                            delivery: None,
-                        },
-                        &if expired {
-                            cred.expired_event()
-                        } else {
-                            audit(&cred)
-                        },
-                    )?;
+                    let ctx = AuditCtx {
+                        at,
+                        swarm: Some(swarm),
+                        delivery: None,
+                    };
+                    if expired {
+                        note_expired(tx, ctx, row, cred.expires_at)?;
+                    } else {
+                        push_audit(tx, ctx, &audit(&cred))?;
+                    }
                     faults.check(points::CREDENTIAL_AFTER_ROW)?;
                     if !expired {
                         moved.push(cred.credential_id);
