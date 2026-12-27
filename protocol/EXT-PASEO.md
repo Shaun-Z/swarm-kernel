@@ -496,6 +496,44 @@ What stands here holds beside the rule of the core with the same number.
     - every listed driver, and that each may be given any member: the commit names the bindings, and it needs no approval. Until then whoever holds the operator's token chooses them;
     - what an earlier period left open, and the shadow window that the commit closes. These can still change and are not bound.
 
+**§14.2 Swarm authority record, lookup and Driver attachment**
+
+- **More fields of the record**, shown by `paseo.swarm.mode.get`:
+
+  | Field | Meaning |
+  |---|---|
+  | `authority: native` | Paseo decides (the plugin's mode `off` or `shadow`). `kernel` is the plugin's `kernel_primary` |
+  | `native_mode` | `off` or `shadow`, as last recorded by a switch; informational. The kernel does not track off↔shadow changes |
+  | `mode_revision` | Unsigned; 0 for a Swarm that was never switched; +1 per committed switch or downgrade. A revision above 0 marks a **managed** Swarm |
+  | `transition` | Absent, or the open switch (§14.9) |
+  | `driver_epoch` | Also advanced by every switch commit and every downgrade (online or offline) |
+
+  Newly registered Swarms start `native`, `off`, revision 0.
+- **Native Swarms**, whether the kernel had them before or never: the native path decides, so such a Swarm gets no session, message or lease from the kernel. The refused methods are `session.bind`, `message.send`, `message.get` and `message.list` with `viewer` (§14.11), `driver.lease`, `driver.report`, `driver.intents`, `driver.intent_report`, `driver.availability` and `member.*`. A retained Driver credential therefore cannot open a parallel kernel path after a rollback. Operator reads stay available (message reads token-only, shadow reads as §12.4), and so does `delivery.resolve` for work the downgrade left `uncertain`. `intent.resolve` is refused because the native host owns the sessions its open intents name, and the next switch to `kernel` ends those intents (§14.9).
+- **`paseo.swarm.mode.get`** (operator, driver). Params: `swarm_id`. Result: the record, plus `policy_revision`, `lineage_revision` and the last committed transition (`transition_id`, `operation_id`, `from`, `to`, `committed_at_ms`, `auth_method`): the one that began at the highest `mode_revision`, whatever the wall clock did since. An offline downgrade is not a transition (§12.5), so it leaves this field unchanged. On a managed native Swarm the result also has `last_handback` `{handback_id, handback_digest}`: the hand-back record (§14.10) that made the Swarm `native`, online or offline. It is the one whose `mode_revision.after` is the Swarm's `mode_revision`; a managed native Swarm without it is a damaged store (`corrupt_store`). It is absent on a `kernel` Swarm and on one that was never switched. Reading and consuming the record stay operator methods. Not gated; no message content.
+- **Registration refs.** `swarm.register` takes an optional `registration`: `{project_ref, workspace_ref, team_title}` (opaque Paseo Project and Workspace references and the human-readable team title, 1–240 bytes as `thread_title`; no paths). They are recorded with the Swarm and never interpreted. Swarms registered without them simply lack them; `swarm.list` then leaves them out, and a client shows them as unknown and never infers them. A natural-key hit does not change recorded refs.
+- **`swarm.list`** with the echo also has `registration?`, `registration_revision`, `native_mode` and `mode_revision` in each entry for an operator. A matching title is no proof that a Swarm belongs to a host, and `paseo.swarm.register` is never used for recovery. The echo adds nothing for a driver or an observer, and an observer always has it (§13.1).
+- **`operation.lookup`**: the result is filtered as §15.12 says for a connection without the echo.
+- **`driver.attach`**: with the echo the result also has `mode_revision`. It is accepted while no transition is open, and also during a `draining_out` transition (§14.9) under the unchanged rules for the `worker_generation`. During `fencing_in` it gets `conflict` / `transition_in_progress`. During `draining_out`, the frozen manifest belongs to the transition and is kept across attachments: an attachment accepted then, like the one it supersedes, may lease only manifest items (§14.9).
+- **Revocation.** A switch commit and a downgrade supersede the attachment too. So a wedged but connected attached worker cannot block a switch: the commit revokes its attachment and lapses its leases.
+- **Admission gate.** While a transition is open (§14.9), these new admissions get `conflict` / `transition_in_progress`: `message.send`, `member.spawn`, `member.approve`, `policy.commit`, `member.reset`, `paseo.placement.change` and `session.open`.
+
+**§14.3 Effective membership and member state**
+
+- Shadow facts and observations are never read for the state of a member (§14.12).
+- A switch does not change to whom an ID belongs: a member that it imports under a used ID is the member that had the ID before (§14.9). The host knows no used IDs while the Swarm is `native`, so an ID that the host gave to somebody else there also imports as the same member.
+- `session.bind` can also complete a `rebind` intent. The switch imports existing sessions through the `bindings` of `paseo.swarm.mode.commit` instead (§14.9).
+
+**§14.4 Lineage**
+
+- Only a switch import makes a later `generation` of a `member_id`, and only the import of a Role without `grants` makes a member without them (§14.9). An import also raises `lineage_revision`.
+- A switch can import a member with a session below one without a session (§14.9). When the upper one ends as `never_bound`, the lower one ends with it.
+- The caps on the grants of a member also hold for the import of `paseo.swarm.mode.begin` with `to: kernel` (`invalid_params`). They keep every hand-back lineage item within one page (§14.10).
+
+**§14.5 `spawn_policy`**
+
+- The kernel enforces it only while the authority is `kernel`. On a `native` Swarm a policy may have members with `parent_member_id` (§15.12).
+
 **§12.6 Offline adoption**
 
 - **An open switch.** Step 3 also shows the open transition that will be aborted, and step 4 also compares it, or its absence, with what was shown. Step 4 closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches.

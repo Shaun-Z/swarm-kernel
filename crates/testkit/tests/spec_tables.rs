@@ -36,8 +36,8 @@ mod tests {
         let mut out = String::new();
         for c in text.chars() {
             match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
+                '(' => depth = depth.saturating_add(1),
+                ')' => depth = depth.saturating_sub(1),
                 _ if depth == 0 => out.push(c),
                 _ => {}
             }
