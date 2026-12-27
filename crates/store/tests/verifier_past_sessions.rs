@@ -911,6 +911,37 @@ mod tests {
         }
     }
 
+    /// A `last_epoch` that is no number of the protocol says nothing. It does not say that the
+    /// member never had a session, also when the rows of its sessions are lost.
+    #[test]
+    fn an_unreadable_last_epoch_is_not_zero() {
+        for value in ["-1", "9007199254740992"] {
+            for lost in [false, true] {
+                let mut w = World::new();
+                w.renew("bob");
+                let session = w.session("bob");
+                w.end(&session).unwrap();
+                let intent = w.plan("bob", "create");
+                assert_eq!(w.last_epoch("bob"), 2);
+                if lost {
+                    assert_eq!(
+                        w.sql(&format!("DELETE FROM past_sessions WHERE {}", of("bob"))),
+                        2
+                    );
+                }
+                w.one(&format!(
+                    "UPDATE used_members SET last_epoch = {value} WHERE {}",
+                    named("bob")
+                ));
+                let case = format!("{value}, sessions lost {lost}");
+                let got = w.bind("bob", &intent);
+                assert_eq!(got, Err("corrupt_store".into()), "{case}");
+                assert_eq!(w.last_epoch("bob").to_string(), value, "{case}");
+                w.start_marks(&case);
+            }
+        }
+    }
+
     /// (L5) After the highest epoch there is none, and a request for one changes nothing.
     #[test]
     fn the_epoch_never_wraps() {
@@ -1172,6 +1203,34 @@ mod tests {
             w.other_works("a lost name");
             // Another Swarm never had the name.
             w.spawn_in(OTHER, "kid").unwrap();
+        }
+    }
+
+    /// The policy alone still knows a configured member that never had a session. Nobody gets
+    /// its name: a generated member of that name would act with the Role of the configured one,
+    /// whatever grants it was spawned with.
+    #[test]
+    fn a_name_that_only_the_policy_knows_is_used() {
+        for lost in [false, true] {
+            let mut w = World::new();
+            let now = w.done("operator", "policy.get", &json!({"swarm_id": SWARM}));
+            let mut policy = now["policy"].clone();
+            let carol = json!({"member_id": "carol", "role_id": "w", "pool": "p"});
+            policy["members"].as_array_mut().unwrap().push(carol);
+            let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op(), "plan": []});
+            w.gated("policy.commit", &p).unwrap();
+            if lost {
+                w.one(&format!(
+                    "DELETE FROM used_members WHERE {}",
+                    named("carol")
+                ));
+            }
+            let got = w.spawn_in(SWARM, "carol");
+            assert!(got.is_err(), "lost {lost}: {got:?}");
+            assert_eq!(w.number("SELECT COUNT(*) FROM lineage"), 0, "lost {lost}");
+            assert_eq!(w.number("SELECT COUNT(*) FROM intents"), 0, "lost {lost}");
+            w.other_works("a lost record of a configured member");
         }
     }
 
