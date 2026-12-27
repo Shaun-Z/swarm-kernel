@@ -243,7 +243,10 @@ mod tests {
                 o.report("first", "unavailable", Some(WAIT));
             }
             if from == "probing" {
-                o.w.after(WAIT);
+                // Over exactly at its end, and not before.
+                o.w.after(WAIT.saturating_sub(1));
+                assert_eq!(o.state(), "unavailable");
+                o.w.after(1);
             }
             if open {
                 let p = json!({"sessions": [{"session": o.now(), "state": "idle"}]});
