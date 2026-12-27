@@ -1,0 +1,459 @@
+{
+  "id": "handback-exposed-offline",
+  "spec_section": "14.10",
+  "applies_to": "kernel",
+  "description": "SPEC §14.10, §15.9 and §15.16 — the record of an offline downgrade says of each ended delivery whether the recipient may have read the message: exposed is true for one that message.inbox listed. It is absent for one that nobody saw, and for an uncertain one, whose state says it. The receipt shows the same record and its digest is accepted.",
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "d",
+        "result_fields": {
+          "handback.deliveries": [
+            {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "from_member_id": "alice",
+              "message_id": {
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 1,
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+              },
+              "outcome_unknown": false,
+              "reason": "downgraded",
+              "state": {
+                "after": "expired",
+                "before": "queued"
+              },
+              "to_member_id": "bob"
+            },
+            {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "exposed": true,
+              "from_member_id": "alice",
+              "message_id": {
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 2,
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+              },
+              "outcome_unknown": false,
+              "reason": "downgraded",
+              "state": {
+                "after": "expired",
+                "before": "queued"
+              },
+              "to_member_id": "bob"
+            },
+            {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "from_member_id": "alice",
+              "message_id": {
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 3,
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+              },
+              "outcome_unknown": true,
+              "state": {
+                "after": "uncertain",
+                "before": "uncertain"
+              },
+              "to_member_id": "lead"
+            },
+            {
+              "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+              "exposed": true,
+              "from_member_id": "alice",
+              "message_id": {
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 4,
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+              },
+              "outcome_unknown": false,
+              "reason": "downgraded",
+              "state": {
+                "after": "expired",
+                "before": "queued"
+              },
+              "to_member_id": "bob"
+            },
+            {
+              "delivery_id": "dlv_5123456789ABCDEFGHJKMNPQRS",
+              "from_member_id": "alice",
+              "message_id": {
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 5,
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+              },
+              "outcome_unknown": true,
+              "reason": "downgraded",
+              "state": {
+                "after": "uncertain",
+                "before": "queued"
+              },
+              "to_member_id": "bob"
+            }
+          ]
+        }
+      },
+      {
+        "name": "show",
+        "same_result_as": "d"
+      },
+      {
+        "name": "consume",
+        "result_has": [
+          "consumed"
+        ]
+      }
+    ]
+  },
+  "input": {
+    "fixture": {
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "mode_revision": 1,
+          "native_mode": "off"
+        }
+      },
+      "deliveries": [
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "expires_at_utc_ms": 1700001800000,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "outcome_unknown": false,
+          "state": "queued"
+        },
+        {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "expires_at_utc_ms": 1700001800000,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "outcome_unknown": false,
+          "state": "queued"
+        },
+        {
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "expires_at_utc_ms": 1700001800000,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "outcome_unknown": true,
+          "state": "uncertain"
+        },
+        {
+          "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+          "expires_at_utc_ms": 1700001800000,
+          "exposed": true,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "outcome_unknown": false,
+          "state": "queued"
+        },
+        {
+          "delivery_id": "dlv_5123456789ABCDEFGHJKMNPQRS",
+          "expires_at_utc_ms": 1700001800000,
+          "exposed": true,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 5,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "outcome_unknown": true,
+          "state": "queued"
+        }
+      ],
+      "messages": [
+        {
+          "admitted_at_utc_ms": 1700000000000,
+          "body": "b",
+          "from_member_id": "alice",
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "summary": "s",
+          "thread_id": "t1",
+          "to_member_id": "bob"
+        },
+        {
+          "admitted_at_utc_ms": 1700000000000,
+          "body": "b",
+          "from_member_id": "alice",
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "summary": "s",
+          "thread_id": "read",
+          "to_member_id": "bob"
+        },
+        {
+          "admitted_at_utc_ms": 1700000000000,
+          "body": "b",
+          "from_member_id": "alice",
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "summary": "s",
+          "thread_id": "t1",
+          "to_member_id": "lead"
+        },
+        {
+          "admitted_at_utc_ms": 1700000000000,
+          "body": "b",
+          "from_member_id": "alice",
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "summary": "s",
+          "thread_id": "t1",
+          "to_member_id": "bob"
+        },
+        {
+          "admitted_at_utc_ms": 1700000000000,
+          "body": "b",
+          "from_member_id": "alice",
+          "message_id": {
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 5,
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "summary": "s",
+          "thread_id": "t1",
+          "to_member_id": "bob"
+        }
+      ],
+      "passphrases": [
+        "operator"
+      ],
+      "policy": {
+        "concurrency": {
+          "expiry_minutes": 30,
+          "pools": {
+            "claude": 1,
+            "codex": 4
+          }
+        },
+        "format": 2,
+        "members": [
+          {
+            "member_id": "lead",
+            "pool": "claude",
+            "role_id": "orchestrator"
+          },
+          {
+            "member_id": "alice",
+            "pool": "codex",
+            "role_id": "worker"
+          },
+          {
+            "member_id": "bob",
+            "pool": "codex",
+            "role_id": "worker"
+          }
+        ],
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ],
+            "role_id": "orchestrator"
+          },
+          {
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ],
+            "role_id": "worker"
+          }
+        ],
+        "spawn_policy": {
+          "allowed_pools": [
+            "codex"
+          ],
+          "auto_approve": true,
+          "max_depth": 2,
+          "max_generated_members": 6
+        }
+      },
+      "principals": {
+        "driver_a": {
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ],
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "kind": "driver",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "operator": {
+          "capabilities": [
+            "ext.paseo"
+          ],
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "kind": "operator",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other": {
+          "capabilities": [
+            "ext.paseo"
+          ],
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "kind": "operator",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "stranger": {
+          "capabilities": [
+            "ext.paseo"
+          ],
+          "id": "op_2123456789ABCDEFGHJKMNPQRS",
+          "kind": "operator",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "member_id": "bob",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "member_id": "lead",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "caller": "driver_a",
+        "connection": "w",
+        "method": "driver.attach",
+        "name": "attach",
+        "params": {
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-attach",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1
+        }
+      },
+      {
+        "caller": "driver_a",
+        "connection": "w",
+        "method": "session.credential.issue",
+        "name": "issue",
+        "params": {
+          "ceiling": [],
+          "session": {
+            "epoch": 1,
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS"
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "method": "message.inbox",
+        "name": "inbox",
+        "params": {
+          "thread_id": "read"
+        },
+        "session_of": "issue"
+      },
+      {
+        "name": "d",
+        "offline_downgrade": {
+          "operator": "operator",
+          "params": {
+            "expected_driver_epoch": 1,
+            "expected_lineage_revision": 0,
+            "expected_mode_revision": 1,
+            "expected_placement_revision": 0,
+            "expected_policy_revision": 1,
+            "native_mode": "off",
+            "operation_id": "op-d",
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        }
+      },
+      {
+        "name": "show",
+        "receipt_show": {
+          "params": {
+            "use_results": {
+              "handback_id": "d.handback.header.handback_id"
+            }
+          }
+        }
+      },
+      {
+        "name": "consume",
+        "receipt_consume": {
+          "params": {
+            "consumer_operation_id": "op-consume",
+            "operation_id": "op-d",
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "use_results": {
+              "handback_digest": "d.handback_digest",
+              "handback_id": "d.handback.header.handback_id"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
