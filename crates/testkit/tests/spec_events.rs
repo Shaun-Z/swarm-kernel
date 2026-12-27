@@ -9,8 +9,10 @@ mod spec;
 mod tests {
     use std::collections::BTreeSet;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use swarm_kernel_core::availability::{AvailabilityRecord, AvailabilityStore};
     use swarm_kernel_core::lineage::{Intent, IntentKind, IntentState};
+    use swarm_kernel_core::traits::Clock as _;
     use swarm_kernel_testkit::harness::SWARM;
 
     use super::spec::{ALICE, BOB, DRV, LEASE, World, codes, evidence, table};
@@ -186,6 +188,226 @@ mod tests {
         for i in new {
             assert_eq!(i.kind, IntentKind::Cleanup, "{at}");
             assert_eq!(i.replay_key, before.replay_key, "{at}");
+        }
+    }
+
+    // ------------------------------------------------------------ §14.15 availability
+
+    const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+    const WAIT: u64 = 60_000;
+
+    /// A member with a session, and what the kernel knows of its availability.
+    struct Outage {
+        w: World,
+        member: &'static str,
+        session: &'static str,
+    }
+
+    impl Outage {
+        /// The configured `bob` or the generated `kid`, in the state `from`. In `probing`,
+        /// `open` says whether a probe is open. With `reset`, a reset of the member waits.
+        fn new(generated: bool, from: &str, open: bool, reset: bool) -> Self {
+            let (member, session_id) = if generated {
+                ("kid", KID)
+            } else {
+                ("bob", BOB)
+            };
+            let session = |m, id| {
+                json!({"session_id": id, "member_id": m, "driver_id": DRV, "epoch": 1,
+                    "binding": {"kind": "paseo", "handle": format!("object-{m}")}})
+            };
+            let more = json!({
+            "sessions": [session("alice", ALICE), session("bob", BOB), session("kid", KID)],
+            "lineage": [{"member_id": "kid", "parent_member_id": "alice", "pool": "p",
+                "depth": 1, "state": "active", "activated_epoch": 1,
+                "grants": [{"capability": "team.message", "scope": "*"}]}],
+            "intents": if reset {
+                json!([{"intent_id": IT, "kind": "reset", "origin": "reset",
+                    "member_id": member, "replay_key": "k",
+                        "generation": generated.then_some(1),
+                    "expected_session": {"session_id": session_id, "epoch": 1}}])
+            } else {
+                json!([])
+            }});
+            let mut o = Self {
+                w: World::new(&["ack", "lifecycle", "availability"], &more),
+                member,
+                session: session_id,
+            };
+            // A message waits, so a probe can open.
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": ALICE, "epoch": 1},
+                "to": member, "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": "k"});
+            o.w.done("driver", 1, "message.send", &p);
+            if from != "available" {
+                o.report("first", "unavailable", Some(WAIT));
+            }
+            if from == "probing" {
+                o.w.after(WAIT);
+            }
+            if open {
+                let p = json!({"sessions": [{"session": o.now(), "state": "idle"}]});
+                o.w.done("driver", 1, "driver.occupancy", &p);
+                let leased = o.w.done("driver", 1, "driver.lease", &json!({"max": 4}));
+                assert_eq!(
+                    leased["leases"].as_array().map(Vec::len),
+                    Some(1),
+                    "{leased}"
+                );
+            }
+            assert_eq!(o.state(), from);
+            assert_eq!(o.record().is_some_and(|r| r.probe.is_some()), open);
+            o
+        }
+
+        fn now(&self) -> Value {
+            json!({"session_id": self.session, "epoch": 1})
+        }
+
+        fn record(&self) -> Option<AvailabilityRecord> {
+            let member = self.member.parse().expect("an ID");
+            let store = self.w.h.service.store();
+            store.availability(&self.w.h.swarm, &member).expect("read")
+        }
+
+        fn state(&self) -> &'static str {
+            self.record().map_or("available", |r| r.state.as_str())
+        }
+
+        fn report(&mut self, id: &str, state: &str, wait: Option<u64>) {
+            let mut p = json!({"swarm_id": SWARM, "session": self.now(), "report_id": id,
+                "state": state});
+            if state == "unavailable" {
+                p["reason"] = json!("network");
+            }
+            if let Some(ms) = wait {
+                p["retry_after_ms"] = json!(ms);
+            }
+            self.w.done("driver", 1, "driver.availability", &p);
+        }
+
+        /// What the row with these code words in "Event" says that happens.
+        fn happens(&mut self, event: &str, words: &[&str]) {
+            let one = json!({"swarm_id": SWARM, "member_id": self.member});
+            match words {
+                ["unavailable"] => self.report("second", "unavailable", None),
+                ["available"] => self.report("second", "available", None),
+                ["retry_after_ms"] => self.w.after(WAIT),
+                ["member.release"] => {
+                    self.w.operator("member.release", one);
+                }
+                ["session.bind"] => {
+                    let p = json!({"swarm_id": SWARM});
+                    let all = self.w.done("driver", 1, "driver.intents", &p);
+                    assert_eq!(all["intents"][0]["intent_id"], IT, "{} {all}", self.member);
+                    let p = json!({"swarm_id": SWARM, "member_id": self.member, "intent_id": IT,
+                        "binding": {"kind": "paseo", "handle": "new"}, "operation_id": "bind"});
+                    let bound = self.w.done("driver", 1, "session.bind", &p);
+                    assert_eq!(bound["session"]["epoch"], 2);
+                }
+                ["driver.attach", "availability"] => self.w.attach_as("lesser", 5),
+                [] if event == "the member is terminated or removed from the policy" => {
+                    if self.member == "kid" {
+                        let p = json!({"swarm_id": SWARM, "scope": "remove",
+                            "target_member_id": "kid"});
+                        self.w.operator("member.terminate", p);
+                    } else {
+                        self.w.remove_bob();
+                    }
+                }
+                _ => panic!("{event}"),
+            }
+        }
+    }
+
+    /// §14.15 "Changes of state": what each event does in each state, for a configured and for a
+    /// generated member. An event that no row names for a state changes nothing.
+    #[test]
+    fn the_table_of_changes_is_how_a_member_goes_out_and_comes_back() {
+        let rows = table("| From | Event | To |", 7);
+        let states = table("| State | Meaning | Leases to the member |", 3);
+        let states: BTreeSet<&str> = states.iter().map(|r| codes(r[0])[0]).collect();
+        let mut met = 0_u32;
+        for generated in [false, true] {
+            for row in &rows {
+                let from: BTreeSet<&str> = match row[0] {
+                    "any" => states.clone(),
+                    cell => codes(cell).into_iter().collect(),
+                };
+                assert!(!from.is_empty() && from.is_subset(&states), "{}", row[0]);
+                for (state, open) in [
+                    ("available", false),
+                    ("unavailable", false),
+                    ("probing", false),
+                    ("probing", true),
+                ] {
+                    let resets = codes(row[1]) == ["session.bind"];
+                    let mut o = Outage::new(generated, state, open, resets);
+                    let before = o.record();
+                    o.w.h.clock.advance(1);
+                    o.happens(row[1], &codes(row[1]));
+                    met = met.saturating_add(1);
+                    let at = format!("{generated} {state} {open}: {}", row[1]);
+                    if from.contains(state) {
+                        becomes(&o, before.as_ref(), row[2], &at);
+                    } else {
+                        assert_eq!(o.record(), before, "{at}");
+                    }
+                }
+            }
+        }
+        assert_eq!(met, 56);
+    }
+
+    /// The record is now what `cell` says.
+    #[track_caller]
+    fn becomes(o: &Outage, before: Option<&AvailabilityRecord>, cell: &str, at: &str) {
+        let now = o.record();
+        let same = |r: &AvailabilityRecord| {
+            let before = before.expect("a record");
+            assert_eq!((r.reason, r.since), (before.reason, before.since), "{at}");
+        };
+        match (cell, now) {
+            (
+                "`available`"
+                | "record deleted; its deliveries follow §14.3. A later member with \
+               the same ID starts without a record",
+                None,
+            ) => {}
+            ("`probing`", Some(r)) => {
+                assert_eq!(
+                    (r.state.as_str(), r.epoch, r.probe),
+                    ("probing", 1, None),
+                    "{at}"
+                );
+                same(&r);
+            }
+            ("`probing` for the new session, with no probe open", Some(r)) => {
+                assert_eq!(
+                    (r.state.as_str(), r.epoch, r.probe),
+                    ("probing", 2, None),
+                    "{at}"
+                );
+                same(&r);
+            }
+            (
+                "`unavailable`, with the new reason, time and `report_id`. `since` keeps its value \
+                 when a record exists",
+                Some(r),
+            ) => {
+                let now = o.w.h.clock.wall();
+                assert_eq!(
+                    (r.state.as_str(), r.reason.as_str()),
+                    ("unavailable", "network")
+                );
+                assert_eq!(
+                    (r.reported_at, r.retry_after_ms, r.wait_end),
+                    (now, None, None)
+                );
+                assert_eq!(r.report.expect("a report").id.as_str(), "second", "{at}");
+                assert_eq!(r.since, before.map_or(now, |b| b.since), "{at}");
+            }
+            (cell, now) => panic!("{at}: {cell}: {now:?}"),
         }
     }
 }

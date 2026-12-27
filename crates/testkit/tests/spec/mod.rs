@@ -85,7 +85,10 @@ impl World {
             json!({"session_id": s, "member_id": m, "driver_id": DRV, "epoch": 1,
                 "binding": {"kind": "paseo", "handle": format!("object-{m}")}})
         };
-        let operator = |id| json!({"kind": "operator", "id": id, "scopes": [SWARM]});
+        let operator = |id| {
+            json!({"kind": "operator", "id": id, "scopes": [SWARM],
+                "capabilities": ["availability"]})
+        };
         let mut f = json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {"format": 2,
@@ -108,7 +111,10 @@ impl World {
         for (k, v) in more.as_object().into_iter().flatten() {
             f[k] = v.clone();
         }
-        let h = authority_harness::<MemoryStore>(&f).expect("harness");
+        let mut h = authority_harness::<MemoryStore>(&f).expect("harness");
+        let mut lesser = h.caller("driver").expect("driver");
+        lesser.availability = false;
+        h.principals.insert("lesser".to_owned(), lesser);
         let mut w = Self { h, ops: 0 };
         w.attach(1);
         w
@@ -121,9 +127,30 @@ impl World {
     }
 
     pub fn attach(&mut self, connection: u64) {
+        self.attach_as("driver", connection);
+    }
+
+    /// `who` is `driver`, or `lesser`: the same driver on a connection
+    /// without the capability `availability`.
+    pub fn attach_as(&mut self, who: &str, connection: u64) {
         let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
             "operation_id": self.op()});
-        self.done("driver", connection, "driver.attach", &p);
+        self.done(who, connection, "driver.attach", &p);
+    }
+
+    /// The operator takes `bob` out of the policy.
+    pub fn remove_bob(&mut self) {
+        let one = json!({"swarm_id": SWARM});
+        let mut policy = self.done("operator", 3, "policy.get", &one)["policy"].clone();
+        let members = policy["members"].as_array_mut().expect("members");
+        members.retain(|m| m["member_id"] != "bob");
+        self.operator(
+            "policy.commit",
+            json!({"swarm_id": SWARM, "expected_revision": 1, "digest": format!("sha256:{}", "d".repeat(64)),
+                "policy": policy,
+                "plan": [{"action": "archive", "member_id": "bob", "replay_key": "rk-bob",
+                    "expected_session": {"session_id": BOB, "epoch": 1}}]}),
+        );
     }
 
     pub fn ask(&mut self, who: &str, connection: u64, method: &str, p: &Value) -> Response {
