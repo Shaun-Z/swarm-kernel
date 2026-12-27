@@ -38,9 +38,15 @@ mod tests {
         format!("sha256:{}", c.repeat(64))
     }
 
-    /// `lead` and the generated member `gen` have a session each.
-    fn world() -> (H, Value) {
-        let mut h = authority_harness::<SqliteStore>(&json!({
+    /// `lead` has a session.
+    fn only_lead(authority: &str) -> H {
+        // Only with the extension does the kernel take a policy of a `native` Swarm.
+        let echo: &[&str] = if authority == "native" {
+            &["ext.paseo"]
+        } else {
+            &[]
+        };
+        authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": 1_700_000_000_000_u64},
             "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
@@ -50,13 +56,19 @@ mod tests {
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
                     "max_depth": 2, "allowed_pools": ["p"]}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                    "capabilities": echo},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
-            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "authority": {SWARM: {"authority": authority, "native_mode": "off", "mode_revision": 1}},
             "sessions": [{"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1}]
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// `lead` and the generated member `gen` have a session each.
+    fn world() -> (H, Value) {
+        let mut h = only_lead("kernel");
         let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
             "operation_id": "att"});
         call(&mut h, "driver", "driver.attach", &p).unwrap();
@@ -586,24 +598,17 @@ mod tests {
         }
     }
 
-    /// One key that is changed on the disk hides sound rows from a search. Their names are not
-    /// free all the same.
-    #[test]
-    fn a_name_that_the_key_does_not_find_is_not_free() {
-        let (h, _) = world();
+    /// Changes the key of one used ID on the disk, so that a search misses a sound one: its name.
+    fn hidden_name(h: &H) -> String {
         exec(
-            &h,
+            h,
             &format!(
                 "WITH RECURSIVE n (i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
                  INSERT INTO used_members SELECT '{SWARM}', 'n' || i, '[]', NULL, 0 FROM n"
             ),
         );
-        let mut h = h.restart().unwrap();
-        let p = json!({"swarm_id": SWARM, "worker_generation": 2, "binding_kinds": ["paseo"],
-            "operation_id": "att-2"});
-        call(&mut h, "driver", "driver.attach", &p).unwrap();
         let busy = "PRAGMA wal_checkpoint(TRUNCATE)";
-        assert_eq!(raw(&h).query_row(busy, [], |r| r.get(0)), Ok(0));
+        assert_eq!(raw(h).query_row(busy, [], |r| r.get(0)), Ok(0));
         let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
         let mut hidden = Vec::new();
         for i in 10..=40 {
@@ -616,7 +621,7 @@ mod tests {
             let sql = "SELECT u.member_id FROM used_members AS u WHERE NOT EXISTS
                 (SELECT 1 FROM used_members AS f
                  WHERE f.member_id = u.member_id AND f.swarm_id = u.swarm_id)";
-            hidden = rows(&h, sql);
+            hidden = rows(h, sql);
             hidden.retain(|n| n.starts_with('n'));
             if !hidden.is_empty() {
                 break;
@@ -624,11 +629,37 @@ mod tests {
             std::fs::write(&file, &sound).unwrap();
         }
         // So that no connection goes on with pages that it has read.
-        exec(&h, "UPDATE swarms SET swarm_id = swarm_id");
+        exec(h, "UPDATE swarms SET swarm_id = swarm_id");
+        hidden.remove(0)
+    }
+
+    /// One key that is changed on the disk hides sound rows from a search. Their names are not
+    /// free all the same: neither for a spawn nor, while the Swarm is `native` and its policy is
+    /// not compared with anything else, for a policy.
+    #[test]
+    fn a_name_that_the_key_does_not_find_is_not_free() {
+        let (mut h, _) = world();
+        let name = hidden_name(&h);
         let spawn = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
-            "member_id": hidden[0], "binding_kind": "paseo", "pool": "p", "grants": [],
+            "member_id": name, "binding_kind": "paseo", "pool": "p", "grants": [],
             "replay_key": "h", "request_digest": digest("a"), "launch_digest": digest("b"),
             "prompt_digest": digest("c"), "operation_id": "spawn-h"});
-        refused(&mut h, "driver", "member.spawn", &spawn, &hidden[0]);
+        refused(&mut h, "driver", "member.spawn", &spawn, &name);
+
+        let mut h = only_lead("native");
+        let name = hidden_name(&h);
+        let mut now = call(
+            &mut h,
+            "operator",
+            "policy.get",
+            &json!({"swarm_id": SWARM}),
+        )
+        .unwrap();
+        let new = json!({"member_id": name, "role_id": "boss", "pool": "p"});
+        now["policy"]["members"].as_array_mut().unwrap().push(new);
+        let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
+            "digest": digest("d"), "policy": now["policy"], "operation_id": "new"});
+        approve(&mut h, "policy.commit", &p);
+        refused(&mut h, "operator", "policy.commit", &p, &name);
     }
 }
