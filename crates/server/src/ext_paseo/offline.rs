@@ -632,7 +632,16 @@ impl<S: Store> Service<S> {
     /// nothing.
     pub fn handback_record(&self, id: &HandbackId) -> Result<HandbackRecordOutput, KernelError> {
         let (_, meta) = self.local_handback(id)?;
-        let swarm = &meta.swarm;
+        self.whole_record(&meta)
+    }
+
+    /// The record whose row is `meta`, when every part of it reads and its items are the ones
+    /// that its digest was made of; else `corrupt_store`.
+    pub(super) fn whole_record(
+        &self,
+        meta: &HandbackMeta,
+    ) -> Result<HandbackRecordOutput, KernelError> {
+        let (id, swarm) = (&meta.handback_id, &meta.swarm);
         let header = self.handback_single(id, StorePart::Header)?;
         let policy = self.handback_single(id, StorePart::Policy)?;
         let lineage = self.all_items(swarm, id, StorePart::Lineage, meta.lineage)?;

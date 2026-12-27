@@ -1028,6 +1028,12 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: SwarmHandbackGetParams,
     ) -> Outcome {
+        let (swarm, id) = (p.swarm_id.0, p.handback_id.0);
+        let r = self.handback_part(caller, p);
+        self.met_in_record(&swarm, &id, r)
+    }
+
+    fn handback_part(&mut self, caller: &Caller, p: SwarmHandbackGetParams) -> Outcome {
         caller.operator_id().ok_or(KernelError::Forbidden)?;
         let swarm = p.swarm_id.0;
         let id = p.handback_id.0;
@@ -1218,26 +1224,10 @@ impl<S: Store> Service<S> {
             .map_err(KernelError::from)
             .and_then(|all| {
                 for h in all {
-                    // Recorded here and logged below.
-                    match self.stored_digest(&h) {
-                        Ok(d) if d.as_str() == h.digest => {}
-                        Ok(_) | Err(KernelError::CorruptStore(_)) => {
-                            self.damaged(&h.swarm, "handback");
-                            self.ext.changed_handbacks.insert(h.handback_id);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    match self.misplaced(&h) {
-                        Ok(None) | Err(KernelError::CorruptStore(_)) => {}
-                        Ok(Some(place)) => {
-                            self.damaged(&h.swarm, "handback");
-                            self.ext.changed_handbacks.insert(h.handback_id);
-                            // An unknown Swarm has nothing to stop.
-                            if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
-                                self.damaged(&place.swarm, "handback");
-                            }
-                        }
-                        Err(e) => return Err(e),
+                    if self.changed_record(&h)? {
+                        // Recorded here and logged below.
+                        self.damaged(&h.swarm, "handback");
+                        self.ext.changed_handbacks.insert(h.handback_id);
                     }
                 }
                 Ok(())
@@ -1246,20 +1236,53 @@ impl<S: Store> Service<S> {
         checked
     }
 
-    /// Recomputes `handback_digest` from the stored items, part by part.
-    pub(super) fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
-        let id = &meta.handback_id;
-        let all = |part: StorePart, n: u64| self.all_items(&meta.swarm, id, part, n);
-        let lineage = all(StorePart::Lineage, meta.lineage)?;
-        let intents = all(StorePart::Intents, meta.intents)?;
-        let deliveries = all(StorePart::Deliveries, meta.deliveries)?;
-        Ok(handback_digest(
-            &self.handback_single(id, StorePart::Header)?,
-            &self.handback_single(id, StorePart::Policy)?,
-            lineage.iter().map(Vec::as_slice),
-            intents.iter().map(Vec::as_slice),
-            deliveries.iter().map(Vec::as_slice),
-        ))
+    /// Whether record `h` is not the one that a hand-back wrote: an item or a value of its row
+    /// does not read, its digest is not that of its items, or its header names another place.
+    /// The other Swarm is recorded as damaged then. An error is a read that failed for another
+    /// reason and says nothing about the record.
+    fn changed_record(&self, h: &HandbackMeta) -> Result<bool, KernelError> {
+        let changed = match self.whole_record(h) {
+            Ok(_) => false,
+            Err(KernelError::CorruptStore(_)) => true,
+            Err(e) => return Err(e),
+        };
+        match self.misplaced(h) {
+            Ok(None) | Err(KernelError::CorruptStore(_)) => Ok(changed),
+            Ok(Some(place)) => {
+                // An unknown Swarm has nothing to stop.
+                if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
+                    self.damaged(&place.swarm, "handback");
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The answer `r` of a request for record `id` of `swarm`. When it met damage, the running
+    /// kernel says from now on of this record what it would say after a restart (SPEC §15.11):
+    /// the record is checked as at the start, and a changed one is kept back.
+    fn met_in_record(&mut self, swarm: &SwarmId, id: &HandbackId, r: Outcome) -> Outcome {
+        if !matches!(r, Err(KernelError::CorruptStore(_)))
+            || self.ext.changed_handbacks.contains(id)
+        {
+            return r;
+        }
+        // A record whose row does not read is refused by every read of it.
+        let Ok(Some(meta)) = self.store.handback(swarm, id) else {
+            return r;
+        };
+        let changed = self.recheck(swarm, |s| {
+            let changed = matches!(s.changed_record(&meta), Ok(true));
+            if changed {
+                s.damaged(swarm, "handback");
+            }
+            changed
+        });
+        if changed {
+            self.ext.changed_handbacks.insert(*id);
+        }
+        r
     }
 
     /// The single-use consumption of record `h` by `consumer` (SPEC §14.10), shared by
@@ -1267,7 +1290,8 @@ impl<S: Store> Service<S> {
     /// `local:cli` there). Idempotency is keyed on `consumer` alone (Lead ruling #1504
     /// item 10): the same one gets the stored consumption back and nothing is
     /// written; another gets `already_consumed`; a different digest
-    /// `digest_differs`. The first consumption re-verifies the digest from the rows.
+    /// `digest_differs`, unless the stored one is not that of the items. The first consumption
+    /// verifies the whole record.
     pub(super) fn consume_as(
         &mut self,
         h: &HandbackMeta,
@@ -1276,6 +1300,8 @@ impl<S: Store> Service<S> {
         principal: String,
     ) -> Result<HandbackConsumption, KernelError> {
         if digest.as_str() != h.digest {
+            // Either the caller or the stored row has another one than the hand-back gave.
+            self.whole_record(h)?;
             return Err(refused(Reason::DigestDiffers));
         }
         match &h.consumed {
@@ -1284,12 +1310,7 @@ impl<S: Store> Service<S> {
             None => {
                 // The record is verified once, when it is consumed: the stored items
                 // must still hash to the digest the consumer names.
-                if self.stored_digest(h)?.as_str() != h.digest {
-                    return Err(self.damaged(&h.swarm, "handback"));
-                }
-                let header =
-                    stored_header(&self.handback_single(&h.handback_id, StorePart::Header)?);
-                self.decoded(&h.swarm, "handback item", header)?;
+                self.whole_record(h)?;
                 let consumption = HandbackConsumption {
                     at: self.now(),
                     consumer_operation_id: consumer.to_owned(),
@@ -1322,6 +1343,12 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: SwarmHandbackConsumeParams,
     ) -> Outcome {
+        let (swarm, id) = (p.swarm_id.0, p.handback_id.0);
+        let r = self.handback_consumed(caller, p);
+        self.met_in_record(&swarm, &id, r)
+    }
+
+    fn handback_consumed(&mut self, caller: &Caller, p: SwarmHandbackConsumeParams) -> Outcome {
         caller.operator_id().ok_or(KernelError::Forbidden)?;
         let swarm = p.swarm_id.0;
         let h = self.read_handback(caller, &swarm, &p.handback_id.0)?;

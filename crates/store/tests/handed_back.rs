@@ -2516,6 +2516,251 @@ mod tests {
         assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
     }
 
+    const PARTS: [&str; 5] = ["header", "policy", "lineage", "intents", "deliveries"];
+
+    /// The ID and the digest of the newest hand-back record, as the answer to it named them.
+    fn last_record(w: &mut World) -> (String, String) {
+        let one = json!({"swarm_id": SWARM});
+        let mode = w.done("operator", "paseo.swarm.mode.get", &one);
+        let text = |field: &str| mode["last_handback"][field].as_str().unwrap().to_owned();
+        (text("handback_id"), text("handback_digest"))
+    }
+
+    /// Every request for record `id`: each part, and a consumption with the digest that the
+    /// hand-back gave and with another one.
+    fn of_record(id: &str, digest: &str) -> Vec<(&'static str, Value)> {
+        let mut all: Vec<_> = PARTS
+            .iter()
+            .map(|part| {
+                let p = json!({"swarm_id": SWARM, "handback_id": id, "part": part});
+                ("paseo.swarm.handback.get", p)
+            })
+            .collect();
+        for digest in [format!("sha256:{}", "7".repeat(64)), digest.to_owned()] {
+            let p = json!({"swarm_id": SWARM, "handback_id": id, "handback_digest": digest,
+                "consumer_operation_id": "consumer"});
+            all.push(("paseo.swarm.handback.consume", p));
+        }
+        all
+    }
+
+    /// The lines of the log that keep a record back.
+    fn kept_back(w: &mut World) -> usize {
+        let lines = w.h.take_notes();
+        let of = lines
+            .iter()
+            .filter(|l| l.contains("that record is not shown"));
+        of.count()
+    }
+
+    /// Damage that comes while the kernel runs. The first call that meets it keeps the record
+    /// back, and from then on the kernel says of the record what it says after a restart. A call
+    /// that does not meet it changes nothing.
+    #[test]
+    fn a_running_kernel_keeps_a_damaged_record_back_as_a_start_does() {
+        let item = |part: &str, to: &str| {
+            format!(
+                "UPDATE paseo_handback_items SET canonical = CAST({to} AS BLOB)
+                     WHERE part = '{part}' AND seq = 0"
+            )
+        };
+        let row = |set: &str| format!("UPDATE paseo_handbacks SET {set}");
+        let name = "replace(CAST(canonical AS TEXT), '\"lead\"', '\"leaf\"')";
+        let no_policy = "DELETE FROM paseo_handback_items WHERE part = 'policy'";
+        let used =
+            "state = 'consumed', consumed_at = 1, consumer = 'p', consumer_operation_id = ''";
+        // What was changed, whether its digest was made anew, and which calls meet it: 0 to 4
+        // are the parts, and 5 and 6 a consumption with a wrong digest and with the right one.
+        let zero = row("digest = 'sha256:' || lower(hex(zeroblob(32)))");
+        let more = row("deliveries_count = deliveries_count + 1");
+        let cases: [(String, bool, &[usize]); 9] = [
+            (zero, false, &[5, 6]),
+            (item("deliveries", name), false, &[5, 6]),
+            (item("policy", "'?'"), false, &[1, 5, 6]),
+            (item("deliveries", "'?'"), false, &[4, 5, 6]),
+            (item("deliveries", "'{}'"), true, &[4, 5, 6]),
+            (no_policy.to_owned(), false, &[1, 5, 6]),
+            (more, false, &[4, 5, 6]),
+            (row("transition_id = NULL"), false, &[0, 1, 2, 3, 4, 5, 6]),
+            (row(used), false, &[0, 5]),
+        ];
+        let one = json!({"swarm_id": SWARM});
+        for (sql, anew, meet) in &cases {
+            let mut met = Vec::new();
+            for n in 0..7 {
+                let mut w = World::new();
+                w.hand_back(Back::Online);
+                let (id, digest) = last_record(&mut w);
+                let all = of_record(&id, &digest);
+                assert_eq!(w.loose().execute(sql, []).unwrap(), 1, "{sql}");
+                if *anew {
+                    digest_anew(&w, &id);
+                }
+                let at = format!("{sql}: call {n}");
+                w.h.take_notes();
+                let before = w.done("operator", "paseo.swarm.mode.get", &one);
+                let (method, p) = &all[n];
+                let first = w.call("operator", method, p);
+                if first.as_ref().err().is_none_or(|e| e.0 != "corrupt_store") {
+                    let after = w.done("operator", "paseo.swarm.mode.get", &one);
+                    // The stored digest may be the changed one.
+                    assert_eq!(after, before, "{at}");
+                    assert_eq!(kept_back(&mut w), 0, "{at}");
+                    continue;
+                }
+                met.push(n);
+                let ask = |w: &mut World| -> Vec<Result<Value, Refused>> {
+                    let mut said = vec![w.call("operator", "paseo.swarm.mode.get", &one)];
+                    said.extend(all.iter().map(|(method, p)| w.call("operator", method, p)));
+                    said
+                };
+                let now = ask(&mut w);
+                let mode = now[0].as_ref().unwrap();
+                assert_eq!(mode["handback_damaged"], true, "{at}");
+                assert_eq!(mode.get("last_handback"), None, "{at}");
+                assert!(mode["last_origin_seq"].is_u64(), "{at}: {mode}");
+                assert!(now[1..].iter().all(|r| r == &first), "{at}: {now:?}");
+                assert_eq!(kept_back(&mut w), 1, "{at}");
+                let swarm = SWARM.parse().unwrap();
+                assert!(w.h.service.is_served(&swarm), "{at}");
+                let mut w = w.restarted();
+                assert_eq!(ask(&mut w), now, "{at}");
+                assert!(w.h.service.is_served(&swarm), "{at}");
+            }
+            assert_eq!(met, *meet, "{sql}");
+        }
+    }
+
+    /// Makes the digest of record `id` anew from its items.
+    fn digest_anew(w: &World, id: &str) {
+        let db = w.db();
+        let part = |part: &str| -> Vec<Vec<u8>> {
+            let sql = "SELECT canonical FROM paseo_handback_items
+                       WHERE handback_id = ?1 AND part = ?2 ORDER BY seq";
+            let mut items = db.prepare(sql).unwrap();
+            let items = items.query_map([id, part], |r| r.get(0)).unwrap();
+            items.map(Result::unwrap).collect()
+        };
+        let [header, policy, lineage, intents, deliveries] = PARTS.map(part);
+        let digest = swarm_kernel_proto::ext_paseo::handback::handback_digest(
+            &header[0],
+            &policy[0],
+            lineage.iter().map(Vec::as_slice),
+            intents.iter().map(Vec::as_slice),
+            deliveries.iter().map(Vec::as_slice),
+        );
+        let sql = "UPDATE paseo_handbacks SET digest = ?2 WHERE handback_id = ?1";
+        assert_eq!(db.execute(sql, [id, digest.as_str()]).unwrap(), 1);
+    }
+
+    /// Only the damaged record is kept back: the other one of the Swarm is read and consumed.
+    #[test]
+    fn a_record_kept_back_takes_no_other_with_it() {
+        let one = json!({"swarm_id": SWARM});
+        for last in [true, false] {
+            let mut w = World::new();
+            w.hand_back(Back::Online);
+            let first = last_record(&mut w);
+            w.take_over(&[], &[LEAD_BACK]).unwrap();
+            w.hand_back(Back::Online);
+            let second = last_record(&mut w);
+            let before = w.done("operator", "paseo.swarm.mode.get", &one);
+            let (bad, good) = if last {
+                (&second, &first)
+            } else {
+                (&first, &second)
+            };
+            let sql = "UPDATE paseo_handback_items SET canonical = CAST('?' AS BLOB)
+                       WHERE handback_id = ?1 AND part = 'policy'";
+            assert_eq!(w.loose().execute(sql, [&bad.0]).unwrap(), 1);
+            let (method, p) = of_record(&bad.0, &bad.1).pop().unwrap();
+            let got = w.call("operator", method, &p).unwrap_err();
+            assert_eq!(got.0, "corrupt_store");
+            let after = w.done("operator", "paseo.swarm.mode.get", &one);
+            assert_eq!(after["handback_damaged"] == true, last, "{after}");
+            assert_eq!(after == before, !last, "{after}");
+            for (n, (method, p)) in of_record(&good.0, &good.1).iter().enumerate() {
+                let got = w.call("operator", method, p).map_err(|(code, _)| code);
+                let want = (n == 5).then(|| "conflict".to_owned());
+                assert_eq!(got.err(), want, "{last} {n}");
+            }
+        }
+    }
+
+    /// A client with a wrong digest changes nothing, and neither does a read that fails: the
+    /// record is sound, whichever read of whichever call it is.
+    #[test]
+    fn what_is_no_damage_keeps_no_record_back() {
+        fn fail(faults: Arc<Failpoints>, nth: u64) {
+            let f = faults.clone();
+            faults.hook(points::READ, move || match nth.checked_sub(1) {
+                Some(rest) => fail(f, rest),
+                None => f.arm(points::READ, 1),
+            });
+        }
+        let one = json!({"swarm_id": SWARM});
+        let mut w = World::new();
+        w.hand_back(Back::Online);
+        let (id, digest) = last_record(&mut w);
+        let before = w.done("operator", "paseo.swarm.mode.get", &one);
+        w.h.take_notes();
+        let all = of_record(&id, &digest);
+        let wrong = Err(("conflict".to_owned(), "digest_differs".to_owned()));
+        assert_eq!(w.call("operator", all[5].0, &all[5].1), wrong);
+        let mut failed = 0;
+        // The last one consumes the record.
+        for (n, (method, p)) in all.iter().enumerate() {
+            for nth in 0.. {
+                fail(w.h.faults.clone(), nth);
+                let got = w.call("operator", method, p);
+                let reached = !w.h.faults.hooked();
+                // Takes away what the call did not come to.
+                w.h.faults.hook(points::READ, || ());
+                let after = w.done("operator", "paseo.swarm.mode.get", &one);
+                assert_eq!(after, before, "call {n}, read {nth}");
+                assert_eq!(kept_back(&mut w), 0, "call {n}, read {nth}");
+                if !reached {
+                    break;
+                }
+                let code = got.err().map(|(code, _)| code);
+                assert_ne!(
+                    code.as_deref(),
+                    Some("corrupt_store"),
+                    "call {n}, read {nth}"
+                );
+                failed += 1;
+            }
+        }
+        assert!(failed > 40, "{failed}");
+        let sql = "SELECT state FROM paseo_handbacks";
+        assert_eq!(w.rows(sql), ["consumed"]);
+    }
+
+    /// A switch to the kernel compares the policy with its own digest before it compares the
+    /// client's: a changed policy is damage of the Swarm, and no mistake of the client.
+    #[test]
+    fn a_switch_takes_no_changed_policy() {
+        for begun in [false, true] {
+            let mut w = World::new();
+            w.hand_back(Back::Online);
+            let request = w.take_over_request(&[]);
+            let commit = begun.then(|| w.before_take_over(&[], &[LEAD_BACK]));
+            let sql = "UPDATE policies SET policy =
+                       CAST(replace(CAST(policy AS TEXT), 'worker', 'walker') AS BLOB)";
+            assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+            let got = match commit {
+                Some(p) => w.call("operator", "paseo.swarm.mode.commit", &p),
+                None => w.call("operator", "paseo.swarm.mode.begin", &request),
+            };
+            assert_eq!(
+                got,
+                Err(("corrupt_store".to_owned(), String::new())),
+                "{begun}"
+            );
+            assert!(!w.h.service.is_served(&SWARM.parse().unwrap()), "{begun}");
+        }
+    }
+
     /// The list of an open switch needs the stored answer of its `begin`. A switch that names
     /// another request is damage of its Swarm, and the first call marks it.
     #[test]

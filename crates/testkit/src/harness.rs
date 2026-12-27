@@ -245,6 +245,8 @@ pub struct Harness<S: FixtureStore = MemoryStore> {
     pub node: NodeId,
     pub principals: BTreeMap<String, Caller>,
     next_id: u64,
+    /// The log lines of the calls so far, until [`Self::take_notes`].
+    notes: Vec<String>,
     _dir: Option<DirGuard>,
 }
 
@@ -316,6 +318,7 @@ impl Prepared {
             node: self.node,
             principals: self.principals.clone(),
             next_id: self.next_id,
+            notes: Vec::new(),
             _dir: Some(dir),
         })
     }
@@ -695,6 +698,7 @@ impl<S: FixtureStore> Harness<S> {
             node,
             principals,
             next_id: 1,
+            notes: Vec::new(),
             _dir: dir,
         };
         // Occupancy, reported by the driver that bound each session.
@@ -797,6 +801,12 @@ impl<S: FixtureStore> Harness<S> {
         self.send(caller, payload.as_bytes())
     }
 
+    /// What the log would say of the calls since the last time.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        self.notes.append(&mut self.service.take_notes());
+        std::mem::take(&mut self.notes)
+    }
+
     /// Sends a raw payload as `caller` on a fresh authenticated connection.
     pub fn send(&mut self, caller: &Caller, payload: &[u8]) -> Response {
         self.send_on(caller, Connection::authenticated(caller.clone()), payload)
@@ -816,6 +826,7 @@ impl<S: FixtureStore> Harness<S> {
                     self.says_who(&caller.principal.to_string(), method.as_str(), mark);
                 }
                 let raw = conn.complete(id, &reply).unwrap_or_default();
+                self.notes.extend(reply.notes);
                 let response = decode_response(raw, reply.events, false);
                 if let (Some(before), Some(result)) = (before, response.ok()) {
                     let found = method.as_str() == "paseo.swarm.register"
@@ -957,6 +968,7 @@ impl<S: FixtureStore> Harness<S> {
             node,
             principals,
             next_id,
+            notes,
             _dir,
         } = self;
         let mut config = *service.config();
@@ -993,6 +1005,7 @@ impl<S: FixtureStore> Harness<S> {
             node,
             principals,
             next_id,
+            notes,
             _dir,
         })
     }

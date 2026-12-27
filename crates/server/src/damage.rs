@@ -132,6 +132,21 @@ impl<S: Store> Service<S> {
         row.map_err(|_| self.damaged(swarm, kind))
     }
 
+    /// Runs `check` on a record of `swarm` after a request. The damage that it meets counts only
+    /// when the request itself recorded none of such a record, so the log says it once.
+    pub(crate) fn recheck<T>(&self, swarm: &SwarmId, check: impl FnOnce(&Self) -> T) -> T {
+        let mut before = self.damaged.met.take();
+        before.append(&mut self.store.take_damage());
+        let out = check(self);
+        let mut found = self.damaged.met.take();
+        found.append(&mut self.store.take_damage());
+        if !before.iter().any(|d| d.whose == Whose::Record(*swarm)) {
+            before.append(&mut found);
+        }
+        self.damaged.met.replace(before);
+        out
+    }
+
     /// Marks the Swarms whose damaged rows were met since the last call, with one log
     /// line for each new mark: the Swarm and the kind of row, never its content. Returns
     /// what was met.

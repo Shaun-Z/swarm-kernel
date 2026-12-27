@@ -29,7 +29,9 @@ use swarm_kernel_core::lineage::{
     SettlementReason, TerminationReason,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
-use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs};
+use swarm_kernel_core::traits::{
+    PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs, policy_digest,
+};
 use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::ExtMethod;
@@ -236,6 +238,15 @@ impl<S: Store> Service<S> {
         Ok(None)
     }
 
+    /// The stored policy, when it is the one of its digest. A changed one would read as a client
+    /// that computed another digest, or decide who comes under the kernel.
+    fn whole_policy(&self, r: &PolicyRecord) -> Result<PolicyWire, KernelError> {
+        if policy_digest(&r.policy) != r.policy_digest {
+            return Err(self.damaged(&r.swarm, "policy"));
+        }
+        self.decoded(&r.swarm, "policy", serde_json::from_slice(&r.policy))
+    }
+
     /// The transition `id` and its detail, for the operator that began it: unknown or
     /// out of scope is `not_found`; another operator gets `forbidden`.
     fn own_transition(
@@ -337,11 +348,7 @@ impl<S: Store> Service<S> {
             // No policy: no resulting policy can match.
             return Err(refused(Reason::DigestDiffers));
         };
-        let policy: PolicyWire = self.decoded(
-            &swarm,
-            "policy",
-            serde_json::from_slice(&policy_record.policy),
-        )?;
+        let policy = self.whole_policy(&policy_record)?;
         let generated: BTreeSet<&MemberId> = policy
             .members
             .iter()
@@ -747,11 +754,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::SettlementIncomplete));
         }
         // 3. The resulting policy, recomputed.
-        let policy: PolicyWire = self.decoded(
-            &swarm,
-            "policy",
-            serde_json::from_slice(&policy_record.policy),
-        )?;
+        let policy = self.whole_policy(&policy_record)?;
         let mut resulting = policy.clone();
         resulting.members.retain(|m| m.parent_member_id.is_none());
         let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
