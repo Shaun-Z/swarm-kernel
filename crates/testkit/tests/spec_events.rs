@@ -330,6 +330,8 @@ mod tests {
         let rows = table("| From | Event | To |", 7);
         let states = table("| State | Meaning | Leases to the member |", 3);
         let states: BTreeSet<&str> = states.iter().map(|r| codes(r[0])[0]).collect();
+        let events: BTreeSet<&str> = rows.iter().map(|r| r[1]).collect();
+        assert_eq!(events.len(), rows.len(), "each event has one row");
         let mut met = 0_u32;
         for generated in [false, true] {
             for row in &rows {
@@ -360,6 +362,30 @@ mod tests {
             }
         }
         assert_eq!(met, 56);
+    }
+
+    /// §14.15, the column "Leases to the member": two messages wait and the session is idle.
+    #[test]
+    fn the_table_of_states_says_what_a_member_is_leased() {
+        for row in table("| State | Meaning | Leases to the member |", 3) {
+            let mut o = Outage::new(false, codes(row[0])[0], false, false);
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": ALICE, "epoch": 1},
+                "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": "k2"});
+            o.w.done("driver", 1, "message.send", &p);
+            let p = json!({"sessions": [{"session": o.now(), "state": "idle"}]});
+            o.w.done("driver", 1, "driver.occupancy", &p);
+            let leased = o.w.done("driver", 1, "driver.lease", &json!({"max": 4}));
+            let probe = o.record().is_some_and(|r| r.probe.is_some());
+            let want = match row[2] {
+                "§7.1" => (1, false),
+                "None" => (0, false),
+                "One delivery, see **Probe**" => (1, true),
+                cell => panic!("{cell}"),
+            };
+            let got = leased["leases"].as_array().expect("a list").len();
+            assert_eq!((got, probe), want, "{}: {leased}", row[0]);
+        }
     }
 
     /// The record is now what `cell` says.

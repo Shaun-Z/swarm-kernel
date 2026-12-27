@@ -369,6 +369,7 @@ mod tests {
         let [least, most] = pools[..] else {
             panic!("{pools:?}")
         };
+        assert_eq!(least, 0, "an empty list is one that the kernel takes");
         good.extend([
             ("allowed_pools", json!(some(least))),
             ("allowed_pools", json!(some(most))),
@@ -606,6 +607,7 @@ mod tests {
         let [of_session, of_swarm, least, most, _, _] = limit("Credentials");
         // As many members as fill the Swarm, `alice` among them, and a generated one.
         let members = of_swarm.checked_div(of_session).expect("not zero");
+        assert_eq!(of_swarm.checked_rem(of_session), Some(0), "{of_swarm}");
         let more = members.saturating_sub(1);
         let mut sessions: Vec<Value> = (1..=more).map(|n| session(&format!("m{n}"), n)).collect();
         sessions.push(session("kid", members));
