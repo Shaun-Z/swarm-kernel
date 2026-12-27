@@ -56,7 +56,11 @@ mod tests {
         out
     }
 
-    /// How §8 calls `event` in the state `from`; nothing when no row may speak of it.
+    const LEAKED: &str = "`principal rotate --leaked` or `principal revoke --leaked` ends what the \
+        holder of a stolen token left (§12.2)";
+
+    /// How §8 calls `event` in the state `from`, word for word; nothing when it says of the event
+    /// that it changes no state.
     fn row_of(from: S, event: E, unknown: bool, idempotent: bool) -> Option<&'static str> {
         Some(match (from, event) {
             (S::Queued, E::Lease) => "`driver.lease` (§7.1)",
@@ -100,7 +104,14 @@ mod tests {
                 "A late report `refused` with `retryable: false`, or evidence `refused`"
             }
             (S::Uncertain, E::OperatorAbandon) => "An operator abandons it",
-            (S::Uncertain, E::OperatorRequeue { .. }) => "An operator requeues it.",
+            // What the kernel does with a stranded one: `verifier_spec_lists.rs`.
+            (S::Uncertain, E::OperatorRequeue { accept_duplicate })
+                if idempotent || accept_duplicate =>
+            {
+                "An operator requeues it. Not when it is stranded (§15.9). When the last leasing \
+                 driver did not declare `idempotent_deliver`, the request MUST carry \
+                 `accept_duplicate: true`, and the kernel MUST write an audit event"
+            }
             (S::Uncertain, E::StrandedDeadline) => "Its deadline (§15.9)",
             (S::Queued | S::Dispatching | S::HandedOff | S::Uncertain, E::Acknowledge) => {
                 "The recipient's `message.ack` (§15.9)"
@@ -173,8 +184,17 @@ mod tests {
         }
     }
 
-    /// Each transition has its one row, which says the right state and the right flag, and
-    /// each row is of a transition or of `--leaked`, which is no event of one delivery.
+    /// The one row for `text` in the state `from`.
+    fn row(rows: &[Vec<&str>], from: S, text: &str, what: &str) -> usize {
+        let of = |row: &Vec<&str>| row[1] == text && codes(row[0]).contains(&from.as_str());
+        let found: Vec<usize> = (0..rows.len()).filter(|n| of(&rows[*n])).collect();
+        assert_eq!(found.len(), 1, "{what}: rows of {text}");
+        found[0]
+    }
+
+    /// Each transition has its one row, which says the right state and the right flag. Each
+    /// state in the first cell of a row, and each event that the row names, is of a transition
+    /// or of `--leaked`, which is no event of one delivery.
     #[test]
     fn the_table_of_states_says_what_becomes_of_the_flag() {
         let rows = table(SPEC, "| From | What happens | To | `outcome_unknown` |");
@@ -189,41 +209,41 @@ mod tests {
                         idempotent_deliver: idempotent,
                     };
                     let next = transition(now, event, driver).ok().map(|t| t.next);
-                    let Some(next) = next.filter(|n| n.state != from) else {
-                        continue;
-                    };
+                    let next = next.filter(|n| n.state != from);
                     let what = format!("{from} {event:?} {unknown} {idempotent}");
                     let text = row_of(from, event, unknown, idempotent);
-                    let text = text.unwrap_or_else(|| panic!("no text for {what}"));
-                    let found: Vec<usize> = (0..rows.len())
-                        .filter(|r| codes(rows[*r][0]).contains(&from.as_str()))
-                        .filter(|r| {
-                            let rest = rows[*r][1].strip_prefix(text);
-                            rest.is_some_and(|rest| rest.is_empty() || text.ends_with('.'))
-                        })
-                        .collect();
-                    assert_eq!(found.len(), 1, "{what}: rows of {text}");
-                    let row = &rows[found[0]];
-                    used.insert(found[0]);
+                    let (text, next) = match (text, next) {
+                        (Some(text), Some(next)) => (text, next),
+                        (None, None) => continue,
+                        (text, next) => panic!("{what}: the row {text:?}, the kernel {next:?}"),
+                    };
+                    let row = row(&rows, from, text, &what);
+                    used.insert((row, from.as_str()));
+                    let row = &rows[row];
                     assert_eq!(codes(row[2]), [next.state.as_str()], "{what}");
                     let flag = flag(row[3], unknown, idempotent);
                     assert_eq!(flag, next.outcome_unknown, "{what}");
+                    // The mark is not part of the state (§15.9).
+                    let of = row[0].ends_with(", stranded");
+                    assert_eq!(of, event.needs_stranded_mark(), "{what}");
+                    assert_eq!(row[2].ends_with(", stranded"), event == E::Strand, "{what}");
                 }
             }
         }
         for from in S::ALL.into_iter().filter(|s| !s.is_terminal()) {
             for unknown in [false, true] {
                 let next = leaked(from, unknown).expect("it ends");
-                let found: Vec<usize> = (0..rows.len())
-                    .filter(|r| rows[*r][1].starts_with("`principal rotate --leaked`"))
-                    .filter(|r| codes(rows[*r][0]).contains(&from.as_str()))
-                    .collect();
-                assert_eq!(found.len(), 1, "--leaked from {from}");
-                let row = &rows[found[0]];
-                used.insert(found[0]);
-                assert_eq!(codes(row[2]), [next.state.as_str()], "--leaked from {from}");
+                let what = format!("--leaked from {from} {unknown}");
+                let text = match from {
+                    S::Queued => LEAKED.to_owned(),
+                    _ => format!("{LEAKED}. A driver may have handed the message over"),
+                };
+                let row = row(&rows, from, &text, &what);
+                used.insert((row, from.as_str()));
+                let row = &rows[row];
+                assert_eq!(codes(row[2]), [next.state.as_str()], "{what}");
                 let said = flag(row[3], unknown, false);
-                assert_eq!(said, next.outcome_unknown, "--leaked from {from} {unknown}");
+                assert_eq!(said, next.outcome_unknown, "{what}");
             }
         }
         for over in S::ALL.into_iter().filter(|s| s.is_terminal()) {
@@ -233,12 +253,9 @@ mod tests {
                 "{over}"
             );
         }
-        let unused: Vec<_> = (0..rows.len()).filter(|r| !used.contains(r)).collect();
-        assert_eq!(
-            unused,
-            Vec::<usize>::new(),
-            "rows of nothing that the kernel does"
-        );
+        let said = rows.iter().enumerate();
+        let said = said.flat_map(|(n, row)| codes(row[0]).into_iter().map(move |from| (n, from)));
+        assert_eq!(said.collect::<BTreeSet<_>>(), used, "what the kernel does");
     }
 
     /// The last column of the states says which are over.

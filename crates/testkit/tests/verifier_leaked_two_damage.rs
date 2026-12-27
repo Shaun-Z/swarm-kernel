@@ -379,9 +379,9 @@ mod tests {
         for from in [&ended, &kid, &grandkid, &adopted, &own, &below] {
             w.mail(from, "carol");
         }
-        for from in [&kid, &own] {
-            w.spawn_below("b", &of(from), &format!("soon-{}", &from[5..9]), "codex");
-            w.spawn_below("b", &of(from), &format!("open-{}", &from[5..9]), "other");
+        for (name, from) in [("kid", &kid), ("own", &own)] {
+            w.spawn_below("b", &of(from), &format!("soon-{name}"), "codex");
+            w.spawn_below("b", &of(from), &format!("open-{name}"), "other");
         }
         let p = json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "ended",
             "actor": {"session_id": lead, "epoch": 1}, "operation_id": "ended"});

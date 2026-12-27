@@ -1,7 +1,8 @@
-//! SPEC-ONE-TEXT-2 (verifier): the table of §14.7 with all changes of an intent's state. No
-//! single function of the kernel decides them, so the test does everything that can happen to
-//! an intent, from every state that is not over, and compares what it sees with the table:
-//! the same changes, and in the last cell of each row the cause of each.
+//! SPEC-ONE-TEXT-2 and -3 (verifier): the table of §14.7 with all changes of an intent's state.
+//! No single function of the kernel decides them, so the test does everything that can happen
+//! to an intent, from every state that is not over, and compares what it sees with the table:
+//! the same changes, in the last cell of each row exactly the causes that it has, and each
+//! cause under exactly the condition that the cell gives.
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 
@@ -16,9 +17,12 @@ mod tests {
     use swarm_kernel_core::leaked::{
         Change, Found, IntentRow, LastLease, Placed, StoredForms, Vouched, WorkRow, plan,
     };
-    use swarm_kernel_core::lineage::{IntentKind, IntentOrigin, IntentState};
+    use swarm_kernel_core::lineage::{
+        ADMISSION_DEADLINE_MS, IntentKind, IntentOrigin, IntentState, LifecycleStore,
+        TerminationReason,
+    };
     use swarm_kernel_core::operator::gate_kind;
-    use swarm_kernel_core::traits::{StoreError, WallMs};
+    use swarm_kernel_core::traits::{PrincipalRef, StoreError, WallMs};
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::store::MemoryStore;
@@ -251,13 +255,12 @@ mod tests {
                         "member_id": whose, "expected_session": has}),
                     );
                 }
-                What::EndSession => self.ask(
-                    "driver",
-                    1,
-                    "session.end",
-                    json!({"swarm_id": sw,
-                    "session": {"session_id": ALICE, "epoch": 1}, "reason": "lost"}),
-                ),
+                What::EndSession | What::EndOther => {
+                    let session = if what == What::EndSession { ALICE } else { BOB };
+                    let p = json!({"swarm_id": sw, "session": {"session_id": session, "epoch": 1},
+                        "reason": "lost"});
+                    self.ask("driver", 1, "session.end", p);
+                }
                 What::RemoveMember => {
                     let keep = |m| json!({"member_id": m, "role_id": "boss", "pool": "p"});
                     let policy = json!({"format": 2, "roles": [{"role_id": "boss"}],
@@ -280,7 +283,7 @@ mod tests {
         RefuseForNow,
         Evidence(&'static str),
         Bind,
-        /// `erin` gets a session with the native object of `bob`.
+        /// `erin` gets a session with the native object that `bob` had.
         Reuse,
         /// The time of the lease is over.
         Lapse,
@@ -290,11 +293,14 @@ mod tests {
         Resolve(&'static str),
         /// The member gets a pull-only session.
         Open,
+        /// The driver ends the session of `alice`.
         EndSession,
+        /// The driver ends the session of `bob`.
+        EndOther,
         RemoveMember,
     }
 
-    const ALL: [What; 19] = [
+    const ALL: [What; 20] = [
         What::Lease,
         What::Report("done"),
         What::Report("refused"),
@@ -312,6 +318,7 @@ mod tests {
         What::Resolve("abandon"),
         What::Open,
         What::EndSession,
+        What::EndOther,
         What::RemoveMember,
         What::Reuse,
     ];
@@ -327,6 +334,8 @@ mod tests {
         }
         match (what, from, to) {
             (What::Lease, _, S::Dispatching) => "leases it",
+            // `erin` binds with an intent of its own.
+            (What::Reuse, S::Dispatching, _) => "the bind that names it",
             (What::Lease | What::Reuse, ..) => "in use again",
             (What::Bind, ..) => "the bind that names it",
             (What::Report("refused"), ..) | (What::Evidence("refused"), S::Dispatching, _) => {
@@ -344,20 +353,29 @@ mod tests {
             (What::Resolve("retry"), ..) => "an operator retries it",
             (What::Resolve(_), ..) => "an operator abandons it",
             (What::Open, ..) => "`session.open`",
-            (What::EndSession | What::RemoveMember, S::Pending, S::Cancelled) => {
+            (What::EndSession | What::EndOther | What::RemoveMember, S::Pending, S::Cancelled) => {
                 "its member or session is gone"
             }
-            (What::EndSession | What::RemoveMember, S::Pending, _) => {
+            (What::EndSession | What::EndOther | What::RemoveMember, S::Pending, _) => {
                 "an earlier lease may have run"
             }
-            (What::EndSession | What::RemoveMember, ..) => "it can no longer be bound",
+            (What::EndSession | What::EndOther | What::RemoveMember, ..) => {
+                "it can no longer be bound"
+            }
         }
     }
 
+    /// What was so when a change happened: the driver declared `idempotent_lifecycle`, and an
+    /// earlier lease may have run.
+    type With = (bool, bool);
+
+    /// Each change with its cause, and with what it was seen.
+    type Seen = BTreeMap<(Pair, &'static str), BTreeSet<With>>;
+
     /// Everything that happens to an intent, to the one that waits for it and to the one
     /// beside it: the change and what its row has to say of the cause.
-    fn seen() -> BTreeSet<(Pair, &'static str)> {
-        let mut out = BTreeSet::new();
+    fn seen() -> Seen {
+        let mut out = Seen::new();
         let kinds = [
             Of::Create,
             Of::Reset,
@@ -377,17 +395,24 @@ mod tests {
                     let Some(mut w) = World::new(of, start, idempotent) else {
                         continue;
                     };
-                    // A lease ends before the intent expires.
-                    let first = (what == What::Expire).then_some(What::Lapse);
+                    let first = match what {
+                        // A lease ends before the intent expires.
+                        What::Expire => Some(What::Lapse),
+                        // One object has one session.
+                        What::Reuse => Some(What::EndOther),
+                        _ => None,
+                    };
                     for what in first.into_iter().chain([what]) {
                         let before = w.states();
                         w.does(what);
                         let after = w.states();
-                        for (id, (from, _)) in before {
+                        for (id, (from, unknown)) in before {
                             let to = after[&id].0;
                             if from != to {
                                 let pair = (from.as_str(), to.as_str());
-                                out.insert((pair, cause(&id, what, from, to)));
+                                let cause = cause(&id, what, from, to);
+                                let with = (idempotent, unknown);
+                                out.entry((pair, cause)).or_default().insert(with);
                             }
                         }
                     }
@@ -395,6 +420,60 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The `create` of a generated member whose time to bind runs out.
+    fn never_bound(out: &mut Seen) {
+        for unknown in [false, true] {
+            let boss = json!({"role_id": "boss", "grants": [{"capability": "swarm.spawn"}]});
+            let f = json!({
+                "clock": {"now_utc_ms": NOW},
+                "policy": {"format": 2, "roles": [boss],
+                    "members": [{"member_id": "alice", "role_id": "boss", "pool": "p"}],
+                    "spawn_policy": {"auto_approve": true, "max_generated_members": 4,
+                        "max_depth": 2, "allowed_pools": ["p"]},
+                    "concurrency": {"pools": {"p": 32}, "expiry_minutes": 30}},
+                "authority": {SWARM: {"origin": "created", "authority": "kernel",
+                    "native_mode": "off"}},
+                "principals": {
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                    "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                        "capabilities": ["ack", "lifecycle", "idempotent_lifecycle"]}},
+                "sessions": [{"session_id": ALICE, "member_id": "alice", "driver_id": DRV,
+                    "epoch": 1}],
+            });
+            let mut w = World {
+                h: authority_harness::<MemoryStore>(&f).expect("harness"),
+                ops: 0,
+                of: Of::Create,
+            };
+            w.attach(1);
+            let digest = format!("sha256:{}", "aa".repeat(32));
+            let p = json!({"swarm_id": SWARM, "parent": {"session_id": ALICE, "epoch": 1},
+                "member_id": "kid", "binding_kind": "paseo", "pool": "p", "grants": [],
+                "request_digest": digest, "launch_digest": digest, "prompt_digest": digest,
+                "replay_key": "k"});
+            w.ask("driver", 1, "member.spawn", p);
+            let it = w.states().into_keys().next().expect("its create");
+            if unknown {
+                w.lease();
+                let p = json!({"intent_id": it, "lease_epoch": 1,
+                    "outcome": {"kind": "uncertain"}});
+                w.ask("driver", 1, "driver.intent_report", p);
+            }
+            assert_eq!(w.states()[&it], (IntentState::Pending, unknown));
+            w.after(ADMISSION_DEADLINE_MS);
+            let member =
+                w.h.service
+                    .store()
+                    .latest_lineage(&w.h.swarm, &"kid".parse().unwrap());
+            let member = member.expect("read").expect("the member");
+            let why = member.terminated_reason;
+            assert_eq!(why, Some(TerminationReason::NeverBound));
+            let pair = ("pending", w.states()[&it].0.as_str());
+            let seen = out.entry((pair, "`never_bound`")).or_default();
+            seen.insert((true, unknown));
+        }
     }
 
     /// `--leaked` finds no names and gives a new intent this ID.
@@ -412,91 +491,245 @@ mod tests {
         }
     }
 
-    /// What `--leaked` for a driver does to a `rebind` that the driver leased, and to one that
-    /// nobody leased but that is to run in a place that the driver reported.
-    fn leaked() -> BTreeSet<Pair> {
+    /// What `--leaked` for a driver does to a `rebind` that is to run in a place that the driver
+    /// reported, by who leased it last and what is known of that lease.
+    fn leaked(out: &mut Seen) {
         let thief = DriverId::from_u128(1);
         let swarm: SwarmId = SWARM.parse().expect("an ID");
         let it = IntentId::from_u128(2);
-        let mut out = BTreeSet::new();
-        for from in IntentState::ALL
+        let honest = LastLease::By(DriverId::from_u128(7));
+        // How often it was leased, and by whom the last time.
+        let leases = [
+            (0, LastLease::None),
+            (1, LastLease::By(thief)),
+            (1, honest),
+            // The first one can have been the thief.
+            (2, honest),
+            (1, LastLease::Unreadable),
+        ];
+        let open = IntentState::ALL
             .iter()
             .copied()
-            .filter(|s| !s.is_terminal())
-        {
-            for leases in [0, 1] {
-                if leases == 0 && from != IntentState::Pending {
-                    continue;
-                }
-                let lease = match leases {
-                    0 => LastLease::None,
-                    _ => LastLease::By(thief),
-                };
-                let work = WorkRow {
+            .filter(|s| !s.is_terminal());
+        let cases = open.flat_map(|from| leases.map(|lease| (from, lease)));
+        let cases = cases.flat_map(|(from, lease)| {
+            [Some(false), Some(true), None].map(|unknown| (from, lease, unknown))
+        });
+        for (from, (leases, lease), unknown) in cases {
+            let never = leases == 0;
+            if never && (from != IntentState::Pending || unknown == Some(true)) {
+                continue;
+            }
+            let lease_epoch = Some(leases);
+            let work = WorkRow {
+                state: Some(from),
+                lease_epoch,
+                lease,
+                depends_on: Some(Vec::new()),
+            };
+            let found = Found {
+                authority: [(swarm, Authority::Kernel)].into(),
+                principals: [PrincipalRef::Driver(DriverId::from_u128(7))].into(),
+                work: [(it, work)].into(),
+                intents: vec![IntentRow {
+                    key: (),
+                    id: Some(it),
+                    swarm: Some(swarm),
+                    kind: Some(IntentKind::Rebind),
+                    origin: Some(IntentOrigin::Placement),
                     state: Some(from),
-                    lease_epoch: Some(leases),
+                    outcome_unknown: unknown,
+                    lease_epoch,
                     lease,
+                    pin: None,
+                    member: Some("alice".parse().expect("a name")),
+                    generation: Some(None),
+                    replay_key: Some("k".parse().expect("a key")),
+                    binding_kind: None,
+                    session: None,
                     depends_on: Some(Vec::new()),
-                };
-                let found = Found {
-                    authority: [(swarm, Authority::Kernel)].into(),
-                    work: [(it, work)].into(),
-                    intents: vec![IntentRow {
-                        key: (),
-                        id: Some(it),
-                        swarm: Some(swarm),
-                        kind: Some(IntentKind::Rebind),
-                        origin: Some(IntentOrigin::Placement),
-                        state: Some(from),
-                        outcome_unknown: Some(leases == 1),
-                        lease_epoch: Some(leases),
-                        lease,
-                        pin: None,
-                        member: Some("alice".parse().expect("a name")),
-                        generation: Some(None),
-                        replay_key: Some("k".parse().expect("a key")),
-                        binding_kind: None,
-                        session: None,
-                        depends_on: Some(Vec::new()),
-                        placed: Placed::By(Some(PlacementOrigin::Driver(thief, it))),
-                    }],
-                    ..Found::default()
-                };
-                let mut told = Leaked::default();
-                let (plan, _) =
-                    plan(thief, WallMs(1), &found, &NoForms, &mut told).expect("a plan");
-                let ends = plan.steps.iter().filter_map(|s| match &s.change {
-                    Change::SettleIntent((), to, _) => Some((from.as_str(), to.as_str())),
-                    _ => None,
-                });
-                let ends: Vec<Pair> = ends.collect();
-                assert_eq!(ends.len(), 1, "{from} {leases}");
-                out.extend(ends);
+                    placed: Placed::By(Some(PlacementOrigin::Driver(thief, it))),
+                }],
+                ..Found::default()
+            };
+            let mut told = Leaked::default();
+            let (plan, _) = plan(thief, WallMs(1), &found, &NoForms, &mut told).expect("a plan");
+            let ends = plan.steps.iter().filter_map(|s| match &s.change {
+                Change::SettleIntent((), to, _) => Some((from.as_str(), to.as_str())),
+                _ => None,
+            });
+            let ends: Vec<Pair> = ends.collect();
+            assert_eq!(ends.len(), 1, "{from} {leases} {lease:?}");
+            // §12.2 (a): the word of the stolen token that nothing ran does not count.
+            let readably = never || (leases, lease) == (1, honest);
+            let ran = !(readably && unknown == Some(false));
+            let cancelled = from == IntentState::Pending && !ran;
+            let to = if cancelled { "cancelled" } else { "failed" };
+            assert_eq!(ends[0].1, to, "{from} {leases} {lease:?} {unknown:?}");
+            let seen = out.entry((ends[0], "`--leaked`")).or_default();
+            seen.extend([(false, ran), (true, ran)]);
+        }
+    }
+
+    /// Under what a cause makes a change.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum If {
+        Always,
+        NeverRan,
+        MayHaveRun,
+        Idempotent,
+        NotIdempotent,
+    }
+
+    /// Every phrase that a cell can have, a longer one before one that it holds: its condition
+    /// and the causes that it names.
+    const PHRASES: [(&str, If, &[&str]); 21] = [
+        (
+            "it never ran, and its member or session is gone, `session.open` gave the member a \
+             session, what it waited for has ended without `done`, or `--leaked` ends it",
+            If::NeverRan,
+            &[
+                "its member or session is gone",
+                "`session.open`",
+                "what it waited for",
+                "`--leaked`",
+            ],
+        ),
+        (
+            "an earlier lease may have run and it can no longer be bound or `--leaked` ends it",
+            If::MayHaveRun,
+            &["an earlier lease may have run", "`--leaked`"],
+        ),
+        (
+            "a lapse, a report `uncertain` or evidence `unknown`, when the lease declared \
+             `idempotent_lifecycle`",
+            If::Idempotent,
+            &["a lapse", "a report `uncertain`", "evidence `unknown`"],
+        ),
+        (
+            "a lapse, a report `uncertain` or evidence `unknown`, when it did not",
+            If::NotIdempotent,
+            &["a lapse", "a report `uncertain`", "evidence `unknown`"],
+        ),
+        (
+            "an `archive` whose object is in use again",
+            If::Always,
+            &["in use again"],
+        ),
+        (
+            "it expires, also when its member ends as `never_bound`",
+            If::Always,
+            &["it expires", "`never_bound`"],
+        ),
+        ("it expires", If::Always, &["it expires"]),
+        ("`driver.intents` leases it", If::Always, &["leases it"]),
+        (
+            "the bind that names it",
+            If::Always,
+            &["the bind that names it"],
+        ),
+        ("a final refusal", If::Always, &["a final refusal"]),
+        ("a retryable refusal", If::Always, &["a retryable refusal"]),
+        (
+            "it can no longer be bound",
+            If::Always,
+            &["it can no longer be bound"],
+        ),
+        ("`--leaked` ends it", If::Always, &["`--leaked`"]),
+        (
+            "an operator abandons it",
+            If::Always,
+            &["an operator abandons it"],
+        ),
+        (
+            "an operator retries it",
+            If::Always,
+            &["an operator retries it"],
+        ),
+        (
+            "evidence `not_attempted`",
+            If::Always,
+            &["evidence `not_attempted`"],
+        ),
+        ("evidence `refused`", If::Always, &["evidence `refused`"]),
+        ("evidence `unknown`", If::Always, &["evidence `unknown`"]),
+        (
+            "a report `uncertain`",
+            If::Always,
+            &["a report `uncertain`"],
+        ),
+        ("a report", If::Always, &["a report"]),
+        ("evidence", If::Always, &["evidence"]),
+    ];
+
+    /// The causes of a cell with their conditions. Words that no phrase has are an error: they
+    /// could name another cause or another condition.
+    fn read(cell: &str) -> BTreeMap<&'static str, If> {
+        let mut rest = cell.to_lowercase().replace(" (§12.2)", "");
+        let mut out = BTreeMap::new();
+        for (phrase, when, causes) in PHRASES {
+            assert!(rest.matches(phrase).count() < 2, "twice: {phrase}");
+            if rest.contains(phrase) {
+                rest = rest.replace(phrase, " ");
+                for cause in causes {
+                    assert_eq!(out.insert(*cause, when), None, "{cause} twice: {cell}");
+                }
             }
         }
+        let left = rest.split([' ', ',', '.']);
+        let left: Vec<_> = left.filter(|w| !["", "or", "also"].contains(w)).collect();
+        assert!(left.is_empty(), "nobody knows {left:?} in: {cell}");
         out
+    }
+
+    /// The condition that explains with what a change was seen.
+    fn when(from: &str, with: &BTreeSet<With>) -> If {
+        let of = |pick: fn(&With) -> bool| {
+            let is: BTreeSet<bool> = with.iter().map(pick).collect();
+            (is.contains(&false), is.contains(&true))
+        };
+        match (from, of(|w| w.0), of(|w| w.1)) {
+            ("pending", _, (true, false)) => If::NeverRan,
+            ("pending", _, (false, true)) => If::MayHaveRun,
+            ("dispatching", (false, true), _) => If::Idempotent,
+            ("dispatching", (true, false), _) => If::NotIdempotent,
+            _ => If::Always,
+        }
     }
 
     #[test]
     fn the_table_of_an_intent_is_what_happens_to_one() {
         let (_, part) = SPEC.split_once("| From | To | When |").expect("the table");
         let rows = part.lines().skip(2).take_while(|l| l.starts_with('|'));
-        let mut said: BTreeMap<(&str, &str), String> = BTreeMap::new();
+        let mut said: BTreeMap<Pair, BTreeMap<&str, If>> = BTreeMap::new();
         for row in rows {
             let row: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
             let state = |cell: &'static str| cell.trim_matches('`');
-            let old = said.insert((state(row[0]), state(row[1])), row[2].to_lowercase());
+            let old = said.insert((state(row[0]), state(row[1])), read(row[2]));
             assert_eq!(old, None, "two rows: {row:?}");
         }
         let mut seen = seen();
-        seen.extend(leaked().into_iter().map(|pair| (pair, "`--leaked`")));
-        let changes: BTreeSet<Pair> = seen.iter().map(|(pair, _)| *pair).collect();
-        let named: BTreeSet<_> = said.keys().copied().collect();
-        assert_eq!(changes, named);
-        let missing: Vec<_> = seen
-            .iter()
-            .filter(|(pair, cause)| !said[pair].contains(cause))
-            .collect();
-        assert_eq!(missing, Vec::<&(Pair, &str)>::new(), "of {}", seen.len());
+        never_bound(&mut seen);
+        leaked(&mut seen);
+        let mut is: BTreeMap<Pair, BTreeMap<&str, If>> = BTreeMap::new();
+        for ((pair, cause), with) in &seen {
+            let row = is.entry(*pair).or_default();
+            row.insert(cause, when(pair.0, with));
+        }
+        assert_eq!(said, is, "left the text, right the kernel");
+    }
+
+    /// §12.2 (a) says of `pending` work what [`leaked`] finds.
+    #[test]
+    fn the_text_says_which_work_leaked_cancels() {
+        leaked(&mut Seen::new());
+        let rule = "`pending` work that this driver readably never leased, and of which no \
+            earlier lease may have run (`outcome_unknown` is not set), is `cancelled`. Any other \
+            is `failed`, with a `cleanup`";
+        assert_eq!(SPEC.matches(rule).count(), 1);
+        assert_eq!(
+            SPEC.matches("work that readably nobody has leased").count(),
+            0
+        );
     }
 }
