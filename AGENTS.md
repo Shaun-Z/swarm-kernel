@@ -94,6 +94,17 @@ CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs
 - A passing `cross-check` job is Checked for its `--target`.
 - A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
 
+Newest run with every job passed: CI run 52153005106 on the published commit `df9e0451` (2026-12-27).
+
+| Target | Level or report |
+|--------|-----------------|
+| `x86_64-unknown-linux-gnu` | Tested |
+| `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | Tests pass, not linted in that run |
+| `x86_64-apple-darwin` | Checked |
+| both musl targets | Unverified by CI |
+
+It says nothing about later commits. Replace this table when a newer run has passed every job.
+
 On Windows the Unix-only commands (`serve`, `swarm adopt`, `swarm downgrade`, `swarm downgrade prepare`) only return an unsupported-platform error, and their tests are not built. No level covers these commands there.
 
 **Windows and macOS lint without a C compiler.** The whole workspace with its tests can be linted for Windows and macOS on any host, because clippy does not link. Work in a scratch copy, never in the checkout, since it changes the manifest:
