@@ -9,6 +9,7 @@ This file belongs to `SPEC.md`, the core of the protocol, and holds everything t
 | §13 | Shadow comparison |
 | §14.9 | The switch between `native` and `kernel` authority |
 | §14.10 | The downgrade and the hand-back record |
+| Additions | What the extension adds to rules of the core, by section |
 
 The keywords MUST, MUST NOT, SHOULD and MAY are used as in `SPEC.md`.
 
@@ -114,9 +115,18 @@ Where the echo changes a shape, the core file refers to `ext-paseo.json` for the
 - `swarm receipt consume` and `swarm receipt show` need no rule of their own: a created Swarm never gets a hand-back record, so they answer as for an unknown receipt.
 - `swarm show` and `swarm adopt` stay available for created Swarms; adopting one never enables a switch. Offline adoption (§12.6) of a created Swarm moves its ownership to the adopter and nothing else; it never enables a native switch. A created Swarm has no native host to return to. When its sessions are lost, recovery goes through core plans: a gated `policy.commit` with `create` or `reset` entries, or `session.open`.
 
-### 12.5 Offline downgrade (version 0.3, draft)
+### 12.5 Offline downgrade
 
-ADR 261209-140000 §6.7 item 2 and §10 Q2-A. When the kernel cannot answer, the human stops `serve` and runs `swarm downgrade` (§12.3). The kernel-home lock proves only that `serve` is stopped, not that the Driver stopped, so the plugin must already have stopped and drained its own Driver path for the Swarm before using the receipt.
+| Command | Effect |
+|---|---|
+| `swarm-kernel swarm downgrade prepare --swarm <swarm_id> --native-mode <off\|shadow> --operation-id <op> --out <path>` | Writes the request file for `swarm downgrade` with the current revisions (§12.5). Needs the kernel stopped. Changes nothing in the ledger and asks for no passphrase. Prints a summary |
+| `swarm-kernel swarm downgrade --request <path> --receipt <path>` | Offline downgrade (§12.5). Needs the kernel stopped. Prints the hand-back record (§14.10) |
+| `swarm-kernel swarm receipt show --receipt-id <id>` | Prints a hand-back record (§14.10) and its consumption state without consuming it. Changes nothing (§12.5) |
+| `swarm-kernel swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <op> --digest <d> --consumer-operation-id <c>` | Consumes a hand-back record once per consumer operation and prints it (§12.5) |
+
+The form of the commands is that of `SPEC.md` §12.3. `swarm downgrade` and `swarm downgrade prepare` are Unix-only and fail closed elsewhere. `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform.
+
+When the kernel cannot answer, the human stops `serve` and runs `swarm downgrade`. The kernel-home lock proves only that `serve` is stopped, not that the Driver stopped, so the plugin must already have stopped and drained its own Driver path for the Swarm before using the receipt.
 
 **Transaction.** The command:
 
@@ -184,10 +194,20 @@ It reads no secret, needs no terminal and writes no audit event, grant or operat
 
 **Consumption.** The plugin never trusts the receipt file alone. The pinned CLI needs no secret for these steps, and they accept the record of any downgrade, online or offline:
 
-- `swarm receipt show --receipt-id <id>` prints the whole hand-back record (§14.10) and its consumption state. It changes nothing (see **Reading without a kernel** below) and works with `serve` stopped or running. It has no `--swarm`: it prints the record of any Swarm in the ledger, so the caller compares `header.swarm_id`.
+- `swarm receipt show --receipt-id <id>` prints the whole hand-back record (§14.10) and its consumption state. It changes nothing (**Reading without a kernel**, below) and works with `serve` stopped or running. It has no `--swarm`: it prints the record of any Swarm in the ledger, so the caller compares `header.swarm_id`.
 - `swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <downgrade op> --digest <handback_digest> --consumer-operation-id <c>` runs the `swarm.handback.consume` transaction (§14.10) under the store's lock. `--operation-id` names the downgrade: the offline `operation_id`, or for an online record the `operation_id` of the `swarm.mode.begin` that opened its transition (Lead ruling #1504 item 9). The first consume records `c`; a retry with the same `c` prints the same result again and writes no second row or audit event, so a reply lost after the commit is recovered by retrying the same consume. Another `c` fails with `conflict` / `already_consumed`; an unknown ID or another Swarm with `not_found`; another operation with `conflict` / `operation_conflict`; another digest with `conflict` / `digest_differs`. Each failure exits non-zero and changes nothing. It works with `serve` stopped or running (beside `serve` the store is opened without migrating).
 - The CLI records the reserved consumer `local:cli` in the consumption and in the `swarm.handback.consumed` audit event. It can never parse as a principal ID. Idempotency is keyed on `consumer_operation_id` alone, across the CLI and the wire: a CLI consume with the `c` of an earlier wire consume returns that consumption, and the reverse (Lead ruling #1504 item 10).
 - The plugin aligns its policy, lineage, pending archives and Stop All policy with the record before it re-enables any native path, so that a stale saved configuration cannot revive retired members. The offline transaction never starts a Driver effect.
+
+**Reading without a kernel.** A program that finishes an offline downgrade while the kernel cannot run needs more than the record: the record says what the downgrade wrote, not what holds now. `swarm show` (`SPEC.md` §12.3) gives the current state. On a managed native Swarm its `mode.last_handback` names the record for `swarm receipt show`, so nobody needs the receipt file to find it.
+
+`swarm receipt show` reads by the rules of `swarm show` in `SPEC.md` §12.3 (access, what stays unchanged, refusals), with these differences:
+
+- **Lock.** It takes the instance lock when it is free and reads beside `serve` otherwise, so it never fails with `kernel_running`.
+- **Size.** The output of `swarm receipt show` and `swarm receipt consume` is at most 25,165,824 bytes (24 MiB): the items of §14.10, one policy and the envelope. A reader may refuse more.
+- `not_found` means that the ledger has no such record.
+
+`swarm receipt consume` and `swarm downgrade` upgrade an older ledger of 0.4 themselves. `swarm receipt consume` keeps its messages; a refusal by the record starts with `not_found`, `conflict` or `corrupt_store` in the same form.
 
 **Order for a program.** With the kernel stopped and its own Driver path drained:
 
@@ -418,3 +438,54 @@ A downgrade is `swarm.mode.begin` with `to: native` followed by `swarm.mode.comm
 - **`swarm.handback.consume`** (operator with the Swarm in its scopes; not gated; audited with the consuming principal). Params: `swarm_id`, `handback_id`, `handback_digest`, `consumer_operation_id`. In one transaction: if the record is unconsumed, mark it consumed by `consumer_operation_id`; if it was consumed by the same `consumer_operation_id`, return the same result again (a lost reply is recovered by retrying the same consume); if it was consumed by another, `conflict` / `already_consumed`; a different digest gets `conflict` / `digest_differs`. Result: `{handback_id, handback_digest, consumed_at_ms, consumer_operation_id}`. The CLI's `swarm receipt consume` has the same semantics.
 - A stored record without its `last_origin_seq` is damaged (§15.11). It is never read as 0, because a host that took 0 would reuse numbers.
 - A later switch back to `kernel` is a new gated transition. The lineage is not re-imported automatically: the plugin re-projects the hand-back lineage into the policy it submits, and the switch imports from the policy (§14.9).
+
+## Additions to sections of the core
+
+What stands here holds beside the rule of the core with the same number.
+
+**§12.2 Principals and tokens**
+
+- When an operator registers a Swarm (`paseo.swarm.register`), the Swarm is added to the scopes of the operator and of every non-revoked driver and observer created under it, in the same transaction. So an operator also gets a Swarm by registering it as new. No Swarm is registered for an operator after its revocation or rotation committed.
+- Until another operator adopts an orphaned Swarm, nothing can switch it, close an open transition or downgrade it.
+- **After a leaked token of a driver** ("Then, in this order"): an operator sets the placement with `paseo.placement.change`. Instead of ending a member whose session nobody can replace, you can hand the Swarm back and switch again (§14.9): name only agents that you know in the bindings.
+- **A leaked token of a driver, Swarm with authority `native`:** what the holder did before the hand-back is in the hand-back record (§14.10) and with the native host.
+- **A leaked token of an operator:** the holder can also have committed a switch that the human had begun (`paseo.swarm.mode.get`: `last_transition`) or aborted it (then no switch is open, and nothing else shows it).
+- A switch can import a member without a session above one that has one (§14.9).
+
+**§12.4 Operator passphrase and grants**
+
+- **Names.** On the wire, and as `method` in a request file and in a grant, each method of the extension has the prefix `paseo.` (§15.12). `swarm.downgrade` is no wire method and has no prefix. `swarm downgrade` asks for the passphrase, so the rules of "Backoff" and of a replaced secret hold for it.
+- **More gated methods:**
+
+  | Swarm authority (§14.2) | Gated methods | Applies to |
+  |---|---|---|
+  | Any | `swarm.mode.begin` (both directions) | Every operator |
+  | `kernel` | `placement.change` | Every operator, as for the methods of the core |
+  | Managed `native` (`mode_revision` > 0, §14.2) | `policy.commit`, `delivery.resolve`, `intent.resolve`; the shadow methods as for never-switched `native` | Every operator, as for `kernel` |
+  | Never-switched `native` | `swarm.register`, `policy.commit`, `delivery.resolve`, `shadow.window.open`, `shadow.window.close`, `shadow.window.discard`; reads `shadow.report`, `shadow.windows`, `shadow.stages` | Only operators that have a passphrase |
+
+  Not gated are `swarm.mode.settle`, `swarm.mode.commit` and `swarm.mode.abort` (bound to a gated `swarm.mode.begin`, §14.9), `swarm.handback.consume` (bound by digest to a committed downgrade, §14.10), and the reads `swarm.mode.get`, `swarm.mode.manifest` and `swarm.handback.get`.
+- **The read set** of a read grant is `shadow.report`, `shadow.windows` and `shadow.stages`.
+- **The switch and what is open.** `swarm.mode.begin` with `to: native` names no value that a member or a driver can change (§14.9), so no agent can end its approval: `mode_revision` changes only when a switch or a downgrade commits, and `policy_revision` only with a `policy.commit` or a Stop All, and each of them is an operator's call. What is open changes until the call, and the approval is not bound to it: the summary gives the numbers of the moment and says that everything that is open at the call is settled the same way. With `to: kernel` the request fixes everything else that the summary shows: on a `native` Swarm only an operator changes the policy, and nobody spawns.
+- **A `policy.commit` across a hand-back:** an approval does not end with the period. A `policy.commit` that was approved on `kernel` can still be used within its 5 minutes after a hand-back. On `native` it then changes the policy only; a request with a `plan` is refused there (`invalid_params`, §14.8).
+- **Check order beside damage.** Two more cases need the Swarm first. A request that names a comparison window gets `corrupt_store` when that window cannot be read. A Swarm that looks never switched needs no grant from an operator without a passphrase, so the kernel first looks for a committed switch or a hand-back record of it. If it finds one, the record of the Swarm is damaged: the answer is `corrupt_store`, and the Swarm is marked (§15.11).
+- **Recording.** The committed record is also that of a window or a transition. Only `token+passphrase` counts as evidence for a switch. Window records and the views of this evidence return `auth_method`.
+- **Evidence after a rotation.** Rotating an operator deletes its passphrase, recovery code and grants but keeps its principal, and `baseline_trusted` (§13) compares principals, not credential epochs. The kernel therefore keeps trusting the baselines and windows from before the rotation. The human reviewing the evidence applies this rule: if the rotation replaced a lost or exposed passphrase, or the human cannot say why the operator was rotated, commit a new baseline, open a new window and do not count earlier windows as evidence. After a planned rotation where the old passphrase was never lost or exposed, earlier evidence stands. The kernel does not enforce this rule.
+- **After the rotation of an operator** the command also says that until the operator has a passphrase its requests on never-switched `native` Swarms need no approval. A passphrase that is lost in the ledger is not "none": the gated requests of its operator get `corrupt_store` on these Swarms too.
+- **What the summary of a `policy.commit` shows** besides: the publication and the workspace of the plan. That of a `session.open` also names an open `rebind` of the member.
+- **What the summary of a `swarm.mode.begin` shows.** Before anything else the CLI checks that the Swarm can switch at all (a created one never does, §15.12), and makes the checks of §14.9 that rest on the ledger. A request that one of them refuses now is not approved, and the message gives the reason. Two cases are refused only by the call itself, as for every gated method: an operator without access to the Swarm gets `not_found`, and the grant is consumed; an `operation_id` that was used before with other params gets `operation_conflict`, and the grant is not consumed.
+  
+  - **`to: native`**: the numbers of open messages, intents, pending proposals, generated members and sessions now, and what happens to everything that is open at the call.
+  - **`to: kernel`**, all of it as the commit will make it:
+    - the policy that the kernel enforces from then on, in full, as for `swarm.create`: an operator without a passphrase could commit it on a never-switched `native` Swarm without any approval;
+    - every member that is imported, with its parent, depth, pool and effective grants. When a generation of an earlier `kernel` period had its ID, also the number of the last one, how it ended, its pool when the import names another one or none, and how many messages `message.inbox` will show the member. An imported member that gets no session ends after its admission deadline, with every generated member below it (§14.3): the text says so, and names for each imported member those below it;
+    - every confirmed difference, with one sentence on what it changes;
+    - every listed driver, and that each may be given any member: the commit names the bindings, and it needs no approval. Until then whoever holds the operator's token chooses them;
+    - what an earlier period left open, and the shadow window that the commit closes. These can still change and are not bound.
+
+**§12.6 Offline adoption**
+
+- **An open switch.** Step 3 also shows the open transition that will be aborted, and step 4 also compares it, or its absence, with what was shown. Step 4 closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches.
+- **Output.** `closed_transition` is `{"transition_id", "to", "phase", "operation_id"}` and present only if a transition was open; its `operation_id` is the one of the begin.
+- **`previous_operator`** of a Swarm that was never adopted is the principal of the stored `swarm.register` operation that created it.
+- **Sessions.** A member whose session ended with the revocation is also reached again through a hand-back and a new switch, whose commit binds the sessions to the new Driver. The recommended recovery is the ordinary online hand-back (§14.9): start `serve`, attach the new Driver, and let the new operator begin and commit the transition to `native`. It needs nothing from the revoked Driver: what is still queued for its sessions keeps the drain open until the deadline, and the commit then settles it. The offline downgrade (§12.5) is for a kernel that cannot run.
