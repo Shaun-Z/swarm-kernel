@@ -236,7 +236,7 @@ The kernel checks the request in this order and admits it in one transaction:
    - The fingerprint is SHA-256 over the canonical form of `to`, `thread_id`, `thread_title`, `reply_to`, `summary`, `tag` and `body`. It is internal and never on the wire.
 6. Queue limits: otherwise `busy` with `retry_after_ms`. Limits count non-terminal deliveries (`queued`, `dispatching`, `uncertain`). Defaults, configurable per kernel: 256 per sender member, 256 per recipient member, 4,096 per swarm, 16,384 per kernel; `retry_after_ms` 1,000. The per-swarm limit may be lowered but not raised above 4,096: a configuration above it is refused at start, because the hand-back delivery cap (§14.10) rests on it.
 
-Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit time + the policy's `expiry_minutes`, and creates the delivery in `admitted`, then moves it to `queued` in the same transaction.
+Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit time + the policy's `expiry_minutes`, and creates the delivery in `queued`, all in one transaction. The answer's `state: "admitted"` says that the message was accepted and committed. It is not a delivery state (§8), and no delivery ever has it.
 
 **`message.get`, `message.list`**
 
@@ -314,7 +314,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 
 ## 8. Delivery state machine
 
-The states and allowed transitions are exactly those in ADR 034151 §3. Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
+The states are `queued`, `dispatching`, `handed_off`, `uncertain`, `failed`, `expired` and `consumed`. They and the allowed transitions are exactly those in ADR 034151 §3, with one addition: that ADR reserves `consumed`, and §15.9 says how a delivery reaches it. A delivery is created as `queued` (§7.1). Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
 
 Each delivery carries a persisted `outcome_unknown` flag.
 
@@ -326,7 +326,9 @@ Leaving `uncertain` is allowed only in these ways:
 
 - driver reconcile evidence, or a late `driver.report` for the lapsed lease (§7.1), → `handed_off` or `failed`;
 - operator abandon → `failed`;
-- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. `consumed` is not reachable in 0.1. Lease and reconcile rules are in ADR 034151 §5; a restart of the kernel follows §14.2 "Revocation".
+- the recipient's `message.ack` → `consumed` (§15.9);
+- the deadline of a stranded delivery (§15.9), or `--leaked` (§12.2) → `expired`;
+- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. Lease and reconcile rules are in ADR 034151 §5; a restart of the kernel follows §14.2 "Revocation".
 
 Defaults (configurable per kernel home):
 
@@ -1307,7 +1309,7 @@ The switch moves one Swarm between `native` and `kernel` authority. Every switch
 **Settlement manifest.** The set of old-path items to settle is frozen when the transition begins and is bound by digest:
 
 - `to: kernel`: the host's manifest of native old-path items (`{item_ref, kind}` entries, ADR §6.3), supplied at begin as `manifest_digest` and `manifest_count`. `manifest_digest` = `"sha256:"` + hex(SHA-256(C(list))) with C as in §12.4 and `list` the entries sorted by `item_ref` bytewise.
-- `to: native`: the kernel freezes, at begin, the Swarm's non-terminal deliveries (`admitted`, `queued`, `dispatching`, `uncertain`; entry `{item_ref: delivery_id, kind: message}`) and intents (`pending`, `dispatching`, `uncertain`; `{item_ref: intent_id, kind: intent}`), each with its state then; that set is the manifest, and its digest (as above) and count are returned by begin. Only items in it can be leased during the drain (`driver.lease`, `driver.intents`), and `session.bind` completes only a manifest intent (else `conflict` / `transition_in_progress`). `member.terminate` and Stop All stay allowed: their archive and cleanup intents are outside the manifest, are never leased, and settle at commit (ruling #1387 Q5).
+- `to: native`: the kernel freezes, at begin, the Swarm's non-terminal deliveries (`queued`, `dispatching`, `uncertain`; entry `{item_ref: delivery_id, kind: message}`) and intents (`pending`, `dispatching`, `uncertain`; `{item_ref: intent_id, kind: intent}`), each with its state then; that set is the manifest, and its digest (as above) and count are returned by begin. Only items in it can be leased during the drain (`driver.lease`, `driver.intents`), and `session.bind` completes only a manifest intent (else `conflict` / `transition_in_progress`). `member.terminate` and Stop All stay allowed: their archive and cleanup intents are outside the manifest, are never leased, and settle at commit (ruling #1387 Q5).
 
 **`swarm.mode.begin`** (operator; gated). Params:
 

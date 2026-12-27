@@ -8,7 +8,6 @@ use std::fmt;
 /// §15.9): no driver report, reconcile evidence or operator action does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeliveryState {
-    Admitted,
     Queued,
     Dispatching,
     HandedOff,
@@ -19,8 +18,7 @@ pub enum DeliveryState {
 }
 
 impl DeliveryState {
-    pub const ALL: [DeliveryState; 8] = [
-        DeliveryState::Admitted,
+    pub const ALL: [DeliveryState; 7] = [
         DeliveryState::Queued,
         DeliveryState::Dispatching,
         DeliveryState::HandedOff,
@@ -32,7 +30,6 @@ impl DeliveryState {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            DeliveryState::Admitted => "admitted",
             DeliveryState::Queued => "queued",
             DeliveryState::Dispatching => "dispatching",
             DeliveryState::HandedOff => "handed_off",
@@ -45,13 +42,6 @@ impl DeliveryState {
 
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|state| state.as_str() == text)
-    }
-
-    /// The state that a ledger row names. None names `admitted`: a delivery is stored as
-    /// `queued` in the transaction that admits it. Nothing leases or expires an `admitted`
-    /// row, so its message would wait without anyone being told.
-    pub fn stored(text: &str) -> Option<Self> {
-        Self::parse(text).filter(|state| *state != Self::Admitted)
     }
 
     /// `failed`, `expired` and `consumed` never change again, and `handed_off` only
@@ -83,11 +73,6 @@ pub struct DeliveryStatus {
 }
 
 impl DeliveryStatus {
-    pub const ADMITTED: Self = Self {
-        state: DeliveryState::Admitted,
-        outcome_unknown: false,
-    };
-
     pub const fn new(state: DeliveryState, outcome_unknown: bool) -> Self {
         Self {
             state,
@@ -99,8 +84,6 @@ impl DeliveryStatus {
 /// What happened to a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeliveryEvent {
-    /// Admission completes: `admitted` → `queued`, in the admit transaction.
-    Enqueue,
     /// `driver.lease` hands the delivery to a driver under a new lease epoch.
     Lease,
     /// `driver.report` with `handed_off`.
@@ -185,8 +168,7 @@ impl DeliveryEvent {
     }
 
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 23] = [
-        DeliveryEvent::Enqueue,
+    pub const ALL: [DeliveryEvent; 22] = [
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
         DeliveryEvent::ReportRefused { retryable: true },
@@ -282,8 +264,6 @@ pub fn transition(
     });
 
     match (current.state, event) {
-        (S::Admitted, E::Enqueue) => Ok(Transition::to(S::Queued, unknown)),
-
         (S::Queued, E::Lease) => Ok(Transition::to(S::Dispatching, unknown)),
         // `expired` asserts "never handed off"; with an unknown earlier outcome the
         // delivery becomes `uncertain` instead (C10).
@@ -466,14 +446,6 @@ mod tests {
             (S::Uncertain, true)
         };
         let rows: &[Row] = &[
-            (
-                S::Admitted,
-                Some(false),
-                E::Enqueue,
-                None,
-                (S::Queued, false),
-            ),
-            (S::Admitted, Some(true), E::Enqueue, None, (S::Queued, true)),
             (
                 S::Queued,
                 Some(false),

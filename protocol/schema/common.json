@@ -295,7 +295,6 @@
     "delivery_state": {
       "description": "`consumed` comes only from a session principal's `message.ack` (SPEC §15.9).",
       "enum": [
-        "admitted",
         "queued",
         "dispatching",
         "handed_off",

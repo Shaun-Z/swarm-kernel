@@ -107,11 +107,6 @@ tests/visibility.rs twins
     /// Values that no test gets in an answer, with the reason.
     const NEVER: &[(&str, &str, &str)] = &[
         (
-            "delivery_state",
-            "admitted",
-            "A message is queued in the same transaction.",
-        ),
-        (
             "kernel_outcome",
             "error",
             "A comparison window can say it, and no test makes it.",

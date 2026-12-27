@@ -37,7 +37,6 @@ pub enum Caller {
 /// One step applied to the delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimOp {
-    Enqueue,
     Lease,
     /// `by_holder`: the caller is the driver that holds or last held the lease.
     Report {
@@ -91,11 +90,7 @@ impl DeliverySim {
             status,
             lease_epoch,
             driver,
-            lease_open: lease_epoch > 0
-                && !matches!(
-                    status.state,
-                    DeliveryState::Admitted | DeliveryState::Queued
-                ),
+            lease_open: lease_epoch > 0 && status.state != DeliveryState::Queued,
             revoked_to: 0,
             history: vec![status.state],
             audit_events: 0,
@@ -128,7 +123,6 @@ impl DeliverySim {
     pub fn apply(&mut self, op: SimOp) -> Result<(), SimError> {
         let state = self.status.state;
         match op {
-            SimOp::Enqueue => self.apply_event(DeliveryEvent::Enqueue),
             SimOp::Lease => {
                 if state != DeliveryState::Queued {
                     return Ok(()); // nothing to lease: an empty result

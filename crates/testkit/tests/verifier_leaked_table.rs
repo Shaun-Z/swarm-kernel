@@ -452,7 +452,6 @@ mod tests {
                 from: Some(from.name.clone()),
                 recipient: Some(dice.of(who).name),
                 state: Some(dice.of(&[
-                    DeliveryState::Admitted,
                     DeliveryState::Queued,
                     DeliveryState::Uncertain,
                     DeliveryState::HandedOff,

@@ -135,6 +135,34 @@ mod tests {
         assert!(found.is_empty(), "{found:#?}");
     }
 
+    /// A move is refused when no event makes it. For a state that the kernel does not have that
+    /// is always so, and the vector would check nothing.
+    #[test]
+    fn a_move_from_or_to_an_unknown_state_fails_the_vector() {
+        let mut changed = 0_usize;
+        for v in load_all(&vectors_dir()).unwrap() {
+            for list in ["transitions", "cases"] {
+                let of = |v: &Vector| v.input[list].as_array().map_or(0, Vec::len);
+                for i in (0..of(&v)).filter(|i| {
+                    let one = &v.input[list][*i];
+                    let only = one.as_object().is_some_and(|o| {
+                        let known = ["name", "from", "to", "outcome_unknown"];
+                        o.keys().all(|k| known.contains(&k.as_str()))
+                    });
+                    only && one["from"].is_string() && one["to"].is_string()
+                }) {
+                    for (end, word) in [("from", "admitted"), ("to", "admitted"), ("to", "zz")] {
+                        let mut v = v.clone();
+                        v.input[list][i][end] = json!(word);
+                        assert!(matches!(run(&v), Verdict::Failed(_)), "{} {i} {end}", v.id);
+                        changed = changed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        assert!(changed > 100, "{changed}");
+    }
+
     #[test]
     fn a_changed_value_of_an_expectation_fails_the_vector() {
         let mut found = unnoticed(false, |v| {

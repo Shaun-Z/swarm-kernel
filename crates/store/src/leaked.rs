@@ -416,7 +416,7 @@ fn deliveries(
          FROM deliveries NOT INDEXED ORDER BY swarm, admission_order, rowid",
         |r| {
             let state = r.get::<_, String>(4).ok();
-            let state = state.and_then(|s| DeliveryState::stored(&s));
+            let state = state.and_then(|s| DeliveryState::parse(&s));
             // The time of the end comes with the end.
             let state = state.filter(|s| absent(r, 7) == Some(!s.is_terminal()));
             if state.is_some_and(|s| s.is_terminal() && s != DeliveryState::HandedOff) {

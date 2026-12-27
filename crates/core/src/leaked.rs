@@ -612,9 +612,7 @@ impl<K: Clone> Planner<'_, K> {
                 add(&mut self.count(d.swarm).messages_ended);
                 // Whoever leased it may have handed it over. What cannot be read may say so.
                 let unknown = match d.state {
-                    Some(DeliveryState::Admitted | DeliveryState::Queued) => {
-                        d.outcome_unknown != Some(false)
-                    }
+                    Some(DeliveryState::Queued) => d.outcome_unknown != Some(false),
                     _ => true,
                 };
                 let status = DeliveryStatus {

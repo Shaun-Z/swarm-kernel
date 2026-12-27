@@ -140,7 +140,7 @@ impl Row {
         let text = |i: usize| r.get::<_, String>(i).map_err(g);
         let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
         let flag = |i: usize| r.get(i).map(|Flag(f)| f).map_err(g);
-        let state = DeliveryState::stored(&text(6)?).ok_or(StoreError::corrupt())?;
+        let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::corrupt())?;
         let optional = |i: usize| {
             r.get::<_, Option<i64>>(i)
                 .map_err(g)

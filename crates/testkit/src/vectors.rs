@@ -1056,7 +1056,6 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
     if let Some(name) = op.get("op").and_then(Value::as_str) {
         let epoch = op.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0);
         return Ok(vec![match name {
-            "enqueue" => SimOp::Enqueue,
             "deadline_elapsed" => SimOp::Deadline,
             "authorization_lost" => SimOp::AuthorizationLost,
             "lease_lapsed" | "lease_ttl_elapsed" => SimOp::LeaseLapsed,
@@ -1195,10 +1194,7 @@ fn run_state_machine(v: &Vector) -> R {
         for t in transitions {
             let from = t.get("from").and_then(Value::as_str).ok_or("from")?;
             let to = t.get("to").and_then(Value::as_str).ok_or("to")?;
-            let (Some(from_s), Some(to_s)) = (DeliveryState::parse(from), DeliveryState::parse(to))
-            else {
-                continue; // `consumed` is not a state in 0.1: unreachable by construction
-            };
+            let (from_s, to_s) = (state(from)?, state(to)?);
             let flags: Vec<bool> = match t.get("outcome_unknown").and_then(Value::as_bool) {
                 Some(f) => vec![f],
                 None => vec![false, true],
@@ -1435,9 +1431,8 @@ fn run_case(case: &Value, all_rejected: bool, remains: Option<DeliveryState>) ->
     let Some(_) = case.get("operation").or_else(|| case.get("clock_events")) else {
         let from = case.get("from").and_then(Value::as_str).ok_or("from")?;
         let to = case.get("to").and_then(Value::as_str).ok_or("to")?;
-        if let (Some(f), Some(t)) = (DeliveryState::parse(from), DeliveryState::parse(to))
-            && [false, true].iter().any(|u| reachable(f, *u, t))
-        {
+        let (f, t) = (state(from)?, state(to)?);
+        if [false, true].iter().any(|u| reachable(f, *u, t)) {
             return Err(format!("{from} -> {to} is reachable"));
         }
         return Ok(());

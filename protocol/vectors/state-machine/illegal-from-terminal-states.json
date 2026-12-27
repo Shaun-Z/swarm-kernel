@@ -2,15 +2,11 @@
   "id": "state-machine-illegal-from-terminal-states",
   "spec_section": "8",
   "applies_to": "kernel",
-  "description": "Terminal states (handed_off, failed, expired) MUST reject all 24 transitions to every state in 0.1, including handed_off -> expired and handed_off -> consumed (R4). [V1-SEC-10, ATK-008, ATK-016]",
+  "description": "Terminal states (handed_off, failed, expired) MUST reject all 21 transitions to every state in 0.1, including handed_off -> expired and handed_off -> consumed (R4). [V1-SEC-10, ATK-008, ATK-016]",
   "input": {
     "transitions": [
       {
         "from": "handed_off",
-        "to": "admitted"
-      },
-      {
-        "from": "handed_off",
         "to": "queued"
       },
       {
@@ -39,10 +35,6 @@
       },
       {
         "from": "failed",
-        "to": "admitted"
-      },
-      {
-        "from": "failed",
         "to": "queued"
       },
       {
@@ -68,10 +60,6 @@
       {
         "from": "failed",
         "to": "consumed"
-      },
-      {
-        "from": "expired",
-        "to": "admitted"
       },
       {
         "from": "expired",

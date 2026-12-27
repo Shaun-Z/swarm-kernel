@@ -153,9 +153,7 @@ pub(crate) const fn word(
 }
 
 const WORDS: &[Word] = &[
-    word("deliveries", "state", |w| {
-        DeliveryState::stored(w).is_some()
-    }),
+    word("deliveries", "state", |w| DeliveryState::parse(w).is_some()),
     word("intents", "state", |w| IntentState::parse(w).is_some()),
     word("lineage", "state", |w| LineageState::parse(w).is_some()),
     word("proposals", "state", |w| ProposalState::parse(w).is_some()),

@@ -92,8 +92,7 @@ impl Counts {
             DeliveryState::Uncertain => self.uncertain = self.uncertain.saturating_add(1),
             // Each state has its arm: a new one that is not over is counted too, as
             // `uncertain` if nothing fits better (SPEC §15.15).
-            DeliveryState::Admitted
-            | DeliveryState::HandedOff
+            DeliveryState::HandedOff
             | DeliveryState::Failed
             | DeliveryState::Expired
             | DeliveryState::Consumed => {}

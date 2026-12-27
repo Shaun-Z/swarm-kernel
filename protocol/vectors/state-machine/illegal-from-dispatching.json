@@ -7,10 +7,6 @@
     "transitions": [
       {
         "from": "dispatching",
-        "to": "admitted"
-      },
-      {
-        "from": "dispatching",
         "to": "dispatching"
       },
       {

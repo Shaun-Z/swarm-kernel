@@ -14134,7 +14134,6 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                 "deliveries",
                 "state",
                 &[
-                    "admitted",
                     "queued",
                     "dispatching",
                     "uncertain",

@@ -440,7 +440,7 @@ mod tests {
         assert!(delivery_bound(st(S::Uncertain, true)));
         assert!(delivery_bound(st(S::Queued, true)));
         assert!(!delivery_bound(st(S::Queued, false)));
-        for s in [S::Admitted, S::HandedOff, S::Failed, S::Expired] {
+        for s in [S::HandedOff, S::Failed, S::Expired] {
             assert!(!delivery_bound(st(s, true)), "{s}");
         }
     }

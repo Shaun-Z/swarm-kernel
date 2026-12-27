@@ -114,8 +114,7 @@ pub(super) fn before_after(before: u64, after: u64) -> Result<BeforeAfter<Uint53
 }
 
 /// Non-terminal deliveries: everything a downgrade freezes, settles or reports. The
-/// store's open set (`state IN ('queued', 'dispatching', 'uncertain')`): `admitted`
-/// never outlives the admission transaction (Lead ruling #1480).
+/// store's open set (`state IN ('queued', 'dispatching', 'uncertain')`).
 pub(super) const OPEN_DELIVERY: [DeliveryState; 3] = [
     DeliveryState::Queued,
     DeliveryState::Dispatching,

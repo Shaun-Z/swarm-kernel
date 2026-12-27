@@ -407,12 +407,6 @@ mod tests {
         }
     }
 
-    /// The states of a stored delivery.
-    fn stored() -> impl Iterator<Item = DeliveryState> {
-        let all = DeliveryState::ALL.into_iter();
-        all.filter(|s| *s != DeliveryState::Admitted)
-    }
-
     /// A ledger with deliveries in every state.
     fn full_ledger(seed: u64) -> Walk<SqliteStore> {
         let mut w = Walk::<SqliteStore>::new(seed, &json!({}));
@@ -422,7 +416,7 @@ mod tests {
             let all = w.store().deliveries_in(&swarm, &DeliveryState::ALL);
             let all = all.unwrap();
             let count = |s| all.iter().filter(|d| d.status.state == s).count();
-            if stored().all(|s| count(s) > 0)
+            if DeliveryState::ALL.into_iter().all(|s| count(s) > 0)
                 && all
                     .iter()
                     .filter(|d| OPEN.contains(&d.status.state))
@@ -511,7 +505,7 @@ mod tests {
         ))
         .unwrap();
         let (mut noticed, mut passed) = (0, 0);
-        for state in stored() {
+        for state in DeliveryState::ALL {
             let find = "SELECT rowid FROM deliveries WHERE state = ?1 ORDER BY rowid DESC LIMIT 1";
             let row: i64 = db.query_row(find, [state.as_str()], |r| r.get(0)).unwrap();
             for (column, kind) in &columns {

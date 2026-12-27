@@ -51,7 +51,6 @@ mod tests {
                     };
                     let stored = match state {
                         // Never on a stored delivery: admission enqueues at once.
-                        S::Admitted => false,
                         // Only a lease leaves an unknown outcome.
                         S::Queued => (c.exposed || !c.unknown) && !c.stranded,
                         S::Dispatching => c.exposed && !c.stranded,

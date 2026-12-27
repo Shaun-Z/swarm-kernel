@@ -115,7 +115,6 @@ impl Tag {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateWire {
-    Admitted,
     Queued,
     Dispatching,
     HandedOff,
@@ -128,7 +127,6 @@ pub enum StateWire {
 impl From<DeliveryState> for StateWire {
     fn from(state: DeliveryState) -> Self {
         match state {
-            DeliveryState::Admitted => StateWire::Admitted,
             DeliveryState::Queued => StateWire::Queued,
             DeliveryState::Dispatching => StateWire::Dispatching,
             DeliveryState::HandedOff => StateWire::HandedOff,
@@ -143,7 +141,6 @@ impl From<DeliveryState> for StateWire {
 impl From<StateWire> for DeliveryState {
     fn from(state: StateWire) -> Self {
         match state {
-            StateWire::Admitted => DeliveryState::Admitted,
             StateWire::Queued => DeliveryState::Queued,
             StateWire::Dispatching => DeliveryState::Dispatching,
             StateWire::HandedOff => DeliveryState::HandedOff,

@@ -53,7 +53,6 @@ mod tests {
                     };
                     let stored = match state {
                         // Never on a stored delivery: admission enqueues at once.
-                        S::Admitted => false,
                         // Only a lease leaves an unknown outcome.
                         S::Queued => (c.exposed || !c.unknown) && !c.stranded,
                         S::Dispatching => c.exposed && !c.stranded,
@@ -175,7 +174,7 @@ mod tests {
     fn expected(c: &Case) -> (bool, S) {
         let due = c.left <= 0;
         match c.state {
-            S::Expired | S::Failed | S::Consumed | S::Admitted => (false, c.state),
+            S::Expired | S::Failed | S::Consumed => (false, c.state),
             // A passed deadline is left to the timer.
             S::Queued if due => (false, S::Queued),
             S::Uncertain if due && c.stranded => (false, S::Uncertain),

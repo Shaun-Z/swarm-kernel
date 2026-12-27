@@ -9,14 +9,11 @@
     ],
     "initial_state": {
       "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-      "state": "admitted",
+      "state": "queued",
       "outcome_unknown": false,
       "lease_epoch": 0
     },
     "operations": [
-      {
-        "op": "enqueue"
-      },
       {
         "method": "driver.lease",
         "params": {
@@ -46,7 +43,6 @@
     "outcome_unknown": false,
     "lease_epoch": 1,
     "state_history": [
-      "admitted",
       "queued",
       "dispatching",
       "queued",

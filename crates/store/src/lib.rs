@@ -1366,7 +1366,7 @@ impl LedgerStore for SqliteStore {
             .map_err(|e| sql_err(&e))?;
             faults.check(points::ADMIT_AFTER_MESSAGE)?;
             let order = counter_next(tx, "admission_order")?;
-            // `admitted` → `queued` in the same transaction (SPEC §7.1 admission).
+            // `queued` from the start, in the transaction that admits it (SPEC §7.1).
             let record = DeliveryRecord {
                 delivery_id: a.delivery_id,
                 message_id,
