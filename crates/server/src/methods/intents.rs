@@ -1427,6 +1427,11 @@ impl<S: Store> Service<S> {
             // A pull-only session has nothing to archive, and only a named driver's kind
             // replaces it (SPEC §15.4).
             let pull_only = session.is_some_and(|s| s.owner.driver().is_none());
+            // The row of a session can be lost while its agent still runs, and a `create` would
+            // start a second one. This read compares the epochs of the member (SPEC §15.4).
+            if e.action == PlanAction::Create && !sessions.contains_key(id) {
+                self.store.latest_session(&swarm, id)?;
+            }
             let ok = match e.action {
                 PlanAction::Create => kept && !sessions.contains_key(id),
                 PlanAction::Reset => {

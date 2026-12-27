@@ -3641,6 +3641,29 @@ mod tests {
         }
     }
 
+    /// Whose session row is lost may still run, so nobody starts a second agent beside it.
+    #[test]
+    fn no_create_is_planned_beside_a_lost_session() {
+        for restarted in [false, true] {
+            let mut w = World::new();
+            let before = w.rows("SELECT intent_id FROM intents ORDER BY 1");
+            let (policy, revision) = w.policy();
+            let plan = w.plan("create", "bob", None);
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": policy, "operation_id": w.op(), "plan": plan});
+            w.approve("policy.commit", &p);
+            w.change("DELETE FROM sessions WHERE member = 'bob'", -1);
+            if restarted {
+                w = w.restarted();
+            }
+            let corrupt = Err(refused("corrupt_store", ""));
+            assert_eq!(w.call("operator", "policy.commit", &p), corrupt);
+            assert_eq!(w.rows("SELECT intent_id FROM intents ORDER BY 1"), before);
+            let status = w.call("operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            assert_eq!(status, corrupt, "{restarted}");
+        }
+    }
+
     /// What SPEC §15.11 says that nothing reports: the record was the only place that still
     /// had the ID.
     #[test]
