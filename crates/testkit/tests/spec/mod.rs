@@ -35,6 +35,21 @@ pub const NOW: u64 = 1_700_000_000_000;
 /// The time after which a lease without a report lapses (SPEC §8, the default).
 pub const LEASE: u64 = 120_000;
 
+/// `ok`, or the error code with its reason.
+pub fn said(r: &Response) -> String {
+    match &r.result {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => {
+            let reason = e.data.as_ref().and_then(|d| d.get("reason"));
+            let reason = reason.and_then(Value::as_str);
+            reason.map_or_else(
+                || e.code.0.as_str().to_owned(),
+                |r| format!("{}/{r}", e.code.0.as_str()),
+            )
+        }
+    }
+}
+
 pub struct World {
     pub h: Harness<MemoryStore>,
     ops: u32,

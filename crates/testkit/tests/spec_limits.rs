@@ -15,7 +15,7 @@ mod tests {
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_testkit::harness::{Response, SWARM};
 
-    use super::spec::{ALICE, DRV, OP, World, codes, table};
+    use super::spec::{ALICE, DRV, OP, World, codes, said, table};
 
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
@@ -73,21 +73,6 @@ mod tests {
         let row = rows.next().expect("the row is there");
         assert!(rows.next().is_none(), "one row {name}");
         exactly(row[1])
-    }
-
-    /// `ok`, or the error code with its reason.
-    fn said(r: &Response) -> String {
-        match &r.result {
-            Ok(_) => "ok".to_owned(),
-            Err(e) => {
-                let reason = e.data.as_ref().and_then(|d| d.get("reason"));
-                let reason = reason.and_then(Value::as_str);
-                reason.map_or_else(
-                    || e.code.0.as_str().to_owned(),
-                    |r| format!("{}/{r}", e.code.0.as_str()),
-                )
-            }
-        }
     }
 
     fn said_in_full(r: &Response) -> String {
