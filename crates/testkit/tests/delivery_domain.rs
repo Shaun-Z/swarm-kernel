@@ -221,7 +221,7 @@ fn the_same_handle_keeps_the_domain() {
         json!({
             "step_expectations": [
                 {"name": "bind", "result_fields": {"session.epoch": 2}},
-                {"name": "requeue", "result": {"state": "queued"}},
+                {"name": "requeue", "result": {"state": "queued", "outcome_unknown": true}},
                 {"name": "again", "leases": [D1]}
             ],
             "delivery_states": {D1: {"state": "dispatching", "outcome_unknown": true,

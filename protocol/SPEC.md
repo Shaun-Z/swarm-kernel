@@ -382,6 +382,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 - `abandon` → `failed`.
 - `cancel` → `expired`, with `outcome_unknown` as it was. It asks no policy, so it reaches every message that waits. It only takes something away, so it needs no approval (§12.4). The result has `exposed: true` when the recipient may have read the message (§15.9).
 - `requeue` → `queued`, with `outcome_unknown` kept `true`. When the last driver that leased the delivery did not declare `idempotent_deliver`, the request MUST carry `accept_duplicate: true`, or it gets `conflict`.
+- For every action the result has `outcome_unknown: true` when the delivery has it after the action: an earlier lease may have delivered the message. That is so after every `abandon` and every `requeue`, and after a `cancel` of a message that waited again after such a lease. A result without `outcome_unknown` and without `exposed` says that the message was not delivered (§15.16).
 - Every action writes an audit event naming the operator. `accept_duplicate` with another action than `requeue` gets `invalid_params`.
 
 **Events**

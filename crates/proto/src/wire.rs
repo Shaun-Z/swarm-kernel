@@ -1180,6 +1180,9 @@ pub struct DeliveryResolveParams {
 #[serde(deny_unknown_fields)]
 pub struct DeliveryResolveResult {
     pub state: StateWire,
+    /// An earlier lease may have delivered it (SPEC §8).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub outcome_unknown: bool,
     /// The recipient may have read it, which the state does not say (SPEC §15.9).
     #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
     pub exposed: bool,

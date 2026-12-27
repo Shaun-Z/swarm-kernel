@@ -14,7 +14,7 @@ const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 
 /// Each field of an answer with a fixed value.
-const FIXED: [&str; 25] = [
+const FIXED: [&str; 26] = [
     "authority/operation.lookup.result/status",
     "authority/swarm.list.result/incomplete",
     "authority/swarm.status.result/properties/members/items/pull_only",
@@ -25,6 +25,7 @@ const FIXED: [&str; 25] = [
     "common/delivery_view/withdrawn",
     "credential/session.credential.issue.result/credential_withheld",
     "delivery/delivery.resolve.result/exposed",
+    "delivery/delivery.resolve.result/outcome_unknown",
     "events/message.state.params/exposed",
     "events/message.state.params/stranded",
     "events/message.state.params/withdrawn",

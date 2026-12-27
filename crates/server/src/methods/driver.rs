@@ -1338,7 +1338,8 @@ impl<S: Store> Service<S> {
         };
         let result = to_object(&DeliveryResolveResult {
             state: StateWire::from(w.next.state),
-            // A delivery of the other two actions was handed to a driver before.
+            outcome_unknown: after.status.outcome_unknown,
+            // The other two actions leave `outcome_unknown` set, which says it already.
             exposed: p.action == ResolveAction::Cancel
                 && crate::content::exposed(after.exposed, after.status.state),
         })?;

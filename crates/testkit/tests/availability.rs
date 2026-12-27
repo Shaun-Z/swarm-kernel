@@ -1175,7 +1175,7 @@ mod tests {
                     leased("uncertain_blocks", &[]),
                     at("idle", json!({"alice": {"probe": null}})),
                     leased("second", &[D4]),
-                    {"name": "requeue", "result": {"state": "queued"},
+                    {"name": "requeue", "result": {"state": "queued", "outcome_unknown": true},
                         "availability": {"alice": {"probe": D4}}},
                     leased("second_still_open", &[]),
                     at("idle_again", json!({"alice": {"probe": null}})),

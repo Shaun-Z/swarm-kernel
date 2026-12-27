@@ -670,6 +670,9 @@ mod tests {
             if exposed {
                 answer["exposed"] = json!(true);
             }
+            if unknown {
+                answer["outcome_unknown"] = json!(true);
+            }
             assert_eq!(ok(&r), answer, "{n}");
             assert_eq!(announced(&r.events), [(dlv(n), "Expired".to_owned())]);
             assert_eq!(marks(&r.events), [(unknown, exposed)], "{n}");
@@ -736,12 +739,12 @@ mod tests {
             );
         }
         // An abandoned one is `failed`, and the recipient may have read it all the same: the
-        // mark of the unknown end says so. Only the answer does not repeat it.
+        // mark of the unknown end says so, and `exposed` is only in the event.
         let mut p = canceling(1);
         p["action"] = json!("abandon");
         h.approve("operator", "delivery.resolve", &p).unwrap();
         let r = call(&mut h, "operator", "delivery.resolve", &p);
-        assert_eq!(ok(&r), json!({"state": "failed"}));
+        assert_eq!(ok(&r), json!({"state": "failed", "outcome_unknown": true}));
         assert_eq!(announced(&r.events), [(dlv(1), "Failed".to_owned())]);
         assert_eq!(marks(&r.events)[0], (true, false));
         let record = ok(&call(

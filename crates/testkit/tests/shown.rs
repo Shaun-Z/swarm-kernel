@@ -365,54 +365,74 @@ mod tests {
     }
 
     /// A driver leases a message and never says what became of it. Whatever ends the message or
-    /// lets it wait again, `outcome_unknown` says that it may have arrived.
-    fn no_report<S: FixtureStore>(actions: &[&str], end: &str) {
+    /// lets it wait again, `outcome_unknown` says that it may have arrived: in the message, and
+    /// in each answer of `delivery.resolve` (SPEC §7.1), also when the call is repeated or
+    /// looked up. `steps`: what happens then, and the state after it.
+    fn no_report<S: FixtureStore>(idempotent: bool, steps: &[(&str, &str)]) {
         let mut f = fixture();
+        if idempotent {
+            let has = &mut f["principals"]["driver"]["capabilities"];
+            has.as_array_mut()
+                .unwrap()
+                .push(json!("idempotent_deliver"));
+        }
         add(&mut f, 1, "bob", "queued", &json!({}));
         let mut h = harness::<S>(&f);
         let leased = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
         assert_eq!(leased["leases"].as_array().unwrap().len(), 1, "{leased}");
         h.clock.advance(HOUR / 4);
         h.tick().unwrap();
-        let mut told = vec!["uncertain"];
-        told.resize(actions.len(), "queued");
-        told.push(end);
-        for (i, state) in told.into_iter().enumerate() {
+        let first = if idempotent { "queued" } else { "uncertain" };
+        for (i, (step, state)) in [("lapse", first)].iter().chain(steps).enumerate() {
+            let at = format!("{idempotent} {steps:?} {i}");
+            match *step {
+                "lapse" => {}
+                "wait" => {
+                    h.clock.advance(2 * HOUR);
+                    h.tick().unwrap();
+                }
+                action => {
+                    let operation = format!("resolve-{i}");
+                    let mut p = json!({"swarm_id": SWARM, "delivery_id": dlv(1),
+                        "action": action, "operation_id": operation});
+                    if action == "requeue" && !idempotent {
+                        p["accept_duplicate"] = json!(true);
+                    }
+                    h.approve("operator", "delivery.resolve", &p).unwrap();
+                    let want = json!({"state": state, "outcome_unknown": true});
+                    for time in ["first", "again"] {
+                        let r = ok(&call(&mut h, "operator", "delivery.resolve", &p));
+                        assert_eq!(r, want, "{at} {time}");
+                    }
+                    let p = json!({"method": "delivery.resolve", "operation_id": operation});
+                    let r = ok(&call(&mut h, "operator", "operation.lookup", &p));
+                    assert_eq!(r["result"], want, "{at} {r}");
+                }
+            }
             let p = json!({"message_id": seq(1)});
             let m = ok(&call(&mut h, "operator", "message.get", &p));
             let d = &m["message"]["delivery"];
             let want = (&json!(state), &json!(true), None);
             let got = (&d["state"], &d["outcome_unknown"], d.get("exposed"));
-            assert_eq!(got, want, "{actions:?} {i}");
-            let Some(action) = actions.get(i) else {
-                return;
-            };
-            if *action == "wait" {
-                h.clock.advance(2 * HOUR);
-                h.tick().unwrap();
-                continue;
-            }
-            let mut p = json!({"swarm_id": SWARM, "delivery_id": dlv(1), "action": action,
-                "operation_id": format!("resolve-{i}")});
-            if *action == "requeue" {
-                p["accept_duplicate"] = json!(true);
-            }
-            h.approve("operator", "delivery.resolve", &p).unwrap();
-            ok(&call(&mut h, "operator", "delivery.resolve", &p));
+            assert_eq!(got, want, "{at}");
         }
     }
 
     #[test]
     fn a_lease_without_a_report_leaves_the_end_unknown() {
-        for (actions, end) in [
-            (&["requeue"][..], "queued"),
-            (&["abandon"], "failed"),
-            (&["requeue", "cancel"], "expired"),
-            // A deadline does not end what may have arrived (SPEC §8).
-            (&["requeue", "wait"], "uncertain"),
+        let (abandon, cancel) = (("abandon", "failed"), ("cancel", "expired"));
+        // A deadline does not end what may have arrived (SPEC §8).
+        let (requeue, wait) = (("requeue", "queued"), ("wait", "uncertain"));
+        for (idempotent, steps) in [
+            (false, &[abandon][..]),
+            (false, &[requeue, cancel]),
+            (false, &[requeue, wait, abandon]),
+            (true, &[cancel]),
+            (true, &[wait, abandon]),
+            (true, &[wait, requeue, cancel]),
         ] {
-            no_report::<MemoryStore>(actions, end);
-            no_report::<SqliteStore>(actions, end);
+            no_report::<MemoryStore>(idempotent, steps);
+            no_report::<SqliteStore>(idempotent, steps);
         }
     }
 

@@ -2,7 +2,7 @@
   "id": "driver-delivery-resolve-cancel",
   "spec_section": "6, 7.1, 8, 12.4, 15.9",
   "applies_to": "kernel",
-  "description": "SPEC §7.1, §8 and §12.4: `delivery.resolve` with `cancel` ends a `queued` delivery as `expired`, without an approval also for an operator with a passphrase, and keeps `outcome_unknown`. The answer has `exposed: true` when the recipient may have read the message. Any other state gets `conflict` and stays, also when a driver leased the message first. Only an operator in whose scopes the Swarm is may cancel, and `abandon` keeps its approval.",
+  "description": "SPEC §7.1, §8 and §12.4: `delivery.resolve` with `cancel` ends a `queued` delivery as `expired`, without an approval also for an operator with a passphrase, and keeps `outcome_unknown`. The answer has `exposed: true` when the recipient may have read the message, and `outcome_unknown: true` when an earlier lease may have delivered it. Any other state gets `conflict` and stays, also when a driver leased the message first. Only an operator in whose scopes the Swarm is may cancel, and `abandon` keeps its approval.",
   "input": {
     "fixture": {
       "attached": true,
@@ -479,6 +479,7 @@
         "name": "and_unknown_whether_delivered",
         "result": {
           "state": "expired",
+          "outcome_unknown": true,
           "exposed": true
         }
       },
@@ -486,6 +487,7 @@
         "name": "the_same_operation_again",
         "result": {
           "state": "expired",
+          "outcome_unknown": true,
           "exposed": true
         }
       },
