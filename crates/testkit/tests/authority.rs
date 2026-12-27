@@ -626,7 +626,7 @@ fn missing_or_unreadable_authority_fails_closed() {
             json!({"step_expectations": [
                 {"name": "get", "error_code": "corrupt_store"},
                 {"name": "mode", "error_code": "corrupt_store"},
-                {"name": "list", "error_code": "corrupt_store"},
+                {"name": "list", "result": {"swarms": [{"swarm_id": SWARM, "damaged": true}]}},
                 {"name": "lease", "result": {"leases": []}}
             ]}),
         );

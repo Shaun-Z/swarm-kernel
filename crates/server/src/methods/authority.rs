@@ -18,8 +18,9 @@ use swarm_kernel_core::traits::{
     TransitionWrite, Whose,
 };
 use swarm_kernel_proto::authority::{
-    DriverAttachParams, DriverAttachResult, OperationLookupParams, OperationLookupResult,
-    SwarmListEntry, SwarmListId, SwarmListParams, SwarmListResult,
+    DamagedSwarm, DriverAttachParams, DriverAttachResult, OperationLookupParams,
+    OperationLookupResult, SwarmListEntry, SwarmListId, SwarmListItem, SwarmListParams,
+    SwarmListResult,
 };
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 
@@ -35,6 +36,10 @@ use crate::event::Event;
 use crate::ext_paseo;
 use crate::service::{Service, Store, audit, extension_data, holder_traits, to_object};
 use swarm_kernel_proto::ext_paseo::visible::carries_extension;
+
+/// Where the damaged Swarms stand in `swarm.list`: after every registration time (at most
+/// 2^53 - 1), because their own may not be readable.
+const DAMAGED_LAST: u64 = u64::MAX;
 
 /// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -665,6 +670,14 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ methods
 
+    /// The records that say where a Swarm stands in `swarm.list`.
+    fn list_records(&self, swarm: &SwarmId) -> Result<(SwarmRecord, AuthorityRecord), KernelError> {
+        let s = self.store.swarm(swarm)?;
+        let s = s.ok_or_else(|| self.missing("swarm"))?;
+        Ok((s, self.authority_of(swarm)?))
+    }
+
+    /// What an operator reads of a sound Swarm in `swarm.list`.
     fn list_entry(
         &self,
         caller: &Caller,
@@ -697,7 +710,8 @@ impl<S: Store> Service<S> {
     }
 
     /// `swarm.list`: the caller's Swarms, oldest first (registration time, then
-    /// `swarm_id`). Read-only: it never creates, matches or rebinds (SPEC §14.2).
+    /// `swarm_id`), and after them the damaged ones by ID. Read-only: it never creates,
+    /// matches or rebinds (SPEC §14.2).
     pub(crate) fn swarm_list(&mut self, caller: &Caller, p: SwarmListParams) -> Outcome {
         let limit = usize::from(p.limit.unwrap_or(SwarmListParams::DEFAULT_LIMIT));
         if caller.operator_id().is_none() && p.team_id.is_some() {
@@ -714,10 +728,10 @@ impl<S: Store> Service<S> {
         if caller.operator_id().is_none() {
             return self.swarm_ids(caller, limit, tag, after.map(|(_, swarm)| swarm));
         }
-        let mut rows: Vec<(SwarmRecord, AuthorityRecord)> = Vec::new();
         self.contain_damage();
-        let scoped = self.scoped_swarms(caller)?;
-        let granted = self.store.granted_swarms(caller.principal)?;
+        let scoped: BTreeSet<SwarmId> = self.scoped_swarms(caller)?.into_iter().collect();
+        let mut granted = caller.scopes.clone();
+        granted.extend(self.store.granted_swarms(caller.principal)?);
         let unnamed = |met: &BTreeSet<Damage>, kind| {
             met.contains(&Damage {
                 whose: Whose::Nobody,
@@ -725,55 +739,69 @@ impl<S: Store> Service<S> {
             })
         };
         let met = self.contain_damage();
-        // Never a list that leaves out a Swarm of the caller without saying so.
-        let left_out =
-            |s: &SwarmId| self.is_damaged(s) || (unnamed(&met, "swarm") && !scoped.contains(s));
-        if unnamed(&met, "grant") || granted.iter().chain(&caller.scopes).any(left_out) {
-            return Err(self.already_met());
-        }
-        for swarm in scoped {
-            let Some(s) = self.store.swarm(&swarm)? else {
+        // By position; `None` for a damaged Swarm. It is named, never left out in silence.
+        let mut rows: BTreeMap<(u64, SwarmId), Option<(SwarmRecord, AuthorityRecord)>> =
+            BTreeMap::new();
+        for swarm in granted {
+            let found = if self.is_damaged(&swarm) {
+                None
+            } else if scoped.contains(&swarm) {
+                let read = self.list_records(&swarm);
+                self.contained(read)?
+            } else if unnamed(&met, "swarm") {
+                // Its record may be the one that cannot be read.
+                None
+            } else {
                 continue;
             };
-            if p.team_id.as_ref().is_some_and(|t| t.0 != s.team_id) {
-                continue;
+            let at = found
+                .as_ref()
+                .map_or(DAMAGED_LAST, |(_, r)| r.registered_at.0);
+            let other = |(s, _): &(SwarmRecord, AuthorityRecord)| {
+                p.team_id.as_ref().is_some_and(|t| t.0 != s.team_id)
+            };
+            if !found.as_ref().is_some_and(other) {
+                rows.insert((at, swarm), found);
             }
-            let r = self.authority_of(&swarm)?;
-            rows.push((s, r));
         }
-        rows.sort_by_key(|(s, r)| (r.registered_at, s.swarm_id));
-        let start = match after {
-            Some(pos) => rows
-                .iter()
-                .position(|(s, r)| (r.registered_at.0, s.swarm_id) > pos)
-                .unwrap_or(rows.len()),
-            None => 0,
-        };
-        let cursor_at = |(s, r): &(SwarmRecord, AuthorityRecord)| {
-            crate::cursor::encode_swarm_position(tag, r.registered_at.0, s.swarm_id)
-        };
+        let cursor_at =
+            |&(at, swarm): &(u64, SwarmId)| crate::cursor::encode_swarm_position(tag, at, swarm);
         let mut result = SwarmListResult {
             swarms: Vec::new(),
-            next_cursor: rows.first().map(cursor_at).transpose()?,
+            incomplete: unnamed(&met, "grant"),
+            next_cursor: rows.keys().next().map(cursor_at).transpose()?,
         };
         // Fewer Swarms than asked when the result would not fit in `max_frame`.
         let mut budget = PageBudget::new(&result, self.config.max_frame)?;
         let mut last = None;
         let mut more = false;
-        for row in rows.iter().skip(start) {
+        while let Some((at, found)) = rows.pop_first() {
+            if after.is_some_and(|after| at <= after) {
+                continue;
+            }
             if result.swarms.len() == limit {
                 more = true;
                 break;
             }
-            let entry = self.list_entry(caller, &row.0, &row.1)?;
+            // The rest is read only for this page. Damage that it meets moves the Swarm back.
+            let entry = if let Some((s, r)) = &found {
+                let read = self.list_entry(caller, s, r);
+                let Some(entry) = self.contained(read)? else {
+                    rows.insert((DAMAGED_LAST, at.1), None);
+                    continue;
+                };
+                SwarmListItem::Swarm(Box::new(entry))
+            } else {
+                SwarmListItem::Damaged(DamagedSwarm::new(at.1))
+            };
             if !budget.take(encoded_len(&entry)?) {
                 more = true;
                 break;
             }
             result.swarms.push(entry);
-            last = Some(row);
+            last = Some(at);
         }
-        result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        result.next_cursor = last.as_ref().filter(|_| more).map(cursor_at).transpose()?;
         Ok((to_object(&result)?, Vec::new()))
     }
 
@@ -800,6 +828,7 @@ impl<S: Store> Service<S> {
         let cursor_at = |swarm: SwarmId| crate::cursor::encode_swarm_position(tag, 0, swarm);
         let mut result = SwarmListResult {
             swarms: Vec::new(),
+            incomplete: false,
             next_cursor: all.first().copied().map(cursor_at).transpose()?,
         };
         let mut budget = PageBudget::new(&result, self.config.max_frame)?;

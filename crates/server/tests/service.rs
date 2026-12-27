@@ -511,7 +511,10 @@ macro_rules! service_tests {
         // Unknown principals are an error; the list is in creation order.
         let unknown = PrincipalRef::Driver("drv_7123456789ABCDEFGHJKMNPQRS".parse().unwrap());
         assert!(revoke_principal(h.service.store_mut(), &unknown, at).is_err());
-        let ids: Vec<_> = swarm_kernel_server::auth::list_principals(h.service.store())
+        let ids: Vec<_> = h
+            .service
+            .store()
+            .principals()
             .unwrap()
             .into_iter()
             .map(|p| p.id)
@@ -592,10 +595,10 @@ macro_rules! service_tests {
     /// none.
     #[test]
     fn revoking_an_operator_raises_the_epoch_of_every_live_principal_under_it() {
-        use swarm_kernel_core::traits::{PrincipalRef, WallMs};
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore as _, WallMs};
         use swarm_kernel_proto::handshake::PrincipalKind;
         use swarm_kernel_server::auth::{
-            create_principal, list_principals, revoke_principal, rotate_principal,
+            create_principal, revoke_principal, rotate_principal,
         };
         let mut h = harness();
         let rng = SeededRandom::new(80);
@@ -619,7 +622,7 @@ macro_rules! service_tests {
         revoke_principal(store, &gone, at).unwrap();
         let all = [op, driver, observer, gone, other, others_driver];
         let view = |store: &S| -> Vec<(u64, bool)> {
-            let list = list_principals(store).unwrap();
+            let list = store.principals().unwrap();
             all.iter()
                 .map(|id| {
                     let p = list.iter().find(|p| p.id == *id).unwrap();

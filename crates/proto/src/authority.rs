@@ -161,6 +161,33 @@ pub struct SwarmListEntry {
     pub lineage_revision: Uint53,
 }
 
+/// What an operator reads of a damaged Swarm: its ID, from the operator's own grant, and
+/// nothing that is stored for the Swarm (SPEC §15.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DamagedSwarm {
+    pub swarm_id: Str<SwarmId>,
+    #[serde(deserialize_with = "marked")]
+    pub damaged: bool,
+}
+
+impl DamagedSwarm {
+    pub fn new(swarm: SwarmId) -> Self {
+        Self {
+            swarm_id: Str(swarm),
+            damaged: true,
+        }
+    }
+}
+
+/// An entry of an operator's `swarm.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SwarmListItem {
+    Swarm(Box<SwarmListEntry>),
+    Damaged(DamagedSwarm),
+}
+
 /// What a driver and an observer read (SPEC §14.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,8 +197,11 @@ pub struct SwarmListId {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SwarmListResult<E = SwarmListEntry> {
+pub struct SwarmListResult<E = SwarmListItem> {
     pub swarms: Vec<E>,
+    /// A stored grant of the operator names no readable Swarm, so one is missing here.
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub incomplete: bool,
     #[serde(
         default,
         deserialize_with = "present",

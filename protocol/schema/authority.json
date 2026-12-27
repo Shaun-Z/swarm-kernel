@@ -156,6 +156,23 @@
       ],
       "additionalProperties": false
     },
+    "swarm_list_damaged": {
+      "description": "What an operator reads of a damaged Swarm: its ID and nothing that is stored for it (SPEC §15.11).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
+        },
+        "damaged": {
+          "const": true
+        }
+      },
+      "required": [
+        "swarm_id",
+        "damaged"
+      ],
+      "additionalProperties": false
+    },
     "swarm_list_id": {
       "description": "What a driver and an observer read (SPEC §14.2).",
       "type": "object",
@@ -175,17 +192,29 @@
         "swarms": {
           "type": "array",
           "items": {
-            "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+            "description": "The first shape is for a damaged Swarm (SPEC §15.11).",
             "oneOf": [
               {
-                "$ref": "#/$defs/swarm_list_entry"
+                "$ref": "#/$defs/swarm_list_damaged"
               },
               {
-                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_swarm_list_entry"
+                "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/swarm_list_entry"
+                  },
+                  {
+                    "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_swarm_list_entry"
+                  }
+                ]
               }
             ]
           },
           "maxItems": 200
+        },
+        "incomplete": {
+          "description": "Present, and true, when a stored grant of the operator names no Swarm that can be read, so that one is missing here (SPEC §15.11).",
+          "const": true
         },
         "next_cursor": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
