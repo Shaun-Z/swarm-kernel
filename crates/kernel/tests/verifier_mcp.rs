@@ -39,9 +39,9 @@ mod tests {
         times: usize,
     }
 
-    /// Stands between a client and the kernel and follows an [`Act`].
+    /// Stands between a client and the kernel and follows each [`Act`] in turn.
     #[derive(Clone, Default)]
-    struct Wire(Arc<Mutex<Option<Act>>>);
+    struct Wire(Arc<Mutex<Vec<Act>>>);
 
     impl Wire {
         fn new(w: &Pair) -> (Self, PathBuf) {
@@ -57,14 +57,14 @@ mod tests {
             (out, home)
         }
 
-        fn set(&self, act: Option<Act>) {
-            *self.0.lock().unwrap() = act;
+        fn set(&self, acts: impl IntoIterator<Item = Act>) {
+            *self.0.lock().unwrap() = acts.into_iter().collect();
         }
 
         /// The act for a call of `method`, which it uses up.
         fn take(&self, method: &str) -> Option<Act> {
             let mut now = self.0.lock().unwrap();
-            let act = now.as_mut().filter(|a| a.method == method && a.times > 0)?;
+            let act = now.iter_mut().find(|a| a.method == method && a.times > 0)?;
             act.times = act.times.saturating_sub(1);
             Some(act.clone())
         }
@@ -426,6 +426,53 @@ mod tests {
             runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
         });
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Other words have the key of a lost send, and the kernel also refuses the send under a new
+    /// key. Then this message is stored nowhere, and the answer says so.
+    #[test]
+    fn a_refused_send_under_a_new_key_is_not_called_unknown() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        let (wire, home) = Wire::new(&w);
+        let mut alice = Agent::new(&home, &file, 400);
+        let call = json!({"to": "bob", "summary": "s", "body": "b"});
+        let act = |error: Option<Value>, times| Act {
+            method: "message.send",
+            carry: false,
+            error,
+            times,
+        };
+        wire.set([act(None, 99)]);
+        let (lost, _, _) = alice.tool("swarm_send", &call);
+        assert_eq!(lost["status"], texts::SEND_UNKNOWN);
+        let busy = error("busy", &json!({"retry_after_ms": 60_000}));
+        wire.set([
+            act(Some(error("conflict", &Value::Null)), 1),
+            act(Some(busy), 99),
+        ]);
+        let (v, raw, is_error) = alice.tool("swarm_send", &call);
+        assert_eq!((&v["status"], is_error), (&json!(texts::LATER), true));
+        assert!(v.get("retry_key").is_none(), "{raw}");
+        assert!(w.messages().is_empty());
+        wire.set([]);
+        let (v, _, _) = alice.tool("swarm_send", &call);
+        assert_eq!(v["status"], texts::STORED_UNTIL);
+        assert_eq!(w.messages().len(), 1);
+    }
+
+    /// A list that starts again and has nothing in it does not speak of messages.
+    #[test]
+    fn a_refused_cursor_of_an_empty_inbox_says_only_that_nothing_waits() {
+        let mut w = Pair::new();
+        let file = w.file("bob");
+        let mut bob = Agent::new(&w.home.path, &file, 5_000);
+        let (v, _, is_error) = bob.tool("swarm_inbox", &json!({"cursor": "abc"}));
+        assert_eq!(
+            (&v["status"], is_error),
+            (&json!(texts::INBOX_EMPTY), false)
+        );
+        assert_eq!(v["messages"], 0);
     }
 
     /// Two answers with the same words to two messages are two messages.

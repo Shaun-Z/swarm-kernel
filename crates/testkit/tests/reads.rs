@@ -583,7 +583,8 @@ mod tests {
     }
 
     /// Steps: the owner's first page, the owner's continuation, and the same cursor
-    /// presented by another principal with the same scope.
+    /// presented by another principal with the same scope, and by the owner with another
+    /// `limit`: only `message.inbox` lets that change (SPEC §7.1).
     fn bound_pages(
         prefix: &str,
         caller: &str,
@@ -594,11 +595,14 @@ mod tests {
         let first = format!("{prefix}_first");
         let mut next = params.clone();
         next["use_cursor_from"] = json!(first);
+        let mut longer = next.clone();
+        longer["limit"] = json!(2);
         vec![
             json!({"name": first, "caller": caller, "method": method,
                 "params": params}),
             json!({"name": format!("{prefix}_owner"), "caller": caller, "method": method, "params": next.clone()}),
             json!({"name": format!("{prefix}_foreign"), "caller": other, "method": method, "params": next}),
+            json!({"name": format!("{prefix}_longer"), "caller": caller, "method": method, "params": longer}),
         ]
     }
 
@@ -607,6 +611,7 @@ mod tests {
             json!({"name": format!("{prefix}_first"), "result_has": [items, "next_cursor"]}),
             json!({"name": format!("{prefix}_owner"), "result_has": [items]}),
             json!({"name": format!("{prefix}_foreign"), "error_code": "invalid_params"}),
+            json!({"name": format!("{prefix}_longer"), "error_code": "invalid_params"}),
         ]
     }
 
