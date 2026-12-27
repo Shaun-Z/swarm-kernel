@@ -254,13 +254,11 @@
   },
   "x-methods": {
     "driver.availability": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "member.release": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]

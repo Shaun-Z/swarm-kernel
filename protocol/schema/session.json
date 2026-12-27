@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:session",
-  "title": "Swarm Kernel Protocol 0.4 — session binding (SPEC §7; ADR 034149 §1)",
+  "title": "Swarm Kernel Protocol 0.4 — session binding (SPEC §7)",
   "$defs": {
     "session.open.params": {
       "description": "Pull-only session owned by the operator, binding kind none (SPEC §15.4). Gated as session.credential.issue.",
@@ -167,20 +167,17 @@
   },
   "x-methods": {
     "session.bind": {
-      "since": "0.1",
       "roles": [
         "driver"
       ]
     },
     "session.end": {
-      "since": "0.4",
       "roles": [
         "driver",
         "operator"
       ]
     },
     "session.open": {
-      "since": "0.4",
       "roles": [
         "operator"
       ]

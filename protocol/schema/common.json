@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:common",
   "title": "Swarm Kernel Protocol 0.4 — shared definitions",
-  "description": "Identifiers, bounded strings and records shared by every message family. Keywords prefixed with x- are annotations: `x-maxUtf8Bytes` is the normative limit in decoded UTF-8 bytes (SPEC §3.5); `maxLength` counts code points and is only a necessary bound.",
+  "description": "Identifiers, bounded strings and records shared by every message family. Keywords prefixed with x- are annotations: `x-maxUtf8Bytes` is the normative limit in decoded UTF-8 bytes (SPEC §3); `maxLength` counts code points and is only a necessary bound.",
   "$defs": {
     "binding_kind": {
       "description": "Namespaced, opaque routing key of a driver binding (SPEC §15.4). Undotted names are reserved: paseo, claude-code, codex-app-server, opencode, pi-rpc, acp, and none (pull-only sessions opened by an operator; never declared by a driver, never in an intent). Others use a dotted name under a domain the driver's author controls. Compared byte for byte, never interpreted.",
@@ -223,7 +223,7 @@
       "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
     },
     "locator": {
-      "description": "Opaque Project locator, interpreted only by the adapter on the Project's node (ADR 034152 §2).",
+      "description": "Opaque Project locator, interpreted only by the adapter on the Project's node.",
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
