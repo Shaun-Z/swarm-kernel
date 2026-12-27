@@ -437,7 +437,13 @@ mod tests {
                 at: WallMs(NOW + 1)
             }
         );
-        assert_eq!(events(&h), vec!["expired 1".to_owned()]);
+        assert_eq!(events(&h), Vec::<String>::new());
+        let audit = h.service.store().audit_details();
+        let mut expired = audit.iter().filter(|(k, _)| k == "credential.expired");
+        let (_, detail) = expired.next().expect("the event of the expiry");
+        let of = format!("credential {} member alice session {ALICE}/1 ", id(1));
+        assert!(detail.starts_with(&of), "{detail}");
+        assert!(expired.next().is_none());
         let expired = {
             let v = PrincipalVerifier::new(h.service.store()).at(WallMs(NOW));
             assert!(v.verify(&[2; 32]).is_none());

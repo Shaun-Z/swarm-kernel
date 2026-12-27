@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
-    PER_SESSION, PER_SWARM, Revoke, ended_event, lasts,
+    PER_SESSION, PER_SWARM, Revoke, ended_event, expired_event, lasts,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, LineageState};
@@ -589,24 +589,58 @@ fn session_over(
     }
 }
 
+/// Writes the event of the credential in `row`, whose time had passed at `expires_at` before
+/// the write that noticed it. The rest of the row need not be readable.
+pub(crate) fn note_expired(
+    tx: &crate::Tx<'_>,
+    ctx: AuditCtx<'_>,
+    row: i64,
+    expires_at: WallMs,
+) -> Result<(), StoreError> {
+    fn read<T: std::str::FromStr>(r: &rusqlite::Row<'_>, i: usize) -> Option<T> {
+        r.get::<_, String>(i).ok()?.parse().ok()
+    }
+    let event = tx
+        .query_row(
+            "SELECT credential_id, member, session_id, epoch FROM credentials WHERE rowid = ?1",
+            [row],
+            |r| {
+                let epoch = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
+                Ok(expired_event(
+                    read(r, 0).as_ref(),
+                    read(r, 1).as_ref(),
+                    read(r, 2).as_ref(),
+                    epoch.and_then(|e| Epoch::new(e).ok()),
+                    expires_at,
+                ))
+            },
+        )
+        .map_err(|e| sql_err(&e))?;
+    push_audit(tx, ctx, &event)
+}
+
 /// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one
-/// audit event for all of them.
+/// audit event for all of them, and one for each whose time had passed before.
 fn mark_ended(
     tx: &crate::Tx<'_>,
     swarm: Option<&SwarmId>,
     at: WallMs,
     ended: Vec<Ended>,
 ) -> Result<(), StoreError> {
+    let ctx = AuditCtx {
+        at,
+        swarm,
+        delivery: None,
+    };
     let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
     for (id, expires_at, cause) in ended {
         let cause = EndCause::parse(&cause).ok_or_else(corrupt)?;
         // Its time had already passed: the end is the expiry, seen here first. A time that
         // cannot be read never keeps a credential alive, and it is no expiry either.
-        let expired = uint(expires_at).is_ok_and(|end| at.0 >= end);
-        let (state, stored, name) = if expired {
-            ("expired", None, "expired")
-        } else {
-            ("revoked", Some(cause.as_str()), cause.as_str())
+        let expired = uint(expires_at).ok().filter(|end| at.0 >= *end);
+        let (state, stored) = match expired {
+            Some(_) => ("expired", None),
+            None => ("revoked", Some(cause.as_str())),
         };
         let changed = tx
             .execute(
@@ -618,15 +652,14 @@ fn mark_ended(
         if changed != 1 {
             return Err(StoreError::Conflict);
         }
-        let n = counts.entry(name).or_default();
+        if let Some(end) = expired {
+            note_expired(tx, ctx, id, WallMs(end))?;
+            continue;
+        }
+        let n = counts.entry(cause.as_str()).or_default();
         *n = n.saturating_add(1);
     }
     if let Some(event) = ended_event(&counts) {
-        let ctx = AuditCtx {
-            at,
-            swarm,
-            delivery: None,
-        };
         push_audit(tx, ctx, &event)?;
     }
     Ok(())

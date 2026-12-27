@@ -1085,6 +1085,7 @@ impl std::ops::Deref for Tx<'_> {
 
 /// Context of an audit row: the transaction's wall time (kernel clock), its swarm and
 /// its delivery.
+#[derive(Clone, Copy)]
 struct AuditCtx<'a> {
     at: WallMs,
     swarm: Option<&'a SwarmId>,
@@ -1092,6 +1093,15 @@ struct AuditCtx<'a> {
 }
 
 fn push_audit(tx: &Tx<'_>, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<(), StoreError> {
+    push_audit_of(tx, tx.actor.of(audit.kind), ctx, audit)
+}
+
+fn push_audit_of(
+    tx: &Tx<'_>,
+    actor: Actor,
+    ctx: AuditCtx<'_>,
+    audit: &AuditEvent,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO audit (at, swarm, delivery_id, kind, detail, actor)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1101,7 +1111,7 @@ fn push_audit(tx: &Tx<'_>, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<(), 
             ctx.delivery.map(ToString::to_string),
             audit.kind,
             audit.detail,
-            tx.actor.of(audit.kind).to_string()
+            actor.to_string()
         ],
     )
     .map_err(|e| sql_err(&e))

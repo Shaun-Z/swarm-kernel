@@ -180,7 +180,7 @@ mod tests {
     fn audit<S: FixtureStore>(h: &Harness<S>) -> Vec<String> {
         let all = h.service.store().audit_details().into_iter();
         all.filter(|(k, _)| k != "principal.created")
-            .filter(|(k, _)| k == "credential.ended" || k.starts_with("principal."))
+            .filter(|(k, _)| k.starts_with("credential.e") || k.starts_with("principal."))
             .map(|(k, d)| format!("{k} {d}"))
             .collect()
     }
@@ -234,7 +234,13 @@ mod tests {
             audit(&h),
             [
                 format!("principal.rotated {DRV_A}"),
-                "credential.ended expired 1 revoked 2".to_owned(),
+                format!(
+                    "credential.expired credential {} member lead session {LEAD}/1 \
+                     expires_at_ms {}",
+                    id(5),
+                    NOW + 1
+                ),
+                "credential.ended revoked 2".to_owned(),
                 format!("principal.leaked {DRV_A} credentials 2 unknown_issuer 0 attachments 0"),
             ]
         );

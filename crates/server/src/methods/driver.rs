@@ -302,6 +302,14 @@ impl<S: Store> Service<S> {
                 relied: g.relied.clone(),
             });
         }
+        // A strand that no change of a session made: the call only finds it, so it commits on
+        // its own as the kernel's.
+        let (stranded, lost): (Vec<_>, Vec<_>) = lost
+            .into_iter()
+            .partition(|w| w.audit.kind == "delivery.stranded");
+        if !stranded.is_empty() {
+            self.as_kernel(|s| s.commit_transitions(&stranded, Vec::new(), None))?;
+        }
         // Lost authorization and new leases commit together, before the response.
         let mut left_out: Vec<DeliveryRecord> = Vec::new();
         let (writes, all) = loop {
@@ -352,7 +360,8 @@ impl<S: Store> Service<S> {
             }
         }
         self.committed()?;
-        let events = self.committed_events(&all);
+        let mut events = self.committed_events(&stranded);
+        events.extend(self.committed_events(&all));
         let leases: Vec<Lease> = leases.into_iter().map(|l| l.lease).collect();
         Ok((to_object(&DriverLeaseResult { leases })?, events))
     }

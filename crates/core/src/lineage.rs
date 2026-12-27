@@ -777,6 +777,9 @@ pub struct LifecycleWrite {
     /// Changes of availability records this write causes (§14.15).
     pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
+    /// The events of what had ended before the call, which only finds that out. Their actor is
+    /// the kernel, whoever calls (SPEC §8 "Audit").
+    pub found: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
     /// The Swarm's records are damaged, so nothing could be planned from them (Lead
     /// #380). Only `ended_sessions` and `audit` apply, without the lineage
@@ -850,6 +853,7 @@ impl LifecycleWrite {
             placement: None,
             availability: Vec::new(),
             audit: Vec::new(),
+            found: Vec::new(),
             operation: None,
             sessions_only: false,
         }
@@ -893,6 +897,7 @@ impl LifecycleWrite {
             && self.launch.is_none()
             && self.placement.is_none()
             && self.audit.is_empty()
+            && self.found.is_empty()
             && self.operation.is_none()
     }
 }

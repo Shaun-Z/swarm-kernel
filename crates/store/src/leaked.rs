@@ -23,6 +23,7 @@ use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, Propos
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
+use crate::credential::note_expired;
 use crate::damage::Of;
 use crate::ext_paseo::intents::{PLACED_COLUMNS, placed, with_parts};
 use crate::{
@@ -78,7 +79,8 @@ enum Why {
 struct Ends {
     row: i64,
     session: Option<String>,
-    expired: bool,
+    /// When its time had passed already: that time.
+    expired: Option<WallMs>,
     why: Why,
 }
 
@@ -152,7 +154,7 @@ pub(crate) fn end_leaked(
             }
             // A time that cannot be read is no expiry.
             let expires = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
-            let expired = expires.is_some_and(|e| at.0 >= e);
+            let expired = expires.filter(|e| at.0 >= *e).map(WallMs);
             let session: Option<String> = r.get(2).ok();
             let of_theirs = |t: &Theirs| {
                 let id = session.as_ref().and_then(|s| s.parse().ok());
@@ -162,7 +164,7 @@ pub(crate) fn end_leaked(
                 Issued::By(p) if p == *id => Why::Issued,
                 Issued::By(_) if theirs.as_ref().is_some_and(of_theirs) => Why::Session,
                 Issued::By(p) => {
-                    if !expired {
+                    if expired.is_none() {
                         let n = others.entry(p).or_default();
                         *n = n.saturating_add(1);
                     }
@@ -180,14 +182,17 @@ pub(crate) fn end_leaked(
         }
     }
     for (swarm, rows) in ending {
-        let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let ctx = AuditCtx {
+            at,
+            swarm: swarm.as_ref(),
+            delivery: None,
+        };
+        let mut ended = 0_u64;
         let mut sessions = BTreeSet::new();
         for e in rows {
-            let (state, cause, name) = if e.expired {
-                ("expired", None, "expired")
-            } else {
-                let cause = EndCause::Revoked.as_str();
-                ("revoked", Some(cause), cause)
+            let (state, cause) = match e.expired {
+                Some(_) => ("expired", None),
+                None => ("revoked", Some(EndCause::Revoked.as_str())),
             };
             let changed = tx
                 .execute(
@@ -200,12 +205,12 @@ pub(crate) fn end_leaked(
                 return Err(StoreError::Conflict);
             }
             faults.check(points::CREDENTIAL_AFTER_ROW)?;
-            let n = counts.entry(name).or_default();
-            *n = n.saturating_add(1);
             // One whose time had passed worked for nobody.
-            if e.expired {
+            if let Some(end) = e.expired {
+                note_expired(tx, ctx, e.row, end)?;
                 continue;
             }
+            ended = ended.saturating_add(1);
             sessions.insert(e.session);
             let total = match e.why {
                 Why::Issued => &mut out.issued,
@@ -214,15 +219,12 @@ pub(crate) fn end_leaked(
             };
             *total = total.saturating_add(1);
         }
-        if let Some(event) = ended_event(&counts) {
-            let ctx = AuditCtx {
-                at,
-                swarm: swarm.as_ref(),
-                delivery: None,
-            };
-            push_audit(tx, ctx, &event)?;
+        if ended > 0 {
+            let counts = BTreeMap::from([(EndCause::Revoked.as_str(), ended)]);
+            if let Some(event) = ended_event(&counts) {
+                push_audit(tx, ctx, &event)?;
+            }
         }
-        let ended = counts.get(EndCause::Revoked.as_str()).copied().unwrap_or(0);
         let entry = swarms.entry(swarm).or_default();
         entry.ended = ended;
         entry.sessions = u64::try_from(sessions.len()).unwrap_or(u64::MAX);

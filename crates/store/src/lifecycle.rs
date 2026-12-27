@@ -36,7 +36,7 @@ use crate::ext_paseo::swarms::set_placement;
 use crate::ext_paseo::switch::last_authority_change;
 use crate::{
     ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
-    commit_policy_in, points, push_audit, record_operation, session_record,
+    commit_policy_in, points, push_audit, push_audit_of, record_operation, session_record,
 };
 
 pub(crate) fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
@@ -667,16 +667,16 @@ pub(crate) fn end_sessions_in(tx: &crate::Tx<'_>, w: &LifecycleWrite) -> Result<
 }
 
 fn audit_in(tx: &crate::Tx<'_>, w: &LifecycleWrite) -> Result<(), StoreError> {
+    let ctx = AuditCtx {
+        at: w.at,
+        swarm: Some(&w.swarm),
+        delivery: None,
+    };
+    for event in &w.found {
+        push_audit_of(tx, swarm_kernel_core::traits::Actor::Kernel, ctx, event)?;
+    }
     for event in &w.audit {
-        push_audit(
-            tx,
-            AuditCtx {
-                at: w.at,
-                swarm: Some(&w.swarm),
-                delivery: None,
-            },
-            event,
-        )?;
+        push_audit(tx, ctx, event)?;
     }
     Ok(())
 }

@@ -129,6 +129,8 @@ struct Noted {
     swarm: Option<SwarmId>,
     delivery: Option<DeliveryId>,
     event: AuditEvent,
+    /// See [`LifecycleWrite::found`].
+    found: bool,
 }
 
 fn row(
@@ -143,6 +145,7 @@ fn row(
         swarm,
         delivery,
         event: AuditEvent { kind, detail },
+        found: false,
     }
 }
 
@@ -360,7 +363,11 @@ impl MemoryStore {
         };
         for n in std::mem::take(&mut next.noted) {
             next.audit.push(AuditRow {
-                actor: actor.of(n.event.kind),
+                actor: if n.found {
+                    Actor::Kernel
+                } else {
+                    actor.of(n.event.kind)
+                },
                 at: n.at,
                 swarm: n.swarm,
                 delivery: n.delivery,
@@ -959,6 +966,7 @@ impl OutboxStore for MemoryStore {
                     swarm: Some(record.message_id.swarm),
                     delivery: Some(w.delivery_id),
                     event: w.audit.clone(),
+                    found: false,
                 });
             }
             apply_transitions(t, settled)
@@ -983,6 +991,7 @@ impl OutboxStore for MemoryStore {
                 swarm: Some(swarm),
                 delivery: Some(*id),
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -1022,6 +1031,7 @@ impl AuthorityStore for MemoryStore {
                 swarm: Some(w.swarm),
                 delivery: None,
                 event: w.audit,
+                found: false,
             });
             availability_in(t, &w.availability)?;
             upsert_operation(t, w.operation)
@@ -1062,6 +1072,7 @@ impl AuthorityStore for MemoryStore {
                 swarm: Some(*swarm),
                 delivery: None,
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -1293,6 +1304,7 @@ impl SwitchStore for MemoryStore {
                     swarm: Some(w.swarm),
                     delivery: None,
                     event: event.clone(),
+                    found: false,
                 });
             }
             Ok(())
@@ -1570,6 +1582,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             swarm: Some(w.swarm),
             delivery: None,
             event: event.clone(),
+            found: false,
         });
     }
     if let Some(op) = &w.operation {
@@ -1812,6 +1825,7 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
             swarm: Some(record.message_id.swarm),
             delivery: Some(w.delivery_id),
             event: w.audit.clone(),
+            found: false,
         });
         if let Some(also) = &w.also_audit {
             t.noted.push(Noted {
@@ -1819,6 +1833,7 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
                 swarm: Some(record.message_id.swarm),
                 delivery: Some(w.delivery_id),
                 event: also.clone(),
+                found: false,
             });
         }
     }
@@ -1867,6 +1882,7 @@ fn availability_in(t: &mut Tables, writes: &[AvailabilityWrite]) -> Result<(), S
             swarm: Some(w.swarm),
             delivery: None,
             event: event.clone(),
+            found: false,
         }));
     }
     Ok(())
@@ -2336,6 +2352,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             t.passphrases.insert(record.principal, record);
             Ok(())
@@ -2371,6 +2388,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -2397,6 +2415,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: b.booked_by(operator, command),
+                found: false,
             });
             Ok(Booking::Booked(b, Some(hash)))
         })
@@ -2430,6 +2449,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             t.operator_grants.insert(grant.grant_id, grant);
             Ok(())
@@ -2478,6 +2498,7 @@ impl OperatorStore for MemoryStore {
                     swarm: Some(*swarm),
                     delivery: None,
                     event: s.accepted_by(operator),
+                    found: false,
                 });
             }
             let now = t.current.iter().filter(|((of, _), _)| of == swarm);
@@ -2503,6 +2524,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -2567,6 +2589,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -2579,6 +2602,7 @@ impl OperatorStore for MemoryStore {
                 swarm: None,
                 delivery: None,
                 event: audit,
+                found: false,
             });
             Ok(())
         })
@@ -3181,12 +3205,15 @@ fn end_sessions_only(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreErro
 }
 
 fn lifecycle_audit(t: &mut Tables, w: &LifecycleWrite) {
-    t.noted.extend(w.audit.iter().map(|event| Noted {
-        at: w.at,
-        swarm: Some(w.swarm),
-        delivery: None,
-        event: event.clone(),
-    }));
+    for (events, found) in [(&w.found, true), (&w.audit, false)] {
+        t.noted.extend(events.iter().map(|event| Noted {
+            at: w.at,
+            swarm: Some(w.swarm),
+            delivery: None,
+            event: event.clone(),
+            found,
+        }));
+    }
 }
 
 fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
@@ -3455,15 +3482,19 @@ fn settle_by(
         let Some(cause) = cause_of(t, &c) else {
             continue;
         };
-        let (state, name) = if c.expired_at(at) {
-            (CredentialState::Expired { at }, "expired")
-        } else {
-            (CredentialState::Revoked { at, cause }, cause.as_str())
-        };
+        let expired = c.expired_at(at);
         if let Some((row, _)) = t.credentials.get_mut(&c.credential_id) {
-            row.state = state;
+            row.state = if expired {
+                CredentialState::Expired { at }
+            } else {
+                CredentialState::Revoked { at, cause }
+            };
         }
-        let n = counts.entry(name).or_default();
+        if expired {
+            credential_audit(t, at, *swarm, c.expired_event());
+            continue;
+        }
+        let n = counts.entry(cause.as_str()).or_default();
         *n = n.saturating_add(1);
     }
     if let Some(event) = ended_event(&counts) {
@@ -3786,6 +3817,7 @@ fn leaked_apply(t: &mut Tables, plan: leaked::Plan<Key>, at: WallMs) -> Result<(
             swarm: step.swarm,
             delivery: step.delivery,
             event: step.event,
+            found: false,
         });
     }
     for swarm in plan.lineage {
@@ -3814,6 +3846,7 @@ fn credential_audit(t: &mut Tables, at: WallMs, swarm: SwarmId, event: AuditEven
         swarm: Some(swarm),
         delivery: None,
         event,
+        found: false,
     });
 }
 

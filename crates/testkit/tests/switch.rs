@@ -399,7 +399,9 @@ mod tests {
                     "lineage_revision": 1}},
                 "lineage": {"kid": {"state": "active", "generation": 1, "depth": 1,
                     "parent_member_id": "lead"}},
-                "audit_counts": {"swarm.mode.commit": 1}
+                "audit_counts": {"swarm.mode.commit": 1},
+                // The operator commits. Only the detail says which driver has the sessions.
+                "audit_details": {"session.bound": {"count": 2, "includes": [format!(" driver {DRV}")]}}
             }),
         );
     }

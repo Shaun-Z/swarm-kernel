@@ -303,11 +303,12 @@ pub enum Actor {
 }
 
 /// The events that are the kernel's own, whoever makes the call that writes them: a time
-/// that ran out, which a call can be the first to notice, and what the kernel cleans up by
-/// itself. A lease that lapses is not here, because a call can also end it
-/// ([`PrincipalStore::kernel_acts`]).
-const KERNELS_OWN: [&str; 6] = [
+/// that ran out or an authorization that was lost, which a call can be the first to notice,
+/// and what the kernel cleans up by itself. An event that a call can also cause is not here,
+/// like the lapse of a lease ([`PrincipalStore::kernel_acts`]).
+const KERNELS_OWN: [&str; 7] = [
     "credential.expired",
+    "delivery.authorization_lost",
     "delivery.deadline",
     "intent.expired",
     "member.proposal_expired",
@@ -823,11 +824,12 @@ impl SessionRecord {
     /// The detail of `session.bound`.
     pub fn audit_detail(&self) -> String {
         format!(
-            "session {} member {} epoch {} kind {}",
+            "session {} member {} epoch {} kind {} driver {}",
             self.session_id,
             self.member,
             self.epoch.get(),
-            crate::binding::stored_kind(&self.binding).unwrap_or("unknown")
+            crate::binding::stored_kind(&self.binding).unwrap_or("unknown"),
+            self.owner
         )
     }
 

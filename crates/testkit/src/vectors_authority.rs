@@ -547,10 +547,15 @@ impl<S: FixtureStore> Runner<S> {
                         Some(p) => self.h.faults.arm(p, 1),
                         None => {}
                     }
+                    let mark = self.h.audit_mark();
                     let reply = self
                         .h
                         .service
                         .handle_request(&caller, method, params, digest);
+                    if let Some(mark) = mark {
+                        let who = caller.principal.to_string();
+                        self.h.says_who(&who, method.as_str(), mark);
+                    }
                     if let Some(p) = point {
                         self.h.faults.disarm(p);
                     }

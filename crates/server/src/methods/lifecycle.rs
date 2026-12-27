@@ -813,7 +813,7 @@ impl<S: Store> Service<S> {
             let mut closed = proposal.clone();
             closed.state = ProposalState::Superseded;
             closed.decided_at = Some(now);
-            write.audit.push(audit(
+            write.found.push(audit(
                 "member.proposal_superseded",
                 format!(
                     "proposal {} member {member_id} admitted another way",
@@ -1913,10 +1913,17 @@ impl<S: Store> Service<S> {
                     Some(*id) != named && Some(b) == binding.as_ref()
                 };
                 if let Some((user, _)) = sessions.iter().find(other) {
-                    write.audit.push(audit(
+                    // The audit of a Swarm names nothing of another one.
+                    let here = self.store.session(user)?.is_some_and(|s| s.swarm == swarm);
+                    let by = if here {
+                        format!("session {user}")
+                    } else {
+                        "in another swarm".to_owned()
+                    };
+                    write.found.push(audit(
                         "intent.superseded",
                         format!(
-                            "intent {} kind {} reason binding_in_use session {user}",
+                            "intent {} kind {} reason binding_in_use {by}",
                             i.intent_id, i.kind
                         ),
                     ));
@@ -2241,7 +2248,7 @@ impl<S: Store> Service<S> {
                     &intent,
                 ));
             }
-            write.audit.push(audit(
+            write.found.push(audit(
                 "intent.superseded",
                 format!("intent {intent_id} kind create member {member} reason member_has_session"),
             ));

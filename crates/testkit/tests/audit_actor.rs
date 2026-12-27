@@ -47,7 +47,9 @@ mod tests {
         what_follows_from_a_call_has_its_caller => operator;
         the_timer_is_the_kernel => timer;
         a_deadline_that_a_call_notices_is_the_kernels => noticed;
+        an_authorization_lost_before_the_call_is_the_kernels => lost;
         an_expired_credential_is_the_kernels => expired;
+        a_credential_that_expired_before_its_session_ended_is_the_kernels => expired_first;
         a_lease_that_a_call_ends_is_the_callers => revoked;
         a_lease_that_was_gone_before_is_the_kernels => gone;
         one_call_can_meet_leases_of_both => mixed;
@@ -69,6 +71,14 @@ mod tests {
 
     /// With the message 1 from alice to bob when there is a delivery of it.
     fn harness_with<S: FixtureStore>(deliveries: &Value) -> Harness<S> {
+        harness_of(
+            deliveries,
+            &json!([{"capability": "swarm.spawn"},
+                {"capability": "team.message", "scope": "*"}]),
+        )
+    }
+
+    fn harness_of<S: FixtureStore>(deliveries: &Value, grants: &Value) -> Harness<S> {
         let messages = if deliveries == &json!([]) {
             json!([])
         } else {
@@ -80,8 +90,7 @@ mod tests {
         let f = json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {"format": 2, "orchestrator_member_id": "alice",
-                "roles": [{"role_id": "w", "grants": [{"capability": "swarm.spawn"},
-                    {"capability": "team.message", "scope": "*"}]}],
+                "roles": [{"role_id": "w", "grants": grants}],
                 "members": [member("alice"), member("bob")],
                 "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
@@ -249,6 +258,66 @@ mod tests {
                 ("message.consumed", credential)
             ]
         );
+    }
+
+    /// The policy took the right to send from alice while her message waited. Whoever looks
+    /// for the message next did not do that: neither the driver nor the recipient.
+    fn lost<S: FixtureStore>() {
+        for method in ["driver.lease", "message.inbox", "message.ack"] {
+            let mut h = harness_of::<S>(
+                &json!([{"message_id": message(1), "delivery_id": DLV, "state": "queued",
+                    "lease_epoch": 0, "expires_at_utc_ms": NOW + 3_600_000}]),
+                &json!([{"capability": "swarm.spawn"}]),
+            );
+            let (who, _) = bob(&mut h);
+            let rows = written(&mut h, |h| match method {
+                "driver.lease" => {
+                    let got = ok(&call(h, "driver", method, &json!({"max": 1})));
+                    assert_eq!(got["leases"], json!([]));
+                }
+                "message.inbox" => {
+                    assert_eq!(ok(&h.call(&who, method, &json!({})))["items"], json!([]));
+                }
+                _ => {
+                    let got = ok(&h.call(&who, method, &json!({"message_ids": [message(1)]})));
+                    assert_eq!(got["results"][0]["result"], "closed");
+                }
+            });
+            let want = [("delivery.authorization_lost", "kernel")];
+            assert_eq!(named(&rows), want, "{method}");
+        }
+    }
+
+    /// The driver ends a session with two credentials. The time of one had passed before.
+    fn expired_first<S: FixtureStore>() {
+        let mut h = harness::<S>();
+        let (_, short) = bob(&mut h);
+        let p = json!({"swarm_id": SWARM, "ttl_ms": 3_600_000,
+            "session": {"session_id": sess(2), "epoch": 1}});
+        ok(&call(&mut h, "driver", "session.credential.issue", &p));
+        h.clock.advance(60_000);
+        let rows = written(&mut h, |h| {
+            let p = json!({"swarm_id": SWARM, "session": {"session_id": sess(2), "epoch": 1},
+                "reason": "exited", "operation_id": "end"});
+            ok(&call(h, "driver", "session.end", &p));
+        });
+        let mut of = rows.iter().filter(|(k, ..)| k.starts_with("credential."));
+        let (kind, actor, detail) = of.next().unwrap();
+        assert_eq!(
+            (kind.as_str(), actor.as_str()),
+            ("credential.expired", "kernel")
+        );
+        let want = format!(
+            "credential {} member bob session {}/1 expires_at_ms {}",
+            short["credential_id"].as_str().unwrap(),
+            sess(2),
+            NOW + 60_000
+        );
+        assert_eq!(*detail, want);
+        let (kind, actor, detail) = of.next().unwrap();
+        assert_eq!((kind.as_str(), actor.as_str()), ("credential.ended", DRV));
+        assert_eq!(detail, "session_ended 1");
+        assert!(of.next().is_none(), "{rows:?}");
     }
 
     fn expired<S: FixtureStore>() {

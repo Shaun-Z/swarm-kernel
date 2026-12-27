@@ -86,8 +86,8 @@ impl EndCause {
 }
 
 /// The one audit event of a transaction that ended credentials of a Swarm other than
-/// by an explicit revocation: how many, by cause (`expired`: their TTL had passed
-/// unobserved). `None` when it ended none.
+/// by an explicit revocation: how many, by cause. One whose time had passed before is not
+/// counted: it has an event of its own ([`expired_event`]). `None` when it ended none.
 pub fn ended_event(ended: &BTreeMap<&'static str, u64>) -> Option<AuditEvent> {
     if ended.is_empty() {
         return None;
@@ -134,17 +134,37 @@ impl Credential {
 
     /// The audit event of its recorded expiry.
     pub fn expired_event(&self) -> AuditEvent {
-        AuditEvent {
-            kind: "credential.expired",
-            detail: format!(
-                "credential {} member {} session {}/{} expires_at_ms {}",
-                self.credential_id,
-                self.member,
-                self.session,
-                self.epoch.get(),
-                self.expires_at.0
-            ),
-        }
+        expired_event(
+            Some(&self.credential_id),
+            Some(&self.member),
+            Some(&self.session),
+            Some(self.epoch),
+            self.expires_at,
+        )
+    }
+}
+
+/// The audit event of a recorded expiry. `None` is a value that the store cannot read.
+pub fn expired_event(
+    id: Option<&CredentialId>,
+    member: Option<&MemberId>,
+    session: Option<&SessionId>,
+    epoch: Option<Epoch>,
+    expires_at: WallMs,
+) -> AuditEvent {
+    fn shown<T: std::fmt::Display>(value: Option<T>) -> String {
+        value.map_or_else(|| "unreadable".to_owned(), |v| v.to_string())
+    }
+    AuditEvent {
+        kind: "credential.expired",
+        detail: format!(
+            "credential {} member {} session {}/{} expires_at_ms {}",
+            shown(id),
+            shown(member),
+            shown(session),
+            shown(epoch.map(Epoch::get)),
+            expires_at.0
+        ),
     }
 }
 
