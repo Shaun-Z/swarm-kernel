@@ -534,6 +534,36 @@ What stands here holds beside the rule of the core with the same number.
 
 - The kernel enforces it only while the authority is `kernel`. On a `native` Swarm a policy may have members with `parent_member_id` (§15.12).
 
+**§14.6 Member methods**
+
+- The begin of a switch away closes every pending proposal as `superseded` (§14.9).
+- The revision that a `stop_all` commits keeps the committer of the one it replaces, so a token-only call never makes an untrusted baseline trusted (§13).
+- A hand-back can leave a session row whose member can be read but is no member of the Swarm (§14.9). Such a row names nobody in `unarchived_members`.
+- **Deliveries on a `native` Swarm.** A `policy.commit` changes no delivery there: what waits is checked at the next lease (§7.1) or ends at its deadline, and a switch to `kernel` settles what is still open (§14.9).
+
+**§14.7 Lifecycle intents**
+
+- **More kinds.** `rebind` (move a session's placement, §14.8), `publish` (write the Project configuration and prompt files whose canonical manifest has `publication_digest`; the Driver reads the authorized content from its own reviewed draft and refuses if the digest differs) and `workspace` (create, replay-keyed, the native Workspace a Restore needs; its `done` report carries the resulting `placement`).
+- **More fields.** `placement` also stands in a `rebind`, whose `expected_session` is the session that it moves. `project_ref` (`workspace`) is the Project reference to create in, `publication_digest` belongs to `publish`. `member_id` is absent for `publish` and `workspace`. `origin` can also be `restore` or `placement`.
+- **Dependencies.** A `workspace` intent's `done` sets the Swarm's `placement` and raises `placement_revision` in the same transaction; dependents then carry that placement.
+- **An object that the Driver did not start.** The rule holds for a `workspace` too. A `rebind` acts on the agent of `expected_session`, and when the harness has to make a new object for it, the rule holds. A `publish` writes the content of the approved digest again and takes over nothing.
+- **A `rebind` is like a `create` or a `reset`** wherever §14.7 names these two: it becomes `done` only through the `session.bind` that names it, the one rule, the revocation rule and the rule of `idempotent_lifecycle` hold for it, and it gets a `cleanup` with the `origin` `placement`.
+- **Reports.** `publish` and `workspace` become `done` through `driver.intent_report`, a `workspace` only with its `placement` in the outcome: `{"kind": "done", "placement"?}`. A `publish` also becomes `done` through the evidence of `driver.reconcile`; `done` for a `workspace` is ignored there and audited, because the report with the `placement` is missing.
+- **The switch.** When the Swarm returns to `kernel`, every open intent becomes `failed` (§14.9). During a `draining_out` transition only intents in its frozen manifest are leased, and their evidence counts as at other times.
+- **Caps.** `paseo.placement.change` is one of the operations that answer `busy` while 512 exempt intents are open. A switch to `kernel` is not refused for it: its commit ends every open intent before it imports (§14.9). Nor is the drain. The derivation of the bound is next to `MAX_HANDBACK_INTENTS` in the kernel source.
+
+**§14.8 Apply plan, reset and placement**
+
+- **More fields of `policy.commit`**, optional beside `plan`:
+  - `publication`: `{publication_digest, binding_kind, replay_key}`. Apply's write of the Project configuration and prompt files becomes a `publish` intent; every `create` and `reset` of the plan depends on it, so no session reads files that were not published under the approved digest. The digest is over the canonical manifest of `{path, sha256}` pairs the plugin will write (paths stay inside the plugin; the kernel sees only the digest).
+  - `workspace`: `{project_ref, binding_kind, replay_key}` (Restore only). Creates a `workspace` intent; every member intent of the plan and the `publish` intent depend on it. The plan's intents then carry `origin: restore`, and such a plan may not contain `archive` or `reset` entries (`invalid_params` / `plan_invalid`).
+- **A removal on a `native` Swarm** ends the current session of the member in the commit's transaction, with its credentials and the end reason `terminated`. No `archive` is issued, because the native session is the host's. The open deliveries of the member settle as on a `kernel` Swarm (§14.6). A sound ledger has neither such a session nor a `queued` or `dispatching` delivery in a `native` Swarm, so this changes something only where the ledger was changed or repaired. The generated members below the removed one stay, unlike on a `kernel` Swarm: after a hand-back they are the host's, and the next switch retires them (§14.9). So a member that comes back starts without a session there too, and gets one only after a switch to `kernel`. The commit is refused with `corrupt_store` when the member has no session and an open session row does not say whose it is, as on a `kernel` Swarm. An earlier kernel left the session open; the summary of `operator approve` shows it.
+- The rule for a used ID that the policy gives again also holds on a `native` Swarm. `plan` is refused there (`invalid_params`).
+- The `workspace` and `publish` intents name no member and are not in `intents` of the result: a Driver learns them only through `driver.intents` (and an operator through `intent.list`), like every other intent it executes.
+- Restore of a `kernel` Swarm is a `policy.commit` whose plan carries `workspace`, `publication` and `create` entries; a Restore the plugin cannot express this way is unavailable on a `kernel` Swarm. Load and Git import write only drafts and publish nothing until such a commit.
+- **`member.reset`** gets `conflict` / `launch_unknown` for every member after a switch to `kernel`, which deletes the launches of earlier periods (§14.9).
+- **Placement.** The authority record holds `placement` (`{project_ref, workspace_ref}`, opaque references as in §13.3 `scope`) and `placement_revision`, first set by the switch commit (§14.9). Beside it the ledger keeps **who set it**: an operator, a switch, or a driver with the `workspace` intent that it reported. An intent gets that together with the placement. It is not on the wire; `principal rotate --leaked` needs it (§12.2). **`paseo.placement.change`** (operator; gated). Params: `swarm_id`, `expected_placement_revision`, `placement`, `rebind` (0–512 `{member_id, expected_session, replay_key}`), `operation_id`. Commits the new placement and revision and one `rebind` intent per entry; each completes through `session.bind` with a new epoch. Work leased to the old epochs follows §7.1; nothing is resent into the new placement by the kernel. Result: `{placement_revision, intents}`.
+
 **§12.6 Offline adoption**
 
 - **An open switch.** Step 3 also shows the open transition that will be aborted, and step 4 also compares it, or its absence, with what was shown. Step 4 closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches.
