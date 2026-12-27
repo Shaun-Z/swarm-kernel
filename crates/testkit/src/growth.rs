@@ -8,6 +8,9 @@
 //! - On request, each value of one enum turns into `later_value`. The counters of
 //!   `swarm.status` then count each open delivery or intent as `uncertain`.
 //!
+//! - On request, with [`OTHER_FORMS`], the `data` of an error gets the fields that the other
+//!   forms for its code have.
+//!
 //! The handshake answer `hello` stays as it is where the proof covers it, and gets the new
 //! field like every other answer.
 
@@ -21,11 +24,13 @@ use crate::schema::Registry;
 pub const FIELD: &str = "later_field";
 pub const VALUE: &str = "later_value";
 pub const EVENT: &str = "later.event";
+/// Asked for in the place of an enum: fields of other forms in the `data` of an error.
+pub const OTHER_FORMS: &str = "other_forms";
 
 /// What the proxy knows of one connection.
 #[derive(Debug)]
 pub struct Connection {
-    /// The place of an enum, as [`Grown::enums`] gives it.
+    /// The place of an enum, as [`Grown::enums`] gives it, or [`OTHER_FORMS`].
     unknown: Option<String>,
     methods: BTreeMap<u64, String>,
     role: String,
@@ -146,6 +151,9 @@ impl Connection {
             };
             let mut new = old.clone();
             at.grow(doc, &name, schema, old, &mut new, &mut out.enums);
+            if part == "error" && self.unknown.as_deref() == Some(OTHER_FORMS) {
+                other_forms(r, doc, schema, &mut new);
+            }
             if name == "swarm.status.result" {
                 self.count_unknown(&mut new);
             }
@@ -201,6 +209,42 @@ fn text<'a>(v: &'a Value, at: &str) -> &'a str {
 
 fn size(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// Adds each field that a form of `schema` has and `data` has not.
+fn other_forms(r: &Registry, doc: &str, schema: &Value, data: &mut Value) {
+    if let Some(to) = schema.get("$ref").and_then(Value::as_str)
+        && let Some((doc, target)) = r.resolve(doc, to)
+    {
+        other_forms(r, doc, target, data);
+    }
+    for form in schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        other_forms(r, doc, form, data);
+    }
+    let fields = schema.get("properties").and_then(Value::as_object);
+    if let (Some(fields), Some(data)) = (fields, data.as_object_mut()) {
+        for (name, field) in fields.iter().filter(|(name, _)| *name != "reason") {
+            data.entry(name.as_str())
+                .or_insert_with(|| fitting(r, doc, field));
+        }
+    }
+}
+
+/// A value that `field` allows, if one of a few simple ones does: a client that goes by the
+/// fields would take it.
+fn fitting(r: &Registry, doc: &str, field: &Value) -> Value {
+    let mut simple = vec![json!(1), json!(true), json!("later")];
+    simple.extend(field.pointer("/enum/0").cloned());
+    if let Some(items) = field.get("items") {
+        simple.push(json!([fitting(r, doc, items)]));
+    }
+    let fits = |v: &Value| r.holds(doc, true, field, v);
+    simple.into_iter().find(fits).unwrap_or_else(later)
 }
 
 fn later() -> Value {

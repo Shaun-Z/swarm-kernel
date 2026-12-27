@@ -870,8 +870,8 @@
     "intent_outcome": {
       "oneOf": [
         {
-          "description": "With the ext.paseo echo the second shape, without it the first (SPEC §15.12).",
-          "oneOf": [
+          "description": "With the ext.paseo echo either shape, without it the first (SPEC §15.12).",
+          "anyOf": [
             {
               "type": "object",
               "properties": {

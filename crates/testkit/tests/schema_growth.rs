@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use swarm_kernel_proto::envelope::{EventName, Method};
-use swarm_kernel_testkit::growth::{Connection, EVENT, FIELD, VALUE};
+use swarm_kernel_testkit::growth::{Connection, EVENT, FIELD, OTHER_FORMS, VALUE};
 use swarm_kernel_testkit::schema::Registry;
 use swarm_kernel_testkit::vectors::{load_all, vectors_dir};
 
@@ -38,8 +38,55 @@ const FIXED: [&str; 21] = [
     "session/session.open.result/credential_withheld",
 ];
 
-/// An object or an enum that a definition leads to.
+/// The fields that not every form has, form by form, for each value of an answer with several.
+const FORMS: [(&str, &str); 18] = [
+    ("authority/driver.attach.result", " | mode_revision"),
+    (
+        "authority/operation.lookup.result",
+        "params_digest result | ",
+    ),
+    (
+        "authority/swarm.list.result/properties/swarms/items",
+        " | mode_revision native_mode registration registration_revision",
+    ),
+    (
+        "authority/swarm.status.result/properties/record",
+        " | mode_revision native_mode paseo_placement transition",
+    ),
+    ("availability/member_availability", "retry_after_ms | "),
+    ("availability/recipient_availability", "retry_after_ms | "),
+    ("common/as_of", " | mode_revision"),
+    (
+        "credential/session.credential.issue.result",
+        "token | credential_withheld",
+    ),
+    ("error/busy_data", "retry_after_ms | reason"),
+    ("error/conflict_data", " | swarm_id | count expires_at_ms"),
+    ("error/forbidden_data", " | next_available_at_ms reasons"),
+    ("ext-paseo/classification", " | code | code | missing | "),
+    (
+        "ext-paseo/paseo.swarm.handback.get.result",
+        "header | policy | lineage next_cursor | intents next_cursor | deliveries next_cursor",
+    ),
+    ("handshake/auth.result/properties/principal", " | operator"),
+    (
+        "lifecycle/driver.intents.result/properties/intents/items",
+        " | paseo_placement project_ref publication_digest",
+    ),
+    (
+        "lifecycle/intent.list.result/properties/intents/items",
+        " | paseo_placement project_ref publication_digest",
+    ),
+    (
+        "lifecycle/member.spawn.result",
+        "intent_id lineage_revision member | proposal",
+    ),
+    ("policy/grant", " | scope | scope | scope"),
+];
+
+/// An object, an enum or a choice of forms that a definition leads to.
 struct Found<'a> {
+    doc: &'a str,
     schema: &'a Value,
     /// The closed definition that it is, or is a part of.
     closed: Option<&'a str>,
@@ -96,11 +143,16 @@ fn walk<'a>(
             walk(r, doc, &place, target, closed, seen, out);
         }
     }
-    if fields.contains_key("enum") || fields.contains_key("properties") {
+    if ["enum", "properties", "oneOf", "anyOf"]
+        .iter()
+        .any(|k| fields.contains_key(*k))
+    {
         // Reached in both ways, it is open.
-        let found = out
-            .entry(place.to_owned())
-            .or_insert(Found { schema, closed });
+        let found = out.entry(place.to_owned()).or_insert(Found {
+            doc,
+            schema,
+            closed,
+        });
         found.closed = found.closed.and(closed);
     }
     for (key, s) in fields {
@@ -249,6 +301,234 @@ fn a_fixed_value_in_an_answer_is_in_the_list() {
     }
     let list = FIXED.map(str::to_owned).into();
     assert_eq!(found, list);
+}
+
+/// The forms of a `oneOf` or an `anyOf`, each with its document.
+fn forms<'a>(r: &'a Registry, doc: &'a str, schema: &'a Value) -> Vec<(&'a str, &'a Value)> {
+    let (doc, schema) = target(r, doc, schema);
+    let inner = ["oneOf", "anyOf"]
+        .iter()
+        .find_map(|k| schema.get(k)?.as_array());
+    match inner {
+        // The object around the forms is the value, and they only narrow it.
+        Some(inner) if schema.get("properties").is_none() => {
+            inner.iter().flat_map(|s| forms(r, doc, s)).collect()
+        }
+        _ => vec![(doc, schema)],
+    }
+}
+
+fn target<'a>(r: &'a Registry, doc: &'a str, schema: &'a Value) -> (&'a str, &'a Value) {
+    let to = schema.get("$ref").and_then(Value::as_str);
+    // A reference that leads nowhere is found by the test of the registry itself.
+    match to.and_then(|to| r.resolve(doc, to)) {
+        Some((doc, schema)) => target(r, doc, schema),
+        None => (doc, schema),
+    }
+}
+
+fn names<'a>(schema: &'a Value, key: &str) -> BTreeSet<&'a str> {
+    match schema.get(key) {
+        Some(Value::Object(fields)) => fields.keys().map(String::as_str).collect(),
+        Some(Value::Array(all)) => all.iter().filter_map(Value::as_str).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// Whether no value fits both, by what the two schemas say themselves.
+fn apart(r: &Registry, a: (&str, &Value), b: (&str, &Value)) -> bool {
+    let all = |(doc, s)| -> Vec<(String, Value)> {
+        let all = forms(r, doc, s).into_iter();
+        all.map(|(doc, s)| (doc.to_owned(), s.clone())).collect()
+    };
+    let (a, b) = (all(a), all(b));
+    a.iter().all(|a| {
+        b.iter()
+            .all(|b| one_way(r, a, b) || one_way(r, b, a) || by_field(r, a, b))
+    })
+}
+
+fn one_way(r: &Registry, (_, a): &(String, Value), (doc, b): &(String, Value)) -> bool {
+    let fixed = match (a.get("const"), a.get("enum").and_then(Value::as_array)) {
+        (Some(one), _) => Some(vec![one]),
+        (None, all) => all.map(|all| all.iter().collect()),
+    };
+    if let Some(fixed) = fixed {
+        return fixed.iter().all(|v| !r.holds(doc, true, b, v));
+    }
+    let types = (a.get("type"), b.get("type"));
+    if let (Some(a), Some(b)) = types
+        && a != b
+    {
+        return true;
+    }
+    let needs = names(a, "required");
+    let known = names(b, "properties");
+    let closed = b.get("additionalProperties") == Some(&json!(false));
+    let never = b.get("not").map(|not| names(not, "required"));
+    closed && needs.iter().any(|n| !known.contains(n))
+        || never.is_some_and(|never| !never.is_empty() && never.is_subset(&needs))
+}
+
+/// A field that both need tells them apart.
+fn by_field(r: &Registry, (da, a): &(String, Value), (db, b): &(String, Value)) -> bool {
+    let needs = names(b, "required");
+    let field = |s: &Value, name: &str| s.get("properties").and_then(|p| p.get(name)).cloned();
+    names(a, "required")
+        .into_iter()
+        .filter(|n| needs.contains(n))
+        .filter_map(|n| field(a, n).zip(field(b, n)))
+        .any(|(a, b)| apart(r, (da, &a), (db, &b)))
+}
+
+/// A strict validator takes a value of a `oneOf` only if exactly one form fits. So no value may
+/// fit two, in answers and in params.
+#[test]
+fn no_value_fits_two_forms() {
+    fn look(
+        r: &Registry,
+        doc: &str,
+        at: &str,
+        schema: &Value,
+        seen: &mut usize,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(all) = schema.get("oneOf").and_then(Value::as_array) {
+            for (n, a) in all.iter().enumerate() {
+                for (m, b) in all.iter().enumerate().skip(n + 1) {
+                    *seen += 1;
+                    if !apart(r, (doc, a), (doc, b)) {
+                        out.push(format!("{at}: {n} and {m}"));
+                    }
+                }
+            }
+        }
+        match schema {
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, s)| look(r, doc, &format!("{at}/{k}"), s, seen, out)),
+            Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(n, s)| look(r, doc, &format!("{at}/{n}"), s, seen, out)),
+            _ => {}
+        }
+    }
+    let r = Registry::get();
+    let (mut seen, mut out) = (0, Vec::new());
+    for (doc, name, schema) in r.definitions() {
+        look(
+            r,
+            doc,
+            &format!("{doc}/{name}"),
+            schema,
+            &mut seen,
+            &mut out,
+        );
+    }
+    assert!(seen > 60, "only {seen} pairs");
+    assert_eq!(out, Vec::<String>::new());
+
+    // The two that were wrong once: the check sees them.
+    let done = json!({"type": "object", "properties": {"kind": {"const": "done"}},
+        "required": ["kind"], "additionalProperties": false});
+    let mut placed = done.clone();
+    placed["properties"]["placement"] = json!({"type": "string"});
+    let doc = r.named("grant").unwrap().0;
+    assert!(!apart(r, (doc, &done), (doc, &placed)));
+    placed["required"] = json!(["kind", "placement"]);
+    assert!(apart(r, (doc, &done), (doc, &placed)));
+    let (a, b) = (json!({"required": ["a"]}), json!({"required": ["b"]}));
+    assert!(!apart(r, (doc, &a), (doc, &b)));
+}
+
+/// What tells the forms of a value in an answer apart. A later kernel may not give a form a
+/// field that another one has without a capability (SPEC §15.15), except in the data of an
+/// error. So a new form, or a field that moves, is a decision.
+#[test]
+fn the_forms_of_an_answer_are_in_the_list() {
+    let r = Registry::get();
+    let mut found = BTreeMap::new();
+    for (place, f) in reach(r, |name| sent(name) || refused(name)) {
+        if f.schema.get("oneOf").or(f.schema.get("anyOf")).is_none() {
+            continue;
+        }
+        let of = match f.schema.get("properties") {
+            // The forms only say which fields come together.
+            Some(_) => {
+                let all = f.schema.get("oneOf").or(f.schema.get("anyOf"));
+                let all = all.and_then(Value::as_array).unwrap();
+                all.iter()
+                    .map(|s| {
+                        names(s, "required")
+                            .union(&names(s, "properties"))
+                            .copied()
+                            .collect()
+                    })
+                    .collect::<Vec<BTreeSet<&str>>>()
+            }
+            None => {
+                let all = forms(r, f.doc, f.schema).into_iter();
+                all.map(|(_, s)| names(s, "properties")).collect()
+            }
+        };
+        if of.iter().all(BTreeSet::is_empty) {
+            continue;
+        }
+        let own = |s: &BTreeSet<&str>| {
+            let own = s.iter().filter(|n| !of.iter().all(|o| o.contains(*n)));
+            own.copied().collect::<Vec<_>>().join(" ")
+        };
+        let text = of.iter().map(own).collect::<Vec<_>>().join(" | ");
+        let place = place.rsplit_once(':').map_or(place.as_str(), |(_, p)| p);
+        found.insert(place.to_owned(), text);
+    }
+    let list = FORMS.map(|(place, text)| (place.to_owned(), text.to_owned()));
+    assert_eq!(found, BTreeMap::from(list), "{found:#?}");
+}
+
+/// The data of an error keeps its reason and gets the fields of the other forms.
+#[test]
+fn the_data_of_an_error_can_have_the_fields_of_other_forms() {
+    let later = |code: &str, data: Value| {
+        let frame = json!({"id": 1, "error": {"code": code, "message": "no", "data": data}});
+        let later = Connection::new(Some(OTHER_FORMS.to_owned())).grown("member.spawn", &frame);
+        later.frame["error"]["data"].clone()
+    };
+    let busy = later("busy", json!({"reason": "credential_limit"}));
+    assert_eq!(busy["retry_after_ms"], 1);
+    assert_eq!(busy["reason"], "credential_limit");
+    // What is there stays, and nobody makes up a reason.
+    let busy = later("busy", json!({"retry_after_ms": 70}));
+    assert_eq!(busy["retry_after_ms"], 70);
+    assert_eq!(busy.get("reason"), None);
+    let refused = later("forbidden", json!({"reason": "not_granted"}));
+    assert_eq!(refused["reason"], "not_granted");
+    assert_eq!(refused["reasons"], json!(["disabled"]));
+    assert_eq!(refused["next_available_at_ms"], 1);
+    // Every code with several forms, and only on request.
+    let r = Registry::get();
+    let mut codes = 0;
+    for (doc, name, schema) in r.definitions().filter(|(_, name, _)| refused_forms(name)) {
+        let code = name.trim_end_matches("_data");
+        let fields = forms(r, doc, schema);
+        let fields: BTreeSet<&str> = fields
+            .iter()
+            .flat_map(|(_, s)| names(s, "properties"))
+            .collect();
+        let got = later(code, json!({"reason": "x"}));
+        assert!(fields.iter().all(|n| got.get(n).is_some()), "{name}: {got}");
+        codes += 1;
+    }
+    assert_eq!(codes, 3);
+    let frame = json!({"id": 1, "error": {"code": "busy", "message": "no",
+        "data": {"reason": "credential_limit"}}});
+    let plain = Connection::new(None).grown("message.send", &frame);
+    assert!(plain.frame["error"]["data"].get("retry_after_ms").is_none());
+}
+
+fn refused_forms(name: &str) -> bool {
+    matches!(name, "busy_data" | "conflict_data" | "forbidden_data")
 }
 
 /// The states of an availability grow at all three places, also where each has its own shape.

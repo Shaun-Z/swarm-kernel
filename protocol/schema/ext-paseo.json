@@ -46,7 +46,7 @@
       "additionalProperties": false
     },
     "paseo_done": {
-      "description": "The outcome done, with the ext.paseo echo (SPEC §15.12).",
+      "description": "The outcome done with a placement, only with the ext.paseo echo (SPEC §15.12).",
       "type": "object",
       "properties": {
         "kind": {
@@ -57,7 +57,8 @@
         }
       },
       "required": [
-        "kind"
+        "kind",
+        "placement"
       ],
       "additionalProperties": false
     },

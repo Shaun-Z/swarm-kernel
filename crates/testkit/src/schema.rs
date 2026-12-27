@@ -136,7 +136,7 @@ impl Registry {
     }
 
     /// Whether `value` fits `schema`, a part of `doc`.
-    pub(crate) fn holds(&self, doc: &str, echo: bool, schema: &Value, value: &Value) -> bool {
+    pub fn holds(&self, doc: &str, echo: bool, schema: &Value, value: &Value) -> bool {
         self.fits(At { doc, echo }, schema, value)
     }
 
