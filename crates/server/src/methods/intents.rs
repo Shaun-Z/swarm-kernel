@@ -377,6 +377,8 @@ impl<S: Store> Service<S> {
         let touched: BTreeSet<IntentId> =
             write.intents.iter().map(|u| u.intent.intent_id).collect();
         for i in waiting_for(&stored, ended, &touched) {
+            // Names the caller. If an intent ever waits for an `archive` or a `create`, whose
+            // end the call may only find, this has to go where that end went (`found`).
             write.audit.push(audit(
                 "intent.dependency_failed",
                 format!("intent {} kind {}", i.intent_id, i.kind),

@@ -6,8 +6,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
+    use swarm_kernel_proto::envelope::Method;
+    use swarm_kernel_testkit::audit_kinds::AUDIT_KINDS;
     use swarm_kernel_testkit::vectors::{
-        AUDIT_KINDS, CASE_EXPECTATIONS, Vector, Verdict, load_all, run, vectors_dir,
+        CASE_EXPECTATIONS, Vector, Verdict, load_all, run, vectors_dir,
     };
 
     /// These say that a check is made. The runner makes it for `true` only, so `false` would
@@ -298,7 +300,59 @@ mod tests {
         assert!(kinds > 100 && members > 5, "{kinds} {members}");
     }
 
-    /// The runner knows no audit kind that the kernel does not have.
+    /// What stands in the sources in quotes with a dot in it and is no audit kind: capabilities,
+    /// columns, files, and names in tests. A method is none either, unless it stands where the
+    /// kind of an event does, and neither is a failpoint of the store or the service.
+    const NO_KINDS: [&str; 29] = [
+        "a.b",
+        "acme.chat",
+        "c.session_id",
+        "c.swarm_id",
+        "com.example.agent",
+        "config.json",
+        "d.swarm",
+        "discovery.json",
+        "files.read",
+        "files.write",
+        "kernel.log",
+        "member.admitted_at_ms",
+        "member.depth",
+        "member.generation",
+        "member.grants",
+        "member.member_id",
+        "member.parent_member_id",
+        "member.pool",
+        "paseo.shadow.report.result",
+        "paseo.shadow.stages.params",
+        "policy.commix",
+        "s.binding",
+        "start.rs",
+        "swarm.downgrade",
+        "swarm.spawn",
+        "swarm.terminate",
+        "team.message",
+        "web.fetch",
+        "web.search",
+    ];
+
+    /// Every `"word.word"` of `text`, with whether it stands where the kind of an event does.
+    fn dotted(text: &str) -> Vec<(&str, bool)> {
+        let word = |c: char| c.is_ascii_lowercase() || c == '_';
+        let quotes = text.match_indices('"');
+        let found = quotes.filter_map(|(at, _)| {
+            let (before, after) = text.split_at(at);
+            let name = after.strip_prefix('"')?.split('"').next()?;
+            let words: Vec<&str> = name.split('.').collect();
+            let dotted = words.len() > 1 && words.iter().all(|w| !w.is_empty());
+            let before = before.trim_end();
+            let kind = before.ends_with("audit(") || before.ends_with("kind:");
+            (dotted && name.chars().all(|c| word(c) || c == '.')).then_some((name, kind))
+        });
+        found.collect()
+    }
+
+    /// The table of audit kinds has every kind of the kernel and no other. A new one in the
+    /// sources fails here until somebody has said in the table whose event it is.
     #[test]
     fn the_audit_kinds_are_those_of_the_kernel() {
         fn read(dir: &std::path::Path, out: &mut String) {
@@ -307,7 +361,12 @@ mod tests {
                 if path.is_dir() {
                     read(&path, out);
                 } else {
-                    out.push_str(&std::fs::read_to_string(&path).unwrap());
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+                    code.for_each(|l| {
+                        out.push_str(l);
+                        out.push('\n');
+                    });
                 }
             }
         }
@@ -316,8 +375,29 @@ mod tests {
         for name in ["core", "store", "server", "kernel"] {
             read(&crates.join(name).join("src"), &mut sources);
         }
-        let mut unknown = AUDIT_KINDS.to_vec();
-        unknown.retain(|k| !sources.contains(&format!("\"{k}\"")));
-        assert!(unknown.is_empty(), "{unknown:?}");
+        let table: Vec<&str> = AUDIT_KINDS.iter().map(|(kind, _)| *kind).collect();
+        assert!(
+            table.is_sorted_by(|a, b| a < b),
+            "one entry for a kind, in order"
+        );
+        let found = dotted(&sources);
+        let mut gone = table.clone();
+        gone.retain(|kind| found.iter().all(|(name, _)| name != kind));
+        assert!(gone.is_empty(), "no kind of the kernel: {gone:?}");
+
+        let methods: BTreeSet<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
+        let point = |name: &str| name.starts_with("store.") || name.starts_with("service.");
+        let mut others = NO_KINDS.to_vec();
+        let mut new = BTreeSet::new();
+        for (name, kind) in found {
+            others.retain(|other| *other != name);
+            let other =
+                NO_KINDS.contains(&name) || !kind && (methods.contains(name) || point(name));
+            if !table.contains(&name) && !other {
+                new.insert(name);
+            }
+        }
+        assert!(new.is_empty(), "not in AUDIT_KINDS: {new:?}");
+        assert!(others.is_empty(), "nowhere in the sources: {others:?}");
     }
 }

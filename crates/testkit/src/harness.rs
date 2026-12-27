@@ -34,6 +34,7 @@ use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
 use swarm_kernel_server::{AdoptView, Caller, Config, Event, OfflineRequest, Service};
 
+use crate::audit_kinds::is_the_kernels;
 use crate::backend::FixtureStore;
 use crate::fakes::{Failpoints, ManualClock, SeededRandom};
 use crate::store::MemoryStore;
@@ -233,28 +234,6 @@ pub fn merge(fixture: &Value, over: Option<&Value>) -> Value {
         }
     }
     out
-}
-
-/// The events that name the kernel also when a call of somebody wrote them. A new kind that
-/// belongs here has to be added by hand.
-const KERNELS_IN_A_CALL: [&str; 3] = [
-    "credential.expired",
-    "delivery.authorization_lost",
-    "delivery.deadline",
-];
-
-/// Who the event is of. One of a kind that a call can also cause says so in its detail.
-fn is_the_kernels(kind: &str, detail: &str) -> bool {
-    match kind {
-        "delivery.lapsed" => detail.split(' ').all(|word| word != "revoked"),
-        "intent.lapsed" => !detail.contains(" attachment_revoked "),
-        "delivery.stranded" => detail.contains(" after lease "),
-        "intent.superseded" => [" reason binding_in_use ", " reason member_has_session"]
-            .iter()
-            .any(|why| detail.contains(why)),
-        "member.proposal_superseded" => detail.ends_with(" admitted another way"),
-        _ => KERNELS_IN_A_CALL.contains(&kind),
-    }
 }
 
 pub struct Harness<S: FixtureStore = MemoryStore> {
@@ -813,7 +792,12 @@ impl<S: FixtureStore> Harness<S> {
     /// tells of a time that ran out or a lease that lapsed (SPEC §8 "Audit").
     pub(crate) fn says_who(&self, caller: &str, call: &str, mark: i64) {
         for (kind, actor, detail) in self.service.store().audit_after(mark) {
-            let want = if is_the_kernels(&kind, &detail) {
+            let kernels = is_the_kernels(&kind, &detail);
+            assert!(
+                kernels.is_some(),
+                "{kind} with {detail:?}, by {call}, is not in AUDIT_KINDS"
+            );
+            let want = if kernels == Some(true) {
                 "kernel"
             } else {
                 caller

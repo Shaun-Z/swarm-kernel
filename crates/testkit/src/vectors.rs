@@ -12,7 +12,6 @@
 //! an unknown operation fails the vector, so a vector the runner cannot fully interpret
 //! never counts as passed.
 
-pub use crate::vectors_authority::AUDIT_KINDS;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

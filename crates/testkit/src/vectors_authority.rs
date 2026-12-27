@@ -170,6 +170,7 @@ use swarm_kernel_server::service::AFTER_COMMIT;
 use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
 use swarm_kernel_store::points::INTEGRITY;
 
+use crate::audit_kinds::AUDIT_KINDS;
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, merge, parse};
@@ -897,71 +898,12 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
     Ok(v)
 }
 
-/// The audit kinds that an expectation may name. A misspelled kind with the count 0 would check
-/// nothing. `vector_runner.rs` compares the list with the sources of the kernel.
-pub const AUDIT_KINDS: [&str; 58] = [
-    "capability.checked",
-    "credential.ended",
-    "credential.issued",
-    "credential.revoked",
-    "delivery.authorization_lost",
-    "delivery.deadline",
-    "delivery.downgraded",
-    "delivery.lapsed",
-    "delivery.leased",
-    "delivery.member_terminated",
-    "delivery.resolved",
-    "delivery.stranded",
-    "delivery.switch_abandoned",
-    "driver.attach.stale_worker",
-    "driver.attached",
-    "driver.detached",
-    "driver.reconcile",
-    "driver.report",
-    "driver.report.conflict",
-    "intent.abandoned",
-    "intent.dependency_failed",
-    "intent.done",
-    "intent.issued",
-    "intent.lapsed",
-    "intent.leased",
-    "intent.reconcile",
-    "intent.reconcile.ignored",
-    "intent.refused",
-    "intent.refused.cleanup",
-    "intent.report_after_abandon",
-    "intent.resolve",
-    "intent.superseded",
-    "member.available",
-    "member.probing",
-    "member.proposal_expired",
-    "member.proposal_superseded",
-    "member.reject",
-    "member.reset",
-    "member.spawn",
-    "member.terminate",
-    "member.terminated",
-    "member.unarchived",
-    "member.unavailable",
-    "message.admitted",
-    "operator.grant.consumed",
-    "operator.grant.purged",
-    "placement.change",
-    "policy.plan",
-    "principal.revoked",
-    "session.bound",
-    "session.ended",
-    "session.opened",
-    "swarm.created",
-    "swarm.handback.consumed",
-    "swarm.mode.abort",
-    "swarm.mode.begin",
-    "swarm.mode.commit",
-    "swarm.mode.settle",
-];
-
+/// A misspelled kind with the count 0 would check nothing.
 fn audit_kinds(want: &Map<String, Value>) -> R {
-    match want.keys().find(|k| !AUDIT_KINDS.contains(&k.as_str())) {
+    match want
+        .keys()
+        .find(|k| !AUDIT_KINDS.iter().any(|(kind, _)| kind == k))
+    {
         Some(k) => Err(format!("no audit kind {k:?}: see AUDIT_KINDS")),
         None => Ok(()),
     }
