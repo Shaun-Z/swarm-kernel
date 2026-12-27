@@ -459,7 +459,7 @@ Defaults (configurable per kernel home):
 
 **A closed connection.** Whatever the reason, from the moment the kernel closes a connection it reads no further request from it, and its place under the connection caps is free at once, also when the client reads nothing. Requests it read before are carried out, and answers that are ready only then are lost. A connection that has not authenticated has the handshake deadline as its limit: the kernel serves it one request at a time and its answers are short. Other connections and the shutdown (§12.1) never wait for a client that does not read.
 
-By default nothing removes a message. A configured retention period removes messages with their delivery and idempotency rows. Nothing bounds the audit log, the stored results of operations and the ended sessions, whatever is configured. The ended sessions and the used IDs (§14.3) make no request slower, however many there are, with one exception: a request that gives a new ID reads all used IDs once.
+By default nothing removes a message. A configured retention period removes messages with their delivery and idempotency rows. Nothing bounds the audit log, the stored results of operations and the ended sessions, whatever is configured. The ended sessions and the used IDs (§14.3) make no request slower, however many there are, with two exceptions: a request that gives a new ID reads all used IDs once, and a `policy.commit` that gives a used ID again reads the records of the whole Swarm, its past sessions included (§14.8).
 
 Retention rules, when a retention period is configured:
 

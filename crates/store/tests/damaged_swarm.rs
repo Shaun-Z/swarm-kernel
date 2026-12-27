@@ -1803,6 +1803,7 @@ mod tests {
     fn every_damage(h: &H, tables: &[(&str, &str)], values: &[&str]) -> Vec<String> {
         let db = raw(h);
         let mut out = Vec::new();
+        let mut sessions = None;
         for (table, key) in tables {
             let whose = match *key {
                 "window_id" => format!("= '{}'", id("win", BAD, 1)),
@@ -1839,6 +1840,9 @@ mod tests {
                 .collect();
             // Not in every world is a session over, and in some every one is.
             assert!(!rows.is_empty() || table.ends_with("sessions"), "{table}");
+            if table.ends_with("sessions") {
+                sessions = Some(sessions == Some(true) || !rows.is_empty());
+            }
             for row in rows {
                 if *table == "sessions" {
                     for (column, value) in OF_AN_END
@@ -1858,6 +1862,7 @@ mod tests {
                 }
             }
         }
+        assert_ne!(sessions, Some(false), "a world without any session");
         // Only what the ledger takes.
         out.retain(|sql| {
             db.execute_batch("BEGIN").unwrap();

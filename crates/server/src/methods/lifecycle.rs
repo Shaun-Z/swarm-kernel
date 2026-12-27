@@ -1563,6 +1563,10 @@ impl<S: Store> Service<S> {
     /// can say, and the request is refused.
     fn is_used(&self, swarm: &SwarmId, member: &MemberId) -> Result<bool, KernelError> {
         const KIND: &str = "used member ID";
+        // The policy names it, so its record is lost if it has none.
+        if (self.committed_policy(swarm)?).is_some_and(|p| p.member(member).is_some()) {
+            return Ok(true);
+        }
         match self.store.used_id(swarm, member)? {
             UsedId::Yes => Ok(true),
             UsedId::No => Ok(false),

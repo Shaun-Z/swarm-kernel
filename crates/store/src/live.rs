@@ -333,7 +333,8 @@ pub(crate) fn latest(
         return Ok(past);
     }
     let epoch = |s: &Option<SessionRecord>| s.as_ref().map(|s| s.epoch.get());
-    let last = crate::used::last_epoch(c, swarm, member)?;
+    let stored = crate::used::last_epoch(c, swarm, member)?;
+    let last = stored.flatten();
     let epochs = Epochs {
         member: member.clone(),
         live: epoch(&live),
@@ -344,7 +345,7 @@ pub(crate) fn latest(
         (Some(live), past) => last == Some(live) && past.is_none_or(|p| p < live),
         (None, Some(past)) => last == Some(past),
         // Without a record the member has no session either, and gets none.
-        (None, None) => last.is_none_or(|l| l == 0),
+        (None, None) => stored.is_none_or(|l| l == Some(0)),
     };
     if agree {
         Ok(live.or(past))

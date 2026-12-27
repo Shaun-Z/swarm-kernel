@@ -34,12 +34,12 @@ pub(crate) fn of(
 }
 
 /// The epoch of the latest session of `member`, 0 when it never had one. `None`: the member has
-/// no row, or the number does not read.
+/// no row. `Some(None)`: the number does not read, which is not the same.
 pub(crate) fn last_epoch(
     c: &Connection,
     swarm: &SwarmId,
     member: &MemberId,
-) -> Result<Option<u64>, StoreError> {
+) -> Result<Option<Option<u64>>, StoreError> {
     let last: Option<Option<i64>> = c
         .query_row(
             "SELECT last_epoch FROM used_members WHERE swarm_id = ?1 AND member_id = ?2",
@@ -48,8 +48,8 @@ pub(crate) fn last_epoch(
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
-    let last = last.flatten().and_then(|n| uint(n).ok());
-    Ok(last.filter(|n| *n <= MAX_NUMBER))
+    let read = |n: Option<i64>| n.and_then(|n| uint(n).ok()).filter(|n| *n <= MAX_NUMBER);
+    Ok(last.map(read))
 }
 
 /// Notes that `member` has its session with `epoch`.
