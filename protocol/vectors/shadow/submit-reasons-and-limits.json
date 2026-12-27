@@ -685,7 +685,11 @@
           "shadow_queue_slots_in_use": 256
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "dropped_is_final": true,
+      "submit_never_busy": true
+    }
   },
   "expected": {
     "step_expectations": [
@@ -834,10 +838,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "dropped_is_final": true,
-      "submit_never_busy": true
-    }
+    ]
   }
 }

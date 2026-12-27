@@ -334,7 +334,12 @@
           "limit": 200
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "late_predecessor_never_re_evaluated": true,
+      "within_run_ordinal_order": true,
+      "cross_run_observed_at_order": true
+    }
   },
   "expected": {
     "step_expectations": [
@@ -424,11 +429,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "late_predecessor_never_re_evaluated": true,
-      "within_run_ordinal_order": true,
-      "cross_run_observed_at_order": true
-    }
+    ]
   }
 }

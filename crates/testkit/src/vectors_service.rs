@@ -915,6 +915,11 @@ fn read_cases<S: FixtureStore>(v: &Vector) -> R {
             want_code(&r, c).map_err(|m| format!("{name}: {m}"))?;
         } else {
             let got = ok(&r, name)?;
+            check(
+                &format!("{name}: expected_ok"),
+                Some(true),
+                field(case, "expected_ok")?.as_bool(),
+            )?;
             if let Some(reply) = case.get("expected_reply_to") {
                 let shown = got.get("message").and_then(|m| m.get("reply_to"));
                 check(&format!("{name}: reply_to"), shown, Some(reply))?;
@@ -1258,12 +1263,14 @@ fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
         let name = text(case, "name")?;
         let mut h = harness_for::<S>(v, Some(case))?;
         let ce = Expect::new(field(case, "expected")?)?;
-        // Driver-side facts (what it observed and must report) and the legacy
-        // `initial_state` restated by the fixture.
-        let _ = (
-            case.get("driver_observations"),
-            case.get("driver_must_report_evidence"),
-        );
+        // What the driver must say is what the case makes it say. What it observed before,
+        // and the `initial_state` that the fixture restates, are for the reader.
+        if let Some(must) = case.get("driver_must_report_evidence") {
+            let said = array(case, "operations")?
+                .iter()
+                .find_map(|op| op.get("params")?.get("deliveries")?.get(0)?.get("evidence"));
+            check(&format!("{name}: evidence"), said, Some(must))?;
+        }
         let target: Option<DeliveryId> = case
             .get("fixture")
             .and_then(|f| f.get("deliveries"))

@@ -273,7 +273,13 @@
           ]
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "stores_both_timestamps": [
+        "observed_at",
+        "recorded_at"
+      ]
+    }
   },
   "expected": {
     "step_expectations": [
@@ -335,12 +341,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "stores_both_timestamps": [
-        "observed_at",
-        "recorded_at"
-      ]
-    }
+    ]
   }
 }

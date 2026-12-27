@@ -4,7 +4,7 @@
   "applies_to": "kernel",
   "description": "SPEC §13.2 — the observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, and a fifth authenticated connection is busy. [V1-SEC-03, ATK-002]",
   "input": {
-    "notes": "Semantic cases for the future shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
+    "notes": "Which roles and methods an observer may use. The Rust runner executes the steps with its shadow adapter, except what needs the transport.",
     "fixture": {
       "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
       "now_utc_ms": 1100000,

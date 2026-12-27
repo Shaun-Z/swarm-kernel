@@ -455,8 +455,7 @@ fn steps<S: FixtureStore>(v: &Vector) -> Out {
         expect_response(name, method, &r, w, &mut binds, &mut diffs);
         expect_stages(&mut h, name, method, &params, &r, w, &mut diffs)?;
     }
-    // `input_notes` documents the vector; it is never an adapter assertion.
-    let checked = ["step_expectations", "input_notes"];
+    let checked = ["step_expectations"];
     let unchecked: Vec<&String> = v
         .expected
         .as_object()
@@ -806,7 +805,7 @@ const FLOW_KEYS: [&str; 10] = [
 
 fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
     let window = first_window(v)?;
-    only("expected", &v.expected, &["all_cases_match", "input_notes"])?;
+    only("expected", &v.expected, &["all_cases_match"])?;
     let mut diffs = Vec::new();
     for case in v
         .input

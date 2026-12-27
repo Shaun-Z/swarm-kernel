@@ -314,7 +314,24 @@
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "report_caps": {
+        "rows": 102,
+        "gaps": 256,
+        "codes_per_row": 256
+      },
+      "table_row_classes": 32,
+      "gaps_truncated_case": {
+        "gaps": 256,
+        "gaps_truncated": true
+      },
+      "codes_truncated_case": {
+        "codes": 256,
+        "codes_truncated": true
+      },
+      "observer_never_sees_classification": true
+    }
   },
   "expected": {
     "step_expectations": [
@@ -1571,23 +1588,6 @@
         "name": "report_observer_forbidden",
         "error_code": "forbidden"
       }
-    ],
-    "input_notes": {
-      "report_caps": {
-        "rows": 102,
-        "gaps": 256,
-        "codes_per_row": 256
-      },
-      "table_row_classes": 32,
-      "gaps_truncated_case": {
-        "gaps": 256,
-        "gaps_truncated": true
-      },
-      "codes_truncated_case": {
-        "codes": 256,
-        "codes_truncated": true
-      },
-      "observer_never_sees_classification": true
-    }
+    ]
   }
 }

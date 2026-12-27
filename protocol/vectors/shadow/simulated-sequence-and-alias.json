@@ -424,7 +424,15 @@
           "limit": 200
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "delivery_side_unchanged": true,
+      "no_origin_seq_consumed": true,
+      "alias_mismatch_codes": [
+        "alias_reused",
+        "alias_not_monotone"
+      ]
+    }
   },
   "expected": {
     "step_expectations": [
@@ -571,14 +579,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "delivery_side_unchanged": true,
-      "no_origin_seq_consumed": true,
-      "alias_mismatch_codes": [
-        "alias_reused",
-        "alias_not_monotone"
-      ]
-    }
+    ]
   }
 }

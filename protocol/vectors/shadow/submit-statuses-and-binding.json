@@ -570,7 +570,10 @@
           ]
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "results_never_carry_classification": true
+    }
   },
   "expected": {
     "step_expectations": [
@@ -664,9 +667,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "results_never_carry_classification": true
-    }
+    ]
   }
 }

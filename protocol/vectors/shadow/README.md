@@ -121,7 +121,7 @@ and zero counts where nothing was classified (Lead ruling `818ccb7`). `paseo.sha
 exactly after identity binding; unlisted returned rows are left to the Rust tests. The
 window record, gaps and truncation flags are exact.
 
-`input_notes` (on `input` or `expected`) is documentation for the Rust suite and the
+`input_notes` (on `input`) is documentation for the Rust suite and the
 reviewer, never an adapter assertion. Adapter-checkable expectations live only in
 `step_expectations`, `cases`/`all_cases_match` and the typed result fields. Do not mark a
 vector passed because an `input_notes` claim is true.

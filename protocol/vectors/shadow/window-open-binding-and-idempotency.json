@@ -241,7 +241,14 @@
           "observed_from": 339999
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "audit_events": [
+        "open_window",
+        "open_second_window_closes_previous"
+      ],
+      "no_observation_audit": true
+    }
   },
   "expected": {
     "step_expectations": [
@@ -283,13 +290,6 @@
         "name": "open_with_observed_from_beyond_600000",
         "error_code": "invalid_params"
       }
-    ],
-    "input_notes": {
-      "audit_events": [
-        "open_window",
-        "open_second_window_closes_previous"
-      ],
-      "no_observation_audit": true
-    }
+    ]
   }
 }

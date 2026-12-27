@@ -6,7 +6,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
-    use swarm_kernel_testkit::vectors::{Vector, Verdict, load_all, run, vectors_dir};
+    use swarm_kernel_testkit::vectors::{
+        CASE_EXPECTATIONS, Vector, Verdict, load_all, run, vectors_dir,
+    };
 
     /// These say that a check is made. The runner makes it for `true` only, so `false` would
     /// look like an expectation and check nothing.
@@ -75,6 +77,11 @@ mod tests {
         }
     }
 
+    /// The name of the member of a case in `/cases/<number>/<name>…`.
+    fn in_a_case(at: &str) -> Option<&str> {
+        at.strip_prefix("/cases/")?.split('/').nth(1)
+    }
+
     /// The places in which `v` says what it expects: `expected`, and what a case of the input
     /// expects. `true` is the side of `expected`.
     fn places(v: &Vector, objects: bool) -> Vec<(bool, String)> {
@@ -84,9 +91,10 @@ mod tests {
             parts(side, objects, "", &mut all);
             let has = |p: &String, name: &str| p.split('/').any(|k| k == name);
             all.retain(|p| {
-                let says = expected || has(p, "expected") || has(p, "step_expectations");
-                // Notes for the reader: no runner compares them.
-                says && !has(p, "input_notes")
+                expected
+                    || has(p, "expected")
+                    || has(p, "step_expectations")
+                    || in_a_case(p).is_some_and(|name| CASE_EXPECTATIONS.contains(&name))
             });
             out.extend(all.into_iter().map(|p| (expected, p)));
         }
@@ -180,6 +188,53 @@ mod tests {
             !not_compared && !(flag && before == "true")
         });
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// Whatever a case is told by, a letter less in its name fails the vector.
+    #[test]
+    fn a_misspelled_member_of_a_case_fails_the_vector() {
+        let mut tried = 0;
+        for v in load_all(&vectors_dir()).unwrap() {
+            let cases = v.input.get("cases").and_then(Value::as_array);
+            if cases.is_none() || run(&v) != Verdict::Passed {
+                continue;
+            }
+            for (i, case) in cases.unwrap().iter().enumerate() {
+                for name in case.as_object().into_iter().flat_map(|c| c.keys()) {
+                    let mut v = v.clone();
+                    let case = v.input["cases"][i].as_object_mut().unwrap();
+                    let value = case.remove(name).unwrap();
+                    case.insert(name[..name.len() - 1].to_owned(), value);
+                    assert_ne!(run(&v), Verdict::Passed, "{} case {i} {name}", v.id);
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 1_000, "{tried}");
+    }
+
+    /// The runner knows the vector's expectation, or the case has one of its own.
+    #[test]
+    fn a_case_without_an_expectation_fails_the_vector() {
+        let mut tried = 0;
+        for mut v in load_all(&vectors_dir()).unwrap() {
+            let of_all = v.expected.as_object().unwrap();
+            if run(&v) != Verdict::Passed || of_all.keys().any(|k| k != "all_cases_match") {
+                continue;
+            }
+            let Some(cases) = v.input.get("cases").and_then(Value::as_array) else {
+                continue;
+            };
+            for i in 0..cases.len() {
+                let case = v.input["cases"][i].as_object_mut().unwrap();
+                let before = case.clone();
+                case.retain(|k, _| !CASE_EXPECTATIONS.contains(&k.as_str()));
+                assert_ne!(run(&v), Verdict::Passed, "{} case {i}", v.id);
+                v.input["cases"][i] = Value::Object(before);
+                tried += 1;
+            }
+        }
+        assert!(tried > 100, "{tried}");
     }
 
     /// A name that no answer can have is absent from every answer.

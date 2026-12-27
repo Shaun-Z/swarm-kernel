@@ -128,6 +128,99 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// What a case of `input.cases` can say about its own outcome.
+pub const CASE_EXPECTATIONS: [&str; 10] = [
+    "accepted",
+    "driver_must_report_evidence",
+    "error_code",
+    "expected",
+    "expected_allowed",
+    "expected_delegable",
+    "expected_error",
+    "expected_ok",
+    "expected_reason",
+    "expected_reply_to",
+];
+
+/// Everything else that a case can have.
+const CASE_MEMBERS: [&str; 50] = [
+    "allowed_pools",
+    "ancestor_active",
+    "auth_frame",
+    "auth_result",
+    "authenticated_connections",
+    "caller",
+    "caller_role",
+    "capability",
+    "ceiling",
+    "child_pool",
+    "clock_events",
+    "delegated_generator",
+    "driver_capabilities",
+    "driver_observations",
+    "file_content",
+    "fixture",
+    "from",
+    "id",
+    "initial_state",
+    "kernel_home",
+    "link_grants",
+    "member",
+    "member_grants",
+    "member_origin",
+    "method",
+    "monotonic_elapsed_ms",
+    "name",
+    "observation",
+    "observations",
+    "operation",
+    "operations",
+    "pad_trailing_ascii_space_to_bytes",
+    "params",
+    "parent_member_id",
+    "platform",
+    "policy",
+    "reply_to",
+    "request",
+    "requested_grants",
+    "requires",
+    "role",
+    "scope",
+    "sender",
+    "setup_operations",
+    "steps",
+    "target_message",
+    "thread_id",
+    "to",
+    "utf8_bytes",
+    "viewer_member",
+];
+
+/// Every member of a case is known and every case has an expectation, its own or one of the
+/// vector, which then covers all its cases. The adapters read a case by the names they know,
+/// so without this a misspelled expectation would check nothing.
+fn cases_say_what_they_expect(v: &Vector) -> R {
+    let cases = v.input.get("cases").and_then(Value::as_array);
+    let of_all = v.expected.as_object().into_iter().flat_map(|e| e.keys());
+    let covered = of_all.into_iter().any(|k| k != "all_cases_match");
+    for (i, case) in cases.into_iter().flatten().enumerate() {
+        let Some(case) = case.as_object() else {
+            continue;
+        };
+        let own = |k: &String| CASE_EXPECTATIONS.contains(&k.as_str());
+        if let Some(k) = case
+            .keys()
+            .find(|k| !own(k) && !CASE_MEMBERS.contains(&k.as_str()))
+        {
+            return Err(format!("case {i}: unknown member `{k}`"));
+        }
+        if !covered && !case.keys().any(own) {
+            return Err(format!("case {i} expects nothing"));
+        }
+    }
+    Ok(())
+}
+
 /// Runs one vector; service-layer vectors run on [`MemoryStore`](crate::store::MemoryStore).
 pub fn run(vector: &Vector) -> Verdict {
     run_with::<crate::store::MemoryStore>(vector)
@@ -192,6 +285,7 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
         },
         _ => Err(format!("unknown area `{}`", vector.area)),
     };
+    let result = result.and_then(|()| cases_say_what_they_expect(vector));
     let divergent = KNOWN_DIVERGENT
         .iter()
         .find(|(id, _)| *id == vector.id)

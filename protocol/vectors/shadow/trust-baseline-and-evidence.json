@@ -258,7 +258,16 @@
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
       }
-    ]
+    ],
+    "input_notes": {
+      "gate_evidence": {
+        "trusted_window": true,
+        "control_rollback": false,
+        "untrusted_baseline": false,
+        "discarded": false
+      },
+      "trust_boundary": "observer inputs are not tamper-proof; reports are evidence of agreement under the observer's account, not a tamper-proof record"
+    }
   },
   "expected": {
     "step_expectations": [
@@ -2160,15 +2169,6 @@
           ]
         }
       }
-    ],
-    "input_notes": {
-      "gate_evidence": {
-        "trusted_window": true,
-        "control_rollback": false,
-        "untrusted_baseline": false,
-        "discarded": false
-      },
-      "trust_boundary": "observer inputs are not tamper-proof; reports are evidence of agreement under the observer's account, not a tamper-proof record"
-    }
+    ]
   }
 }

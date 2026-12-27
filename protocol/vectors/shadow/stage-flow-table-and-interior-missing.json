@@ -995,13 +995,13 @@
           "missing_contains": "out_of_order"
         }
       }
-    ]
-  },
-  "expected": {
-    "all_cases_match": true,
+    ],
     "input_notes": {
       "deadline_horizon_ms": 300000,
       "late_threshold_ms": 60000
     }
+  },
+  "expected": {
+    "all_cases_match": true
   }
 }

@@ -243,7 +243,13 @@
         },
         "schema_invalid": true
       }
-    ]
+    ],
+    "input_notes": {
+      "discard_audit_counts": {
+        "observations": 0,
+        "gaps": 0
+      }
+    }
   },
   "expected": {
     "step_expectations": [
@@ -372,12 +378,6 @@
         "name": "list_windows_limit_above_max",
         "error_code": "invalid_params"
       }
-    ],
-    "input_notes": {
-      "discard_audit_counts": {
-        "observations": 0,
-        "gaps": 0
-      }
-    }
+    ]
   }
 }
