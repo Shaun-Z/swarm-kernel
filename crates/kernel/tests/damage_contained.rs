@@ -14,15 +14,18 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::ids::SwarmId;
+    use swarm_kernel_core::ids::{OperatorId, SwarmId};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
-    use swarm_kernel_core::traits::{Clock, WallMs};
+    use swarm_kernel_core::traits::{Clock, PrincipalRef, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
+    use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_proto::wire::PolicyWire;
+    use swarm_kernel_server::auth::create_principal;
     use swarm_kernel_server::caller::ConnectionId;
-    use swarm_kernel_server::{AdoptCheck, OfflineRequest};
+    use swarm_kernel_server::{AdoptCheck, Caller, OfflineRequest};
     use swarm_kernel_store::{SqliteStore, points};
+    use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::Harness;
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -376,6 +379,65 @@ mod tests {
         }
     }
 
+    /// The whole row of a Swarm is lost while the kernel runs. Everybody who has the Swarm by
+    /// a stored grant learns that it is damaged, on whatever page the list is then.
+    #[test]
+    fn a_swarm_whose_whole_row_is_gone_is_named() {
+        for lost in [BAD, B, C] {
+            let sql = format!("DELETE FROM swarms WHERE swarm_id = '{lost}'");
+            for (who, filter) in [
+                ("operator", json!({})),
+                ("operator", json!({"team_id": "nobody"})),
+                ("driver", json!({})),
+            ] {
+                let mut h = three();
+                assert!(changes(&h, &sql));
+                let now = ask(&mut h, who, "swarm.list", &filter).unwrap();
+                // A driver gets the IDs only.
+                let expected = match who {
+                    "driver" => json!({"swarm_id": lost}),
+                    _ => broken(lost),
+                };
+                let entry = now["swarms"].as_array().unwrap().iter();
+                let named: Vec<_> = entry.filter(|s| s["swarm_id"] == json!(lost)).collect();
+                assert_eq!(named, [&expected], "{who}, {filter}: {now}");
+            }
+            // It goes between two pages, wherever the list is.
+            for pages in 1..=2 {
+                let mut h = three();
+                let mut params = json!({"limit": 1});
+                let (mut seen, mut incomplete) = (Vec::new(), false);
+                for page in 1.. {
+                    let now = list(&mut h, &params);
+                    seen.extend(ids(&now).into_iter().map(str::to_owned));
+                    incomplete |= now["incomplete"] == json!(true);
+                    let Some(next) = now.get("next_cursor") else {
+                        break;
+                    };
+                    params["cursor"] = next.clone();
+                    if page == pages {
+                        assert!(changes(&h, &sql));
+                    }
+                }
+                for swarm in [BAD, B, C] {
+                    assert!(
+                        incomplete || seen.iter().any(|s| s == swarm),
+                        "{lost} was lost after page {pages}, and nothing says so of {swarm}: {seen:?}"
+                    );
+                }
+            }
+            // A caller whose grant is gone too may no longer see it.
+            let mut h = three();
+            assert!(changes(&h, &sql));
+            let gone =
+                format!("DELETE FROM grants WHERE swarm_id = '{lost}' AND principal = '{OP}'");
+            assert!(changes(&h, &gone));
+            let now = list(&mut h, &json!({}));
+            assert!(!now.to_string().contains(lost), "{now}");
+            assert!(now.get("incomplete").is_none(), "{now}");
+        }
+    }
+
     /// An operator without the damaged Swarm learns nothing of it.
     #[test]
     fn a_stranger_learns_of_no_damage() {
@@ -638,6 +700,241 @@ mod tests {
             ),
         );
         assert_eq!(adoption(&mut h, BAD), Err("conflict".to_owned()));
+    }
+
+    /// A Swarm that `swarm.create` made for a new operator, as a kernel does it: with its
+    /// audit. The operator has a driver, or none.
+    fn created(driver: bool) -> (H, OperatorId, String) {
+        let mut h = one(json!({"authority": "native", "native_mode": "off", "mode_revision": 0}));
+        let random = SeededRandom::new(11);
+        let mut create = |under, kind| {
+            create_principal(h.service.store_mut(), &random, under, kind, WallMs(NOW))
+                .unwrap()
+                .principal
+        };
+        let PrincipalRef::Operator(maker) = create(None, PrincipalKind::Operator) else {
+            panic!("not an operator");
+        };
+        if driver {
+            create(Some(maker), PrincipalKind::Driver);
+        }
+        // The one that adopts.
+        run(
+            &h,
+            &format!(
+                "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked,
+                         has_passphrase)
+                     VALUES ('{NEW}', 'operator', NULL, 1, randomblob(32), 0, 0)"
+            ),
+        );
+        let caller = Caller::operator(maker, []);
+        h.principals.insert("maker".to_owned(), caller.clone());
+        let params = json!({"operation_id": "c1",
+            "registration": {"locator": "loc-c", "team_id": "team-c", "title": "A team",
+                "placement": "proj-1"},
+            "policy": policy(), "plan": []});
+        h.approve("maker", "swarm.create", &params).unwrap();
+        let r = h.call(&caller, "swarm.create", &params);
+        let made = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+        let swarm = made["swarm_id"].as_str().unwrap().to_owned();
+        (h, maker, swarm)
+    }
+
+    /// The check of an adoption by `NEW` after a start, and what the human reads.
+    fn adoption_text(h: H, swarm: &str) -> Result<String, String> {
+        let h = h.restart().map_err(|_| "not started".to_owned())?;
+        let check = h
+            .service
+            .adopt_check(NEW.parse().unwrap(), &swarm.parse().unwrap());
+        match check {
+            Ok(AdoptCheck::Proceed(view)) => Ok(swarm_kernel::adopt::summary(&view)),
+            Ok(AdoptCheck::Already(_)) => Err("already".to_owned()),
+            Err(e) => Err(e.code().as_str().to_owned()),
+        }
+    }
+
+    /// The operator is live, and one stored row that says that it has the Swarm is lost or
+    /// names another one. Nobody else gets the Swarm for that.
+    #[test]
+    fn a_lost_grant_gives_no_swarm_of_a_live_operator_away() {
+        const OTHER: &str = "7123456789ABCDEFGHJKMNPQRS";
+        let mut wrong = Vec::new();
+        for driver in [false, true] {
+            let (h, _, swarm) = created(driver);
+            let sql = "SELECT count(*) FROM grants WHERE swarm_id = ?1";
+            let grants: u8 = ledger(&h).query_row(sql, [&swarm], |r| r.get(0)).unwrap();
+            assert_eq!(grants, 1 + u8::from(driver));
+            assert_eq!(adoption_text(h, &swarm), Err("conflict".to_owned()));
+            let of = |maker: &OperatorId, swarm: &str| {
+                format!("principal = '{maker}' AND swarm_id = '{swarm}'")
+            };
+            type Damage = fn(&str, &str, &str) -> String;
+            let all: [(&str, Damage); 8] = [
+                ("the grant", |of, _, _| {
+                    format!("DELETE FROM grants WHERE {of}")
+                }),
+                ("every grant of the Swarm", |_, _, swarm| {
+                    format!("DELETE FROM grants WHERE swarm_id = '{swarm}'")
+                }),
+                ("the grant has another Swarm", |of, _, _| {
+                    format!("UPDATE grants SET swarm_id = 'swarm_{OTHER}' WHERE {of}")
+                }),
+                ("the grant has a Swarm that is there", |of, _, _| {
+                    format!("UPDATE grants SET swarm_id = '{BAD}' WHERE {of}")
+                }),
+                ("the grant has another operator", |of, _, _| {
+                    format!("UPDATE grants SET principal = 'op_{OTHER}' WHERE {of}")
+                }),
+                ("the grant and the operator", |of, maker, _| {
+                    format!(
+                        "DELETE FROM grants WHERE {of};
+                         DELETE FROM principals WHERE principal_id = '{maker}'"
+                    )
+                }),
+                ("the grant and the audit", |of, _, swarm| {
+                    format!(
+                        "DELETE FROM grants WHERE {of}; DROP TRIGGER audit_no_delete;
+                         DELETE FROM audit WHERE swarm = '{swarm}'"
+                    )
+                }),
+                ("the grant and who is in the audit", |of, _, swarm| {
+                    format!(
+                        "DELETE FROM grants WHERE {of}; DROP TRIGGER audit_no_update;
+                         UPDATE audit SET actor = 'x' WHERE swarm = '{swarm}'"
+                    )
+                }),
+            ];
+            for (lost, sql) in all {
+                let (h, maker, swarm) = created(driver);
+                let guards: Vec<String> = {
+                    let db = ledger(&h);
+                    let sql = "SELECT sql FROM sqlite_schema WHERE type = 'trigger'
+                               AND name IN ('audit_no_delete', 'audit_no_update')";
+                    let mut all = db.prepare(sql).unwrap();
+                    let rows = all.query_map([], |r| r.get(0)).unwrap();
+                    rows.map(Result::unwrap).collect()
+                };
+                assert_eq!(guards.len(), 2);
+                run(&h, &sql(&of(&maker, &swarm), &maker.to_string(), &swarm));
+                // The schema is whole again.
+                for guard in guards {
+                    let guard = guard.replacen("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS", 1);
+                    run(&h, &guard);
+                }
+                let got = adoption_text(h, &swarm);
+                if got != Err("corrupt_store".to_owned()) {
+                    wrong.push(format!("driver: {driver}, lost: {lost}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// After a real revocation the Swarm goes to another operator, and the human reads that
+    /// the earlier one is revoked. One who adopts a Swarm of its own again reads no such thing.
+    #[test]
+    fn the_terminal_calls_revoked_only_who_is() {
+        for driver in [false, true] {
+            let (mut h, maker, swarm) = created(driver);
+            h.service
+                .revoke_principal(&PrincipalRef::Operator(maker))
+                .unwrap();
+            let text = adoption_text(h, &swarm).unwrap();
+            let earlier = text
+                .lines()
+                .find(|l| l.contains("earlier operator"))
+                .unwrap();
+            assert!(earlier.contains(&maker.to_string()), "{earlier}");
+            assert!(earlier.contains("(revoked)"), "{earlier}");
+        }
+        // `NEW` made it and is live, and its grant is lost.
+        let (h, _, swarm) = created(false);
+        run(
+            &h,
+            &format!(
+                "DELETE FROM grants WHERE swarm_id = '{swarm}';
+                 INSERT INTO audit (at, swarm, kind, detail, actor)
+                     SELECT at, swarm, kind, detail, '{NEW}' FROM audit
+                     WHERE swarm = '{swarm}' AND kind = 'swarm.created'"
+            ),
+        );
+        match adoption_text(h, &swarm) {
+            Ok(text) => assert!(!text.contains("(revoked)"), "{text}"),
+            Err(e) => assert_eq!(e, "corrupt_store"),
+        }
+    }
+
+    /// The Swarm was adopted since: its first operator is revoked, and the second one is live.
+    /// Its grant is lost, and so is what the audit says of the adoption. The first operator
+    /// does not stand in for the second.
+    #[test]
+    fn an_earlier_operator_does_not_stand_in_for_the_last() {
+        let sql = "UPDATE audit SET {} WHERE kind = 'swarm.adopted'";
+        let mut wrong = Vec::new();
+        for damage in [
+            // Nothing but the grant is lost.
+            "at = at",
+            "kind = 'x'",
+            "kind = ''",
+            "kind = CAST(x'ff' AS TEXT)",
+            "actor = 'x'",
+            "detail = ''",
+            "swarm = 'x'",
+            "swarm = NULL",
+        ] {
+            let (mut h, maker, swarm) = created(false);
+            h.service
+                .revoke_principal(&PrincipalRef::Operator(maker))
+                .unwrap();
+            let PrincipalRef::Operator(second) = create_principal(
+                h.service.store_mut(),
+                &SeededRandom::new(12),
+                None,
+                PrincipalKind::Operator,
+                WallMs(NOW),
+            )
+            .unwrap()
+            .principal
+            else {
+                panic!("not an operator");
+            };
+            let id = swarm.parse().unwrap();
+            let AdoptCheck::Proceed(view) = h.service.adopt_check(second, &id).unwrap() else {
+                panic!("already adopted");
+            };
+            swarm_kernel_testkit::harness::adopt(&mut h.service, &view).unwrap();
+            run(
+                &h,
+                &format!("DELETE FROM grants WHERE swarm_id = '{swarm}'"),
+            );
+            let guard = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_update'";
+            let guard: String = ledger(&h).query_row(guard, [], |r| r.get(0)).unwrap();
+            run(&h, "DROP TRIGGER audit_no_update");
+            assert!(changes(&h, &sql.replace("{}", damage)), "{damage}");
+            run(&h, &guard);
+            let got = adoption_text(h, &swarm);
+            if got != Err("corrupt_store".to_owned()) {
+                wrong.push(format!("{damage}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Two rows that contradict each other: a revocation takes every grant away.
+    #[test]
+    fn a_revoked_operator_with_a_grant_is_damage() {
+        for driver in [false, true] {
+            let (h, maker, swarm) = created(driver);
+            run(
+                &h,
+                &format!(
+                    "UPDATE principals SET revoked = 1, token_hash = NULL
+                     WHERE principal_id = '{maker}'"
+                ),
+            );
+            let got = adoption_text(h, &swarm);
+            assert!(got.is_err(), "driver: {driver}, {got:?}");
+        }
     }
 
     /// The real command: damage of another Swarm lets it come to the terminal, which is not

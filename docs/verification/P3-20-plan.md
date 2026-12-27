@@ -45,7 +45,9 @@ operator has a Swarm in its scopes.
 - No authority, revision, `driver_epoch`, policy, lineage, session, delivery,
   intent or registration changes; no grant or operation row; no revoked
   principal is revived.
-- `previous_operator` is information only and never part of a check.
+- `previous_operator` is part of a check since DAMAGE-CONTAIN step 3. Nobody
+  adopts a Swarm unless its last operator by the audit is the adopter or can be
+  read as revoked, without any grant (SPEC §12.6).
 
 ## 3. The invariant
 

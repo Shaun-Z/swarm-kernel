@@ -2220,6 +2220,176 @@ mod tests {
         assert!(!served(w));
     }
 
+    /// Somebody puts the rows of the authority back from a copy that is older than the last
+    /// hand-back, as SPEC §15.11 lets them do when the row is lost. Whatever else is damaged
+    /// of the record: the native host has the Swarm, so the kernel never serves it as its own.
+    #[test]
+    fn an_older_authority_never_gives_a_handed_back_swarm_to_the_kernel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let one = json!({"swarm_id": SWARM});
+        let last = "(SELECT handback_id FROM paseo_handbacks ORDER BY rowid DESC LIMIT 1)";
+        let item = "UPDATE paseo_handback_items SET canonical = CAST('?' AS BLOB)";
+        let damages = [
+            ("nothing", String::new()),
+            (
+                "the header",
+                format!("{item} WHERE part = 'header' AND handback_id = {last}"),
+            ),
+            (
+                "the policy",
+                format!("{item} WHERE part = 'policy' AND handback_id = {last}"),
+            ),
+            (
+                "the header is gone",
+                format!(
+                    "DELETE FROM paseo_handback_items WHERE part = 'header' AND handback_id = {last}"
+                ),
+            ),
+            (
+                "the digest",
+                format!("UPDATE paseo_handbacks SET digest = 'x' WHERE handback_id = {last}"),
+            ),
+            (
+                "the switch",
+                format!(
+                    "UPDATE paseo_handbacks SET transition_id = 'x' WHERE handback_id = {last}"
+                ),
+            ),
+            (
+                "the whole record",
+                format!(
+                    "DELETE FROM paseo_handback_items WHERE handback_id = {last};
+                     DELETE FROM paseo_handbacks WHERE handback_id = {last}"
+                ),
+            ),
+        ];
+        let tables = ["swarm_authority", "paseo_swarms"];
+        let attach = json!({"swarm_id": SWARM, "worker_generation": 99,
+            "binding_kinds": ["paseo"], "operation_id": "op-older-attach"});
+        let mut cases = Vec::new();
+        for how in BACK {
+            for periods in [1, 2] {
+                for damage in &damages {
+                    for (older, raised) in [
+                        (&tables[..], false),
+                        (&tables[..], true),
+                        (&tables[..1], false),
+                        (&tables[1..], false),
+                    ] {
+                        cases.push((how, periods, damage, older, raised));
+                    }
+                }
+            }
+        }
+        let next = AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let try_one = |how: Back, periods: u8, sql: &str, older: &[&str], raised: bool| {
+            let mut w = World::new();
+            if periods == 2 {
+                w.hand_back(Back::Online);
+                w.take_over(&[], &[LEAD_BACK]).unwrap();
+            }
+            // The copy lives in this connection, and the kernel goes on.
+            let db = w.loose();
+            for table in tables {
+                let copy = format!("CREATE TEMP TABLE old_{table} AS SELECT * FROM main.{table}");
+                db.execute_batch(&copy).unwrap();
+            }
+            w.hand_back(how);
+            let epoch = "SELECT driver_epoch FROM swarm_authority";
+            let epoch: i64 = db.query_row(epoch, [], |r| r.get(0)).unwrap();
+            db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            db.execute_batch(sql).unwrap();
+            for table in older {
+                db.execute_batch(&format!(
+                    "DELETE FROM main.{table};
+                     INSERT INTO main.{table} SELECT * FROM temp.old_{table}"
+                ))
+                .unwrap();
+            }
+            if raised {
+                let sql = "UPDATE swarm_authority SET driver_epoch = ?1";
+                db.execute(sql, [epoch]).unwrap();
+            }
+            drop(db);
+            let World { h, n } = w;
+            // A ledger that does not start serves nobody.
+            let mut w = World {
+                h: h.restart().ok()?,
+                n,
+            };
+            let mode = w.call("operator", "paseo.swarm.mode.get", &one);
+            let authority = mode.map_or_else(|e| json!(e.0), |m| m["record"]["authority"].clone());
+            let attached = w.call("a", "driver.attach", &attach).is_ok();
+            (authority == json!("kernel") || attached)
+                .then(|| format!("authority {authority}, attached: {attached}"))
+        };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some((how, periods, (damage, sql), older, raised)) =
+                        cases.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        if let Some(said) = try_one(*how, *periods, sql, older, *raised) {
+                            wrong.lock().unwrap().push(format!(
+                                "{how:?}, period {periods}, damaged: {damage}, older: {older:?}, \
+                                 driver_epoch raised: {raised}: {said}"
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+        let mut wrong = wrong.into_inner().unwrap();
+        wrong.sort();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// The other side of the test above: a kernel that starts again after an honest hand-back
+    /// or an honest second switch says and does what it did before, also when the numbers of
+    /// the last hand-back are damaged or gone.
+    #[test]
+    fn an_honest_history_is_served_after_a_start() {
+        let one = json!({"swarm_id": SWARM});
+        let attach = json!({"swarm_id": SWARM, "worker_generation": 99,
+            "binding_kinds": ["paseo"], "operation_id": "op-honest-attach"});
+        for how in BACK {
+            for numbers in [
+                "",
+                "UPDATE paseo_handed_back SET node = 'x'",
+                "UPDATE paseo_handed_back SET handback_id = 'x'",
+                "DELETE FROM paseo_handed_back",
+            ] {
+                for back_again in [false, true] {
+                    let case = format!("{how:?}, {numbers:?}, back again: {back_again}");
+                    let mut w = World::new();
+                    w.hand_back(how);
+                    if back_again {
+                        w.take_over(&[], &[LEAD_BACK]).unwrap();
+                    }
+                    w.loose().execute_batch(numbers).unwrap();
+                    let mut w = w.restarted();
+                    assert!(
+                        w.h.service.is_served(&SWARM.parse().unwrap()),
+                        "{case}: {:?}",
+                        w.h.service.take_notes()
+                    );
+                    let mode = w.done("operator", "paseo.swarm.mode.get", &one);
+                    let expected = if back_again { "kernel" } else { "native" };
+                    assert_eq!(mode["record"]["authority"], json!(expected), "{case}");
+                    let attached = w.call("a", "driver.attach", &attach);
+                    assert_eq!(attached.is_ok(), back_again, "{case}: {attached:?}");
+                }
+            }
+        }
+    }
+
     /// One damaged value anywhere in the ledger, beside a record that is there or lost, met by a
     /// kernel that runs and by the next start. `mode.get` may refuse, but it never gives another
     /// record or another number than the last hand-back had, and never says both that the record
