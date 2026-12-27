@@ -1,6 +1,7 @@
 //! Every kind of audit event with who the event names (SPEC §8 "Audit"). A kind that can name
-//! either has all its details here. The harness refuses a kind or a detail that is not here, and `vector_runner.rs` compares the table with the sources
-//! of the kernel. It is written by hand and not taken from the code that it checks.
+//! either has all its details here. The harness refuses a kind or a detail that is not here,
+//! and `vector_runner.rs` compares the table with the sources of the kernel. It is written by
+//! hand and not taken from the code that it checks.
 
 /// Who an event of a kind names when a call of somebody wrote it. The timers and the start of
 /// the kernel name the kernel in every event.
@@ -29,13 +30,31 @@ pub const AUDIT_KINDS: &[(&str, Cause)] = &[
     ("delivery.authorization_lost", Kernel),
     ("delivery.deadline", Kernel),
     ("delivery.downgraded", Call),
-    // The first is a lease whose time ran out.
+    // The first is a lease whose time ran out. A lapse can strand the delivery as well.
     (
         "delivery.lapsed",
         Both(&[
             ("*", KERNEL),
             ("* attachment * attach_epoch * gone", KERNEL),
             ("* attachment * attach_epoch * revoked", CALL),
+            ("* stranded reason owner_changed", KERNEL),
+            (
+                "* attachment * attach_epoch * gone stranded reason owner_changed",
+                KERNEL,
+            ),
+            (
+                "* attachment * attach_epoch * revoked stranded reason owner_changed",
+                CALL,
+            ),
+            ("* stranded reason owner_changed session unreadable", KERNEL),
+            (
+                "* attachment * attach_epoch * gone stranded reason owner_changed session unreadable",
+                KERNEL,
+            ),
+            (
+                "* attachment * attach_epoch * revoked stranded reason owner_changed session unreadable",
+                CALL,
+            ),
         ]),
     ),
     ("delivery.leaked", Call),
