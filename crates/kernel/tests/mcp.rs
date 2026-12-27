@@ -431,21 +431,20 @@ mod tests {
         let got = alice.tool("send", short("d", json!({"reply_to": first})));
         assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
         assert_eq!(w.messages().len(), 5);
-        // The first call names the thread, and the repeat a message in it.
-        let topic = |body: &str| short(body, json!({"thread_id": "topic"}));
-        let there = alice.tool("send", topic("there")).id().to_owned();
-        for with_key in [false, true] {
-            let body = format!("e {with_key}");
-            relay.fence("message.send", ended(&file));
-            let lost = alice.tool("send", topic(&body));
-            private(&file, &good);
-            let mut more = json!({"reply_to": there});
-            if with_key {
-                more["retry_key"] = lost.v["retry_key"].clone();
-            }
-            let got = alice.tool("send", short(&body, more));
-            assert_eq!(got.status(), texts::STORED_EARLIER, "{got:?}");
-        }
+        // A `reply_to` that the first call did not have makes another message.
+        let there = short("there", json!({"thread_id": "topic"}));
+        let there = alice.tool("send", there).id().to_owned();
+        relay.fence("message.send", ended(&file));
+        let lost = alice.tool("send", short("x", json!({"thread_id": "topic"})));
+        private(&file, &good);
+        assert_eq!(w.messages().len(), 7);
+        let mut more = json!({"reply_to": there});
+        let got = alice.tool("send", short("x", more.clone()));
+        assert_eq!(got.status(), texts::STORED_UNTIL, "{got:?}");
+        assert_eq!(w.messages().len(), 8);
+        more["retry_key"] = lost.v["retry_key"].clone();
+        let got = alice.tool("send", short("x", more));
+        assert_eq!(got.status(), texts::KEY_USED, "{got:?}");
         assert_eq!(w.messages().len(), 8);
 
         // Other content under the key: the stored message is not the new one.
@@ -1008,6 +1007,29 @@ mod tests {
         }
         m.write(longest.as_bytes());
         assert_eq!(m.line()["id"], 7);
+        // One that no string can hold still names its request.
+        for (line, id) in [
+            (
+                r#"{"jsonrpc":"2.0","method":"ping","x":"\ud83d","id":"a"}"#,
+                json!("a"),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":[1],"method":"ping","x":"\ud83d"}"#,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","x":"\ud83d""#,
+                Value::Null,
+            ),
+        ] {
+            m.write(line.as_bytes());
+            let e = m.line();
+            assert_eq!(
+                (&e["error"]["code"], &e["id"]),
+                (&json!(-32_700), &id),
+                "{e}"
+            );
+        }
         for line in [
             &br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#[..],
             br#"{"jsonrpc":"2.0","id":5,"result":{}}"#,

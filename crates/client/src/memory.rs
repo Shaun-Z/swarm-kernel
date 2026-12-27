@@ -11,12 +11,18 @@ pub(crate) const SENDS: usize = 64;
 const SEND_LIFE: Duration = Duration::from_secs(600);
 const BODIES: usize = 8_192;
 
-/// Which send this is: recipient, thread, summary and body.
+/// Which send this is: recipient, thread, the message it answers, summary and body.
 pub(crate) type Content = [u8; 32];
 
-pub(crate) fn content(to: &str, thread: &str, summary: &str, body: &str) -> Content {
+pub(crate) fn content(
+    to: &str,
+    thread: &str,
+    reply_to: &str,
+    summary: &str,
+    body: &str,
+) -> Content {
     let mut hash = Sha256::new();
-    for part in [to, thread, summary, body] {
+    for part in [to, thread, reply_to, summary, body] {
         hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
         hash.update(part.as_bytes());
     }
@@ -102,14 +108,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_send_is_the_same_only_with_the_same_four_parts() {
-        let base = content("bob", "t", "s", "b");
-        assert_eq!(base, content("bob", "t", "s", "b"));
+    fn a_send_is_the_same_only_with_the_same_five_parts() {
+        let base = content("bob", "t", "", "s", "b");
+        assert_eq!(base, content("bob", "t", "", "s", "b"));
         for other in [
-            content("bo", "bt", "s", "b"),
-            content("bob", "t", "sb", ""),
-            content("bob", "u", "s", "b"),
-            content("bob", "t", "s", "B"),
+            content("bo", "bt", "", "s", "b"),
+            content("bob", "t", "", "sb", ""),
+            content("bob", "u", "", "s", "b"),
+            content("bob", "t", "1", "s", "b"),
+            content("bob", "t", "", "s", "B"),
         ] {
             assert_ne!(base, other);
         }
@@ -118,7 +125,7 @@ mod tests {
     #[test]
     fn sends_are_forgotten_by_age_and_number() {
         let start = Instant::now();
-        let id = |i: usize| content("bob", "t", &i.to_string(), "b");
+        let id = |i: usize| content("bob", "t", "", &i.to_string(), "b");
         let mut sends = Sends::default();
         for i in 0..SENDS {
             sends.note(id(i), Fate::Stored(i.to_string()), start);

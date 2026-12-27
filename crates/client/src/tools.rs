@@ -16,7 +16,7 @@ use swarm_kernel_proto::wire::{MessageIdWire, Tag};
 
 use crate::agent::{Agent, Done, Failed, Options, Why};
 use crate::connection::{Object, Refusal};
-use crate::memory::{Bodies, Fate, Sends, content};
+use crate::memory::{Bodies, Content, Fate, Sends, content};
 use crate::texts;
 use crate::time::utc;
 use crate::{escape, key};
@@ -151,20 +151,21 @@ impl Draft {
     }
 
     /// Whether an earlier send with these params is the same message. A model that repeats a
-    /// call often leaves out what it takes for unimportant, so only the four parts of
-    /// [`content`] count. A thread that is left out is that of the earlier send when the model
-    /// names its key or its `reply_to`.
+    /// call often leaves out what it takes for unimportant: then the earlier send says it. What
+    /// the model does name has to be the same, but for `tag` and `thread_title`, which make no
+    /// other message. A thread that is left out is that of the earlier send when the model names
+    /// its key or its `reply_to`.
     fn repeats(&self, params: &Value, with_key: bool) -> bool {
         let is = |name: &str, own: &str| params.get(name).and_then(Value::as_str) == Some(own);
-        let thread = match (&self.thread, self.reply_to) {
-            (Some(thread), _) => is("thread_id", &thread.0.to_string()),
-            (None, Some(id)) => params
-                .get("reply_to")
-                .and_then(|earlier| MessageIdWire::deserialize(earlier).ok())
-                .is_some_and(|earlier| short(&earlier) == short(&id.wire(earlier.swarm_id))),
-            (None, None) => with_key || is("thread_id", DEFAULT_THREAD),
+        let answers = self
+            .reply_to
+            .is_none_or(|id| answered(params) == Some(format!("{}:{}", id.0.0, id.1.get())));
+        let thread = match &self.thread {
+            Some(thread) => is("thread_id", &thread.0.to_string()),
+            None => with_key || self.reply_to.is_some() || is("thread_id", DEFAULT_THREAD),
         };
-        thread
+        answers
+            && thread
             && is("to", &self.to.0.to_string())
             && is("summary", self.summary.as_str())
             && is("body", self.body.as_str())
@@ -225,6 +226,19 @@ impl ShortId {
             origin_seq: self.1,
         }
     }
+}
+
+/// The message that a send with these params answers.
+fn answered(params: &Value) -> Option<String> {
+    let id = MessageIdWire::deserialize(params.get("reply_to")?).ok()?;
+    Some(short(&id))
+}
+
+fn content_of(params: &Value) -> Content {
+    let part = |name| params.get(name).and_then(Value::as_str).unwrap_or_default();
+    let reply_to = answered(params).unwrap_or_default();
+    let [to, thread] = ["to", "thread_id"].map(part);
+    content(to, thread, &reply_to, part("summary"), part("body"))
 }
 
 fn short(id: &MessageIdWire) -> String {
@@ -462,36 +476,31 @@ impl Tools {
                 && named(params)
                 && draft.repeats(params, retry_key.is_some())
         });
-        let mut before = retry_key.is_some() || earlier.is_some();
-        let mut params = match earlier.and_then(Value::as_object).cloned() {
+        let before = retry_key.is_some() || earlier.is_some();
+        let mut params = match earlier.cloned() {
             Some(params) => params,
-            None => self.params(&draft, deadline).map_err(unclear)?,
+            None => Value::Object(self.params(&draft, deadline).map_err(unclear)?),
         };
-        let part = |name| params.get(name).and_then(Value::as_str).unwrap_or_default();
-        let same = content(part("to"), part("thread_id"), part("summary"), part("body"));
-        match self.sends.last(&same, Instant::now()) {
-            Some(Fate::Stored(id)) if !before && !draft.again => {
-                return Ok(Answer::ok(&Sent {
-                    status: texts::SAME_AGAIN,
-                    message_id: id,
-                    stored_at: None,
-                    waits_until: None,
-                }));
-            }
-            // Only now the thread of `reply_to` is known.
-            Some(Fate::Unknown(old)) if named(old) => {
-                params = old.as_object().cloned().unwrap_or(params);
-                before = true;
-            }
-            _ => {}
+        let same = content_of(&params);
+        if !before
+            && !draft.again
+            && let Some(Fate::Stored(id)) = self.sends.last(&same, Instant::now())
+        {
+            return Ok(Answer::ok(&Sent {
+                status: texts::SAME_AGAIN,
+                message_id: id,
+                stored_at: None,
+                waits_until: None,
+            }));
         }
         let known = params.get("idempotency_key").and_then(Value::as_str);
         let known = known.map(str::to_owned).or(retry_key);
         let Some(key) = known.or_else(key::new) else {
             return Err(Answer::error(texts::NO_RANDOM));
         };
-        params.insert("idempotency_key".into(), json!(key));
-        let params = Value::Object(params);
+        if let Some(params) = params.as_object_mut() {
+            params.insert("idempotency_key".into(), json!(key));
+        }
         match self.agent.call(Method::MessageSend, &params, deadline) {
             Ok(done) => self.stored(same, before, &done, deadline),
             Err(failed) => self.not_stored(same, before, &key, params, &failed),
@@ -525,7 +534,7 @@ impl Tools {
 
     fn stored(
         &mut self,
-        same: crate::memory::Content,
+        same: Content,
         before: bool,
         done: &Done,
         deadline: Instant,
@@ -561,7 +570,7 @@ impl Tools {
     /// arrived, a refusal speaks about the repeat and not about the message.
     fn not_stored(
         &mut self,
-        same: crate::memory::Content,
+        same: Content,
         before: bool,
         key: &str,
         params: Value,

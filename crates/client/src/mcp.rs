@@ -5,6 +5,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::tools::{self, Tools};
@@ -118,7 +119,10 @@ impl Server {
     /// The answer to one line, or `None` for a notification.
     fn answer(&mut self, line: &[u8]) -> Option<Value> {
         let Ok(message) = serde_json::from_slice::<Value>(line) else {
-            return Some(error(Value::Null, PARSE, "This is not JSON."));
+            return Some(match id_of(line) {
+                None => error(Value::Null, PARSE, "This is not JSON."),
+                Some(id) => error(id, PARSE, UNREADABLE),
+            });
         };
         let Value::Object(mut message) = message else {
             // Also a batch, which only one old revision had.
@@ -210,6 +214,21 @@ impl Server {
         Ok(result)
     }
 }
+
+/// The `id` of a request that has something in it which no string or value here can hold. Without
+/// its `id` a client could not tell which of its requests has ended.
+fn id_of(line: &[u8]) -> Option<Value> {
+    /// All other fields are passed over without a look at what they stand for.
+    #[derive(Deserialize)]
+    struct Request {
+        id: Value,
+    }
+    let id = serde_json::from_slice::<Request>(line).ok()?.id;
+    (id.is_string() || id.is_number()).then_some(id)
+}
+
+const UNREADABLE: &str = "This request has text or a value that cannot be read, for example half \
+of a character that is written as two \\u escapes, or too many levels. Nothing was done.";
 
 const INSTRUCTIONS: &str = "Messages between the members of your swarm. Call `inbox` at the \
 start, between steps and before you finish.";
