@@ -52,7 +52,6 @@ mod tests {
                         authorized: bit(3),
                     };
                     let stored = match state {
-                        // Never on a stored delivery: admission enqueues at once.
                         // Only a lease leaves an unknown outcome.
                         S::Queued => (c.exposed || !c.unknown) && !c.stranded,
                         S::Dispatching => c.exposed && !c.stranded,

@@ -7,7 +7,7 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::json;
-    use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore as _, WallMs};
+    use swarm_kernel_core::traits::{Actor, PrincipalRef, PrincipalStore as _, WallMs};
     use swarm_kernel_store::{Holder, SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -312,6 +312,29 @@ mod tests {
             &wrong[..wrong.len().min(9)]
         );
         assert!(deleted > 300 && stayed > 300, "{deleted} {stayed}");
+    }
+
+    /// The terminal rotates or revokes; that a passphrase of nobody goes with it is the kernel's
+    /// own doing (SPEC §8 "Audit").
+    #[test]
+    fn the_deletion_is_the_kernels_and_the_rest_is_the_callers() {
+        for (how, kind) in [
+            (How::Rotate, "principal.rotated"),
+            (How::Revoke, "principal.revoked"),
+        ] {
+            let mut h = harness();
+            let since = lay(&h, &[], &["x"]);
+            h.service.store_mut().act_as(Actor::LocalCli);
+            assert_eq!(change(&mut h, how, A), Ok(true));
+            let sql = format!(
+                "SELECT DISTINCT kind || ' ' || actor FROM audit WHERE rowid > {since} ORDER BY 1"
+            );
+            let want = [
+                "operator.passphrase.nobodys_deleted kernel".to_owned(),
+                format!("{kind} local:cli"),
+            ];
+            assert_eq!(texts(&raw(&h), &sql), want, "{how:?}");
+        }
     }
 
     /// Two others: one that could own the row is enough, whatever the other one is.
