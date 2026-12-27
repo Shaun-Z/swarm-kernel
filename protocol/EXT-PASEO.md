@@ -610,6 +610,27 @@ An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
 - A `rebind` gives the member a new session like a reset: `probing`, with no probe open.
 - When the Swarm becomes `native` (§14.9, §12.5), the record is deleted and the deliveries are settled there. The audit event `member.available` then has the cause `switched` or `downgraded`.
 
+**§15.4 Bindings, drivers and session ownership**
+
+- An operator names a driver for imported sessions by its `driver_id` in the commit of a switch (§15.12). A third-party driver that declares `paseo` receives imported sessions only when that commit names it.
+- `driver_epoch` also rises with the events that revoke every attachment. Only the compare-and-set of the extension (§15.12) uses `driver_epoch`. `paseo.swarm.mode.get` shows the Swarm's highest `worker_generation`.
+- `principal rotate --leaked` suspends the current sessions of the driver in a `native` Swarm as well (§12.2 above).
+- The session that a `rebind` makes is suspended too, whichever driver completes it: it is the same agent. One that a `create` or `reset`, `session.open` or the commit of a switch makes is not.
+- **`session.open`** on a registered Swarm needs the `ext.paseo` echo (`forbidden`, before the gate, so no grant is spent; §15.12). While a switch away from `kernel` is open, the call gets `conflict` / `transition_in_progress`: it would take a member from its driver in the middle of the drain. A `rebind` counts as open lifecycle work like a `create` or a `reset`.
+- **A bind that completes a `rebind`** is compared with the intent's `expected_session` like one that completes a `reset`. A pull-only session is never the target of a `rebind`: the extension issues no `rebind` for a member whose current session is pull-only (`paseo.placement.change` gets `conflict` / `kind_change_gated` and changes nothing, §15.12), and a pending `rebind` whose `expected_session` was replaced ends by the same rule.
+- The end reason `authority_changed` is the end of a session by a switch or a hand-back (§14.9 "The earlier period ends").
+
+**§15.5 Creating a Swarm**
+
+- `paseo.swarm.register` (§15.12) has the same natural key and is the only way to make a `native` Swarm. `swarm.list` shows such a Swarm with `origin: "registered"`.
+
+**§15.6 The policy: pools, contacts and grants**
+
+- The approval text of a switch to `kernel` shows the pool of a member in the same way. Such an approval also admits a lineage member without a pool, when the switch imports it (§14.9).
+- The extension capabilities of the plugin are `paseo:read`, whose scope strings are the tool names the plugin defines, and `paseo:swarm.propose`. The Orchestrator gets neither by itself: they are granted explicitly.
+- The delegation rule applies at the import too. Parentless members exist only in imports, which refuse them (`parentless_member`).
+- `parent_member_id` is allowed in the policy of a `native` Swarm.
+
 **§15.11 Limits and damaged records**
 
 - **Limits.** `bindings` and `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 5 (a closed set); settlement items at most 256 per call and 16,384 per transition; hand-back `intents` at most 2,815, `lineage` at most 1,791 and `deliveries` at most 4,096; one open transition per Swarm; `drain_timeout_ms` 1,000–3,600,000; `last_native_seq` at most 2^40, far above any real ledger (a host beyond it cannot switch).
