@@ -12,6 +12,7 @@ name = "swarm-kernel"
 path = "src/main.rs"
 
 [dependencies]
+swarm-kernel-client.workspace = true
 swarm-kernel-core.workspace = true
 swarm-kernel-proto.workspace = true
 swarm-kernel-server.workspace = true

@@ -14,6 +14,7 @@ Rules for the Rust swarm communication kernel in this repository. This file is a
 |-------|------|---------------|
 | `swarm-kernel-core` | Domain logic: identifiers, state machine, authorization, FIFO, traits for every external effect. No I/O, no async, no OS APIs | — |
 | `swarm-kernel-proto` | Wire types, framing, envelope decoding, handshake. No I/O | core |
+| `swarm-kernel-client` | A client of the kernel for agents: discovery, handshake, session calls, the MCP server on stdio. Opens no ledger; synchronous | core, proto |
 | `swarm-kernel-server` | Request service: executes protocol methods over the core traits. No I/O | core, proto |
 | `swarm-kernel-store` | SQLite implementation of the store traits. Synchronous; never chooses its own path. Test seeders only behind the `test-fixtures` feature, which production builds never enable | core |
 | `swarm-kernel-testkit` | Fakes, simulator, conformance-vector runner. Dev-dependency only, never used by a production crate | any of the above |

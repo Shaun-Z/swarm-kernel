@@ -15,6 +15,7 @@ use swarm_kernel_testkit::growth;
 use swarm_kernel_testkit::schema::handshake_faults;
 
 pub mod driver;
+pub mod mcp;
 pub mod terminal;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");

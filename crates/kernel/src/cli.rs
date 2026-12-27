@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
 use swarm_kernel_proto::handshake::PrincipalKind;
 
 /// Whether a command opens the ledger itself, without a running kernel.
@@ -16,10 +17,11 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 21] = [
+pub const COMMANDS: [(&str, Ledger); 22] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
+    ("mcp", Ledger::No),
     ("principal create", Ledger::Opens),
     ("principal rotate", Ledger::Opens),
     ("principal revoke", Ledger::Opens),
@@ -43,6 +45,11 @@ pub const COMMANDS: [(&str, Ledger); 21] = [
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Serve,
+    /// The MCP server of one agent (SPEC §12.7).
+    Mcp {
+        credential_file: PathBuf,
+        result_bytes: usize,
+    },
     Create {
         kind: PrincipalKind,
         /// The parent operator of a driver or observer.
@@ -263,6 +270,28 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             allow(&[])?;
             Command::Version
         }
+        ("mcp", None) => {
+            allow(&["--credential-file", "--result-bytes"])?;
+            let file = get("--credential-file").ok_or("--credential-file is required")?;
+            let credential_file = PathBuf::from(file);
+            if !credential_file.is_absolute() {
+                return Err("--credential-file needs an absolute path".into());
+            }
+            let allowed = MIN_RESULT_BYTES..=MAX_RESULT_BYTES;
+            let result_bytes = match get("--result-bytes").map(|n| n.parse()) {
+                None => RESULT_BYTES,
+                Some(Ok(n)) if allowed.contains(&n) => n,
+                Some(_) => {
+                    return Err(format!(
+                        "--result-bytes is {MIN_RESULT_BYTES} to {MAX_RESULT_BYTES}"
+                    ));
+                }
+            };
+            Command::Mcp {
+                credential_file,
+                result_bytes,
+            }
+        }
         ("principal", Some("create")) => {
             allow(&["--kind", "--operator", "--token-file"])?;
             let kind = get("--kind").ok_or("--kind is required")?;
@@ -448,6 +477,36 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Invocation, String> {
         parse(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn an_mcp_server_needs_an_absolute_path_and_a_size_in_range() {
+        let start = |more: &[&str]| p(&[&["mcp"], more].concat()).map(|i| i.command);
+        let file = ["--credential-file", "/run/c"];
+        let mcp = |result_bytes| Command::Mcp {
+            credential_file: "/run/c".into(),
+            result_bytes,
+        };
+        assert_eq!(start(&file), Ok(mcp(16_384)));
+        for (size, ok) in [
+            ("8191", false),
+            ("8192", true),
+            ("1048576", true),
+            ("1048577", false),
+        ] {
+            let got = start(&[&file[..], &["--result-bytes", size]].concat());
+            assert_eq!(
+                got,
+                if ok {
+                    Ok(mcp(size.parse().unwrap()))
+                } else {
+                    Err("--result-bytes is 8192 to 1048576".into())
+                }
+            );
+        }
+        assert!(start(&[]).is_err());
+        assert!(start(&["--credential-file", "run/c"]).is_err());
+        assert!(start(&[&file[..], &["--token", "x"]].concat()).is_err());
     }
 
     #[test]

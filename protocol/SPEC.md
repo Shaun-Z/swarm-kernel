@@ -36,6 +36,7 @@ A section keeps its number for ever, so the numbers do not say in which order to
 **A client of an agent session**
 
 - §15.3 Session credentials
+- §12.7 The MCP server of an agent
 - §15.7 Ceilings
 - §15.9 Consumed, inbox and acknowledgement
 
@@ -726,6 +727,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked", "credential_epoch"}]}` in creation order; never tokens or hashes |
 | `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}`; see below |
 | `swarm-kernel version` | Prints `{"version", "protocol_versions"}`, with `protocol_versions: ["0.4"]` |
+| `swarm-kernel mcp --credential-file <absolute path> [--result-bytes <n>]` | The MCP server of one agent on stdin and stdout, until its input ends (§12.7). Opens no ledger |
 | `swarm-kernel operator passphrase set --id <op_id>` | (§12.4) Only when the operator has no passphrase. Reads the new passphrase twice, shows a new recovery code once on the terminal, writes both hashes and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id> [--new-recovery-code]` | Reads the current passphrase (subject to backoff), then the new one twice. Keeps the recovery code unless `--new-recovery-code`. Deletes the operator's unconsumed grants, which were approved with the old passphrase. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
@@ -945,6 +947,35 @@ It changes no authority, revision, `driver_epoch`, policy, lineage, session, del
 | Damaged store | `corrupt_store`, at any step |
 
 If a damaged store has a Swarm in the scopes of two live operators, the invariant of §12.2 is already broken and nobody can adopt it: `operator_live`, also for either of the two.
+
+### 12.7 The MCP server of an agent
+
+`swarm-kernel mcp` lets an agent in any harness that speaks the Model Context Protocol (MCP) take part in a Swarm. The harness starts one process for each agent session. The process is an ordinary client of the kernel with the role `session` (§15.3): it has no right that its credential does not have, and it needs only the kernel home, the socket and the credential file.
+
+**The credential file** holds the token of §15.3, with at most one newline after it.
+
+- Its path is an argument and no secret. The token itself stands in no argument and in no environment variable.
+- The process refuses a file that is a link, is no regular file, belongs to another user, gives rights to group or others, has a second name (hard link), or is larger than 1,024 bytes. It opens the file without waiting and checks the open file. The directory of the file must be a real directory, owned by the user, without rights for group or others.
+- The file stays as long as the session, because a harness may start the server again. Whoever issued the credential removes the file when the session ends.
+- **Each session has a path of its own.** The process belongs to the Swarm, the member and the session of its first successful `auth`, and refuses a token of any other. A path for each member instead would give the credential of a new session to a process of the old one that starts again.
+- The process reads the file for every new connection. An issuer renews a credential by writing a new file and renaming it over the old one while the old credential still works.
+- The argument belongs only into a configuration that is made for this one launch. In a configuration of a user, a project or a server, every session that loads it would act as the member.
+- A recommended place is a directory `credentials` beside the socket (§12.1), with random file names.
+
+A process of the same OS user can read the file (R1), and so can an agent with an unrestricted shell. Only a sandbox or another OS user prevents that.
+
+**Tools.** `send`, `inbox`, `read`, `ack` and `info` stand for `message.send`, `message.inbox`, `message.get`, `message.ack` and `session.info`. A result is one JSON text.
+
+- `status` is a fixed sentence about the kernel. What a member wrote stands only in `from_member`, and no error has any of it. Control, format and other invisible characters are written as `\uXXXX`.
+- A message ID is written `<origin_node>:<origin_seq>`. The Swarm is always that of the credential.
+- **Size.** No result is longer than `--result-bytes` (8,192 to 1,048,576; default 16,384). Every message of a page that the kernel returned is in the result of `inbox`. One whose body does not fit has `body: null`, and `read` returns the body in parts.
+- **`ack`** passes on only messages whose body the process has given out completely, unless `unread_ok` is `true`. `inbox` and `read` never acknowledge.
+- **`send`** makes a new idempotency key for each message and repeats a call without an answer under the same key. When it is still unknown whether the message was stored, the result says so and has the key as `retry_key`. The process accepts only a key that this program made. It does not send the same recipient, thread, summary and body again within 10 minutes unless `again` is `true`.
+- A call takes at most about 10 seconds, with every repeat. A connection that is not used for 30 seconds is closed, because all sessions share a limited number (§15.3).
+
+**MCP.** One JSON-RPC 2.0 message per line of at most 1,048,576 bytes; a longer line and a batch are refused. The server serves the revisions 2024-11-05 to 2025-11-25, which begin with `initialize`, and 2026-07-28, in which every request names its version. It sends no request and no notification, and writes no log.
+
+The command is Unix-only so far: elsewhere no credential file passes the checks, and each tool says so.
 
 ## 13. Shadow comparison
 
@@ -1430,7 +1461,7 @@ Effect, in one transaction: create `credential_id` (`cred_` + base32 of 128 rand
   - A driver call takes no `operation_id` and is never answered from a stored result: a retry issues another credential.
   - An operator call is an operation (§7.1) whose stored result is `{credential_id, expires_at_ms, ceiling?, credential_withheld: true}`. A repeat of a committed `operation_id` with the same params returns that stored result, needs no grant, and never returns the token; different params get `conflict` / `operation_conflict`. A call refused before its commit (for example `ceiling_exceeds`) stores nothing, and its grant stays consumed.
   - A caller that lost a reply revokes by session (below) and issues again, with a new `operation_id` and, for an operator, a new approval. The kernel never logs or returns a token or its hash again, in any result, audit view or CLI output.
-- **Handing the token to the agent** is the issuer's job and outside the protocol. A driver passes it only to the session's own agent-plane process, for example through that process's environment or an inherited file descriptor. The threat model records the limit: a process of the same OS user can read it (R1). The token is a bearer token: any connection that presents it with `role: session` authenticates as the credential. The socket accepts only the kernel home's user (§12.1).
+- **Handing the token to the agent** is the issuer's job and outside the protocol. A driver passes it only to the session's own agent-plane process, for example through that process's environment or an inherited file descriptor. `swarm-kernel mcp` reads it from a file (§12.7). The threat model records the limit: a process of the same OS user can read it (R1). The token is a bearer token: any connection that presents it with `role: session` authenticates as the credential. The socket accepts only the kernel home's user (§12.1).
 
 **Revocation.** A credential stops working at the first of these:
 

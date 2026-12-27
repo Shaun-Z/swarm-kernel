@@ -15,6 +15,8 @@ use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{Holder, NobodysLeft, OpenError, Shown, SqliteStore};
 
+use swarm_kernel_client::{mcp, tools::Tools};
+
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
 #[cfg(unix)]
@@ -77,6 +79,17 @@ fn run(inv: Invocation) -> Result<(), String> {
             "protocol_versions": protocol_versions(),
         })),
         Command::Status => status(&home::resolve(inv.home.as_deref())?),
+        Command::Mcp {
+            credential_file,
+            result_bytes,
+        } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            let options = swarm_kernel_client::agent::Options::new(home, credential_file);
+            let tools = Tools::new(options, result_bytes);
+            let input = std::io::BufReader::new(std::io::stdin());
+            mcp::serve(input, &mut std::io::stdout().lock(), tools)
+                .map_err(|_| "cannot answer on stdout".to_owned())
+        }
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),
         Command::List => {
             let home = home::resolve(inv.home.as_deref())?;

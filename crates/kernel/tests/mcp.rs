@@ -1,0 +1,753 @@
+//! `swarm-kernel mcp` (SPEC §12.7): the real program behind a harness that this file plays, with
+//! a real kernel and without Paseo.
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io::{BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use swarm_kernel_client::agent::Options;
+    use swarm_kernel_client::escape::is_invisible;
+    use swarm_kernel_client::tools::Tools;
+    use swarm_kernel_client::{mcp, texts};
+    use swarm_kernel_testkit::growth;
+
+    use super::common::mcp::{Got, Mcp, Pair, Relay, mode, private};
+    use super::common::{Client, HANG_LIMIT, code};
+
+    fn state(w: &mut Pair, id: &str) -> String {
+        w.message(id)["delivery"]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// alice sends, bob reads and acknowledges, and the ledger says so.
+    fn exchange(w: &mut Pair, alice: &mut Mcp, bob: &mut Mcp) {
+        let sent = alice.tool(
+            "send",
+            json!({"to": "bob", "summary": "a question", "body": "How far\nare you?",
+                "thread_id": "work", "thread_title": "The work", "tag": "question"}),
+        );
+        assert_eq!(sent.status(), texts::STORED_UNTIL, "{sent:?}");
+        assert!(sent.v["waits_until"].as_str().unwrap().ends_with('Z'));
+        let id = sent.id().to_owned();
+
+        let inbox = bob.tool("inbox", json!({}));
+        assert_eq!(inbox.status(), texts::INBOX);
+        assert_eq!(
+            (&inbox.v["messages"], &inbox.v["you"]),
+            (&json!(1), &json!("bob"))
+        );
+        assert_eq!(inbox.v["more"], false);
+        assert_eq!(inbox.v["note"], texts::NOTE);
+        let item = &inbox.items()[0];
+        assert_eq!(item["message_id"], *id);
+        assert_eq!(
+            (&item["from"], &item["seen_before"]),
+            (&json!("alice"), &json!(false))
+        );
+        assert_eq!(
+            item["from_member"],
+            json!({"thread_id": "work", "thread_title": "The work", "tag": "question",
+                "summary": "a question", "body": "How far\nare you?"})
+        );
+        assert_eq!(
+            state(w, &id),
+            "queued",
+            "to read a message is not to acknowledge it"
+        );
+        assert_eq!(bob.tool("inbox", json!({})).items()[0]["seen_before"], true);
+
+        let answer = bob.tool(
+            "send",
+            json!({"to": "alice", "summary": "an answer", "body": "Done.", "reply_to": id}),
+        );
+        assert!(!answer.is_error, "{answer:?}");
+        let ack = bob.tool("ack", json!({"message_ids": [id]}));
+        assert_eq!(ack.v["results"][0]["result"], "acknowledged", "{ack:?}");
+        assert_eq!(state(w, &id), "consumed");
+        let empty = bob.tool("inbox", json!({}));
+        assert_eq!(empty.status(), texts::INBOX_EMPTY);
+        assert_eq!(empty.v["messages"], 0);
+        let ack = bob.tool("ack", json!({"message_ids": [id]}));
+        assert_eq!(
+            ack.v["results"][0]["result"], "acknowledged_before",
+            "{ack:?}"
+        );
+
+        let own = alice.tool("read", json!({"message_id": id}));
+        assert_eq!(own.v["outcome"], texts::OUT_READ);
+        let inbox = alice.tool("inbox", json!({"thread_id": "work"}));
+        assert_eq!(
+            inbox.items()[0]["reply_to"],
+            *id,
+            "the thread is that of the question"
+        );
+        let info = alice.tool("info", json!({}));
+        assert_eq!(
+            (&info.v["you"], &info.v["swarm_id"]),
+            (&json!("alice"), &json!(w.swarm))
+        );
+    }
+
+    #[test]
+    fn two_agents_work_together_and_nobody_sees_a_token() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        let mut bob = w.agent("bob");
+        bob.new_era = true;
+        // The program needs no ledger.
+        mode(&w.home.path.join("ledger.sqlite3"), 0);
+        exchange(&mut w, &mut alice, &mut bob);
+        let mut seen = String::new();
+        for pid in [alice.pid(), bob.pid()] {
+            if let Ok(argv) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+                seen.push_str(&String::from_utf8_lossy(&argv));
+                let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+                seen.push_str(&String::from_utf8_lossy(&env));
+            }
+        }
+        seen.push_str(&alice.end());
+        seen.push_str(&bob.end());
+        let log = std::fs::read_to_string(w.home.path.join("logs/kernel.log")).unwrap();
+        assert!(seen.contains(texts::NOTE) && !log.is_empty());
+        for secret in &w.secrets {
+            assert!(!seen.contains(secret) && !log.contains(secret));
+        }
+    }
+
+    #[test]
+    fn a_later_kernel_changes_nothing_for_the_agents() {
+        for unknown in [None, Some("delivery_state")] {
+            let mut w = Pair::new();
+            let (home, listener) = w.detour("k.sock");
+            let kernel = w.home.socket();
+            std::thread::spawn(move || growth::serve(&listener, &kernel, unknown));
+            let files = ["alice", "bob"].map(|m| w.file(m));
+            let mut agents = files.map(|f| Mcp::start(&home, &f, &[]));
+            let [alice, bob] = &mut agents;
+            if unknown.is_none() {
+                exchange(&mut w, alice, bob);
+                continue;
+            }
+            // A state that nobody knows may mean that the message arrived.
+            let id = alice.send("bob", "text").id().to_owned();
+            let own = alice.tool("read", json!({"message_id": id}));
+            assert_eq!(own.v["outcome"], texts::OUT_MAYBE, "{own:?}");
+            assert_eq!(bob.tool("inbox", json!({})).items()[0]["seen_before"], true);
+        }
+    }
+
+    // ---------------------------------------------------------- the credential
+
+    #[test]
+    fn only_a_private_file_with_the_token_of_a_session_is_a_credential() {
+        let mut w = Pair::new();
+        let good = std::fs::read(w.file("alice")).unwrap();
+        let refused = |w: &Pair, what: &str, file: &Path, status: &str| {
+            let mut agent = Mcp::start(&w.home.path, file, &[]);
+            let start = Instant::now();
+            let info = agent.tool("info", json!({}));
+            assert_eq!((info.status(), info.is_error), (status, true), "{what}");
+            assert!(
+                start.elapsed() < Duration::from_secs(9),
+                "{what}: nothing to wait for"
+            );
+            let sent = agent.send("bob", what);
+            assert_eq!((sent.status(), sent.is_error), (status, true), "{what}");
+        };
+        let place = |w: &Pair, bytes: &[u8]| {
+            let file = w.dir().join("credential");
+            private(&file, bytes);
+            file
+        };
+        let missing = w.dir().join("credential");
+        refused(&w, "missing", &missing, texts::NO_CREDENTIAL);
+        for (what, bytes) in [
+            ("empty", Vec::new()),
+            ("no token", b"abc\n".to_vec()),
+            ("two lines", [&good[..], b"\n"].concat()),
+            ("too large", [&good[..], &[b' '; 1_024]].concat()),
+        ] {
+            refused(&w, what, &place(&w, &bytes), texts::NO_CREDENTIAL);
+        }
+        let file = place(&w, &good);
+        mode(&file, 0o640);
+        refused(&w, "a file for the group", &file, texts::NO_CREDENTIAL);
+        let file = place(&w, &good);
+        mode(file.parent().unwrap(), 0o755);
+        refused(&w, "an open directory", &file, texts::NO_CREDENTIAL);
+        let file = place(&w, &good);
+        std::fs::hard_link(&file, file.with_extension("two")).unwrap();
+        refused(&w, "a file with two names", &file, texts::NO_CREDENTIAL);
+        let link = w.dir().join("credential");
+        std::os::unix::fs::symlink(place(&w, &good), &link).unwrap();
+        refused(&w, "a link", &link, texts::NO_CREDENTIAL);
+        let fifo = w.dir().join("credential");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status();
+        assert!(made.unwrap().success());
+        refused(&w, "a pipe", &fifo, texts::NO_CREDENTIAL);
+        refused(&w, "a directory", &w.dir(), texts::NO_CREDENTIAL);
+
+        let unknown = swarm_kernel_proto::b64::encode(&[7; 32]);
+        refused(&w, "unknown", &place(&w, unknown.as_bytes()), texts::ENDED);
+        let driver = w.driver.token.clone();
+        refused(
+            &w,
+            "a driver's",
+            &place(&w, driver.as_bytes()),
+            texts::ENDED,
+        );
+        assert_eq!(w.messages().len(), 0);
+        // The same bytes in a good place are taken.
+        let mut agent = Mcp::start(&w.home.path, &place(&w, &good), &[]);
+        assert!(!agent.tool("info", json!({})).is_error);
+    }
+
+    #[test]
+    fn a_renewed_credential_is_taken_and_another_identity_is_not() {
+        let mut w = Pair::new();
+        let (first, id) = w.token("alice");
+        let file = w.dir().join("credential");
+        private(&file, first.as_bytes());
+        let mut alice = Mcp::start(&w.home.path, &file, &[]);
+        assert!(!alice.send("bob", "one").is_error);
+        // While the old one is in the file, the access has ended; it is not remembered.
+        w.revoke(&id);
+        assert_eq!(alice.send("bob", "two").status(), texts::ENDED);
+        private(&file, w.token("alice").0.as_bytes());
+        assert!(!alice.send("bob", "two").is_error);
+        // Renewed before the old one ends: the call does not notice.
+        let (next, _) = w.token("alice");
+        private(&file, next.as_bytes());
+        assert!(!alice.send("bob", "three").is_error);
+        // Another member's.
+        let bobs = w.token("bob").0;
+        private(&file, bobs.as_bytes());
+        assert!(
+            !alice
+                .send("bob", "the open connection is still alice's")
+                .is_error
+        );
+        w.killed();
+        for _ in 0..2 {
+            assert_eq!(alice.send("alice", "as bob").status(), texts::ENDED);
+            assert_eq!(alice.tool("inbox", json!({})).status(), texts::ENDED);
+        }
+        let senders = w.messages_after_restart();
+        assert_eq!(senders, vec!["alice"; 4]);
+    }
+
+    // ---------------------------------------------------------- lost and repeated
+
+    #[test]
+    fn a_kernel_that_starts_again_is_not_noticed() {
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        assert!(!alice.send("bob", "one").is_error);
+        w.killed();
+        assert!(!alice.send("bob", "two").is_error);
+        let kernel = w.kernel.take().unwrap();
+        kernel.signal("TERM");
+        kernel.wait();
+        let gone = alice.send("bob", "three");
+        assert_eq!((gone.status(), gone.is_error), (texts::UNREACHABLE, true));
+        w.kernel = Some(w.home.serve());
+        assert!(!alice.send("bob", "three").is_error);
+        assert_eq!(w.messages_after_restart().len(), 3);
+    }
+
+    #[test]
+    fn a_kernel_that_hangs_costs_ten_seconds() {
+        let mut w = Pair::new();
+        let mut fresh = w.agent("alice");
+        let mut used = w.agent("bob");
+        assert!(!used.tool("info", json!({})).is_error);
+        w.kernel.as_ref().unwrap().signal("STOP");
+        let start = Instant::now();
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| fresh.send("bob", "never left"));
+            (a.join(), used.send("alice", "may have arrived"))
+        });
+        let took = start.elapsed();
+        w.kernel.as_ref().unwrap().signal("CONT");
+        assert!(took < Duration::from_secs(25), "{took:?}");
+        assert_eq!(a.unwrap().status(), texts::UNREACHABLE);
+        assert_eq!(b.status(), texts::SEND_UNKNOWN);
+        // The same call again: the kernel had the first one after all, or gets it now.
+        assert!(!used.send("alice", "may have arrived").is_error);
+        assert_eq!(w.messages().len(), 1);
+    }
+
+    #[test]
+    fn too_many_connections_are_waited_for() {
+        let mut w = Pair::new();
+        let (token, _) = w.token("alice");
+        let file = w.dir().join("credential");
+        private(&file, token.as_bytes());
+        let connect = || Client::connect_at(&w.home, "session", &token, "0.4").unwrap();
+        let mut held: Vec<Client> = (0..4).map(|_| connect()).collect();
+        let mut alice = Mcp::start(&w.home.path, &file, &[]);
+        let full = alice.send("bob", "one");
+        assert_eq!(
+            (full.status(), full.is_error),
+            (texts::LATER, true),
+            "{full:?}"
+        );
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            held.clear();
+        });
+        assert!(!alice.send("bob", "one").is_error);
+        freed.join().unwrap();
+    }
+
+    #[test]
+    fn a_lost_answer_to_a_send_gives_one_message() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let (token, credential) = w.token("alice");
+        let file = w.dir().join("credential");
+        private(&file, token.as_bytes());
+        let mut alice = Mcp::start(&home, &file, &[]);
+        relay.lose("message.send", || {});
+        let sent = alice.send("bob", "one");
+        assert_eq!(sent.status(), texts::STORED_UNTIL, "{sent:?}");
+        assert_eq!(w.messages().len(), 1);
+
+        // Stored, and then the access ends before the repeat: nobody may say that it was not.
+        let swarm = w.swarm.clone();
+        std::thread::scope(|s| {
+            let (tell, told) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            relay.lose("message.send", move || {
+                tell.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            let driver = &mut w.driver.client;
+            s.spawn(move || {
+                told.recv().unwrap();
+                let p = json!({"swarm_id": swarm, "credential_id": credential});
+                driver.call("session.credential.revoke", p).unwrap();
+                go.send(()).unwrap();
+            });
+            let sent = alice.send("bob", "two");
+            assert_eq!((sent.status(), sent.is_error), (texts::SEND_UNKNOWN, true));
+            assert_eq!(sent.v["reason"], texts::ENDED);
+            assert!(!sent.raw.contains("othing was sent"), "{sent:?}");
+        });
+        assert_eq!(w.messages().len(), 2);
+        // With a new credential, the same call and the key both find the stored message.
+        private(&file, w.token("alice").0.as_bytes());
+        let again = alice.send("bob", "two");
+        assert_eq!(again.status(), texts::STORED_EARLIER, "{again:?}");
+        assert!(again.v["stored_at"].is_string());
+        assert_eq!(w.messages().len(), 2);
+
+        relay.lose("message.ack", || {});
+        let mut bob = w.agent("bob");
+        let ids: Vec<Value> = bob.tool("inbox", json!({})).items().to_vec();
+        let id = &ids[0]["message_id"];
+        drop(bob);
+        let file = w.file("bob");
+        let mut bob = Mcp::start(&home, &file, &[]);
+        let ack = bob.tool("ack", json!({"message_ids": [id], "unread_ok": true}));
+        assert_eq!(ack.v["results"][0]["result"], "acknowledged", "{ack:?}");
+    }
+
+    #[test]
+    fn a_retry_key_works_and_only_one_of_ours() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let (token, credential) = w.token("alice");
+        let file = w.dir().join("credential");
+        private(&file, token.as_bytes());
+        let mut alice = Mcp::start(&home, &file, &[]);
+        assert!(!alice.tool("info", json!({})).is_error);
+        w.revoke(&credential);
+        private(&file, w.token("alice").0.as_bytes());
+        // The answer gets lost, and the way to the kernel too.
+        let found = home.join("discovery.json");
+        let hidden = home.join("hidden");
+        let (from, to) = (found.clone(), hidden.clone());
+        relay.lose("message.send", move || std::fs::rename(from, to).unwrap());
+        let one = json!({"to": "bob", "summary": "s", "body": "one"});
+        let lost = alice.tool("send", one.clone());
+        assert_eq!(lost.status(), texts::SEND_UNKNOWN, "{lost:?}");
+        let key = lost.v["retry_key"].clone();
+        std::fs::rename(hidden, found).unwrap();
+        // Another process, as after a restart of the harness.
+        let mut alice = Mcp::start(&home, &file, &[]);
+        let with = |key: &Value, body: &str| json!({"to": "bob", "summary": "s", "body": body, "retry_key": key});
+        let sent = alice.tool("send", with(&key, "one"));
+        assert_eq!(sent.status(), texts::STORED_EARLIER, "{sent:?}");
+        assert_eq!(
+            alice.tool("send", with(&key, "other")).status(),
+            texts::KEY_USED
+        );
+        for key in ["1", "rk1_00", ""] {
+            let sent = alice.tool("send", with(&json!(key), "new"));
+            assert_eq!(sent.status(), texts::KEY_FOREIGN);
+        }
+        assert_eq!(w.messages().len(), 1);
+        // With the key of a call that may have been stored, a refusal proves nothing.
+        let carol = json!({"to": "nobody", "summary": "s", "body": "b", "retry_key": key});
+        assert_eq!(alice.tool("send", carol).status(), texts::SEND_UNKNOWN);
+
+        let first = alice.send("bob", "twice").id().to_owned();
+        let same = alice.send("bob", "twice");
+        assert_eq!(
+            (same.status(), same.id()),
+            (texts::SAME_AGAIN, first.as_str())
+        );
+        let mut again = json!({"to": "bob", "summary": "a summary", "body": "twice"});
+        again["again"] = json!(true);
+        assert_ne!(alice.tool("send", again).id(), first);
+        assert_eq!(w.messages().len(), 3);
+    }
+
+    // ---------------------------------------------------------- sizes
+
+    fn check(got: &Got, limit: usize) {
+        assert!(got.raw.len() <= limit, "{} bytes", got.raw.len());
+        assert!(!got.raw.chars().any(is_invisible));
+    }
+
+    #[test]
+    fn every_result_fits_and_every_message_is_shown_once() {
+        const LIMIT: usize = 16_384;
+        let mut w = Pair::new();
+        let mut alice = w.agent("alice");
+        let mut bob = w.agent("bob");
+        let hostile = [
+            "\u{202e}".repeat(200),
+            "\u{e0041}".repeat(60),
+            format!("\"}}]}},{{\"status\":\"{}\"", texts::ENDED),
+            "\u{7f}\u{1}\\\"\n".repeat(900),
+            "ä".to_owned(),
+        ];
+        let sizes = [
+            1, 3_000, 100, 5_200, 5_400, 1, 9_000, 17_000, 190_000, 40, 15_000, 700,
+        ];
+        let mut sent = Vec::new();
+        for i in 0..60_usize {
+            let body = match hostile.get(i % 7) {
+                Some(text) => format!("{i} {text}"),
+                None => format!("{i} {}", "x".repeat(sizes[i % sizes.len()])),
+            };
+            let summary = if i.is_multiple_of(3) {
+                "\u{e0042}".repeat(120)
+            } else {
+                "s".into()
+            };
+            let input = json!({"to": "bob", "summary": summary, "body": body});
+            let got = alice.tool("send", input);
+            assert!(!got.is_error, "{i}: {got:?}");
+            sent.push((got.id().to_owned(), body));
+        }
+        let mut listed = Vec::new();
+        let mut unread = BTreeSet::new();
+        let mut input = json!({});
+        loop {
+            let page = bob.tool("inbox", input.clone());
+            check(&page, LIMIT);
+            assert_eq!(page.v["messages"], page.items().len());
+            assert!(page.raw.find("\"cursor\"").unwrap_or(0) < 200);
+            assert!(!page.items().is_empty());
+            for item in page.items() {
+                let id = item["message_id"].as_str().unwrap().to_owned();
+                let body = &sent.iter().find(|(s, _)| *s == id).unwrap().1;
+                assert_eq!(item["body_bytes"], body.len());
+                match item["from_member"]["body"].as_str() {
+                    Some(text) => assert_eq!(text, body),
+                    None => assert!(unread.insert(id.clone())),
+                }
+                listed.push(id);
+            }
+            // What is marked as shown is exactly what went out.
+            let shown = w.messages();
+            let shown = shown.iter().filter(|m| m["delivery"]["exposed"] == true);
+            assert_eq!(shown.count(), listed.len());
+            if page.v["more"] == false {
+                break;
+            }
+            input = json!({"cursor": page.v["cursor"]});
+        }
+        let all: Vec<String> = sent.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(listed, all);
+        assert!(unread.len() > 5 && unread.len() < 40, "{}", unread.len());
+
+        let ack = bob.tool("ack", json!({"message_ids": all}));
+        check(&ack, 8_192);
+        for one in ack.v["results"].as_array().unwrap() {
+            let id = one["message_id"].as_str().unwrap();
+            let want = if unread.contains(id) {
+                "not_read"
+            } else {
+                "acknowledged"
+            };
+            assert_eq!(one["result"], want, "{id}");
+        }
+        for (id, body) in sent.iter().filter(|(id, _)| unread.contains(id)) {
+            let (mut text, mut offset) = (String::new(), json!(0));
+            while !offset.is_null() {
+                let early = bob.tool("ack", json!({"message_ids": [id]}));
+                assert_eq!(early.v["results"][0]["result"], "not_read");
+                let part = bob.tool("read", json!({"message_id": id, "offset": offset}));
+                check(&part, LIMIT);
+                text.push_str(part.v["from_member"]["body"].as_str().unwrap());
+                offset = part.v["next_offset"].clone();
+            }
+            assert!(text == *body, "{id}");
+            let ack = bob.tool("ack", json!({"message_ids": [id]}));
+            assert_eq!(ack.v["results"][0]["result"], "acknowledged");
+        }
+        assert_eq!(bob.tool("inbox", json!({})).v["messages"], 0);
+    }
+
+    // ---------------------------------------------------------- refusals
+
+    #[test]
+    fn every_refusal_has_its_own_fixed_text() {
+        let mut w = Pair::new();
+        let mut bob = w.agent("bob");
+        let node = w.home.discovery();
+        assert!(node.is_object());
+        for (tool, input, status) in [
+            (
+                "send",
+                json!({"to": "carol", "summary": "s", "body": "b"}),
+                texts::NOT_NOW,
+            ),
+            (
+                "send",
+                json!({"to": "nobody", "summary": "s", "body": "b"}),
+                texts::NO_MEMBER,
+            ),
+            (
+                "send",
+                json!({"to": "bob", "summary": "s", "body": "b"}),
+                texts::TO_SELF,
+            ),
+            (
+                "read",
+                json!({"message_id": "node_0123456789ABCDEFGHJKMNPQRS:1"}),
+                texts::NO_MESSAGE,
+            ),
+        ] {
+            let got = bob.tool(tool, input.clone());
+            assert_eq!((got.status(), got.is_error), (status, true), "{input}");
+        }
+        for (tool, input, name) in [
+            ("send", json!({"summary": "s", "body": "b"}), "to"),
+            (
+                "send",
+                json!({"to": "alice", "summary": "a\nb", "body": "b"}),
+                "summary",
+            ),
+            (
+                "send",
+                json!({"to": "alice", "summary": "s", "body": ""}),
+                "body",
+            ),
+            (
+                "send",
+                json!({"to": "alice", "summary": "s", "body": "b", "tag": "x"}),
+                "tag",
+            ),
+            ("read", json!({"message_id": "1"}), "message_id"),
+            ("inbox", json!({"limit": 0}), "limit"),
+            ("inbox", json!({"limit": 201}), "limit"),
+            ("ack", json!({"message_ids": []}), "message_ids"),
+        ] {
+            let got = bob.tool(tool, input.clone());
+            assert!(
+                got.is_error && got.status().contains(&format!("`{name}`")),
+                "{got:?}"
+            );
+        }
+        assert!(bob.tool("info", json!({"x": 1})).is_error);
+        assert!(
+            !bob.tool("inbox", json!({"thread_id": null, "cursor": null}))
+                .is_error
+        );
+        // A cursor of another credential starts at the first page.
+        assert!(!bob.tool("inbox", json!({"cursor": "abc"})).is_error);
+        assert_eq!(w.messages().len(), 0);
+    }
+
+    // ---------------------------------------------------------- MCP
+
+    #[test]
+    fn both_lifecycles_of_mcp_are_served() {
+        let mut w = Pair::new();
+        let mut m = w.agent("alice");
+        for (asked, given) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-11-25", "2025-11-25"),
+            ("2026-07-28", "2025-11-25"),
+            ("1900-01-01", "2025-11-25"),
+        ] {
+            let p = json!({"protocolVersion": asked, "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}});
+            let r = m.ask("initialize", p)["result"].clone();
+            assert_eq!(
+                (&r["protocolVersion"], &r["capabilities"]),
+                (&json!(given), &json!({"tools": {}}))
+            );
+            assert!(r["serverInfo"]["name"].is_string());
+        }
+        m.write(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(m.ask("ping", json!({}))["result"], json!({}));
+        let old = m.ask("tools/list", json!({}))["result"].clone();
+        assert_eq!(old.as_object().unwrap().len(), 1);
+
+        m.new_era = true;
+        let found = m.ask("server/discover", json!({}))["result"].clone();
+        assert_eq!(found["supportedVersions"], json!(["2026-07-28"]));
+        let list = m.ask("tools/list", json!({}))["result"].clone();
+        assert_eq!(list["tools"], old["tools"]);
+        for r in [&found, &list] {
+            assert_eq!(
+                (&r["resultType"], &r["cacheScope"]),
+                (&json!("complete"), &json!("public"))
+            );
+            assert!(r["ttlMs"].is_u64());
+        }
+        let names: Vec<_> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["name"])
+            .collect();
+        assert_eq!(names, ["send", "inbox", "read", "ack", "info"]);
+        for tool in list["tools"].as_array().unwrap() {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+        let call = m.ask("tools/call", json!({"name": "info"}))["result"].clone();
+        assert_eq!(
+            (&call["resultType"], &call["isError"]),
+            (&json!("complete"), &json!(false))
+        );
+        assert_eq!(m.ask("ping", json!({}))["error"]["code"], -32_601);
+
+        m.new_era = false;
+        let version = "io.modelcontextprotocol/protocolVersion";
+        let capabilities = "io.modelcontextprotocol/clientCapabilities";
+        for (meta, code) in [
+            (json!({version: "2027-01-01", capabilities: {}}), -32_022),
+            (json!({version: "2026-07-28"}), -32_602),
+            (json!({capabilities: {}}), -32_602),
+            (json!({version: 7, capabilities: {}}), -32_602),
+        ] {
+            let e = m.ask("tools/list", json!({"_meta": meta}))["error"].clone();
+            assert_eq!(e["code"], code, "{meta}");
+            if code == -32_022 {
+                assert_eq!(
+                    e["data"],
+                    json!({"supported": ["2026-07-28"], "requested": "2027-01-01"})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_request_is_answered_and_the_next_one_works() {
+        let mut w = Pair::new();
+        let mut m = w.agent("alice");
+        let long = format!("{{\"a\":\"{}\"}}", "x".repeat(1_048_576));
+        for (line, code) in [
+            (&b"not json"[..], -32_700),
+            (b"\xff\xfe", -32_700),
+            (b"", -32_700),
+            (br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, -32_600),
+            (br#"{"id":1,"method":"ping"}"#, -32_600),
+            (br#"{"jsonrpc":"2.0","id":1}"#, -32_600),
+            (br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, -32_600),
+            (
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}"#,
+                -32_602,
+            ),
+            (br#"{"jsonrpc":"2.0","id":1,"method":"nothing"}"#, -32_601),
+            (
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}"#,
+                -32_602,
+            ),
+            (
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+                -32_602,
+            ),
+            (long.as_bytes(), -32_600),
+        ] {
+            m.write(line);
+            let e = m.line();
+            assert_eq!(e["error"]["code"], code, "{e}");
+        }
+        for line in [
+            &br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#[..],
+            br#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
+        ] {
+            m.write(line);
+        }
+        assert_eq!(m.ask("ping", json!({}))["result"], json!({}));
+        m.write(br#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#);
+        assert_eq!(m.line()["id"], "a");
+        m.end();
+    }
+
+    #[test]
+    fn a_connection_that_nobody_uses_is_closed() {
+        let mut w = Pair::new();
+        let (home, listener) = w.detour("k.sock");
+        let relay = Relay::start(listener, w.home.socket());
+        let mut options = Options::new(home, w.file("alice"));
+        options.idle = Duration::from_millis(200);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let input = BufReader::new(server.try_clone().unwrap());
+        let mut output = server;
+        let served =
+            std::thread::spawn(move || mcp::serve(input, &mut output, Tools::new(options, 0)));
+        let ask = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"info"}}"#;
+        for n in 1..=2 {
+            client.write_all(ask).unwrap();
+            client.write_all(b"\n").unwrap();
+            let start = Instant::now();
+            while relay.opened.each_ref().map(|c| c.load(Ordering::SeqCst)) != [n, n] {
+                assert!(start.elapsed() < HANG_LIMIT);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(client);
+        let _ = served.join().unwrap();
+    }
+
+    impl Pair {
+        /// The senders of all messages, read over a new connection.
+        fn messages_after_restart(&mut self) -> Vec<String> {
+            let token = self.secrets[0].clone();
+            self.op = Client::connect_at(&self.home, "operator", &token, "0.4")
+                .map_err(|e| code(&e).to_owned())
+                .unwrap();
+            let all = self.messages();
+            all.iter()
+                .map(|m| m["from_member_id"].as_str().unwrap().to_owned())
+                .collect()
+        }
+    }
+}
