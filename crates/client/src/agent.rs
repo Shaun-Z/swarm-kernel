@@ -130,6 +130,9 @@ impl Agent {
     ) -> Result<Done, Failed> {
         let mut maybe_done = false;
         let mut thrown_out = false;
+        // The last `busy`. A try that then only runs out of time does not take its place: the
+        // caller would hear that there is no kernel.
+        let mut busy = None;
         loop {
             let error = match self.attempt(method, params, deadline) {
                 Ok(result) => {
@@ -143,9 +146,13 @@ impl Agent {
             let (why, wait) = match error {
                 Attempt::Lost => {
                     maybe_done = true;
+                    busy = None;
                     (Why::Unreachable, PAUSE)
                 }
-                Attempt::Unreachable => (Why::Unreachable, PAUSE),
+                Attempt::Unreachable => {
+                    let said = busy.take().filter(|_| deadline <= Instant::now());
+                    (said.map_or(Why::Unreachable, Why::Refused), PAUSE)
+                }
                 // The credential ended while the connection was open. There may be a new one.
                 // The kernel says so in place of the result of a call that it has carried out,
                 // too (§15.16).
@@ -161,7 +168,10 @@ impl Agent {
                     });
                 }
                 Attempt::Final(Why::Refused(r)) if r.is(ErrorCode::Busy) => match r.retry_after {
-                    Some(wait) => (Why::Refused(r), wait.max(PAUSE)),
+                    Some(wait) => {
+                        busy = Some(r.clone());
+                        (Why::Refused(r), wait.max(PAUSE))
+                    }
                     None => {
                         return Err(Failed {
                             why: Why::Refused(r),

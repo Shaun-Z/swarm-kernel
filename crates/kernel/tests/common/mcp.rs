@@ -359,6 +359,8 @@ pub struct Relay {
     every: Arc<Mutex<Option<Every>>>,
     /// The connections that were opened and those that ended.
     pub opened: Arc<[AtomicU32; 2]>,
+    /// After so many connections every new one gets no answer.
+    pub silent_after: Arc<Mutex<Option<u32>>>,
     /// The method of every request.
     pub asked: Arc<Mutex<Vec<String>>>,
 }
@@ -371,8 +373,18 @@ impl Relay {
             for client in listener.incoming() {
                 let (this, kernel) = (this.clone(), kernel.clone());
                 std::thread::spawn(move || {
-                    this.opened[0].fetch_add(1, Ordering::SeqCst);
-                    let _ = this.carry(client.unwrap(), UnixStream::connect(kernel).unwrap());
+                    let before = this.opened[0].fetch_add(1, Ordering::SeqCst);
+                    let mut client = client.unwrap();
+                    if this
+                        .silent_after
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|n| before >= n)
+                    {
+                        let _ = std::io::copy(&mut client, &mut std::io::sink());
+                    } else {
+                        let _ = this.carry(client, UnixStream::connect(kernel).unwrap());
+                    }
                     this.opened[1].fetch_add(1, Ordering::SeqCst);
                 });
             }

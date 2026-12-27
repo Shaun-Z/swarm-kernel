@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_client::escape::is_invisible;
     use swarm_kernel_client::tools::Tools;
     use swarm_kernel_client::{mcp, texts};
+    use swarm_kernel_core::error::ErrorCode;
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_testkit::growth;
 
@@ -766,6 +767,52 @@ mod tests {
         });
         assert!(!alice.send("bob", "one").is_error);
         freed.join().unwrap();
+    }
+
+    /// A try for which no time is left says nothing about a kernel that has just said `busy`.
+    /// One that finds no kernel does.
+    #[test]
+    fn what_the_kernel_said_outlives_a_try_without_time() {
+        let mut w = Pair::new();
+        let file = w.file("alice");
+        let busy = json!({"code": "busy", "message": "x", "data": {"retry_after_ms": 200}});
+        let call = |silent_after: Option<u32>, gone: bool| {
+            let (home, listener) = w.detour("k.sock");
+            let relay = Relay::start(listener, w.home.socket());
+            relay.every(Some(Every {
+                method: "auth",
+                after: 0,
+                carry: false,
+                error: busy.clone(),
+            }));
+            *relay.silent_after.lock().unwrap() = silent_after;
+            let mut options = Options::new(home.clone(), file.clone());
+            options.call = Duration::from_millis(1_500);
+            let deadline = Instant::now() + options.call;
+            let failed = std::thread::scope(|s| {
+                if gone {
+                    s.spawn(|| {
+                        while !relay.asked.lock().unwrap().iter().any(|m| m == "auth") {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        std::fs::remove_file(home.join("discovery.json")).unwrap();
+                    });
+                }
+                let mut agent = Agent::new(options);
+                agent
+                    .call(Method::SwarmList, &json!({}), deadline)
+                    .unwrap_err()
+            });
+            assert!(!failed.maybe_done);
+            failed.why
+        };
+        let is_busy = |why: &Why| matches!(why, Why::Refused(r) if r.is(ErrorCode::Busy));
+        for silent_after in [None, Some(1), Some(2)] {
+            let why = call(silent_after, false);
+            assert!(is_busy(&why), "{silent_after:?} {why:?}");
+        }
+        assert_eq!(call(Some(0), false), Why::Unreachable);
+        assert_eq!(call(None, true), Why::Unreachable);
     }
 
     #[test]
