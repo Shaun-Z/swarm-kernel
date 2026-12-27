@@ -2101,6 +2101,125 @@ mod tests {
         }
     }
 
+    /// The authority of before the last hand-back is put back from a copy of the ledger, as a
+    /// repair may do. The number beside the record says that a later one happened, also when the
+    /// record of an offline hand-back is damaged or lost: no kernel serves a Swarm that the
+    /// native host has. The number that cannot be read, or is lost, proves nothing.
+    #[test]
+    fn a_copy_from_before_the_hand_back_is_no_authority() {
+        const LAST: &str = "(SELECT handback_id FROM paseo_handbacks ORDER BY rowid DESC LIMIT 1)";
+        let header = |canonical: &str| {
+            format!(
+                "UPDATE paseo_handback_items SET canonical = {canonical}
+                 WHERE part = 'header' AND handback_id = {LAST};"
+            )
+        };
+        let record = format!(
+            "DELETE FROM paseo_handback_items WHERE handback_id = {LAST};
+             DELETE FROM paseo_handbacks WHERE handback_id = {LAST};"
+        );
+        let damages = [
+            String::new(),
+            header("CAST('?' AS BLOB)"),
+            header("CAST('{}' AS BLOB)"),
+            format!("DELETE FROM paseo_handback_items WHERE handback_id = {LAST};"),
+            format!("UPDATE paseo_handbacks SET digest = 'x' WHERE handback_id = {LAST};"),
+            format!("UPDATE paseo_handbacks SET transition_id = 'x' WHERE handback_id = {LAST};"),
+            record.clone(),
+            // Of the number, what it is about is enough.
+            format!("{record} UPDATE paseo_handed_back SET node = 'x', handback_id = 'x';"),
+            format!("{record} UPDATE paseo_handed_back SET last_origin_seq = -1;"),
+        ];
+        for how in BACK {
+            for damage in &damages {
+                for raised in [false, true] {
+                    let mut w = World::new();
+                    w.hand_back(Back::Online);
+                    w.take_over(&[], &[LEAD_BACK]).unwrap();
+                    let sql = "SELECT authority || mode_revision FROM swarm_authority
+                                   NATURAL JOIN paseo_swarms";
+                    assert_eq!(w.rows(sql), ["kernel3"]);
+                    // The copy lives as long as this connection.
+                    let db = w.loose();
+                    let copy = "CREATE TEMP TABLE copy AS SELECT * FROM swarm_authority;
+                                CREATE TEMP TABLE copy_paseo AS SELECT * FROM paseo_swarms;";
+                    db.execute_batch(copy).unwrap();
+                    w.hand_back(how);
+                    assert_eq!(w.rows(sql), ["native4"]);
+                    db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                    db.execute_batch(damage).unwrap();
+                    // SPEC §15.11 asks for a `driver_epoch` that is high enough.
+                    let epoch = "UPDATE copy SET driver_epoch =
+                                     (SELECT driver_epoch FROM swarm_authority)";
+                    if raised {
+                        db.execute_batch(epoch).unwrap();
+                    }
+                    db.execute_batch(
+                        "DELETE FROM paseo_swarms; DELETE FROM swarm_authority;
+                         INSERT INTO swarm_authority SELECT * FROM copy;
+                         INSERT INTO paseo_swarms SELECT * FROM copy_paseo;",
+                    )
+                    .unwrap();
+                    drop(db);
+                    assert_eq!(w.rows(sql), ["kernel3"]);
+                    let mut w = w.restarted();
+                    let at = format!("{how:?} {raised} {damage}");
+                    assert!(!w.h.service.is_served(&SWARM.parse().unwrap()), "{at}");
+                    let one = json!({"swarm_id": SWARM});
+                    let mode = w.call("operator", "paseo.swarm.mode.get", &one);
+                    assert_eq!(mode.unwrap_err().0, "corrupt_store", "{at}");
+                    let p = json!({"swarm_id": SWARM, "worker_generation": 99,
+                        "binding_kinds": ["paseo"], "operation_id": "op-late"});
+                    let attach = w.call("a", "driver.attach", &p);
+                    assert_eq!(attach.unwrap_err().0, "corrupt_store", "{at}");
+                }
+            }
+        }
+    }
+
+    /// The number beside the record only refuses. Every state that a change of authority leaves
+    /// is served with it, and one that nothing else explains is not served because of it.
+    #[test]
+    fn the_number_beside_the_record_makes_no_authority_right() {
+        let swarm = SWARM.parse().unwrap();
+        let served = |w: World| w.restarted().h.service.is_served(&swarm);
+        for how in BACK {
+            let mut w = World::new();
+            for round in 0..2 {
+                w.hand_back(how);
+                w = w.restarted();
+                assert!(w.h.service.is_served(&swarm), "{how:?} {round} native");
+                w.take_over(&[], &[LEAD_BACK]).unwrap();
+                w = w.restarted();
+                assert!(w.h.service.is_served(&swarm), "{how:?} {round} kernel");
+            }
+            // One that is damaged and says nothing later marks nothing. Nor does a lost one.
+            for sql in [
+                "UPDATE paseo_handed_back SET mode_revision = -1",
+                "UPDATE paseo_handed_back SET handback_id = 'x', node = 'x'",
+                "DELETE FROM paseo_handed_back",
+            ] {
+                let w = handed_back_twice(how);
+                assert_eq!(w.loose().execute(sql, []).unwrap(), 1);
+                assert!(served(w), "{how:?} {sql}");
+            }
+        }
+        // `native` with the revision of the number: the lost row of an offline record explained
+        // nothing before, and the number does not explain it either.
+        let w = handed_back_twice(Back::Offline);
+        let db = w.loose();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM paseo_handback_items WHERE handback_id =
+                 (SELECT handback_id FROM paseo_handed_back);
+             DELETE FROM paseo_handbacks WHERE handback_id =
+                 (SELECT handback_id FROM paseo_handed_back);",
+        )
+        .unwrap();
+        drop(db);
+        assert!(!served(w));
+    }
+
     /// One damaged value anywhere in the ledger, beside a record that is there or lost, met by a
     /// kernel that runs and by the next start. `mode.get` may refuse, but it never gives another
     /// record or another number than the last hand-back had, and never says both that the record

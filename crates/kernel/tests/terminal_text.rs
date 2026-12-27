@@ -174,7 +174,7 @@ mod tests {
                 team_title: Some(text("TITLE")),
                 operator: OP.parse().unwrap(),
                 operator_epoch: 1,
-                previous_operator: None,
+                previous_operator: OP.parse().unwrap(),
                 granted: BTreeSet::new(),
                 authority: Authority::Kernel,
                 revisions: Revisions {

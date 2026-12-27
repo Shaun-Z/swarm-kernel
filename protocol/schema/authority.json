@@ -379,7 +379,7 @@
       "additionalProperties": false
     },
     "adopt_record": {
-      "description": "Not a wire result. What `swarm adopt` prints (SPEC §12.6). With `adopted: false` the operator already had the Swarm, nothing changed, and `previous_operator`, `granted`, `closed_transition` and `adopted_at_ms` are absent. `previous_operator` is absent when the store no longer names it; it is information only.",
+      "description": "Not a wire result. What `swarm adopt` prints (SPEC §12.6). With `adopted: false` the operator already had the Swarm, nothing changed, and `previous_operator`, `granted`, `closed_transition` and `adopted_at_ms` are absent. `previous_operator` is the operator who got the Swarm last: one that is revoked, or `operator` itself when its grant was lost.",
       "type": "object",
       "properties": {
         "format": {

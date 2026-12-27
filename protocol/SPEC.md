@@ -489,7 +489,7 @@ One transaction can hold events of both. An event of a Swarm names no session, m
 
 `kernel` and `local:cli` mean the node that holds the log. An export of the log names that node, so that logs of several nodes can be read together.
 
-The actor is a record. The kernel decides nothing on it, and an actor that cannot be read stops neither a call nor the start.
+The actor is a record. The kernel decides nothing on it, and an actor that cannot be read stops neither a call nor the start. The one exception is `swarm adopt` (§12.6), which asks the log who got the Swarm last.
 
 ## 9. Events
 
@@ -916,7 +916,7 @@ The command:
 
 1. Takes the instance lock (§12.1) and keeps it until it exits. If `serve` holds it, the command fails with `kernel_running`.
 2. Reads the current state and runs every check of step 4. A run that cannot succeed therefore costs no passphrase attempt. If the named operator already has the Swarm, the command says so, changes nothing and exits 0 without asking for a passphrase.
-3. Shows on the terminal: the Swarm and its team title, the adopter and the earlier operator if known, the authority, `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch`, and the drivers and observers that will get the Swarm. It then applies the backoff and verifies the adopter's passphrase against the store. A wrong passphrase writes `operator.passphrase.failed` with `command: "swarm adopt"`.
+3. Shows on the terminal: the Swarm and its team title, the adopter and the earlier operator ("revoked" only when that is so), the authority, `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch`, and the drivers and observers that will get the Swarm. It then applies the backoff and verifies the adopter's passphrase against the store. A wrong passphrase writes `operator.passphrase.failed` with `command: "swarm adopt"`.
 4. In one store transaction:
    - checks the adopter: not revoked, and its credential epoch unchanged since the passphrase was read;
    - checks that no live operator has the Swarm in its scopes;
@@ -930,7 +930,10 @@ The command:
 - records of the Swarm are damaged, so that a kernel would not serve it (§15.11);
 - a stored grant names no readable Swarm: it may be a grant of this one;
 - a grant of the Swarm belongs to no principal that can be read, because that principal may be a live operator;
-- the record of the adopter cannot be read, or that of a principal that may be under the adopter, because it would get the Swarm too.
+- the record of the adopter cannot be read, or that of a principal that may be under the adopter, because it would get the Swarm too;
+- the operator who got the Swarm last is neither the adopter nor readably revoked. Only a revocation takes a Swarm away from an operator, so a live one has lost its grant. It adopts the Swarm itself to have it back;
+- nobody can say who that operator is: the log has no event that gave the Swarm to an operator, the last one names none that can be read, or a later event may be one, because its kind or its Swarm cannot be read;
+- that operator is revoked and has a grant, of this or another Swarm, or any other revoked operator has one of this Swarm. A revocation takes all of them away, so the operator may be live.
 
 The command takes no expected values from the caller. It reads, shows and compares the current ones itself, so it needs no `prepare` step.
 
@@ -942,7 +945,7 @@ It changes no authority, revision, `driver_epoch`, policy, lineage, session, del
 
 **Output.** One object, `adopt_record` in `schema/authority.json` (not a wire result): `{"format": 1, "adopted": true, "swarm_id", "operator", "previous_operator"?, "granted": [<driver or observer ID>], "authority", "mode_revision", "policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "closed_transition"?, "adopted_at_ms"}`. `closed_transition` is there only when an extension had something open that the adoption ended. When the operator already has the Swarm, the record has `adopted: false` and the current state, without `previous_operator`, `granted`, `closed_transition` and `adopted_at_ms`. The audit event `swarm.adopted` keeps the same facts, plus `offline: true` and `auth_method: "token+passphrase"`. If stdout cannot be written after the commit, the adoption stands: the command says so on stderr and exits 0, as `principal revoke`.
 
-`previous_operator` is the operator who got the Swarm last: the one in its last `swarm.adopted` audit event, otherwise the actor of the event that made it (`swarm.created`). Retention never removes these events. It is information only and never part of a check. An actor that is no operator or cannot be read is left out of the record and of the event.
+`previous_operator` is the operator who got the Swarm last: the one in its last `swarm.adopted` audit event, otherwise the actor of the event that made it (`swarm.created`). It is the adopter itself when that one had lost its grant. Retention never removes these events. A later rule that does MUST keep the last one of each Swarm: without it nobody can adopt the Swarm.
 
 **Refusals,** checked in this order. Every refusal exits non-zero and changes nothing, except that a wrong passphrase writes its audit event and counts for the backoff.
 
@@ -1099,7 +1102,7 @@ Each Swarm has one persisted authority record. `swarm.status` shows it (§14.11)
 
 **Authority `native`.** `swarm.create` makes only Swarms with the authority `kernel` (§15.5), and nothing in the core changes that. A `native` Swarm belongs to the extension (`EXT-PASEO.md` §14.2). A driver's `session.bind`, `message.send`, `message.get` and `message.list` (with `viewer`), `driver.attach`, `driver.detach`, `driver.report`, `driver.intents`, `driver.availability` and `capability.check` get `conflict` / `not_kernel_authority` there, and so do `member.*`, `policy.commit`, `policy.get`, `intent.list`, `intent.resolve`, `lineage.get`, `swarm.status`, `session.open`, `session.end` and `session.credential.issue`. The operator can still read its messages and settle what waits, with `message.get`, `message.list` and `delivery.resolve`. `driver.lease` returns nothing of it. `driver.intent_report` gets `not_found` for an intent that is pinned to a driver (§15.8), and else `not_kernel_authority`. Entries of `driver.reconcile` and `driver.occupancy` for it are ignored. `swarm.list` and `operation.lookup` answer, and `session.credential.revoke` is not refused for the authority. A session cannot log in there: its credentials end when the Swarm leaves `kernel` (§15.3).
 
-**`swarm.list`** (operator, driver, observer; read-only, never creates). Params: `team_id?`, `cursor?`, `limit?` (default 50, at most 200). For an operator it lists the Swarms in the caller's scopes, oldest first: `{swarm_id, project_id, team_id, origin, registered_at_ms, authority, policy_revision, lineage_revision}`. A damaged Swarm has the entry `{"swarm_id", "damaged": true}` instead, after all others and with any `team_id`, and `incomplete: true` in the result says that one may be missing (§15.11). A client that lost its own records finds its Swarms again with it. The kernel never says which Swarm belongs to which client: neither a single result nor a matching `team_id` is proof, so the human chooses.
+**`swarm.list`** (operator, driver, observer; read-only, never creates). Params: `team_id?`, `cursor?`, `limit?` (default 50, at most 200). For an operator it lists the Swarms in the caller's scopes, oldest first: `{swarm_id, project_id, team_id, origin, registered_at_ms, authority, policy_revision, lineage_revision}`. A damaged Swarm has the entry `{"swarm_id", "damaged": true}` instead, after all others and with any `team_id`, and `incomplete: true` in the result says that one may be missing (§15.11). A Swarm that a stored grant of the caller names and that has no record counts as damaged. A client that lost its own records finds its Swarms again with it. The kernel never says which Swarm belongs to which client: neither a single result nor a matching `team_id` is proof, so the human chooses.
 
 A driver and an observer get entries of `{swarm_id}` only, ordered by ID. `team_id` from them gets `invalid_params`. A driver reads the rest with `swarm.status`. A Swarm that comes while a client reads the pages may be missing in them, so a client that waits for one reads the list again from the start.
 
@@ -1842,7 +1845,7 @@ When the statement fails, the message is lost too: take both rows from a copy of
   - A delivery or an intent names a lease with an `attach_epoch` above the `driver_epoch` of the Swarm. Or it names a live driver that has no grant of the Swarm, or one whose own `attach_epoch` is lower. A driver that has never attached (0) is not compared, because a repaired grant says that.
 
     **To repair a lost grant,** stop the kernel and every worker of the driver first. Then put the row back as one that has never attached: `attach_epoch` 0, `worker_generation` 0 and `kinds` empty. The next attach takes a number that nobody had. The driver then accepts any worker generation once, so an older worker that still runs could attach before the right one.
-  - A Swarm has no authority record. Every request for it gets `corrupt_store`. Nobody can write that record from what the other rows say. Put it back from a copy of the ledger. Its `driver_epoch` has to be at least the highest number that a grant, a delivery or an intent of the Swarm names; a larger one is always safe. The start compares them.
+  - A Swarm has no authority record. Every request for it gets `corrupt_store`. Nobody can write that record from what the other rows say. Put it back from a copy of the ledger that was made after the last change of the authority: the start refuses an older record when anything in the ledger says that a later change happened. Its `driver_epoch` has to be at least the highest number that a grant, a delivery or an intent of the Swarm names; a larger one is always safe. The start compares them.
   - A row contradicts itself in a way that every read of it refuses: for example a decided proposal, a settled intent, a delivery in a terminal state, an ended session or a terminated member without its time or its reason, or one of them that is not over and has it. Of the deliveries in a terminal state the check compares only the state and the time.
   - A credential, whatever its state, names another member than its session, or a driver issued it that is not the one of the session (§15.3).
   - A member that `member.approve` admitted has another parent, pool or list of grants than the approved proposal, for as long as the proposal is stored.

@@ -232,6 +232,53 @@ mod tests {
         }
     }
 
+    /// The whole row of a Swarm is lost in a running kernel. The grants of its operator name the
+    /// Swarm, so the list does too, on every page and with any `team_id`. An operator that had
+    /// the Swarm when it connected, and has no grant of it now, learns nothing.
+    #[test]
+    fn a_swarm_whose_row_is_lost_is_named_to_its_operator_only() {
+        for lost in [BAD, B, C] {
+            let sql = format!("DELETE FROM swarms WHERE swarm_id = '{lost}'");
+            let left: Vec<&str> = [BAD, B, C].into_iter().filter(|s| *s != lost).collect();
+            for team in [None, Some("nobody")] {
+                let mut h = three();
+                run(&h, &sql);
+                let sound = if team.is_none() { left.clone() } else { vec![] };
+                let mut seen = Vec::new();
+                let mut params = json!({"limit": 1});
+                if let Some(team) = team {
+                    params["team_id"] = json!(team);
+                }
+                loop {
+                    let page = list(&mut h, &params);
+                    seen.extend(page["swarms"].as_array().unwrap().clone());
+                    let Some(next) = page.get("next_cursor") else {
+                        break;
+                    };
+                    params["cursor"] = next.clone();
+                }
+                let names: Vec<&str> = seen
+                    .iter()
+                    .map(|s| s["swarm_id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, [sound.clone(), vec![lost]].concat(), "{sql}");
+                assert_eq!(seen.last(), Some(&broken(lost)), "{sql}");
+            }
+            let mut h = three();
+            run(&h, &sql);
+            run(
+                &h,
+                &format!("DELETE FROM grants WHERE principal = '{OP}' AND swarm_id = '{lost}'"),
+            );
+            let mut c = h.caller("operator").unwrap().on(ConnectionId(1));
+            c.credential_epoch = Some(1);
+            c.scopes = [BAD, B, C].map(|s| s.parse().unwrap()).into();
+            let now = h.call(&c, "swarm.list", &json!({}));
+            let now = Value::Object(now.ok().unwrap().clone());
+            assert_eq!(ids(&now), left, "{sql}");
+        }
+    }
+
     /// The damaged Swarms are on the pages like the others: each once, at the end, and also
     /// with a `team_id` that nobody can compare.
     #[test]
@@ -492,6 +539,20 @@ mod tests {
         assert_eq!(now["principals"], json!([all[0], all[1], all[2]]));
     }
 
+    /// As [`orphaned`], with what a registration writes and a revocation takes away.
+    fn adoptable() -> H {
+        let h = orphaned();
+        run(
+            &h,
+            &format!(
+                "INSERT INTO audit (at, swarm, kind, detail, actor)
+                     SELECT 0, swarm_id, 'swarm.registered', swarm_id, '{OP}' FROM swarms;
+                 DELETE FROM grants WHERE principal = '{OP}';"
+            ),
+        );
+        h
+    }
+
     /// What the check of an adoption by `NEW` says after `sql`: the principals that get the
     /// Swarm, or the error code.
     fn adoption(h: &mut H, swarm: &str) -> Result<Vec<String>, String> {
@@ -510,7 +571,7 @@ mod tests {
     fn an_adoption_goes_on_beside_damage_that_is_not_its_own() {
         let gets = Ok(vec![NEW_DRV.to_owned()]);
         let corrupt = Err("corrupt_store".to_owned());
-        assert_eq!(adoption(&mut orphaned(), BAD), gets);
+        assert_eq!(adoption(&mut adoptable(), BAD), gets);
         let principal = |set: &str, id: &str| {
             format!("UPDATE principals SET {set} WHERE principal_id = '{id}'")
         };
@@ -558,19 +619,21 @@ mod tests {
                 &gets,
             ),
         ] {
-            let mut h = orphaned();
+            let mut h = adoptable();
             for sql in &damage {
                 assert!(changes(&h, sql), "{sql}");
             }
             assert_eq!(adoption(&mut h, BAD), *expected, "{damage:?}");
         }
         // A live operator has it, whatever else is damaged.
-        let mut h = orphaned();
+        let mut h = adoptable();
         run(
             &h,
             &format!(
                 "{}; UPDATE principals SET revoked = 0, token_hash = randomblob(32)
-                     WHERE principal_id = '{OP}'",
+                     WHERE principal_id = '{OP}';
+                 INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+                     VALUES ('{OP}', '{BAD}', 0, 0, '')",
                 principal("epoch = -1", OTHER_DRV)
             ),
         );
@@ -587,7 +650,7 @@ mod tests {
                 format!("UPDATE policies SET policy = x'00' WHERE swarm_id = '{damaged}'"),
                 format!("UPDATE swarm_authority SET authority = 'x' WHERE swarm_id = '{damaged}'"),
             ] {
-                let h = orphaned();
+                let h = adoptable();
                 assert!(changes(&h, &sql));
                 let home = Home::of(&h);
                 let said = home.run(&["swarm", "adopt", "--operator", NEW, "--swarm", BAD]);

@@ -13,7 +13,7 @@ use swarm_kernel_core::ext_paseo::switch::{
 };
 use swarm_kernel_core::ids::{OperatorId, SwarmId};
 use swarm_kernel_core::operator::Verified;
-use swarm_kernel_core::traits::{PrincipalRef, StoreError, SwarmRecord};
+use swarm_kernel_core::traits::{PrincipalRecord, PrincipalRef, StoreError, SwarmRecord};
 use swarm_kernel_proto::adopt::{AdoptRecord, ClosedTransition};
 use swarm_kernel_proto::text::Str;
 
@@ -29,8 +29,8 @@ pub struct AdoptView {
     pub team_title: Option<String>,
     pub operator: OperatorId,
     pub operator_epoch: u64,
-    /// Information only; never part of a check.
-    pub previous_operator: Option<OperatorId>,
+    /// Who got the Swarm last: `operator` itself, or one that is revoked.
+    pub previous_operator: OperatorId,
     /// The live drivers and observers under `operator`.
     pub granted: BTreeSet<PrincipalRef>,
     pub authority: Authority,
@@ -97,6 +97,7 @@ impl<S: Store> Service<S> {
         if held {
             return Err(refused(Reason::OperatorLive));
         }
+        let previous_operator = self.last_operator(operator, swarm, &principals)?;
         let authority = self
             .store
             .authority(swarm)?
@@ -106,7 +107,7 @@ impl<S: Store> Service<S> {
             team_title: authority.ext.registration.map(|r| r.team_title),
             operator,
             operator_epoch: adopter.epoch,
-            previous_operator: self.store.previous_operator(swarm)?,
+            previous_operator,
             granted: principals
                 .iter()
                 .filter(|p| !p.revoked && p.operator == Some(operator))
@@ -126,6 +127,30 @@ impl<S: Store> Service<S> {
             return Ok(AdoptCheck::Already(Box::new(view.record(false)?)));
         }
         Ok(AdoptCheck::Proceed(Box::new(view)))
+    }
+
+    /// Who got the Swarm last, by the audit: `operator` itself, or one that is revoked. Only a
+    /// revocation takes a Swarm away from an operator. So one that is live has lost its grant,
+    /// and so may one that nobody can name: no other operator gets the Swarm then. An operator
+    /// is revoked only when nothing says otherwise, and a grant does.
+    fn last_operator(
+        &self,
+        operator: OperatorId,
+        swarm: &SwarmId,
+        principals: &[PrincipalRecord],
+    ) -> Result<OperatorId, KernelError> {
+        let last = self.store.previous_operator(swarm)?;
+        let last = last.ok_or_else(|| self.damaged(swarm, "audit"))?;
+        let doubtful = principals.iter().any(|p| {
+            matches!(p.id, PrincipalRef::Operator(_)) && p.revoked && p.scopes.contains(swarm)
+        });
+        let over = |p: &PrincipalRecord| {
+            p.id == PrincipalRef::Operator(last) && p.revoked && p.scopes.is_empty()
+        };
+        if doubtful || last != operator && !principals.iter().any(over) {
+            return Err(self.damaged(swarm, "grant"));
+        }
+        Ok(last)
     }
 
     /// `swarm adopt` before the passphrase (SPEC §12.6 step 2): every check, so a run
@@ -179,7 +204,7 @@ impl<S: Store> Service<S> {
                  policy_revision {} lineage_revision {} placement_revision {} driver_epoch {} \
                  closed_transition {} auth_method {} offline true",
                 view.operator,
-                dash(view.previous_operator.map(|p| p.to_string())),
+                view.previous_operator,
                 dash((!names.is_empty()).then(|| names.join(","))),
                 view.authority,
                 view.revisions.mode,
@@ -222,7 +247,7 @@ impl<S: Store> Service<S> {
         }
         self.committed()?;
         Ok(AdoptRecord {
-            previous_operator: view.previous_operator.map(Str),
+            previous_operator: Some(Str(view.previous_operator)),
             granted: Some(view.granted.iter().copied().map(Str).collect()),
             closed_transition: view.transition.as_ref().map(|t| ClosedTransition {
                 transition_id: Str(t.transition_id),

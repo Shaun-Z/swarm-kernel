@@ -152,6 +152,7 @@ mod tests {
         let mut t = Script::new(&[PASS, PASS]);
         let random = Seq(std::sync::atomic::AtomicU8::new(1));
         let store = h.service.store_mut();
+        store.seed_given(&swarm(), FIRST.parse().unwrap()).unwrap();
         operator::set(store, &mut t, &random, &next(), WallMs(NOW)).unwrap();
         h
     }
@@ -201,7 +202,7 @@ mod tests {
             SWARM,
             NEXT,
             "\"fixture-team\"",
-            "earlier operator:      unknown",
+            &format!("earlier operator:      {FIRST} (revoked)"),
             "authority:             kernel",
             "mode_revision:         1",
             "policy_revision:       1",
@@ -296,6 +297,37 @@ mod tests {
         let err = run(&mut h, &mut t, NOW).unwrap_err();
         assert!(err.starts_with("forbidden"), "{err}");
         assert_eq!(t.reads, 0);
+    }
+
+    /// The text says "(revoked)" only of an operator that is: when the grant of a live one is
+    /// lost, nobody else is asked for a passphrase, and that operator reads what happened.
+    #[test]
+    fn a_live_operator_is_never_called_revoked() {
+        let lose = |h: &Harness<SqliteStore>, op: &str| {
+            let dir = h.service.store().dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            let lost = db.execute("DELETE FROM grants WHERE principal = ?1", [op]);
+            assert_eq!(lost, Ok(1));
+        };
+        let mut h = harness();
+        lose(&h, FIRST);
+        let mut t = Script::new(&[PASS]);
+        let err = run(&mut h, &mut t, NOW).unwrap_err();
+        assert!(err.starts_with("corrupt_store"), "{err}");
+        assert_eq!((t.reads, t.shown.as_str(), failures(&h)), (0, "", 0));
+        assert!(!has_swarm(&h));
+
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        run(&mut h, &mut Script::new(&[PASS]), NOW).unwrap();
+        lose(&h, NEXT);
+        let mut t = Script::new(&[PASS]);
+        let record = run(&mut h, &mut t, NOW).unwrap();
+        assert_eq!(record["previous_operator"], json!(NEXT));
+        let line = "earlier operator:      the same operator, which has lost its grant\n";
+        assert!(t.shown.contains(line), "{}", t.shown);
+        assert!(!t.shown.contains("revoked"), "{}", t.shown);
+        assert!(has_swarm(&h));
     }
 
     /// `operator approve` issues no grant for an adoption.

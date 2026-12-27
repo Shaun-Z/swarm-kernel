@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use swarm_kernel_core::asked::Used;
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
-use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{Intent, LifecycleWrite, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
@@ -115,6 +115,9 @@ pub trait FixtureStore: Store + Sized {
     fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String>;
     /// Grants `swarm` to the stored principal `who`, as registration does.
     fn seed_scope(&mut self, who: PrincipalRef, swarm: SwarmId) -> Result<(), String>;
+    /// The audit event of a registration of `swarm` by `operator`. A Swarm that a fixture seeds
+    /// has none, and nobody adopts it then (SPEC §12.6).
+    fn seed_given(&mut self, swarm: &SwarmId, operator: OperatorId) -> Result<(), String>;
     /// Stores a passphrase record without checks (gating fixtures).
     fn seed_passphrase(
         &mut self,
@@ -209,6 +212,10 @@ impl FixtureStore for MemoryStore {
     }
     fn seed_scope(&mut self, who: PrincipalRef, swarm: SwarmId) -> Result<(), String> {
         MemoryStore::seed_scope(self, who, swarm);
+        Ok(())
+    }
+    fn seed_given(&mut self, swarm: &SwarmId, operator: OperatorId) -> Result<(), String> {
+        MemoryStore::seed_given(self, swarm, operator);
         Ok(())
     }
     fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String> {
@@ -502,6 +509,9 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_scope(&mut self, who: PrincipalRef, swarm: SwarmId) -> Result<(), String> {
         SqliteStore::seed_scope(self, &who, &swarm).map_err(err)
+    }
+    fn seed_given(&mut self, swarm: &SwarmId, operator: OperatorId) -> Result<(), String> {
+        SqliteStore::seed_given(self, swarm, operator).map_err(err)
     }
     fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String> {
         SqliteStore::all_grants(self).map_err(err)

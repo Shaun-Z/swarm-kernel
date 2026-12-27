@@ -2664,6 +2664,20 @@ impl MemoryStore {
         self.t.grants.insert((who, swarm));
     }
 
+    /// Writes the audit event of a registration of `swarm` by `operator` (test-only).
+    pub fn seed_given(&mut self, swarm: &SwarmId, operator: OperatorId) {
+        self.t.audit.push(AuditRow {
+            at: WallMs(0),
+            swarm: Some(*swarm),
+            delivery: None,
+            event: AuditEvent {
+                kind: "swarm.registered",
+                detail: swarm.to_string(),
+            },
+            actor: Actor::Principal(PrincipalRef::Operator(operator)),
+        });
+    }
+
     /// Inserts a grant exactly as given (test-only, as the SQLite fixture).
     pub fn seed_grant(&mut self, g: &Grant) -> Result<(), StoreError> {
         self.t.operator_grants.insert(g.grant_id, g.clone());

@@ -1014,20 +1014,31 @@ impl SwitchStore for SqliteStore {
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
         self.read(Of::Nobody("audit"), |c| {
-            // The kernel is stopped when this runs: a scan of the audit is fine. A column that
-            // cannot be read names nobody.
-            let text = |r: &rusqlite::Row<'_>, i| r.get::<_, String>(i).unwrap_or_default();
+            // The kernel is stopped when this runs: a scan of the audit is fine.
             let [created, registered, adopted] = GIVEN_EVENTS;
-            let last = c
-                .query_row(
-                    "SELECT kind, actor, detail FROM audit
-                     WHERE swarm = ?1 AND kind IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
-                    params![swarm.to_string(), created, registered, adopted],
-                    |r| Ok((text(r, 0), text(r, 1), text(r, 2))),
+            let mut stmt = c
+                .prepare(
+                    "SELECT swarm, kind, actor, detail FROM audit NOT INDEXED
+                     WHERE swarm = ?1 OR kind IN (?2, ?3, ?4) ORDER BY id DESC",
                 )
-                .optional()
                 .map_err(|e| sql_err(&e))?;
-            Ok(last.and_then(|(kind, actor, detail)| operator_given(&kind, &actor, &detail)))
+            let mut rows = stmt
+                .query(params![swarm.to_string(), created, registered, adopted])
+                .map_err(|e| sql_err(&e))?;
+            while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+                let text = |i| row.get::<_, String>(i).ok();
+                let of = text(0).and_then(|s| s.parse::<SwarmId>().ok());
+                let (Some(of), Some(kind)) = (of, text(1)) else {
+                    return Ok(None);
+                };
+                if of == *swarm && GIVEN_EVENTS.contains(&kind.as_str()) {
+                    let (Some(actor), Some(detail)) = (text(2), text(3)) else {
+                        return Ok(None);
+                    };
+                    return Ok(operator_given(&kind, &actor, &detail));
+                }
+            }
+            Ok(None)
         })
     }
 

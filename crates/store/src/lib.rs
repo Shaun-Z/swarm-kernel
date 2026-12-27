@@ -4009,6 +4009,22 @@ impl SqliteStore {
             .map(drop)
     }
 
+    /// Writes the audit event of a registration of `swarm` by `operator` (test-only).
+    pub fn seed_given(
+        &mut self,
+        swarm: &SwarmId,
+        operator: swarm_kernel_core::ids::OperatorId,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO audit (at, swarm, kind, detail, actor)
+                 VALUES (0, ?1, 'swarm.registered', ?1, ?2)",
+                params![swarm.to_string(), operator.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
     /// Inserts the Swarm with the record of a never-switched Swarm (`native`, `off`,
     /// revision 0), as registration and the v6 migration create it.
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {

@@ -353,6 +353,10 @@ impl SqliteStore {
     /// Damage of a hand-back stops no Swarm. When it hides what an offline downgrade left,
     /// `native` with a higher revision than anything readable is what that downgrade leaves.
     /// It gives the kernel no power. `kernel` still needs the switch that says so.
+    ///
+    /// The number that the last hand-back left beside its record is asked too, but only to
+    /// refuse: an authority from before that hand-back was put back from a copy, also when the
+    /// record is lost. It never makes an authority right that the rest does not explain.
     fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         // What each change left: the revision, and whether the Swarm was `kernel`.
         let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
@@ -430,6 +434,15 @@ impl SqliteStore {
             self.damaged(Some(*swarm), "handback");
             unread.insert(*swarm);
         }
+        // A row whose number cannot be read proves nothing.
+        let mut handed_back: BTreeMap<SwarmId, i64> = BTreeMap::new();
+        let sql = "SELECT swarm_id, mode_revision FROM paseo_handed_back NOT INDEXED";
+        self.each(sql, |row| {
+            if let (Some(swarm), Ok(revision)) = (swarms.registered_at(row, 0), row.get(1)) {
+                handed_back.insert(swarm, revision);
+            }
+            Ok(())
+        })?;
         // A row that is missing on one side is no number, and marks its Swarm.
         let sql = "SELECT swarm_id, authority = 'kernel',
                        iif(origin = 'created', 0, mode_revision), origin = 'created'
@@ -451,7 +464,11 @@ impl SqliteStore {
                 None => (0, created),
             };
             let hidden = !kernel && !created && revision > left.0 && unread.contains(&swarm);
-            if (revision, kernel) != left && !hidden {
+            // The hand-back left `native` with this revision, and only a switch goes on from it.
+            let before_it = handed_back
+                .get(&swarm)
+                .is_some_and(|&n| n > revision || kernel && n == revision);
+            if before_it || (revision, kernel) != left && !hidden {
                 self.damaged(Some(swarm), "authority");
             }
             Ok(())

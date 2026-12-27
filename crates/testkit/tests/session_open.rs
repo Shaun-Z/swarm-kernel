@@ -955,10 +955,15 @@ mod tests {
             f["lineage"] = json!([]);
             let mut h = authority_harness::<S>(&f).expect("harness");
             ok(&open(&mut h, &params("bob", &Value::Null, 1), 1));
-            let op = PrincipalRef::Operator(OP.parse().expect("op"));
+            let first: OperatorId = OP.parse().expect("op");
+            let swarm = h.swarm;
+            h.service
+                .store_mut()
+                .seed_given(&swarm, first)
+                .expect("event");
+            let op = PrincipalRef::Operator(first);
             h.service.revoke_principal(&op).expect("revoke");
             let next: OperatorId = OP3.parse().expect("op");
-            let swarm = h.swarm;
             let AdoptCheck::Proceed(view) = h.service.adopt_check(next, &swarm).expect("view")
             else {
                 panic!("already adopted");

@@ -730,8 +730,12 @@ impl<S: Store> Service<S> {
         }
         self.contain_damage();
         let scoped: BTreeSet<SwarmId> = self.scoped_swarms(caller)?.into_iter().collect();
-        let mut granted = caller.scopes.clone();
-        granted.extend(self.store.granted_swarms(caller.principal)?);
+        let stored: BTreeSet<SwarmId> = self
+            .store
+            .granted_swarms(caller.principal)?
+            .into_iter()
+            .collect();
+        let granted: BTreeSet<SwarmId> = caller.scopes.union(&stored).copied().collect();
         let unnamed = |met: &BTreeSet<Damage>, kind| {
             met.contains(&Damage {
                 whose: Whose::Nobody,
@@ -748,8 +752,8 @@ impl<S: Store> Service<S> {
             } else if scoped.contains(&swarm) {
                 let read = self.list_records(&swarm);
                 self.contained(read)?
-            } else if unnamed(&met, "swarm") {
-                // Its record may be the one that cannot be read.
+            } else if unnamed(&met, "swarm") || stored.contains(&swarm) {
+                // Its record may be the one that cannot be read, or it is lost.
                 None
             } else {
                 continue;

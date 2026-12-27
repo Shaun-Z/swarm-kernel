@@ -577,8 +577,9 @@ pub trait SwitchStore {
     /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
     /// compared value changed or the transition is not open.
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError>;
-    /// Who had the Swarm before an adoption (SPEC §12.6), by the last of its
-    /// [`GIVEN_EVENTS`]. `None` when that names no operator. Information only.
+    /// Who got the Swarm last (SPEC §12.6), by the last of its [`GIVEN_EVENTS`]. `None` when
+    /// there is none, when it names no operator, and when a later event may be one: its kind or
+    /// its Swarm cannot be read.
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
     /// What the last hand-back of `swarm` left, when it is certain that `last_origin_seq` is the
     /// highest number of its node: the row can be read, the node's counter is the same (no

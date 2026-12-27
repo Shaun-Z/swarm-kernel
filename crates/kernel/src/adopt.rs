@@ -19,9 +19,13 @@ pub const COMMAND: &str = "swarm adopt";
 /// JSON-encoded, so no control character reaches the terminal.
 pub fn summary(v: &AdoptView) -> String {
     let quoted = |s: &str| Value::String(s.to_owned()).to_string();
-    let previous = v
-        .previous_operator
-        .map_or_else(|| "unknown".to_owned(), |p| format!("{p} (revoked)"));
+    // `adopt_check` found it to be one of the two.
+    let last = v.previous_operator;
+    let previous = if last == v.operator {
+        "the same operator, which has lost its grant".to_owned()
+    } else {
+        format!("{last} (revoked)")
+    };
     let granted: Vec<String> = v.granted.iter().map(ToString::to_string).collect();
     let granted = if granted.is_empty() {
         "none (create them under this operator before or after)".to_owned()

@@ -18,7 +18,8 @@ pub struct AdoptRecord {
     pub adopted: bool,
     pub swarm_id: Str<SwarmId>,
     pub operator: Str<OperatorId>,
-    /// Who had the Swarm before, if the store still says so. Information only.
+    /// Who got the Swarm last: one that is revoked, or `operator` itself. Absent when nothing
+    /// was adopted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_operator: Option<Str<OperatorId>>,
     /// The live drivers and observers under `operator` that got the Swarm too.

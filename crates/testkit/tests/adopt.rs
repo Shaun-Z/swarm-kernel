@@ -253,19 +253,19 @@ mod tests {
             let out = serde_json::to_value(k.adopt(op, &swarm()).unwrap()).unwrap();
             let at = out["adopted_at_ms"].clone();
             let expected = json!({"format": 1, "adopted": true, "swarm_id": SWARM,
-                "operator": op.to_string(),
+                "operator": op.to_string(), "previous_operator": OP,
                 "granted": [driver.to_string(), observer.to_string()],
                 "authority": authority, "mode_revision": 1, "policy_revision": 1,
                 "lineage_revision": 0, "placement_revision": 0, "driver_epoch": 0,
                 "adopted_at_ms": at});
-            // The fixture seeded the Swarm without a registration: nobody is known.
             assert_eq!(out, expected);
             assert_eq!(k.record(), before);
             let all = [PrincipalRef::Operator(op), driver, observer];
             assert_eq!(k.holders(&swarm()), BTreeSet::from(all));
             let audits = k.audits("swarm.adopted");
             assert_eq!(audits.len(), 1);
-            let start = format!("operator {op} previous_operator - granted {driver},{observer} ");
+            let start =
+                format!("operator {op} previous_operator {OP} granted {driver},{observer} ");
             assert!(audits[0].starts_with(&start), "{}", audits[0]);
             let end = "closed_transition - auth_method token+passphrase offline true";
             assert!(audits[0].ends_with(end), "{}", audits[0]);
@@ -275,7 +275,7 @@ mod tests {
             let again = serde_json::to_value(k.adopt(op, &swarm()).unwrap()).unwrap();
             let mut expected = expected;
             expected["adopted"] = json!(false);
-            for absent in ["granted", "adopted_at_ms"] {
+            for absent in ["previous_operator", "granted", "adopted_at_ms"] {
                 expected.as_object_mut().unwrap().remove(absent);
             }
             assert_eq!(again, expected);
@@ -730,40 +730,167 @@ mod tests {
         assert_eq!(second.previous_operator.map(|p| p.0), Some(b));
     }
 
-    /// The name comes from the audit, which is never pruned, and not from the stored
-    /// operations. An actor that is no operator or cannot be read is left out, and the
-    /// adoption goes on.
+    /// Runs `sql` in the ledger of `k` as damage does: nothing checks it.
+    fn damage(k: &Kit<SqliteStore>, sql: &str) {
+        let dir = k.h.service.store().dir().unwrap().to_owned();
+        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+        let guards: Vec<(String, String)> = db
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        db.execute_batch("PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF")
+            .unwrap();
+        for (name, _) in &guards {
+            db.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+        }
+        let before = db.total_changes();
+        db.execute_batch(sql).unwrap();
+        assert!(db.total_changes() > before, "{sql}");
+        for (_, sql) in &guards {
+            db.execute_batch(sql).unwrap();
+        }
+    }
+
+    /// What an adoption by a new operator, who has a driver, says after `sql`: who had the
+    /// Swarm, or the error. A refusal gives nothing to anybody.
+    fn adopted_after(
+        k: &mut Kit<SqliteStore>,
+        s: &SwarmId,
+        sql: &str,
+    ) -> Result<OperatorId, ErrorCode> {
+        damage(k, sql);
+        let new = k.operator();
+        k.create(Some(new), PrincipalKind::Driver);
+        let before = k.snapshot();
+        let got = k.adopt(new, s);
+        if got.is_err() {
+            assert_eq!(k.snapshot(), before, "{sql}");
+        }
+        got.map(|r| r.previous_operator.unwrap().0)
+            .map_err(|e| e.code())
+    }
+
+    /// The audit says who got the Swarm last, and not the stored operations. When it names
+    /// nobody, or a later event that cannot be read may name another one, a live operator may
+    /// have lost its grant: nobody adopts (SPEC §12.6).
     #[test]
-    fn the_previous_operator_is_the_actor_in_the_audit() {
-        let of = |sql: &str| {
-            let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
-            let dir = k.h.service.store().dir().unwrap().to_owned();
-            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
-            // Damage, which the trigger against updates of the audit would stop.
-            let guard: String = db
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE name = 'audit_no_update'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            db.execute_batch(&format!("DROP TRIGGER audit_no_update; {sql}; {guard}"))
-                .unwrap();
-            let b = k.operator();
-            let record = k.adopt(b, &s).unwrap();
-            let named = record.previous_operator.map(|p| p.0);
-            assert!(named.is_none_or(|p| p == maker), "{named:?}");
-            named.is_some()
+    fn nobody_adopts_when_the_last_operator_is_not_known() {
+        let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
+        let got = adopted_after(&mut k, &s, "DELETE FROM operations");
+        assert_eq!(got, Ok(maker));
+        let of = |set: &str| format!("UPDATE audit SET {set} WHERE kind = 'swarm.created'");
+        // A second event, whose operator is revoked too.
+        let later = |swarm: &str, kind: &str| {
+            format!(
+                "INSERT INTO audit (at, swarm, kind, detail, actor)
+                 SELECT at, {swarm}, {kind}, detail, actor FROM audit WHERE kind = 'swarm.created'"
+            )
         };
-        assert!(of("DELETE FROM operations"));
-        for actor in [
-            "'kernel'",
-            "'drv_0123456789ABCDEFGHJKMNPQRS'",
-            "''",
-            "CAST(x'ff' AS TEXT)",
+        for sql in [
+            of("actor = 'kernel'"),
+            of("actor = 'drv_0123456789ABCDEFGHJKMNPQRS'"),
+            of("actor = ''"),
+            of("actor = CAST(x'ff' AS TEXT)"),
+            of("detail = CAST(x'ff' AS TEXT)"),
+            of("kind = 'x'"),
+            of("swarm = 'x'"),
+            of("swarm = NULL"),
+            of(&format!("swarm = '{SWARM}'")),
+            "DELETE FROM audit WHERE kind = 'swarm.created'".to_owned(),
+            later("swarm", "'swarm.adopted'"),
+            later("swarm", "CAST(x'ff' AS TEXT)"),
+            later("'x'", "kind"),
+            later("NULL", "kind"),
         ] {
-            let sql = format!("UPDATE audit SET actor = {actor} WHERE kind = 'swarm.created'");
-            assert!(!of(&sql), "{actor}");
+            let (mut k, _, s) = created_and_orphaned::<SqliteStore>();
+            let got = adopted_after(&mut k, &s, &sql);
+            assert_eq!(got, Err(ErrorCode::CorruptStore), "{sql}");
+        }
+        // The same event of another Swarm says nothing about this one.
+        let (mut k, maker, s) = created_and_orphaned::<SqliteStore>();
+        let sql = later(&format!("'{SWARM}'"), "kind");
+        assert_eq!(adopted_after(&mut k, &s, &sql), Ok(maker));
+    }
+
+    /// Only a revocation takes a Swarm away from an operator. One that is live has lost its
+    /// grant, and nobody else gets the Swarm for it, whether it has a driver or not (SPEC
+    /// §12.6). It gets the Swarm back itself.
+    #[test]
+    fn a_live_operator_keeps_a_swarm_whose_grant_was_lost() {
+        let elsewhere = "swarm_7123456789ABCDEFGHJKMNPQRS";
+        for driver in [true, false] {
+            for (sql, kept) in [
+                (format!("DELETE FROM grants WHERE principal = '{OP}'"), true),
+                (
+                    format!("UPDATE grants SET swarm_id = '{elsewhere}' WHERE principal = '{OP}'"),
+                    true,
+                ),
+                // The driver that is left says so too.
+                (
+                    format!("DELETE FROM grants WHERE swarm_id = '{SWARM}'"),
+                    true,
+                ),
+                (
+                    format!(
+                        "DELETE FROM grants WHERE principal = '{OP}';
+                         DELETE FROM principals WHERE principal_id = '{OP}'"
+                    ),
+                    false,
+                ),
+            ] {
+                let mut k = Kit::<SqliteStore>::new("kernel");
+                if !driver {
+                    damage(
+                        &k,
+                        &format!(
+                            "DELETE FROM grants WHERE principal = '{DRV}';
+                             DELETE FROM principals WHERE principal_id = '{DRV}'"
+                        ),
+                    );
+                }
+                let got = adopted_after(&mut k, &swarm(), &sql);
+                assert_eq!(got, Err(ErrorCode::CorruptStore), "{driver} {sql}");
+                let own = k.adopt(OP.parse().unwrap(), &swarm());
+                let own = own.map(|r| r.previous_operator.map(|p| p.0.to_string()));
+                let expected = if kept {
+                    Ok(Some(OP.to_owned()))
+                } else {
+                    Err(KernelError::Forbidden)
+                };
+                assert_eq!(own, expected, "{driver} {sql}");
+            }
+        }
+    }
+
+    /// A revocation takes every Swarm away. So an operator that reads as revoked and has one,
+    /// this or another, may be live.
+    #[test]
+    fn a_revoked_operator_that_has_a_swarm_is_doubted() {
+        let grant = |who: &str, swarm: &str| {
+            format!(
+                "INSERT INTO grants (principal, swarm_id, attach_epoch, worker_generation, kinds)
+                 VALUES ('{who}', '{swarm}', 0, 0, '')"
+            )
+        };
+        let elsewhere = "swarm_7123456789ABCDEFGHJKMNPQRS";
+        for swarm_id in [SWARM, elsewhere] {
+            let mut k = Kit::<SqliteStore>::orphaned("kernel");
+            let got = adopted_after(&mut k, &swarm(), &grant(OP, swarm_id));
+            assert_eq!(got, Err(ErrorCode::CorruptStore), "{swarm_id}");
+        }
+        // Another revoked operator: only a grant of this Swarm matters.
+        for (swarm_id, expected) in [
+            (SWARM, Err(ErrorCode::CorruptStore)),
+            (elsewhere, Ok(OP.parse().unwrap())),
+        ] {
+            let mut k = Kit::<SqliteStore>::orphaned("kernel");
+            let other = k.operator();
+            k.revoke(other);
+            let got = adopted_after(&mut k, &swarm(), &grant(&other.to_string(), swarm_id));
+            assert_eq!(got, expected, "{swarm_id}");
         }
     }
 
@@ -1000,8 +1127,11 @@ mod tests {
 
     impl<S: FixtureStore> Kit<S> {
         fn of(fixture: &Value) -> Self {
+            let mut h = authority_harness::<S>(fixture).unwrap();
+            let store = h.service.store_mut();
+            store.seed_given(&swarm(), OP.parse().unwrap()).unwrap();
             Self {
-                h: authority_harness::<S>(fixture).unwrap(),
+                h,
                 random: SeededRandom::new(91),
             }
         }
