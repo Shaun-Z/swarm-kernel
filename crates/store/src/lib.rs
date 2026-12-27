@@ -2013,13 +2013,12 @@ fn end_damaged_sessions(
     Ok(())
 }
 
-/// Ends one session that [`ControlStore::damaged_sessions`] returned. What changed since is
-/// a `Conflict`.
-pub(crate) fn end_damaged_in(
+/// Whether the row of a session that [`ControlStore::damaged_sessions`] returned is still the
+/// same and still damaged. What changed since is a `Conflict`.
+pub(crate) fn still_damaged_in(
     tx: &Tx<'_>,
     swarm: &SwarmId,
     end: &swarm_kernel_core::lineage::DamagedEnd,
-    at: WallMs,
 ) -> Result<(), StoreError> {
     let (rows, _) = live::damaged(
         tx,
@@ -2030,7 +2029,7 @@ pub(crate) fn end_damaged_in(
     if !matches!(&rows[..], [row] if row.session == end.session) {
         return Err(StoreError::Conflict);
     }
-    live::end_damaged(tx, &end.session, Some(swarm), end.reason, at)
+    Ok(())
 }
 
 /// Commits one Swarm's part of a revocation. A record that turns out to be damaged

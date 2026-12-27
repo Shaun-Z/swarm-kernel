@@ -822,7 +822,11 @@ pub(crate) fn commit_in(
         crate::end_session_in(tx, end, w.at)?;
     }
     for end in &w.damaged_ends {
-        crate::end_damaged_in(tx, &w.swarm, end, w.at)?;
+        crate::still_damaged_in(tx, &w.swarm, end)?;
+    }
+    // Two rows can be damage only beside each other, so all are compared before one ends.
+    for end in &w.damaged_ends {
+        crate::live::end_damaged(tx, &end.session, Some(&w.swarm), end.reason, w.at)?;
     }
     if let Some(session) = &w.session {
         bind_session_in(tx, faults, session, w.same_agent, w.at)?;
