@@ -168,6 +168,25 @@ mod tests {
             })
         }
 
+        /// `attached` and `attach_epoch` of the driver's row in `swarm.status`.
+        fn row(&mut self, connection: u64) -> (bool, Value) {
+            let status = self.done(connection, "swarm.status", &json!({"swarm_id": SWARM}));
+            let row = &status["drivers"][0];
+            assert_eq!(row["driver_id"], json!(DRV), "{status}");
+            let attached = row["attached"].as_bool().expect("a bool");
+            (attached, row["attach_epoch"].clone())
+        }
+
+        /// How many sessions `driver.reconcile` calls stale when the driver sends one, and when
+        /// it sends none.
+        fn stale(&mut self, connection: u64) -> [usize; 2] {
+            let one = self.valid("driver", "driver.reconcile");
+            [one, json!({"sessions": [], "deliveries": []})].map(|p| {
+                let r = self.done(connection, "driver.reconcile", &p);
+                r["stale_sessions"].as_array().expect("a list").len()
+            })
+        }
+
         /// How many deliveries `driver.lease` gives.
         fn leases(&mut self, connection: u64) -> usize {
             let all = self.done(connection, "driver.lease", &json!({"max": 16}));
@@ -561,9 +580,9 @@ mod tests {
             "`driver.lease` names no Swarm: it returns nothing of a `kernel` Swarm that the \
              connection is not attached to. So an empty answer does not say that the connection \
              is still attached.",
-            "A driver compares its own `attach_epoch` with the one in its row of `swarm.status`, \
-             or goes by `stale_sessions` of `driver.reconcile`; `attached: true` alone can mean \
-             a newer connection of the same driver.",
+            "It is attached only when its row in `swarm.status` has `attached: true` and its own \
+             `attach_epoch`. `stale_sessions` of `driver.reconcile` shows it too, but only to a \
+             driver that sends a session.",
         ];
         let native = [
             (SPEC, "`driver.lease` returns nothing of it."),
@@ -593,6 +612,8 @@ mod tests {
         assert_eq!(w.leases(1), 1, "mail waits");
 
         let mut w = World::with_free_mail();
+        let (attached, own) = w.row(1);
+        assert!(attached);
         let p = w.valid("driver", "driver.attach");
         let new = w.done(2, "driver.attach", &p);
         assert_eq!(w.leases(1), 0, "superseded");
@@ -602,18 +623,23 @@ mod tests {
             [not_found.clone(), "attachment_revoked".into()]
         );
         assert_eq!(w.reports(2)[0], "stale_lease");
-        let status = w.done(1, "swarm.status", &json!({"swarm_id": SWARM}));
-        let row = &status["drivers"][0];
-        assert_eq!(row["attached"], json!(true), "{status}");
-        assert_eq!(row["attach_epoch"], new["attach_epoch"], "of the new one");
-        let p = w.valid("driver", "driver.reconcile");
-        let stale = w.done(1, "driver.reconcile", &p);
-        assert_eq!(
-            stale["stale_sessions"],
-            json!([{"session_id": ALICE, "epoch": 1}])
-        );
-        let own = w.done(2, "driver.reconcile", &p);
-        assert_eq!(own["stale_sessions"], json!([]));
+        // `attached: true` is said of the new connection. Only the number tells the old one.
+        assert_eq!(w.row(1), (true, new["attach_epoch"].clone()));
+        assert_ne!(new["attach_epoch"], own);
+        assert_eq!(w.stale(1), [1, 0]);
+        assert_eq!(w.stale(2), [0, 0]);
+
+        // After a switch away and back the number is still the own one, and only `attached`
+        // tells it. A switch raises `driver_epoch`.
+        let mut w = World::with_free_mail();
+        let (_, own) = w.row(1);
+        let row = w.h.service.store().authority(&w.h.swarm).expect("read");
+        let mut row = row.expect("a row");
+        row.driver_epoch = row.driver_epoch.saturating_add(1);
+        FixtureStore::seed_authority(w.h.service.store_mut(), row).expect("seed");
+        assert_eq!(w.leases(1), 0, "after a switch");
+        assert_eq!(w.row(1), (false, own));
+        assert_eq!(w.stale(1), [1, 0]);
 
         for name in ["Managed `native`", "Never-switched `native`"] {
             let mut w = World::with_free_mail().becomes(name);

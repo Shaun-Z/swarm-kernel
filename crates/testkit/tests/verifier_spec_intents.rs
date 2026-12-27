@@ -5,6 +5,7 @@
 //! cause under exactly the condition that the cell gives.
 
 const SPEC: &str = include_str!("../../../protocol/SPEC.md");
+const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 
 #[cfg(test)]
 mod tests {
@@ -28,7 +29,7 @@ mod tests {
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
 
-    use super::SPEC;
+    use super::{EXT, SPEC};
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
@@ -723,13 +724,147 @@ mod tests {
     #[test]
     fn the_text_says_which_work_leaked_cancels() {
         leaked(&mut Seen::new());
-        let rule = "`pending` work that this driver readably never leased, and of which no \
-            earlier lease may have run (`outcome_unknown` is not set), is `cancelled`. Any other \
-            is `failed`, with a `cleanup`";
+        let rule = "Such a `create` or `reset` that is `pending`, that this driver readably \
+            never leased, and of which no earlier lease may have run (`outcome_unknown` is not \
+            set), is `cancelled`. Any other is `failed`, with a `cleanup`";
         assert_eq!(SPEC.matches(rule).count(), 1);
         assert_eq!(
             SPEC.matches("work that readably nobody has leased").count(),
             0
         );
+    }
+
+    /// The extension's §12.2 says the same of its own kinds: a `publish` ends only because of
+    /// what it waits for, whoever leased the `publish`, and a `workspace` goes on.
+    #[test]
+    fn the_text_says_what_leaked_does_to_a_publish_and_a_workspace() {
+        let rule = "A `publish` ends only when it waits for work that ends or that the driver \
+            ever leased: it is `cancelled` when it is `pending` and no lease may have run \
+            (`outcome_unknown` is not set), else `failed`, and there is no `cleanup`. A \
+            `workspace` waits for nothing, so it goes on.";
+        assert_eq!(EXT.matches(rule).count(), 1);
+
+        let thief = DriverId::from_u128(1);
+        let swarm: SwarmId = SWARM.parse().expect("an ID");
+        let (it, other) = (IntentId::from_u128(2), IntentId::from_u128(3));
+        let honest = LastLease::By(DriverId::from_u128(7));
+        let leases = [
+            (0, LastLease::None),
+            (1, honest),
+            (1, LastLease::By(thief)),
+            (2, honest),
+        ];
+        let theirs = Placed::By(Some(PlacementOrigin::Driver(thief, it)));
+        // The work that it waits for, and whether that ends it.
+        let waits = [
+            None,
+            Some((IntentState::Pending, leases[0], Placed::Nowhere, false)),
+            Some((IntentState::Dispatching, leases[1], Placed::Nowhere, false)),
+            Some((IntentState::Done, leases[1], Placed::Nowhere, false)),
+            // It ends itself: it is to run where the holder said.
+            Some((IntentState::Pending, leases[0], theirs, true)),
+            Some((IntentState::Dispatching, leases[2], Placed::Nowhere, true)),
+            // Over, and the driver leased it, or can have.
+            Some((IntentState::Done, leases[2], Placed::Nowhere, true)),
+            Some((IntentState::Done, leases[3], Placed::Nowhere, true)),
+        ];
+        let row = |id, kind, state, (n, lease): (u64, LastLease), placed, on: Vec<IntentId>| {
+            // Also a `publish` has here what a `cleanup` needs, so that one would be seen.
+            IntentRow {
+                key: id,
+                id: Some(id),
+                swarm: Some(swarm),
+                kind: Some(kind),
+                origin: Some(IntentOrigin::Placement),
+                state: Some(state),
+                outcome_unknown: Some(false),
+                lease_epoch: Some(n),
+                lease,
+                pin: None,
+                member: Some("alice".parse().expect("a name")),
+                generation: Some(None),
+                replay_key: Some("k".parse().expect("a key")),
+                binding_kind: Some("paseo".parse().expect("a kind")),
+                session: None,
+                depends_on: Some(on),
+                placed,
+            }
+        };
+        let open = IntentState::ALL.iter().filter(|s| !s.is_terminal());
+        let mut met = BTreeMap::new();
+        for (&state, lease) in open.flat_map(|s| leases.map(|lease| (s, lease))) {
+            for (kind, wait) in waits
+                .map(|w| (IntentKind::Publish, w))
+                .into_iter()
+                .chain([(IntentKind::Workspace, None)])
+            {
+                for unknown in [false, true] {
+                    let never = lease.0 == 0;
+                    if never && (state != IntentState::Pending || unknown) {
+                        continue;
+                    }
+                    let on = wait.iter().map(|_| other).collect();
+                    let mut mine = row(it, kind, state, lease, theirs, on);
+                    mine.outcome_unknown = Some(unknown);
+                    let first = wait.map(|(state, lease, placed, _)| {
+                        row(other, IntentKind::Rebind, state, lease, placed, Vec::new())
+                    });
+                    let all: Vec<_> = [Some(mine), first].into_iter().flatten().collect();
+                    let work = all.iter().map(|i| {
+                        let work = WorkRow {
+                            state: i.state,
+                            lease_epoch: i.lease_epoch,
+                            lease: i.lease,
+                            depends_on: i.depends_on.clone(),
+                        };
+                        (i.key, work)
+                    });
+                    let found = Found {
+                        authority: [(swarm, Authority::Kernel)].into(),
+                        principals: [PrincipalRef::Driver(DriverId::from_u128(7))].into(),
+                        work: work.collect(),
+                        // Only what is not over is in the list of the open work.
+                        intents: (all.iter())
+                            .filter(|i| i.state.is_some_and(|s| !s.is_terminal()))
+                            .cloned()
+                            .collect(),
+                        ..Found::default()
+                    };
+                    let mut told = Leaked::default();
+                    let (plan, _) =
+                        plan(thief, WallMs(1), &found, &NoForms, &mut told).expect("a plan");
+                    let what = format!("{kind} {state} {lease:?} {unknown} after {wait:?}");
+                    let settled = |id| {
+                        plan.steps.iter().find_map(|s| match &s.change {
+                            Change::SettleIntent(key, to, _) if *key == id => Some(*to),
+                            _ => None,
+                        })
+                    };
+                    let is = settled(it);
+                    let ends = wait.is_some_and(|w| w.3);
+                    let cancelled = state == IntentState::Pending && !unknown;
+                    let said = ends.then_some(if cancelled {
+                        IntentState::Cancelled
+                    } else {
+                        IntentState::Failed
+                    });
+                    assert_eq!(is, said, "{what}");
+                    // A `cleanup` only for the other work, when that ran and ends here.
+                    let cleanups = (plan.steps.iter())
+                        .filter(|s| matches!(s.change, Change::IssueIntent(_)))
+                        .count();
+                    let ran = settled(other) == Some(IntentState::Failed);
+                    assert_eq!(cleanups, usize::from(ran), "{what}");
+                    let n: &mut usize = met
+                        .entry((kind.as_str(), is.map(IntentState::as_str)))
+                        .or_default();
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+        // Each of the four answers of the text was met.
+        let met: Vec<_> = met.into_keys().collect();
+        let publish = [None, Some("cancelled"), Some("failed")].map(|to| ("publish", to));
+        assert_eq!(met, [&publish[..], &[("workspace", None)]].concat());
     }
 }

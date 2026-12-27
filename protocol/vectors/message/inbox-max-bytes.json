@@ -2,7 +2,7 @@
   "id": "inbox-max-bytes",
   "spec_section": "15.9",
   "applies_to": "kernel",
-  "description": "SPEC §15.9 max_bytes: 0 is refused and marks nothing; a page always has its first item, also above the bound, and then carries next_cursor; only the listed message is exposed; a large bound changes nothing.",
+  "description": "SPEC §15.9 max_bytes: 0 is refused and marks nothing; a page always has its first item, also when it alone is above the bound; the item that no longer fits ends the page, which carries next_cursor, and is not marked as exposed.",
   "input": {
     "fixture": {
       "clock": {
@@ -210,14 +210,6 @@
         "params": {
           "max_bytes": 1
         }
-      },
-      {
-        "name": "all",
-        "session_of": "i",
-        "method": "message.inbox",
-        "params": {
-          "max_bytes": 1000000
-        }
       }
     ]
   },
@@ -234,16 +226,10 @@
           "items",
           "next_cursor"
         ]
-      },
-      {
-        "name": "all",
-        "result_has": [
-          "items"
-        ],
-        "result_absent": [
-          "next_cursor"
-        ]
       }
-    ]
+    ],
+    "audit_counts": {
+      "message.exposed": 1
+    }
   }
 }
