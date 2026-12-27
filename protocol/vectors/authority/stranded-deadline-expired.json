@@ -257,7 +257,8 @@
             {
               "name": "uncertain",
               "result": {
-                "state": "uncertain"
+                "state": "uncertain",
+                "outcome_unknown": true
               }
             },
             {
@@ -396,7 +397,8 @@
                 "resolved": [
                   {
                     "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-                    "state": "handed_off"
+                    "state": "handed_off",
+                    "outcome_unknown": true
                   }
                 ],
                 "stale_sessions": []

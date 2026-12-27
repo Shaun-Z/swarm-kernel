@@ -294,7 +294,8 @@
         },
         {
           "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
-          "state": "failed"
+          "state": "failed",
+          "outcome_unknown": true
         }
       ],
       "stale_sessions": []

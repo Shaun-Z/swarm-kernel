@@ -201,7 +201,8 @@
       {
         "name": "r",
         "result": {
-          "state": "uncertain"
+          "state": "uncertain",
+          "outcome_unknown": true
         }
       },
       {

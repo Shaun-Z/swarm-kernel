@@ -220,7 +220,8 @@
       {
         "name": "requeue-at-hard-end",
         "result": {
-          "state": "queued"
+          "state": "queued",
+          "outcome_unknown": true
         },
         "delivery_states": {
           "dlv_0123456789ABCDEFGHJKMNPQRS": {
