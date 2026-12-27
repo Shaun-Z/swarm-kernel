@@ -6,7 +6,7 @@ Evidence labels follow `docs/harness-surfaces.md`: **[Obs]** seen here, **[Doc]*
 
 ## 1. What the server must do
 
-`swarm-kernel mcp` is a stdio MCP server (ADR 261221-232657 Q1; "Lead decisions": stdio only, because HTTP would open a network service). The harness starts it as a child process. It connects to the kernel over local IPC as a **session principal** (SPEC §15.3) and offers a few tools: `send`, `inbox`, `read`, `ack`, and `info`, which maps to `session.info`.
+`swarm-kernel mcp` is a stdio MCP server (ADR 261221-232657 Q1; "Lead decisions": stdio only, because HTTP would open a network service). The harness starts it as a child process. It connects to the kernel over local IPC as a **session principal** (SPEC §15.3) and offers a few tools: `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack`, and `swarm_info`, which maps to `session.info`.
 
 The MCP surface it needs:
 
@@ -77,7 +77,7 @@ This applies to both options.
   - A token in the environment (`SWARM_KERNEL_CREDENTIAL`) can be a fallback for harnesses that expand variables from their own environment (Claude Code `${VAR}`). It is allowed only there, never as a literal in argv.
   - The server cannot remove the variable from its own environment without `unsafe` (`std::env::remove_var` is `unsafe` in Rust 2024). Its children inherit it, and the server starts none.
 - **Never in MCP traffic or logs.**
-  - No tool takes or returns a token or a credential ID. `info` returns `session.info` without anything secret, and `session.info` has no token.
+  - No tool takes or returns a token or a credential ID. `swarm_info` returns `session.info` without anything secret, and `session.info` has no token.
   - Kernel errors are mapped to fixed MCP error texts, never echoed.
   - The server writes no logs by default. With logging enabled (stderr, a debug flag) it logs method names and outcomes only, never params, results or the token.
   - With `rmcp`: no `tracing` subscriber, or one that drops `rmcp` events below `info`.

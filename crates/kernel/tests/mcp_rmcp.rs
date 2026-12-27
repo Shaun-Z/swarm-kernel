@@ -108,14 +108,23 @@ mod tests {
         );
         let tools = alice.list_all_tools().await.unwrap();
         let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, ["send", "inbox", "read", "ack", "info"]);
+        assert_eq!(
+            names,
+            [
+                "swarm_send",
+                "swarm_inbox",
+                "swarm_read",
+                "swarm_ack",
+                "swarm_info"
+            ]
+        );
 
         // Three calls at once: each gets its own answer.
         let send = |body: &str| {
             let body = format!("{mode:?} {body}");
             tool(
                 &alice,
-                "send",
+                "swarm_send",
                 json!({"to": "bob", "summary": "s", "body": body}),
             )
         };
@@ -125,9 +134,9 @@ mod tests {
             .map(|r| r["message_id"].clone())
             .collect();
         // A call that the harness gives up. The next one is answered as if nothing was.
-        let gone = tokio::time::timeout(Duration::ZERO, tool(&bob, "inbox", json!({}))).await;
+        let gone = tokio::time::timeout(Duration::ZERO, tool(&bob, "swarm_inbox", json!({}))).await;
         assert!(gone.is_err());
-        let inbox = tool(&bob, "inbox", json!({})).await;
+        let inbox = tool(&bob, "swarm_inbox", json!({})).await;
         assert_eq!(inbox["status"], texts::INBOX);
         let ids: Vec<Value> = inbox["items"]
             .as_array()
@@ -136,7 +145,7 @@ mod tests {
             .map(|i| i["message_id"].clone())
             .collect();
         assert_eq!(ids, sent);
-        let done = tool(&bob, "ack", json!({"message_ids": ids})).await;
+        let done = tool(&bob, "swarm_ack", json!({"message_ids": ids})).await;
         for one in done["results"].as_array().unwrap() {
             assert_eq!(one["result"], "acknowledged");
         }
