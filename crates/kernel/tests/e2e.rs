@@ -608,29 +608,24 @@ mod tests {
 
     /// A revocation succeeds even when neither its result nor the diagnostic can be
     /// written (SPEC §12.3).
-    #[cfg(target_os = "linux")]
     #[test]
     fn revocation_succeeds_when_its_output_cannot_be_written() {
-        let home = Home::new(None);
-        let (op_id, _) = home.principal("operator", None);
-        let full = || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/full")
-                .unwrap()
-        };
-        let status = Command::new(BIN)
-            .arg("--home")
-            .arg(&home.path)
-            .args(["principal", "revoke", "--id", &op_id])
-            .env("XDG_RUNTIME_DIR", &home.root)
-            .stdout(full())
-            .stderr(full())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{status}");
-        let (_, list) = home.cli(&["principal", "list"]);
-        assert_eq!(list["principals"][0]["revoked"], json!(true));
+        for unwritable in super::common::unwritable() {
+            let home = Home::new(None);
+            let (op_id, _) = home.principal("operator", None);
+            let status = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .args(["principal", "revoke", "--id", &op_id])
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdout(unwritable())
+                .stderr(unwritable())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            let (_, list) = home.cli(&["principal", "list"]);
+            assert_eq!(list["principals"][0]["revoked"], json!(true));
+        }
     }
 
     /// The idle connection of a principal whose own record cannot be read closes (SPEC

@@ -7,6 +7,9 @@
 #![cfg(unix)]
 
 #[cfg(test)]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
@@ -1132,23 +1135,23 @@ mod tests {
     }
 
     /// The end is committed before the output: without a stdout the words say so.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_leaked_token_is_ended_when_the_new_one_cannot_be_written() {
         let home = damaged(&credentials(SWARM, DRV, 1..3));
         let file = home.0.join("token");
-        for to_file in [false, true] {
+        let ways = super::common::unwritable();
+        for (unwritable, to_file) in ways.iter().flat_map(|w| [(w, false), (w, true)]) {
             let mut args = vec!["principal", "rotate", "--leaked", "--id", DRV];
             if to_file {
+                let _ = std::fs::remove_file(&file);
                 args.extend(["--token-file", file.to_str().unwrap()]);
             }
-            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
             let out = Command::new(BIN)
                 .arg("--home")
                 .arg(&home.0)
                 .args(&args)
                 .env("XDG_RUNTIME_DIR", &home.0)
-                .stdout(full.unwrap())
+                .stdout(unwritable())
                 .output()
                 .unwrap();
             assert!(!out.status.success());

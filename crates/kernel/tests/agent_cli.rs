@@ -1074,42 +1074,39 @@ mod tests {
 
     #[test]
     fn a_result_that_cannot_be_written_is_not_called_done() {
-        let mut w = Pair::new();
-        let alice = Shell::new(&mut w, "alice");
-        let id = w.agent("bob").send("alice", "one").id().to_owned();
-        let full = || {
-            std::fs::File::options()
-                .write(true)
-                .open("/dev/full")
-                .unwrap()
-        };
-        let file = w.dir().join("message");
-        let name = file.to_str().unwrap();
-        let send = |to: &str| {
-            std::fs::write(&file, note(to, "one").to_string()).unwrap();
-            let ran = alice
-                .command(&["send", "--file", name])
-                .stdout(full())
-                .output();
-            ran.unwrap()
-        };
-        let lost = |done: Output, code: i32| {
-            let ran = Ran::of(done);
-            assert_eq!(ran.code, code, "{ran:?}");
-            assert!(ran.err.contains("cannot write to stdout"), "{ran:?}");
-        };
-        let to_full = |args: &[&str]| alice.command(args).stdout(full()).output().unwrap();
-        lost(to_full(&["inbox"]), 1);
-        lost(to_full(&["read", "--message-id", &id]), 1);
-        lost(to_full(&["info"]), 1);
-        lost(to_full(&["key"]), 1);
-        assert_eq!(alice.run(&["inbox"]).v["messages"], 1, "it is still there");
-        lost(to_full(&["ack", "--message-id", &id]), 5);
-        lost(send("bob"), 5);
-        // Here nothing was done, and the code still says so.
-        lost(send("nobody"), 3);
-        lost(send("a b"), 2);
-        assert_eq!(w.messages().len(), 2);
+        for unwritable in super::common::unwritable() {
+            let mut w = Pair::new();
+            let alice = Shell::new(&mut w, "alice");
+            let id = w.agent("bob").send("alice", "one").id().to_owned();
+            let file = w.dir().join("message");
+            let name = file.to_str().unwrap();
+            let send = |to: &str| {
+                std::fs::write(&file, note(to, "one").to_string()).unwrap();
+                let ran = alice
+                    .command(&["send", "--file", name])
+                    .stdout(unwritable())
+                    .output();
+                ran.unwrap()
+            };
+            let lost = |done: Output, code: i32| {
+                let ran = Ran::of(done);
+                assert_eq!(ran.code, code, "{ran:?}");
+                assert!(ran.err.contains("cannot write to stdout"), "{ran:?}");
+            };
+            let to_nobody =
+                |args: &[&str]| alice.command(args).stdout(unwritable()).output().unwrap();
+            lost(to_nobody(&["inbox"]), 1);
+            lost(to_nobody(&["read", "--message-id", &id]), 1);
+            lost(to_nobody(&["info"]), 1);
+            lost(to_nobody(&["key"]), 1);
+            assert_eq!(alice.run(&["inbox"]).v["messages"], 1, "it is still there");
+            lost(to_nobody(&["ack", "--message-id", &id]), 5);
+            lost(send("bob"), 5);
+            // Here nothing was done, and the code still says so.
+            lost(send("nobody"), 3);
+            lost(send("a b"), 2);
+            assert_eq!(w.messages().len(), 2);
+        }
     }
 
     #[test]

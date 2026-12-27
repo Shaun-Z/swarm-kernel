@@ -14,6 +14,21 @@ use swarm_kernel_proto::handshake::{HelloParams, HelloResult, transcript, verify
 use swarm_kernel_testkit::growth;
 use swarm_kernel_testkit::schema::handshake_faults;
 
+/// Every way of this system to give a program a stdout or stderr that takes nothing: a pipe
+/// that nobody reads, and on Linux a full device too.
+pub fn unwritable() -> Vec<fn() -> Stdio> {
+    let closed: fn() -> Stdio = || std::io::pipe().unwrap().1.into();
+    let full: fn() -> Stdio = || {
+        let device = std::fs::File::options().write(true).open("/dev/full");
+        device.unwrap().into()
+    };
+    if cfg!(target_os = "linux") {
+        vec![closed, full]
+    } else {
+        vec![closed]
+    }
+}
+
 pub mod driver;
 pub mod mcp;
 pub mod terminal;
