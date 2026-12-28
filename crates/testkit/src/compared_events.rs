@@ -33,6 +33,10 @@ pub const COMPARED_EVENTS: &[(&str, &[&str])] = &[
     ("intent.expired", &["intent <id> …"]),
     ("intent.leased", &["attach_epoch <n> intents <id>"]),
     (
+        "intent.reconcile",
+        &["intent <id> kind <word> lease_epoch <n> state <word> …"],
+    ),
+    (
         "intent.refused",
         &["intent <id> kind <word> lease_epoch <n> by <principal> retryable <word> …"],
     ),

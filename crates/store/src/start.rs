@@ -799,7 +799,7 @@ impl SqliteStore {
     }
 
     /// The Swarms whose IDs can be read. One that cannot is damage that stops a start.
-    fn swarms_that_read(&self) -> Result<Swarms, OpenError> {
+    pub(crate) fn swarms_that_read(&self) -> Result<Swarms, OpenError> {
         let mut swarms = Swarms::default();
         self.each("SELECT swarm_id FROM swarms NOT INDEXED", |row| {
             swarms.registered.extend(readable::<SwarmId>(row, 0));

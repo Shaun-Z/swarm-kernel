@@ -39,6 +39,7 @@ use crate::audit_kinds::is_the_kernels;
 use crate::backend::{self, DirGuard, FixtureStore};
 use crate::compared_events::has_its_form;
 use crate::fakes::{Failpoints, FixedRandom, ManualClock, SeededRandom};
+use crate::known_ends;
 use crate::store::MemoryStore;
 
 /// A distinct token hash per fixture principal (no token is ever issued for it).
@@ -822,7 +823,9 @@ impl<S: FixtureStore> Harness<S> {
                     && !self.faults.hooked();
                 let before = gated.then(|| self.service.store().audit_details().len());
                 let mark = self.audit_mark();
+                let giving = mark.and_then(|_| known_ends::before(self.service.store()));
                 let reply = self.service.handle(caller, method, params);
+                known_ends::check(self.service.store(), method.as_str(), giving);
                 if let Some(mark) = mark {
                     self.says_who(&caller.principal.to_string(), method.as_str(), mark);
                 }
@@ -895,7 +898,9 @@ impl<S: FixtureStore> Harness<S> {
 
     pub fn tick(&mut self) -> Result<Vec<Event>, String> {
         let mark = self.audit_mark();
+        let giving = mark.and_then(|_| known_ends::before(self.service.store()));
         let events = self.service.tick().map_err(|e| e.to_string());
+        known_ends::check(self.service.store(), "the timer", giving);
         if let Some(mark) = mark {
             self.says_who("kernel", "the timer", mark);
         }
@@ -1452,7 +1457,9 @@ pub fn accept_sessions<S: FixtureStore>(
 ) -> Result<Acceptance, StoreError> {
     let by = approval(store, operator);
     let mark = store.audit_mark();
+    let giving = known_ends::before(store);
     let done = store.accept_sessions(operator, epoch, by, swarm, seen, at);
+    known_ends::check(store, "swarm sessions accept", giving);
     for (kind, _, detail) in store.audit_after(mark) {
         formed(&kind, &detail);
     }
@@ -1467,7 +1474,9 @@ pub fn offline_downgrade<S: FixtureStore>(
 ) -> Result<HandbackRecordOutput, KernelError> {
     let by = approval(service.store_mut(), &request.operator);
     let mark = service.store().audit_mark();
+    let giving = known_ends::before(service.store());
     let done = service.offline_downgrade(request, epoch, by);
+    known_ends::check(service.store(), "swarm downgrade", giving);
     for (kind, _, detail) in service.store().audit_after(mark) {
         formed(&kind, &detail);
     }
@@ -1480,7 +1489,10 @@ pub fn adopt<S: FixtureStore>(
     shown: &AdoptView,
 ) -> Result<AdoptRecord, KernelError> {
     let by = approval(service.store_mut(), &shown.operator);
-    service.adopt(shown, by)
+    let giving = known_ends::before(service.store());
+    let done = service.adopt(shown, by);
+    known_ends::check(service.store(), "swarm adopt", giving);
+    done
 }
 
 /// [`Harness::facts_digest`]. `operator approve` refuses a request that it cannot read or

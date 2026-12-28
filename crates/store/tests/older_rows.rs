@@ -5,10 +5,12 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use swarm_kernel_core::credential::CredentialStore as _;
+    use swarm_kernel_core::error::KernelError;
     use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore as _, Secret};
     use swarm_kernel_core::traits::{
@@ -18,9 +20,11 @@ mod tests {
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
-    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::OfflineRequest;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{self, Harness, SWARM};
+    use swarm_kernel_testkit::known_ends;
     use swarm_kernel_testkit::session_rows::{self, EVERY_SESSION};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -189,6 +193,15 @@ mod tests {
 
         /// The Swarm with its two sessions, before anybody did anything.
         fn empty(authority: &Value) -> Self {
+            Self::of(&Self::fixture(authority))
+        }
+
+        fn of(f: &Value) -> Self {
+            let h = authority_harness::<SqliteStore>(f).unwrap();
+            Self { h, n: 0 }
+        }
+
+        fn fixture(authority: &Value) -> Value {
             let member = |m: &str, r: &str| json!({"member_id": m, "role_id": r, "pool": "p"});
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
@@ -225,8 +238,7 @@ mod tests {
             {
                 f["sessions"] = json!([]);
             }
-            let h = authority_harness::<SqliteStore>(&f).unwrap();
-            Self { h, n: 0 }
+            f
         }
 
         fn with(authority: &Value) -> Self {
@@ -262,7 +274,7 @@ mod tests {
                 "b" => 2,
                 _ => 3,
             });
-            let mut c = self.h.caller(who).unwrap().on(on);
+            let mut c = self.h.caller(who).unwrap().on(on).with_extension(true);
             // The newest token of a driver, also after a rotation.
             if let (true, PrincipalRef::Driver(id)) = (c.credential_epoch.is_some(), &c.principal) {
                 let sql = "SELECT epoch FROM principals WHERE principal_id = ?1";
@@ -1060,6 +1072,872 @@ mod tests {
         assert_eq!(w.db().execute(&sql, []).unwrap(), 1);
         let w = only(w, &format!("the stored passphrase of {OP} is older"));
         assert!(w.h.service.store().passphrase(&op).is_err());
+    }
+
+    // ------------------------------------------------- every way in which a row ends
+
+    /// One way in which a row ends (`swarm_kernel_testkit::known_ends`).
+    struct Way {
+        table: &'static str,
+        /// What an older copy of the table does not fit without.
+        with: &'static [&'static str],
+        event: &'static str,
+        world: fn() -> World,
+        before: fn(&mut World) -> Value,
+        change: fn(&mut World, &Value),
+    }
+
+    impl Way {
+        const fn of(
+            table: &'static str,
+            event: &'static str,
+            before: fn(&mut World) -> Value,
+            change: fn(&mut World, &Value),
+        ) -> Self {
+            let (with, world): (&[&str], fn() -> World) = (&[], World::new);
+            Self {
+                table,
+                with,
+                event,
+                world,
+                before,
+                change,
+            }
+        }
+
+        const fn in_a(self, world: fn() -> World) -> Self {
+            Self { world, ..self }
+        }
+
+        const fn with(self, with: &'static [&'static str]) -> Self {
+            Self { with, ..self }
+        }
+    }
+
+    fn nothing(_: &mut World) -> Value {
+        json!(null)
+    }
+
+    /// A message from `bob` to `lead` that waits.
+    fn queued(w: &mut World) -> Value {
+        w.send("a", "bob", "lead").unwrap()["delivery_id"].clone()
+    }
+
+    fn for_bob(w: &mut World) -> Value {
+        w.send("a", "lead", "bob").unwrap()
+    }
+
+    fn leased(w: &mut World) -> Value {
+        queued(w);
+        w.lease("a").pop().unwrap()
+    }
+
+    fn uncertain(w: &mut World) -> Value {
+        let d = leased(w);
+        report(w, &d, &json!({"kind": "uncertain", "reason": "lost"}));
+        d
+    }
+
+    fn report(w: &mut World, d: &Value, outcome: &Value) {
+        let p = json!({"delivery_id": d["delivery_id"], "lease_epoch": d["lease_epoch"],
+            "outcome": outcome});
+        w.done("a", "driver.report", &p);
+    }
+
+    /// It may have been handed over, and its recipient has no session any more.
+    fn stranded(w: &mut World) -> Value {
+        // The leases of the others lapse first.
+        w.h.clock.advance(10 * 60_000);
+        w.h.tick().unwrap();
+        let d = uncertain(w);
+        w.end(&w.latest("lead")).unwrap();
+        d
+    }
+
+    /// It waits again, and may have been handed over before.
+    fn again(w: &mut World) -> Value {
+        let d = uncertain(w);
+        let p = json!({"swarm_id": SWARM, "delivery_id": d["delivery_id"], "action": "requeue",
+            "accept_duplicate": true, "operation_id": w.op()});
+        w.gated("delivery.resolve", &p).unwrap();
+        d
+    }
+
+    fn handed_off(w: &mut World, d: &Value) {
+        report(w, d, &json!({"kind": "handed_off"}));
+    }
+
+    /// What the driver knows of `d`, or of the `intent`.
+    fn reconcile(w: &mut World, deliveries: &Value, intents: &Value) -> Value {
+        let known = |all: &Value, id: &str| -> Vec<Value> {
+            (all.as_array().unwrap().iter())
+                .map(|x| {
+                    let is = x["evidence"].as_str().unwrap();
+                    json!({id: x[id], "lease_epoch": x["lease_epoch"], "evidence": is})
+                })
+                .collect()
+        };
+        let p = json!({"sessions": [], "deliveries": known(deliveries, "delivery_id"),
+            "intents": known(intents, "intent_id")});
+        w.done("a", "driver.reconcile", &p)
+    }
+
+    fn known(x: &Value, evidence: &str) -> Value {
+        let mut x = x.clone();
+        x["evidence"] = json!(evidence);
+        json!([x])
+    }
+
+    fn a_long_time(w: &mut World, _: &Value) {
+        w.h.clock.advance(31 * 24 * 60 * 60_000);
+        w.h.tick().unwrap();
+    }
+
+    fn a_few_hours(w: &mut World, _: &Value) {
+        w.h.clock.advance(3 * 60 * 60_000);
+        w.h.tick().unwrap();
+    }
+
+    fn admitted(w: &mut World) -> Value {
+        w.spawn("a", "y");
+        json!(null)
+    }
+
+    /// The open intent that ends the native agent of `x`, leased.
+    fn archive(w: &mut World) -> Value {
+        w.remove("x");
+        let all = w.intents("a");
+        let of = |i: &&Value| i["kind"] == "archive";
+        (all.iter().find(of).unwrap_or_else(|| panic!("{all:?}"))).clone()
+    }
+
+    fn told(w: &mut World, i: &Value, outcome: &Value) {
+        let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+            "outcome": outcome});
+        w.done("a", "driver.intent_report", &p);
+    }
+
+    fn abandon(w: &mut World, intent: &Value) {
+        let p = json!({"intent_id": intent, "action": "abandon", "operation_id": w.op()});
+        w.h.approve("operator", "intent.resolve", &p).unwrap();
+        w.done("operator", "intent.resolve", &p);
+    }
+
+    /// `bob` gets another session.
+    fn reset(w: &mut World) -> Value {
+        let s = w.latest("bob");
+        let plan = w.plan("reset", "bob", Some(&s));
+        w.commit(&[], "", Some(plan)).unwrap()
+    }
+
+    /// A workspace, and a publication that waits for it.
+    fn planned(w: &mut World) -> Value {
+        let (policy, revision) = w.policy();
+        let p = json!({"swarm_id": SWARM, "expected_revision": revision, "digest": digest("dd"),
+            "policy": policy, "operation_id": w.op(), "plan": [],
+            "workspace": {"binding_kind": "paseo", "project_ref": "q", "replay_key": "rk-x"},
+            "publication": {"binding_kind": "paseo", "publication_digest": digest("ee"),
+                "replay_key": "rk-y"}});
+        w.gated("policy.commit", &p).unwrap();
+        json!(w.rows("SELECT intent_id FROM intents WHERE kind = 'workspace'")[0])
+    }
+
+    fn with_policy(w: &mut World, change: impl FnOnce(&mut Value)) {
+        let (mut policy, revision) = w.policy();
+        change(&mut policy);
+        let p = json!({"swarm_id": SWARM, "expected_revision": revision, "digest": digest("dd"),
+            "policy": policy, "operation_id": w.op(), "plan": []});
+        w.gated("policy.commit", &p).unwrap();
+    }
+
+    /// A credential for the session of `bob`.
+    fn issued(w: &mut World) -> Value {
+        let p = json!({"swarm_id": SWARM, "session": w.latest("bob")});
+        w.done("a", "session.credential.issue", &p)
+    }
+
+    fn leaks(w: &mut World, _: &Value) {
+        let forms = swarm_kernel_testkit::fakes::forms();
+        let store = w.h.service.store_mut();
+        let new = store.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1), &forms);
+        new.unwrap().unwrap();
+    }
+
+    fn downgrade(w: &mut World, _: &Value) {
+        offline(w).unwrap();
+    }
+
+    fn offline(w: &mut World) -> Result<(), KernelError> {
+        let (_, policy) = w.policy();
+        let p = json!({"swarm_id": SWARM});
+        let now = w.done("operator", "paseo.swarm.mode.get", &p);
+        let params = json!({"swarm_id": SWARM, "operation_id": w.op(), "native_mode": "off",
+            "expected_mode_revision": now["record"]["mode_revision"],
+            "expected_policy_revision": policy,
+            "expected_lineage_revision": now["lineage_revision"],
+            "expected_placement_revision": now["record"]["placement_revision"],
+            "expected_driver_epoch": now["record"]["driver_epoch"]});
+        let request = OfflineRequest {
+            operator: OP.parse().unwrap(),
+            params: serde_json::from_value(params).unwrap(),
+            request_digest: [1; 32],
+        };
+        let store = w.h.service.store();
+        let epoch = store.live_principal(&who(OP)).unwrap().unwrap().epoch;
+        harness::offline_downgrade(&mut w.h.service, &request, epoch).map(|_| ())
+    }
+
+    /// The operator has a passphrase that an event names.
+    fn passphrase(w: &mut World) -> Value {
+        passphrase_at(w, NOW + 5);
+        json!(null)
+    }
+
+    fn passphrase_at(w: &mut World, at: u64) {
+        let op = OP.parse().unwrap();
+        // The passphrase of the fixture has no event.
+        w.rotate(OP, 50);
+        let store = w.h.service.store_mut();
+        harness::approval(store, &op);
+        let mut record = store.passphrase(&op).unwrap().unwrap();
+        w.rotate(OP, 51);
+        let store = w.h.service.store_mut();
+        let epoch = store.live_principal(&who(OP)).unwrap().unwrap().epoch;
+        let audit = AuditEvent {
+            kind: "operator.passphrase.set",
+            detail: format!("principal_id {OP} recovery_code_rotated true"),
+        };
+        record.set_at = WallMs(at);
+        record.changed_at = record.set_at;
+        store.set_passphrase(record, epoch, audit).unwrap();
+    }
+
+    fn change_passphrase(w: &mut World, _: &Value) {
+        let op = OP.parse().unwrap();
+        let store = w.h.service.store_mut();
+        let epoch = store.live_principal(&who(OP)).unwrap().unwrap().epoch;
+        let by = harness::approval(store, &op);
+        let audit = AuditEvent {
+            kind: "operator.passphrase.changed",
+            detail: format!("principal_id {OP} recovery_code_rotated false"),
+        };
+        let at = WallMs(NOW + 6);
+        (store.replace_passphrase("new".into(), None, epoch, by, audit, at)).unwrap();
+    }
+
+    fn hands_back(w: &mut World, _: &Value) {
+        w.hand_back();
+    }
+
+    fn native() -> World {
+        World::with(&json!({"authority": "native", "native_mode": "off", "mode_revision": 0}))
+    }
+
+    /// With `y`, whom a switch to the kernel retires.
+    fn before_a_switch() -> World {
+        let mut w = World::taken_over();
+        w.spawn("a", "y");
+        w.hand_back();
+        w
+    }
+
+    const SWITCHED: &[&str] = &[
+        "swarm_authority",
+        "paseo_swarm_transitions",
+        "paseo_switch_manifest",
+        "paseo_switch_settlements",
+        "paseo_handbacks",
+        "paseo_handback_items",
+        "paseo_handed_back",
+    ];
+
+    #[rustfmt::skip]
+    fn ways() -> Vec<Way> {
+        let of = Way::of;
+        vec![
+            of("credentials", "credential.expired", issued, a_long_time),
+            of("credentials", "credential.revoked", issued, |w, c| {
+                let p = json!({"swarm_id": SWARM, "credential_id": c["credential_id"]});
+                w.done("a", "session.credential.revoke", &p);
+            }),
+            of("credentials", "credential.revoked", issued, leaks),
+            of("deliveries", "delivery.authorization_lost", queued, |w, _| {
+                with_policy(w, |p| p["roles"][2]["grants"] = json!([]));
+                assert_eq!(w.lease("a").len(), 0);
+            }),
+            of("deliveries", "delivery.deadline", queued, a_few_hours),
+            of("deliveries", "delivery.downgraded", for_bob, downgrade).in_a(World::taken_over),
+            of("deliveries", "delivery.lapsed", leased, |w, _| {
+                w.h.clock.advance(10 * 60_000);
+                w.h.tick().unwrap();
+            }),
+            of("deliveries", "delivery.leaked", queued, leaks),
+            of("deliveries", "delivery.leased", queued, |w, _| {
+                assert_eq!(w.lease("a").len(), 1);
+            }),
+            of("deliveries", "delivery.member_terminated", |w| w.send("a", "bob", "x").unwrap(),
+                |w, _| w.remove("x")),
+            of("deliveries", "delivery.resolved", queued, |w, d| {
+                let p = json!({"swarm_id": SWARM, "delivery_id": d, "action": "cancel",
+                    "operation_id": w.op()});
+                w.gated("delivery.resolve", &p).unwrap();
+            }),
+            of("deliveries", "delivery.stranded", again, |w, _| {
+                w.end(&w.latest("lead")).unwrap();
+            }),
+            of("deliveries", "delivery.switch_abandoned", for_bob, hands_back)
+                .in_a(World::taken_over),
+            of("deliveries", "driver.reconcile", leased, |w, d| {
+                reconcile(w, &known(d, "handed_off"), &json!([]));
+            }),
+            of("deliveries", "driver.reconcile", leased, |w, d| {
+                reconcile(w, &known(d, "refused"), &json!([]));
+            }),
+            of("deliveries", "driver.report", leased, handed_off),
+            of("deliveries", "driver.report", leased, |w, d| {
+                report(w, d, &json!({"kind": "uncertain", "reason": "lost"}));
+            }),
+            of("deliveries", "message.consumed", |w| {
+                let c = issued(w);
+                let m = w.send("a", "lead", "bob").unwrap();
+                json!([c["credential_id"], m["message_id"]])
+            }, |w, with| {
+                let mut bob = Caller::session(
+                    with[0].as_str().unwrap().parse().unwrap(),
+                    SWARM.parse().unwrap(),
+                )
+                .on(ConnectionId(9));
+                bob.credential_epoch = Some(1);
+                let r = w.h.call(&bob, "message.ack", &json!({"message_ids": [with[1]]}));
+                assert_eq!(r.ok().unwrap()["results"][0]["result"], "consumed");
+            }),
+            of("grants", "driver.attached", nothing, |w, _| w.attach("a")),
+            of("intents", "intent.abandoned", |w| archive(w)["intent_id"].clone(), abandon),
+            of("intents", "intent.dependency_failed", planned, abandon)
+                .in_a(World::taken_over),
+            of("intents", "intent.done", admitted, |w, _| {
+                w.bind("a", "y", "agent-y").unwrap();
+            }),
+            of("intents", "intent.expired", reset, a_long_time),
+            of("intents", "intent.leased", admitted, |w, _| {
+                w.intents("a");
+            }),
+            of("intents", "intent.reconcile", archive, |w, i| {
+                reconcile(w, &json!([]), &known(i, "done"));
+            }),
+            of("intents", "intent.refused", archive, |w, i| {
+                told(w, i, &json!({"kind": "refused", "retryable": false, "reason": "no"}));
+            }),
+            of("intents", "intent.superseded", admitted, hands_back).in_a(World::taken_over),
+            of("intents", "intent.superseded", admitted, downgrade).in_a(World::taken_over),
+            // It may have been carried out, so only the switch back ends it.
+            of("intents", "intent.superseded", |w| {
+                admitted(w);
+                w.intents("a");
+                w.hand_back()
+            }, |w, _| {
+                w.take_over(&[], &[LEAD_BACK]).unwrap();
+            }).in_a(World::taken_over),
+            of("lineage", "member.terminated", nothing, |w, _| w.remove("x")),
+            of("lineage", "member.terminated", nothing, |w, _| {
+                w.take_over(&[], &[LEAD_BACK]).unwrap();
+            }).in_a(before_a_switch),
+            of("operator_passphrase", "operator.passphrase.changed", passphrase,
+                change_passphrase),
+            of("operator_passphrase", "operator.passphrase.set", passphrase, |w, _| {
+                passphrase_at(w, NOW + 9);
+            }),
+            of("operator_passphrase", "principal.rotated", passphrase, |w, _| w.rotate(OP, 53)),
+            of("paseo_handbacks", "swarm.handback.consumed", World::hand_back, |w, r| {
+                let p = json!({"swarm_id": SWARM, "handback_id": r["handback_id"],
+                    "handback_digest": r["handback_digest"], "consumer_operation_id": "c"});
+                w.done("operator", "paseo.swarm.handback.consume", &p);
+            }).in_a(World::taken_over),
+            of("paseo_swarm_transitions", "swarm.mode.abort", World::begin_hand_back, |w, t| {
+                let p = json!({"operation_id": w.op(), "transition_id": t, "reason": "no"});
+                w.done("operator", "paseo.swarm.mode.abort", &p);
+            }).in_a(World::taken_over),
+            of("paseo_swarm_transitions", "swarm.mode.commit",
+                |w| w.before_take_over(&[], &[LEAD_BACK]),
+                |w, p| {
+                    w.done("operator", "paseo.swarm.mode.commit", p);
+                }).in_a(native),
+            of("paseo_swarms", "swarm.mode.commit", nothing, hands_back)
+                .in_a(World::taken_over).with(SWITCHED),
+            of("policies", "policy.committed", nothing, |w, _| with_policy(w, |_| {})),
+            of("principals", "principal.revoked", nothing, |w, _| {
+                w.h.service.revoke_principal(&who(B)).unwrap();
+            }),
+            of("principals", "principal.rotated", nothing, |w, _| w.rotate(B, 20)),
+            of("proposals", "member.approve", World::propose, |w, p| {
+                w.gated("member.approve", p).unwrap();
+            }),
+            of("proposals", "member.proposal_expired", World::propose, a_long_time),
+            of("proposals", "member.proposal_superseded", World::propose, |w, _| {
+                with_policy(w, |p| p["spawn_policy"]["out_of_policy"] = json!("refuse"));
+            }),
+            of("proposals", "member.reject", World::propose, World::reject),
+            of("sessions", "session.bound", nothing, |w, _| {
+                reset(w);
+                w.bind("a", "bob", "agent-bob-2").unwrap();
+            }),
+            of("sessions", "session.ended", nothing, |w, _| {
+                w.end(&w.latest("bob")).unwrap();
+            }),
+            of("sessions", "session.opened", nothing, |w, _| {
+                let p = json!({"swarm_id": SWARM, "member_id": "bob",
+                    "expected_session": w.latest("bob"), "operation_id": w.op()});
+                w.gated("session.open", &p).unwrap();
+            }),
+            of("sessions", "session.suspended", nothing, leaks),
+        ]
+    }
+
+    /// The row from before, and what the log says of it.
+    #[test]
+    fn a_start_knows_each_row_that_ended() {
+        let mut wrong = Vec::new();
+        for (n, way) in ways().iter().enumerate() {
+            let case = format!("{n} {} {}", way.table, way.event);
+            let mut w = (way.world)();
+            let with = (way.before)(&mut w);
+            let old = w.kept();
+            let giving = w.h.service.store().giving().unwrap();
+            (way.change)(&mut w, &with);
+            let ends = w.h.service.store().ends_since(giving);
+            let named = ends.named.contains(&(way.table, way.event.to_owned()));
+            let sound = w.start() == (vec![], vec![]);
+            for table in [&[way.table], way.with].concat() {
+                w.put_back(&old, table);
+            }
+            let (kinds, notes) = w.start();
+            let event = format!("({})", way.event);
+            if !named || !sound || !notes.iter().any(|n| n.contains(&event)) {
+                wrong.push(format!(
+                    "{case}: sound {sound} {ends:?} {kinds:?} {notes:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let gone: BTreeSet<_> = ways().iter().map(|w| (w.table, w.event)).collect();
+        assert_eq!(gone, known_ends::NAMED.iter().copied().collect());
+    }
+
+    /// Nothing names the end of these rows. The start or the next pass of the timer ends the
+    /// older one again, or it waits for an operator.
+    #[test]
+    fn a_row_without_an_event_gives_nothing_back() {
+        type Change = fn(&mut World, &Value);
+        /// What becomes of the older row after the start and a pass of the timer.
+        type Then = &'static str;
+        type Before = fn(&mut World) -> Value;
+        type Quiet = (
+            &'static str,
+            &'static str,
+            &'static str,
+            Before,
+            Change,
+            Then,
+        );
+        let ways: [Quiet; 4] = [
+            (
+                "intents",
+                "",
+                "member.terminated",
+                admitted,
+                |w, _| w.remove("y"),
+                "cancelled",
+            ),
+            (
+                "deliveries",
+                "uncertain",
+                "delivery.deadline",
+                stranded,
+                a_few_hours,
+                "expired",
+            ),
+            (
+                "deliveries",
+                "uncertain",
+                "driver.report",
+                uncertain,
+                handed_off,
+                "uncertain",
+            ),
+            (
+                "deliveries",
+                "uncertain",
+                "driver.reconcile",
+                uncertain,
+                |w, d| {
+                    reconcile(w, &known(d, "handed_off"), &json!([]));
+                },
+                "uncertain",
+            ),
+        ];
+        for (table, from, beside, before, change, then) in ways {
+            let case = format!("{table} {beside}");
+            let mut w = World::new();
+            let with = before(&mut w);
+            let old = w.kept();
+            let giving = w.h.service.store().giving().unwrap();
+            change(&mut w, &with);
+            let ends = w.h.service.store().ends_since(giving);
+            let of = |s: &swarm_kernel_store::Silent| {
+                s.table == table && s.from == from && s.events.contains(beside)
+            };
+            assert!(ends.silent.iter().any(of), "{case}: {ends:?}");
+            w.put_back(&old, table);
+            assert_eq!(w.start(), (vec![], vec![]), "{case}");
+            let mut w = w.restarted();
+            assert!(w.served(), "{case}");
+            w.attach("a");
+            w.h.tick().unwrap();
+            assert_eq!(w.lease("a"), [Value::Null; 0], "{case}");
+            let sql = match with["delivery_id"].as_str() {
+                Some(id) => format!("SELECT state FROM deliveries WHERE delivery_id = '{id}'"),
+                None => "SELECT state FROM intents WHERE member_id = 'y'".to_owned(),
+            };
+            assert_eq!(w.rows(&sql), [then], "{case}");
+            assert!(w.intents("a").iter().all(|i| i["member_id"] != "y"));
+        }
+        let gone = ways.map(|(table, from, beside, ..)| (table, from, beside));
+        let listed: Vec<_> = (known_ends::QUIET.iter())
+            .map(|q| (q.table, q.from, q.beside))
+            .collect();
+        assert_eq!(gone[..], listed);
+    }
+
+    /// The start gives an older leased intent back to a driver that may carry it out twice. So
+    /// an agent would start, or end, although the intent was over (Lead #2444).
+    #[test]
+    fn an_ended_intent_is_not_carried_out_again() {
+        let created = json!({"origin": "created", "authority": "kernel", "native_mode": "off"});
+        let of = |w: &mut World, member: &str, kind: &str| {
+            let all = w.intents("a");
+            let of = |i: &&Value| i["kind"] == kind && i["member_id"] == member;
+            (all.iter().find(of).unwrap_or_else(|| panic!("{all:?}"))).clone()
+        };
+        for (member, kind, says) in [
+            ("y", "create", "refused"),
+            ("bob", "reset", "refused"),
+            ("x", "archive", "refused"),
+            ("x", "archive", "done"),
+        ] {
+            for ended in [false, true] {
+                let mut f = World::fixture(&created);
+                f["principals"]["a"]["capabilities"] = json!(["lifecycle", "idempotent_lifecycle"]);
+                let mut w = World::of(&f);
+                w.attach("a");
+                w.spawn("a", "x");
+                w.bind("a", "x", "agent-x").unwrap();
+                match kind {
+                    "create" => drop(admitted(&mut w)),
+                    "reset" => drop(reset(&mut w)),
+                    _ => w.remove("x"),
+                }
+                let i = of(&mut w, member, kind);
+                let old = w.kept();
+                if ended {
+                    reconcile(&mut w, &json!([]), &known(&i, says));
+                }
+                w.put_back(&old, "intents");
+                let (kinds, notes) = w.start();
+                let mut w = w.restarted();
+                let case = format!("{member} {kind} {says} {ended}: {kinds:?} {notes:?}");
+                assert_eq!(kinds.contains(&"intent"), ended, "{case}");
+                assert_eq!(w.served(), !ended, "{case}");
+                let p = json!({"swarm_id": SWARM, "worker_generation": 2,
+                    "binding_kinds": ["paseo"], "operation_id": w.op()});
+                let again = w.call("a", "driver.attach", &p).is_ok()
+                    && (w.intents("a").iter()).any(|j| j["intent_id"] == i["intent_id"]);
+                // Without the end it is leased again, so the case is about the real danger.
+                assert_eq!(again, !ended, "{case}");
+            }
+        }
+    }
+
+    /// The comparison takes a `driver.reconcile` or an `intent.reconcile` for an end, so there
+    /// is one only if the row changed: whatever the driver says, of whatever row.
+    #[test]
+    fn a_reconcile_that_changes_nothing_writes_nothing() {
+        let evidence = ["handed_off", "refused", "not_attempted", "unknown", "done"];
+        let mut seen = BTreeSet::new();
+        let mut changes = |w: &mut World, x: &Value, first: &str, then: &str| {
+            let delivery = x.get("delivery_id").is_some();
+            let (table, id) = if delivery {
+                ("deliveries", &x["delivery_id"])
+            } else {
+                ("intents", &x["intent_id"])
+            };
+            let key = id.as_str().unwrap();
+            let named = &table[..table.len() - 1].replace("deliverie", "delivery");
+            let row =
+                format!("SELECT state || lease_epoch FROM {table} WHERE {named}_id = '{key}'");
+            for says in [first, then] {
+                let (before, mark) = (w.rows(&row), w.h.service.store().audit_mark().unwrap());
+                if delivery {
+                    reconcile(w, &known(x, says), &json!([]));
+                } else {
+                    reconcile(w, &json!([]), &known(x, says));
+                }
+                let written = w.h.service.store().audit_after(mark).unwrap();
+                let changed = before != w.rows(&row);
+                let case = format!("{table} {} {says}: {written:?}", before[0]);
+                let of = |(kind, _, _): &&(String, String, String)| kind.ends_with(".reconcile");
+                assert_eq!(
+                    written.iter().filter(of).count(),
+                    usize::from(changed),
+                    "{case}"
+                );
+                seen.insert((table, changed));
+            }
+        };
+        for first in evidence {
+            for then in evidence {
+                if ![first, then].contains(&"done") {
+                    for before in [leased, uncertain] {
+                        let mut w = World::new();
+                        let d = before(&mut w);
+                        changes(&mut w, &d, first, then);
+                    }
+                }
+                if ![first, then].contains(&"handed_off") {
+                    let mut w = World::new();
+                    let i = archive(&mut w);
+                    changes(&mut w, &i, first, then);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+    }
+
+    /// Numbers that look random and are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) >> 33)
+                .unwrap()
+                .checked_rem(sides)
+                .unwrap()
+        }
+    }
+
+    /// A Swarm that goes between its host and the kernel, for as long as somebody likes.
+    struct Walk {
+        w: World,
+        dice: Dice,
+        open: Option<(Value, bool)>,
+    }
+
+    impl Walk {
+        const NAMES: [&str; 3] = ["y", "generation", "z"];
+
+        fn in_policy(&mut self, name: &str) -> bool {
+            let (policy, _) = self.w.policy();
+            let members = policy["members"].as_array().unwrap();
+            members.iter().any(|m| m["member_id"] == name)
+        }
+
+        /// One thing that somebody asks for. The kernel may refuse it.
+        fn step(&mut self) -> Option<&'static str> {
+            let name = Self::NAMES[self.dice.roll(3)];
+            let w = &mut self.w;
+            let native = w.rows("SELECT authority FROM swarm_authority") == ["native"];
+            match self.dice.roll(14) {
+                0 | 1 => {
+                    let mut p = w.ask(name);
+                    p["grants"] = json!([{"capability": "team.message", "scope": "*"}]);
+                    w.call("a", "member.spawn", &p).ok().map(|_| "spawn")
+                }
+                2 | 3 => {
+                    let p = json!({"swarm_id": SWARM});
+                    let all = w.call("a", "driver.intents", &p).ok()?;
+                    let all = all["intents"].as_array()?.clone();
+                    let i = all.iter().find(|i| i["kind"] == "create")?;
+                    let op = w.op();
+                    let p = json!({"swarm_id": SWARM, "operation_id": op,
+                        "member_id": i["member_id"], "intent_id": i["intent_id"],
+                        "binding": agent(&op)});
+                    w.call("a", "session.bind", &p).ok().map(|_| "bind")
+                }
+                4 => {
+                    let p = json!({"swarm_id": SWARM, "scope": "remove",
+                        "target_member_id": name, "operation_id": w.op()});
+                    w.call("operator", "member.terminate", &p).ok()?;
+                    Some("terminate")
+                }
+                5 => {
+                    a_long_time(w, &Value::Null);
+                    Some("retention")
+                }
+                6 | 7 if native => {
+                    let import: &[&str] = if self.in_policy(name) { &[name] } else { &[] };
+                    let w = &mut self.w;
+                    let p = w.take_over_request(import);
+                    let t = w.call("operator", "paseo.swarm.mode.begin", &p).ok()?;
+                    self.open = Some((t["transition_id"].clone(), true));
+                    Some("begin to kernel")
+                }
+                6 => {
+                    let p = w.switch_params(&json!({"to": "native", "native_mode": "off",
+                        "drain_timeout_ms": 60_000, "host": host()}));
+                    let t = w.gated("paseo.swarm.mode.begin", &p).ok()?;
+                    self.open = Some((t["transition_id"].clone(), false));
+                    Some("begin to native")
+                }
+                7 => offline(w).ok().map(|()| match self.open.take() {
+                    Some(_) => "offline, with a switch under way",
+                    None => "offline",
+                }),
+                8 | 9 => {
+                    let (t, to_kernel) = self.open.take()?;
+                    let mut p = json!({"operation_id": w.op(), "transition_id": t});
+                    if to_kernel {
+                        p["bindings"] = json!([{"member_id": "lead", "driver_id": A,
+                            "binding": agent(&w.op())}]);
+                    } else {
+                        w.h.clock.advance(60_000);
+                    }
+                    let mark = w.h.service.store().audit_mark().unwrap();
+                    let r = w.call("operator", "paseo.swarm.mode.commit", &p);
+                    r.unwrap_or_else(|e| panic!("{p}: {e:?}"));
+                    if !to_kernel {
+                        return Some("to native");
+                    }
+                    w.attach("a");
+                    // Another member had the number before, and retention removed it.
+                    let sql = "SELECT i.detail FROM audit AS i WHERE i.kind = 'member.imported'
+                        AND i.id > ?1 AND EXISTS (SELECT 1 FROM audit AS t
+                            WHERE t.kind = 'member.terminated' AND t.id < i.id
+                            AND substr(t.detail, 1, instr(t.detail, ' reason'))
+                                = substr(i.detail, 1, instr(i.detail, ' by')))";
+                    let again = w.rows(&sql.replace("?1", &mark.to_string()));
+                    let imported = w.rows("SELECT member_id FROM lineage WHERE state = 'admitted'");
+                    Some(match (imported.is_empty(), again.is_empty()) {
+                        (true, _) => "to kernel",
+                        (_, true) => "to kernel, with an import",
+                        _ => "to kernel, with a number that came again",
+                    })
+                }
+                10 => {
+                    let (t, to_kernel) = self.open.take()?;
+                    let p = json!({"operation_id": w.op(), "transition_id": t, "reason": "no"});
+                    w.call("operator", "paseo.swarm.mode.abort", &p).ok()?;
+                    Some(if to_kernel {
+                        "abort to kernel"
+                    } else {
+                        "abort to native"
+                    })
+                }
+                11 | 12 => {
+                    let there = self.in_policy(name);
+                    let w = &mut self.w;
+                    let mut member = json!({"member_id": name, "role_id": "worker", "pool": "p"});
+                    if native {
+                        member["parent_member_id"] = json!("lead");
+                    }
+                    let plan = (!native).then(|| json!([]));
+                    if there {
+                        w.commit(&[], name, plan).ok()?;
+                        return Some(if native {
+                            "ended while native"
+                        } else {
+                            "left the policy"
+                        });
+                    }
+                    let sql = format!(
+                        "SELECT member_id FROM lineage WHERE member_id = '{name}'
+                         AND state <> 'terminated'"
+                    );
+                    let generated = !w.rows(&sql).is_empty();
+                    w.commit(&[member], "", plan).ok()?;
+                    Some(match (native, generated) {
+                        (true, _) => "added while native",
+                        (_, true) => "adopted",
+                        _ => "configured",
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// The dangerous side of the comparison is a sound ledger: a wrong mark stops a Swarm
+    /// (Lead #2446). Whatever the history, no start says a word.
+    fn walks(seeds: std::ops::Range<u64>) {
+        let mut done: BTreeMap<&str, u32> = BTreeMap::new();
+        for seed in seeds {
+            let mut walk = Walk {
+                w: World::taken_over(),
+                dice: Dice(seed),
+                open: None,
+            };
+            let mut steps = Vec::new();
+            for n in 0..150 {
+                let step = if n % 12 == 11 {
+                    walk.w = walk.w.restarted();
+                    let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+                        "binding_kinds": ["paseo"], "operation_id": walk.w.op()});
+                    walk.w.call("a", "driver.attach", &p).ok();
+                    Some("restart")
+                } else {
+                    walk.step()
+                };
+                let Some(step) = step else {
+                    continue;
+                };
+                steps.push(step);
+                assert_eq!(walk.w.start(), (vec![], vec![]), "{seed}: {steps:?}");
+                let n = done.entry(step).or_default();
+                *n = n.saturating_add(1);
+            }
+        }
+        let all = [
+            "spawn",
+            "bind",
+            "terminate",
+            "retention",
+            "begin to kernel",
+            "begin to native",
+            "offline",
+            "offline, with a switch under way",
+            "to native",
+            "to kernel",
+            "to kernel, with an import",
+            "to kernel, with a number that came again",
+            "abort to kernel",
+            "abort to native",
+            "ended while native",
+            "added while native",
+            "adopted",
+            "configured",
+            "left the policy",
+            "restart",
+        ];
+        let few: Vec<_> = all.iter().filter(|s| !done.contains_key(*s)).collect();
+        assert!(few.is_empty(), "{few:?} did not happen: {done:#?}");
+    }
+
+    #[test]
+    fn a_sound_history_gets_no_line_1() {
+        walks(0..10);
+    }
+
+    #[test]
+    fn a_sound_history_gets_no_line_2() {
+        walks(10..20);
+    }
+
+    #[test]
+    fn a_sound_history_gets_no_line_3() {
+        walks(20..30);
     }
 
     // --------------------------------------------------------------- the log itself

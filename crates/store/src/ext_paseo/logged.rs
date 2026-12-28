@@ -159,6 +159,27 @@ impl Rows {
         Ok(())
     }
 
+    /// The rows of the extension for `SqliteStore::ends_since`.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn ends(&self, now: &Self, end: &mut dyn FnMut(&'static str, &str, Option<&str>)) {
+        for (swarm, held) in &self.authorities {
+            let is = now.authorities.get(swarm);
+            let as_then = |n: &Held| (n.revision, n.authority) == (held.revision, held.authority);
+            if !is.is_some_and(as_then) {
+                let named = held.against().map(|_| "swarm.mode.commit");
+                end("paseo_swarms", &swarm.to_string(), named);
+            }
+        }
+        for (table, was, is) in [
+            ("paseo_handbacks", &self.handbacks, &now.handbacks),
+            ("paseo_swarm_transitions", &self.switches, &now.switches),
+        ] {
+            for (id, (_, against)) in was.iter().filter(|(id, _)| !is.contains_key(*id)) {
+                end(table, id, against.as_ref().map(|(_, kind)| kind.as_str()));
+            }
+        }
+    }
+
     pub(crate) fn found(&self, store: &mut SqliteStore, notes: &mut Vec<String>) {
         for (swarm, held) in &self.authorities {
             if let Some(event) = held.against() {

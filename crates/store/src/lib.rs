@@ -69,6 +69,8 @@ use swarm_kernel_core::traits::{
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
 pub use leaked::{Shown, ShownCredential};
+#[cfg(feature = "test-fixtures")]
+pub use logged::ends::{Ends, Giving, Silent};
 pub use opening::{OldLedger, OldSwarm, OldSwarms};
 pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;

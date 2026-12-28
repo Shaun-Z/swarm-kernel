@@ -837,6 +837,11 @@ mod tests {
             ],
         ),
         (
+            "store/src/logged/ends.rs",
+            "stays: for tests only; the same questions as in `logged.rs`",
+            &[("KINDS", 2), ("Rows", 3)],
+        ),
+        (
             "store/src/lifecycle.rs",
             "stays: `placement` of `swarm.create` is one opaque text, and each intent has a copy",
             &[("Placement", 1), ("placement", 13)],

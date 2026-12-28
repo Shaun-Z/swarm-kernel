@@ -180,7 +180,8 @@ mod tests {
     fn audit<S: FixtureStore>(h: &Harness<S>) -> Vec<String> {
         let all = h.service.store().audit_details().into_iter();
         all.filter(|(k, _)| k != "principal.created")
-            .filter(|(k, _)| k.starts_with("credential.e") || k.starts_with("principal."))
+            .filter(|(k, _)| k != "credential.issued")
+            .filter(|(k, _)| k.starts_with("credential.") || k.starts_with("principal."))
             .map(|(k, d)| format!("{k} {d}"))
             .collect()
     }
@@ -230,8 +231,18 @@ mod tests {
             }
         );
         assert!(works(&h, 3) && works(&h, 4));
+        // One event for each, which a start knows an older row by (SPEC §15.11).
+        let gone = |n, member, session| {
+            let id = id(n);
+            format!(
+                "credential.revoked credential {id} member {member} session {session}/1 reason leaked"
+            )
+        };
+        // The order of the credentials says nothing.
+        let mut said = audit(&h);
+        said[1..4].sort();
         assert_eq!(
-            audit(&h),
+            said,
             [
                 format!("principal.rotated {DRV_A}"),
                 format!(
@@ -240,7 +251,8 @@ mod tests {
                     id(5),
                     NOW + 1
                 ),
-                "credential.ended revoked 2".to_owned(),
+                gone(1, "lead", LEAD),
+                gone(2, "alice", ALICE),
                 format!("principal.leaked {DRV_A} credentials 2 unknown_issuer 0 attachments 0"),
             ]
         );

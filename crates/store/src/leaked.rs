@@ -9,7 +9,7 @@ use swarm_kernel_core::asked::{self, Used};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::binding::{EffectDomain, SessionOwner};
 use swarm_kernel_core::credential::{
-    CredentialState, EndCause, LEAKED_LISTED, Leaked, LeakedSwarm, NotCovered, ended_event,
+    CredentialState, EndCause, LEAKED_LISTED, Leaked, LeakedSwarm, NotCovered,
 };
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{
@@ -23,7 +23,7 @@ use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, Propos
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
-use crate::credential::note_expired;
+use crate::credential::{note_expired, note_leaked};
 use crate::damage::Of;
 use crate::ext_paseo::intents::{PLACED_COLUMNS, placed, with_parts};
 use crate::{
@@ -209,6 +209,7 @@ pub(crate) fn end_leaked(
                 note_expired(tx, ctx, e.row, end)?;
                 continue;
             }
+            note_leaked(tx, ctx, e.row)?;
             ended = ended.saturating_add(1);
             sessions.insert(e.session);
             let total = match e.why {
@@ -217,12 +218,6 @@ pub(crate) fn end_leaked(
                 Why::Session => &mut out.for_sessions,
             };
             *total = total.saturating_add(1);
-        }
-        if ended > 0 {
-            let counts = BTreeMap::from([(EndCause::Revoked.as_str(), ended)]);
-            if let Some(event) = ended_event(&counts) {
-                push_audit(tx, ctx, &event)?;
-            }
         }
         let entry = swarms.entry(swarm).or_default();
         entry.ended = ended;

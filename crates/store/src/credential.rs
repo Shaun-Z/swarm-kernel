@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
-    PER_SESSION, PER_SWARM, Revoke, ended_event, expired_event, lasts,
+    PER_SESSION, PER_SWARM, Revoke, ended_event, expired_event, lasts, leaked_event,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, LineageState};
@@ -593,30 +593,55 @@ pub(crate) fn note_expired(
     row: i64,
     expires_at: WallMs,
 ) -> Result<(), StoreError> {
+    let event = named_in(tx, row, |id, member, session, epoch| {
+        expired_event(id, member, session, epoch, expires_at)
+    })?;
+    push_audit(tx, ctx, &event)
+}
+
+/// Writes the event of the credential in `row`, which ends because a token leaked. A start
+/// knows an older row of it by this event (SPEC §15.11). The row need not be readable.
+pub(crate) fn note_leaked(
+    tx: &crate::Tx<'_>,
+    ctx: AuditCtx<'_>,
+    row: i64,
+) -> Result<(), StoreError> {
+    let event = named_in(tx, row, leaked_event)?;
+    push_audit(tx, ctx, &event)
+}
+
+/// `event` of what the credential in `row` names, as far as it can be read.
+fn named_in(
+    tx: &crate::Tx<'_>,
+    row: i64,
+    event: impl FnOnce(
+        Option<&CredentialId>,
+        Option<&MemberId>,
+        Option<&SessionId>,
+        Option<Epoch>,
+    ) -> AuditEvent,
+) -> Result<AuditEvent, StoreError> {
     fn read<T: std::str::FromStr>(r: &rusqlite::Row<'_>, i: usize) -> Option<T> {
         r.get::<_, String>(i).ok()?.parse().ok()
     }
-    let event = tx
-        .query_row(
-            &format!(
-                "SELECT c.credential_id, CASE WHEN {MEMBER_NAMED} THEN c.member END,
+    tx.query_row(
+        &format!(
+            "SELECT c.credential_id, CASE WHEN {MEMBER_NAMED} THEN c.member END,
                     c.session_id, c.epoch
                  FROM credentials AS c WHERE c.rowid = ?1"
-            ),
-            [row],
-            |r| {
-                let epoch = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
-                Ok(expired_event(
-                    read(r, 0).as_ref(),
-                    read(r, 1).as_ref(),
-                    read(r, 2).as_ref(),
-                    epoch.and_then(|e| Epoch::new(e).ok()),
-                    expires_at,
-                ))
-            },
-        )
-        .map_err(|e| sql_err(&e))?;
-    push_audit(tx, ctx, &event)
+        ),
+        [row],
+        |r| {
+            let epoch = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
+            Ok(event(
+                read(r, 0).as_ref(),
+                read(r, 1).as_ref(),
+                read(r, 2).as_ref(),
+                epoch.and_then(|e| Epoch::new(e).ok()),
+            ))
+        },
+    )
+    .map_err(|e| sql_err(&e))
 }
 
 /// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one

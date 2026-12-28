@@ -154,20 +154,43 @@ pub fn expired_event(
     epoch: Option<Epoch>,
     expires_at: WallMs,
 ) -> AuditEvent {
+    let whose = whose(id, member, session, epoch);
+    AuditEvent {
+        kind: "credential.expired",
+        detail: format!("{whose} expires_at_ms {}", expires_at.0),
+    }
+}
+
+/// The audit event of a credential that ended because a token leaked (SPEC §12.2).
+/// `None` as in [`expired_event`].
+pub fn leaked_event(
+    id: Option<&CredentialId>,
+    member: Option<&MemberId>,
+    session: Option<&SessionId>,
+    epoch: Option<Epoch>,
+) -> AuditEvent {
+    AuditEvent {
+        kind: "credential.revoked",
+        detail: format!("{} reason leaked", whose(id, member, session, epoch)),
+    }
+}
+
+fn whose(
+    id: Option<&CredentialId>,
+    member: Option<&MemberId>,
+    session: Option<&SessionId>,
+    epoch: Option<Epoch>,
+) -> String {
     fn shown<T: std::fmt::Display>(value: Option<T>) -> String {
         value.map_or_else(|| "unreadable".to_owned(), |v| v.to_string())
     }
-    AuditEvent {
-        kind: "credential.expired",
-        detail: format!(
-            "credential {} member {} session {}/{} expires_at_ms {}",
-            shown(id),
-            shown(member),
-            shown(session),
-            shown(epoch.map(Epoch::get)),
-            expires_at.0
-        ),
-    }
+    format!(
+        "credential {} member {} session {}/{}",
+        shown(id),
+        shown(member),
+        shown(session),
+        shown(epoch.map(Epoch::get))
+    )
 }
 
 /// Whether a credential issued at `from` may last until `to` (SPEC §15.3).

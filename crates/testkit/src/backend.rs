@@ -153,6 +153,15 @@ pub trait FixtureStore: Store + Sized {
     fn audit_details(&self) -> Vec<(String, String)>;
     /// The number of the last audit event.
     fn audit_mark(&self) -> i64;
+    /// The rows that a start compares with the log. The memory store has no start.
+    fn giving(&self) -> Option<swarm_kernel_store::Giving> {
+        None
+    }
+    /// The rows that ended since `before`, and the events that a start could know them by.
+    fn ends_since(&self, before: swarm_kernel_store::Giving) -> swarm_kernel_store::Ends {
+        drop(before);
+        swarm_kernel_store::Ends::default()
+    }
     /// Audit `(kind, actor, detail)` of the events after `mark`, in commit order.
     fn audit_after(&self, mark: i64) -> Vec<(String, String, String)>;
     /// Simulates an integrity failure on every call while `on`.
@@ -605,6 +614,12 @@ impl FixtureStore for SqliteStore {
 
     fn audit_mark(&self) -> i64 {
         SqliteStore::audit_mark(self).unwrap_or(i64::MAX)
+    }
+    fn giving(&self) -> Option<swarm_kernel_store::Giving> {
+        SqliteStore::giving(self)
+    }
+    fn ends_since(&self, before: swarm_kernel_store::Giving) -> swarm_kernel_store::Ends {
+        SqliteStore::ends_since(self, before)
     }
     fn audit_after(&self, mark: i64) -> Vec<(String, String, String)> {
         SqliteStore::audit_after(self, mark).unwrap_or_default()

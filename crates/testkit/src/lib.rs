@@ -10,6 +10,7 @@ pub mod compared_events;
 pub mod fakes;
 pub mod growth;
 pub mod harness;
+pub mod known_ends;
 pub mod parts;
 pub mod schema;
 pub mod session_rows;

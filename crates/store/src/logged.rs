@@ -7,6 +7,8 @@
 //! event takes an earlier one back, the loss of the later one makes a sound row look older too:
 //! the acceptance of a suspended session, a new passphrase, or a generation whose number came
 //! again. So a line about a lost or unreadable event is read before any row is corrected.
+//!
+//! An end that no event names cannot be found. `ends.rs` holds every writer to that in the tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,9 @@ use crate::codec::uint;
 use crate::ext_paseo::logged as ext;
 use crate::start::{Swarms, list, open_err, terminal_states};
 use crate::{OpenError, SqliteStore};
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod ends;
 
 /// What the log says is out of date and that belongs to no Swarm alone. It gives nothing until
 /// its row is written again, so each entry says which row it was.
@@ -69,7 +74,7 @@ const NAMED: usize = 10;
 
 /// The kinds of the kernel itself that end or replace something. Those of deliveries are looked
 /// up for each open delivery ([`SqliteStore::deliveries_as_logged`]).
-const KINDS: [&str; 28] = [
+const KINDS: [&str; 29] = [
     "credential.expired",
     "credential.revoked",
     "driver.attached",
@@ -78,6 +83,7 @@ const KINDS: [&str; 28] = [
     "intent.done",
     "intent.expired",
     "intent.leased",
+    "intent.reconcile",
     "intent.refused",
     "intent.superseded",
     "member.approve",
@@ -375,8 +381,12 @@ impl Rows {
             }
             _ => {
                 let id = e.word("intent")?;
-                // It waits again after a refusal that may be tried once more.
-                let over = e.kind != "intent.refused" || e.word("retryable")? != "true";
+                let over = match e.kind {
+                    // It waits again after a refusal that may be tried once more.
+                    "intent.refused" => e.word("retryable")? != "true",
+                    "intent.reconcile" => ["done", "failed"].contains(&e.word("state")?),
+                    _ => true,
+                };
                 if over && let Some(i) = self.intents.get_mut(id) {
                     note_against(&mut i.against, e);
                 }
@@ -898,8 +908,11 @@ fn after(e: &Event<'_>) -> Result<After, Unreadable> {
     use DeliveryState as S;
     Ok(match e.kind {
         "delivery.leased" => After::Leased(e.number("epoch")?.ok_or(Unreadable)?),
-        // Nothing of these is still waiting where it was.
-        "driver.report" => After::One(&[S::Queued, S::Uncertain, S::HandedOff, S::Failed]),
+        // Nothing of these is still with a driver: a reconciliation that changes nothing writes no
+        // event.
+        "driver.report" | "driver.reconcile" => {
+            After::One(&[S::Queued, S::Uncertain, S::HandedOff, S::Failed])
+        }
         "delivery.lapsed" => After::One(&[S::Queued, S::Uncertain]),
         "delivery.deadline"
         | "delivery.authorization_lost"
@@ -913,8 +926,6 @@ fn after(e: &Event<'_>) -> Result<After, Unreadable> {
             Some("Abandon" | "Cancel") => After::One(&[]),
             _ => return Err(Unreadable),
         },
-        // What was found out may have left it where it was.
-        "driver.reconcile" => After::One(&S::ALL),
         _ => After::Same,
     })
 }

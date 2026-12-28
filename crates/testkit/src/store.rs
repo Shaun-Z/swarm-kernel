@@ -17,6 +17,7 @@ use swarm_kernel_core::binding::{DeliveryDomain, SessionOwner, owner_fits_bytes}
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, LEAKED_LISTED, Leaked,
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
+    leaked_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ext_paseo::switch::{
@@ -3560,6 +3561,14 @@ fn settle_by(
         if expired {
             let member = named_member(t, &c);
             credential_audit(t, at, *swarm, c.expired_event(member.as_ref()));
+            continue;
+        }
+        // Only a leaked token ends credentials here with this cause.
+        if cause == EndCause::Revoked {
+            let member = named_member(t, &c);
+            let (id, session) = (Some(&c.credential_id), Some(&c.session));
+            let event = leaked_event(id, member.as_ref(), session, Some(c.epoch));
+            credential_audit(t, at, *swarm, event);
             continue;
         }
         let n = counts.entry(cause.as_str()).or_default();
