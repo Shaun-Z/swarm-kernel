@@ -4306,7 +4306,13 @@ mod tests {
                 }
                 assert!(execute_loose(&h, table, sql), "{sql}");
                 assert!(offline_refuses(&h), "{sql}");
-                assert_eq!(notes(&h).unwrap(), [line], "{sql}");
+                let mut lines = notes(&h).unwrap();
+                if table == "audit" {
+                    // The comparison with the log names the event once more, by its number.
+                    let unread = |n: &String| n.ends_with(" was not compared with the rows");
+                    assert_eq!(lines.extract_if(.., |n| unread(n)).count(), 1, "{sql}");
+                }
+                assert_eq!(lines, [line], "{sql}");
                 let mut h = h.restart().unwrap();
                 h.tick().unwrap();
                 for swarm in [BAD, GOOD] {
@@ -4443,7 +4449,15 @@ mod tests {
                     assert!(h.restart().is_err(), "{sql}");
                     continue;
                 };
-                assert_eq!(notes(&h).unwrap(), want, "{sql}");
+                // The numbers between are missing, and no kernel writes such an event. That the
+                // log is incomplete is a line of its own.
+                let of_log = |n: &String| {
+                    n.starts_with("the log lacks ")
+                        || n.ends_with(" was not compared with the rows")
+                };
+                let mut lines = notes(&h).unwrap();
+                assert!(lines.extract_if(.., |n| of_log(n)).count() > 0, "{sql}");
+                assert_eq!(lines, want, "{sql}");
                 // Every Swarm goes on, and its writes succeed.
                 let mut h = h.restart().unwrap();
                 h.tick().unwrap();
@@ -6875,7 +6889,16 @@ mod tests {
         pub(super) fn marked(h: H, kind: &str) -> H {
             let bad = format!("swarm {BAD}: ");
             let notes = notes(&h).unwrap();
-            assert!(notes.iter().all(|n| n.starts_with(&bad)), "{notes:?}");
+            // A row that is lost is named beside the mark.
+            let lost = |n: &str| {
+                n.contains(" has no record, but ")
+                    || n.starts_with("deliveries with a ")
+                    || n.contains(" answers are stored; ")
+            };
+            let named = notes
+                .iter()
+                .all(|n| n.starts_with(&bad) || !n.starts_with("swarm ") && lost(n));
+            assert!(named, "{notes:?}");
             let mut h = h.restart().unwrap();
             assert!(!served(&h, BAD) && served(&h, GOOD), "{kind}");
             let lines = h.service.take_notes();
@@ -7734,7 +7757,10 @@ mod tests {
                     ),
                 );
                 let h = h.restart().unwrap();
-                assert!(served(&h, BAD) && served(&h, GOOD), "{who}");
+                // The log says that the driver was revoked, and its record does not: the Swarm
+                // that it has a grant of is marked (SPEC §15.11).
+                assert_eq!(served(&h, BAD), who == OP2, "{who}");
+                assert!(served(&h, GOOD), "{who}");
             }
         }
 
@@ -11863,6 +11889,13 @@ mod tests {
             message(&mut h, "lead", "n1", "queued");
             message(&mut h, "n1", "lead", "queued");
             proposed_by_n1(&h);
+            // The end of the member has superseded the proposal that is pending here.
+            raw(&h)
+                .execute_batch(&swarm_kernel_testkit::session_rows::in_log(
+                    "UPDATE audit SET kind = 'member.probing'
+                         WHERE kind = 'member.proposal_superseded';",
+                ))
+                .unwrap();
             let before = whole(&h);
             let h = h.restart().unwrap();
             untouched(&h, &before, "configured");
@@ -17029,14 +17062,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
 
         /// Key columns that no start reads, and why the loss of the row does no harm there or
         /// is accepted (`damage-evidence.md`).
-        const UNREAD_KEYS: [(&str, &str); 17] = [
+        const UNREAD_KEYS: [(&str, &str); 16] = [
             // Accepted: a repeat is admitted as a new message.
             ("idempotency", "key"),
             // Read while the delivery is open.
             ("idempotency", "sender"),
             ("messages", "seq"),
-            // Repeats what the delivery says.
-            ("messages", "delivery_id"),
             // Who comes first.
             ("lanes", "recipient"),
             ("lanes", "sender"),
@@ -17058,10 +17089,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             ("paseo_switch_settlements", "item_ref"),
         ];
         /// The same, but only in the world where no Swarm was ever under the kernel. There no
-        /// grant has an attachment, and a grant without one gives nothing; the principal cannot
-        /// log in any more.
-        const UNREAD_WITHOUT_ATTACHMENT: [(&str, &str); 2] =
-            [("grants", "principal"), ("principals", "principal_id")];
+        /// grant has an attachment, and a grant without one gives nothing.
+        const UNREAD_WITHOUT_ATTACHMENT: [(&str, &str); 1] = [("grants", "principal")];
         /// Tables without a row in any world.
         const NO_ROWS: [&str; 3] = [
             "paseo_shadow_aliases",

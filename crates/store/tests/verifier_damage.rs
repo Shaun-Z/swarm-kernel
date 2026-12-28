@@ -208,7 +208,7 @@ mod tests {
         }
     }
 
-    /// A world whose tables are put back before each case. The audit log only grows.
+    /// A world whose tables are put back before each case.
     struct Restored {
         w: Option<World>,
         db: Connection,
@@ -248,6 +248,15 @@ mod tests {
                 );
                 true
             });
+            // The log goes back with the rows: a start compares the two (SPEC §15.11).
+            db.execute_batch("CREATE TABLE sound.audit AS SELECT * FROM main.audit")
+                .unwrap();
+            restore += &swarm_kernel_testkit::session_rows::in_log(
+                "DELETE FROM main.audit;
+                 INSERT INTO main.audit SELECT * FROM sound.audit;
+                 UPDATE main.sqlite_sequence SET seq = (SELECT max(id) FROM main.audit)
+                     WHERE name = 'audit';",
+            );
             restore += "COMMIT";
             Self {
                 w: Some(w),
