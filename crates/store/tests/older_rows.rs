@@ -1691,6 +1691,8 @@ mod tests {
                     "{case}"
                 );
                 seen.insert((table, changed));
+                // An intent or a delivery that goes on is not older than its log.
+                assert_eq!(w.start(), (vec![], vec![]), "{case}");
             }
         };
         for first in evidence {
