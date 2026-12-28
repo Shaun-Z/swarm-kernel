@@ -275,10 +275,12 @@ fn attachments_in(
     c: &Connection,
     swarm: &SwarmId,
 ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+    // `IS NOT`, because `<>` leaves out a row with a missing value, which is damage.
     let mut stmt = c
         .prepare(
             "SELECT principal, attach_epoch, worker_generation, kinds FROM grants
-             WHERE swarm_id = ?1 AND (attach_epoch <> 0 OR worker_generation <> 0 OR kinds <> '')
+             WHERE swarm_id = ?1 AND (attach_epoch IS NOT 0 OR worker_generation IS NOT 0
+                 OR kinds IS NOT '')
              ORDER BY principal",
         )
         .map_err(|e| sql_err(&e))?;
