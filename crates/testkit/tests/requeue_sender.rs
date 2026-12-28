@@ -388,6 +388,25 @@ mod tests {
         );
     }
 
+    /// Only the parent of the sender is suspended. A human can accept it, so the message is not
+    /// lost: it is queued, and goes out after that. The test edits the ledger, because
+    /// `principal rotate --leaked` ends what those below a suspended member sent.
+    #[test]
+    fn a_sender_below_a_suspended_member() {
+        let (mut w, id) = World::<SqliteStore>::uncertain("kid", "bob");
+        let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = rusqlite::Connection::open(file).unwrap();
+        let parent = "UPDATE sessions SET suspended = ?1 WHERE member = 'gen'";
+        assert_eq!(db.execute(parent, [1]).unwrap(), 1);
+        assert_eq!(w.requeue(&id).unwrap()["state"], "queued");
+        let leased = w.done("driver", "driver.lease", &json!({"max": 9}));
+        assert_eq!(leased["leases"], json!([]));
+        assert_eq!(w.is(&id).0, "queued");
+        assert_eq!(db.execute(parent, [0]).unwrap(), 1);
+        let leased = w.done("driver", "driver.lease", &json!({"max": 9}));
+        assert_eq!(leased["leases"][0]["delivery_id"], id);
+    }
+
     macro_rules! both {
         ($($name:ident),* $(,)?) => {
             mod sqlite { $(#[test] fn $name() { super::$name::<super::SqliteStore>(); })* }

@@ -1798,6 +1798,21 @@ impl ControlStore for MemoryStore {
     }
 }
 
+impl Tables {
+    /// Whether `s` is the session of its member now. `current` keeps one that has ended, for its
+    /// epoch.
+    fn is_current(&self, s: &SessionRecord) -> bool {
+        s.ended.is_none() && self.current.get(&(s.swarm, s.member.clone())) == Some(&s.session_id)
+    }
+
+    /// Whether `member` still has a current session.
+    fn has_one(&self, swarm: &SwarmId, member: &MemberId) -> bool {
+        let id = self.current.get(&(*swarm, member.clone()));
+        id.and_then(|id| self.sessions.get(id))
+            .is_some_and(|s| self.is_current(s))
+    }
+}
+
 /// The compare-and-set delivery transitions of `apply`, on the write's copy (also
 /// used by lifecycle settlements).
 fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), StoreError> {
@@ -1805,8 +1820,7 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
         let known = t.deliveries.get(&w.delivery_id);
         if known.is_some_and(|d| {
             w.revives(&d.domain)
-                || w.needs_session(&d.domain)
-                    && !(t.current).contains_key(&(d.message_id.swarm, d.recipient.clone()))
+                || w.needs_session(&d.domain) && !t.has_one(&d.message_id.swarm, &d.recipient)
         }) {
             return Err(StoreError::Conflict);
         }
@@ -3368,8 +3382,8 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
             return Err(StoreError::Conflict);
         }
         if u.needs_session().is_some_and(|pin| {
-            let current = t.current.values().any(|id| *id == pin.session_id);
-            !current || t.sessions.get(&pin.session_id).map(|s| s.epoch.get()) != Some(pin.epoch)
+            !(t.sessions.get(&pin.session_id))
+                .is_some_and(|s| s.epoch.get() == pin.epoch && t.is_current(s))
         }) {
             return Err(StoreError::Conflict);
         }
