@@ -39,7 +39,7 @@ use super::downgrade::{
 };
 use crate::damage::{Unreadable, unreadable};
 use crate::methods::control::policy_view;
-use crate::service::{Service, Store, audit, not_found};
+use crate::service::{Service, Store, Together, audit, not_found};
 
 /// The consumer principal `swarm receipt consume` records (Lead ruling #1504 item
 /// 10). Reserved: it can never parse as a principal ID (every principal ID is a
@@ -706,6 +706,21 @@ impl<S: Store> Service<S> {
     /// offline `operation_id`, or the `paseo.swarm.mode.begin` `operation_id` of an online
     /// transition; ruling #1504 item 9). Returns the consumed record.
     pub fn handback_consume_local(
+        &mut self,
+        id: &HandbackId,
+        swarm: &SwarmId,
+        operation_id: &OperationId,
+        digest: &Digest,
+        consumer: &OperationId,
+    ) -> Result<HandbackRecordOutput, KernelError> {
+        // A kernel may run beside this.
+        let service = Together::new(self);
+        service
+            .0
+            .consume_local(id, swarm, operation_id, digest, consumer)
+    }
+
+    fn consume_local(
         &mut self,
         id: &HandbackId,
         swarm: &SwarmId,

@@ -14,10 +14,13 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use swarm_kernel_core::ext_paseo::switch::SettlementKind;
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::traits::{
         ControlStore as _, DamageStore as _, NoFaults, OpenRows, PrincipalRef, PrincipalStore as _,
     };
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
+    use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::SqliteStore;
@@ -30,6 +33,8 @@ mod tests {
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const GEN: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const OTHER: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
     fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Result<Value, String> {
@@ -282,6 +287,93 @@ mod tests {
             (reached, answer)
         });
         assert_eq!(answers, BTreeSet::from([before, after]));
+    }
+
+    /// The import of a switch to `kernel` gives a member the epoch after its latest session. In a
+    /// Swarm that an older kernel handed back that one is still open, and the revocation of its
+    /// driver ends it.
+    #[test]
+    fn a_switch_beside_a_revocation_stops_no_swarm() {
+        let member = |id: &str| json!({"member_id": id, "role_id": "boss", "pool": "p"});
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack", "lifecycle"]})
+        };
+        let mut policy = json!({"format": 2, "orchestrator_member_id": "lead",
+            "roles": [{"role_id": "boss", "grants": []}],
+            "members": [member("lead"), member("gen")],
+            "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30}});
+        policy["members"][1]["parent_member_id"] = json!("lead");
+        let mut kept = policy.clone();
+        kept["members"].as_array_mut().unwrap().pop();
+        let kept: PolicyWire = serde_json::from_value(kept).unwrap();
+        let session = |id: &str, member: &str| json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1});
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": policy,
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                    "capabilities": ["ext.paseo"]},
+                "driver": driver(DRV), "other": driver(OTHER)},
+            "passphrases": ["operator"],
+            "authority": {SWARM: {"authority": "native", "native_mode": "off", "mode_revision": 2}},
+            "sessions": [session(LEAD, "lead"), session(GEN, "gen")]
+        }))
+        .unwrap();
+        let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
+        let begin = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "kernel",
+            "expected_mode_revision": 2, "expected_policy_revision": 1,
+            "expected_lineage_revision": 0, "expected_placement_revision": 0,
+            "expected_driver_epoch": 0, "drain_timeout_ms": 60_000,
+            "host": {"control_revision": 7, "worker_ref": "w",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}},
+            "manifest_digest": none.as_str(), "manifest_count": 0, "import": ["gen"],
+            "parentless_generated": [],
+            "placement": {"project_ref": "p", "workspace_ref": "w"},
+            "resulting_policy_digest": kept.digest().unwrap().as_str(),
+            "confirmed_differences": [], "drivers": [OTHER], "last_native_seq": 0});
+        let method = "paseo.swarm.mode.begin";
+        h.approve("operator", method, &begin).unwrap();
+        h.service.store_mut().seed_switches().unwrap();
+        let t = call(&mut h, "operator", method, &begin).unwrap();
+        let bind = |m: &str| json!({"member_id": m, "driver_id": OTHER, "binding": {"kind": "paseo", "handle": m}});
+        let commit = json!({"operation_id": "commit", "transition_id": t["transition_id"],
+            "bindings": [bind("lead"), bind("gen")]});
+        let ready = h.prepared().unwrap();
+
+        let swarm = SWARM.parse().unwrap();
+        let answers = at_steps(&ready, 5, |mut h, at| {
+            h.faults.hook("never", || {});
+            let left = Arc::new(AtomicU64::new(0));
+            let handler = revoke_at(&left, Command::of(&h));
+            h.service.store_mut().at_each_step(handler).unwrap();
+            left.store(at, Ordering::Relaxed);
+            let r = call(&mut h, "operator", "paseo.swarm.mode.commit", &commit);
+            let reached = left.swap(0, Ordering::Relaxed) == 0;
+            assert!(h.service.is_served(&swarm), "step {at}: {r:?}");
+            if r.is_err() {
+                // The write met the newer state, and the next try starts from it.
+                let again = call(&mut h, "operator", "paseo.swarm.mode.commit", &commit);
+                assert!(again.is_ok(), "step {at}: {r:?}, then {again:?}");
+            }
+            let r = r.map(|r| {
+                let of = |s: &Value| s["session"]["epoch"].clone();
+                (r["sessions"].as_array().unwrap().iter().map(of)).collect::<Vec<_>>()
+            });
+            let next = json!({"swarm_id": SWARM});
+            let next = call(&mut h, "operator", "paseo.swarm.mode.get", &next);
+            assert!(next.is_ok(), "step {at}: {r:?}, then {next:?}");
+            (reached, format!("{r:?}"))
+        });
+        println!("{answers:?}");
+        assert!(
+            answers.contains("Ok([Number(2), Number(2)])"),
+            "{answers:?}"
+        );
+        assert!(
+            !answers.iter().any(|a| a.contains("corrupt")),
+            "{answers:?}"
+        );
     }
 
     /// All reads of a request see one commit up to a write, and all reads after it a newer one.
