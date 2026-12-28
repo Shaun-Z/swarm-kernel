@@ -898,6 +898,7 @@ mod tests {
                 ("EXT_WORDS", 2),
                 ("ext_contradictions", 2),
                 ("extension_as_switched", 1),
+                ("extension_to_command", 1),
                 ("native_from_the_beginning", 1),
                 ("parts_as_marked", 1),
             ],

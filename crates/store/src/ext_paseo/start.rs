@@ -214,7 +214,7 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
 
 /// What a command says about a Swarm whose authority no stored change explains. A hand-back whose
 /// every trace is lost but its number looks the same.
-pub(crate) fn unexplained(swarm: &SwarmId) -> String {
+fn unexplained(swarm: &SwarmId) -> String {
     format!(
         "swarm {swarm}: no stored switch explains the authority of this Swarm, so another host may \
          have the Swarm already. Ask that host before you hand it back"
@@ -223,14 +223,14 @@ pub(crate) fn unexplained(swarm: &SwarmId) -> String {
 
 /// The Swarms whose authority is not what the last change left.
 #[derive(Default)]
-pub(crate) struct Unlike {
+struct Unlike {
     /// A stored switch or hand-back says something else at the same `mode_revision` or a higher
     /// one. Somebody else can have the Swarm.
-    pub(crate) older: BTreeSet<SwarmId>,
+    older: BTreeSet<SwarmId>,
     /// No stored change explains it, because a row is lost or does not read. A start does not
     /// serve such a Swarm. A hand-back is its way out, and the human reads [`unexplained`] first.
     /// With whether the kernel has the Swarm, so that it could be handed back.
-    pub(crate) unexplained: BTreeMap<SwarmId, bool>,
+    unexplained: BTreeMap<SwarmId, bool>,
     /// A row whose Swarm cannot be read: it stops a start and no command.
     of_no_swarm: bool,
 }
@@ -378,6 +378,23 @@ impl SqliteStore {
         })
     }
 
+    /// The part of [`SqliteStore::check_to_command`] about the authority of a Swarm. It comes
+    /// after the comparison with the log, whose line explains more.
+    pub(crate) fn extension_to_command(
+        &mut self,
+        swarms: &Swarms,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
+        let unlike = self.authorities_unlike_the_last_change(swarms)?;
+        self.outdated.ext.older_authorities(unlike.older);
+        for (swarm, kernel) in unlike.unexplained {
+            if kernel && !self.outdated.ext.authority(&swarm) {
+                notes.push(unexplained(&swarm));
+            }
+        }
+        Ok(())
+    }
+
     /// The Swarms whose authority or `mode_revision` is not what the last change
     /// left, for the start and for a command that gives a Swarm back. Every commit raises the revision by one, and so does the offline downgrade,
     /// which writes no transition but a hand-back with both revisions. No clock decides
@@ -391,10 +408,7 @@ impl SqliteStore {
     /// The number that the last hand-back left beside its record is asked too, but only to
     /// refuse: an authority from before that hand-back was put back from a copy, also when the
     /// record is lost. It never makes an authority right that the rest does not explain.
-    pub(crate) fn authorities_unlike_the_last_change(
-        &self,
-        swarms: &Swarms,
-    ) -> Result<Unlike, OpenError> {
+    fn authorities_unlike_the_last_change(&self, swarms: &Swarms) -> Result<Unlike, OpenError> {
         let mut unlike = Unlike::default();
         // What each change left: the revision, and whether the Swarm was `kernel`.
         let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
