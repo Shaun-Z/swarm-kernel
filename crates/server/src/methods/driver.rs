@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authz::{Action, authorize};
 use swarm_kernel_core::availability::AvailabilityRecord;
 use swarm_kernel_core::binding::{
-    DeliveryDomain, LeaseSession, may_give_delivery_evidence, may_lease_delivery, may_requeue,
+    DeliveryDomain, LeaseSession, may_give_delivery_evidence, may_requeue,
 };
 use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
@@ -14,10 +14,10 @@ use swarm_kernel_core::delivery::{
     gate_report, transition,
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
-use swarm_kernel_core::fifo::{FifoEntry, eligible};
 use swarm_kernel_core::ids::{
     BindingKind, IntentId, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId,
 };
+use swarm_kernel_core::lineage::Effective;
 use swarm_kernel_core::traits::{
     DeliveryRecord, MonoMs, ReliedSession, SessionRecord, TransitionWrite,
 };
@@ -41,6 +41,10 @@ use crate::content::{record, told};
 use crate::members::Members;
 use crate::methods::authority::{DriverAccess, DriverRefusal};
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
+
+mod selection;
+#[cfg(feature = "test-fixtures")]
+pub use selection::SelectionTest;
 
 fn traits(caller: &Caller) -> DriverTraits {
     DriverTraits {
@@ -79,6 +83,7 @@ pub(crate) struct StatusView {
     pub occupied: BTreeMap<PoolId, u64>,
 }
 
+#[cfg_attr(feature = "test-fixtures", derive(Clone))]
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
@@ -92,8 +97,8 @@ struct SwarmView {
     in_run: BTreeSet<SessionId>,
     /// Lease service order per recipient: sender → position (higher is more recent).
     lanes: BTreeMap<MemberId, BTreeMap<MemberId, u64>>,
-    /// Indexes into `pending` skipped in this call: they can never fit, are outside a
-    /// drain's manifest, or reached their deadline.
+    /// Indexes into `pending` that no call leases now: they are outside a drain's manifest,
+    /// or reached their deadline.
     skipped: BTreeSet<usize>,
     /// The records of members that cannot work (SPEC §14.15).
     outages: BTreeMap<MemberId, AvailabilityRecord>,
@@ -116,68 +121,8 @@ impl SwarmView {
             .is_some_and(|kind| declared.contains(kind))
     }
 
-    /// Eligible FIFO heads (indexes into `pending`) grouped by recipient.
-    fn heads(&self) -> BTreeMap<&MemberId, Vec<usize>> {
-        let entries: Vec<FifoEntry<usize>> = self
-            .pending
-            .iter()
-            .enumerate()
-            .map(|(i, d)| FifoEntry {
-                key: i,
-                sender: d.sender.clone(),
-                recipient: d.recipient.clone(),
-                seq: d.message_id.origin_seq,
-                state: d.status.state,
-            })
-            .collect();
-        let mut out: BTreeMap<&MemberId, Vec<usize>> = BTreeMap::new();
-        for i in eligible(&entries) {
-            if let Some(d) = self.pending.get(i) {
-                out.entry(&d.recipient).or_default().push(i);
-            }
-        }
-        out
-    }
-
-    /// The session that a lease for `member` goes to.
-    fn session_of(&self, member: &MemberId) -> Option<&SessionRecord> {
-        self.sessions
-            .iter()
-            .find(|s| s.member == *member && s.in_force() && self.members.owns(s))
-    }
-
     fn pool_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::PoolId> {
         self.members.pool_of(&s.member).flatten()
-    }
-
-    /// A recipient the driver last reported `running` or `awaiting_permission`
-    /// needs no extra slot (the harness queues the delivery into its run). Any other
-    /// recipient, including an `initializing` one or one occupied only by a
-    /// `dispatching` or `handed_off` hold, needs its pool's occupied count, which
-    /// counts itself when occupied, below the cap (SPEC §7.1, f5aedfd, §15.6). A
-    /// member without a pool, and a pool absent from the caps, is uncapped.
-    fn has_slot(&self, session: &SessionRecord) -> bool {
-        if self.in_run.contains(&session.session_id) {
-            return true;
-        }
-        let pool = self.pool_of(session);
-        let Some(cap) = pool
-            .as_ref()
-            .and_then(|p| self.members.policy.concurrency().pools.get(p).copied())
-        else {
-            return true;
-        };
-        let used = self
-            .sessions
-            .iter()
-            .filter(|s| self.occupied.contains(&s.session_id) && self.pool_of(s) == pool)
-            .count();
-        u32::try_from(used).is_ok_and(|u| u < cap)
-    }
-
-    /// [`sender_allowed`] for this Swarm.
-    fn allowed(&self, d: &DeliveryRecord) -> SenderCheck {
-        sender_allowed(&self.members, &self.live, d)
     }
 }
 
@@ -189,16 +134,25 @@ impl SwarmView {
 /// session or replaces it (SPEC §12.2 "A leaked token"). The same holds for a sender whose own
 /// session is only suspended. When another link is lost, that one decides.
 pub(super) fn sender_allowed(members: &Members, live: &Live, d: &DeliveryRecord) -> SenderCheck {
+    sender_allowed_by(members, &members.effective(), live, d)
+}
+
+/// [`sender_allowed`], for many messages: `effective` is that of `members`, made once.
+fn sender_allowed_by(
+    members: &Members,
+    effective: &Effective<'_>,
+    live: &Live,
+    d: &DeliveryRecord,
+) -> SenderCheck {
     let chain = live.assuming(&d.sender);
     let to = Action::MessageSend { to: &d.recipient };
-    if !members.reachable(&d.recipient) {
+    if !members.reachable_in(effective, &d.recipient) {
         return SenderCheck::Lost;
     }
-    let effective = members.effective();
-    if !live.is_suspended(&d.sender) && authorize(&effective, &chain, &d.sender, to).is_allowed() {
+    if !live.is_suspended(&d.sender) && authorize(effective, &chain, &d.sender, to).is_allowed() {
         return SenderCheck::Allowed(chain.relied());
     }
-    if authorize(&effective, &chain.once_accepted(), &d.sender, to).is_allowed() {
+    if authorize(effective, &chain.once_accepted(), &d.sender, to).is_allowed() {
         return SenderCheck::Waits;
     }
     SenderCheck::Lost
@@ -236,6 +190,7 @@ struct Reconciled {
 }
 
 /// A delivery chosen for a lease, before the transaction.
+#[derive(Debug, PartialEq)]
 struct Grant {
     record: DeliveryRecord,
     session: SessionRecord,
@@ -497,7 +452,7 @@ impl<S: Store> Service<S> {
             .saturating_add(1))
     }
 
-    /// Selects the deliveries of a lease ([`Self::select_from`]) and the writes for
+    /// Selects the deliveries of a lease ([`selection`]) and the writes for
     /// lost authorization. A Swarm with damaged or missing records leases nothing, and
     /// the selection starts again without it, so the others get what they would get if
     /// nothing waited there. A Swarm drops out at most once.
@@ -512,7 +467,8 @@ impl<S: Store> Service<S> {
             self.contain_damage();
             let mut grants = Vec::new();
             let mut lost = Vec::new();
-            match self.select_from(caller, max, &mut left_out, &mut grants, &mut lost)? {
+            let views = self.lease_views(caller, &mut left_out)?;
+            match self.select_from(caller, max, &views, &mut grants, &mut lost)? {
                 None => break (grants, lost),
                 Some(swarm) => {
                     left_out.insert(swarm);
@@ -534,31 +490,19 @@ impl<S: Store> Service<S> {
         Ok(selected)
     }
 
-    /// Selects deliveries one at a time (SPEC §7.1 `driver.lease`, e2f9a6e) until `max`
-    /// or nothing is eligible. A recipient's candidate is its round-robin choice: the
-    /// eligible FIFO head whose sender was leased to that recipient least recently
-    /// (never counts as least recent), ties by local admission order. Among all
-    /// recipients' candidates the earliest in local admission order wins; a recipient
-    /// blocked by its pool cap is skipped. Everything is re-evaluated after each
-    /// selection. Heads whose sender lost authorization are planned to leave `queued`.
-    ///
-    /// Returns the Swarm of an item whose records are damaged or missing: the selection
-    /// then counts for nothing. A Swarm whose view cannot be read joins `left_out`.
-    fn select_from(
+    /// The views of the Swarms that this connection may lease from (SPEC §14.2): those that it
+    /// is attached to, and none with an unreadable record. A Swarm whose view cannot be read
+    /// joins `left_out`.
+    fn lease_views(
         &mut self,
         caller: &Caller,
-        max: usize,
         left_out: &mut BTreeSet<SwarmId>,
-        grants: &mut Vec<Grant>,
-        lost: &mut Vec<TransitionWrite>,
-    ) -> Result<Option<SwarmId>, KernelError> {
+    ) -> Result<Vec<SwarmView>, KernelError> {
         let mut views = Vec::new();
         for swarm in self.scoped_swarms(caller)? {
             if self.is_damaged(&swarm) || left_out.contains(&swarm) {
                 continue;
             }
-            // Only Swarms this connection may lease from (SPEC §14.2): a `kernel` Swarm
-            // that it is attached to, and nothing from an unreadable record.
             let access = self.driver_access(caller, &swarm);
             if let DriverAccess::Refused(r) = &access {
                 if matches!(r, DriverRefusal::Unread(_)) {
@@ -583,156 +527,7 @@ impl<S: Store> Service<S> {
                 views.push(view);
             }
         }
-        let driver = caller.driver_id();
-        // A local service counter above every stored lane position.
-        let mut served = views
-            .iter()
-            .flat_map(|v| v.lanes.values().flat_map(|l| l.values().copied()))
-            .max()
-            .unwrap_or(0);
-        while grants.len() < max {
-            // (view index, delivery index) of the best candidate so far.
-            let mut best: Option<(usize, usize, u64)> = None;
-            let mut denied: Option<(usize, usize)> = None;
-            let mut waiting: Option<(usize, usize)> = None;
-            'views: for (vi, v) in views.iter().enumerate() {
-                for (recipient, heads) in v.heads() {
-                    let Some(session) = v.session_of(recipient) else {
-                        continue;
-                    };
-                    if session.owner.driver() != driver
-                        || !v.declares(session)
-                        || !v.has_slot(session)
-                    {
-                        continue;
-                    }
-                    // A member that cannot work, or whose one probe is open, has no
-                    // eligible delivery (SPEC §14.15).
-                    if v.outages.get(recipient).is_some_and(|r| !r.may_lease()) {
-                        continue;
-                    }
-                    let lane = v.lanes.get(recipient);
-                    let Some((di, d)) = heads
-                        .iter()
-                        .filter(|di| !v.skipped.contains(di))
-                        .filter_map(|&di| v.pending.get(di).map(|d| (di, d)))
-                        .min_by_key(|(_, d)| {
-                            let order = lane.and_then(|l| l.get(&d.sender)).copied();
-                            (order.unwrap_or(0), d.admission_order)
-                        })
-                    else {
-                        continue;
-                    };
-                    match v.allowed(d) {
-                        SenderCheck::Allowed(_) => {}
-                        SenderCheck::Waits => {
-                            waiting = Some((vi, di));
-                            break 'views;
-                        }
-                        SenderCheck::Lost => {
-                            denied = Some((vi, di));
-                            break 'views;
-                        }
-                    }
-                    if best.is_none_or(|(_, _, order)| d.admission_order < order) {
-                        best = Some((vi, di, d.admission_order));
-                    }
-                }
-            }
-            if let Some((vi, di)) = waiting {
-                let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
-                v.skipped.insert(di);
-                continue;
-            }
-            if let Some((vi, di)) = denied {
-                let slot = views.get_mut(vi).and_then(|v| v.pending.get_mut(di));
-                let d = slot.ok_or(KernelError::Internal)?;
-                let holder = DriverTraits {
-                    idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
-                };
-                let note = audit("delivery.authorization_lost", d.delivery_id.to_string());
-                match self.plan(d, DeliveryEvent::AuthorizationLost, holder, note) {
-                    Ok(Some(w)) => {
-                        d.status = w.next;
-                        lost.push(w);
-                    }
-                    Ok(None) => return Err(KernelError::Internal),
-                    Err(KernelError::CorruptStore(_)) => return Ok(Some(d.message_id.swarm)),
-                    Err(e) => return Err(e),
-                }
-                continue;
-            }
-            let Some((vi, di, _)) = best else {
-                break;
-            };
-            let v = views.get(vi).ok_or(KernelError::Internal)?;
-            let d = v.pending.get(di).ok_or(KernelError::Internal)?.clone();
-            let session = v
-                .session_of(&d.recipient)
-                .ok_or(KernelError::Internal)?
-                .clone();
-            // A bound delivery is leased only in its own domain (SPEC §15.9). One the
-            // session changes did not strand (a record without a domain, from before
-            // store version 14) is stranded here, never leased into a guessed one.
-            let swarm = d.message_id.swarm;
-            let target = match self.decoded(&swarm, "session", session_domain(&session)) {
-                Ok(target) => target.ok_or(KernelError::Internal)?,
-                Err(_) => return Ok(Some(swarm)),
-            };
-            if !may_lease_delivery(d.status, &d.domain, &target) {
-                let w = match self.strand_write(&d, self.wall_now(), "lease") {
-                    Ok(w) => w,
-                    Err(KernelError::CorruptStore(_)) => return Ok(Some(swarm)),
-                    Err(e) => return Err(e),
-                };
-                if let Some(v) = views.get_mut(vi) {
-                    if let Some(slot) = v.pending.get_mut(di) {
-                        slot.status = w.next;
-                    }
-                    v.skipped.insert(di);
-                }
-                lost.push(w);
-                continue;
-            }
-            // An item that could never fit (max_frame lowered after its admission) is
-            // skipped without counting against `max`. It stays queued in `pending`, so
-            // its pair's later messages stay behind it (FIFO, SPEC §7, f416c6e).
-            let size = match self.lease_size(caller, &d, &session) {
-                Ok(size) => size,
-                Err(KernelError::CorruptStore(_)) => return Ok(Some(swarm)),
-                Err(e) => return Err(e),
-            };
-            if size.saturating_add(RESPONSE_OVERHEAD) > self.config.max_frame {
-                self.note_oversized(&d, size);
-                if let Some(v) = views.get_mut(vi) {
-                    v.skipped.insert(di);
-                }
-                continue;
-            }
-            let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
-            let SenderCheck::Allowed(relied) = v.allowed(&d) else {
-                return Err(KernelError::Internal);
-            };
-            served = served.checked_add(1).ok_or(KernelError::Internal)?;
-            v.lanes
-                .entry(d.recipient.clone())
-                .or_default()
-                .insert(d.sender.clone(), served);
-            v.occupied.insert(session.session_id);
-            if let Some(r) = v.outages.get_mut(&d.recipient) {
-                *r = r.with_probe(d.delivery_id);
-            }
-            if let Some(slot) = v.pending.get_mut(di) {
-                slot.status =
-                    DeliveryStatus::new(DeliveryState::Dispatching, d.status.outcome_unknown);
-            }
-            grants.push(Grant {
-                record: d,
-                session,
-                relied,
-            });
-        }
-        Ok(None)
+        Ok(views)
     }
 
     /// What `swarm.status` reports from the lease view (SPEC §14.11: "computed as

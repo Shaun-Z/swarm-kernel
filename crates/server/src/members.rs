@@ -25,6 +25,12 @@ pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, Unreadable> {
         .map_err(unreadable)
 }
 
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    /// How often this thread made [`Members::effective`], for a test that counts the work.
+    pub(crate) static CHAINS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// One Swarm's members for a request.
 #[derive(Clone, Debug)]
 pub(crate) struct Members {
@@ -44,7 +50,10 @@ pub(crate) struct Members {
 }
 
 impl Members {
+    /// Copies every entry: a decision about many messages makes it once.
     pub fn effective(&self) -> Effective<'_> {
+        #[cfg(feature = "test-fixtures")]
+        CHAINS_READ.set(CHAINS_READ.get().saturating_add(1));
         Effective::new(&self.policy, self.entries.clone())
     }
 
@@ -62,8 +71,12 @@ impl Members {
 
     /// A policy member or an `active` lineage member (§14.3 recipients).
     pub fn reachable(&self, member: &MemberId) -> bool {
-        self.policy.member(member).is_some()
-            || (self.kernel && self.effective().is_reachable(member))
+        self.reachable_in(&self.effective(), member)
+    }
+
+    /// [`Self::reachable`], for many questions: `effective` is [`Self::effective`], made once.
+    pub fn reachable_in(&self, effective: &Effective<'_>, member: &MemberId) -> bool {
+        self.policy.member(member).is_some() || (self.kernel && effective.is_reachable(member))
     }
 
     /// The pool of a known member: `Some(pool)`, where `pool` is `None` for a member

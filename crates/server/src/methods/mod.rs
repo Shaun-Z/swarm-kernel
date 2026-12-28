@@ -19,6 +19,8 @@ mod sending;
 mod sessions;
 pub(crate) mod status;
 
+#[cfg(feature = "test-fixtures")]
+pub use driver::SelectionTest;
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
 

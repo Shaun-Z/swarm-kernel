@@ -269,6 +269,8 @@ pub struct Service<S: Store> {
     pub(crate) stranded: Vec<crate::methods::domain::Stranded>,
     /// The Swarms this process no longer serves (SPEC §15.11 "A damaged Swarm").
     pub(crate) damaged: crate::damage::Damaged,
+    #[cfg(feature = "test-fixtures")]
+    pub selection_test: crate::methods::SelectionTest,
 }
 
 /// A second service for tests.
@@ -317,6 +319,7 @@ impl<S: Store> Service<S> {
             waits_noted: self.waits_noted,
             stranded: self.stranded.clone(),
             damaged: self.damaged.clone(),
+            selection_test: self.selection_test.clone(),
         }
     }
 }
@@ -414,11 +417,12 @@ pub(crate) fn to_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, K
 /// Sessions with a current epoch, for [`swarm_kernel_core::authz::authorize`].
 /// It remembers which sessions a decision relied on, so that the write that follows
 /// can require them again ([`Service::rely_on`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Live {
-    sessions: BTreeMap<MemberId, ReliedSession>,
+    /// Shared, because each question of a request takes another member as live.
+    sessions: Arc<BTreeMap<MemberId, ReliedSession>>,
     /// The members whose session is only suspended (SPEC §12.2 "A leaked token").
-    suspended: BTreeSet<MemberId>,
+    suspended: Arc<BTreeSet<MemberId>>,
     /// A member taken as live without a session (the sender at lease time, §7.1).
     assumed: Option<MemberId>,
     relied: RefCell<BTreeMap<MemberId, ReliedSession>>,
@@ -573,6 +577,8 @@ impl<S: Store> Service<S> {
             waits_noted: false,
             stranded: Vec::new(),
             damaged: Default::default(),
+            #[cfg(feature = "test-fixtures")]
+            selection_test: Default::default(),
         }
     }
 
@@ -1126,8 +1132,8 @@ impl<S: Store> Service<S> {
             }
         }
         Ok(Live {
-            sessions,
-            suspended,
+            sessions: Arc::new(sessions),
+            suspended: Arc::new(suspended),
             ..Live::default()
         })
     }
