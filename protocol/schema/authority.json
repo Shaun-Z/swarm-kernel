@@ -32,6 +32,45 @@
       ],
       "additionalProperties": false
     },
+    "driver_rows": {
+      "description": "The drivers that have attached, now or before (SPEC §15.4).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "driver_id": {
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/driver_id"
+          },
+          "attached": {
+            "type": "boolean"
+          },
+          "attach_epoch": {
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+          },
+          "worker_generation": {
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+          },
+          "binding_kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/launch_kind"
+            },
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "driver_id",
+          "attached",
+          "attach_epoch",
+          "worker_generation",
+          "binding_kinds"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 16
+    },
     "transition_view": {
       "type": "object",
       "properties": {
@@ -775,43 +814,7 @@
           "description": "Open intents. Without the ext.paseo echo only those of the kernel (SPEC §15.12)."
         },
         "drivers": {
-          "description": "The drivers that have attached, now or before (SPEC §15.4).",
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "driver_id": {
-                "$ref": "urn:swarm-kernel:0.4:common#/$defs/driver_id"
-              },
-              "attached": {
-                "type": "boolean"
-              },
-              "attach_epoch": {
-                "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
-              },
-              "worker_generation": {
-                "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
-              },
-              "binding_kinds": {
-                "type": "array",
-                "items": {
-                  "$ref": "urn:swarm-kernel:0.4:common#/$defs/launch_kind"
-                },
-                "minItems": 1,
-                "maxItems": 8,
-                "uniqueItems": true
-              }
-            },
-            "required": [
-              "driver_id",
-              "attached",
-              "attach_epoch",
-              "worker_generation",
-              "binding_kinds"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 16
+          "$ref": "#/$defs/driver_rows"
         },
         "as_of": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/as_of"

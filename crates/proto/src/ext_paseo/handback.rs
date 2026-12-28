@@ -724,6 +724,9 @@ mod tests {
             "started_at_ms": max, "drain_deadline_ms": max, "committed_at_ms": max,
             "auth_method": AuthMethod::TokenPassphrase.as_str()});
         let digest = format!("sha256:{}", "ab".repeat(32));
+        let kinds: Vec<String> = (0..8).map(|n| format!("k{n}{}", "x".repeat(62))).collect();
+        let driver = json!({"driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "attached": false,
+            "attach_epoch": max, "worker_generation": max, "binding_kinds": kinds});
         let mut output: SwarmShowOutput = serde_json::from_value(json!({
             "format": 1,
             "mode": {"record": {"authority": "native", "native_mode": "shadow",
@@ -733,7 +736,8 @@ mod tests {
                     "paseo_placement": {"project_ref": opaque, "workspace_ref": opaque}},
                 "policy_revision": max, "lineage_revision": max, "last_transition": transition,
                 "last_handback": {"handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS",
-                    "handback_digest": digest}},
+                    "handback_digest": digest},
+                "drivers": vec![driver; 16]},
             "policy": {"revision": max, "digest": digest, "policy_digest": digest,
                 "policy": record().policy, "committed_at_ms": max}
         }))
@@ -744,6 +748,10 @@ mod tests {
         let limit = MAX_SWARM_SHOW_BYTES - crate::frame::MAX_FRAME as usize;
         assert_eq!(limit, 65_536);
         assert!(around < limit, "{around}");
+        // The answer of `paseo.swarm.mode.get` has to fit the smallest `max_frame`, with the
+        // 512 bytes kept for the envelope.
+        let mode = serde_json::to_vec(&output.mode).unwrap().len();
+        assert!(mode + 512 <= 16_384, "{mode}");
         // `policy` is there, also without one.
         output.policy = None;
         let text = serde_json::to_string(&output).unwrap();

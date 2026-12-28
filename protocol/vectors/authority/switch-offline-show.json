@@ -69,7 +69,8 @@
                     "placement_revision": 0
                   },
                   "policy_revision": 0,
-                  "lineage_revision": 0
+                  "lineage_revision": 0,
+                  "drivers": []
                 },
                 "policy": null
               }
@@ -240,7 +241,18 @@
                     "drain_deadline_ms": 1699999970000,
                     "committed_at_ms": 1699999940000,
                     "auth_method": "token+passphrase"
-                  }
+                  },
+                  "drivers": [
+                    {
+                      "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                      "attached": false,
+                      "attach_epoch": 2,
+                      "worker_generation": 4,
+                      "binding_kinds": [
+                        "paseo"
+                      ]
+                    }
+                  ]
                 },
                 "policy": {
                   "revision": 1,

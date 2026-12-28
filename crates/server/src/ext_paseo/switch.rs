@@ -163,6 +163,7 @@ impl<S: Store> Service<S> {
             last_handback,
             handback_damaged,
             last_origin_seq,
+            drivers: self.driver_rows(&record)?,
         })
     }
 

@@ -545,12 +545,16 @@
         },
         "last_origin_seq": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+        },
+        "drivers": {
+          "$ref": "urn:swarm-kernel:0.4:authority#/$defs/driver_rows"
         }
       },
       "required": [
         "record",
         "policy_revision",
-        "lineage_revision"
+        "lineage_revision",
+        "drivers"
       ],
       "dependentRequired": {
         "last_origin_seq": [

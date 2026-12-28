@@ -1,0 +1,247 @@
+//! `drivers` of `paseo.swarm.mode.get` (EXT-PASEO §14.2): the rows of `swarm.status`, also where
+//! `swarm.status` does not answer. A host reads there, before a switch to the kernel, which
+//! worker number its driver needs.
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use swarm_kernel_core::traits::{PrincipalRef, WallMs};
+    use swarm_kernel_proto::wire::PolicyWire;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::store::MemoryStore;
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    const MODE: &str = "paseo.swarm.mode.get";
+
+    fn drv(n: usize) -> String {
+        let n = char::from(b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[n]);
+        format!("drv_0{n}23456789ABCDEFGHJKMNPQRS")
+    }
+
+    fn policy() -> Value {
+        json!({"format": 2, "roles": [{"role_id": "r", "grants": []}],
+            "members": [{"member_id": "a", "role_id": "r"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30}})
+    }
+
+    struct World<S: FixtureStore> {
+        h: Harness<S>,
+    }
+
+    impl<S: FixtureStore> World<S> {
+        /// A Swarm under the kernel, with `drivers` that have not attached.
+        fn new(drivers: usize) -> Self {
+            let caps = json!(["ack", "lifecycle", "ext.paseo"]);
+            let mut principals = json!({
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                    "capabilities": ["ext.paseo"]},
+                "stranger": {"kind": "operator", "id": "op_1123456789ABCDEFGHJKMNPQRS",
+                    "scopes": [], "capabilities": ["ext.paseo"]}});
+            for n in 0..drivers {
+                principals[format!("d{n}")] = json!({"kind": "driver", "id": drv(n),
+                    "scopes": [SWARM], "operator": OP, "capabilities": caps});
+            }
+            let f = json!({
+                "clock": {"now_utc_ms": NOW},
+                "policy": policy(),
+                "principals": principals,
+                "passphrases": ["operator"],
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}}});
+            let h = authority_harness::<S>(&f).unwrap();
+            Self { h }
+        }
+
+        fn ask(&mut self, who: &str, method: &str, p: &Value) -> Response {
+            let on = who.strip_prefix('d').and_then(|n| n.parse::<u64>().ok());
+            let c = self.h.caller(who).unwrap();
+            let c = c.on(ConnectionId(on.map_or(100, |n: u64| n.saturating_add(1))));
+            self.h.call(&c, method, p)
+        }
+
+        fn done(&mut self, who: &str, method: &str, p: &Value) -> Value {
+            let r = self.ask(who, method, p);
+            Value::Object(r.ok().unwrap_or_else(|| panic!("{method}: {r:?}")).clone())
+        }
+
+        fn attach(&mut self, n: usize, worker: u64, kinds: &Value) -> Response {
+            let p = json!({"swarm_id": SWARM, "worker_generation": worker,
+                "binding_kinds": kinds, "operation_id": format!("attach-{n}-{worker}")});
+            self.ask(&format!("d{n}"), "driver.attach", &p)
+        }
+
+        fn mode(&mut self, who: &str) -> Value {
+            self.done(who, MODE, &json!({"swarm_id": SWARM}))["drivers"].clone()
+        }
+
+        /// The rows, the same ones for everybody who may ask and in `swarm.status`.
+        fn rows(&mut self) -> Value {
+            let rows = self.mode("operator");
+            for who in ["operator", "d0", "d1", "d2"] {
+                assert_eq!(self.mode(who), rows, "{who}");
+                let status = self.done(who, "swarm.status", &json!({"swarm_id": SWARM}));
+                assert_eq!(status["drivers"], rows, "{who}");
+            }
+            rows
+        }
+
+        fn gated(&mut self, method: &str, p: &Value) -> Value {
+            self.h.approve("operator", method, p).unwrap();
+            self.done("operator", method, p)
+        }
+    }
+
+    fn host() -> Value {
+        json!({"control_revision": 7, "worker_ref": "worker-1",
+            "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}})
+    }
+
+    fn under_every_authority<S: FixtureStore>() {
+        let mut w = World::<S>::new(3);
+        assert_eq!(w.rows(), json!([]));
+
+        assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
+        assert!(
+            w.attach(1, 9, &json!(["org.example", "paseo"]))
+                .ok()
+                .is_some()
+        );
+        let rows = w.rows();
+        let short = |rows: &Value| -> Vec<Value> {
+            let short = |r: &Value| json!([r["driver_id"], r["attached"], r["worker_generation"]]);
+            rows.as_array().unwrap().iter().map(short).collect()
+        };
+        let (a, b) = (drv(0), drv(1));
+        assert_eq!(short(&rows), [json!([a, true, 5]), json!([b, true, 9])]);
+        assert_eq!(rows[1]["binding_kinds"], json!(["org.example", "paseo"]));
+
+        // `principal rotate --leaked` sets the number back (SPEC §12.2).
+        let id = PrincipalRef::Driver(drv(1).parse().unwrap());
+        let forms = swarm_kernel_testkit::fakes::forms();
+        let store = self::store(&mut w.h);
+        let done = store.rotate_leaked(&id, [9; 32], WallMs(NOW + 1), &forms);
+        done.expect("rotate").expect("stored");
+        let after = w.rows();
+        assert_eq!(after[1]["worker_generation"], 0, "{after}");
+        assert_eq!(after[0], rows[0]);
+
+        // Nobody reads more here than in `swarm.status`.
+        let of = json!({"swarm_id": SWARM});
+        let status = w.ask("stranger", "swarm.status", &of);
+        let mode = w.ask("stranger", MODE, &of);
+        assert!(mode.code().is_some());
+        assert_eq!(mode.code(), status.code());
+
+        // A switch away, while it is open and after it.
+        let p = json!({"swarm_id": SWARM, "operation_id": "away", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "drain_timeout_ms": 600_000, "host": host()});
+        let open = w.gated("paseo.swarm.mode.begin", &p);
+        let during = w.rows();
+        assert_eq!(during[0]["worker_generation"], 5);
+        let p = json!({"operation_id": "away-2", "transition_id": open["transition_id"]});
+        w.done("operator", "paseo.swarm.mode.commit", &p);
+        let status = w.ask("operator", "swarm.status", &of);
+        assert!(status.ok().is_none(), "{status:?}");
+        let native = [json!([a, false, 5]), json!([b, false, 0])];
+        for who in ["operator", "d0", "d1", "d2"] {
+            assert_eq!(short(&w.mode(who)), native, "{who}");
+        }
+
+        // A switch back, also while it is open.
+        let record = w.done("operator", MODE, &of);
+        let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
+        let p = json!({"swarm_id": SWARM, "operation_id": "back", "to": "kernel",
+            "expected_mode_revision": 2, "expected_policy_revision": record["policy_revision"],
+            "expected_lineage_revision": record["lineage_revision"],
+            "expected_placement_revision": record["record"]["placement_revision"],
+            "expected_driver_epoch": record["record"]["driver_epoch"],
+            "drain_timeout_ms": 600_000, "host": host(),
+            "manifest_digest": swarm_kernel_proto::ext_paseo::switch::manifest_digest([]).unwrap(),
+            "manifest_count": 0,
+            "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
+            "import": [], "parentless_generated": [], "confirmed_differences": [],
+            "resulting_policy_digest": wire.digest().unwrap().as_str(),
+            "drivers": [a], "last_native_seq": 0});
+        let open = w.gated("paseo.swarm.mode.begin", &p);
+        assert_eq!(short(&w.mode("operator")), native);
+        let p = json!({"operation_id": "back-2", "transition_id": open["transition_id"],
+            "bindings": []});
+        w.done("operator", "paseo.swarm.mode.commit", &p);
+        assert_eq!(short(&w.rows()), native);
+
+        // The row says who is refused now, and who is not.
+        let late = w.attach(0, 4, &json!(["paseo"]));
+        assert_eq!(late.code(), Some("conflict"), "{late:?}");
+        assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
+        assert!(w.attach(1, 1, &json!(["paseo"])).ok().is_some());
+        let rows = [json!([a, true, 5]), json!([b, true, 1])];
+        assert_eq!(short(&w.rows()), rows);
+    }
+
+    fn store<S: FixtureStore>(h: &mut Harness<S>) -> &mut S {
+        h.service.store_mut()
+    }
+
+    #[test]
+    fn a_host_finds_the_worker_numbers_under_every_authority() {
+        under_every_authority::<MemoryStore>();
+        under_every_authority::<SqliteStore>();
+    }
+
+    /// A row that does not read is no missing row, and no 0.
+    #[test]
+    fn a_damaged_row_is_refused() {
+        for native in [false, true] {
+            for change in [
+                "worker_generation = -1",
+                "attach_epoch = -1",
+                "kinds = ''",
+                "kinds = 'no kind'",
+            ] {
+                let mut w = World::<SqliteStore>::new(2);
+                assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
+                assert!(w.attach(1, 9, &json!(["paseo"])).ok().is_some());
+                if native {
+                    let p = json!({"swarm_id": SWARM, "operation_id": "away", "to": "native",
+                        "native_mode": "off", "expected_mode_revision": 1,
+                        "expected_policy_revision": 1, "drain_timeout_ms": 600_000,
+                        "host": host()});
+                    let open = w.gated("paseo.swarm.mode.begin", &p);
+                    let p =
+                        json!({"operation_id": "away-2", "transition_id": open["transition_id"]});
+                    w.done("operator", "paseo.swarm.mode.commit", &p);
+                }
+                let sql = format!("UPDATE grants SET {change} WHERE principal = '{}'", drv(1));
+                assert_eq!(store(&mut w.h).change_silently(&sql).unwrap(), 1);
+                let r = w.ask("operator", MODE, &json!({"swarm_id": SWARM}));
+                assert_eq!(
+                    r.code(),
+                    Some("corrupt_store"),
+                    "{change}, native {native}: {r:?}"
+                );
+            }
+        }
+    }
+
+    /// The most and longest rows fit into the smallest frame of 16,384 bytes. All else in the
+    /// result is short: the record, two references of a switch and a hand-back.
+    #[test]
+    fn the_longest_rows_fit_into_the_smallest_frame() {
+        let kinds: Vec<String> = (0..8).map(|n| format!("k{n}.{}", "x".repeat(61))).collect();
+        let mut w = World::<MemoryStore>::new(16);
+        for n in 0..16 {
+            let r = w.attach(n, (1 << 53) - 1, &json!(kinds));
+            assert!(r.ok().is_some(), "{r:?}");
+        }
+        let r = w.ask("operator", MODE, &json!({"swarm_id": SWARM}));
+        assert_eq!(r.ok().unwrap()["drivers"].as_array().unwrap().len(), 16);
+        println!("{} bytes", r.raw.len());
+        assert!(r.raw.len() < 12_000, "{}", r.raw.len());
+    }
+}

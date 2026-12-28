@@ -24,7 +24,6 @@ use swarm_kernel_proto::text::{Positive, ScopeEntry, Str, Uint53};
 use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 
 use super::Outcome;
-use super::authority::Attachment;
 use super::intents::session_kind;
 use super::sending::Sending;
 use crate::caller::Caller;
@@ -403,21 +402,7 @@ impl<S: Store> Service<S> {
         intents.dispatching = uint(by_state.get("dispatching").copied().unwrap_or(0))?;
         intents.uncertain = uint(by_state.get("uncertain").copied().unwrap_or(0))?;
 
-        let attached: BTreeMap<DriverId, &Attachment> = self
-            .attachments
-            .current(&swarm, record.driver_epoch)
-            .map(|(d, a)| (*d, a))
-            .collect();
-        let mut drivers = Vec::new();
-        for (driver, a) in self.store.attachments(&swarm)? {
-            drivers.push(DriverRow {
-                driver_id: Str(driver),
-                attached: attached.contains_key(&driver),
-                attach_epoch: uint(a.attach_epoch)?,
-                worker_generation: uint(a.worker_generation)?,
-                binding_kinds: a.kinds.into_iter().map(Str).collect(),
-            });
-        }
+        let drivers = self.driver_rows(&record)?;
         let mut result = SwarmStatusResult {
             origin: origin_wire(&record),
             record: caller.shown(self.decoded(
@@ -501,6 +486,32 @@ impl<S: Store> Service<S> {
             )?);
         }
         Ok((to_object(&result)?, Vec::new()))
+    }
+
+    /// The `drivers` of a result about the Swarm of `record` (SPEC §14.11): each driver that has
+    /// attached to it, now or before.
+    pub(crate) fn driver_rows(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Vec<DriverRow>, KernelError> {
+        let attached: BTreeSet<DriverId> = self
+            .attachments
+            .current(&record.swarm, record.driver_epoch)
+            .map(|(driver, _)| *driver)
+            .collect();
+        self.store
+            .attachments(&record.swarm)?
+            .into_iter()
+            .map(|(driver, a)| {
+                Ok(DriverRow {
+                    driver_id: Str(driver),
+                    attached: attached.contains(&driver),
+                    attach_epoch: uint(a.attach_epoch)?,
+                    worker_generation: uint(a.worker_generation)?,
+                    binding_kinds: a.kinds.into_iter().map(Str).collect(),
+                })
+            })
+            .collect()
     }
 
     fn member_status(

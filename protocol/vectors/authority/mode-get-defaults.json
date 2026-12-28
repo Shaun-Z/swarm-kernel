@@ -196,7 +196,8 @@
             "placement_revision": 0
           },
           "policy_revision": 1,
-          "lineage_revision": 0
+          "lineage_revision": 0,
+          "drivers": []
         }
       },
       {

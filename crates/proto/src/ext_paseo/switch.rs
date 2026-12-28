@@ -10,7 +10,7 @@ use swarm_kernel_core::ext_paseo::switch::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperationId, SwarmId, TransitionId};
 
-use crate::authority::{AuthorityRecordWire, StoredMismatch, opaque, uint};
+use crate::authority::{AuthorityRecordWire, DriverRow, StoredMismatch, opaque, uint};
 use crate::text::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, ThreadTitle, Uint53, present};
 use crate::wire::{DriverBinding, SessionRef, marked, unmarked};
@@ -188,6 +188,8 @@ pub struct SwarmModeGetResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_origin_seq: Option<Uint53>,
+    /// As in `swarm.status`, which a `native` Swarm does not answer.
+    pub drivers: Vec<DriverRow>,
 }
 
 /// Names the hand-back record that made a Swarm `native` (SPEC §14.2): what
