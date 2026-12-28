@@ -9,9 +9,10 @@ use swarm_kernel_core::authority::{
     AuthorityRecord, DriverAttachRefusal, KindsError, decide_driver_attach, validate_binding_kinds,
 };
 use swarm_kernel_core::availability::AvailableCause;
+use swarm_kernel_core::binding::DedupDomain;
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{
     AttachWrite, Damage, DeliveryRecord, DriverRef, OperationKey, PrincipalRef, SwarmRecord,
@@ -34,7 +35,7 @@ use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
 use crate::event::Event;
 use crate::ext_paseo;
-use crate::service::{Service, Store, Together, audit, extension_data, holder_traits, to_object};
+use crate::service::{Service, Store, audit, extension_data, holder_traits, to_object};
 use swarm_kernel_proto::ext_paseo::visible::carries_extension;
 
 /// Where the damaged Swarms stand in `swarm.list`: after every registration time (at most
@@ -493,7 +494,8 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         ended: &[(DriverId, u64)],
     ) -> Vec<Event> {
-        let (events, failed) = self.lapse_revoked(swarm, ended);
+        let (writes, failed) = self.lapse_revoked(swarm, ended);
+        let events = self.committed_events(&writes);
         if let Some(e) = failed {
             self.notes.push(format!(
                 "lease revocation for {swarm} failed ({}); retried by the timer",
@@ -503,12 +505,13 @@ impl<S: Store> Service<S> {
         events
     }
 
-    /// [`Self::revoke_leases`], with its first error instead of a note.
-    fn lapse_revoked(
+    /// [`Self::revoke_leases`], with what it committed instead of the events, and with its first
+    /// error instead of a note.
+    pub(crate) fn lapse_revoked(
         &mut self,
         swarm: &SwarmId,
         ended: &[(DriverId, u64)],
-    ) -> (Vec<Event>, Option<KernelError>) {
+    ) -> (Vec<TransitionWrite>, Option<KernelError>) {
         // Intent leases follow the same rule (§14.7).
         let intents = self.authority_of(swarm).and_then(|a| match a.is_kernel() {
             true => self.revoke_intent_leases(swarm, ended),
@@ -523,21 +526,26 @@ impl<S: Store> Service<S> {
             Err(e) => return (Vec::new(), Some(failed.unwrap_or(e.into()))),
         };
         let (mut callers, mut kernels) = (Vec::new(), Vec::new());
+        let mut domains = BTreeMap::new();
+        let mut recipients = BTreeSet::new();
         for d in open {
             let by_call = d
                 .lease_holder
                 .is_some_and(|h| ended.contains(&(h.driver, h.attach_epoch)));
-            match self.plan_revoked(swarm, &d, by_call) {
+            if !recipients.contains(&d.recipient) {
+                recipients.insert(d.recipient.clone());
+            }
+            match self.plan_revoked(swarm, &d, by_call, &mut domains) {
                 Ok(w) if by_call => callers.extend(w),
                 Ok(w) => kernels.extend(w),
                 Err(e) => failed = failed.or(Some(e)),
             }
         }
-        let (mut events, e) = self.commit_lapses(&callers);
+        let (mut writes, e) = self.commit_lapses(swarm, &recipients, callers);
         failed = failed.or(e);
-        let (more, e) = self.as_kernel(|s| s.commit_lapses(&kernels));
-        events.extend(more);
-        (events, failed.or(e))
+        let (more, e) = self.as_kernel(|s| s.commit_lapses(swarm, &recipients, kernels));
+        writes.extend(more);
+        (writes, failed.or(e))
     }
 
     /// Runs `f`, whose writes are the kernel's own although a request makes them.
@@ -548,32 +556,39 @@ impl<S: Store> Service<S> {
         out
     }
 
-    /// Commits `writes` together or, when that fails, each on its own, so that one that
-    /// cannot be written does not hold up the others.
-    fn commit_lapses(&mut self, writes: &[TransitionWrite]) -> (Vec<Event>, Option<KernelError>) {
+    /// Commits `writes`, all of `recipients` in `swarm`, together or, when that fails, each on its own, so that one that
+    /// cannot be written does not hold up the others. Gives back what it committed.
+    fn commit_lapses(
+        &mut self,
+        swarm: &SwarmId,
+        recipients: &BTreeSet<MemberId>,
+        mut writes: Vec<TransitionWrite>,
+    ) -> (Vec<TransitionWrite>, Option<KernelError>) {
         if writes.is_empty() {
             return (Vec::new(), None);
         }
-        let Err(e) = self.commit_transitions(writes, Vec::new(), None) else {
-            return (self.committed_events(writes), None);
+        let Err(e) = self.commit_transitions_of(swarm, recipients, &writes) else {
+            return (writes, None);
         };
-        let mut events = Vec::new();
         if writes.len() > 1 {
-            for w in writes.chunks(1) {
-                if self.commit_transitions(w, Vec::new(), None).is_ok() {
-                    events.extend(self.committed_events(w));
-                }
-            }
+            writes.retain(|w| {
+                self.commit_transitions(std::slice::from_ref(w), Vec::new(), None)
+                    .is_ok()
+            });
+        } else {
+            writes.clear();
         }
-        (events, Some(e))
+        (writes, Some(e))
     }
 
-    /// The lapse of `d` when its lease is of no current attachment.
+    /// The lapse of `d` when its lease is of no current attachment. `domains` keeps what was
+    /// read of the recipients: many deliveries have the same one.
     fn plan_revoked(
         &self,
         swarm: &SwarmId,
         d: &DeliveryRecord,
         by_call: bool,
+        domains: &mut BTreeMap<MemberId, Option<DedupDomain>>,
     ) -> Result<Option<TransitionWrite>, KernelError> {
         // The stores refuse a `dispatching` delivery without a holder.
         let h = d.lease_holder.ok_or(KernelError::Internal)?;
@@ -590,17 +605,27 @@ impl<S: Store> Service<S> {
                 if by_call { "revoked" } else { "gone" }
             ),
         );
-        self.plan(d, DeliveryEvent::LeaseLapsed, holder_traits(d), note)
+        let recipient = || {
+            if let Some(known) = domains.get(&d.recipient) {
+                return Ok(known.clone());
+            }
+            let read = self.recipient_domain(d)?;
+            domains.insert(d.recipient.clone(), read.clone());
+            Ok(read)
+        };
+        self.plan_beside(
+            d,
+            DeliveryEvent::LeaseLapsed,
+            holder_traits(d),
+            note,
+            false,
+            recipient,
+        )
     }
 
-    /// A transport connection closed: its attachments end and their leases lapse at
-    /// once (SPEC §14.2); other drivers' attachments stay (§15.4). Failed lapses are
-    /// retried by [`Service::tick`].
-    pub fn connection_closed(&mut self, connection: ConnectionId) -> Vec<Event> {
-        Together::new(self).0.closed(connection)
-    }
-
-    fn closed(&mut self, connection: ConnectionId) -> Vec<Event> {
+    /// Ends the attachments of `connection` (SPEC §14.2) and names their Swarms; other drivers'
+    /// attachments stay (§15.4).
+    pub(crate) fn end_attachments(&mut self, connection: ConnectionId) -> Vec<SwarmId> {
         let mut swarms = Vec::new();
         for (swarm, by_driver) in &mut self.attachments.by_swarm {
             let before = by_driver.len();
@@ -611,14 +636,7 @@ impl<S: Store> Service<S> {
         }
         self.attachments.by_swarm.retain(|_, m| !m.is_empty());
         self.attachments.revoked.retain(|(c, _)| *c != connection);
-        let mut events = Vec::new();
-        for swarm in swarms {
-            if self.is_damaged(&swarm) {
-                continue;
-            }
-            events.extend(self.revoke_leases(&swarm, &[]));
-        }
-        events
+        swarms
     }
 
     /// The timer's revocation in one Swarm of this pass. It ends only leases, and a Swarm with
@@ -628,7 +646,11 @@ impl<S: Store> Service<S> {
             return Vec::new();
         }
         // No note: a failure repeats with every pass until it is over.
-        let events = self.lapse_revoked(s, &[]).0;
+        let (writes, failed) = self.lapse_revoked(s, &[]);
+        if failed.is_none() {
+            self.unsettled.done(s);
+        }
+        let events = self.committed_events(&writes);
         self.contain_damage();
         events
     }

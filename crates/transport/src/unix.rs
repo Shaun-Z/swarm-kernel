@@ -180,8 +180,23 @@ struct ConnState {
     shared: Arc<Shared>,
 }
 
+/// What waits until the kernel has settled the Swarms of a closed connection. It counts as
+/// queued.
+enum Parked {
+    Request {
+        id: u64,
+        method: Method,
+        params: Box<Params>,
+        waits_for: Vec<SwarmId>,
+    },
+    /// It came behind a parked request of its connection, and nothing overtakes there.
+    Frame { payload: Vec<u8>, id: Option<u64> },
+}
+
 struct Engine<S: Store> {
     service: Service<S>,
+    /// With their connections, in the order in which they came.
+    parked: VecDeque<(u64, Parked)>,
     hello: KernelHello,
     limits: Limits,
     conns: BTreeMap<u64, ConnState>,
@@ -216,13 +231,77 @@ impl<S: Store> Engine<S> {
         {
             self.authenticated = self.authenticated.saturating_sub(1);
         }
-        // A closed connection's Driver attachments end and their leases lapse now
-        // (SPEC §14.2).
-        let events = self.service.connection_closed(ConnectionId(conn));
-        self.route(&events);
+        let before = self.parked.len();
+        self.parked.retain(|(c, _)| *c != conn);
+        let gone = before.saturating_sub(self.parked.len());
+        self.global.queued.fetch_sub(gone, Ordering::AcqRel);
+        // A closed connection's Driver attachments end now (SPEC §14.2). Whoever could see
+        // their leases waits until these have lapsed too.
+        self.service.connection_ended(ConnectionId(conn));
     }
 
-    fn frame(&mut self, conn: u64, payload: &[u8], id: Option<u64>) {
+    /// Goes on with what a closed connection left.
+    fn settle(&mut self) {
+        let events = self.service.settle_some();
+        self.route(&events);
+        for note in self.service.take_notes() {
+            self.log.warn(&format!("closed connection: {note}"));
+        }
+    }
+
+    fn park(&mut self, at: usize, conn: u64, parked: Parked) {
+        self.global.queued.fetch_add(1, Ordering::AcqRel);
+        self.parked.insert(at, (conn, parked));
+    }
+
+    /// Runs the first parked request that need not wait any more.
+    fn unpark(&mut self) {
+        let mut held = BTreeSet::new();
+        let ready = self.parked.iter().position(|(conn, p)| {
+            // The first one of a connection holds back the others.
+            held.insert(*conn)
+                && match p {
+                    Parked::Request { waits_for, .. } => {
+                        !waits_for.iter().any(|s| self.service.is_unsettled(s))
+                    }
+                    Parked::Frame { .. } => true,
+                }
+        });
+        let Some((at, (conn, parked))) = ready.and_then(|at| Some((at, self.parked.remove(at)?)))
+        else {
+            return;
+        };
+        self.global.queued.fetch_sub(1, Ordering::AcqRel);
+        match parked {
+            Parked::Request {
+                id, method, params, ..
+            } => self.execute(conn, id, method, *params, Some(at)),
+            Parked::Frame { payload, id } => self.frame_at(conn, &payload, id, at),
+        }
+    }
+
+    /// Answers what is still parked after the drain deadline: `internal`.
+    fn refuse_parked(&mut self) {
+        for (conn, parked) in std::mem::take(&mut self.parked) {
+            self.global.queued.fetch_sub(1, Ordering::AcqRel);
+            match parked {
+                Parked::Request { id, .. } => self.refuse_request(conn, id),
+                Parked::Frame { payload, .. } => self.refuse(conn, &payload),
+            }
+        }
+    }
+
+    fn frame(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>) {
+        let at = self.parked.len();
+        if self.parked.iter().any(|(c, _)| *c == conn) {
+            self.park(at, conn, Parked::Frame { payload, id });
+        } else {
+            self.frame_at(conn, &payload, id, at);
+        }
+    }
+
+    /// `at` is the place among the parked ones if it has to wait.
+    fn frame_at(&mut self, conn: u64, payload: &[u8], id: Option<u64>, at: usize) {
         let budget = self.budget();
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
@@ -394,41 +473,84 @@ impl<S: Store> Engine<S> {
                 method,
                 params,
             } => {
-                let Some(caller) = state.conn.caller().cloned() else {
+                let Some(caller) = state.conn.caller() else {
                     release();
                     close(&shared);
                     return;
                 };
-                let digest = state.conn.request_digest(req);
-                let reply = self.service.handle_request(&caller, method, params, digest);
-                for note in &reply.notes {
-                    self.log.warn(&format!("conn {conn}: {note}"));
+                let waits_for = self.service.waits_for(caller, &params, true);
+                if waits_for.is_empty() {
+                    self.execute(conn, req, method, params, None);
+                } else {
+                    let params = Box::new(params);
+                    let parked = Parked::Request {
+                        id: req,
+                        method,
+                        params,
+                        waits_for,
+                    };
+                    self.park(at, conn, parked);
                 }
-                if let Err(e) = &reply.result {
-                    self.log.info(&format!(
-                        "conn {conn}: {} -> {}",
-                        method.as_str(),
-                        e.code().as_str()
-                    ));
-                }
-                let encoded = state.conn.complete(req, &reply);
-                release();
-                match encoded {
-                    Ok(bytes) => {
-                        send(&shared, &bytes, false, budget);
-                    }
-                    Err(_) => close(&shared),
-                }
-                if reply.closes() {
-                    close(&shared);
-                }
-                self.route(&reply.events);
-                // A change this request committed may have ended session
-                // credentials: their connections close now, not at the next tick
-                // (SPEC §15.3). Other principals keep the tick's pass.
-                self.close_stale(true);
             }
         }
+    }
+
+    /// Runs a request that has asked for whom it has to wait. One that was parked at `at` can
+    /// have to wait again.
+    fn execute(&mut self, conn: u64, req: u64, method: Method, params: Params, at: Option<usize>) {
+        let budget = self.budget();
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let shared = state.shared.clone();
+        let Some(caller) = state.conn.caller().cloned() else {
+            lock(&shared.in_flight).remove(&req);
+            close(&shared);
+            return;
+        };
+        if let Some(at) = at {
+            let waits_for = self.service.waits_for(&caller, &params, false);
+            if !waits_for.is_empty() {
+                let params = Box::new(params);
+                let parked = Parked::Request {
+                    id: req,
+                    method,
+                    params,
+                    waits_for,
+                };
+                self.park(at, conn, parked);
+                return;
+            }
+        }
+        let digest = state.conn.request_digest(req);
+        let reply = self.service.handle_waited(&caller, method, params, digest);
+        for note in &reply.notes {
+            self.log.warn(&format!("conn {conn}: {note}"));
+        }
+        if let Err(e) = &reply.result {
+            self.log.info(&format!(
+                "conn {conn}: {} -> {}",
+                method.as_str(),
+                e.code().as_str()
+            ));
+        }
+        let encoded = state.conn.complete(req, &reply);
+        // Before the response: a client may use the id again as soon as it reads it.
+        lock(&shared.in_flight).remove(&req);
+        match encoded {
+            Ok(bytes) => {
+                send(&shared, &bytes, false, budget);
+            }
+            Err(_) => close(&shared),
+        }
+        if reply.closes() {
+            close(&shared);
+        }
+        self.route(&reply.events);
+        // A change this request committed may have ended session
+        // credentials: their connections close now, not at the next tick
+        // (SPEC §15.3). Other principals keep the tick's pass.
+        self.close_stale(true);
     }
 
     /// Routes committed events (SPEC §7.1, §9): `delivery.available` to the driver's
@@ -542,8 +664,14 @@ impl<S: Store> Engine<S> {
 
     /// Answers a frame still queued after the drain deadline: `internal`.
     fn refuse(&mut self, conn: u64, payload: &[u8]) {
+        if let Some(id) = request_id(payload) {
+            self.refuse_request(conn, id);
+        }
+    }
+
+    fn refuse_request(&mut self, conn: u64, id: u64) {
         let budget = self.budget();
-        if let (Some(state), Some(id)) = (self.conns.get(&conn), request_id(payload)) {
+        if let Some(state) = self.conns.get(&conn) {
             send(
                 &state.shared,
                 &error_frame(id, &KernelError::Internal),
@@ -611,6 +739,9 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     engine.note_start();
     loop {
         let wait = match next {
+            _ if engine.service.is_settling() || !engine.parked.is_empty() => {
+                std::time::Duration::ZERO
+            }
             Next::GoOn | Next::Again => std::time::Duration::ZERO,
             Next::Later => (engine.limits.tick_interval).saturating_sub(last_tick.elapsed()),
         };
@@ -621,7 +752,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     engine.refuse(conn, &payload);
                 } else {
-                    engine.frame(conn, &payload, id);
+                    engine.frame(conn, payload, id);
                 }
             }
             Ok(ToService::QueueShareDrops {
@@ -636,15 +767,21 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             Ok(ToService::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval {
+        if engine.service.is_settling() {
+            // The timer sees no Swarm that waits either. Every Swarm that waits has taken a
+            // driver a request of its own, so this cannot hold up the timer for good.
+            engine.settle();
+        } else if next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval {
             next = engine.tick();
             last_tick = Instant::now();
         }
+        engine.unpark();
         if let Some(d) = deadline
             && (global.queued.load(Ordering::Acquire) == 0 || Instant::now() >= d)
         {
             // Frames that raced the shutdown are answered with `internal`.
             let late = Instant::now() >= d;
+            engine.refuse_parked();
             while let Ok(msg) = rx.try_recv() {
                 if let ToService::Frame { conn, payload, .. } = msg {
                     global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -743,6 +880,7 @@ pub async fn serve<S: Store + Send + 'static>(
     let (done_tx, done_rx) = oneshot::channel();
     let engine = Engine {
         service,
+        parked: VecDeque::new(),
         hello,
         limits,
         conns: BTreeMap::new(),
@@ -1428,6 +1566,7 @@ mod tests {
                         .into();
                 let mut kit = Self {
                     engine: Engine {
+                        parked: VecDeque::new(),
                         service: h.service,
                         hello: KernelHello {
                             versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
@@ -1554,6 +1693,43 @@ mod tests {
             }
         }
 
+        const SESSION: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+
+        /// One Swarm with two members, to which the driver is attached.
+        fn one_swarm() -> Harness<MemoryStore> {
+            use swarm_kernel_testkit::vectors::authority_harness;
+            let op = "op_0123456789ABCDEFGHJKMNPQRS";
+            let drv = "drv_0123456789ABCDEFGHJKMNPQRS";
+            let mut h = authority_harness::<MemoryStore>(&serde_json::json!({
+                "policy": {"format": 2,
+                    "roles": [{"role_id": "w", "grants": [
+                        {"capability": "team.message", "scope": "*"}]}],
+                    "members": [{"member_id": "lead", "role_id": "w"},
+                        {"member_id": "bob", "role_id": "w"}],
+                    "concurrency": {"pools": {}, "expiry_minutes": 30}},
+                "principals": {
+                    "op": {"kind": "operator", "id": op, "scopes": [SWARM]},
+                    "other": {"kind": "operator", "id": "op_1123456789ABCDEFGHJKMNPQRS",
+                        "scopes": []},
+                    "drv": {"kind": "driver", "id": drv, "operator": op, "scopes": [SWARM],
+                        "capabilities": ["lifecycle"]},
+                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": [SWARM]}},
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}},
+                "sessions": [{"session_id": SESSION, "member_id": "lead", "driver_id": drv,
+                    "epoch": 1}, {"session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                    "member_id": "bob", "driver_id": drv, "epoch": 1,
+                    "binding": {"kind": "paseo", "handle": "bob"}}]}))
+            .unwrap();
+            let mut driver = h.caller("drv").unwrap();
+            driver.connection = Some(ConnectionId(DRIVER));
+            let attach = serde_json::json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": "attach"});
+            assert!(h.call(&driver, "driver.attach", &attach).ok().is_some());
+            h
+        }
+
         /// SPEC §15.9: a stranded message is marked, and nobody gets the mark as `false`.
         #[test]
         fn the_stranded_mark_is_sent_only_when_it_is_set() {
@@ -1651,39 +1827,15 @@ mod tests {
         /// clock stands still, so a slice ends after 64 messages.
         #[test]
         fn a_request_waits_for_one_slice_of_the_timer() {
-            use swarm_kernel_testkit::vectors::authority_harness;
-            let op = "op_0123456789ABCDEFGHJKMNPQRS";
-            let drv = "drv_0123456789ABCDEFGHJKMNPQRS";
-            let session = "sess_0123456789ABCDEFGHJKMNPQRS";
-            let mut h = authority_harness::<MemoryStore>(&serde_json::json!({
-                "policy": {"format": 2,
-                    "roles": [{"role_id": "w", "grants": [
-                        {"capability": "team.message", "scope": "*"}]}],
-                    "members": [{"member_id": "lead", "role_id": "w"},
-                        {"member_id": "bob", "role_id": "w"}],
-                    "concurrency": {"pools": {}, "expiry_minutes": 30}},
-                "principals": {
-                    "op": {"kind": "operator", "id": op, "scopes": [SWARM]},
-                    "drv": {"kind": "driver", "id": drv, "operator": op, "scopes": [SWARM],
-                        "capabilities": ["lifecycle"]},
-                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
-                        "operator": op, "scopes": [SWARM]}},
-                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
-                    "mode_revision": 1}},
-                "sessions": [{"session_id": session, "member_id": "lead", "driver_id": drv,
-                    "epoch": 1}]}))
-            .unwrap();
+            let mut h = one_swarm();
             let mut driver = h.caller("drv").unwrap();
             driver.connection = Some(ConnectionId(DRIVER));
-            let attach = serde_json::json!({"swarm_id": SWARM, "worker_generation": 1,
-                "binding_kinds": ["paseo"], "operation_id": "attach"});
-            assert!(h.call(&driver, "driver.attach", &attach).ok().is_some());
             for n in 0..200 {
                 let r = h.call(
                     &driver,
                     "message.send",
                     &serde_json::json!({"swarm_id": SWARM, "to": "bob", "thread_id": "t",
-                        "from": {"session_id": session, "epoch": 1}, "summary": "s", "body": "b",
+                        "from": {"session_id": SESSION, "epoch": 1}, "summary": "s", "body": "b",
                         "idempotency_key": format!("m{n}")}),
                 );
                 assert!(r.ok().is_some(), "{r:?}");
@@ -1720,6 +1872,134 @@ mod tests {
                 }
             }
             assert_eq!(waiting, [200, 136, 72, 8, 0]);
+        }
+
+        /// A driver went away with a lease. Whoever could see that waits until it has lapsed,
+        /// and so does what comes behind on the same connection. Nobody else waits.
+        #[test]
+        fn a_request_that_could_see_an_open_lease_waits() {
+            const OTHER: u64 = 4;
+            let status = |id: u64, swarm: &str| {
+                serde_json::to_vec(&serde_json::json!({"id": id, "method": "swarm.status",
+                    "params": {"swarm_id": swarm}}))
+                .unwrap()
+            };
+            let list = |id: u64| {
+                serde_json::to_vec(
+                    &serde_json::json!({"id": id, "method": "swarm.list", "params": {}}),
+                )
+                .unwrap()
+            };
+            let mut h = one_swarm();
+            let mut driver = h.caller("drv").unwrap();
+            driver.connection = Some(ConnectionId(DRIVER));
+            let message = serde_json::json!({"swarm_id": SWARM, "to": "bob", "thread_id": "t",
+                "from": {"session_id": SESSION, "epoch": 1}, "summary": "s", "body": "b",
+                "idempotency_key": "m"});
+            assert!(h.call(&driver, "message.send", &message).ok().is_some());
+            let lease = h.call(&driver, "driver.lease", &serde_json::json!({"max": 1}));
+            assert_eq!(lease.ok().unwrap()["leases"].as_array().unwrap().len(), 1);
+            let other = h.caller("other").unwrap();
+            let mut kit = Kit::over(h);
+            kit.principals.insert(OTHER, other);
+            kit.connect(OTHER, OTHER, 1);
+            let take = |kit: &mut Kit, conn: u64| {
+                let received = kit.received.get_mut(&conn).unwrap();
+                let mut out = Vec::new();
+                while let Ok(Out::Frame(bytes)) = received.try_recv() {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                    out.push(match v["id"].as_u64() {
+                        Some(id) => format!("{id} {}", v["error"]["code"].as_str().unwrap_or("")),
+                        None => v["event"].as_str().unwrap().to_owned(),
+                    });
+                }
+                out
+            };
+            let queued = |kit: &Kit| kit.engine.global.queued.load(Ordering::Acquire);
+            kit.engine.closed(DRIVER);
+            // The second one need not wait for anything but its turn.
+            let strange = status(2, "swarm_7123456789ABCDEFGHJKMNPQRS");
+            for (conn, id, frame) in [
+                (OPERATOR, 1, status(1, SWARM)),
+                (OPERATOR, 2, strange),
+                (OPERATOR, 3, list(3)),
+                (OTHER, 1, list(1)),
+            ] {
+                kit.engine.frame(conn, frame, Some(id));
+            }
+            for _ in 0..3 {
+                kit.engine.unpark();
+            }
+            assert_eq!(take(&mut kit, OPERATOR), Vec::<String>::new());
+            assert_eq!(take(&mut kit, OTHER), ["1 "], "it does not see the Swarm");
+            assert_eq!(queued(&kit), 3);
+            kit.engine.settle();
+            for _ in 0..3 {
+                kit.engine.unpark();
+            }
+            assert_eq!(
+                take(&mut kit, OPERATOR),
+                ["message.state", "1 ", "2 not_found", "3 "]
+            );
+            assert_eq!(queued(&kit), 0);
+        }
+
+        /// The service thread settles by itself, and a kernel that is told to stop answers what
+        /// waits for that.
+        #[test]
+        fn the_service_thread_settles_a_closed_connection() {
+            let mut kit = Kit::over(one_swarm());
+            let mut received = kit.received.remove(&OPERATOR).unwrap();
+            kit.engine.limits.tick_interval = std::time::Duration::from_secs(3_600);
+            let (tx, rx) = mpsc::channel();
+            let request = serde_json::json!({"id": 1, "method": "swarm.list", "params": {}});
+            kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+            for m in [
+                ToService::Closed { conn: DRIVER },
+                ToService::Frame {
+                    conn: OPERATOR,
+                    payload: serde_json::to_vec(&request).unwrap(),
+                    id: Some(1),
+                },
+                ToService::Shutdown {
+                    deadline: Instant::now() + std::time::Duration::from_secs(20),
+                },
+            ] {
+                assert!(tx.send(m).is_ok());
+            }
+            let report = run_engine(kit.engine, rx);
+            assert!(report.drained);
+            let Ok(Out::Frame(bytes)) = received.try_recv() else {
+                panic!("no answer");
+            };
+            let v: serde_json::Value = serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+            assert!(v["result"]["swarms"].is_array(), "{v}");
+        }
+
+        /// What waits is counted and gets an answer when the kernel stops, and it goes with its
+        /// connection.
+        #[test]
+        fn what_waits_ends_with_its_connection_and_with_the_kernel() {
+            for stops in [true, false] {
+                let mut kit = Kit::over(one_swarm());
+                kit.engine.closed(DRIVER);
+                for id in [1, 2] {
+                    let frame = serde_json::json!({"id": id, "method": "swarm.list",
+                        "params": {}});
+                    let frame = serde_json::to_vec(&frame).unwrap();
+                    kit.engine.frame(OPERATOR, frame, Some(id));
+                }
+                assert_eq!(kit.engine.parked.len(), 2);
+                if stops {
+                    kit.engine.refuse_parked();
+                    assert_eq!(kit.take(OPERATOR), ["internal", "internal"]);
+                } else {
+                    kit.engine.closed(OPERATOR);
+                }
+                assert!(kit.engine.parked.is_empty());
+                assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
+            }
         }
 
         /// The service thread corrects a wait that the clock stretched before it takes
@@ -1885,10 +2165,11 @@ mod tests {
                     "capabilities": if role == "observer" { &["ext.paseo"][..] } else { &[] },
                     "client_nonce": b64::encode(&[1; 32])}});
                 kit.engine
-                    .frame(conn, hello.to_string().as_bytes(), Some(1));
+                    .frame(conn, hello.to_string().into_bytes(), Some(1));
                 let auth = serde_json::json!({"id": 2, "method": "auth",
                     "params": {"token": token}});
-                kit.engine.frame(conn, auth.to_string().as_bytes(), Some(2));
+                kit.engine
+                    .frame(conn, auth.to_string().into_bytes(), Some(2));
                 let caller = kit.engine.conns[&conn].conn.caller().cloned();
                 assert_eq!(
                     caller.map(|c| (c.principal, c.credential_epoch)),
@@ -1908,7 +2189,7 @@ mod tests {
             // request is refused and its connection closes.
             rotate_principal(kit.engine.service.store_mut(), &rng, &op.principal, AT).unwrap();
             let request = br#"{"id":3,"method":"swarm.list","params":{}}"#;
-            kit.engine.frame(20, request, Some(3));
+            kit.engine.frame(20, request.to_vec(), Some(3));
             assert_eq!(kit.take(20), ["unauthenticated", "closed"]);
         }
 
@@ -1935,7 +2216,7 @@ mod tests {
             kit.engine.tick();
             assert!(kit.take(DRIVER).is_empty());
             let request = br#"{"id":7,"method":"driver.lease","params":{}}"#;
-            kit.engine.frame(DRIVER, request, Some(7));
+            kit.engine.frame(DRIVER, request.to_vec(), Some(7));
             assert_eq!(kit.take(DRIVER), ["unauthenticated", "closed"]);
         }
 

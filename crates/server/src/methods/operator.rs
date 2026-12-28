@@ -92,7 +92,7 @@ impl<S: Store> Service<S> {
 
     /// The Swarm that a gated request names, itself or through a record of the Swarm.
     /// For `caller` an intent that it does not see is an unknown one (SPEC §15.12).
-    fn swarm_named(
+    pub(crate) fn swarm_named(
         &self,
         caller: Option<&Caller>,
         params: &Params,

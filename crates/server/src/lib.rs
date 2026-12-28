@@ -21,6 +21,7 @@ mod methods;
 pub mod pass;
 pub mod rate;
 pub mod service;
+mod settle;
 mod stored;
 mod turns;
 

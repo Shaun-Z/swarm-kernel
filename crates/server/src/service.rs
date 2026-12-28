@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
-use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, DomainCheck, check_domain};
 use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::deadline::EffectiveWall;
 use swarm_kernel_core::delivery::{
@@ -251,6 +251,8 @@ pub struct Service<S: Store> {
     pub(crate) last_lifecycle_prune: Option<MonoMs>,
     /// The place of the timer among the Swarms without work.
     pub(crate) turns: Turns,
+    /// What a closed connection leaves to do.
+    pub(crate) unsettled: crate::settle::Unsettled,
     /// The timer pass that a slice did not finish.
     pub(crate) under_way: Option<Pass>,
     /// The Swarm whose turn was the last one, for each kind of timer that a pass shares out.
@@ -323,6 +325,7 @@ impl<S: Store> Service<S> {
             last_prune: self.last_prune,
             last_lifecycle_prune: self.last_lifecycle_prune,
             turns: self.turns.clone(),
+            unsettled: self.unsettled.clone(),
             under_way: self.under_way.clone(),
             settled_last: self.settled_last.clone(),
             last_credential_prune: self.last_credential_prune,
@@ -588,6 +591,7 @@ impl<S: Store> Service<S> {
             last_credential_prune: None,
             last_lifecycle_prune: None,
             turns: Turns::default(),
+            unsettled: crate::settle::Unsettled::default(),
             under_way: None,
             settled_last: BTreeMap::new(),
             notes: Vec::new(),
@@ -694,7 +698,20 @@ impl<S: Store> Service<S> {
         request_digest: Option<[u8; 32]>,
     ) -> Reply {
         let service = Together::new(self);
-        service.0.request(caller, method, params, request_digest)
+        (service.0).request(caller, method, params, request_digest, true)
+    }
+
+    /// [`Self::handle_request`] for a request that has asked [`Self::waits_for`] and need not
+    /// wait any more.
+    pub fn handle_waited(
+        &mut self,
+        caller: &Caller,
+        method: Method,
+        params: Params,
+        request_digest: Option<[u8; 32]>,
+    ) -> Reply {
+        let service = Together::new(self);
+        (service.0).request(caller, method, params, request_digest, false)
     }
 
     fn request(
@@ -703,6 +720,7 @@ impl<S: Store> Service<S> {
         method: Method,
         params: Params,
         request_digest: Option<[u8; 32]>,
+        new: bool,
     ) -> Reply {
         if !method.allowed(caller.role()) || method.is_extension() && !caller.extension {
             return Reply::error(KernelError::Forbidden);
@@ -733,6 +751,12 @@ impl<S: Store> Service<S> {
         }
         // Observe the clock once, so every write of this request carries its time.
         self.now();
+        let mut before = Vec::new();
+        if let Err(e) = self.settled_for(caller, &params, new, &mut before) {
+            let mut reply = self.refused(e);
+            reply.events = before;
+            return reply;
+        }
         let operation = operation_name(&params);
         // Every write of this request reads the principal again inside its own
         // transaction (Lead #275 D1): a revocation or rotation committed by another
@@ -753,12 +777,18 @@ impl<S: Store> Service<S> {
             fenced.gated(caller, method, params)
         };
         let mut reply = match out {
-            Ok((result, events)) => Reply {
-                result: Ok(result),
-                events,
-                notes: Vec::new(),
+            Ok((result, events)) => {
+                before.extend(events);
+                Reply {
+                    result: Ok(result),
+                    events: before,
+                    notes: Vec::new(),
+                }
+            }
+            Err(e) => Reply {
+                events: before,
+                ..Reply::error(e)
             },
-            Err(e) => Reply::error(e),
         };
         if self.store.take_fence_tripped() {
             reply.result = Err(KernelError::Unauthenticated);
@@ -879,7 +909,7 @@ impl<S: Store> Service<S> {
         }
     }
 
-    fn is_granted(&self, caller: &Caller, swarm: &SwarmId) -> Result<bool, KernelError> {
+    pub(crate) fn is_granted(&self, caller: &Caller, swarm: &SwarmId) -> Result<bool, KernelError> {
         Ok(caller.scopes.contains(swarm)
             || self.store.granted_swarms(caller.principal)?.contains(swarm))
     }
@@ -1297,18 +1327,22 @@ impl<S: Store> Service<S> {
         driver: DriverTraits,
         audit_event: AuditEvent,
     ) -> Result<Option<TransitionWrite>, KernelError> {
-        self.plan_beside(record, event, driver, audit_event, false)
+        self.plan_beside(record, event, driver, audit_event, false, || {
+            self.recipient_domain(record)
+        })
     }
 
     /// [`Self::plan`]. With `past_damage` it goes on when the recipient's session cannot be
     /// read: nothing shows the delivery to be in its domain then, so it is stranded.
-    fn plan_beside(
+    /// `recipient` gives the domain of the recipient's current session.
+    pub(crate) fn plan_beside(
         &self,
         record: &DeliveryRecord,
         event: DeliveryEvent,
         driver: DriverTraits,
         audit_event: AuditEvent,
         past_damage: bool,
+        recipient: impl FnOnce() -> Result<Option<DedupDomain>, KernelError>,
     ) -> Result<Option<TransitionWrite>, KernelError> {
         let t = transition(record.status, event, driver).map_err(|_| KernelError::Internal)?;
         let mut next = t.next;
@@ -1326,7 +1360,7 @@ impl<S: Store> Service<S> {
             && next.state != DeliveryState::Dispatching
             && !next.state.is_terminal()
         {
-            let (current, unread) = match self.recipient_domain(record) {
+            let (current, unread) = match recipient() {
                 Err(KernelError::CorruptStore(_)) if past_damage => (None, true),
                 read => (read?, false),
             };
@@ -1393,6 +1427,7 @@ impl<S: Store> Service<S> {
             holder_traits(record),
             audit_event,
             past_damage,
+            || self.recipient_domain(record),
         )
     }
 

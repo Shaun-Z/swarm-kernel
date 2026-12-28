@@ -1191,20 +1191,31 @@ fn push_audit_of(
     ctx: AuditCtx<'_>,
     audit: &AuditEvent,
 ) -> Result<(), StoreError> {
-    tx.execute(
-        "INSERT INTO audit (at, swarm, delivery_id, kind, detail, actor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
+    let mut insert = tx.prepare(PUSH_AUDIT).map_err(|e| sql_err(&e))?;
+    push_audit_with(&mut insert, actor, ctx, audit)
+}
+
+const PUSH_AUDIT: &str = "INSERT INTO audit (at, swarm, delivery_id, kind, detail, actor)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+/// `insert` is [`PUSH_AUDIT`], so that a write of many rows prepares it once.
+fn push_audit_with(
+    insert: &mut rusqlite::Statement<'_>,
+    actor: Actor,
+    ctx: AuditCtx<'_>,
+    audit: &AuditEvent,
+) -> Result<(), StoreError> {
+    insert
+        .execute(params![
             int(ctx.at.0)?,
             ctx.swarm.map(ToString::to_string),
             ctx.delivery.map(ToString::to_string),
             audit.kind,
             audit.detail,
             actor.to_string()
-        ],
-    )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
+        ])
+        .map_err(|e| sql_err(&e))
+        .map(drop)
 }
 
 /// The stored word of an operation that no approval or passphrase was asked for.
@@ -1281,9 +1292,22 @@ fn query_deliveries(
     sql_tail: &str,
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DeliveryRecord>, StoreError> {
-    let sql = format!("SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {sql_tail}");
-    let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
-    let rows = stmt
+    let mut read = c
+        .prepare(&deliveries_sql(sql_tail))
+        .map_err(|e| sql_err(&e))?;
+    read_deliveries(&mut read, args)
+}
+
+fn deliveries_sql(sql_tail: &str) -> String {
+    format!("SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {sql_tail}")
+}
+
+/// `read` is of [`deliveries_sql`].
+fn read_deliveries(
+    read: &mut rusqlite::Statement<'_>,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<DeliveryRecord>, StoreError> {
+    let rows = read
         .query_map(args, |r| Ok(Row::delivery(r)))
         .map_err(|e| sql_err(&e))?;
     let mut out = Vec::new();
@@ -2614,8 +2638,28 @@ pub(crate) fn apply_transitions(
     faults: &dyn FaultInjector,
     writes: &[TransitionWrite],
 ) -> Result<(), StoreError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    // A driver that goes away ends thousands of leases in one call.
+    let mut read = tx
+        .prepare(&deliveries_sql("WHERE delivery_id = ?1"))
+        .map_err(|e| sql_err(&e))?;
+    let mut update = tx
+        .prepare(
+            "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
+               lease_open = ?5, holder = ?6, holder_idempotent = ?7,
+               terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
+               holder_attach_epoch = ?10, in_history = ?11
+             WHERE delivery_id = ?1",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut insert = tx.prepare(PUSH_AUDIT).map_err(|e| sql_err(&e))?;
     for w in writes {
-        let record = delivery_by_id(tx, &w.delivery_id)?.ok_or(StoreError::Conflict)?;
+        let record = read_deliveries(&mut read, &[&w.delivery_id.to_string()])?
+            .into_iter()
+            .next()
+            .ok_or(StoreError::Conflict)?;
         if record.status != w.expected || record.lease_epoch != w.expected_lease {
             return Err(StoreError::Conflict);
         }
@@ -2643,13 +2687,8 @@ pub(crate) fn apply_transitions(
         if let Some(domain) = before {
             write_domain(tx, &w.delivery_id, domain)?;
         }
-        tx.execute(
-            "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
-               lease_open = ?5, holder = ?6, holder_idempotent = ?7,
-               terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
-               holder_attach_epoch = ?10, in_history = ?11
-             WHERE delivery_id = ?1",
-            params![
+        update
+            .execute(params![
                 w.delivery_id.to_string(),
                 w.next.state.as_str(),
                 w.next.outcome_unknown,
@@ -2661,9 +2700,8 @@ pub(crate) fn apply_transitions(
                 holder.map(|h| h.driver_epoch).map(int).transpose()?,
                 holder.map(|h| h.attach_epoch).map(int).transpose()?,
                 record.in_history || w.enters_history(),
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
+            ])
+            .map_err(|e| sql_err(&e))?;
         if let Some(domain) = after {
             write_domain(tx, &w.delivery_id, domain)?;
         }
@@ -2691,14 +2729,11 @@ pub(crate) fn apply_transitions(
             swarm: Some(&record.message_id.swarm),
             delivery: Some(&w.delivery_id),
         };
-        push_audit(tx, ctx, &w.audit)?;
-        if let Some(also) = &w.also_audit {
-            let ctx = AuditCtx {
-                at: w.at,
-                swarm: Some(&record.message_id.swarm),
-                delivery: Some(&w.delivery_id),
-            };
-            push_audit(tx, ctx, also)?;
+        for line in [Some(&w.audit), w.also_audit.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            push_audit_with(&mut insert, tx.actor.of(line.kind), ctx, line)?;
         }
         faults.check(points::APPLY_AFTER_AUDIT)?;
     }

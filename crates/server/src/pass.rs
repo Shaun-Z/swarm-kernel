@@ -179,11 +179,16 @@ impl<S: Store> Service<S> {
     pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
         // What is due is read again, so nothing of a pass that is under way is lost.
         self.under_way = None;
-        Ok(Together::new(self).0.go_on(Limits::NONE).0)
+        let mut events = Vec::new();
+        while self.is_settling() {
+            events.extend(self.settle_some());
+        }
+        events.extend(Together::new(self).0.go_on(Limits::NONE).0);
+        Ok(events)
     }
 
     /// Goes on with the timer pass, or begins one, for a short time. The events are those of
-    /// what it did.
+    /// what it did. Not while [`Self::is_settling`].
     pub fn slice(&mut self) -> (Vec<Event>, Next) {
         Together::new(self).0.go_on(Limits::SLICE)
     }

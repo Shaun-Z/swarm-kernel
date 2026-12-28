@@ -14,7 +14,7 @@ use swarm_kernel_core::availability::{
 };
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DeliveryId, DriverId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{
     AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, StoreError, TransitionWrite, WallMs,
 };
@@ -425,6 +425,30 @@ impl<S: Store> Service<S> {
         Ok(closed)
     }
 
+    /// [`Self::probes_closed_by`] when all `writes` are of `recipients` in `swarm`: one read for
+    /// each recipient instead of two for each change.
+    fn probes_closed_for(
+        &self,
+        swarm: &SwarmId,
+        recipients: &BTreeSet<MemberId>,
+        writes: &[TransitionWrite],
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        // In the order of the changes, which is the one of the audit.
+        let ending: BTreeMap<DeliveryId, usize> = (writes.iter().enumerate())
+            .filter(|(_, w)| ends_probe(w.next.state))
+            .map(|(at, w)| (w.delivery_id, at))
+            .collect();
+        let mut closed = BTreeMap::new();
+        for member in recipients {
+            if let Some(r) = self.store.availability(swarm, member)?
+                && let Some(at) = r.probe.and_then(|p| ending.get(&p))
+            {
+                closed.insert(*at, probe_closed(r, self.wall_now()));
+            }
+        }
+        Ok(closed.into_values().collect())
+    }
+
     /// The probes that end because the sessions of `idle` are idle after their
     /// delivery left `dispatching`, with `writes` applied. Those that
     /// [`Self::probes_closed_by`] ends are left out.
@@ -471,6 +495,19 @@ impl<S: Store> Service<S> {
     ) -> Result<(), KernelError> {
         availability.extend(self.probes_closed_by(writes)?);
         self.store.apply(writes, &availability, operation)?;
+        self.mark_leasable(&availability);
+        Ok(())
+    }
+
+    /// [`Self::commit_transitions`] when all `writes` are of `recipients` in `swarm`.
+    pub(super) fn commit_transitions_of(
+        &mut self,
+        swarm: &SwarmId,
+        recipients: &BTreeSet<MemberId>,
+        writes: &[TransitionWrite],
+    ) -> Result<(), KernelError> {
+        let availability = self.probes_closed_for(swarm, recipients, writes)?;
+        self.store.apply(writes, &availability, None)?;
         self.mark_leasable(&availability);
         Ok(())
     }
