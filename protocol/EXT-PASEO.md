@@ -624,6 +624,8 @@ What stands here holds beside the rule of the core with the same number.
 
 An intent can also end with the `reason` `switch_abandoned` or `downgraded`.
 
+**A change by somebody else** (`SPEC.md` §14.13) is no `conflict` of the caller here either: a `paseo.placement.change` or a `paseo.swarm.mode.commit` that a command of another process overtakes runs once more on the new state, and gets `busy` when that happens twice. The second run of a commit checks everything again that §14.9 names. So it commits only the switch that the operator approved, or answers with the usual reason, for example `revision_mismatch`, and the transition stays open.
+
 **§14.15 Member availability**
 
 - `driver.availability` stays allowed during `draining_out` (§14.9).
