@@ -8,6 +8,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use serde_json::{Value, json};
+    use swarm_kernel_core::error::KernelError;
     use swarm_kernel_core::traits::{PrincipalRef, WallMs};
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
@@ -117,6 +118,24 @@ mod tests {
             "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}})
     }
 
+    /// The switch back, with the first driver.
+    fn to_kernel<S: FixtureStore>(w: &mut World<S>) -> Value {
+        let record = w.done("operator", MODE, &json!({"swarm_id": SWARM}));
+        let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
+        json!({"swarm_id": SWARM, "operation_id": "back", "to": "kernel",
+            "expected_mode_revision": 2, "expected_policy_revision": record["policy_revision"],
+            "expected_lineage_revision": record["lineage_revision"],
+            "expected_placement_revision": record["record"]["placement_revision"],
+            "expected_driver_epoch": record["record"]["driver_epoch"],
+            "drain_timeout_ms": 600_000, "host": host(),
+            "manifest_digest": swarm_kernel_proto::ext_paseo::switch::manifest_digest([]).unwrap(),
+            "manifest_count": 0,
+            "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
+            "import": [], "parentless_generated": [], "confirmed_differences": [],
+            "resulting_policy_digest": wire.digest().unwrap().as_str(),
+            "drivers": [drv(0)], "last_native_seq": 0})
+    }
+
     fn under_every_authority<S: FixtureStore>() {
         let mut w = World::<S>::new(3);
         assert_eq!(w.rows(), json!([]));
@@ -167,20 +186,7 @@ mod tests {
         }
 
         // A switch back, also while it is open.
-        let record = w.done("operator", MODE, &of);
-        let wire: PolicyWire = serde_json::from_value(policy()).unwrap();
-        let p = json!({"swarm_id": SWARM, "operation_id": "back", "to": "kernel",
-            "expected_mode_revision": 2, "expected_policy_revision": record["policy_revision"],
-            "expected_lineage_revision": record["lineage_revision"],
-            "expected_placement_revision": record["record"]["placement_revision"],
-            "expected_driver_epoch": record["record"]["driver_epoch"],
-            "drain_timeout_ms": 600_000, "host": host(),
-            "manifest_digest": swarm_kernel_proto::ext_paseo::switch::manifest_digest([]).unwrap(),
-            "manifest_count": 0,
-            "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
-            "import": [], "parentless_generated": [], "confirmed_differences": [],
-            "resulting_policy_digest": wire.digest().unwrap().as_str(),
-            "drivers": [a], "last_native_seq": 0});
+        let p = to_kernel(&mut w);
         let open = w.gated("paseo.swarm.mode.begin", &p);
         assert_eq!(short(&w.mode("operator")), native);
         let p = json!({"operation_id": "back-2", "transition_id": open["transition_id"],
@@ -374,6 +380,155 @@ mod tests {
                 assert!(failed > 0);
             }
         }
+    }
+
+    const BEGIN: &str = "paseo.swarm.mode.begin";
+    const COMMIT: &str = "paseo.swarm.mode.commit";
+
+    fn change(w: &mut World<SqliteStore>, sql: &str) {
+        let sql = format!("UPDATE grants SET {sql} WHERE principal = '{}'", drv(1));
+        assert_eq!(store(&mut w.h).change_silently(&sql).unwrap(), 1);
+    }
+
+    /// SPEC §15.11 "To repair a lost grant".
+    const REPAIR: &str = "attach_epoch = 0, worker_generation = 0, kinds = ''";
+
+    /// The ledger without the approvals and the audit lines about them: a call that needs an
+    /// approval uses it up in a commit of its own, whatever the answer is (SPEC §12.4).
+    fn ledger(w: &mut World<SqliteStore>) -> Vec<String> {
+        let all = store(&mut w.h).snapshot().unwrap();
+        let of_an_approval =
+            |l: &&str| l.contains("operator.grant.") || l.contains(r#"Text("inst_"#);
+        let lines = all.lines().filter(|l| !of_an_approval(l));
+        lines.map(str::to_owned).collect()
+    }
+
+    /// Refused, with nothing written and the Swarm served.
+    fn refused(w: &mut World<SqliteStore>, method: &str, p: &Value) {
+        let of = json!({"swarm_id": SWARM});
+        let before = ledger(w);
+        let r = w.ask("operator", method, p);
+        assert_eq!(r.code(), Some("corrupt_store"), "{method}: {r:?}");
+        assert_eq!(ledger(w), before, "{method}");
+        let r = w.done("operator", MODE, &of);
+        assert_eq!(r["record"]["authority"], json!("native"));
+        assert_eq!(r["drivers_damaged"], json!(true));
+    }
+
+    /// Under `kernel` nobody could attach beside a damaged row, so the kernel refuses the switch
+    /// while the way back is not needed yet.
+    #[test]
+    fn no_switch_to_the_kernel_begins_beside_a_damaged_row() {
+        for bad in DAMAGE {
+            let mut w = damaged(true, "kinds = kinds");
+            let p = to_kernel(&mut w);
+            change(&mut w, bad);
+            // `operator approve` asks this before the passphrase.
+            let asked = serde_json::from_value(p.clone()).unwrap();
+            let early = w.h.service.check_begin(&OP.parse().unwrap(), &asked);
+            assert!(
+                matches!(early, Err(KernelError::CorruptStore(_))),
+                "{early:?}"
+            );
+            w.h.approve("operator", BEGIN, &p).unwrap();
+            refused(&mut w, BEGIN, &p);
+            assert_eq!(told(&mut w).len(), 1, "{bad}");
+            change(&mut w, REPAIR);
+            w.gated(BEGIN, &p);
+        }
+    }
+
+    #[test]
+    fn no_switch_to_the_kernel_commits_beside_a_damaged_row() {
+        for bad in DAMAGE {
+            for repaired in [false, true] {
+                let mut w = damaged(true, "kinds = kinds");
+                let p = to_kernel(&mut w);
+                let open = w.gated(BEGIN, &p);
+                let commit = json!({"operation_id": "back-2",
+                    "transition_id": open["transition_id"], "bindings": []});
+                change(&mut w, bad);
+                refused(&mut w, COMMIT, &commit);
+                refused(&mut w, COMMIT, &commit);
+                assert_eq!(told(&mut w).len(), 1, "{bad}");
+                if repaired {
+                    change(&mut w, REPAIR);
+                    let first = w.done("operator", COMMIT, &commit);
+                    assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
+                    // What was committed stays the answer, whatever is damaged later.
+                    change(&mut w, bad);
+                    assert_eq!(w.done("operator", COMMIT, &commit), first);
+                } else {
+                    let abort = json!({"operation_id": "stay",
+                        "transition_id": open["transition_id"], "reason": "r"});
+                    w.done("operator", "paseo.swarm.mode.abort", &abort);
+                    let r = w.done("operator", MODE, &json!({"swarm_id": SWARM}));
+                    assert_eq!(r["record"]["authority"], json!("native"));
+                }
+            }
+        }
+    }
+
+    /// Whatever read fails: a sound row is never called damaged, a damaged one never passes, and
+    /// neither marks the Swarm.
+    fn at_each_failed_read(method: &str, bad: bool) {
+        let mut w = damaged(true, "kinds = kinds");
+        let mut p = to_kernel(&mut w);
+        if method == BEGIN {
+            w.h.approve("operator", BEGIN, &p).unwrap();
+        } else {
+            let open = w.gated(BEGIN, &p);
+            p = json!({"operation_id": "back-2",
+                        "transition_id": open["transition_id"], "bindings": []});
+        }
+        if bad {
+            change(&mut w, DAMAGE[3]);
+        }
+        let ready = w.h.prepared().unwrap();
+        let mut failed = false;
+        for at in 1.. {
+            let mut w = World {
+                h: ready.copy().unwrap(),
+            };
+            let left = store(&mut w.h).stop_at_step().unwrap();
+            left.store(at, Relaxed);
+            let r = w.ask("operator", method, &p);
+            let reached = left.swap(0, Relaxed) == 0;
+            let served = w.ask("operator", "policy.get", &json!({"swarm_id": SWARM}));
+            assert!(served.ok().is_some(), "{method} {at}: {served:?}");
+            if bad {
+                assert!(r.ok().is_none(), "{method} {at}");
+            } else {
+                assert_ne!(r.code(), Some("corrupt_store"), "{method} {at}");
+            }
+            failed |= r.ok().is_none();
+            if !reached {
+                let code = bad.then_some("corrupt_store");
+                assert_eq!(r.code(), code, "{method}: {r:?}");
+                break;
+            }
+        }
+        assert!(failed);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_call_a_sound_row_damaged_at_begin() {
+        at_each_failed_read(BEGIN, false);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_pass_a_damaged_row_at_begin() {
+        at_each_failed_read(BEGIN, true);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_call_a_sound_row_damaged_at_commit() {
+        at_each_failed_read(COMMIT, false);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_pass_a_damaged_row_at_commit() {
+        at_each_failed_read(COMMIT, true);
     }
 
     /// The most and longest rows fit into the smallest frame of 16,384 bytes. All else in the

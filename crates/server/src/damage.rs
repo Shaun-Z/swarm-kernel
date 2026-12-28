@@ -149,11 +149,13 @@ impl<S: Store> Service<S> {
         out
     }
 
-    /// Reads something of `swarm` that the request can do without. `None` when it is damaged:
-    /// that marks no Swarm, and the log says it once. Any other error stays one.
+    /// Reads the `kind` rows of `swarm` for a caller that can go on, or refuse, without a mark.
+    /// `None` when one is damaged: that marks no Swarm, and the log says it once. Damage of any
+    /// other kind keeps its mark, and any other error stays one.
     pub(crate) fn record_apart<T>(
         &self,
         swarm: &SwarmId,
+        kind: &'static str,
         read: impl FnOnce(&Self) -> Result<T, KernelError>,
     ) -> Result<Option<T>, KernelError> {
         let mut met = self.damaged.met.take();
@@ -162,7 +164,7 @@ impl<S: Store> Service<S> {
         let mut here = self.damaged.met.take();
         here.append(&mut self.store.take_damage());
         met.extend(here.into_iter().map(|d| match d.whose {
-            Whose::Swarm(s) if s == *swarm => Damage {
+            Whose::Swarm(s) if s == *swarm && d.kind == kind => Damage {
                 whose: Whose::Record(s),
                 ..d
             },

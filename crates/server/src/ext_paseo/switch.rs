@@ -32,7 +32,7 @@ use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{
     PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs, policy_digest,
 };
-use swarm_kernel_proto::authority::AuthorityRecordWire;
+use swarm_kernel_proto::authority::{AuthorityRecordWire, DriverRow};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::switch::{
@@ -155,8 +155,7 @@ impl<S: Store> Service<S> {
         } else {
             None
         };
-        // Nothing decides with these rows who may send, and a host needs the rest of the answer.
-        let drivers = self.record_apart(swarm, |s| s.driver_rows(&record))?;
+        let drivers = self.driver_rows_if_sound(&record)?;
         Ok(SwarmModeGetResult {
             record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
@@ -273,6 +272,22 @@ impl<S: Store> Service<S> {
         Ok(detail)
     }
 
+    /// The driver rows of a Swarm, or `None` when one of them is damaged. Nothing decides with
+    /// them who may send, so that marks no Swarm, and a host still gets the rest of the record.
+    fn driver_rows_if_sound(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Option<Vec<DriverRow>>, KernelError> {
+        self.record_apart(&record.swarm, "attachment", |s| s.driver_rows(record))
+    }
+
+    /// Under `kernel` an attach needs the rows and marks the Swarm for a damaged one, so the
+    /// switch is refused while the Swarm is still `native`.
+    fn check_driver_rows(&self, record: &AuthorityRecord) -> Result<(), KernelError> {
+        let rows = self.driver_rows_if_sound(record)?;
+        rows.map(drop).ok_or_else(|| self.already_met())
+    }
+
     /// The checks of `begin` that SPEC §14.9 lists, for `operator approve` before it asks for the
     /// passphrase. The call makes them after the grant is consumed.
     pub fn check_begin(
@@ -284,10 +299,10 @@ impl<S: Store> Service<S> {
         if self.authority_of(&p.swarm_id.0)?.is_created() {
             return Err(refused(Reason::NotExtensionSwarm));
         }
-        let (_, _, policy) = self.check_expected(p)?;
+        let (record, _, policy) = self.check_expected(p)?;
         match p.to.0 {
             Authority::Native => self.open_rows_of(&p.swarm_id.0).map(drop),
-            Authority::Kernel => self.check_kernel_begin(operator, p, policy),
+            Authority::Kernel => self.check_kernel_begin(operator, p, &record, policy),
         }
     }
 
@@ -342,6 +357,7 @@ impl<S: Store> Service<S> {
         &self,
         operator: &OperatorId,
         p: &SwarmModeBeginParams,
+        record: &AuthorityRecord,
         policy_record: Option<PolicyRecord>,
     ) -> Result<(), KernelError> {
         let swarm = p.swarm_id.0;
@@ -350,6 +366,7 @@ impl<S: Store> Service<S> {
             .ok_or_else(|| invalid("the to: kernel fields are required"))?;
         // Asked now, so that the host does not stop its Driver for a commit that refuses.
         self.store.may_leave_native(&swarm)?;
+        self.check_driver_rows(record)?;
         // 4. The Drivers that may own imported sessions.
         for d in k.drivers {
             self.check_switch_driver(operator, &d.0)?;
@@ -441,7 +458,7 @@ impl<S: Store> Service<S> {
         if p.to.0 == Authority::Native {
             return self.begin_native(&p, &record, revisions, operator, key, digest);
         }
-        self.check_kernel_begin(&operator, &p, policy)?;
+        self.check_kernel_begin(&operator, &p, &record, policy)?;
         let k = p
             .kernel_fields()
             .ok_or_else(|| invalid("the to: kernel fields are required"))?;
@@ -805,6 +822,7 @@ impl<S: Store> Service<S> {
         }
         check_commit_bindings(&bound)?;
         self.store.may_leave_native(&swarm)?;
+        self.check_driver_rows(&record)?;
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
