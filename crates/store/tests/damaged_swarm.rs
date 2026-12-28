@@ -30,7 +30,7 @@ mod tests {
     use swarm_kernel_testkit::in_parts;
     use swarm_kernel_testkit::parts::Part;
     use swarm_kernel_testkit::session_rows::{
-        COUNT_EPOCHS, EVERY_SESSION, ended, reopened, replaced,
+        COUNT_EPOCHS, EVERY_SESSION, ended, in_log, reopened, replaced,
     };
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -20113,6 +20113,15 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
                          (SELECT seq FROM messages WHERE swarm = ?1
                              AND json_extract(CAST(content AS TEXT), '$.summary') = 'lapsed')";
                 assert_eq!(raw(&h).execute(sql, [BAD]).unwrap(), 3);
+                // The log says the same: a report would name `uncertain`.
+                raw(&h)
+                    .execute_batch(&in_log(
+                        "UPDATE audit SET kind = 'delivery.lapsed', detail = delivery_id,
+                             actor = 'kernel'
+                         WHERE kind = 'driver.report' AND delivery_id IN
+                             (SELECT delivery_id FROM deliveries WHERE state = 'queued');",
+                    ))
+                    .unwrap();
                 h
             })
         }
