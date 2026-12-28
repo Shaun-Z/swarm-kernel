@@ -833,12 +833,13 @@ impl CredentialStore for SqliteStore {
     }
 
     fn named_member(&self, credential: &Credential) -> Result<Option<MemberId>, StoreError> {
-        let named = self.conn.query_row(
-            &format!("SELECT {MEMBER_NAMED} FROM credentials AS c WHERE c.credential_id = ?1"),
-            [credential.credential_id.to_string()],
-            |r| r.get::<_, bool>(0),
-        );
-        let named = named.optional().map_err(|e| sql_err(&e))?;
+        let named = self.at_one_commit(|| {
+            let sql =
+                format!("SELECT {MEMBER_NAMED} FROM credentials AS c WHERE c.credential_id = ?1");
+            let id = credential.credential_id.to_string();
+            (self.conn.query_row(&sql, [id], |r| r.get::<_, bool>(0))).optional()
+        });
+        let named = named?.map_err(|e| sql_err(&e))?;
         Ok((named == Some(true)).then(|| credential.member.clone()))
     }
 

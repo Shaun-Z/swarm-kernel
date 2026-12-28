@@ -5,8 +5,8 @@
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use rusqlite::Connection;
     use serde_json::{Map, Value, json};
@@ -153,6 +153,18 @@ mod tests {
     /// that is stopped rolls the whole transaction back, which SQLite does by itself.
     #[test]
     fn a_statement_that_is_stopped_leaves_all_or_nothing() {
+        stopped_at_each_step(1);
+    }
+
+    /// As above, but from that step on nothing works until the call has its error (#2634). So the
+    /// ROLLBACK fails too, and the repeat must not take what is still open for stored.
+    #[test]
+    fn a_rollback_that_fails_leaves_all_or_nothing() {
+        stopped_at_each_step(u64::MAX);
+    }
+
+    /// Stops `length` steps in a row, from each step on.
+    fn stopped_at_each_step(length: u64) {
         let ledger = ledger();
         let steps = {
             let (mut h, driver) = attached(&ledger);
@@ -164,10 +176,20 @@ mod tests {
         let [answered, failed, committed] = [const { AtomicU64::new(0) }; 3];
         each(1..=steps, |at| {
             let (mut h, driver) = attached(&ledger);
-            let left = h.service.store_mut().stop_at_step().unwrap();
-            left.store(at, Ordering::Relaxed);
+            // 0 is before the call and after it.
+            let step = Arc::new(AtomicU64::new(0));
+            let here = Arc::clone(&step);
+            let handler = move || {
+                let n = here.load(Ordering::Relaxed);
+                if n > 0 {
+                    here.store(n + 1, Ordering::Relaxed);
+                }
+                n >= at && n - at < length
+            };
+            h.service.store_mut().at_each_step(handler).unwrap();
+            step.store(1, Ordering::Relaxed);
             let r = reconcile(&mut h, &driver);
-            left.store(0, Ordering::Relaxed);
+            step.store(0, Ordering::Relaxed);
             // The commit itself can have done its work before it is stopped (SPEC §7.1).
             if r.ok().is_none() && stored(&h) == ALL {
                 assert!(reconcile(&mut h, &driver).ok().is_some());

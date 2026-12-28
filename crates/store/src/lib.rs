@@ -648,8 +648,10 @@ impl SqliteStore {
             done.map_err(|e| OpenError::from(sql_err(&e)))
         };
         run("BEGIN", &self)?;
+        self.reads.keep(true);
         check(&mut self)?;
         run("COMMIT", &self)?;
+        self.reads.keep(false);
         Ok(self)
     }
 
@@ -756,6 +758,7 @@ impl SqliteStore {
             .conn
             .execute_batch("PRAGMA query_only=ON; BEGIN")
             .map_err(|e| OpenError::from(sql_err(&e)))?;
+        store.reads.keep(true);
         match opening::look(&store.conn)? {
             // An empty file: a kernel stopped before it wrote the first schema.
             Found::New => return Err(OpenError::Missing),
@@ -1046,16 +1049,18 @@ impl SqliteStore {
         if self.held {
             // Inside the held transaction: a savepoint, so a failed write leaves the
             // rest of it as it was; the held transaction commits it.
-            let sp = self.conn.savepoint().map_err(|e| sql_err(&e))?;
-            if let Err(e) = check_fence(&sp, fence.as_ref(), &relied) {
-                self.fence_tripped |= e == StoreError::Revoked;
-                return Err(e);
-            }
-            *fenced = true;
-            let out = f(&Tx { conn: &sp, actor }, faults.as_ref())?;
-            faults.check(commit)?;
-            sp.commit().map_err(|e| sql_err(&e))?;
-            return Ok(out);
+            let conn = &self.conn;
+            let mut tripped = false;
+            let out = self.within_held(|| {
+                check_fence(conn, fence.as_ref(), &relied)
+                    .inspect_err(|e| tripped = *e == StoreError::Revoked)?;
+                *fenced = true;
+                let out = f(&Tx { conn, actor }, faults.as_ref())?;
+                faults.check(commit)?;
+                Ok(out)
+            });
+            self.fence_tripped |= tripped;
+            return out;
         }
         self.end_reads()?;
         let begun = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate);
@@ -3277,11 +3282,7 @@ impl PrincipalStore for SqliteStore {
         }
         let still_held = self.still_held();
         self.held = false;
-        if still_held.is_err() {
-            // SQLite has rolled everything back already.
-            return if commit { still_held } else { Ok(()) };
-        }
-        if commit {
+        if still_held.is_ok() && commit {
             let done = self
                 .faults
                 .check(points::HELD_COMMIT)
@@ -3290,13 +3291,13 @@ impl PrincipalStore for SqliteStore {
                 let done = self.conn.execute_batch("COMMIT");
                 done.map_err(|e| sql_err(&e))
             });
-            if done.is_err() {
-                // Nothing of it may stay half done.
-                let _ = self.conn.execute_batch("ROLLBACK");
-            }
+            // Nothing of it may stay half done. What fails here is tried again before the next
+            // read or write.
+            let _ = self.end_left_over();
             return done;
         }
-        self.conn.execute_batch("ROLLBACK").map_err(|e| sql_err(&e))
+        let undone = self.end_left_over();
+        if commit { still_held } else { undone }
     }
 
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
@@ -3853,6 +3854,12 @@ impl SqliteStore {
         let rows = self.conn.execute(sql, []).map_err(|e| sql_err(&e));
         (self.conn.execute_batch(&checks(0))).map_err(|e| sql_err(&e))?;
         rows
+    }
+
+    /// Ends the open transaction past the store, as SQLite does by itself after some errors.
+    pub fn lose_transaction(&mut self) -> Result<(), StoreError> {
+        let done = self.conn.execute_batch("ROLLBACK");
+        done.map_err(|e| sql_err(&e))
     }
 
     /// Calls `handler` before each step of the virtual machine of SQLite. `true` stops the
