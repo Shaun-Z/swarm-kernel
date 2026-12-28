@@ -71,7 +71,7 @@ impl Members {
 
     /// A policy member or an `active` lineage member (§14.3 recipients).
     pub fn reachable(&self, member: &MemberId) -> bool {
-        self.reachable_in(&self.effective(), member)
+        self.policy.member(member).is_some() || self.reachable_in(&self.effective(), member)
     }
 
     /// [`Self::reachable`], for many questions: `effective` is [`Self::effective`], made once.

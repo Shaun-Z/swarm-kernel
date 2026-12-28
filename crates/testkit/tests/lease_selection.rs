@@ -53,10 +53,10 @@ mod tests {
         }
     }
 
-    /// The members of both Swarms. In the second one only the configured ones have a session.
+    /// The members of both Swarms.
     fn everybody() -> Vec<(&'static str, &'static str, String)> {
         (CONFIGURED.iter().chain(&GENERATED).map(|m| (SWARM, *m)))
-            .chain(CONFIGURED.iter().map(|m| (OTHER, *m)))
+            .chain((CONFIGURED.iter().chain(&GENERATED)).map(|m| (OTHER, *m)))
             .enumerate()
             .map(|(n, (swarm, m))| {
                 let n = char::from(b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[n]);
@@ -91,24 +91,30 @@ mod tests {
                 "expiry_minutes": 30}})
     }
 
-    fn fixture(rng: &mut Rng) -> Value {
+    /// They have the same names in both Swarms, and other rights and pools.
+    fn generated(rng: &mut Rng, swarm: &str) -> Vec<Value> {
         let mut above = (*rng.of(&CONFIGURED), 0);
-        let lineage: Vec<Value> = GENERATED
+        GENERATED
             .iter()
             .map(|m| {
                 if rng.one_in(3) {
                     above = (*rng.of(&CONFIGURED), 0);
                 }
-                let mut row = json!({"member_id": m, "parent_member_id": above.0,
-                    "depth": above.1 + 1, "state": "active", "activated_epoch": 1,
-                    "grants": grants(rng)});
+                let mut row = json!({"swarm_id": swarm, "member_id": m,
+                    "parent_member_id": above.0, "depth": above.1 + 1, "state": "active",
+                    "activated_epoch": 1, "grants": grants(rng)});
                 if let Some(pool) = rng.of(&POOLS) {
                     row["pool"] = json!(pool);
                 }
                 above = (m, above.1 + 1);
                 row
             })
-            .collect();
+            .collect()
+    }
+
+    fn fixture(rng: &mut Rng) -> Value {
+        let mut lineage = generated(rng, SWARM);
+        lineage.extend(generated(rng, OTHER));
         let sessions: Vec<Value> = everybody()
             .iter()
             .map(|(swarm, m, id)| {

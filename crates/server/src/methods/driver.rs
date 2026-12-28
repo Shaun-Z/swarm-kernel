@@ -73,7 +73,6 @@ fn session_ref(s: &SessionRecord) -> Result<SessionRef, KernelError> {
 /// cursor (at most 256 bytes).
 pub(crate) const RESPONSE_OVERHEAD: usize = 512;
 
-/// One swarm's lease state during a `driver.lease` call, updated after each selection.
 /// The lease view's counts for `swarm.status`.
 pub(crate) struct StatusView {
     pub members: Members,
