@@ -364,7 +364,10 @@ impl<S: Store> Service<S> {
             let record = &l.record;
             // Each lease records the capability and, for a `kernel` Swarm, the
             // attachment epoch it was issued under (SPEC §14.2).
-            let access = self.driver_access(caller, &record.message_id.swarm);
+            let access = match self.driver_access(caller, &record.message_id.swarm) {
+                DriverAccess::Refused(r) => return Err(r.error()),
+                access @ DriverAccess::Attached(_) => access,
+            };
             let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
             let holder =
                 Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
@@ -503,15 +506,19 @@ impl<S: Store> Service<S> {
             if self.is_damaged(&swarm) || left_out.contains(&swarm) {
                 continue;
             }
-            let access = self.driver_access(caller, &swarm);
-            if let DriverAccess::Refused(r) = &access {
-                if matches!(r, DriverRefusal::Unread(_)) {
+            let access = match self.driver_access(caller, &swarm) {
+                DriverAccess::Refused(DriverRefusal::Error(_)) => continue,
+                DriverAccess::Refused(DriverRefusal::Unread(e)) => {
+                    // Only damage leaves the Swarm out. After a read that failed for another
+                    // reason nobody knows whether something waits there.
+                    self.contained::<()>(Err(e))?;
                     self.notes.push(format!(
                         "swarm {swarm}: authority record unreadable; not leased"
                     ));
+                    continue;
                 }
-                continue;
-            }
+                access @ DriverAccess::Attached(_) => access,
+            };
             let view = self.swarm_view(swarm);
             let Some(view) = self.contained(view)? else {
                 left_out.insert(swarm);
