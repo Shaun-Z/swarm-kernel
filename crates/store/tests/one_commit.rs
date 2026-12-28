@@ -361,4 +361,40 @@ mod tests {
             assert_eq!(answers, BTreeSet::from(all), "together: {together}");
         }
     }
+
+    /// As above, but only one step fails. The read is refused also when the rest of it could go
+    /// on, and no transaction is open after the error, not even until the next read.
+    #[test]
+    fn a_read_refused_once_leaves_nothing_open() {
+        let ready = world().prepared().unwrap();
+        let (swarm, member) = (SWARM.parse().unwrap(), "lead".parse().unwrap());
+        for together in [false, true] {
+            let answers = at_steps(&ready, 1, |mut h, at| {
+                let command = Command::of(&h);
+                let store = h.service.store_mut();
+                let stop = store.stop_at_step().unwrap();
+                stop.store(at, Ordering::Relaxed);
+                store.read_together(together);
+                let found = store.latest_session(&swarm, &member);
+                store.read_together(false);
+                let reached = stop.swap(0, Ordering::Relaxed) == 0;
+                // The end of a request is after its answer.
+                assert!(
+                    found.is_err() == reached || together,
+                    "step {at}: {found:?}"
+                );
+                assert_eq!(store.take_damage(), BTreeSet::new(), "step {at}");
+                assert!(command.run());
+                // It has to wait for whoever still reads an older commit.
+                let db = Connection::open(command.dir.join("ledger.sqlite3")).unwrap();
+                db.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+                let busy: i64 = db.query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(busy, 0, "step {at}: a transaction is still open");
+                (reached, format!("{:?}", found.map(|s| s.is_some())))
+            });
+            let all = ["Ok(true)", "Err(Unavailable)"].map(String::from);
+            assert_eq!(answers, BTreeSet::from(all), "together: {together}");
+        }
+    }
 }
