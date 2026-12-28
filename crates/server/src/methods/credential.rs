@@ -709,14 +709,17 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// The expiry timer and the bounded prune of dead records (SPEC §15.3, §8).
-    pub(crate) fn credential_tick(&mut self, now: WallMs, mono: MonoMs) {
-        if let Ok(due) = self.store.credentials_expiring(now, EXPIRE_BATCH) {
-            for c in due {
-                let event = self.expired_event(&c);
-                let _ = self.store.expire_credential(&c.credential_id, now, event);
-            }
-        }
+    /// The credentials whose expiry nobody has recorded yet, at most a batch.
+    pub(crate) fn credentials_over(&mut self, now: WallMs) -> Vec<CredentialId> {
+        let due = self.store.credentials_expiring(now, EXPIRE_BATCH);
+        due.map_or_else(
+            |_| Vec::new(),
+            |d| d.iter().map(|c| c.credential_id).collect(),
+        )
+    }
+
+    /// The bounded prune of dead records (SPEC §15.3, §8).
+    pub(crate) fn credential_prune(&mut self, now: WallMs, mono: MonoMs) {
         self.contain_damage();
         let due = self
             .last_credential_prune

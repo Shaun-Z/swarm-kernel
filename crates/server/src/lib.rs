@@ -18,6 +18,7 @@ pub mod event;
 pub(crate) mod ext_paseo;
 mod members;
 mod methods;
+pub mod pass;
 pub mod rate;
 pub mod service;
 mod stored;

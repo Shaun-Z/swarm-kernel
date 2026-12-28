@@ -2456,34 +2456,24 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ tick
 
-    /// Lifecycle timers of the `kernel` Swarms of this pass (SPEC §14.4, §14.7): admission
-    /// deadlines (`never_bound`), proposal and intent expiry, and the bounded
-    /// lifecycle retention pass. Everything is re-derived from the store. A Swarm where
-    /// it did not succeed goes into `failed` and is in the next pass again.
-    pub(crate) fn lifecycle_tick(
-        &mut self,
-        swarms: &BTreeSet<SwarmId>,
-        now: WallMs,
-        failed: &mut BTreeSet<SwarmId>,
-    ) -> Vec<Event> {
-        let mut events = Vec::new();
-        for s in swarms {
-            if self.is_damaged(s) {
-                continue;
-            }
-            let done = match self.store.authority(s) {
-                Ok(Some(r)) if r.is_kernel() => self.expire_lifecycle(s, now),
-                Ok(_) => Ok(Vec::new()),
-                Err(e) => Err(e.into()),
-            };
-            match done {
-                Ok(more) => events.extend(more),
-                Err(_) => {
-                    failed.insert(*s);
-                }
-            }
-            self.contain_damage();
+    /// Lifecycle timers of a Swarm (SPEC §14.4, §14.7) when it is a `kernel` one: admission
+    /// deadlines (`never_bound`), proposal and intent expiry. Everything is re-derived from
+    /// the store. `None` when it did not succeed: the Swarm is in the next pass again.
+    pub(crate) fn lifecycle_over(&mut self, s: &SwarmId, now: WallMs) -> Option<Vec<Event>> {
+        if self.is_damaged(s) {
+            return Some(Vec::new());
         }
+        let done = match self.store.authority(s) {
+            Ok(Some(r)) if r.is_kernel() => self.expire_lifecycle(s, now),
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        };
+        self.contain_damage();
+        done.ok()
+    }
+
+    /// The bounded lifecycle retention pass.
+    pub(crate) fn lifecycle_prune(&mut self, now: WallMs) {
         let mono = self.mono();
         let due = self
             .last_lifecycle_prune
@@ -2499,7 +2489,6 @@ impl<S: Store> Service<S> {
                 Err(_) => {}
             }
         }
-        events
     }
 
     fn expire_lifecycle(

@@ -767,7 +767,12 @@ mod tests {
         (
             "server/src/service.rs",
             "stays: the kernel asks the extension, which answers with a value of the kernel",
-            &[("ExtState", 3), ("ExtStore", 3), ("ext_tick", 1)],
+            &[("ExtState", 3), ("ExtStore", 3)],
+        ),
+        (
+            "server/src/pass.rs",
+            "stays: the timer gives the extension its turn",
+            &[("ext_tick", 1)],
         ),
         (
             "server/src/service.rs",

@@ -577,26 +577,29 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// Ends every wait that is over. Everything is re-derived from the store, so a
-    /// failed write is tried again.
-    pub(crate) fn availability_tick(&mut self, now: WallMs) {
+    /// The waits that are over.
+    pub(crate) fn waits_over(&mut self, now: WallMs) -> Vec<AvailabilityRecord> {
         self.correct_waits(now);
-        let Ok(due) = self.store.waiting(Some(now)) else {
-            return;
-        };
+        let due = self.store.waiting(Some(now)).unwrap_or_default();
         self.contain_damage();
-        for r in due {
-            if self.is_damaged(&r.swarm) {
-                continue;
-            }
-            let next = r.probing();
-            let write = to_probing(r, next, ProbingCause::Time, now);
-            match self.store.write_availability(write.clone()) {
-                Ok(()) => self.mark_leasable(&[write]),
-                Err(e) => self.notes.push(format!(
-                    "the end of a wait was not written ({e}); retried by the timer"
-                )),
-            }
+        due
+    }
+
+    /// Ends the wait `r`, unless something changed it since it was listed. A failed write is
+    /// tried again by the next pass.
+    pub(crate) fn end_wait(&mut self, r: AvailabilityRecord, now: WallMs) {
+        if self.is_damaged(&r.swarm)
+            || !matches!(self.store.availability(&r.swarm, &r.member), Ok(Some(is)) if is == r)
+        {
+            return;
+        }
+        let next = r.probing();
+        let write = to_probing(r, next, ProbingCause::Time, now);
+        match self.store.write_availability(write.clone()) {
+            Ok(()) => self.mark_leasable(&[write]),
+            Err(e) => self.notes.push(format!(
+                "the end of a wait was not written ({e}); retried by the timer"
+            )),
         }
     }
 

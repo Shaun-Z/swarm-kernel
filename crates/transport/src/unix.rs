@@ -20,6 +20,7 @@ use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
 use swarm_kernel_server::auth::PrincipalVerifier;
 use swarm_kernel_server::caller::{Caller, ConnectionId};
 use swarm_kernel_server::conn::{Connection, Step};
+use swarm_kernel_server::pass::Next;
 use swarm_kernel_server::{Event, Service, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -525,17 +526,18 @@ impl<S: Store> Engine<S> {
         }
     }
 
-    fn tick(&mut self) {
-        match self.service.tick() {
-            Ok(events) => self.route(&events),
-            Err(e) => self
-                .log
-                .warn(&format!("tick failed: {}", e.code().as_str())),
-        }
+    /// Works on the timer pass for a short time.
+    fn tick(&mut self) -> Next {
+        let (events, next) = self.service.slice();
+        self.route(&events);
         for note in self.service.take_notes() {
             self.log.warn(&format!("timer: {note}"));
         }
-        self.close_stale(false);
+        // Once for each pass.
+        if next != Next::GoOn {
+            self.close_stale(false);
+        }
+        next
     }
 
     /// Answers a frame still queued after the drain deadline: `internal`.
@@ -602,14 +604,16 @@ fn next_message(
 
 fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) -> Report<S> {
     let mut last_tick = Instant::now();
+    // The timer has more to do: it goes on after the next request, or at once without one.
+    let mut next = Next::Later;
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
     engine.note_start();
     loop {
-        let wait = engine
-            .limits
-            .tick_interval
-            .saturating_sub(last_tick.elapsed());
+        let wait = match next {
+            Next::GoOn | Next::Again => std::time::Duration::ZERO,
+            Next::Later => (engine.limits.tick_interval).saturating_sub(last_tick.elapsed()),
+        };
         match next_message(&rx, &global, wait) {
             Ok(ToService::Open { conn, shared }) => engine.open(conn, shared),
             Ok(ToService::Frame { conn, payload, id }) => {
@@ -632,8 +636,8 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             Ok(ToService::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if last_tick.elapsed() >= engine.limits.tick_interval {
-            engine.tick();
+        if next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval {
+            next = engine.tick();
             last_tick = Instant::now();
         }
         if let Some(d) = deadline
@@ -1414,6 +1418,10 @@ mod tests {
                     "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
                         "operator": op, "scopes": [SWARM]}}}))
                 .unwrap();
+                Self::over(h)
+            }
+
+            fn over(h: Harness<MemoryStore>) -> Self {
                 let principals: BTreeMap<u64, Caller> =
                     [(OPERATOR, "op"), (DRIVER, "drv"), (OBSERVER, "obs")]
                         .map(|(conn, label)| (conn, h.caller(label).unwrap()))
@@ -1637,6 +1645,81 @@ mod tests {
             });
             let _ = std::fs::remove_file(&path);
             assert!(served.is_err());
+        }
+
+        /// While the timer has much to do, each waiting request runs after one slice of it. The
+        /// clock stands still, so a slice ends after 64 messages.
+        #[test]
+        fn a_request_waits_for_one_slice_of_the_timer() {
+            use swarm_kernel_testkit::vectors::authority_harness;
+            let op = "op_0123456789ABCDEFGHJKMNPQRS";
+            let drv = "drv_0123456789ABCDEFGHJKMNPQRS";
+            let session = "sess_0123456789ABCDEFGHJKMNPQRS";
+            let mut h = authority_harness::<MemoryStore>(&serde_json::json!({
+                "policy": {"format": 2,
+                    "roles": [{"role_id": "w", "grants": [
+                        {"capability": "team.message", "scope": "*"}]}],
+                    "members": [{"member_id": "lead", "role_id": "w"},
+                        {"member_id": "bob", "role_id": "w"}],
+                    "concurrency": {"pools": {}, "expiry_minutes": 30}},
+                "principals": {
+                    "op": {"kind": "operator", "id": op, "scopes": [SWARM]},
+                    "drv": {"kind": "driver", "id": drv, "operator": op, "scopes": [SWARM],
+                        "capabilities": ["lifecycle"]},
+                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": [SWARM]}},
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}},
+                "sessions": [{"session_id": session, "member_id": "lead", "driver_id": drv,
+                    "epoch": 1}]}))
+            .unwrap();
+            let mut driver = h.caller("drv").unwrap();
+            driver.connection = Some(ConnectionId(DRIVER));
+            let attach = serde_json::json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": "attach"});
+            assert!(h.call(&driver, "driver.attach", &attach).ok().is_some());
+            for n in 0..200 {
+                let r = h.call(
+                    &driver,
+                    "message.send",
+                    &serde_json::json!({"swarm_id": SWARM, "to": "bob", "thread_id": "t",
+                        "from": {"session_id": session, "epoch": 1}, "summary": "s", "body": "b",
+                        "idempotency_key": format!("m{n}")}),
+                );
+                assert!(r.ok().is_some(), "{r:?}");
+            }
+            h.clock.advance(31 * 60_000);
+            let mut kit = Kit::over(h);
+            kit.engine.limits.tick_interval = std::time::Duration::ZERO;
+            let mut answers = kit.received.remove(&OPERATOR).unwrap();
+            let (tx, rx) = mpsc::channel();
+            for n in 0..5 {
+                let frame = serde_json::json!({"id": n + 1, "method": "swarm.status",
+                    "params": {"swarm_id": SWARM}});
+                kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                tx.send(ToService::Frame {
+                    conn: OPERATOR,
+                    payload: serde_json::to_vec(&frame).unwrap(),
+                    id: None,
+                })
+                .unwrap();
+            }
+            drop(tx);
+            run_engine(kit.engine, rx);
+            let mut waiting = Vec::new();
+            while let Ok(Out::Frame(bytes)) = answers.try_recv() {
+                let v: serde_json::Value = serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                if v.get("id").is_some() {
+                    let members = v["result"]["members"].as_array().unwrap();
+                    waiting.push(
+                        members
+                            .iter()
+                            .filter_map(|m| m["queued_in"].as_u64())
+                            .sum::<u64>(),
+                    );
+                }
+            }
+            assert_eq!(waiting, [200, 136, 72, 8, 0]);
         }
 
         /// The service thread corrects a wait that the clock stretched before it takes

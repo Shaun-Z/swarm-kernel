@@ -18,7 +18,7 @@ use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
 use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
 use swarm_kernel_core::credential::CredentialStore;
-use swarm_kernel_core::deadline::{EffectiveWall, passed};
+use swarm_kernel_core::deadline::EffectiveWall;
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
@@ -47,6 +47,7 @@ use crate::event::{Event, Reply};
 use crate::ext_paseo::{ExtState, ExtStore};
 use crate::members::Members;
 use crate::methods::page::{ENVELOPE, encoded_len};
+use crate::pass::Pass;
 use crate::turns::{AT_LEAST, Turns};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
@@ -97,13 +98,25 @@ impl<
 {
 }
 
+/// So many missed wake-ups are tried again in one step of the timer.
+const WAKES_AT_ONCE: usize = 128;
+
 /// Whose driver a missed `delivery.available` is for. At most one entry per queued
 /// delivery and per member.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Wake {
+pub(crate) enum Wake {
     /// The recipient of this delivery, which could not be read.
     Delivery(DeliveryId),
     Member(SwarmId, MemberId),
+}
+
+impl Wake {
+    fn of(&self) -> Option<SwarmId> {
+        match self {
+            Self::Delivery(_) => None,
+            Self::Member(swarm, _) => Some(*swarm),
+        }
+    }
 }
 
 impl std::fmt::Display for Wake {
@@ -236,7 +249,11 @@ pub struct Service<S: Store> {
     /// The last lifecycle retention pass (SPEC §14.4).
     pub(crate) last_lifecycle_prune: Option<MonoMs>,
     /// The place of the timer among the Swarms without work.
-    turns: Turns,
+    pub(crate) turns: Turns,
+    /// The timer pass that a slice did not finish.
+    pub(crate) under_way: Option<Pass>,
+    /// The Swarm that was the last to have its deadlines settled.
+    pub(crate) settled_last: Option<SwarmId>,
     /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
     pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
@@ -304,6 +321,8 @@ impl<S: Store> Service<S> {
             last_prune: self.last_prune,
             last_lifecycle_prune: self.last_lifecycle_prune,
             turns: self.turns.clone(),
+            under_way: self.under_way.clone(),
+            settled_last: self.settled_last,
             last_credential_prune: self.last_credential_prune,
             notes: self.notes.clone(),
             ext: self.ext.clone(),
@@ -563,6 +582,8 @@ impl<S: Store> Service<S> {
             last_credential_prune: None,
             last_lifecycle_prune: None,
             turns: Turns::default(),
+            under_way: None,
+            settled_last: None,
             notes: Vec::new(),
             ext: ExtState::default(),
             attachments: Default::default(),
@@ -1490,7 +1511,7 @@ impl<S: Store> Service<S> {
 
     /// As [`Self::wake_member`], when it is not known that a delivery waits.
     pub(crate) fn wake_if_waiting(&mut self, swarm: &SwarmId, member: &MemberId) {
-        self.try_wake(Wake::Member(*swarm, member.clone()));
+        self.wake(Some(swarm), [Wake::Member(*swarm, member.clone())].into());
     }
 
     /// A wake-up did not complete because a read failed with `e`. It is kept for the
@@ -1505,34 +1526,55 @@ impl<S: Store> Service<S> {
         }
     }
 
-    fn try_wake(&mut self, wake: Wake) {
-        let woken = match &wake {
-            Wake::Delivery(id) => match self.store.delivery(id) {
-                Ok(Some(d)) if d.status.state == DeliveryState::Queued => {
-                    self.became_queued(&d.message_id.swarm, &d.recipient);
-                    Ok(())
+    /// The missed wake-ups in portions, each of one Swarm or of deliveries.
+    pub(crate) fn wakes_missed(&self) -> Vec<BTreeSet<Wake>> {
+        let mut of: BTreeMap<Option<SwarmId>, Vec<BTreeSet<Wake>>> = BTreeMap::new();
+        for wake in &self.missed_wakes {
+            let portions = of.entry(wake.of()).or_default();
+            match portions.last_mut() {
+                Some(last) if last.len() < WAKES_AT_ONCE => {
+                    last.insert(wake.clone());
                 }
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.into()),
-            },
-            Wake::Member(swarm, member) => {
-                match self.deliveries_to(swarm, member, &[DeliveryState::Queued]) {
-                    Ok(waiting) if waiting.is_empty() => Ok(()),
-                    Ok(_) => self.mark_member(swarm, member),
-                    Err(e) => Err(e),
-                }
+                _ => portions.push([wake.clone()].into()),
             }
-        };
-        if let Err(e) = woken {
-            self.missed(wake, &e);
         }
+        of.into_values().flatten().collect()
     }
 
-    /// Tries every missed wake-up again. One that still has a delivery waiting is
+    /// Tries a portion of [`Self::wakes_missed`] again. One that still has a delivery waiting is
     /// marked; one whose read fails again stays ([`Self::missed`]).
-    fn retry_wakes(&mut self) {
-        for wake in std::mem::take(&mut self.missed_wakes) {
-            self.try_wake(wake);
+    pub(crate) fn retry_wakes(&mut self, these: BTreeSet<Wake>) {
+        self.missed_wakes.retain(|w| !these.contains(w));
+        let of = these.first().and_then(Wake::of);
+        self.wake(of.as_ref(), these);
+    }
+
+    /// All of `these` are of the Swarm `of`, or of deliveries without one. The Swarm is read once,
+    /// however many of its members are named.
+    fn wake(&mut self, of: Option<&SwarmId>, these: BTreeSet<Wake>) {
+        let waiting = of.map(|swarm| {
+            let queued = self.store.deliveries_open(swarm, &[DeliveryState::Queued]);
+            queued.map(|q| q.into_iter().map(|d| d.recipient).collect::<BTreeSet<_>>())
+        });
+        for wake in these {
+            let woken = match (&wake, &waiting) {
+                (Wake::Delivery(id), _) => match self.store.delivery(id) {
+                    Ok(Some(d)) if d.status.state == DeliveryState::Queued => {
+                        self.became_queued(&d.message_id.swarm, &d.recipient);
+                        Ok(())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e.into()),
+                },
+                (Wake::Member(swarm, member), Some(Ok(waiting))) if waiting.contains(member) => {
+                    self.mark_member(swarm, member)
+                }
+                (Wake::Member(..), Some(Err(e))) => Err(e.clone().into()),
+                (Wake::Member(..), _) => Ok(()),
+            };
+            if let Err(e) = woken {
+                self.missed(wake, &e);
+            }
         }
     }
 
@@ -1563,7 +1605,7 @@ impl<S: Store> Service<S> {
 
     /// Pending `delivery.available` events whose driver was not sent one in the last
     /// `available_interval_ms` (at most one per driver per interval, SPEC §7.1).
-    fn flush_available(&mut self) -> Vec<Event> {
+    pub(crate) fn flush_available(&mut self) -> Vec<Event> {
         let now = self.mono();
         let interval = self.config.available_interval_ms;
         let mut events = Vec::new();
@@ -1651,128 +1693,10 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timers
 
-    /// Runs due timers: lease lapses, message deadlines, and paced `delivery.available`
-    /// events. Call it periodically; it never sleeps. Errors leave the affected delivery for
-    /// the next tick.
-    pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
-        Together::new(self).0.pass()
-    }
-
-    fn pass(&mut self) -> Result<Vec<Event>, KernelError> {
-        let now = self.now();
-        let mono = self.mono();
-        // Timers stay registered until their change commits, so a failed read or
-        // write is retried on the next tick instead of being lost.
-        let due: Vec<(DeliveryId, u64)> = self
-            .leases
-            .iter()
-            .filter(|(_, (_, deadline))| mono >= *deadline)
-            .map(|(id, (epoch, _))| (*id, *epoch))
-            .collect();
-        let mut events = Vec::new();
-        let mut lapsed = BTreeSet::new();
-        for (id, epoch) in due {
-            let done = match self.lapse(&id, epoch) {
-                // The lease already ended another way: the timer is spent.
-                Ok(None) => true,
-                Ok(Some(w)) => {
-                    let ok = self
-                        .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
-                        .is_ok();
-                    if ok {
-                        lapsed.insert(id);
-                        events.extend(self.committed_events(std::slice::from_ref(&w)));
-                    }
-                    ok
-                }
-                // Spent as well: nothing settles a delivery of a Swarm that is not
-                // served, and once it is served again its lease is revoked.
-                Err(KernelError::CorruptStore(_)) => {
-                    self.contain_damage();
-                    true
-                }
-                Err(_) => false,
-            };
-            if done {
-                self.leases.remove(&id);
-            }
-        }
-
-        let due = match self.store.deliveries_due(now) {
-            Ok(due) => due,
-            // The rest of the pass does not depend on it.
-            Err(e) => {
-                self.notes.push(format!(
-                    "deadlines not read ({}); retried by the timer",
-                    KernelError::from(e).code()
-                ));
-                Vec::new()
-            }
-        };
-        self.contain_damage();
-        for d in due {
-            if !passed(now, d.expires_at)
-                || lapsed.contains(&d.delivery_id)
-                || self.is_damaged(&d.message_id.swarm)
-            {
-                continue;
-            }
-            let note = audit("delivery.deadline", d.delivery_id.to_string());
-            // A stranded `uncertain` delivery expires with `outcome_unknown` kept
-            // (SPEC §15.9); every other one meets the §8 deadline.
-            let event = if d.status.state == DeliveryState::Uncertain && d.domain.stranded {
-                DeliveryEvent::StrandedDeadline
-            } else {
-                DeliveryEvent::Deadline
-            };
-            // Deadlines are re-derived from the store each tick, so a failed read or
-            // write is simply tried again. It stops no other delivery.
-            match self.plan(&d, event, holder_traits(&d), note) {
-                Ok(Some(w)) => {
-                    if self
-                        .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
-                        .is_ok()
-                    {
-                        events.extend(self.committed_events(std::slice::from_ref(&w)));
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.contain_damage();
-                }
-            }
-        }
-        // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
-        self.availability_tick(now);
-        self.credential_tick(now, mono);
-        let turn = self.in_turn(mono);
-        events.extend(self.revoke_tick(&turn));
-        self.intent_lease_tick(now, mono);
-        let mut failed = BTreeSet::new();
-        events.extend(self.lifecycle_tick(&turn, now, &mut failed));
-        self.turns.done(&turn, failed);
-        self.retention(now, mono);
-        // Full capability.check buckets carry no debt (Lead ruling #1709).
-        self.check_budget
-            .evict_full(self.config.capability_check, mono);
-        self.list_budget
-            .evict_full(self.config.capability_check, mono);
-        self.report_budget
-            .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);
-        self.ext_tick(now, mono);
-        let stranded = std::mem::take(&mut self.stranded);
-        events.extend(self.stranded_events(&stranded));
-        self.retry_wakes();
-        self.contain_damage();
-        events.extend(self.flush_available());
-        self.keep_served(&mut events);
-        Ok(events)
-    }
-
     /// The Swarms that this pass looks at one by one: those with work, those where something was
     /// written that can have ended a member, and some of the others. When nobody can say which
     /// have work, all of them.
-    fn in_turn(&mut self, mono: MonoMs) -> BTreeSet<SwarmId> {
+    pub(crate) fn in_turn(&mut self, mono: MonoMs) -> BTreeSet<SwarmId> {
         // First: what somebody commits after it is in the answer to the next pass.
         let written = self.store.take_written();
         self.turns.note(written);
@@ -1794,7 +1718,7 @@ impl<S: Store> Service<S> {
 
     /// A retention pass when a period is configured and the last pass is at least
     /// `retention_interval_ms` old (SPEC §8). A failed pass is retried next tick.
-    fn retention(&mut self, now: WallMs, mono: MonoMs) {
+    pub(crate) fn retention(&mut self, now: WallMs, mono: MonoMs) {
         let Some(period) = self.config.retention_ms else {
             return;
         };
@@ -1818,7 +1742,11 @@ impl<S: Store> Service<S> {
 
     /// The lapse rule for a lease that ended without a report, if the delivery is
     /// still `dispatching` under that lease.
-    fn lapse(&self, id: &DeliveryId, epoch: u64) -> Result<Option<TransitionWrite>, KernelError> {
+    pub(crate) fn lapse(
+        &self,
+        id: &DeliveryId,
+        epoch: u64,
+    ) -> Result<Option<TransitionWrite>, KernelError> {
         let Some(d) = self.store.delivery(id)? else {
             return Ok(None);
         };

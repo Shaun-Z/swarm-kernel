@@ -23,9 +23,7 @@ use swarm_kernel_core::lineage::{
     SettlementReason, cleanup_origin, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::traits::{
-    MonoMs, PrincipalRef, SessionRecord, StoreError, TransitionWrite, WallMs,
-};
+use swarm_kernel_core::traits::{PrincipalRef, SessionRecord, StoreError, TransitionWrite, WallMs};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::visible::mark_extension;
 use swarm_kernel_proto::lifecycle::{
@@ -617,34 +615,24 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ lapse and revocation
 
-    /// Lapses intent leases whose TTL ran out (SPEC §14.7, lease TTL as §8). Timers
-    /// stay until the lapse commits, so a failed write is retried next tick.
-    pub(crate) fn intent_lease_tick(&mut self, now: WallMs, mono: MonoMs) {
-        let due: Vec<(IntentId, u64)> = self
-            .intent_leases
-            .iter()
-            .filter(|(_, (_, deadline))| mono >= *deadline)
-            .map(|(id, (epoch, _))| (*id, *epoch))
-            .collect();
-        for (id, lease_epoch) in due {
-            let spent = match self.store.intent(&id) {
-                // Nothing lapses in a Swarm that is not served; after a restart no
-                // attachment has the lease, and it lapses for that.
-                Ok(Some(i)) if self.is_damaged(&i.swarm) => true,
-                Ok(Some(i))
-                    if i.state == IntentState::Dispatching && i.lease_epoch == lease_epoch =>
-                {
-                    self.lapse_intents(&i.swarm, std::slice::from_ref(&i), "lease_ttl", now)
-                        .is_ok()
-                }
-                Ok(_) => true,
-                Err(StoreError::Corrupt(_)) => true,
-                Err(_) => false,
-            };
-            self.contain_damage();
-            if spent {
-                self.intent_leases.remove(&id);
+    /// Lapses the lease `lease_epoch` of an intent whose TTL ran out (SPEC §14.7, lease TTL as
+    /// §8). Its timer stays until the lapse commits, so a failed write is retried next tick.
+    pub(crate) fn intent_lease_over(&mut self, id: &IntentId, lease_epoch: u64, now: WallMs) {
+        let spent = match self.store.intent(id) {
+            // Nothing lapses in a Swarm that is not served; after a restart no
+            // attachment has the lease, and it lapses for that.
+            Ok(Some(i)) if self.is_damaged(&i.swarm) => true,
+            Ok(Some(i)) if i.state == IntentState::Dispatching && i.lease_epoch == lease_epoch => {
+                self.lapse_intents(&i.swarm, std::slice::from_ref(&i), "lease_ttl", now)
+                    .is_ok()
             }
+            Ok(_) => true,
+            Err(StoreError::Corrupt(_)) => true,
+            Err(_) => false,
+        };
+        self.contain_damage();
+        if spent && (self.intent_leases.get(id)).is_some_and(|(epoch, _)| *epoch == lease_epoch) {
+            self.intent_leases.remove(id);
         }
     }
 
