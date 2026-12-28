@@ -5,7 +5,9 @@
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use rusqlite::Connection;
@@ -711,5 +713,532 @@ mod tests {
             let dir = h.service.store().dir().unwrap();
             assert_eq!(rows(dir), *left.lock().unwrap(), "{request}: {change}");
         }
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Turn {
+        Runs(Command),
+        Asks,
+    }
+
+    /// Everything one after the other.
+    fn in_order(ready: &Prepared, request: &Request, order: &[Turn], owner_out: bool) -> Seen {
+        let (mut h, said, known) = ordered(ready, request, order);
+        look(&mut h, said, &known, owner_out)
+    }
+
+    fn ordered(ready: &Prepared, request: &Request, order: &[Turn]) -> (H, Option<Heard>, String) {
+        let mut h = ready.copy().unwrap();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let known = rows(&dir).join("\n");
+        let at = h.clock.wall().0;
+        let mut said = None;
+        for turn in order {
+            match turn {
+                Turn::Runs(command) => runs(*command, &dir, at),
+                Turn::Asks => said = Some(heard(&mut h, request.0, request.1, &request.2)),
+            }
+        }
+        (h, said, known)
+    }
+
+    fn look(
+        h: &mut H,
+        said: Option<(Result<Value, String>, String)>,
+        known: &str,
+        owner_out: bool,
+    ) -> Seen {
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let rows = sorted(&dir, known);
+        let mut next = vec![format!("{:?}", h.tick())];
+        for (who, method, p) in [
+            ("operator", "swarm.status", json!({"swarm_id": SWARM})),
+            ("b", "driver.lease", json!({"max": 8})),
+            ("b", "driver.intents", json!({"swarm_id": SWARM})),
+        ] {
+            if who == "operator" || !owner_out {
+                next.push(format!("{:?}", heard(h, who, method, &p)));
+            }
+        }
+        let (answer, events) = said.map_or_else(Default::default, |(a, e)| (format!("{a:?}"), e));
+        Seen {
+            answer: plain(&answer, known),
+            events: plain(&events, known),
+            rows,
+            next: next.iter().map(|n| plain(n, known)).collect(),
+        }
+    }
+
+    /// The first write has not come yet.
+    const WAITS: u64 = u64::MAX;
+
+    /// The command runs at the `nth` step of the request, or of what follows the change that
+    /// overtakes its first write. `None` when the request ends before.
+    fn at_step(
+        ready: &Prepared,
+        request: &Request,
+        command: Command,
+        overtaken: bool,
+        nth: u64,
+    ) -> Option<Seen> {
+        let mut h = ready.copy().unwrap();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let known = rows(&dir).join("\n");
+        let at = h.clock.wall().0;
+        let left = Arc::new(AtomicU64::new(if overtaken { WAITS } else { nth }));
+        // While something is hooked the harness does not hold what the command ends to the
+        // events of the request.
+        h.faults.hook(points::SHADOW_PRUNE, || {});
+        if overtaken {
+            let (left, dir) = (Arc::clone(&left), dir.clone());
+            in_the_window(&h.faults, move || {
+                runs(Command::Other, &dir, at);
+                left.store(nth, Ordering::Relaxed);
+            });
+        }
+        let counter = Arc::clone(&left);
+        let handler = move || {
+            match counter.load(Ordering::Relaxed) {
+                0 | WAITS => {}
+                1 => {
+                    let db = Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                    db.busy_timeout(std::time::Duration::ZERO).unwrap();
+                    // Not while the request writes: then the command would wait.
+                    if db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok() {
+                        counter.store(0, Ordering::Relaxed);
+                        runs(command, &dir, at);
+                    }
+                }
+                n => counter.store(n.saturating_sub(1), Ordering::Relaxed),
+            }
+            false
+        };
+        h.service.store_mut().at_each_step(handler).unwrap();
+        let said = heard(&mut h, request.0, request.1, &request.2);
+        if left.swap(0, Ordering::Relaxed) != 0 {
+            return None;
+        }
+        Some(look(&mut h, Some(said), &known, command == Command::Owner))
+    }
+
+    /// Three more, with more that can happen twice: the expiry that a report meets first and
+    /// that is a commit of its own (SPEC §15.9), leases that a detach lets go, and a commit to
+    /// `native` that settles messages, an intent and a proposal.
+    fn more() -> Vec<(&'static str, Prepared, Request)> {
+        let send = |h: &mut H, to: &str| {
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": to, "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": to});
+            done(h, "a", "message.send", &p);
+        };
+        let lease =
+            |h: &mut H| done(h, "b", "driver.lease", &json!({"max": 1}))["leases"][0].clone();
+        let mut all = Vec::new();
+
+        let mut h = start();
+        kid(&mut h);
+        send(&mut h, "kid");
+        let l = lease(&mut h);
+        let sql = format!(
+            "UPDATE deliveries SET state = 'uncertain', outcome_unknown = 1, stranded = 1,
+                 expires_at = {}",
+            NOW + 5
+        );
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        Connection::open(file).unwrap().execute(&sql, []).unwrap();
+        h.clock.advance(10);
+        let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+            "outcome": {"kind": "handed_off"}});
+        let request = ("b", "driver.report", p);
+        all.push(("report too late", h.prepared().unwrap(), request));
+
+        let mut h = start();
+        kid(&mut h);
+        for to in ["kid", "bob"] {
+            send(&mut h, to);
+            lease(&mut h);
+        }
+        let p = json!({"swarm_id": SWARM, "end_sessions": false, "operation_id": "detach"});
+        all.push((
+            "detach with leases",
+            h.prepared().unwrap(),
+            ("b", "driver.detach", p),
+        ));
+
+        let mut h = start();
+        kid(&mut h);
+        asked(&mut h, "second");
+        for to in ["kid", "bob", "dave"] {
+            send(&mut h, to);
+        }
+        lease(&mut h);
+        h.service.store_mut().seed_switches().unwrap();
+        let begin = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "drain_timeout_ms": DRAIN,
+            "host": {"control_revision": 7, "worker_ref": "w",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
+        let begun = done(&mut h, "operator", "paseo.swarm.mode.begin", &begin);
+        h.clock.advance(DRAIN + 1);
+        let p = json!({"transition_id": begun["transition_id"], "operation_id": "commit"});
+        let request = ("operator", "paseo.swarm.mode.commit", p);
+        all.push(("commit native with work", h.prepared().unwrap(), request));
+        all
+    }
+
+    /// The command comes at any step of the request, also after another change has overtaken its
+    /// first write. What the caller hears, the ledger and what the kernel does next are those of
+    /// one of the two orders, or the answer is `busy` and nothing of the request is stored but
+    /// that its approval is used up.
+    #[test]
+    fn at_any_step_one_of_the_two_came_first() {
+        let stride = std::env::var("STRIDE").map_or(173, |s| s.parse().unwrap());
+        let (all, more) = (ready(), more());
+        let mut jobs = Vec::new();
+        for (name, ready, request) in &all {
+            for command in COMMANDS {
+                for overtaken in [false, true] {
+                    jobs.push((*name, ready, request, command, overtaken));
+                }
+            }
+        }
+        // A report and a detach have a commit of their own first, so what ends B itself can come
+        // between their two, and [`Command::Other`] does not fit these messages.
+        for (name, ready, request) in &more {
+            for command in [Command::Revoke, Command::Leaked, Command::Owner] {
+                if command != Command::Owner || request.0 != "b" {
+                    jobs.push((*name, ready, request, command, false));
+                }
+            }
+        }
+        let next = AtomicU64::new(0);
+        let found = Mutex::new(BTreeMap::<String, u64>::new());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some((name, ready, request, command, overtaken)) =
+                        jobs.get(next.fetch_add(1, Ordering::Relaxed) as usize)
+                    {
+                        let (command, other) = (*command, Turn::Runs(Command::Other));
+                        let before = if *overtaken { vec![other] } else { vec![] };
+                        let out = command == Command::Owner;
+                        let order = |then: &[Turn]| {
+                            let order: Vec<Turn> = before.iter().chain(then).copied().collect();
+                            in_order(ready, request, &order, out)
+                        };
+                        let mut first = order(&[Turn::Runs(command), Turn::Asks]);
+                        let last = order(&[Turn::Asks, Turn::Runs(command)]);
+                        let none = order(&[Turn::Runs(command)]);
+                        let mut nth = 1;
+                        while let Some(got) = at_step(ready, request, command, *overtaken, nth) {
+                            let label = format!("{name} {command:?} {overtaken} step {nth}");
+                            let approval = |r: &&String| {
+                                !r.starts_with("operator_grants") && !r.contains("operator.grant")
+                            };
+                            let which = if got.answer == "Err(\"busy null\")" {
+                                let kept = |s: &Seen| -> Vec<String> {
+                                    s.rows.iter().filter(approval).cloned().collect()
+                                };
+                                assert_eq!(kept(&got), kept(&none), "{label}");
+                                assert_eq!(got.next[1..], none.next[1..], "{label}");
+                                // A hint that waited from before may go out with any answer.
+                                assert!(!got.events.contains("MessageState"), "{label}");
+                                "busy"
+                            } else if got == last {
+                                "the request first"
+                            } else if (&got.answer, &got.rows, &got.next)
+                                == (&last.answer, &last.rows, &last.next)
+                            {
+                                // The command came between the write and the reads for the event,
+                                // which tells the state of its own moment.
+                                let told = |s: &Seen| s.events.matches("MessageState {").count();
+                                assert_eq!(told(&got), told(&last), "{label}");
+                                "the request first, its event later"
+                            } else {
+                                // Nobody logs in here, which would answer this.
+                                if out && request.0 == "b" && got.answer.starts_with("Err") {
+                                    first.answer.clone_from(&got.answer);
+                                }
+                                assert_eq!(got, first, "{label}, or {last:#?}");
+                                "the command first"
+                            };
+                            let mut found = found.lock().unwrap();
+                            *found.entry(which.to_owned()).or_insert(0) += 1;
+                            nth += stride;
+                        }
+                    }
+                });
+            }
+        });
+        let found = found.into_inner().unwrap();
+        println!("{found:?}");
+        assert!(
+            found.len() == 4 && found.values().all(|n| *n > 5),
+            "{found:?}"
+        );
+    }
+
+    /// One statement stops at any step of the request, also after another change has overtaken its
+    /// first write. An error leaves nothing of the request but a used approval, and the answer of the
+    /// request says that all of it is stored. What it reads after its commit can only cost an event or
+    /// the mark that the session is running. Two requests have two commits: what the first one
+    /// leaves open, the next pass finishes.
+    #[test]
+    fn a_statement_that_stops_at_any_step_leaves_all_or_nothing() {
+        let stride = std::env::var("STRIDE").map_or(173, |s| s.parse().unwrap());
+        let (all, more) = (ready(), more());
+        let mut jobs = Vec::new();
+        for (name, ready, request) in &all {
+            jobs.extend([false, true].map(|overtaken| (*name, ready, request, overtaken)));
+        }
+        jobs.extend(
+            more.iter()
+                .map(|(name, ready, request)| (*name, ready, request, false)),
+        );
+        let next = AtomicU64::new(0);
+        let found = Mutex::new(BTreeMap::<&str, u64>::new());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some((name, ready, request, overtaken)) =
+                        jobs.get(next.fetch_add(1, Ordering::Relaxed) as usize)
+                    {
+                        let mut order = if *overtaken {
+                            vec![Turn::Runs(Command::Other)]
+                        } else {
+                            vec![]
+                        };
+                        let none = in_the_end(ordered(ready, request, &order));
+                        order.push(Turn::Asks);
+                        let done = in_the_end(ordered(ready, request, &order));
+                        let judge = |nth: u64, got: &End| {
+                            let two = ["report too late", "detach with leases"].contains(name);
+                            let which = judged(got, &none, &done, two).unwrap_or_else(|wrong| {
+                                panic!("{name}, overtaken: {overtaken}, step {nth}: {wrong}")
+                            });
+                            *found.lock().unwrap().entry(which).or_default() += 1;
+                            which
+                        };
+                        let mut own = Vec::new();
+                        let mut nth = 1;
+                        while let Some(got) = stopped(ready, request, *overtaken, nth) {
+                            // Without a used approval, the same request can simply be asked again.
+                            if got.0.starts_with("Err") && got.0 != done.0 && got.2 == none.2 {
+                                let again = again(ready, request, *overtaken, nth);
+                                assert_eq!(
+                                    (&again.0, &again.2),
+                                    (&done.0, &done.2),
+                                    "{name} {nth}, asked again"
+                                );
+                                *found.lock().unwrap().entry("asked again").or_default() += 1;
+                            }
+                            if judge(nth, &got) == COMMIT {
+                                own.push(nth);
+                            }
+                            nth += stride;
+                        }
+                        // The first step after which something is stored is the last one of a commit.
+                        // From then on, no stop may turn the answer into an error.
+                        let (mut before, mut stored) = (0, nth);
+                        while stored - before > 1 {
+                            let middle = before.midpoint(stored);
+                            match stopped(ready, request, *overtaken, middle) {
+                                Some(got) if but_approvals(&got.2) == but_approvals(&none.2) => {
+                                    before = middle;
+                                }
+                                _ => stored = middle,
+                            }
+                        }
+                        for nth in stored..stored + 25 {
+                            let Some(got) = stopped(ready, request, *overtaken, nth) else {
+                                break;
+                            };
+                            if judge(nth, &got) == COMMIT {
+                                own.push(nth);
+                            }
+                        }
+                        assert!(
+                            own.iter().all(|n| *n == stored),
+                            "{name}, {overtaken}: {own:?}"
+                        );
+                    }
+                });
+            }
+        });
+        let found = found.into_inner().unwrap();
+        println!("{found:?}");
+        for which in [
+            "nothing",
+            "asked again",
+            "all",
+            "all, an event lost",
+            "all, not marked as running",
+            COMMIT,
+        ] {
+            assert!(found.get(which).is_some_and(|n| *n > 1), "{found:?}");
+        }
+    }
+
+    /// The answer, the events, the rows at once, those after two more passes, and the pools.
+    type End = (String, Vec<String>, Vec<String>, Vec<String>, String);
+
+    fn in_the_end((mut h, said, known): (H, Option<Heard>, String)) -> End {
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let at_once = sorted(&dir, &known);
+        let (answer, events) = said.map_or_else(Default::default, |(a, e)| (format!("{a:?}"), e));
+        let events = plain(&events, &known);
+        let one = |e: &str| e.split_once("exposed: ").map_or(e, |(e, _)| e).to_owned();
+        let mut events: Vec<String> = events.split("MessageState {").skip(1).map(one).collect();
+        events.sort();
+        for _ in 0..2 {
+            let _ = h.tick();
+            h.clock.advance(60 * 60 * 1000);
+        }
+        let _ = h.tick();
+        let (status, _) = heard(
+            &mut h,
+            "operator",
+            "swarm.status",
+            &json!({"swarm_id": SWARM}),
+        );
+        let status = status.map(|s| format!("{} {}", s["pools"], s["members"]));
+        (
+            plain(&answer, &known),
+            events,
+            at_once,
+            sorted(&dir, &known),
+            plain(&status.unwrap_or_else(|e| e), &known),
+        )
+    }
+
+    /// The stop has hit the last step of `COMMIT`. SQLite then reports an error although all is stored.
+    const COMMIT: &str = "all, and an error of the commit itself";
+
+    fn but_approvals(rows: &[String]) -> Vec<String> {
+        let approval = |r: &str| r.starts_with("operator_grants") || r.contains("operator.grant");
+        rows.iter().filter(|r| !approval(r)).cloned().collect()
+    }
+
+    fn judged(
+        got: &End,
+        none: &End,
+        done: &End,
+        two_commits: bool,
+    ) -> Result<&'static str, String> {
+        // The pass says in the audit that it was the pass.
+        let but_audit = |rows: &[String]| {
+            rows.iter()
+                .filter(|r| !r.starts_with("audit "))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let differ = |a: &[String], b: &[String]| {
+            let only = |a: &[String], b: &[String]| {
+                a.iter()
+                    .filter(|r| !b.contains(r))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            format!(
+                "{} only stored {:?} only expected {:?}",
+                got.0,
+                only(a, b),
+                only(b, a)
+            )
+        };
+        if got.0.starts_with("Err") && got.0 != done.0 {
+            // SQLite reports the stop of its `COMMIT` also when that has done its work.
+            let committed = got.0.contains("internal") && got.2 == done.2 && got.3 == done.3;
+            return if but_approvals(&got.2) == but_approvals(&none.2) {
+                if but_approvals(&got.3) != but_approvals(&none.3) {
+                    return Err(format!("later: {}", differ(&got.3, &none.3)));
+                }
+                Ok("nothing")
+            } else if committed {
+                Ok(COMMIT)
+            } else if two_commits && but_audit(&got.3) == but_audit(&done.3) {
+                Ok("the first of two commits")
+            } else {
+                Err(if two_commits {
+                    differ(&got.3, &done.3)
+                } else {
+                    differ(&got.2, &none.2)
+                })
+            };
+        }
+        if got.0 != done.0 {
+            return Err(format!("{} instead of {}", got.0, done.0));
+        }
+        if got.2 != done.2 {
+            return if two_commits && but_audit(&got.3) == but_audit(&done.3) {
+                Ok("all with the next pass")
+            } else {
+                Err(if two_commits {
+                    differ(&got.3, &done.3)
+                } else {
+                    differ(&got.2, &done.2)
+                })
+            };
+        }
+        if got.4 != done.4 {
+            return if got.4.contains("\"occupied\":0") && done.4.contains("\"occupied\":1") {
+                Ok("all, not marked as running")
+            } else {
+                Err(format!("status {} instead of {}", got.4, done.4))
+            };
+        }
+        if got.1 == done.1 {
+            Ok("all")
+        } else if got.1.iter().all(|e| done.1.contains(e)) {
+            Ok("all, an event lost")
+        } else {
+            Err(format!("events {:?} instead of {:?}", got.1, done.1))
+        }
+    }
+
+    /// The request while its `nth` statement step stops, counted from the start or from the change that
+    /// overtakes it. None: it has fewer steps.
+    fn stopped(ready: &Prepared, request: &Request, overtaken: bool, nth: u64) -> Option<End> {
+        let (h, said, known, stopped) = stops(ready, request, overtaken, nth);
+        stopped.then(|| in_the_end((h, Some(said), known)))
+    }
+
+    /// The same, and then the request once more.
+    fn again(ready: &Prepared, request: &Request, overtaken: bool, nth: u64) -> End {
+        let (mut h, _, known, _) = stops(ready, request, overtaken, nth);
+        let said = heard(&mut h, request.0, request.1, &request.2);
+        in_the_end((h, Some(said), known))
+    }
+
+    type Heard = (Result<Value, String>, String);
+
+    fn stops(
+        ready: &Prepared,
+        request: &Request,
+        overtaken: bool,
+        nth: u64,
+    ) -> (H, Heard, String, bool) {
+        let (mut h, _, known) = ordered(ready, request, &[]);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let at = h.clock.wall().0;
+        let left = Arc::new(AtomicU64::new(if overtaken { WAITS } else { nth }));
+        h.faults.hook(points::SHADOW_PRUNE, || {});
+        if overtaken {
+            let left = Arc::clone(&left);
+            in_the_window(&h.faults, move || {
+                runs(Command::Other, &dir, at);
+                left.store(nth, Ordering::Relaxed);
+            });
+        }
+        let counter = Arc::clone(&left);
+        let handler = move || {
+            let n = counter.load(Ordering::Relaxed);
+            if n != 0 && n != WAITS {
+                counter.store(n.saturating_sub(1), Ordering::Relaxed);
+            }
+            n == 1
+        };
+        h.service.store_mut().at_each_step(handler).unwrap();
+        let said = heard(&mut h, request.0, request.1, &request.2);
+        let stopped = left.swap(0, Ordering::Relaxed) == 0;
+        (h, said, known, stopped)
     }
 }
