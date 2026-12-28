@@ -18214,8 +18214,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         ];
 
         /// Free text, a name or a number for which the written value is a sound one too.
-        const ANY_VALUE: [&str; 21] = [
+        const ANY_VALUE: [&str; 22] = [
             "deliveries.admission_order",
+            "grants.kinds",
             "intents.binding_kind",
             "intents.member_id",
             "intents.replay_key",
@@ -18247,6 +18248,24 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             notes: &'a [String],
         }
 
+        /// `mode.get` says that a driver row is damaged and names none. All else is as in the sound
+        /// Swarm, which is served on (EXT-PASEO §15.11 "A damaged driver row").
+        fn only_without_drivers(seen: &Seen) -> bool {
+            // `steady` ends with one more quotation mark.
+            let json =
+                |a: &str| -> Value { serde_json::from_str(a.strip_suffix('"').unwrap()).unwrap() };
+            let (mut is, mut was) = (json(seen.raw), json(seen.sound));
+            let gone = |v: &mut Value, name: &str| {
+                let result = v["result"].as_object_mut();
+                result.and_then(|r| r.remove(name))
+            };
+            seen.method == "paseo.swarm.mode.get"
+                && seen.notes.len() == 1
+                && gone(&mut is, "drivers_damaged") == Some(Value::Bool(true))
+                && gone(&mut was, "drivers").is_some_and(|d| d.is_array())
+                && is == was
+        }
+
         /// Whether this answer beside the damage `sql` is one the SPEC allows.
         fn allowed(sql: &str, seen: &Seen) -> bool {
             let words: Vec<&str> = sql.split_whitespace().collect();
@@ -18255,6 +18274,9 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             // Kernels before schema 9 did not store how a switch was approved.
             let null = words[5] == "NULL" && column != "paseo_swarm_transitions.auth_method";
             let named = seen.notes.iter().filter(|n| n.contains(BAD)).count();
+            if words[1] == "grants" && !seen.marked && named == 1 {
+                return only_without_drivers(seen);
+            }
             // One line for each mark, whoever asked and whatever the answer is.
             if seen.raw.contains("\"internal\"")
                 || seen.notes.len() > 1
