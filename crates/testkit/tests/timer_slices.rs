@@ -31,7 +31,7 @@ mod tests {
     /// Items of one slice.
     const IN_SLICE: usize = 64;
     /// Due deliveries that one pass settles, and those of a Swarm before the next one's turn.
-    const OF_PASS: usize = 512;
+    const OF_PASS: usize = 256;
     const OF_SWARM: usize = 64;
 
     fn ids() -> Vec<String> {
@@ -242,11 +242,12 @@ mod tests {
         assert_eq!(pass(&mut h).0, Next::Again);
         let first = done(&h);
         assert_eq!(first.iter().sum::<usize>(), OF_PASS);
-        assert_eq!(first.iter().filter(|n| **n == 0).count(), 4);
+        assert_eq!(first.iter().filter(|n| **n == 0).count(), 8);
         assert_eq!(pass(&mut h).0, Next::Again);
-        let second = done(&h);
-        assert!(second.iter().all(|n| *n >= OF_SWARM), "{second:?}");
-        assert_eq!(second.iter().sum::<usize>(), OF_PASS * 2);
+        assert_eq!(pass(&mut h).0, Next::Again);
+        let third = done(&h);
+        assert!(third.iter().all(|n| *n >= OF_SWARM), "{third:?}");
+        assert_eq!(third.iter().sum::<usize>(), OF_PASS * 3);
         while pass(&mut h).0 != Next::Later {}
         assert_eq!(done(&h), [OF_SWARM * 2; SWARMS]);
     }

@@ -59,6 +59,7 @@ use crate::event::Event;
 use crate::ext_paseo::visible::KnownSeen;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
+use crate::pass::Timer;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 // ------------------------------------------------------------------ helpers
@@ -2045,7 +2046,12 @@ impl<S: Store> Service<S> {
                 self.mono().0.saturating_add(self.config.lease_ttl_ms),
             );
             for (id, lease_epoch) in timers {
-                self.intent_leases.insert(id, (lease_epoch, deadline));
+                let timer = Timer {
+                    epoch: lease_epoch,
+                    ends: deadline,
+                    swarm,
+                };
+                self.intent_leases.insert(id, timer);
             }
             self.committed()?;
         }

@@ -40,6 +40,7 @@ use crate::caller::Caller;
 use crate::content::{record, told};
 use crate::members::Members;
 use crate::methods::authority::{DriverAccess, DriverRefusal};
+use crate::pass::Timer;
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
 
 mod selection;
@@ -337,12 +338,14 @@ impl<S: Store> Service<S> {
         }
         // Timers start with the commit, not with the response: a lease whose response
         // is lost still lapses after its TTL.
-        for w in &writes {
+        for (w, l) in writes.iter().zip(&leases) {
             if let Some((epoch, _)) = w.lease {
-                self.leases.insert(
-                    w.delivery_id,
-                    (epoch.get(), MonoMs(mono.0.saturating_add(ttl))),
-                );
+                let timer = Timer {
+                    epoch: epoch.get(),
+                    ends: MonoMs(mono.0.saturating_add(ttl)),
+                    swarm: l.record.message_id.swarm,
+                };
+                self.leases.insert(w.delivery_id, timer);
             }
         }
         self.committed()?;

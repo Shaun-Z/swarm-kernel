@@ -47,7 +47,7 @@ use crate::event::{Event, Reply};
 use crate::ext_paseo::{ExtState, ExtStore};
 use crate::members::Members;
 use crate::methods::page::{ENVELOPE, encoded_len};
-use crate::pass::Pass;
+use crate::pass::{Pass, Step, Timer};
 use crate::turns::{AT_LEAST, Turns};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
@@ -223,8 +223,8 @@ pub struct Service<S: Store> {
     pub(crate) faults: Arc<dyn FaultInjector>,
     pub(crate) config: Config,
     wall: EffectiveWall,
-    /// Lease timers: delivery → (lease epoch, monotonic deadline).
-    pub(crate) leases: BTreeMap<DeliveryId, (u64, MonoMs)>,
+    /// Lease timers of the deliveries.
+    pub(crate) leases: BTreeMap<DeliveryId, Timer>,
     pub(crate) occupancy: BTreeMap<SessionId, Occupancy>,
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and what is pending.
@@ -240,10 +240,9 @@ pub struct Service<S: Store> {
     /// `inbox.available` pacing per member (SPEC §15.9): last sent, and whether one is
     /// pending. An entry is dropped when nothing is pending and its interval has passed.
     inbox_available: BTreeMap<(SwarmId, MemberId), (Option<MonoMs>, bool)>,
-    /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
-    /// lease TTL as §8). Volatile: a restart drops attachments, and the revocation
-    /// pass lapses every lease of an earlier attachment.
-    pub(crate) intent_leases: BTreeMap<swarm_kernel_core::ids::IntentId, (u64, MonoMs)>,
+    /// Lease timers of the intents (SPEC §14.7, lease TTL as §8). Volatile: a restart drops
+    /// attachments, and the revocation pass lapses every lease of an earlier attachment.
+    pub(crate) intent_leases: BTreeMap<swarm_kernel_core::ids::IntentId, Timer>,
     /// When the last retention pass committed.
     last_prune: Option<MonoMs>,
     /// The last lifecycle retention pass (SPEC §14.4).
@@ -252,8 +251,8 @@ pub struct Service<S: Store> {
     pub(crate) turns: Turns,
     /// The timer pass that a slice did not finish.
     pub(crate) under_way: Option<Pass>,
-    /// The Swarm that was the last to have its deadlines settled.
-    pub(crate) settled_last: Option<SwarmId>,
+    /// The Swarm whose turn was the last one, for each kind of timer that a pass shares out.
+    pub(crate) settled_last: BTreeMap<Step, SwarmId>,
     /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
     pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
@@ -322,7 +321,7 @@ impl<S: Store> Service<S> {
             last_lifecycle_prune: self.last_lifecycle_prune,
             turns: self.turns.clone(),
             under_way: self.under_way.clone(),
-            settled_last: self.settled_last,
+            settled_last: self.settled_last.clone(),
             last_credential_prune: self.last_credential_prune,
             notes: self.notes.clone(),
             ext: self.ext.clone(),
@@ -530,13 +529,16 @@ impl<S: Store> Service<S> {
         Ok(service)
     }
 
-    /// The deliveries that an earlier kernel leased. A Swarm whose own row or whose
+    /// The deliveries that an earlier kernel leased, with lease epoch and Swarm. A Swarm whose own row or whose
     /// leases cannot be read is marked.
-    pub(crate) fn leased_at_start(&mut self) -> Result<BTreeMap<DeliveryId, u64>, KernelError> {
+    pub(crate) fn leased_at_start(
+        &mut self,
+    ) -> Result<BTreeMap<DeliveryId, (u64, SwarmId)>, KernelError> {
         let mut pending = BTreeMap::new();
         for swarm in self.store.swarms()? {
             let leased = self.leased_before(&swarm.swarm_id);
-            pending.extend(self.contained(leased)?.unwrap_or_default());
+            let leased = self.contained(leased)?.unwrap_or_default().into_iter();
+            pending.extend(leased.map(|(id, epoch)| (id, (epoch, swarm.swarm_id))));
         }
         Ok(pending)
     }
@@ -583,7 +585,7 @@ impl<S: Store> Service<S> {
             last_lifecycle_prune: None,
             turns: Turns::default(),
             under_way: None,
-            settled_last: None,
+            settled_last: BTreeMap::new(),
             notes: Vec::new(),
             ext: ExtState::default(),
             attachments: Default::default(),
@@ -608,8 +610,13 @@ impl<S: Store> Service<S> {
     /// handed over in-process without a restart (tests, fixtures).
     pub fn adopt_leases(&mut self, issued_at: MonoMs) {
         let deadline = MonoMs(issued_at.0.saturating_add(self.config.lease_ttl_ms));
-        for (id, epoch) in self.leased_at_start().unwrap_or_default() {
-            self.leases.insert(id, (epoch, deadline));
+        for (id, (epoch, swarm)) in self.leased_at_start().unwrap_or_default() {
+            let timer = Timer {
+                epoch,
+                ends: deadline,
+                swarm,
+            };
+            self.leases.insert(id, timer);
         }
     }
 

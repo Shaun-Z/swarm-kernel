@@ -617,7 +617,12 @@ impl<S: Store> Service<S> {
 
     /// Lapses the lease `lease_epoch` of an intent whose TTL ran out (SPEC §14.7, lease TTL as
     /// §8). Its timer stays until the lapse commits, so a failed write is retried next tick.
-    pub(crate) fn intent_lease_over(&mut self, id: &IntentId, lease_epoch: u64, now: WallMs) {
+    pub(crate) fn intent_lease_over(
+        &mut self,
+        id: &IntentId,
+        lease_epoch: u64,
+        now: WallMs,
+    ) -> bool {
         let spent = match self.store.intent(id) {
             // Nothing lapses in a Swarm that is not served; after a restart no
             // attachment has the lease, and it lapses for that.
@@ -631,9 +636,10 @@ impl<S: Store> Service<S> {
             Err(_) => false,
         };
         self.contain_damage();
-        if spent && (self.intent_leases.get(id)).is_some_and(|(epoch, _)| *epoch == lease_epoch) {
+        if spent && (self.intent_leases.get(id)).is_some_and(|t| t.epoch == lease_epoch) {
             self.intent_leases.remove(id);
         }
+        spent
     }
 
     /// Lapses every `dispatching` intent of `swarm` leased under a `driver_epoch`

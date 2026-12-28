@@ -586,20 +586,26 @@ impl<S: Store> Service<S> {
     }
 
     /// Ends the wait `r`, unless something changed it since it was listed. A failed write is
-    /// tried again by the next pass.
-    pub(crate) fn end_wait(&mut self, r: AvailabilityRecord, now: WallMs) {
+    /// tried again by the next pass; it returns false.
+    pub(crate) fn end_wait(&mut self, r: AvailabilityRecord, now: WallMs) -> bool {
         if self.is_damaged(&r.swarm)
             || !matches!(self.store.availability(&r.swarm, &r.member), Ok(Some(is)) if is == r)
         {
-            return;
+            return true;
         }
         let next = r.probing();
         let write = to_probing(r, next, ProbingCause::Time, now);
         match self.store.write_availability(write.clone()) {
-            Ok(()) => self.mark_leasable(&[write]),
-            Err(e) => self.notes.push(format!(
-                "the end of a wait was not written ({e}); retried by the timer"
-            )),
+            Ok(()) => {
+                self.mark_leasable(&[write]);
+                true
+            }
+            Err(e) => {
+                self.notes.push(format!(
+                    "the end of a wait was not written ({e}); retried by the timer"
+                ));
+                false
+            }
         }
     }
 
