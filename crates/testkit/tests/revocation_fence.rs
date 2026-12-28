@@ -796,13 +796,18 @@ mod tests {
             .count()
     }
 
-    /// Lead #307: a `driver.reconcile` with deliveries and intents commits the
-    /// deliveries first, then the intents in a lifecycle write. A revocation that
-    /// commits between the two: the delivery write stands, and its `message.state`
-    /// event goes out with the reply; the intent write is refused, the request gets
-    /// `unauthenticated` and the connection closes. Control: both land.
+    /// A `driver.reconcile` with deliveries and intents stores both in one
+    /// transaction (SPEC §7.1). A revocation can commit before it or after it, and
+    /// not between the two.
+    ///
+    /// - revoked while the call waits for the write lock: nothing of it is stored, no
+    ///   `message.state` event goes out, and the request gets `unauthenticated`;
+    /// - a revocation that begins when the deliveries are written waits: both kinds of
+    ///   evidence are stored, the call is answered, and the revocation follows.
+    ///
+    /// Control: both land.
     #[test]
-    fn a_reconcile_revoked_between_its_writes_keeps_the_first_and_its_events() {
+    fn a_revocation_falls_before_or_after_a_reconcile_and_never_into_it() {
         let reconcile = |intent_epoch: u64| {
             json!({"sessions": [],
                 "deliveries": [{"delivery_id": D2, "lease_epoch": 1, "evidence": "handed_off"}],
@@ -821,21 +826,41 @@ mod tests {
         let mut h = harness();
         let epoch = leased_with_intent(&mut h);
         let c = caller(&h, "driver_b");
-        let done = change_while_blocked(&h, &[points::LIFECYCLE], Change::Revoke(DRV_B));
+        let done = change_while_blocked(&h, &[points::INTEGRITY], Change::Revoke(DRV_B));
         let r = wire(&mut h, &c, "driver.reconcile", &reconcile(epoch));
         assert_eq!(joined(&done), Ok(()));
         assert!(unauthenticated(&r), "{r:?}");
-        assert_eq!(
-            state(&h),
-            DeliveryState::HandedOff,
-            "the first write stands"
-        );
-        assert_eq!(d2_state_events(&r.events), 1, "its event goes out: {r:?}");
-        assert_ne!(
-            create_state(&h),
-            IntentState::Failed,
-            "the second write landed"
-        );
+        assert_ne!(state(&h), DeliveryState::HandedOff, "a delivery landed");
+        assert_eq!(d2_state_events(&r.events), 0, "{r:?}");
+        assert_ne!(create_state(&h), IntentState::Failed, "an intent landed");
+        nothing_left(&mut h, DRV_B);
+
+        let mut h = harness();
+        let epoch = leased_with_intent(&mut h);
+        let c = caller(&h, "driver_b");
+        let done: Done = Arc::new(Mutex::new(None));
+        let (ledger, started) = (dir(&h), done.clone());
+        h.faults.hook(points::LIFECYCLE, move || {
+            let mut started = started.lock().unwrap();
+            if started.is_some() {
+                return;
+            }
+            // The lock itself says it, however late the other process comes.
+            let db = rusqlite::Connection::open(ledger.join("ledger.sqlite3")).unwrap();
+            db.busy_timeout(Duration::ZERO).unwrap();
+            let free = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
+            assert!(!free, "a revocation between the two writes");
+            let ledger = ledger.clone();
+            *started = Some(std::thread::spawn(move || {
+                run_change(&ledger, Change::Revoke(DRV_B), mpsc::channel().0)
+            }));
+        });
+        let r = wire(&mut h, &c, "driver.reconcile", &reconcile(epoch));
+        assert_eq!(joined(&done), Ok(()));
+        assert!(r.result.is_ok(), "{r:?}");
+        assert_eq!(state(&h), DeliveryState::HandedOff);
+        assert_eq!(create_state(&h), IntentState::Failed);
+        assert_eq!(d2_state_events(&r.events), 1, "{r:?}");
         nothing_left(&mut h, DRV_B);
     }
 
