@@ -1501,6 +1501,22 @@ mod tests {
         ]
     }
 
+    /// The driver may have carried this intent out, so the end of the kernel's authority leaves
+    /// it open. No event says that it ended, and the next start marks nothing.
+    #[test]
+    fn a_leased_intent_that_the_end_of_the_authority_leaves_open_gets_no_line() {
+        for end in [downgrade as fn(&mut World, &Value), hands_back] {
+            let mut w = World::taken_over();
+            w.spawn("a", "y");
+            assert_eq!(w.intents("a").len(), 1);
+            end(&mut w, &json!(null));
+            assert_eq!(w.rows("SELECT state FROM intents"), ["uncertain"]);
+            let ended = "SELECT detail FROM audit WHERE kind = 'intent.superseded'";
+            assert_eq!(w.rows(ended), [""; 0]);
+            assert_eq!(w.start(), (vec![], vec![]));
+        }
+    }
+
     /// The row from before, and what the log says of it.
     #[test]
     fn a_start_knows_each_row_that_ended() {
