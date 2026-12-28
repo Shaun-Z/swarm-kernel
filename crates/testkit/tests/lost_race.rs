@@ -625,6 +625,58 @@ mod tests {
         assert_eq!(found.len(), expected.len());
     }
 
+    /// `kid` has a `create` under way at B, and meanwhile a session of `owner`. No request leads
+    /// here, so the rows are written into the ledger.
+    fn create_with_session(owner: &str) -> (Prepared, Request) {
+        let mut h = start();
+        let intent = asked(&mut h, "kid");
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let sql = format!(
+            "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE member = 'bob';
+             UPDATE t SET session_id = 'sess_7123456789ABCDEFGHJKMNPQRS', member = 'kid',
+                 driver = '{owner}',
+                 binding = CAST(replace(CAST(binding AS TEXT), 'bob', 'kid') AS BLOB);
+             INSERT INTO sessions SELECT * FROM t;
+             UPDATE lineage SET state = 'active', activated_at = {NOW}, activated_epoch = 1
+                 WHERE member_id = 'kid';
+             UPDATE used_members SET last_epoch = 1 WHERE member_id = 'kid';"
+        );
+        Connection::open(file).unwrap().execute_batch(&sql).unwrap();
+        (h.prepared().unwrap(), ("b", "session.bind", binds(&intent)))
+    }
+
+    /// `session.bind` of a `create` whose member has a session already, overtaken: the outcome is
+    /// that of one order or the other (from a probe of `verifier-critical`, #2645).
+    #[test]
+    fn a_create_whose_member_has_a_session_is_judged_in_one_order() {
+        let mut found = Vec::new();
+        for owner in [DRV_A, DRV_B] {
+            let (ready, request) = create_with_session(owner);
+            for command in COMMANDS {
+                let (over, tries) = case(&ready, &request, command, false);
+                let (mut first, _) = case(&ready, &request, command, true);
+                let out = command == Command::Owner;
+                if out {
+                    // Without the lost race the login answers this. Here nobody logs in.
+                    first.answer.clone_from(&over.answer);
+                }
+                let order = [Turn::Asks, Turn::Runs(command)];
+                let last = in_order(&ready, &request, &order, out);
+                let kept = |s: &Seen| (s.answer.clone(), s.rows.clone(), s.next.clone());
+                assert!(
+                    over == first || kept(&over) == kept(&last),
+                    "{owner} {command:?}: {over:?}\n{first:?}\n{last:?}"
+                );
+                found.push((tries, over.answer));
+            }
+        }
+        let [stale, out] = ["conflict intent_stale", "unauthenticated null"];
+        let of_one = [(1, stale), (1, stale), (1, out), (2, stale)];
+        let expected = [of_one, of_one].concat();
+        let expected = expected.iter().map(|(n, a)| (*n, format!("Err(\"{a}\")")));
+        assert_eq!(found, expected.collect::<Vec<_>>());
+    }
+
     /// Something else comes in between twice: the caller is asked to try again, and nothing of
     /// the request is stored but that its approval is used up.
     #[test]
