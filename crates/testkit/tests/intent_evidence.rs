@@ -403,6 +403,79 @@ mod tests {
         }
     }
 
+    /// The damage of one Swarm is met only while its evidence about intents is stored, after the
+    /// deliveries: the credentials are read last. That Swarm stores nothing about its intent and
+    /// is marked. The delivery and the intent of the other Swarm are stored all the same.
+    #[test]
+    fn damage_met_while_storing_keeps_no_evidence_of_another_swarm() {
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        for (damaged, sound) in [(SWARM, OTHER), (OTHER, SWARM)] {
+            let of = |swarm: &str| if swarm == SWARM { I1 } else { I2 };
+            let mut second = leased(I2, "cleanup", "uncertain");
+            second["swarm_id"] = json!(OTHER);
+            let mut f = fixture(json!([leased(I1, "cleanup", "uncertain"), second]));
+            f["authority"][OTHER] = f["authority"][SWARM].clone();
+            f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
+            let message = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
+            f["messages"] = json!([{"message_id": message, "from_member_id": "lead",
+                "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "admitted_at_utc_ms": NOW}]);
+            f["deliveries"] = json!([{"delivery_id": D1, "message_id": message,
+                "state": "uncertain", "outcome_unknown": true, "lease_epoch": 1,
+                "lease_open": true, "lease_holder": "driver_a",
+                "expires_at_utc_ms": NOW + 1_800_000}]);
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            for swarm in [SWARM, OTHER] {
+                let p = json!({"swarm_id": swarm, "worker_generation": 1,
+                    "binding_kinds": ["paseo"], "operation_id": swarm});
+                assert!(h.call(&driver, "driver.attach", &p).ok().is_some());
+            }
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let other = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            // The fixture gives a policy to one Swarm only.
+            let sql = "CREATE TEMP TABLE p AS SELECT * FROM policies; UPDATE p SET swarm_id =
+                'swarm_1123456789ABCDEFGHJKMNPQRS'; INSERT INTO policies SELECT * FROM p";
+            other.execute_batch(sql).unwrap();
+            // A live credential whose member cannot be read.
+            let sql = "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
+                    ceiling, issued_by, issued_at, expires_at, token_hash, state)
+                VALUES ('cred_0123456789ABCDEFGHJKMNPQRS', ?1, '', ?2, 1, x'5b5d', ?3, 1,
+                    4000000000000, zeroblob(32), 'live')";
+            other.execute(sql, [damaged, BOB, OP]).unwrap();
+            let served =
+                |h: &Harness<SqliteStore>, s: &str| h.service.is_served(&s.parse().unwrap());
+            assert!(served(&h, damaged) && served(&h, sound));
+            let entry = |id| json!({"intent_id": id, "lease_epoch": 1, "evidence": "done"});
+            let p = json!({"sessions": [],
+                "deliveries": [{"delivery_id": D1, "lease_epoch": 1, "evidence": "handed_off"}],
+                "intents": [entry(I1), entry(I2)]});
+            let r = h.call(&driver, "driver.reconcile", &p);
+            let told = r.events.iter();
+            let told = told
+                .filter(|e| matches!(e, Event::MessageState { .. }))
+                .count();
+            // Nothing is sent for a marked Swarm.
+            assert_eq!(told, usize::from(sound == SWARM), "{r:?}");
+            let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+            assert_eq!(r["resolved"][0]["state"], "handed_off");
+            assert!(!served(&h, damaged) && served(&h, sound), "{damaged}");
+            // What another process finds in the ledger.
+            let stored = |sql: &str, id: &str| -> String {
+                other.query_row(sql, [id], |r| r.get(0)).unwrap()
+            };
+            let delivery = "SELECT state FROM deliveries WHERE delivery_id = ?1";
+            assert_eq!(stored(delivery, D1), "handed_off");
+            let intent = "SELECT state FROM intents WHERE intent_id = ?1";
+            assert_eq!(stored(intent, of(damaged)), "uncertain");
+            assert_eq!(stored(intent, of(sound)), "done");
+            let lines = "SELECT CAST(count(*) AS TEXT) FROM audit
+                WHERE kind = 'intent.reconcile' AND swarm = ?1";
+            assert_eq!(stored(lines, damaged), "0");
+            assert_eq!(stored(lines, sound), "1");
+        }
+    }
+
     /// Another process writes before the call or after it, never in between.
     #[test]
     fn nobody_writes_between_the_two_kinds_of_evidence() {
