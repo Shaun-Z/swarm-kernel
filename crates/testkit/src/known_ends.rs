@@ -1,6 +1,6 @@
 //! Every way in which a row that a start compares with the log ends, and the event that says so
-//! (SPEC §15.11). The harness holds each call of each test to these two lists, so a new way
-//! without an entry fails. `older_rows.rs` of the store goes each way, puts the older row back
+//! (SPEC §15.11). The harness holds each of its calls to these two lists, so a new way without
+//! an entry fails there. It does not see a call of the store or the command line beside it. `older_rows.rs` of the store goes each way, puts the older row back
 //! and starts.
 
 use std::fmt::Write as _;
@@ -37,7 +37,9 @@ pub const NAMED: &[(&str, &str)] = &[
     ("intents", "intent.superseded"),
     ("lineage", "member.terminated"),
     ("operator_passphrase", "operator.passphrase.changed"),
+    ("operator_passphrase", "operator.passphrase.recovered"),
     ("operator_passphrase", "operator.passphrase.set"),
+    ("operator_passphrase", "principal.revoked"),
     ("operator_passphrase", "principal.rotated"),
     ("paseo_handbacks", "swarm.handback.consumed"),
     ("paseo_swarm_transitions", "swarm.mode.abort"),
@@ -73,7 +75,8 @@ pub const QUIET: &[Quiet] = &[
         table: "intents",
         from: "",
         beside: "member.terminated",
-        why: "the member is over, so the start ends its open intents again",
+        why: "the member is over, so the start ends its open intents again; once retention removed \
+              the member, they have expired",
     },
     Quiet {
         table: "deliveries",

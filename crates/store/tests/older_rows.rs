@@ -1313,16 +1313,21 @@ mod tests {
     }
 
     fn change_passphrase(w: &mut World, _: &Value) {
+        replace_passphrase(w, "operator.passphrase.changed", None);
+    }
+
+    fn replace_passphrase(w: &mut World, kind: &'static str, code: Option<&str>) {
         let op = OP.parse().unwrap();
         let store = w.h.service.store_mut();
         let epoch = store.live_principal(&who(OP)).unwrap().unwrap().epoch;
         let by = harness::approval(store, &op);
         let audit = AuditEvent {
-            kind: "operator.passphrase.changed",
-            detail: format!("principal_id {OP} recovery_code_rotated false"),
+            kind,
+            detail: format!("principal_id {OP} recovery_code_rotated {}", code.is_some()),
         };
         let at = WallMs(NOW + 6);
-        (store.replace_passphrase("new".into(), None, epoch, by, audit, at)).unwrap();
+        (store.replace_passphrase("new".into(), code.map(Into::into), epoch, by, audit, at))
+            .unwrap();
     }
 
     fn hands_back(w: &mut World, _: &Value) {
@@ -1452,6 +1457,12 @@ mod tests {
             }).in_a(before_a_switch),
             of("operator_passphrase", "operator.passphrase.changed", passphrase,
                 change_passphrase),
+            of("operator_passphrase", "operator.passphrase.recovered", passphrase, |w, _| {
+                replace_passphrase(w, "operator.passphrase.recovered", Some("code"));
+            }),
+            of("operator_passphrase", "principal.revoked", passphrase, |w, _| {
+                w.h.service.revoke_principal(&who(OP)).unwrap();
+            }),
             of("operator_passphrase", "operator.passphrase.set", passphrase, |w, _| {
                 passphrase_at(w, NOW + 9);
             }),
