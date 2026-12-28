@@ -489,4 +489,24 @@ mod tests {
             assert_eq!(answers, BTreeSet::from(all), "together: {together}");
         }
     }
+
+    /// A read inside another one ends nothing, also when it panics, and neither leaves the
+    /// outer one open for good.
+    #[test]
+    fn a_nested_read_that_panics_puts_back_what_was_before() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let h = world();
+        let store = h.service.store();
+        let panics = || {
+            let read = || store.as_one_read(|| -> () { panic!("in a nested read") });
+            assert!(catch_unwind(AssertUnwindSafe(read)).is_err());
+        };
+        store.as_one_read(|| {
+            panics();
+            assert!(store.read_together(true), "the outer read has ended");
+        });
+        assert!(!store.read_together(false), "the outer read goes on");
+        panics();
+        assert!(!store.read_together(false), "a read that panicked goes on");
+    }
 }

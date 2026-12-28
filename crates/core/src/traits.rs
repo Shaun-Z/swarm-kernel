@@ -479,10 +479,15 @@ pub trait DamageStore {
     where
         Self: Sized,
     {
-        let before = self.read_together(true);
-        let out = read();
-        self.read_together(before);
-        out
+        /// Puts back what was there before, also when `read` unwinds.
+        struct Before<'a, S: DamageStore>(&'a S, bool);
+        impl<S: DamageStore> Drop for Before<'_, S> {
+            fn drop(&mut self) {
+                self.0.read_together(self.1);
+            }
+        }
+        let _before = Before(self, self.read_together(true));
+        read()
     }
 
     /// Records what an earlier [`Self::take_damage`] took.
