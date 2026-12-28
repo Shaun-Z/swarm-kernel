@@ -18214,9 +18214,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         ];
 
         /// Free text, a name or a number for which the written value is a sound one too.
-        const ANY_VALUE: [&str; 22] = [
+        const ANY_VALUE: [&str; 21] = [
             "deliveries.admission_order",
-            "grants.kinds",
             "intents.binding_kind",
             "intents.member_id",
             "intents.replay_key",
@@ -18302,6 +18301,8 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             (seen.raw == seen.sound && seen.notes.is_empty())
                 || is(&FOUND_BY)
                 || is(&HIDDEN) && seen.raw.contains("\"result\"")
+                // The one written value that is a kind; `''` and NULL are none.
+                || column == "grants.kinds" && words[5] == "'x'" && seen.raw.contains("\"result\"")
                 || is(&ANY_VALUE) && seen.raw.contains("\"result\"") && !null
         }
 

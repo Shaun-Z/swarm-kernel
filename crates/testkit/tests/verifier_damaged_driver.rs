@@ -322,7 +322,7 @@ mod tests {
                 assert_eq!(rows.is_none(), damaged == Some(json!(true)));
                 let method = "paseo.swarm.mode.begin";
                 w.h.approve("operator", method, &back).unwrap();
-                let codes: Vec<_> = [
+                let mut codes: Vec<_> = [
                     ("policy.get", &of),
                     ("message.list", &of),
                     ("paseo.swarm.mode.begin", &back),
@@ -330,6 +330,10 @@ mod tests {
                 ]
                 .map(|(m, p)| w.ask("operator", m, p).code().map(str::to_owned))
                 .into();
+                if driver_too {
+                    // Only this one asks for the rows: no driver could attach after it (#2773).
+                    assert_eq!(codes[2].take().as_deref(), Some("corrupt_store"));
+                }
                 said.push((r.clone(), codes));
             }
             assert_eq!(said[0], said[1], "{change}");
