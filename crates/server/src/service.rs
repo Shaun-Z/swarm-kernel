@@ -319,6 +319,24 @@ impl<S: Store> Service<S> {
 /// write runs under a stale fence (Lead #307).
 struct Fenced<'a, S: Store>(&'a mut Service<S>);
 
+/// A service whose reads see one commit up to a write, and one after it
+/// ([`DamageStore::read_together`](swarm_kernel_core::traits::DamageStore::read_together)): a
+/// request compares what several reads say, and `principal revoke` runs beside it.
+pub(crate) struct Together<'a, S: Store>(pub(crate) &'a mut Service<S>);
+
+impl<'a, S: Store> Together<'a, S> {
+    pub(crate) fn new(service: &'a mut Service<S>) -> Self {
+        service.store.read_together(true);
+        Self(service)
+    }
+}
+
+impl<S: Store> Drop for Together<'_, S> {
+    fn drop(&mut self) {
+        self.0.store.read_together(false);
+    }
+}
+
 /// How a request finds what it ends: an answer that a session, a credential, a member or a
 /// lease has ended must be true (SPEC §15.11).
 fn lookups(params: &Params) -> Lookups {
@@ -627,6 +645,17 @@ impl<S: Store> Service<S> {
         params: Params,
         request_digest: Option<[u8; 32]>,
     ) -> Reply {
+        let service = Together::new(self);
+        service.0.request(caller, method, params, request_digest)
+    }
+
+    fn request(
+        &mut self,
+        caller: &Caller,
+        method: Method,
+        params: Params,
+        request_digest: Option<[u8; 32]>,
+    ) -> Reply {
         if !method.allowed(caller.role()) || method.is_extension() && !caller.extension {
             return Reply::error(KernelError::Forbidden);
         }
@@ -846,7 +875,8 @@ impl<S: Store> Service<S> {
     /// Refuse when uncertain: one whose records cannot be read is not current, and its
     /// connection closes (SPEC §15.11). It works again after a repair.
     pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
-        match self.credential_reads_current(caller) {
+        let read = (self.store).as_one_read(|| self.credential_reads_current(caller));
+        match read {
             Err(KernelError::CorruptStore(_)) => Ok(false),
             other => other,
         }
@@ -1602,6 +1632,10 @@ impl<S: Store> Service<S> {
     /// events. Call it periodically; it never sleeps. Errors leave the affected delivery for
     /// the next tick.
     pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
+        Together::new(self).0.pass()
+    }
+
+    fn pass(&mut self) -> Result<Vec<Event>, KernelError> {
         let now = self.now();
         let mono = self.mono();
         // Timers stay registered until their change commits, so a failed read or

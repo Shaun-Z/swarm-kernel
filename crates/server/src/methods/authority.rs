@@ -34,7 +34,7 @@ use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
 use crate::event::Event;
 use crate::ext_paseo;
-use crate::service::{Service, Store, audit, extension_data, holder_traits, to_object};
+use crate::service::{Service, Store, Together, audit, extension_data, holder_traits, to_object};
 use swarm_kernel_proto::ext_paseo::visible::carries_extension;
 
 /// Where the damaged Swarms stand in `swarm.list`: after every registration time (at most
@@ -597,6 +597,10 @@ impl<S: Store> Service<S> {
     /// once (SPEC §14.2); other drivers' attachments stay (§15.4). Failed lapses are
     /// retried by [`Service::tick`].
     pub fn connection_closed(&mut self, connection: ConnectionId) -> Vec<Event> {
+        Together::new(self).0.closed(connection)
+    }
+
+    fn closed(&mut self, connection: ConnectionId) -> Vec<Event> {
         let mut swarms = Vec::new();
         for (swarm, by_driver) in &mut self.attachments.by_swarm {
             let before = by_driver.len();

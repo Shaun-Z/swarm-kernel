@@ -25,7 +25,7 @@ use swarm_kernel_proto::envelope::Params;
 
 use crate::caller::Caller;
 use crate::event::Event;
-use crate::service::{Service, Store, not_found};
+use crate::service::{Service, Store, Together, not_found};
 
 /// The damage this process has met.
 #[derive(Clone, Debug, Default)]
@@ -236,6 +236,10 @@ impl<S: Store> Service<S> {
     /// than the token's own row, and what it meets damaged marks no Swarm, because the
     /// caller is not authenticated yet.
     pub fn login_current(&mut self, caller: &Caller) -> bool {
+        Together::new(self).0.login_reads_current(caller)
+    }
+
+    fn login_reads_current(&mut self, caller: &Caller) -> bool {
         let earlier = (
             self.store.take_damage(),
             std::mem::take(&mut *self.damaged.met.borrow_mut()),

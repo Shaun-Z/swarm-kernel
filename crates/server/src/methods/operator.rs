@@ -12,7 +12,7 @@ use swarm_kernel_proto::envelope::{Method, Named, Params};
 use swarm_kernel_proto::wire::ResolveAction;
 
 use crate::Caller;
-use crate::service::{Service, Store, audit};
+use crate::service::{Service, Store, Together, audit};
 
 fn approval_required() -> KernelError {
     KernelError::Refused(Reason::ApprovalRequired)
@@ -100,10 +100,11 @@ impl<S: Store> Service<S> {
     /// refuses the request, so it is not approved either (SPEC §12.4). It reads all that
     /// a starting kernel reads, because each of these reads can mark a Swarm.
     pub fn damaged_swarm_named(&mut self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
-        self.mark_damaged()?;
-        let named = self.swarm_named(None, params);
-        self.contain_damage();
-        Ok(named?.filter(|s| self.is_damaged(s)))
+        let service = Together::new(self);
+        service.0.marked()?;
+        let named = service.0.swarm_named(None, params);
+        service.0.contain_damage();
+        Ok(named?.filter(|s| service.0.is_damaged(s)))
     }
 
     /// Marks every Swarm that a kernel would not serve, for a command that asks beside it.
@@ -111,6 +112,10 @@ impl<S: Store> Service<S> {
     /// # Errors
     /// The ledger cannot be read.
     pub fn mark_damaged(&mut self) -> Result<(), KernelError> {
+        Together::new(self).0.marked()
+    }
+
+    fn marked(&mut self) -> Result<(), KernelError> {
         self.leased_at_start()?;
         self.check_ledger()?;
         self.store.waiting(None)?;

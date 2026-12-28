@@ -28,7 +28,7 @@ use swarm_kernel_proto::text::{Str, Uint53};
 use super::Outcome;
 use crate::caller::Caller;
 use crate::rate::CheckRate;
-use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+use crate::service::{Service, Store, Together, audit, invalid, not_found, to_object};
 
 fn result(state: AvailabilityState, duplicate: bool) -> Outcome {
     let result = to_object(&DriverAvailabilityResult {
@@ -529,6 +529,10 @@ impl<S: Store> Service<S> {
     /// A comparison that nothing repeats later could not run. The kernel must not serve:
     /// it would hand out what nobody compared (SPEC §15.11).
     pub fn start(&mut self) -> Result<(), KernelError> {
+        Together::new(self).0.start_once()
+    }
+
+    fn start_once(&mut self) -> Result<(), KernelError> {
         if self.started {
             return Ok(());
         }

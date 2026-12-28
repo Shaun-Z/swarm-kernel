@@ -204,6 +204,42 @@ pub(crate) fn of(
     one(c, &sql, params![swarm.to_string(), member.as_str()])
 }
 
+/// The current session of each of `members`, in their order, with one pass over `sessions`. Each
+/// has the answer that [`of`] would give for it. A row of anybody else is not read.
+pub(crate) fn of_members(
+    c: &Connection,
+    to: To,
+    swarm: &SwarmId,
+    members: &[&MemberId],
+) -> Result<Vec<Result<Option<SessionRecord>, StoreError>>, StoreError> {
+    // An ID has nothing in it that needs escaping.
+    let names: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
+    let names = format!("[{}]", names.join(","));
+    let sql = format!(
+        "SELECT {}, s.member FROM sessions AS s NOT INDEXED
+         WHERE s.swarm_id = ?1 AND s.member IN (SELECT value FROM json_each(?2))
+         ORDER BY s.rowid",
+        to.columns_of_many()
+    );
+    let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(params![swarm.to_string(), names], |r| {
+            Ok((r.get::<_, String>(WIDTH)?, record(r)))
+        })
+        .map_err(|e| sql_err(&e))?;
+    let mut found = std::collections::BTreeMap::new();
+    for row in rows {
+        let (member, row) = row.map_err(|e| sql_err(&e))?;
+        // Two rows of one member are damage in either of them.
+        found
+            .entry(member)
+            .or_insert_with(|| row.map_err(|e| sql_err(&e)).flatten());
+    }
+    Ok((members.iter())
+        .map(|m| found.get(m.as_str()).cloned().transpose())
+        .collect())
+}
+
 /// The session `id`, if it is current.
 pub(crate) fn with_id(
     c: &Connection,

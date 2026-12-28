@@ -25,6 +25,7 @@ mod tests {
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
     const ALICE: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
     /// What a ledger has besides the two members that work.
@@ -34,35 +35,49 @@ mod tests {
         gone: u32,
         /// Earlier sessions of `lead`.
         earlier: u32,
-        /// Current sessions of members of another Swarm of the same driver.
+        /// Current sessions of the Swarm of members that its policy does not have.
         open: u32,
+        /// Further members of the policy, each with a current session.
+        members: u32,
+        /// Current sessions of another Swarm of the same driver.
+        elsewhere: u32,
     }
 
     const EMPTY: Size = Size {
         gone: 0,
         earlier: 0,
         open: 0,
+        members: 0,
+        elsewhere: 0,
     };
 
     fn world(size: Size) -> H {
         let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
         let session = |id: &str, member: &str| json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1});
         let member = |id: &str| json!({"member_id": id, "role_id": "boss", "pool": "p"});
+        let mut members = vec![member("lead"), member("alice")];
+        let mut sessions = vec![session(LEAD, "lead"), session(ALICE, "alice")];
+        for i in 0..size.members {
+            let name = format!("more-{i}");
+            members.push(member(&name));
+            sessions.push(session(&format!("sess_7{i:025}"), &name));
+        }
+        let scopes = [SWARM, OTHER];
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
             "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
-                "members": [member("lead"), member("alice")],
+                "members": members,
                 "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
                     "max_depth": 2, "allowed_pools": ["p"]}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                "operator": {"kind": "operator", "id": OP, "scopes": scopes},
+                "driver": {"kind": "driver", "id": DRV, "scopes": scopes, "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
-            "authority": {SWARM: kernel},
-            "sessions": [session(LEAD, "lead"), session(ALICE, "alice")]
+            "authority": {SWARM: kernel, OTHER: kernel},
+            "sessions": sessions
         }))
         .unwrap();
         let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
@@ -94,6 +109,14 @@ mod tests {
                  {TO}{open}) INSERT INTO sessions
                      SELECT printf('sess_5%025d', i), swarm_id, 'open-' || i, 1, {of} {from};",
                 open = size.open
+            ));
+        }
+        if size.elsewhere > 0 {
+            sql.push_str(&format!(
+                "{TO}{elsewhere}) INSERT INTO used_members SELECT '{OTHER}', 'other-' || i, '[]', NULL, 1 FROM n;
+                 {TO}{elsewhere}) INSERT INTO sessions
+                     SELECT printf('sess_8%025d', i), '{OTHER}', 'other-' || i, 1, {of} {from};",
+                elsewhere = size.elsewhere
             ));
         }
         if size.earlier > 0 {
@@ -257,6 +280,35 @@ mod tests {
         println!("{some:?}\n{twice:?}");
         for ((what, some), (_, twice)) in some.iter().zip(&twice) {
             assert!(*twice <= some * 5 / 2, "{what}: {some} to {twice}");
+        }
+    }
+
+    /// Each request reads the current sessions a fixed number of times, however many members the
+    /// Swarm has: the sessions of other Swarms cost it the same with 2 members as with 250. And
+    /// each further member costs a fixed number of steps.
+    #[test]
+    fn members_and_current_sessions_do_not_multiply() {
+        const ELSEWHERE: u32 = 500;
+        let [few, few_beside, many, many_beside] =
+            [(0, 0), (0, ELSEWHERE), (248, 0), (248, ELSEWHERE)].map(|(members, elsewhere)| {
+                steps(Size {
+                    members,
+                    elsewhere,
+                    ..EMPTY
+                })
+            });
+        for (i, (what, few)) in few.iter().enumerate() {
+            let [few_beside, many, many_beside] =
+                [&few_beside, &many, &many_beside].map(|all| all[i].1);
+            println!("{what}: {few} {few_beside} {many} {many_beside}");
+            let [each_few, each_many] = [(*few, few_beside), (many, many_beside)]
+                .map(|(alone, beside)| beside.saturating_sub(alone) / u64::from(ELSEWHERE));
+            assert!(
+                each_many <= each_few + 2,
+                "{what}: {each_few} to {each_many}"
+            );
+            let each = many.saturating_sub(*few) / 248;
+            assert!(each <= 1000, "{what}: {each} steps for each member");
         }
     }
 

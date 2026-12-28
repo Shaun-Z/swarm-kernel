@@ -1031,14 +1031,14 @@ impl LifecycleStore for SqliteStore {
         swarm: &SwarmId,
         members: &[&MemberId],
     ) -> Result<Vec<swarm_kernel_core::traits::UsedId>, StoreError> {
-        crate::used::among(&self.conn, swarm, members)
+        self.at_one_commit(|| crate::used::among(&self.conn, swarm, members))?
     }
 
     fn open_rows(
         &self,
         swarm: &SwarmId,
     ) -> Result<swarm_kernel_core::traits::OpenRows, StoreError> {
-        self.open_rows_of(swarm)
+        self.at_one_commit(|| self.open_rows_of(swarm))?
     }
 
     fn latest_lineage(

@@ -22,6 +22,7 @@ mod ext_paseo;
 mod leaked;
 mod lifecycle;
 mod live;
+mod one_commit;
 mod open;
 mod opening;
 mod operator;
@@ -369,6 +370,7 @@ pub struct SqliteStore {
     conn: Connection,
     faults: Arc<dyn FaultInjector>,
     path: PathBuf,
+    reads: one_commit::Reads,
     /// Lifecycle rows (lineage, proposals, intents) returned by reads since open,
     /// so tests can show that reads stay bounded (P3-10b3).
     rows_counter: std::sync::atomic::AtomicU64,
@@ -584,10 +586,13 @@ impl SqliteStore {
     /// As [`Self::open`], for a kernel that will serve: a broken value stops only what
     /// rests on it (SPEC §15.11). See `start.rs`.
     pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
-        let mut store = Self::unchecked(dir, faults, true)?;
+        Self::serving(Self::unchecked(dir, faults, true)?)
+    }
+
+    fn serving(mut store: Self) -> Result<Self, OpenError> {
         store.actor = Actor::Kernel;
-        store.check_to_serve()?;
-        Ok(store)
+        // An offline command may run beside the start.
+        store.checked(Self::check_to_serve)
     }
 
     /// For an operator's command that a broken value elsewhere must not stop: it takes
@@ -639,15 +644,6 @@ impl SqliteStore {
         Ok(self)
     }
 
-    /// Everything that `read` reads comes from one commit, also while a kernel writes.
-    pub fn at_one_commit<T>(&self, read: impl FnOnce() -> T) -> Result<T, StoreError> {
-        let run = |sql| self.conn.execute_batch(sql).map_err(|e| sql_err(&e));
-        run("BEGIN")?;
-        let done = read();
-        run("COMMIT")?;
-        Ok(done)
-    }
-
     /// Opens the ledger, or makes a new one, without a look at its rows. Nothing is written
     /// before the file is known to be one that this kernel goes on with (SPEC §15.13).
     fn unchecked(
@@ -690,6 +686,7 @@ impl SqliteStore {
             conn,
             faults,
             path,
+            reads: one_commit::Reads::default(),
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
             fence: None,
@@ -905,7 +902,8 @@ impl SqliteStore {
         corrupt()
     }
 
-    /// Every read of the store. `of` says whose the damage is that `f` may meet.
+    /// Every read of the store, from one commit (`one_commit.rs`). `of` says whose the damage is
+    /// that `f` may meet.
     fn read<T: Default>(
         &self,
         of: Of<'_>,
@@ -913,7 +911,7 @@ impl SqliteStore {
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
         self.faults.check(points::READ)?;
-        self.recorded(of, f(&self.conn))
+        self.at_one_commit(|| self.recorded(of, f(&self.conn)))?
     }
 
     /// The principal that `find` finds; an unreadable grant of it is noted as damage
@@ -1038,6 +1036,7 @@ impl SqliteStore {
             sp.commit().map_err(|e| sql_err(&e))?;
             return Ok(out);
         }
+        self.end_reads()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2435,8 +2434,9 @@ impl ControlStore for SqliteStore {
         members: &[&MemberId],
     ) -> Result<Vec<Option<SessionRecord>>, StoreError> {
         let rows: Vec<Option<SessionRecord>> = self.read_for(swarm, "session", |c| {
-            (members.iter())
-                .map(|m| self.current_in(c, swarm, m))
+            // A damaged row fails the read only when it is of a member that is asked for.
+            (live::of_members(c, self.to(), swarm, members)?.into_iter())
+                .map(|s| s?.map(|s| self.met_past_too(c, s)).transpose())
                 .collect()
         })?;
         self.count_rows(rows.iter().flatten().count());
@@ -3179,6 +3179,7 @@ impl PrincipalStore for SqliteStore {
             return Err(StoreError::Conflict);
         }
         self.check_integrity_point()?;
+        self.end_reads()?;
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| sql_err(&e))?;
@@ -3614,6 +3615,7 @@ impl SqliteStore {
             conn: _,
             faults: _,
             path: _,
+            reads,
             // It counts since the store was opened, and a copy is opened anew.
             rows_counter: _,
             held,
@@ -3630,7 +3632,7 @@ impl SqliteStore {
             start_notes,
             seeded,
         } = self;
-        debug_assert!(!held && fence.is_none() && !kernel_acts && reader.is_none());
+        debug_assert!(reads.idle() && !held && fence.is_none() && !kernel_acts && reader.is_none());
         StoreMemory {
             actor,
             relied,
@@ -3729,6 +3731,26 @@ impl SqliteStore {
         };
         (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))?;
         Ok(count)
+    }
+
+    /// Calls `handler` before each step of the virtual machine of SQLite. `true` stops the
+    /// statement that it is in. The handler may use another connection, but not this one.
+    pub fn at_each_step(
+        &mut self,
+        handler: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), StoreError> {
+        (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))
+    }
+
+    /// [`Self::open_to_serve`] with [`Self::at_each_step`] for the checks of the start.
+    pub fn open_to_serve_with(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        handler: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<Self, OpenError> {
+        let mut store = Self::unchecked(dir, faults, true)?;
+        store.at_each_step(handler)?;
+        Self::serving(store)
     }
 
     /// Stops the virtual machine of SQLite once, when it has done as many more steps as the

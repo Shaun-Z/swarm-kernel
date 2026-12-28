@@ -37,6 +37,10 @@ impl DamageStore for SqliteStore {
         self.damage.take()
     }
 
+    fn read_together(&self, together: bool) -> bool {
+        self.together(together)
+    }
+
     fn take_details(&self) -> BTreeSet<String> {
         self.details.take()
     }

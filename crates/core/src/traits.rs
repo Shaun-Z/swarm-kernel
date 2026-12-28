@@ -467,6 +467,24 @@ pub trait DamageStore {
         BTreeSet::new()
     }
 
+    /// With `true`, all reads from now on see the same commit, until a write, and the reads after
+    /// it see the next one. So what another process changes between two reads is no contradiction.
+    /// `false` ends that. Returns what it was before.
+    fn read_together(&self, _together: bool) -> bool {
+        false
+    }
+
+    /// Runs `read`, whose reads all see the same commit ([`Self::read_together`]).
+    fn as_one_read<T>(&self, read: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        let before = self.read_together(true);
+        let out = read();
+        self.read_together(before);
+        out
+    }
+
     /// Records what an earlier [`Self::take_damage`] took.
     fn put_damage(&self, damage: BTreeSet<Damage>);
 
@@ -478,7 +496,7 @@ pub trait DamageStore {
         Self: Sized,
     {
         let mut all = self.take_damage();
-        let out = login();
+        let out = self.as_one_read(login);
         all.extend(self.take_damage().into_iter().map(|d| match d.whose {
             Whose::Nobody if out.is_some() => d,
             _ => Damage {
