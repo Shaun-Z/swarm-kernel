@@ -1130,9 +1130,14 @@ impl<S: Store> Service<S> {
             let done = self.reconcile_once(caller, &p)?;
             return self.reconciled(done);
         }
+        let told = self.stranded.len();
         self.store.hold_writes()?;
         let done = self.reconcile_once(caller, &p);
         let kept = self.store.release_writes(done.is_ok());
+        if done.is_err() || kept.is_err() {
+            // What these deliveries became is not stored.
+            self.stranded.truncate(told);
+        }
         let done = done?;
         kept?;
         self.reconciled(done)

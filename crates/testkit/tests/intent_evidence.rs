@@ -303,6 +303,73 @@ mod tests {
         body::<SqliteStore>();
     }
 
+    /// What a driver says of its sessions counts with the rest of its call, or not at all.
+    #[test]
+    fn a_failed_call_says_nothing_of_a_session() {
+        fn body<S: FixtureStore>() {
+            let (mut h, driver, mut p) = message_and_archive::<S>();
+            let operator = h.caller("operator").unwrap();
+            let bob = |h: &mut Harness<S>| {
+                let r = h.call(&operator, "swarm.status", &json!({"swarm_id": SWARM}));
+                let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+                let members = r["members"].as_array().unwrap();
+                let bob = members.iter().find(|m| m["member_id"] == "bob");
+                bob.unwrap()["occupancy"].clone()
+            };
+            let report =
+                |state: &str| json!([{"session": {"session_id": BOB, "epoch": 1}, "state": state}]);
+            let unknown = bob(&mut h);
+            p["sessions"] = report("running");
+            for fault in [points::LIFECYCLE, points::HELD_COMMIT] {
+                h.faults.arm(fault, 1);
+                let r = h.call(&driver, "driver.reconcile", &p);
+                assert_eq!(r.code(), Some("internal"));
+                assert_eq!(bob(&mut h), unknown);
+            }
+            is_answered(&mut h, &driver, &p);
+            assert_eq!(bob(&mut h), "running");
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
+    /// A stranded delivery past its deadline expires first (SPEC §15.9), inside the call. When the
+    /// commit fails, this end is not stored either, and no `message.state` goes out for it.
+    #[test]
+    fn a_deadline_met_in_a_failed_call_is_not_told() {
+        fn body<S: FixtureStore>() {
+            let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
+            let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
+            f["messages"] = json!([{"message_id": id, "from_member_id": "lead",
+                "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "admitted_at_utc_ms": NOW}]);
+            f["deliveries"] = json!([{"delivery_id": D1, "message_id": id, "state": "uncertain",
+                "outcome_unknown": true, "stranded": true, "lease_epoch": 1, "lease_open": true,
+                "lease_holder": "driver_a", "expires_at_utc_ms": NOW + 5}]);
+            let mut h = authority_harness::<S>(&f).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+                "operation_id": "attach"});
+            assert!(h.call(&driver, "driver.attach", &p).ok().is_some());
+            h.clock.advance(10);
+            let p = json!({"sessions": [],
+                "deliveries": [{"delivery_id": D1, "lease_epoch": 1, "evidence": "handed_off"}],
+                "intents": [{"intent_id": I1, "lease_epoch": 1, "evidence": "done"}]});
+            let before = h.service.store().snapshot_text();
+            h.faults.arm(points::HELD_COMMIT, 1);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert_eq!(r.code(), Some("internal"));
+            assert_eq!(h.service.store().snapshot_text(), before);
+            let told = |e: &&Event| matches!(e, Event::MessageState { .. });
+            assert_eq!(r.events.iter().filter(told).count(), 0, "{:?}", r.events);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert!(r.ok().is_some(), "{r:?}");
+            assert_eq!(r.events.iter().filter(told).count(), 1, "{:?}", r.events);
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
     /// How long the largest call holds the write lock, which is about as long as it takes:
     /// 1,024 deliveries and 1,024 intents. The intents are of one Swarm, or the 256 members of
     /// one lose their session, or they are spread over many Swarms.
