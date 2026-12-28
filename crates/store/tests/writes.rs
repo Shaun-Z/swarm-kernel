@@ -70,10 +70,19 @@ mod tests {
         // Members, intents and sessions.
         (
             "commit_lifecycle",
-            "the revisions of lineage, policy and placement; the state and lease epoch of each \
-             intent; that the session is current which a new `reset` or `rebind` replaces \
-             (`IntentUpsert::needs_session`), which ends, or which a bind follows; that the \
-             owner of a new session lives; the deliveries as `apply`",
+            "members: the lineage revision, which every command that ends one raises; \
+             policy and placement: their revisions; \
+             intents: the state and lease epoch of each, and that the session is current which \
+             a new `reset` or `rebind` replaces (`IntentUpsert::needs_session`); a new one \
+             waits only for others of the same write; \
+             proposals: that each one which it writes is still pending, also when only who \
+             asked is added; \
+             who asked: the list of the parent is read here, and only the kernel changes a list; \
+             sessions: that the one which ends or is followed is current, that the owner of a \
+             new one lives, and whether its agent is suspended is read here; \
+             credentials: as `issue_credential`; \
+             deliveries and availability: as `apply`; \
+             spawn history: only the kernel writes it",
             Compared,
         ),
         ("prune_lifecycle", "the age and state of the rows", Inside),

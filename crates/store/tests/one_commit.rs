@@ -1051,5 +1051,7 @@ mod tests {
         });
         println!("{answers:?}");
         assert!(answers.contains("ok"));
+        // Nobody else wrote, so nobody is asked to try again.
+        assert!(!answers.contains("busy"), "{answers:?}");
     }
 }

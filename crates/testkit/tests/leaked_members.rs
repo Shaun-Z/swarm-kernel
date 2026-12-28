@@ -9,10 +9,12 @@ mod tests {
     use swarm_kernel_core::credential::{Leaked, SpawnedMember};
     use swarm_kernel_core::ids::{MemberId, SwarmId};
     use swarm_kernel_core::lineage::LifecycleStore as _;
-    use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
+    use swarm_kernel_core::lineage::{
+        IntentKind, IntentState, LifecycleWrite, LineageState, ProposalState,
+    };
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{
-        DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
+        DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _, StoreError, WallMs,
     };
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
@@ -73,6 +75,7 @@ mod tests {
         a_parent_that_the_host_names_late_counts => late_parent;
         a_member_that_the_host_moves_keeps_its_drivers_and_gets_more => moved;
         what_a_revoked_driver_set_in_motion_ends_too => after_a_revocation;
+        a_rejected_proposal_stays_rejected => rejected;
         only_a_revoked_principal_is_cleaned_up_without_a_token => only_revoked;
         whoever_was_revoked_with_an_operator_is_named => under_an_operator;
         an_acceptance_that_a_second_leak_overtakes_changes_nothing => overtaken;
@@ -719,6 +722,36 @@ mod tests {
             let store = w.h.service.store();
             let p = store.proposal(&id.parse().expect("id")).expect("read");
             assert_eq!(p.expect("row").state.as_str(), want);
+        }
+    }
+
+    /// The command rejects a proposal while a request decides about it, or while another driver
+    /// asks for the same. What they write then changes only a proposal that is still pending.
+    fn rejected<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let asked = w.spawn("a", LEAD, "asked", "other");
+        let id = id(&asked["proposal"]["proposal_id"]).parse().expect("id");
+        let revision = |w: &World<S>| {
+            let row = w.h.service.store().authority(&swarm()).expect("read");
+            row.expect("row").lineage_revision
+        };
+        let read = |w: &World<S>| {
+            let row = w.h.service.store().proposal(&id).expect("read");
+            row.expect("row")
+        };
+        let (before, mut p) = (revision(&w), read(&w));
+        assert_eq!(p.state, ProposalState::Pending);
+        let done = w.rotate();
+        assert_eq!(done.total.proposals_rejected, 1);
+        assert_eq!(done.total.members_terminated, 0);
+        assert_eq!(revision(&w), before);
+        for state in [ProposalState::Approved, ProposalState::Pending] {
+            p.state = state;
+            let mut late = LifecycleWrite::new(swarm(), WallMs(NOW + 2), revision(&w));
+            late.proposals.push(p.clone());
+            let store = w.h.service.store_mut();
+            assert_eq!(store.commit_lifecycle(late), Err(StoreError::Conflict));
+            assert_eq!(read(&w).state, ProposalState::Rejected);
         }
     }
 

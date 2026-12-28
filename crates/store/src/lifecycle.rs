@@ -351,44 +351,51 @@ pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, St
     })())
 }
 
+/// Only a stored proposal that is still pending changes: a `--leaked` command can have rejected
+/// it since it was read.
 fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
-    tx.execute(
-        &format!(
-            "INSERT INTO proposals ({PROPOSAL_COLUMNS})
+    let written = tx
+        .execute(
+            &format!(
+                "INSERT INTO proposals ({PROPOSAL_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                      ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT (proposal_id) DO UPDATE SET state = excluded.state,
                decided_at = excluded.decided_at, decided_by = excluded.decided_by,
                decision_auth = excluded.decision_auth, decision_grant = excluded.decision_grant,
-               asked_by = excluded.asked_by"
-        ),
-        params![
-            p.proposal_id.to_string(),
-            p.swarm.to_string(),
-            p.parent.as_str(),
-            p.member_id.as_str(),
-            pool_text(p.pool.as_ref()),
-            p.binding_kind.as_str(),
-            p.grants_json,
-            i64::from(p.depth),
-            p.request_digest.to_vec(),
-            p.launch.launch.to_vec(),
-            p.launch.prompt.to_vec(),
-            p.replay_key.as_str(),
-            join(&p.reasons),
-            p.proposal_digest.to_vec(),
-            p.state.as_str(),
-            int(p.created_at.0)?,
-            int(p.expires_at.0)?,
-            opt_int(p.decided_at.map(|t| t.0))?,
-            p.decided_by.map(|o| o.to_string()),
-            p.decision_auth.map(AuthMethod::as_str),
-            p.decision_grant.map(|g| g.to_string()),
-            crate::used::to_store(&p.asked_by)?,
-        ],
-    )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
+               asked_by = excluded.asked_by
+             WHERE proposals.state = 'pending'"
+            ),
+            params![
+                p.proposal_id.to_string(),
+                p.swarm.to_string(),
+                p.parent.as_str(),
+                p.member_id.as_str(),
+                pool_text(p.pool.as_ref()),
+                p.binding_kind.as_str(),
+                p.grants_json,
+                i64::from(p.depth),
+                p.request_digest.to_vec(),
+                p.launch.launch.to_vec(),
+                p.launch.prompt.to_vec(),
+                p.replay_key.as_str(),
+                join(&p.reasons),
+                p.proposal_digest.to_vec(),
+                p.state.as_str(),
+                int(p.created_at.0)?,
+                int(p.expires_at.0)?,
+                opt_int(p.decided_at.map(|t| t.0))?,
+                p.decided_by.map(|o| o.to_string()),
+                p.decision_auth.map(AuthMethod::as_str),
+                p.decision_grant.map(|g| g.to_string()),
+                crate::used::to_store(&p.asked_by)?,
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    match written {
+        0 => Err(StoreError::Conflict),
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------- intents

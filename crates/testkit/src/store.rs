@@ -3370,6 +3370,10 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
                 return Err(StoreError::corrupt());
             }
         }
+        let stored = t.proposals.get(&p.proposal_id);
+        if stored.is_some_and(|s| s.state != ProposalState::Pending) {
+            return Err(StoreError::Conflict);
+        }
         t.proposals.insert(p.proposal_id, p);
     }
     t.spawn_history.extend(w.spawn_history.iter().cloned());
