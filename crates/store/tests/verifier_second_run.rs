@@ -46,6 +46,11 @@ mod tests {
 
     /// `lead` and the generated member `gen` have a session each, with a message under way.
     fn world() -> H {
+        world_to_depth(2)
+    }
+
+    /// Below `max_depth` a spawn needs an approval.
+    fn world_to_depth(max_depth: u64) -> H {
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         let mut h = authority_harness::<SqliteStore>(&json!({
             "clock": {"now_utc_ms": NOW},
@@ -55,7 +60,8 @@ mod tests {
                 "members": [{"member_id": "lead", "role_id": "boss", "pool": "p"}],
                 "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_pools": ["p"]}},
+                    "max_depth": max_depth, "allowed_pools": ["p"],
+                    "out_of_policy": "propose"}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
                     "capabilities": ["ext.paseo"]},
@@ -75,7 +81,8 @@ mod tests {
             (
                 "member.spawn",
                 json!({"swarm_id": SWARM, "parent": lead, "member_id": "gen",
-                    "binding_kind": "paseo", "pool": "p", "grants": [], "replay_key": "gen",
+                    "binding_kind": "paseo", "pool": "p",
+                    "grants": [{"capability": "swarm.spawn"}], "replay_key": "gen",
                     "request_digest": digest("a"), "launch_digest": digest("b"),
                     "prompt_digest": digest("c"), "operation_id": "spawn"}),
             ),
@@ -253,5 +260,113 @@ mod tests {
         let p = json!({"swarm_id": SWARM, "delivery_id": waiting, "action": "cancel",
             "operation_id": "cancel"});
         call(&mut h, "operator", "delivery.resolve", &p).unwrap();
+    }
+
+    /// The same two changes beside a decision about a member. `gen` has asked for `kid`, or asks
+    /// now, and `rotate --leaked` suspends `gen`, ends `kid` and rejects its proposal. Whatever
+    /// the operator or the driver hears, a decision is stored once or not at all, and `kid` never
+    /// stays below somebody whose session is over.
+    #[test]
+    fn the_second_run_of_a_decision_stores_it_once_or_not_at_all() {
+        std::thread::scope(|s| {
+            for method in ["member.approve", "member.reject", "member.spawn"] {
+                s.spawn(move || decision(method));
+            }
+        });
+    }
+
+    fn decision(method: &'static str) {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let direct = method == "member.spawn";
+        let mut h = world_to_depth(if direct { 2 } else { 1 });
+        let session = one(&h, "SELECT session_id FROM sessions WHERE member = 'gen'");
+        let spawn = json!({"swarm_id": SWARM, "parent": {"session_id": session, "epoch": 1},
+            "member_id": "kid", "binding_kind": "paseo", "pool": "p", "grants": [],
+            "replay_key": "kid", "request_digest": digest("a"), "launch_digest": digest("b"),
+            "prompt_digest": digest("c"), "operation_id": "kid"});
+        let (who, p) = if direct {
+            ("driver", spawn)
+        } else {
+            let asked = call(&mut h, "driver", "member.spawn", &spawn).unwrap();
+            let mut p = json!({"swarm_id": SWARM, "operation_id": "decide",
+                "proposal_id": asked["proposal"]["proposal_id"]});
+            if method == "member.approve" {
+                p["proposal_digest"] = asked["proposal"]["proposal_digest"].clone();
+                h.approve("operator", method, &p).unwrap();
+            }
+            ("operator", p)
+        };
+        let ready = h.prepared().unwrap();
+        let (stored, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+        let stride = std::env::var("STRIDE").map_or(13, |s| s.parse().unwrap());
+        let answers = at_steps(&ready, stride, |mut h, at| {
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let left = Arc::new(AtomicU64::new(0));
+            let (start, other) = (Arc::clone(&left), dir.clone());
+            h.faults.hook(points::LIFECYCLE, move || {
+                let db = Connection::open(other.join("ledger.sqlite3")).unwrap();
+                let sql = "UPDATE swarm_authority SET lineage_revision = lineage_revision + 1";
+                assert_eq!(db.execute(sql, []).unwrap(), 1);
+                start.store(at, Ordering::Relaxed);
+            });
+            let counter = Arc::clone(&left);
+            let command = move || {
+                let db = Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                db.busy_timeout(std::time::Duration::ZERO).unwrap();
+                if db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() {
+                    return false;
+                }
+                let faults = Arc::new(NoFaults);
+                let mut store = SqliteStore::open_beside_damage(&dir, faults, false).unwrap();
+                let who = PrincipalRef::Driver(DRV.parse().unwrap());
+                let done = store.rotate_leaked(&who, [9; 32], WallMs(NOW + 1), &forms());
+                assert!(done.unwrap().unwrap().total.sessions_suspended >= 1);
+                true
+            };
+            let handler = move || {
+                match counter.load(Ordering::Relaxed) {
+                    0 => {}
+                    1 => counter.store(u64::from(!command()), Ordering::Relaxed),
+                    n => counter.store(n.wrapping_sub(1), Ordering::Relaxed),
+                }
+                false
+            };
+            h.service.store_mut().at_each_step(handler).unwrap();
+            let answer = call(&mut h, who, method, &p);
+            assert!(!h.faults.hooked(), "{method} step {at}: {answer:?}");
+            let reached = left.swap(0, Ordering::Relaxed) == 0;
+            let count = |sql: &str| one(&h, sql).parse::<u64>().unwrap();
+            // One line and one answer to repeat for a decision that was stored, else none.
+            let lines = count(&format!(
+                "SELECT CAST(count(*) AS TEXT) FROM audit
+                 WHERE kind = '{method}' AND detail LIKE '%member kid%'
+                    AND actor != 'local:cli'
+                    AND (kind != 'member.spawn' OR detail LIKE '%admitted%')"
+            ));
+            let kept = count(&format!(
+                "SELECT CAST(count(*) AS TEXT) FROM operations
+                 WHERE method = '{method}' AND operation_id = '{}'",
+                p["operation_id"].as_str().unwrap()
+            ));
+            let ok = u64::from(answer.is_ok());
+            assert_eq!((lines, kept), (ok, ok), "{method} step {at}: {answer:?}");
+            stored.fetch_add(ok, Ordering::Relaxed);
+            refused.fetch_add(u64::from(answer.is_err()), Ordering::Relaxed);
+            let answer = answer.map_or_else(|e| e, |_| "ok".to_owned());
+            h.tick().unwrap();
+            if reached {
+                let sql = "SELECT CAST(count(*) AS TEXT) FROM lineage
+                    WHERE member_id = 'kid' AND state != 'terminated'";
+                assert_eq!(one(&h, sql), "0", "{method} step {at}: {answer}");
+                let sql = "SELECT CAST(count(*) AS TEXT) FROM proposals WHERE state = 'pending'";
+                assert_eq!(one(&h, sql), "0", "{method} step {at}: {answer}");
+            }
+            (reached, answer)
+        });
+        println!("{method}: {answers:?}, {stored:?} stored, {refused:?} refused");
+        assert!(!answers.contains("internal"), "{method}: {answers:?}");
+        for n in [&stored, &refused] {
+            assert!(n.load(Ordering::Relaxed) > 5, "{method}: {answers:?}");
+        }
     }
 }
