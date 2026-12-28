@@ -289,10 +289,10 @@ impl<S: Store> Service<S> {
         Ok(())
     }
 
-    /// Settles the open deliveries to and from whoever is no member any more (SPEC §14.6), and
-    /// strands each bound one whose recipient has had no session since the one that it was
-    /// handed to, or a later one, ended (SPEC §15.9). Which session ended and why does not
-    /// matter.
+    /// Settles the open deliveries to and from whoever is no member any more (SPEC §14.6).
+    /// Strands each `uncertain` one that somebody sent who is no member any more, and each
+    /// bound one whose recipient has had no session since the one that it was handed to, or a
+    /// later one, ended (SPEC §15.9). Which session ended and why does not matter.
     fn settle_open_deliveries(
         &self,
         write: &mut LifecycleWrite,
@@ -307,8 +307,11 @@ impl<S: Store> Service<S> {
             ],
         )?;
         let nobodys = |d: &DeliveryRecord| {
-            d.status.state != DeliveryState::Uncertain
-                && !(is_member(members, &d.sender) && is_member(members, &d.recipient))
+            let sent = !is_member(members, &d.sender);
+            match d.status.state {
+                DeliveryState::Uncertain => sent && !d.domain.stranded,
+                _ => sent || !is_member(members, &d.recipient),
+            }
         };
         if open.iter().any(nobodys) {
             self.settle_ended_deliveries(write, &|m| !is_member(members, m), false)?;

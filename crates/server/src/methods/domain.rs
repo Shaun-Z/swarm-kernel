@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use swarm_kernel_core::binding::{
     Binding, DedupDomain, DeliveryDomain, DomainCheck, check_domain, stranded_expiry_due,
 };
-use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, transition};
+use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, SENDER_ENDED, transition};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DeliveryId, MemberId};
 use swarm_kernel_core::lineage::LifecycleWrite;
@@ -39,6 +39,43 @@ pub(crate) struct Stranded {
     pub was_queued: bool,
 }
 
+/// `d` as `write` leaves it.
+fn left_by(write: &LifecycleWrite, d: &DeliveryRecord) -> DeliveryRecord {
+    let mut left = d.clone();
+    let planned = write
+        .deliveries
+        .iter()
+        .find(|w| w.delivery_id == d.delivery_id);
+    if let Some(w) = planned {
+        left.status = w.next;
+        if let Some(domain) = &w.domain {
+            left.domain = domain.clone();
+        }
+    }
+    left
+}
+
+/// Adds `strand` to `write`, or to what the write already does with the delivery, whose
+/// compare-and-set stays. Returns whether it is a change of its own.
+fn merged(write: &mut LifecycleWrite, strand: TransitionWrite) -> bool {
+    let planned = write
+        .deliveries
+        .iter_mut()
+        .find(|w| w.delivery_id == strand.delivery_id);
+    let Some(w) = planned else {
+        write.deliveries.push(strand);
+        return true;
+    };
+    w.next = strand.next;
+    w.domain = strand.domain;
+    if strand.deadline.is_some() {
+        w.deadline = strand.deadline;
+    }
+    // Linked to the delivery, as a strand of its own would be.
+    w.also_audit = Some(strand.audit);
+    false
+}
+
 impl<S: Store> Service<S> {
     /// The domain of `d`'s recipient's current session, `None` without one.
     pub(crate) fn recipient_domain(
@@ -64,6 +101,20 @@ impl<S: Store> Service<S> {
         at: WallMs,
         cause: &str,
     ) -> Result<TransitionWrite, KernelError> {
+        self.strand_as(
+            d,
+            at,
+            format!("member {} after {cause} reason owner_changed", d.recipient),
+        )
+    }
+
+    /// As [`Self::strand_write`]; `why` is what the audit says after the ID.
+    fn strand_as(
+        &self,
+        d: &DeliveryRecord,
+        at: WallMs,
+        why: String,
+    ) -> Result<TransitionWrite, KernelError> {
         // Only a row that contradicts itself is found outside its domain in a state that
         // cannot be stranded.
         let next = transition(d.status, DeliveryEvent::Strand, holder_traits(d));
@@ -82,13 +133,7 @@ impl<S: Store> Service<S> {
                 session: d.domain.session,
                 stranded: true,
             }),
-            audit: audit(
-                "delivery.stranded",
-                format!(
-                    "{} member {} after {cause} reason owner_changed",
-                    d.delivery_id, d.recipient
-                ),
-            ),
+            audit: audit("delivery.stranded", format!("{} {why}", d.delivery_id)),
             at,
         })
     }
@@ -173,42 +218,40 @@ impl<S: Store> Service<S> {
             let Some(current) = current(d) else {
                 continue;
             };
-            let planned = write
-                .deliveries
-                .iter()
-                .position(|w| w.delivery_id == d.delivery_id);
-            // The delivery as this write leaves it.
-            let mut projected = d.clone();
-            if let Some(w) = planned.and_then(|i| write.deliveries.get(i)) {
-                projected.status = w.next;
-                if let Some(domain) = &w.domain {
-                    projected.domain = domain.clone();
-                }
-            }
+            let projected = left_by(write, d);
             if check_domain(projected.status, &projected.domain, current) != DomainCheck::Strand {
                 continue;
             }
             let strand = self.strand_write(&projected, write.at, cause)?;
-            match planned.and_then(|i| write.deliveries.get_mut(i)) {
-                Some(w) => {
-                    w.next = strand.next;
-                    w.domain = strand.domain;
-                    if strand.deadline.is_some() {
-                        w.deadline = strand.deadline;
-                    }
-                    // Linked to the delivery, as a strand of its own would be.
-                    w.also_audit = Some(strand.audit);
-                }
-                None => {
-                    write.deliveries.push(strand);
-                    stranded.push(Stranded {
-                        delivery: d.delivery_id,
-                        was_queued: d.status.state == DeliveryState::Queued,
-                    });
-                }
+            if merged(write, strand) {
+                stranded.push(Stranded {
+                    delivery: d.delivery_id,
+                    was_queued: d.status.state == DeliveryState::Queued,
+                });
             }
         }
         Ok(stranded)
+    }
+
+    /// Adds to `write` the strands of the deliveries in `open` that `write` leaves `uncertain`
+    /// and that a member sent whom `ended` names (SPEC §15.9): its ID can name somebody else
+    /// later, who must not be the sender of an old message that an operator queues again.
+    pub(super) fn strand_sent_by(
+        &self,
+        write: &mut LifecycleWrite,
+        open: &[DeliveryRecord],
+        ended: &dyn Fn(&MemberId) -> bool,
+    ) -> Result<(), KernelError> {
+        for d in open.iter().filter(|d| ended(&d.sender)) {
+            let projected = left_by(write, d);
+            if projected.status.state != DeliveryState::Uncertain || projected.domain.stranded {
+                continue;
+            }
+            let why = format!("member {} {SENDER_ENDED}", d.sender);
+            let strand = self.strand_as(&projected, write.at, why)?;
+            merged(write, strand);
+        }
+        Ok(())
     }
 
     /// SPEC §15.9 "Expiry first": a request that finds a stranded `uncertain`

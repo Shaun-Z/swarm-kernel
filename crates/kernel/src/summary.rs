@@ -1353,12 +1353,26 @@ fn delivery_lines<S: Store>(
             d.status.state.as_str()
         ));
     }
-    if again && let Some(why) = service.requeue_refusal(&d).map_err(unreadable)? {
+    let removed = || store.stranded_with_its_sender(&d.delivery_id);
+    let why = if !again {
+        None
+    } else if d.domain.stranded && removed().map_err(unreadable)? {
+        // Somebody else can have the ID by now.
+        Some(KernelError::Refused(Reason::NotLive))
+    } else {
+        let lost = service.requeue_refusal(&d).map_err(unreadable)?;
+        let moved = KernelError::Refused(Reason::OwnerChanged);
+        lost.or(d.domain.stranded.then_some(moved))
+    };
+    if let Some(why) = why {
         let (from, to) = (quoted(d.sender.as_str()), quoted(d.recipient.as_str()));
         let why = match why {
+            KernelError::Refused(Reason::OwnerChanged) => {
+                format!("{to} has not had the session that it was handed to all the time since")
+            }
             KernelError::NotFound => format!("its recipient {to} is no member any more"),
             KernelError::Refused(Reason::NotLive) => {
-                format!("its sender {from} is no member any more")
+                format!("its sender {from} was removed after it sent it")
             }
             _ => format!("its sender {from} may no longer write to {to}"),
         };

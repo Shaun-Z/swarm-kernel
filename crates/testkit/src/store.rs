@@ -830,6 +830,15 @@ impl OutboxStore for MemoryStore {
         Ok(self.counted(row.into_iter().collect()).pop())
     }
 
+    fn stranded_with_its_sender(&self, id: &DeliveryId) -> Result<bool, StoreError> {
+        let ended = swarm_kernel_core::delivery::SENDER_ENDED;
+        Ok(self.read()?.audit.iter().any(|r| {
+            r.delivery == Some(*id)
+                && r.event.kind == "delivery.stranded"
+                && r.event.detail.ends_with(ended)
+        }))
+    }
+
     fn deliveries_in(
         &self,
         swarm: &SwarmId,

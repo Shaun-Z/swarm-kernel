@@ -255,8 +255,8 @@ mod tests {
             _ => (state, unknown),
         };
         // The session of each member that goes ends in the commit, so what it may have got
-        // is stranded.
-        (state, unknown, GONE.contains(&to) && state == S::Uncertain)
+        // is stranded. What it sent is stranded too (SPEC §15.9): nobody queues it again.
+        (state, unknown, settled && state == S::Uncertain)
     }
 
     fn all_pairs<St: FixtureStore>(created: bool) {

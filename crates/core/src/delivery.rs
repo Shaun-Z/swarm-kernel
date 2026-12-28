@@ -132,6 +132,9 @@ pub enum DeliveryEvent {
     Acknowledge,
 }
 
+/// The end of a `delivery.stranded` event when the sender ended (SPEC §15.9).
+pub const SENDER_ENDED: &str = "after member_end reason member_terminated";
+
 /// Why the kernel settled a delivery by the authorization-loss rule (SPEC §8,
 /// `settlement_reason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

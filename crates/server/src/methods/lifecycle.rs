@@ -1092,8 +1092,9 @@ impl<S: Store> Service<S> {
 
     /// Settles, inside `write`, the open deliveries to and from the members that `ended`
     /// names (SPEC §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
-    /// with an unknown outcome), `dispatching` → `uncertain`. Returns how many of each
-    /// member were in either state.
+    /// with an unknown outcome), `dispatching` → `uncertain`. What stays or becomes
+    /// `uncertain` and was sent by one of them is stranded. Returns how many of each member
+    /// were `queued` or `dispatching`.
     pub(super) fn settle_ended_deliveries(
         &self,
         write: &mut LifecycleWrite,
@@ -1104,16 +1105,24 @@ impl<S: Store> Service<S> {
         // One delivery can join two ended members that are settled one after the other.
         let settled: BTreeSet<DeliveryId> =
             write.deliveries.iter().map(|w| w.delivery_id).collect();
-        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-        for d in self.store.deliveries_in(&write.swarm, &open)? {
-            if settled.contains(&d.delivery_id) || !(ended(&d.sender) || ended(&d.recipient)) {
+        let open = [
+            DeliveryState::Queued,
+            DeliveryState::Dispatching,
+            DeliveryState::Uncertain,
+        ];
+        let open = self.store.deliveries_in(&write.swarm, &open)?;
+        for d in &open {
+            if d.status.state == DeliveryState::Uncertain
+                || settled.contains(&d.delivery_id)
+                || !(ended(&d.sender) || ended(&d.recipient))
+            {
                 continue;
             }
             let note = audit(
                 "delivery.member_terminated",
                 format!("{} reason member_terminated", d.delivery_id),
             );
-            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, past_damage)?
+            let Some(w) = self.plan_loss(d, LossReason::MemberTerminated, note, past_damage)?
             else {
                 continue;
             };
@@ -1129,6 +1138,7 @@ impl<S: Store> Service<S> {
             }
             write.deliveries.push(w);
         }
+        self.strand_sent_by(write, &open, ended)?;
         Ok(counts)
     }
 

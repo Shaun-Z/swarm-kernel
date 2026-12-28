@@ -642,6 +642,10 @@ pub struct ExposeWrite {
 pub trait OutboxStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError>;
 
+    /// Whether the log says that the delivery was stranded because its sender ended
+    /// ([`SENDER_ENDED`](crate::delivery::SENDER_ENDED)). It only tells a human why.
+    fn stranded_with_its_sender(&self, id: &DeliveryId) -> Result<bool, StoreError>;
+
     /// Deliveries of a swarm in the given states, in admission order.
     fn deliveries_in(
         &self,

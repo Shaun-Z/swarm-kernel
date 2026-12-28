@@ -1744,6 +1744,19 @@ impl OutboxStore for SqliteStore {
         Ok(row)
     }
 
+    fn stranded_with_its_sender(&self, id: &DeliveryId) -> Result<bool, StoreError> {
+        self.read(Of::Nobody("audit"), |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM audit INDEXED BY audit_by_delivery
+                     WHERE delivery_id = ?1 AND kind = 'delivery.stranded'
+                         AND detail LIKE '% ' || ?2)",
+                params![id.to_string(), swarm_kernel_core::delivery::SENDER_ENDED],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
+        })
+    }
+
     fn deliveries_in(
         &self,
         swarm: &SwarmId,

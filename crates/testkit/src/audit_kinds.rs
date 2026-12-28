@@ -71,6 +71,7 @@ pub const AUDIT_KINDS: &[(&str, Cause)] = &[
             ("* member * after lease reason owner_changed", KERNEL),
             ("* member * after left_over reason owner_changed", KERNEL),
             ("* member * after session_change reason owner_changed", CALL),
+            ("* member * after member_end reason member_terminated", CALL),
         ]),
     ),
     ("delivery.switch_abandoned", Call),

@@ -702,7 +702,10 @@ mod tests {
         let (without_bob, mut without_right) = (policy(&["lead"]), policy(&["lead", "bob"]));
         without_right["roles"][0]["grants"] = json!([]);
         for (next, why) in [
-            (without_bob, "its sender \"bob\" is no member any more"),
+            (
+                without_bob,
+                "its sender \"bob\" was removed after it sent it",
+            ),
             (
                 without_right,
                 "its sender \"bob\" may no longer write to \"lead\"",
