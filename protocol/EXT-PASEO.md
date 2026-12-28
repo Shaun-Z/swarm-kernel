@@ -547,7 +547,7 @@ What stands here holds beside the rule of the core with the same number.
 **§14.3 Effective membership and member state**
 
 - Shadow facts and observations are never read for the state of a member (§14.12).
-- A switch does not change to whom an ID belongs: a member that it imports under a used ID is the member that had the ID before (§14.9). The host knows no used IDs while the Swarm is `native`, so an ID that the host gave to somebody else there also imports as the same member. A switch to `kernel` is refused with `corrupt_store`, at its begin and at its commit, and marks the Swarm while a member of the committed policy has no record as a used ID: the import would write a new one that does not say who asked for the member.
+- A switch does not change to whom an ID belongs: a member that it imports under a used ID is the member that had the ID before (§14.9). The host knows no used IDs while the Swarm is `native`, so an ID that the host gave to somebody else there also imports as the same member. A switch to `kernel` is refused with `corrupt_store`, at its begin and at its commit, and marks the Swarm while a member of the committed policy has no record as a used ID: nobody can say any more who asked for that member.
 - `session.bind` can also complete a `rebind` intent. The switch imports existing sessions through the `bindings` of `paseo.swarm.mode.commit` instead (§14.9).
 
 **§14.4 Lineage**

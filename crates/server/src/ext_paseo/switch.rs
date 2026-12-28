@@ -1040,8 +1040,8 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// Refuses a switch while a member of the committed `policy` has no record as a used ID: the
-    /// import would write a new one, which says nothing of who asked for the member.
+    /// Refuses a switch while a member of the committed `policy` has no record as a used ID:
+    /// nobody can say any more who asked for that member.
     fn have_records(&self, swarm: &SwarmId, policy: &PolicyWire) -> Result<(), KernelError> {
         let ids: Vec<&MemberId> = policy.members.iter().map(|m| &m.member_id.0).collect();
         self.used_among(swarm, &ids).map(drop)
