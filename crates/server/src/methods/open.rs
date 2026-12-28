@@ -33,10 +33,14 @@ impl<S: Store> Service<S> {
     /// for the gate, and the gate ran before.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn session_open(&mut self, caller: &Caller, p: SessionOpenParams) -> Outcome {
+        self.once_more(|s| s.open_once(caller, &p))
+    }
+
+    fn open_once(&mut self, caller: &Caller, p: &SessionOpenParams) -> Outcome {
         let swarm = p.swarm_id.0;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::SessionOpen, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

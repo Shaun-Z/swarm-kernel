@@ -46,6 +46,10 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: PlacementChangeParams,
     ) -> Outcome {
+        self.once_more(|s| s.placement_change_once(caller, &p))
+    }
+
+    fn placement_change_once(&mut self, caller: &Caller, p: &PlacementChangeParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
@@ -54,7 +58,7 @@ impl<S: Store> Service<S> {
             Method::Extension(ExtMethod::PlacementChange),
             &p.operation_id.0,
         );
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
