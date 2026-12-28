@@ -221,7 +221,14 @@ mod tests {
         if tool == "swarm_ack" {
             text = text.replace("`--message-id`", "`message_ids`");
         }
-        for name in ["message-id", "thread-id", "cursor", "limit", "offset"] {
+        for name in [
+            "message-id",
+            "thread-id",
+            "cursor",
+            "limit",
+            "offset",
+            "after",
+        ] {
             text = text.replace(
                 &format!("`--{name}`"),
                 &format!("`{}`", name.replace('-', "_")),
@@ -292,8 +299,11 @@ mod tests {
         ];
         let many: Vec<&str> = ["--message-id", none].repeat(65);
         let ids = vec![none; 65];
-        let others: [(i32, &str, Value, Vec<&str>); 19] = [
+        let others: [(i32, &str, Value, Vec<&str>); 22] = [
             (0, "info", json!({}), vec![]),
+            (0, "info", json!({"after": "bob"}), vec!["--after", "bob"]),
+            (0, "info", json!({"after": "zoe"}), vec!["--after", "zoe"]),
+            (2, "info", json!({"after": "a b"}), vec!["--after", "a b"]),
             (0, "inbox", json!({}), vec![]),
             (0, "inbox", json!({"limit": 1}), vec!["--limit", "1"]),
             (

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 use swarm_kernel_core::ErrorCode;
-use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::ids::{KernelInstanceId, MemberId, SwarmId};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::handshake::ClientRole;
 use swarm_kernel_proto::text::Str;
@@ -83,6 +83,7 @@ pub struct Done {
 pub struct Agent {
     options: Options,
     identity: Option<Identity>,
+    kernel: Option<KernelInstanceId>,
     connection: Option<(Connection, Instant)>,
 }
 
@@ -91,6 +92,7 @@ impl Agent {
         Self {
             options,
             identity: None,
+            kernel: None,
             connection: None,
         }
     }
@@ -98,6 +100,11 @@ impl Agent {
     /// Known after the first call that reached the kernel.
     pub fn identity(&self) -> Option<&Identity> {
         self.identity.as_ref()
+    }
+
+    /// The run of the kernel that the last connection went to. Each start has another one.
+    pub fn kernel(&self) -> Option<KernelInstanceId> {
+        self.kernel
     }
 
     /// The end of the time that one call of the user has.
@@ -228,6 +235,7 @@ impl Agent {
             match Connection::open(&found, ClientRole::Session, &token, deadline) {
                 Ok((connection, principal)) => {
                     self.stay(&principal)?;
+                    self.kernel = Some(found.kernel_instance_id.0);
                     return Ok(connection);
                 }
                 Err(OpenError::Unavailable) => return Err(Attempt::Unreachable),

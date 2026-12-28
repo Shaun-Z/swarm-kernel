@@ -172,7 +172,7 @@ What an agent does in its swarm:
   inbox   list the messages that wait for you
   read    read one message, or the next part of a long one
   ack     acknowledge messages when you have taken them in
-  info    who you are, and until when you have access
+  info    who you are, until when you have access, and to whom you may write
   key     make a retry_key for a later send
 `swarm-kernel agent <command> --help` says more about each.
 
@@ -274,10 +274,14 @@ See `swarm-kernel agent --help` for the other options and the exit codes.
 ";
 
 const INFO: &str = "\
-swarm-kernel agent info [options]
+swarm-kernel agent info [--after <member>] [options]
 
-Says who you are in the swarm, and until when you have access.
-See `swarm-kernel agent --help` for the options and the exit codes.
+Says who you are in the swarm, until when you have access, and to whom you may write now:
+`you_may_write_to` has the names for `to` of `swarm-kernel agent send`. When it is missing, the
+kernel did not say, and `about_the_list` says why.
+  --after <member>  Only members after this one: the `more_after` of the last result, when not
+                    all of them fit.
+See `swarm-kernel agent --help` for the other options and the exit codes.
 ";
 
 const KEY: &str = "\

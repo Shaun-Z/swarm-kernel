@@ -5,13 +5,13 @@
 //! `from_member`.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::ErrorCode;
-use swarm_kernel_core::ids::{MemberId, NodeId, SwarmId, ThreadId};
+use swarm_kernel_core::ids::{KernelInstanceId, MemberId, NodeId, SwarmId, ThreadId};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Body, Cursor, Positive, Str, Summary, ThreadTitle};
 use swarm_kernel_proto::wire::{MessageIdWire, Tag};
@@ -37,6 +37,9 @@ const ONE_MORE: usize = 4_096;
 /// Text grows by the escape to at most three times its size, but U+007F to six times. A page
 /// where that is too much goes out with fewer bodies.
 const GROWTH: usize = 3;
+/// The most that `swarm_info` waits for the list of members. Everything else of its result is
+/// there without it.
+const LIST_TIME: Duration = Duration::from_secs(2);
 const SEND: &str = "swarm_send";
 const DEFAULT_THREAD: &str = "general";
 
@@ -453,6 +456,9 @@ pub struct Tools {
     result_bytes: usize,
     sends: Sends,
     bodies: Bodies,
+    /// The run of the kernel that does not know `session.members`. It closes the connection on
+    /// such a call, so it is not asked again.
+    without_list: Option<KernelInstanceId>,
 }
 
 impl Tools {
@@ -475,6 +481,7 @@ impl Tools {
             result_bytes: result_bytes.clamp(MIN_RESULT_BYTES, MAX_RESULT_BYTES),
             sends: Sends::default(),
             bodies: Bodies::default(),
+            without_list: None,
         }
     }
 
@@ -712,7 +719,12 @@ impl Tools {
             return Err(Stop::Said(unclear(self.caller, Some(key), failed)));
         }
         Err(match refusal {
-            Some(r) if r.is(ErrorCode::NotFound) => Stop::say((texts::NO_MEMBER, End::Refused)),
+            Some(r) if r.is(ErrorCode::NotFound) => {
+                Stop::say((self.words().no_member, End::Refused))
+            }
+            Some(r) if r.is(ErrorCode::Forbidden) => {
+                Stop::say((self.words().not_to_this, End::Refused))
+            }
             Some(r) if r.is(ErrorCode::InvalidParams) && to_self => {
                 Stop::say((texts::TO_SELF, End::Input))
             }
@@ -1031,7 +1043,8 @@ impl Tools {
 
     // ------------------------------------------------------------------ info
 
-    fn info(&mut self, args: Args) -> Result<Answer, Stop> {
+    fn info(&mut self, mut args: Args) -> Result<Answer, Stop> {
+        let after: Option<Str<MemberId>> = args.optional("after")?;
         args.end()?;
         #[derive(Deserialize)]
         struct Info {
@@ -1043,19 +1056,120 @@ impl Tools {
         let done = self.ask(Method::SessionInfo, &json!({}), deadline)?;
         let info = Info::deserialize(Value::Object(done.result)).map_err(|_| Stop::NotOurs)?;
         #[derive(Serialize)]
-        struct Out {
+        struct Out<'a> {
             status: &'static str,
             you: Str<MemberId>,
             swarm_id: Str<SwarmId>,
             access_ends_at: String,
+            about_the_list: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            more_after: Option<&'a str>,
+            /// Absent when the kernel did not give it: an empty list means that there is nobody.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            you_may_write_to: Option<&'a [String]>,
         }
-        Ok(Answer::ok(&Out {
+        let list = self.may_write_to(after.as_ref(), deadline)?;
+        let names = list.names.as_deref();
+        let words = self.words();
+        let mut out = Out {
             status: texts::INFO,
             you: info.member_id,
             swarm_id: info.swarm_id,
             access_ends_at: utc(info.expires_at_ms),
-        }))
+            about_the_list: list.about,
+            more_after: names
+                .filter(|_| list.more)
+                .and_then(<[_]>::last)
+                .map(String::as_str),
+            you_may_write_to: names,
+        };
+        let whole = Answer::ok(&out);
+        let (Some(names), true) = (names, whole.text.len() > self.result_bytes) else {
+            return Ok(whole);
+        };
+        // As many as fit, with room for the longest `more_after`. A name needs no escape.
+        let longest = names.iter().max_by_key(|n| n.len()).map(String::as_str);
+        out.about_the_list = words.list_cut;
+        out.more_after = longest;
+        out.you_may_write_to = Some(&[]);
+        let mut room = self.result_bytes.saturating_sub(render(&out).len());
+        let fit = names.iter().take_while(|name| {
+            // Two quotes and a comma.
+            let left = room.checked_sub(name.len().saturating_add(3));
+            room = left.unwrap_or_default();
+            left.is_some()
+        });
+        let shown = names.get(..fit.count()).unwrap_or_default();
+        out.more_after = shown.last().map(String::as_str);
+        out.you_may_write_to = Some(shown);
+        Ok(Answer::ok(&out))
     }
+
+    /// The members to whom this one may write now, as the kernel decides it. That there is no
+    /// list is an answer too, unless the access has ended meanwhile.
+    fn may_write_to(
+        &mut self,
+        after: Option<&Str<MemberId>>,
+        deadline: Instant,
+    ) -> Result<List, Stop> {
+        #[derive(Deserialize)]
+        struct Page {
+            members: Vec<Str<MemberId>>,
+            next_cursor: Option<Value>,
+            none_because: Option<Value>,
+        }
+        let without = |about| List {
+            about,
+            more: false,
+            names: None,
+        };
+        if self.without_list.is_some() && self.without_list == self.agent.kernel() {
+            return Ok(without(texts::LIST_NEVER));
+        }
+        let soon = Instant::now().checked_add(LIST_TIME).unwrap_or(deadline);
+        let params = after.map_or_else(|| json!({}), |name| json!({ "cursor": name }));
+        let done = match self.ask(Method::SessionMembers, &params, soon.min(deadline)) {
+            Ok(done) => done.result,
+            Err(why @ (Why::Ended | Why::NoCredential)) => return Err(why.into()),
+            Err(Why::Refused(r)) if r.is(ErrorCode::ProtocolError) => {
+                self.without_list = self.agent.kernel();
+                return Ok(without(texts::LIST_NEVER));
+            }
+            Err(_) => return Ok(without(texts::LIST_LATER)),
+        };
+        let Ok(page) = Page::deserialize(Value::Object(done)) else {
+            return Ok(without(texts::LIST_LATER));
+        };
+        let more = page.next_cursor.is_some();
+        let about = match (page.members.is_empty(), page.none_because) {
+            (false, _) if more => self.words().list_cut,
+            (false, _) => texts::LIST,
+            // A list goes on after a name, or it has none. The kernel says neither.
+            (true, None) if more || after.is_none() => return Ok(without(texts::LIST_LATER)),
+            (true, None) => self.words().list_end,
+            (true, Some(why)) => match why.as_str() {
+                Some("above_not_live") => texts::NONE_ABOVE,
+                Some("not_granted") => texts::NONE_GRANTED,
+                Some("no_recipient") => texts::NONE_THERE,
+                // A later kernel may have another reason (SPEC §15.15).
+                _ => texts::NONE_NOW,
+            },
+        };
+        Ok(List {
+            about,
+            more,
+            names: Some(page.members.iter().map(|m| m.0.to_string()).collect()),
+        })
+    }
+}
+
+/// What the kernel said of the members to whom this one may write.
+struct List {
+    /// A fixed sentence.
+    about: &'static str,
+    /// There are more after the last of `names`.
+    more: bool,
+    names: Option<Vec<String>>,
 }
 
 /// The kernel has a message with other content under the key of this call.
@@ -1210,8 +1324,17 @@ pub fn definitions() -> Value {
         },
         {
             "name": "swarm_info",
-            "description": "Who you are in the swarm, and until when you have access.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            "description": "Who you are in the swarm, until when you have access, and to whom you \
+                may write now.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after": {"type": "string",
+                        "description": "Only members after this one: the `more_after` of the \
+                            last result, when not all of them fit."}
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }

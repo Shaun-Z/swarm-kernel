@@ -983,7 +983,7 @@ If a damaged store has a Swarm in the scopes of two live operators, the invarian
 
 A process of the same OS user can read the file (R1), and so can an agent with an unrestricted shell. Only a sandbox or another OS user prevents that.
 
-**Tools.** `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack` and `swarm_info` stand for `message.send`, `message.inbox`, `message.get`, `message.ack` and `session.info`. A result is one JSON text.
+**Tools.** `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack` and `swarm_info` stand for `message.send`, `message.inbox`, `message.get`, `message.ack`, and `session.info` with `session.members`. A result is one JSON text.
 
 - `status` is a fixed sentence about the kernel. What a member wrote stands only in `from_member`, and no error has any of it. Control, format and other invisible characters are written as `\uXXXX`.
 - A message ID is written `<origin_node>:<origin_seq>`. The Swarm is always that of the credential.
@@ -992,6 +992,12 @@ A process of the same OS user can read the file (R1), and so can an agent with a
 - **Limits.** The limits of the kernel for `summary`, `thread_title` and `body` (§3) count bytes of UTF-8. An error for a longer one names the input, its limit and its length.
 - **`swarm_ack`** passes on only messages whose body the process has given out completely, unless `unread_ok` is `true`. `swarm_inbox` and `swarm_read` never acknowledge.
 - **`swarm_send`** makes a new idempotency key for each message and repeats a call without an answer under the same key. When it is still unknown whether the message was stored, the result says so and has the key as `retry_key`; `unauthenticated` for a call on an open connection counts as unknown (§15.16). A repeat with that key within 7 days of the first call (§8) stores the message at most once. The process accepts only a key that this program made. A call with a `retry_key` never answers that nothing was sent: every failure gives the key back, except that the kernel has another message under it. When a repeat **without** a `retry_key` finds that another message has the key of the first call, the first call stored nothing, and the process sends this message once under a new key, unless it is one that the last sentence of this item holds back. While the process still knows the first call, a repeat may leave out `tag`, `thread_title` and `reply_to`. It may leave out `thread_id` too when it names the `retry_key` or the `reply_to`; otherwise a call without a thread means `general`. A call that names another thread or another `reply_to` than the first one, or a `reply_to` that the first one did not have, is a message of its own. It does not send the same recipient, thread, `reply_to`, summary and body again within 10 minutes unless `again` is `true`.
+- **`swarm_info`** names in `you_may_write_to` the members to whom this one may write now, in the order of `session.members` (§15.3). `about_the_list` is a fixed sentence: that the list is of this moment, that it is cut, or why it is empty.
+  - A list that does not fit into the result, or that the kernel itself cut, ends with the name in `more_after`. The input `after`, a member ID, asks for the names after it.
+  - When the kernel gives no list, `you_may_write_to` is absent and not empty, `about_the_list` says so, and the rest of the result is as always. The process waits at most 2 seconds for the list. When the credential is refused at this moment, the whole call is refused.
+  - A kernel that does not know `session.members` answers `protocol_error` and closes the connection (§4). The process then does not ask this run of the kernel for a list again.
+  - For a value of `none_because` that it does not know, the process says only that this member may write to nobody now.
+  - When `swarm_send` without a `retry_key` ends with `forbidden` or with `not_found`, its sentence points to `swarm_info`.
 - **`this_call`.** When the end of a `swarm_send` or `swarm_ack` is unknown, the result says in the field `this_call` what this call got, with one of the values below. An earlier attempt, also one of the same call, may have had another end. A caller repeats only where the table says so, and only a few times: a script that repeats on every unknown end would never stop.
 
   | `this_call` | What this call got | Repeat |
@@ -1024,7 +1030,7 @@ The command is Unix-only so far: elsewhere no credential file passes the checks,
 | `agent inbox [--thread-id <id>] [--cursor <cursor>] [--limit <n>]` | `swarm_inbox` | The options |
 | `agent read --message-id <id> [--offset <n>]` | `swarm_read` | The options |
 | `agent ack --message-id <id> …` | `swarm_ack` | The option, once for each message |
-| `agent info` | `swarm_info` | None |
+| `agent info [--after <member>]` | `swarm_info` | The option |
 | `agent key` | none | None. Prints `{"retry_key"}`. Needs no kernel and no credential |
 
 `agent --help` and `agent <command> --help` print the help as text. What §12.7 says of the credential file, the tools, the size of a result, the time of a call and `this_call` holds here too, and the JSON object is the same, with these differences:

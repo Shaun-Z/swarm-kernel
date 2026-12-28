@@ -97,8 +97,6 @@ tell your user, or whoever started you, or try again later.";
     pub TOO_LARGE = "This is too large for the kernel. Nothing was sent.";
     pub NO_RANDOM = "This program got no random numbers from the system. Nothing was \
 sent. Tell your user, or whoever started you.";
-    pub NO_MEMBER = "There is no such member, or the message in `reply_to` is not visible \
-to you. Nothing was sent.";
     pub NO_MESSAGE = "There is no such message, or it is not visible to you.";
     pub TO_SELF = "You cannot write to yourself. Nothing was sent.";
     pub NOT_OURS = "The kernel gave an answer that does not fit this call. Tell your \
@@ -116,6 +114,19 @@ Do not repeat it. Tell your user, or whoever started you.";
     pub MESSAGE = "This is the message.";
     pub ACKNOWLEDGED = "`results` says what became of each message.";
     pub INFO = "This is who you are in the swarm.";
+    pub LIST = "You may write to these members now. The list is of this moment, and it does not say \
+who is at work.";
+    pub NONE_ABOVE = "You may write to nobody now, because somebody above you in the swarm is not \
+there. That can pass. Nothing is wrong with your input.";
+    pub NONE_GRANTED = "You may write to nobody: you do not have the permission to send messages. \
+That does not pass by itself. If it matters, tell your user, or whoever started you.";
+    pub NONE_THERE = "You may write to nobody now: none of the members that you could write to is in \
+the swarm at the moment. One may join later.";
+    pub NONE_NOW = "You may write to nobody now.";
+    pub LIST_LATER = "The kernel did not say now to whom you may write. That does not mean that you \
+may write to nobody. Ask again later, or write to a member whose name you know.";
+    pub LIST_NEVER = "This kernel cannot say to whom you may write. That does not mean that you may \
+write to nobody. Write to a member whose name you know.";
     pub OUT_WAITS = "stored, not read yet";
     pub OUT_MAYBE = "stored, and the recipient may have read it";
     pub OUT_READ = "acknowledged by the recipient";
@@ -204,6 +215,31 @@ without `thread_id` to see them.",
 `cursor`. Others may wait: call without `cursor` and `thread_id` to see them.",
         "No messages wait for you in this thread after this \
 `--cursor`. Others may wait: leave `--cursor` and `--thread-id` out to see them.";
+    NO_MEMBER no_member:
+        "There is no such member, or the message in `reply_to` is not visible \
+to you. Nothing was sent. `swarm_info` names the members to whom you may write now.",
+        "There is no such member, or the message in `reply_to` is not visible \
+to you. This command sent nothing. `swarm-kernel agent info` names the members to whom you may \
+write now.";
+    NOT_TO_THIS not_to_this:
+        "The kernel refuses this message now. Nothing was sent. Do not repeat it at once. \
+`swarm_info` names the members to whom you may write now. If it matters, tell your user, or \
+whoever started you.",
+        "The kernel refuses this message now. This command sent nothing. Do not repeat it at once. \
+`swarm-kernel agent info` names the members to whom you may write now. If it matters, tell your \
+user, or whoever started you.";
+    LIST_CUT list_cut:
+        "You may write to these members now, and to more that do not fit here. For the \
+next ones, call again with the `more_after` of this result as `after`. The list is of this \
+moment, and it does not say who is at work.",
+        "You may write to these members now, and to more that do not fit here. For the \
+next ones, run this again with the `more_after` of this result as `--after`. The list is of this \
+moment, and it does not say who is at work.";
+    LIST_END list_end:
+        "You may write to no member whose name comes after this `after`. Leave it out to \
+see the list from its start.",
+        "You may write to no member whose name comes after this `--after`. Leave it out to \
+see the list from its start.";
     NOTHING nothing:
         "Nothing was sent.",
         "This command sent nothing.";
@@ -337,13 +373,14 @@ mod tests {
     use super::*;
 
     /// What only the other caller can use.
-    const OF_TOOLS: [&str; 7] = [
+    const OF_TOOLS: [&str; 8] = [
         "swarm_",
         "again: true",
         "unread_ok",
         "`cursor`",
         "`thread_id`",
         "`offset`",
+        "`after`",
         "schema",
     ];
     const OF_COMMANDS: [&str; 4] = ["swarm-kernel", "`--", "his command", "the command"];

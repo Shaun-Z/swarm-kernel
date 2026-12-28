@@ -1288,7 +1288,7 @@ mod tests {
             (
                 "swarm_send",
                 json!({"to": "carol", "summary": "s", "body": "b"}),
-                texts::NOT_NOW,
+                texts::NOT_TO_THIS,
             ),
             (
                 "swarm_send",

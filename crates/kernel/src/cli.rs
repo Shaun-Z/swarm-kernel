@@ -52,7 +52,7 @@ pub const COMMANDS: [(&str, Ledger); 28] = [
 
 /// What an error of an `agent` command may name: the options of all of them, and the two inputs
 /// that only the tools have (SPEC §12.8).
-const AGENT_OPTIONS: [&str; 10] = [
+const AGENT_OPTIONS: [&str; 11] = [
     "--credential-file",
     "--result-bytes",
     "--file",
@@ -61,6 +61,7 @@ const AGENT_OPTIONS: [&str; 10] = [
     "--limit",
     "--message-id",
     "--offset",
+    "--after",
     "--again",
     "--unread-ok",
 ];
@@ -381,7 +382,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 "inbox" => ("swarm_inbox", &["--thread-id", "--cursor", "--limit"]),
                 "read" => ("swarm_read", &["--message-id", "--offset"]),
                 "ack" => ("swarm_ack", &[]),
-                "info" => ("swarm_info", &[]),
+                "info" => ("swarm_info", &["--after"]),
                 _ => return Err("unknown agent subcommand, see `swarm-kernel agent --help`".into()),
             };
             allow(&[&["--credential-file", "--result-bytes"], own].concat())?;
@@ -662,6 +663,10 @@ mod tests {
         assert_eq!(agent(&["send"]), json(None));
         assert_eq!(agent(&["send", "--file", "a"]), json(Some("a")));
         assert_eq!(agent(&["info"]), with("swarm_info", json!({})));
+        assert_eq!(
+            agent(&["info", "--after", "7"]),
+            with("swarm_info", json!({"after": "7"}))
+        );
         assert_eq!(
             agent(&["inbox", "--limit", "7", "--thread-id", "8", "--cursor", "9"]),
             with(
