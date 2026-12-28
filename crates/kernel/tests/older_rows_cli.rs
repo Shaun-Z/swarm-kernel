@@ -458,7 +458,7 @@ mod tests {
         let w = World::new();
         let old = w.kept();
         assert!(w.downgrade("first").ok);
-        w.put_back(&old, &HANDED_BACK);
+        w.put_back(&old, &["swarm_authority", "paseo_swarms"]);
         let (done, _) = w.prepare("again");
         assert!(!done.ok && !done.printed.contains(&why), "{}", done.printed);
         assert!(done.printed.contains("is older than"), "{}", done.printed);
