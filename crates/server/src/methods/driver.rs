@@ -253,6 +253,25 @@ struct Planned {
     relied: Vec<ReliedSession>,
 }
 
+/// What an entry of `driver.reconcile` or `driver.occupancy` names, or `None` when the entry is
+/// ignored: it is unknown or of another driver, this connection may not act in its Swarm (SPEC
+/// §14.2), or the records of its Swarm are damaged (§15.11). These are named one by one. Any
+/// other error, such as a read that failed, says nothing about the entry and ends the call:
+/// otherwise the driver would take evidence for stored that is not.
+pub(crate) fn unless_ignored<T>(found: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(
+            KernelError::NotFound
+            | KernelError::CorruptStore(_)
+            | KernelError::Refused(
+                Reason::NotKernelAuthority | Reason::NotAttached | Reason::AttachmentRevoked,
+            ),
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl<S: Store> Service<S> {
     /// The delivery as the calling driver may see it: it must exist, be in the
     /// caller's scopes and have been leased to the caller; otherwise `not_found`.
@@ -1072,10 +1091,7 @@ impl<S: Store> Service<S> {
             .is_some_and(|d| Some(d) == caller.driver_id())
             && !self.kind_undeclared(caller, &s.swarm, &s)
             && self.scoped(caller, &s.swarm)?
-            && !matches!(
-                self.driver_access(caller, &s.swarm),
-                DriverAccess::Refused(_)
-            );
+            && unless_ignored(self.lease_gate(caller, &s.swarm, None, false))?.is_some();
         if !may_act {
             return Ok(None);
         }
@@ -1147,26 +1163,22 @@ impl<S: Store> Service<S> {
             let id = e.delivery_id.0;
             let d = match working.get(&id) {
                 Some(d) => d.clone(),
-                None => match self.leased_to_caller(caller, &id) {
-                    // Entries for a Swarm this connection may not act on are ignored
-                    // (SPEC §14.2), as are other drivers' and unknown ones.
-                    Ok(d)
-                        if self
-                            .lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)
-                            .is_ok() =>
-                    {
-                        // Expiry first (SPEC §15.9): evidence cannot win after the
-                        // deadline of a stranded delivery.
-                        let settled = self.expire_stranded_first(d);
-                        let Some(d) = self.contained(settled)? else {
-                            continue;
-                        };
-                        d
-                    }
-                    // Entries for a damaged Swarm are ignored too (SPEC §15.11).
-                    Ok(_) | Err(KernelError::NotFound | KernelError::CorruptStore(_)) => continue,
-                    Err(err) => return Err(err),
-                },
+                None => {
+                    let found = self.leased_to_caller(caller, &id).and_then(|d| {
+                        self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)?;
+                        Ok(d)
+                    });
+                    let Some(d) = unless_ignored(found)? else {
+                        continue;
+                    };
+                    // Expiry first (SPEC §15.9): evidence cannot win after the deadline of a
+                    // stranded delivery.
+                    let settled = self.expire_stranded_first(d);
+                    let Some(d) = self.contained(settled)? else {
+                        continue;
+                    };
+                    d
+                }
             };
             // Evidence counts only from the principal of the delivery's domain, from
             // an attachment that declares the domain's kind, for its open lease (SPEC

@@ -63,6 +63,7 @@ impl SqliteStore {
         if !self.conn.is_autocommit() {
             return Ok(read());
         }
+        self.still_held()?;
         let together = self.reads.together.get();
         self.reads
             .open
@@ -102,6 +103,18 @@ impl SqliteStore {
         }
         self.reads.open.set(Open::Nothing);
         done
+    }
+
+    /// Held writes are one transaction from the first read to the commit. After some errors, such
+    /// as a failed read of the file or too little memory, SQLite rolls a transaction back by
+    /// itself. What was written is gone then, and the next statement would begin another
+    /// transaction or commit alone. So nothing more is read or written until the writes are
+    /// released, and that cannot end well.
+    pub(crate) fn still_held(&self) -> Result<(), StoreError> {
+        if self.held && self.conn.is_autocommit() {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(())
     }
 
     /// A `BEGIN IMMEDIATE` failed. It can do so in its last step, and then the transaction is

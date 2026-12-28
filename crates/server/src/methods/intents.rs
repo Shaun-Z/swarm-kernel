@@ -38,6 +38,7 @@ use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
 
 use super::Outcome;
 use super::domain::Stranded;
+use super::driver::unless_ignored;
 use super::lifecycle::{after, digest_bytes, next_seq, refused, replay_in_use};
 use super::page::{PageBudget, encoded_len};
 use crate::approval::Facts;
@@ -879,13 +880,15 @@ impl<S: Store> Service<S> {
         let mut by_swarm: BTreeMap<SwarmId, (AuthorityRecord, Vec<(Intent, IntentEvidence)>)> =
             BTreeMap::new();
         for e in entries {
-            let (i, record) = match self.named_intent(caller, &e.intent_id.0) {
-                Ok(found) => found,
-                Err(_) => continue,
-            };
-            if self.check_attached(caller, &record).is_err() {
+            let found = self
+                .named_intent(caller, &e.intent_id.0)
+                .and_then(|(i, record)| {
+                    self.check_attached(caller, &record)?;
+                    Ok((i, record))
+                });
+            let Some((i, record)) = unless_ignored(found)? else {
                 continue;
-            }
+            };
             // Evidence counts only from the pinned principal's current attachment that
             // declares the kind (SPEC §15.4 "Who may give evidence", §15.8), whatever
             // `attach_epoch` leased it; an unpinned intent that may have run takes none.

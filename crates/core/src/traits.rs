@@ -1394,7 +1394,8 @@ pub trait PrincipalStore {
         Ok(())
     }
     /// Ends [`Self::hold_writes`]: commits everything written since, or rolls it
-    /// back. Without a hold it does nothing.
+    /// back. Without a hold it does nothing. When the store lost what was held on the way,
+    /// every read and write since then is refused, and a commit is an error.
     fn release_writes(&mut self, _commit: bool) -> Result<(), StoreError> {
         Ok(())
     }

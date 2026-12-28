@@ -113,6 +113,9 @@ pub mod points {
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
     pub const PRINCIPAL: &str = "store.principal";
     pub const PRINCIPAL_COMMIT: &str = "store.principal.commit";
+    /// Before each read while writes are held. A fault here also rolls them back, as SQLite does
+    /// by itself after a failed read of the file.
+    pub const HELD_READ: &str = "store.held.read";
     /// Before the commit of held writes.
     pub const HELD_COMMIT: &str = "store.held.commit";
     pub const REVOKE_AFTER_ATTACHMENTS: &str = "store.principal.revoke.after_attachments";
@@ -919,6 +922,12 @@ impl SqliteStore {
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
         self.faults.check(points::READ)?;
+        if self.held
+            && let Err(fault) = self.faults.check(points::HELD_READ)
+        {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(fault.into());
+        }
         self.at_one_commit(|| self.recorded(of, f(&self.conn)))?
     }
 
@@ -1033,6 +1042,7 @@ impl SqliteStore {
             None => self.actor,
         };
         let relied = self.relied.clone();
+        self.still_held()?;
         if self.held {
             // Inside the held transaction: a savepoint, so a failed write leaves the
             // rest of it as it was; the held transaction commits it.
@@ -3265,7 +3275,12 @@ impl PrincipalStore for SqliteStore {
         if !self.held {
             return Ok(());
         }
+        let still_held = self.still_held();
         self.held = false;
+        if still_held.is_err() {
+            // SQLite has rolled everything back already.
+            return if commit { still_held } else { Ok(()) };
+        }
         if commit {
             let done = self
                 .faults
