@@ -1048,7 +1048,7 @@ impl LifecycleStore for SqliteStore {
         swarm: &SwarmId,
         members: &[&MemberId],
     ) -> Result<Vec<swarm_kernel_core::traits::UsedId>, StoreError> {
-        self.at_one_commit(|| crate::used::among(&self.conn, swarm, members))?
+        self.look(|c| crate::used::among(c, swarm, members))?
     }
 
     fn open_rows(

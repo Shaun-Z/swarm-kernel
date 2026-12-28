@@ -1235,6 +1235,45 @@ mod tests {
         }
     }
 
+    /// A read that fails says nothing about a record. So the answer is the one of a kernel that
+    /// can read, or an error, and never a number that the unread record would refute.
+    #[test]
+    fn a_failed_read_makes_no_number_certain() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for other in [false, true] {
+            let (h, _) = handed_back(false);
+            run(
+                &h,
+                "UPDATE paseo_handback_items SET canonical = x'7B7D' WHERE part = 'policy'",
+            );
+            if other {
+                run(
+                    &h,
+                    "UPDATE paseo_handed_back SET handback_id = 'hbk_7123456789ABCDEFGHJKMNPQRS'",
+                );
+            }
+            let mut h = h.restart().unwrap();
+            let whole = mode(&mut h);
+            assert_eq!(whole.get("last_origin_seq").is_none(), other, "{whole}");
+            let left = h.service.store_mut().stop_at_step().unwrap();
+            let p = json!({"swarm_id": BAD});
+            let mut failed = 0;
+            for at in 1.. {
+                left.store(at, Relaxed);
+                let got = ask(&mut h, "operator", "paseo.swarm.mode.get", &p);
+                let done = left.swap(0, Relaxed) > 0;
+                match got {
+                    Ok(got) => assert_eq!(got, whole, "{other}, step {at}"),
+                    Err(_) => failed += 1,
+                }
+                if done {
+                    break;
+                }
+            }
+            assert!(failed > 20, "{failed}");
+        }
+    }
+
     /// The number and the record are written together or not at all.
     #[test]
     fn a_failed_hand_back_leaves_neither_number_nor_record() {

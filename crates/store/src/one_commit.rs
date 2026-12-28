@@ -15,6 +15,7 @@
 
 use std::cell::Cell;
 
+use rusqlite::Connection;
 use swarm_kernel_core::traits::StoreError;
 
 use crate::{SqliteStore, sql_err};
@@ -70,9 +71,14 @@ impl Drop for One<'_> {
 
 impl SqliteStore {
     /// Everything that `read` reads comes from one commit, also while a kernel writes. Inside
-    /// held writes or another such read it belongs to them.
+    /// held writes or another such read it belongs to them. When SQLite ended the read of a
+    /// request by itself, the request reads nothing more: it would go on in another commit. A
+    /// write of it still goes on, because it takes the newest commit and compares again.
     pub fn at_one_commit<T>(&self, read: impl FnOnce() -> T) -> Result<T, StoreError> {
         self.still_held()?;
+        if self.reads.open.get() == Open::Together && self.conn.is_autocommit() {
+            return Err(StoreError::Unavailable);
+        }
         self.end_left_over()?;
         if !self.conn.is_autocommit() {
             return Ok(read());
@@ -94,6 +100,13 @@ impl SqliteStore {
         self.end_reads()?;
         drop(one);
         Ok(out)
+    }
+
+    /// [`Self::at_one_commit`] for a read of rows. Whatever serves a request reaches the
+    /// connection through this or through [`Self::write`], never alone: what a failed call left
+    /// open would be read as if it were stored (`tests/one_way_in.rs`).
+    pub(crate) fn look<T>(&self, read: impl FnOnce(&Connection) -> T) -> Result<T, StoreError> {
+        self.at_one_commit(|| read(&self.conn))
     }
 
     /// Ends the read transaction if one is open. A write does this first: it takes the lock on

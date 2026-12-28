@@ -189,11 +189,18 @@ impl<S: Store> Service<S> {
         // The damaged record can still say that it is the one of this revision. Then it has
         // to be the same one.
         for id in self.store.handbacks_of(swarm)? {
-            if id != left.handback_id
-                && let Ok(Some((revisions, _))) = self.handback_place(swarm, &id)
-                && revisions.mode_revision.after.get() == left.mode_revision
-            {
-                return Ok(None);
+            if id == left.handback_id {
+                continue;
+            }
+            match self.handback_place(swarm, &id) {
+                Ok(Some((revisions, _)))
+                    if revisions.mode_revision.after.get() == left.mode_revision =>
+                {
+                    return Ok(None);
+                }
+                Ok(_) | Err(KernelError::CorruptStore(_)) => {}
+                // Nobody knows what this one says, so the number is not certain.
+                Err(e) => return Err(e),
             }
         }
         uint(left.last_origin_seq).map(Some)

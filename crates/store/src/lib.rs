@@ -931,7 +931,7 @@ impl SqliteStore {
             let _ = self.conn.execute_batch("ROLLBACK");
             return Err(fault.into());
         }
-        self.at_one_commit(|| self.recorded(of, f(&self.conn)))?
+        self.look(|c| self.recorded(of, f(c)))?
     }
 
     /// The principal that `find` finds; an unreadable grant of it is noted as damage
@@ -2504,16 +2504,13 @@ impl ControlStore for SqliteStore {
     }
 
     fn count_open_sessions(&self, swarm: &SwarmId) -> Result<usize, StoreError> {
-        let open: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE swarm_id = ?1",
-                [swarm.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(|e| sql_err(&e))?;
+        let open = self.read_for(swarm, "session", |c| {
+            let sql = "SELECT COUNT(*) FROM sessions WHERE swarm_id = ?1";
+            let open = c.query_row(sql, [swarm.to_string()], |r| r.get::<_, i64>(0));
+            usize::try_from(open.map_err(|e| sql_err(&e))?).map_err(|_| corrupt())
+        })?;
         self.count_rows(1);
-        usize::try_from(open).map_err(|_| corrupt())
+        Ok(open)
     }
 
     fn latest_session(

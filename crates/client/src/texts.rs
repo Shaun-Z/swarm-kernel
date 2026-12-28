@@ -120,8 +120,8 @@ who is at work.";
 there. That can pass. Nothing is wrong with your input.";
     pub NONE_GRANTED = "You may write to nobody: you do not have the permission to send messages. \
 That does not pass by itself. If it matters, tell your user, or whoever started you.";
-    pub NONE_THERE = "You may write to nobody now: none of the members that you could write to is in \
-the swarm at the moment. One may join later.";
+    pub NONE_THERE = "You may write to nobody now: your permission to send messages reaches no \
+member who is in the swarm at the moment. If it matters, tell your user, or whoever started you.";
     pub NONE_NOW = "You may write to nobody now.";
     pub LIST_LATER = "The kernel did not say now to whom you may write. That does not mean that you \
 may write to nobody. Ask again later, or write to a member whose name you know.";

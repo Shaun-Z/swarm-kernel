@@ -97,20 +97,21 @@ impl SqliteStore {
         let (whose, kind) = match of {
             Of::Swarm(swarm, kind) => return self.met(Some(*swarm), kind),
             Of::Row(kind, owner, id) => {
-                let row = self
-                    .conn
-                    .query_row(owner, [id], |r| Ok(r.get::<_, String>(0).ok()));
-                return match row.optional() {
-                    Ok(Some(swarm)) => self.met(swarm.and_then(|s| s.parse().ok()), kind),
+                let row = self.look(|c| {
+                    let row = c.query_row(owner, [id], |r| Ok(r.get::<_, String>(0).ok()));
+                    row.optional().map_err(|e| sql_err(&e))
+                })?;
+                return match row? {
+                    Some(swarm) => self.met(swarm.and_then(|s| s.parse().ok()), kind),
                     // A missing row is no damaged one.
-                    _ => Ok(Seen::Yes),
+                    None => Ok(Seen::Yes),
                 };
             }
             Of::Deliveries(ids) => {
                 let mut swarms = BTreeSet::new();
                 let mut found = false;
                 for id in ids {
-                    match delivery_by_id(&self.conn, &id) {
+                    match self.look(|c| delivery_by_id(c, &id))? {
                         Err(StoreError::Corrupt(_)) => {
                             found = true;
                             self.record(Of::Row("delivery", DELIVERY_SWARM, &id.to_string()))?;
@@ -118,7 +119,8 @@ impl SqliteStore {
                         Ok(Some(d)) => {
                             swarms.insert(d.message_id.swarm);
                         }
-                        _ => {}
+                        Ok(None) => {}
+                        Err(e) => return Err(e),
                     }
                 }
                 if found {
@@ -177,34 +179,42 @@ impl SqliteStore {
     }
 
     /// The outcome `out` of a write of `of`, as [`Self::recorded`]. A number that every
-    /// write takes ([`shared_damage`]) belongs to no Swarm, whoever needed it.
+    /// write takes ([`shared_damage`]) belongs to no Swarm, whoever needed it. Whose the damage
+    /// is, only stored rows say: not those of the write that failed, also when they could not be
+    /// rolled back yet. When that cannot be read, the caller hears this, and the next request
+    /// that meets the damage records it.
     pub(crate) fn recorded_write<T>(
         &self,
         of: Of<'_>,
         out: Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         if let Err(e @ StoreError::Corrupt(_)) = &out {
-            let of = if shared_damage(&self.conn) {
-                Of::All("counter")
-            } else {
-                of
-            };
-            // Damage is logged by its row. A missing row is not, so the credential is named.
-            let swarm = match &of {
-                Of::Swarm(swarm, _) if e.is_missing() => Some(**swarm),
-                _ => None,
-            };
-            if self.record_of(e, of)? == Seen::No {
-                return Err(StoreError::Conflict);
-            }
-            if let (Some(swarm), Some(credential)) = (swarm, e.unproven_credential()) {
-                self.damage.borrow_mut().insert(Damage {
-                    whose: Whose::Unproven(swarm, credential),
-                    kind: "credential",
-                });
-            }
+            self.at_one_commit(|| self.met_in_write(of, e))??;
         }
         out
+    }
+
+    fn met_in_write(&self, of: Of<'_>, e: &StoreError) -> Result<(), StoreError> {
+        let of = if self.look(shared_damage)?? {
+            Of::All("counter")
+        } else {
+            of
+        };
+        // Damage is logged by its row. A missing row is not, so the credential is named.
+        let swarm = match &of {
+            Of::Swarm(swarm, _) if e.is_missing() => Some(**swarm),
+            _ => None,
+        };
+        if self.record_of(e, of)? == Seen::No {
+            return Err(StoreError::Conflict);
+        }
+        if let (Some(swarm), Some(credential)) = (swarm, e.unproven_credential()) {
+            self.damage.borrow_mut().insert(Damage {
+                whose: Whose::Unproven(swarm, credential),
+                kind: "credential",
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn damaged(&self, swarm: Option<SwarmId>, kind: &'static str) {
@@ -233,14 +243,14 @@ impl SqliteStore {
         if reader.scopes.contains(&swarm) {
             return Ok(false);
         }
-        let granted: bool = self
-            .conn
-            .query_row(
+        let granted = self.look(|c| {
+            c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM grants WHERE principal = ?1 AND swarm_id = ?2)",
                 [principal(&reader.principal), swarm.to_string()],
-                |r| r.get(0),
+                |r| r.get::<_, bool>(0),
             )
-            .map_err(|e| sql_err(&e))?;
+            .map_err(|e| sql_err(&e))
+        })??;
         Ok(!granted)
     }
 
@@ -345,14 +355,18 @@ pub(crate) fn split<T>(
     Ok(damaged)
 }
 
-/// Whether a number is damaged that the writes of every Swarm take.
-fn shared_damage(c: &Connection) -> bool {
-    c.query_row(
+/// Whether a number is damaged that the writes of every Swarm take. A failed read does not say
+/// so: it would mark the whole ledger.
+fn shared_damage(c: &Connection) -> Result<bool, StoreError> {
+    let damaged = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM counters
             WHERE typeof(value) <> 'integer' OR value NOT BETWEEN 0 AND ?1)
             OR (SELECT count(*) FROM counters) < 3",
         [MAX_NUMBER.cast_signed()],
         |r| r.get(0),
-    )
-    .unwrap_or(true)
+    );
+    match damaged.map_err(|e| sql_err(&e)) {
+        Err(StoreError::Corrupt(_)) => Ok(true),
+        damaged => damaged,
+    }
 }

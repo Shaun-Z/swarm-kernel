@@ -985,7 +985,7 @@ A process of the same OS user can read the file (R1), and so can an agent with a
 
 **Tools.** `swarm_send`, `swarm_inbox`, `swarm_read`, `swarm_ack` and `swarm_info` stand for `message.send`, `message.inbox`, `message.get`, `message.ack`, and `session.info` with `session.members`. A result is one JSON text.
 
-- `status` is a fixed sentence about the kernel. What a member wrote stands only in `from_member`, and no error has any of it. Control, format and other invisible characters are written as `\uXXXX`.
+- `status` is a fixed sentence about the kernel. What a member wrote stands only in `from_member`, and no error has any of it; the names of members are chosen by members too. Control, format and other invisible characters are written as `\uXXXX`.
 - A message ID is written `<origin_node>:<origin_seq>`. The Swarm is always that of the credential.
 - `outcome` in the result of `swarm_read` is a fixed sentence too. It says to the sender and to the recipient what became of the message, also when it ended (§15.16).
 - **Size.** No result is longer than `--result-bytes` (8,192 to 1,048,576; default 16,384). Every message of a page that the kernel returned is in the result of `swarm_inbox`. One whose body does not fit has `body: null`, and `swarm_read` returns the body in parts. When the kernel refuses a cursor, the list starts again from the first message, and the result says so when it lists a message. An empty list says that nothing waits only when the call had neither a thread nor a cursor that the kernel accepted; otherwise it says what it looked at.
