@@ -328,8 +328,8 @@ mod tests {
             taken(&slot),
             Some(Between {
                 bob_open: true,
-                reset: Err(StoreError::Unavailable),
-                delivery: Err(StoreError::Unavailable),
+                reset: Err(StoreError::Locked),
+                delivery: Err(StoreError::Locked),
             })
         );
         let store = h.service.store();

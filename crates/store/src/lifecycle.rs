@@ -764,6 +764,11 @@ pub(crate) fn commit_in(
         if u.intent.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
+        if let Some(pin) = u.needs_session()
+            && !crate::live::is_there(tx, &w.swarm, pin)?
+        {
+            return Err(StoreError::Conflict);
+        }
         upsert_intent(tx, u)?;
     }
     if let Some(l) = &w.launch {
@@ -890,6 +895,11 @@ impl SqliteStore {
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Stores an intent as it is, also one that no request could issue any more.
+    pub fn seed_intent(&mut self, u: &IntentUpsert) -> Result<(), StoreError> {
+        upsert_intent(&self.conn, u)
+    }
+
     /// Adds the lineage records of ended members, and their IDs as used ones in one step.
     /// `commit_lifecycle` reads both tables for each member that ends, which takes minutes
     /// for a history of 50,000. Test fixtures only.

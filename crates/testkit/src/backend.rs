@@ -9,7 +9,7 @@ use swarm_kernel_core::asked::Used;
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
 use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperatorId, SwarmId, TransitionId};
-use swarm_kernel_core::lineage::{Intent, LifecycleWrite, LineageMember, Proposal};
+use swarm_kernel_core::lineage::{Intent, IntentUpsert, LifecycleWrite, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
     StoreError, SwarmRecord, WallMs,
@@ -53,6 +53,8 @@ pub trait FixtureStore: Store + Sized {
     fn remove_member_sessions(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
     /// Adds the lineage records of ended members with their used IDs, in one step.
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String>;
+    /// Stores an intent as it is, also one that no request could issue any more.
+    fn seed_intent(&mut self, u: IntentUpsert) -> Result<(), String>;
     /// What is stored with a used member ID.
     fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String>;
     /// Records a member that a fixture names, unless it has a record: any driver of the store
@@ -346,6 +348,9 @@ impl FixtureStore for MemoryStore {
         MemoryStore::seed_ended_lineage(self, members);
         Ok(())
     }
+    fn seed_intent(&mut self, u: IntentUpsert) -> Result<(), String> {
+        MemoryStore::seed_intent(self, &u).map_err(err)
+    }
     fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String> {
         Ok(MemoryStore::used_row(self, swarm, member))
     }
@@ -576,6 +581,9 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) -> Result<(), String> {
         SqliteStore::seed_ended_lineage(self, &members).map_err(err)
+    }
+    fn seed_intent(&mut self, u: IntentUpsert) -> Result<(), String> {
+        SqliteStore::seed_intent(self, &u).map_err(err)
     }
     fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Result<Option<Used>, String> {
         SqliteStore::used_row(self, swarm, member).map_err(err)

@@ -71,10 +71,10 @@ mod tests {
                 "generation": 1,
                 "activated_epoch": if state == "admitted" {Value::Null} else {json!(1)}})
         };
-        let message = |seq: u64, to: &str| {
+        let message = |seq: u64, from: &str, to: &str| {
             json!({"message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
                 "thread_id": "t1", "summary": "SECRET", "body": "SECRET",
-                "from_member_id": "lead", "to_member_id": to, "admitted_at_utc_ms": NOW})
+                "from_member_id": from, "to_member_id": to, "admitted_at_utc_ms": NOW})
         };
         let delivery = |id: &str, seq: u64, state: &str| {
             json!({"delivery_id": id, "message_id": {"swarm_id": SWARM, "origin_node": NODE,
@@ -104,7 +104,7 @@ mod tests {
                 "grants": [{"capability": "files.read", "scope": ["src/**"]}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "reasons": ["disabled", "pool"]}],
-            "messages": [message(1, "bob"), message(2, "old"), message(3, "old")],
+            "messages": [message(1, "carol", "bob"), message(2, "lead", "old"), message(3, "lead", "old")],
             "deliveries": [delivery(DELIVERY, 1, "uncertain"),
                 delivery("dlv_1123456789ABCDEFGHJKMNPQRS", 2, "uncertain"),
                 delivery("dlv_2123456789ABCDEFGHJKMNPQRS", 3, "handed_off")],

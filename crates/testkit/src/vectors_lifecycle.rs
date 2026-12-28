@@ -448,7 +448,12 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             .partition(|m| m.state == LineageState::Terminated);
         w.lineage = rest;
         store.seed_ended_lineage(ended)?;
+        // The state of a fixture is given: an open `reset` may name a session that is over.
+        let intents = std::mem::take(&mut w.intents);
         store.commit_lifecycle(w).map_err(|e| e.to_string())?;
+        for u in intents {
+            store.seed_intent(u)?;
+        }
     }
     for l in items(fixture, "launches") {
         let swarm = swarm_of(l, default)?;

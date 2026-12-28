@@ -222,7 +222,7 @@ Additional rules:
 | `not_found` | The resource does not exist or is not visible to the caller (indistinguishable) |
 | `invalid_params` | Schema violation |
 | `conflict` | Idempotency key reused with a different request fingerprint, or a stale expected revision or epoch |
-| `busy` | Backpressure; `data.retry_after_ms` |
+| `busy` | Backpressure, or another process holds the write lock of the ledger, so nothing of the request was stored; `data.retry_after_ms` |
 | `stale_lease` | A driver report for a non-current `lease_epoch` |
 | `corrupt_store` | Integrity failure detected; the operation is refused |
 | `internal` | Unexpected kernel failure; no details are leaked |
@@ -382,6 +382,8 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 - `abandon` → `failed`.
 - `cancel` → `expired`, with `outcome_unknown` as it was. It asks no policy, so it reaches every message that waits. It only takes something away, so it needs no approval (§12.4).
 - `requeue` → `queued`, with `outcome_unknown` kept `true`. When the last driver that leased the delivery did not declare `idempotent_deliver`, the request MUST carry `accept_duplicate: true`, or it gets `conflict`.
+  - The sender must pass the check that the next lease makes (above), because that lease would only settle the message again. Otherwise the call changes nothing and gets `forbidden` with `not_live` when the sender is no member any more, or with the right that it lacks (`not_granted`, `invalid_chain`). A recipient that is no member any more has no session, so the call gets `conflict` / `owner_changed` (§15.9), which is checked first. `operator approve` refuses a requeue that would get one of these before it asks for the passphrase, says why, and names `abandon`.
+  - A sender that has no session, that was reset or whose session is only suspended passes.
 - The result is the `state` after the action with both marks (§15.16). `outcome_unknown: true` is there after every `abandon` and every `requeue`, and after a `cancel` of a message that waited again after a lease that may have delivered it.
 - Every action writes an audit event naming the operator. `accept_duplicate` with another action than `requeue` gets `invalid_params`.
 
@@ -1416,6 +1418,8 @@ All values of `data.reason` in the core (`schema/error.json`; §15.15 says what 
 | `invalid_params` | `self_target`, `generated_member_in_policy`, `plan_incomplete`, `plan_invalid` |
 | `busy` | `credential_limit` |
 
+**A change by somebody else is not a `conflict` of the caller.** `principal revoke` and other commands write to the ledger while a request runs. When one of them changes what a `member.terminate`, `member.reset`, `policy.commit` or `delivery.resolve` rests on after its checks and before its write, that write stores nothing, and the kernel runs the request once more on the new state. The caller gets the answer for that state: a request that names a session or a revision which is no longer current gets its usual refusal. When the same happens to the second run, the answer is `busy` with `retry_after_ms`, and nothing is stored.
+
 `not_found` has the shape of §6, and so has `busy` in every other case. A `forbidden` reason never reveals resources of another Swarm (§6).
 
 The `reason` of an intent that the kernel ended: `superseded`, `expired`, `dependency_failed`, `abandoned` (§15.8). It appears in `intent.list`, in audit events and in the settlement results. The audit event of a delivery also names `member_terminated` (§14.6) and `owner_changed` (§15.9). `EXT-PASEO.md` §14.13 has the reasons that only the extension gives.
@@ -1662,12 +1666,12 @@ A session principal never binds, leases, reports, spawns, terminates, resolves o
     - the member's end.
 
     A `create` never replaces it, because a `create` requires that the member has no current session, at issue (§14.8) and again at its bind (§15.8). Replacing a pull-only session issues no `archive`, because nothing native exists.
-  - **Removal and termination.** When the member is removed from the policy, terminated (any reason) or ends as `never_bound` while its current session is pull-only, that session ends in the same transaction, with its credentials. No `archive` intent is issued: no attachment could execute it, and nothing native exists. Its deliveries follow the §8 authorization-loss rule as for every ended member. One exception: an operator can requeue an `uncertain` delivery that an ended member sent, with `delivery.resolve` and `accept_duplicate: true` (§8). That is an approved call that names the delivery.
+  - **Removal and termination.** When the member is removed from the policy, terminated (any reason) or ends as `never_bound` while its current session is pull-only, that session ends in the same transaction, with its credentials. No `archive` intent is issued: no attachment could execute it, and nothing native exists. Its deliveries follow the §8 authorization-loss rule as for every ended member. No approval queues a delivery again whose sender ended (§8 `delivery.resolve`).
   - **A commit that removes a member reads every delivery of the Swarm.** A damaged row, also of a finished delivery, therefore stops the commit; it changes nothing and marks the Swarm (§15.11).
   - **Resets.** A pull-only session has no attachment, so the §15.8 rule "a same-kind reset waits for the owner" can never be met by a driver. `member.reset` of a member whose current session is pull-only gets `conflict` / `kind_change_gated` (§15.8), whatever launch an earlier driver session left behind. Only another `session.open` or a gated `policy.commit` plan with a `reset` entry naming a driver's `binding_kind` replaces it. So no token-only call moves a pull-only member onto a driver.
   - It cannot be `parent` or `actor` of a driver call, because only a driver attests those and no driver owns it. A pull-only member therefore cannot spawn or terminate.
 - **A session ends.** Its epoch stops being current without a new epoch, which is the same state as a member whose session was revoked by a later bind, except that no later session exists. A `create` intent (§15.8) is the way back.
-  - **Stale resets end with it.** In the transaction that ends a session (by `session.end`, `driver.detach` with `end_sessions`, an `archive` `done`, the revocation of its owner, removal or termination), every open `reset` intent whose `expected_session` is that session ends by the one rule of §14.7. One that may have run becomes `failed` / `superseded` with a `cleanup` pinned as §15.8 says. Any other becomes `cancelled` / `superseded`. Nothing waits for `intent.resolve` or expiry. What could not be read then is settled after the repair ("Damaged records" above). It is the rule of §14.7 "Revocation" for an `expected_session` that stops being current.
+  - **Stale resets end with it.** In the transaction that ends a session (by `session.end`, `driver.detach` with `end_sessions`, an `archive` `done`, the revocation of its owner, removal or termination), every open `reset` intent whose `expected_session` is that session ends by the one rule of §14.7. One that may have run becomes `failed` / `superseded` with a `cleanup` pinned as §15.8 says. Any other becomes `cancelled` / `superseded`. Nothing waits for `intent.resolve` or expiry. What could not be read then is settled after the repair ("Damaged records" above). It is the rule of §14.7 "Revocation" for an `expected_session` that stops being current. The transaction that stores a new `reset` or `rebind` compares that its `expected_session` is still current, so none opens for a session that `principal revoke` ended while the request ran.
   - **End reasons.** The kernel records why each session ended, for `swarm.status` and the audit (`session.ended`): the `session.end` reasons `archived`, `exited` and `lost`, and the kernel's own `revoked` (the revocation of the driver or operator that owns the session), `terminated` and `authority_changed`. `terminated` is the end of a member's session by termination (`member.terminate`) or by its removal from the policy; it is internal and is not a `session.end` reason on the wire. `authority_changed` is the end of a session because the authority of its Swarm changed, which only an extension does; it is internal in the same way.
 
 ### 15.5 Creating a Swarm
@@ -1782,6 +1786,8 @@ A credential's effective grants at a request are the intersection of the member'
     - in the transaction that changes the recipient's current session (a bind, a `session.open`, or the end of the session), for every bound delivery of the recipient;
     - at every exit from `dispatching` that does not reach a terminal state (a lapse, a retryable refusal, `not_attempted` evidence, the revocation of §14.2), for that delivery, so a lease that was still open when the session changed is caught when it closes;
     - at `delivery.resolve` `requeue` (below).
+
+    For the last two, the transaction that stores the change also compares that the recipient still has a session. If `principal revoke` ended it since the check, nothing is stored and the check runs again.
 
     A bound delivery found outside its domain becomes **stranded** in that transaction: it enters `uncertain` (or stays there) with the stranded mark and the reason `owner_changed` in its audit event, and `outcome_unknown` stays set. A `dispatching` delivery is not stranded while its lease is open; the check runs when the lease ends. The mark is permanent: a stranded delivery is never leased again, also not when the recipient later returns to the domain, because a requeue could repeat a handoff the harness cannot recognise. When `member.terminate` settles a delivery and the recipient's session cannot be read, the delivery counts as outside its domain (§15.11). This is intended, not a defect: a recipient that returns to the old domain still receives the message, but by pulling it (`message.inbox`, then `message.ack`), not by a push.
   - **How a stranded delivery ends.** It stays visible to the recipient's session principals through `message.inbox` and is settled only by:

@@ -41,7 +41,9 @@ use std::sync::Arc;
 use crate::damage::served;
 use opening::Found;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord};
 use swarm_kernel_core::availability::AvailabilityWrite;
 use swarm_kernel_core::binding::{
@@ -1042,10 +1044,11 @@ impl SqliteStore {
             return Ok(out);
         }
         self.end_reads()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| sql_err(&e))?;
+        let begun = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate);
+        let tx = match begun {
+            Ok(tx) => tx,
+            Err(e) => return Err(self.not_begun(&e)),
+        };
         // The fence is read under the write lock, so a revocation or rotation that
         // committed while this write waited for the lock is seen here.
         if let Err(e) = check_fence(&tx, fence.as_ref(), &relied) {
@@ -2582,6 +2585,13 @@ pub(crate) fn apply_transitions(
         if record.status != w.expected || record.lease_epoch != w.expected_lease {
             return Err(StoreError::Conflict);
         }
+        if w.revives(&record.domain) {
+            return Err(StoreError::Conflict);
+        }
+        let swarm = &record.message_id.swarm;
+        if w.needs_session(&record.domain) && !live::has_one(tx, swarm, &record.recipient)? {
+            return Err(StoreError::Conflict);
+        }
         let lease_open =
             !w.close_lease && lease_open_after(record.lease_open, w.expected.state, w.next.state);
         let (epoch, holder) = match w.lease {
@@ -3222,9 +3232,9 @@ impl PrincipalStore for SqliteStore {
         }
         self.check_integrity_point()?;
         self.end_reads()?;
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|e| sql_err(&e))?;
+        if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
+            return Err(self.not_begun(&e));
+        }
         self.held = true;
         Ok(())
     }

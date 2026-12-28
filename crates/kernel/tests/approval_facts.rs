@@ -688,6 +688,40 @@ mod tests {
         w.call("operator", "delivery.resolve", &second).unwrap();
     }
 
+    /// SPEC §8: the next lease would settle the message again, so nobody is asked to approve it.
+    #[test]
+    fn a_requeue_that_no_lease_would_deliver_is_not_shown() {
+        let resolve = |action: &str| {
+            let mut p = json!({"swarm_id": SWARM, "delivery_id": DELIVERY, "action": action,
+                "operation_id": action});
+            if action == "requeue" {
+                p["accept_duplicate"] = json!(true);
+            }
+            p
+        };
+        let (without_bob, mut without_right) = (policy(&["lead"]), policy(&["lead", "bob"]));
+        without_right["roles"][0]["grants"] = json!([]);
+        for (next, why) in [
+            (without_bob, "its sender \"bob\" is no member any more"),
+            (
+                without_right,
+                "its sender \"bob\" may no longer write to \"lead\"",
+            ),
+        ] {
+            let mut w = uncertain_message();
+            assert!(w.approve("delivery.resolve", &resolve("requeue")).is_ok());
+            let mut p = w.commit(&["lead"], json!([]));
+            p["policy"] = next;
+            w.approve("policy.commit", &p).unwrap();
+            w.call("operator", "policy.commit", &p).unwrap();
+            let told = w.approve("delivery.resolve", &resolve("requeue"));
+            let told = told.unwrap_err();
+            assert!(told.contains(why), "{told}");
+            assert!(told.contains("abandon"), "{told}");
+            assert!(w.approve("delivery.resolve", &resolve("abandon")).is_ok());
+        }
+    }
+
     /// Every fact of SPEC §12.4 is in the digest, and so is the method. No request can change
     /// the parent or the generation of a used ID, so only this test shows that they are bound.
     #[test]

@@ -17,6 +17,7 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy};
+use swarm_kernel_core::traits::DeliveryRecord;
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::lifecycle::ResolveAction;
 
@@ -144,6 +145,21 @@ impl<S: Store> Service<S> {
                 }),
             _ => Some(Facts::None),
         })
+    }
+
+    /// Why nobody can queue `d` again, for `operator approve`: `not_found` when its recipient is
+    /// gone, otherwise what the sender lacks. A resolve compares it again.
+    pub fn requeue_refusal(&self, d: &DeliveryRecord) -> Result<Option<KernelError>, KernelError> {
+        let swarm = &d.message_id.swarm;
+        let Some(policy) = self.committed_policy(swarm)? else {
+            return Err(self.missing("policy"));
+        };
+        let members = self.members_under(swarm, Arc::new(policy))?;
+        match self.sender_may_still(d, &members) {
+            Ok(()) => Ok(None),
+            Err(e @ (KernelError::NotFound | KernelError::Refused(_))) => Ok(Some(e)),
+            Err(e) => Err(e),
+        }
     }
 
     /// The live generated members that a commit of `next` ends, deepest first, for the summary

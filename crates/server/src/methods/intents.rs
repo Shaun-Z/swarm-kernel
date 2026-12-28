@@ -1273,11 +1273,15 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ member.reset
 
     pub(crate) fn member_reset(&mut self, caller: &Caller, p: MemberResetParams) -> Outcome {
+        self.once_more(|s| s.reset_once(caller, &p))
+    }
+
+    fn reset_once(&mut self, caller: &Caller, p: &MemberResetParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberReset, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

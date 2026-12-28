@@ -106,7 +106,7 @@ fn denied(reason: DenyReason) -> KernelError {
     }
 }
 
-fn check(decision: Decision) -> Result<(), KernelError> {
+pub(super) fn check(decision: Decision) -> Result<(), KernelError> {
     match decision {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(denied(reason)),
@@ -935,6 +935,25 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: MemberTerminateParams,
     ) -> Outcome {
+        self.once_more(|s| s.terminate_once(caller, &p))
+    }
+
+    /// Runs `request`, and once more when the store refused its write because what it rests on
+    /// changed after its checks (`principal revoke` in another process). The second run answers
+    /// for the state that it finds, so a caller sees `conflict` for its own stale revision only,
+    /// and is asked to try again when that happens twice. A refused write stores nothing.
+    pub(crate) fn once_more(&mut self, mut request: impl FnMut(&mut Self) -> Outcome) -> Outcome {
+        let first = request(self);
+        if !matches!(&first, Err(e) if e.is_lost_race()) {
+            return first;
+        }
+        match request(self) {
+            Err(e) if e.is_lost_race() => Err(self.busy()),
+            other => other,
+        }
+    }
+
+    fn terminate_once(&mut self, caller: &Caller, p: &MemberTerminateParams) -> Outcome {
         let swarm = p.swarm_id.0;
         let scope = p.scope.0;
         // The operator's scopes only remove power; `one` is a driver's call.
@@ -948,7 +967,7 @@ impl<S: Store> Service<S> {
             return Err(KernelError::Forbidden);
         }
         let key = Self::op_key(caller, Method::MemberTerminate, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

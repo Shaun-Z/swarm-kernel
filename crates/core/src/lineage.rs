@@ -698,6 +698,18 @@ pub struct IntentUpsert {
     pub expected: Option<(IntentState, u64)>,
 }
 
+impl IntentUpsert {
+    /// The session that a new intent replaces. The store requires that it is still current,
+    /// inside the transaction: `principal revoke` can end it in another process after the
+    /// plan, and settles only the intents that it finds (SPEC §15.4).
+    #[must_use]
+    pub fn needs_session(&self) -> Option<SessionPin> {
+        let replaces = matches!(self.intent.kind, IntentKind::Reset | IntentKind::Rebind);
+        let new = self.expected.is_none() && replaces;
+        self.intent.expected_session.filter(|_| new)
+    }
+}
+
 /// The approved launch of a member generation (§14.8 `member.reset`, §15.8): the
 /// digests and the `binding_kind` of its last completed `create` or `reset`.
 /// Configured members use generation 0.

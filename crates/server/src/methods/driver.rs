@@ -31,7 +31,7 @@ use swarm_kernel_proto::wire::{
 use super::Outcome;
 use super::domain::session_domain;
 use super::intents::session_kind;
-use super::lifecycle::refused;
+use super::lifecycle::{check, refused};
 use super::page::{ENVELOPE, encoded_len};
 use crate::caller::Caller;
 use crate::content::{record, told};
@@ -1274,10 +1274,38 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: DeliveryResolveParams,
     ) -> Outcome {
+        self.once_more(|s| s.resolve_once(caller, &p))
+    }
+
+    /// Refuses with what [`sender_allowed`] finds lost, because the next lease would only end
+    /// the delivery again. A sender without a session, or with a suspended one, may still send.
+    pub(crate) fn sender_may_still(
+        &self,
+        d: &DeliveryRecord,
+        members: &Members,
+    ) -> Result<(), KernelError> {
+        let live = self.live_among(&d.message_id.swarm, members)?;
+        if sender_allowed(members, &live, d) != SenderCheck::Lost {
+            return Ok(());
+        }
+        if !members.reachable(&d.recipient) {
+            return Err(not_found());
+        }
+        let chain = live.assuming(&d.sender);
+        let to = Action::MessageSend { to: &d.recipient };
+        check(authorize(
+            &members.effective(),
+            &chain.once_accepted(),
+            &d.sender,
+            to,
+        ))
+    }
+
+    fn resolve_once(&mut self, caller: &Caller, p: &DeliveryResolveParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::DeliveryResolve, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -1318,6 +1346,9 @@ impl<S: Store> Service<S> {
             if !may_requeue(&d.domain, current.as_ref()) {
                 return Err(refused(Reason::OwnerChanged));
             }
+            // Not for a sender that the next lease would refuse (SPEC §8).
+            let members = self.members(&swarm)?.ok_or_else(not_found)?;
+            self.sender_may_still(&d, &members)?;
         }
         let last = DriverTraits {
             idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),

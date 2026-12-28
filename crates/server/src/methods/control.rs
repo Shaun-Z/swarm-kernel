@@ -154,10 +154,14 @@ impl<S: Store> Service<S> {
     }
 
     pub(crate) fn policy_commit(&mut self, caller: &Caller, p: PolicyCommitParams) -> Outcome {
+        self.once_more(|s| s.policy_commit_once(caller, &p))
+    }
+
+    fn policy_commit_once(&mut self, caller: &Caller, p: &PolicyCommitParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::PolicyCommit, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -167,7 +171,7 @@ impl<S: Store> Service<S> {
             .map_err(|_| invalid("the policy is not valid"))?;
         // `kernel` Swarms: lineage rules and the Apply plan, committed with the
         // policy (SPEC §14.5, §14.8).
-        let lifecycle = self.kernel_policy_commit(&swarm, &next, &p, caller)?;
+        let lifecycle = self.kernel_policy_commit(&swarm, &next, p, caller)?;
         let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if p.expected_revision.get() != current {
             return Err(KernelError::Conflict("expected_revision is not current"));

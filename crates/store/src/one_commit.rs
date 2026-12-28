@@ -13,7 +13,7 @@ use std::cell::Cell;
 
 use swarm_kernel_core::traits::StoreError;
 
-use crate::SqliteStore;
+use crate::{SqliteStore, sql_err};
 
 /// The read transaction that this module has open on the connection. A transaction that somebody
 /// else opened, such as held writes, is one commit already and is not in here.
@@ -102,6 +102,20 @@ impl SqliteStore {
         }
         self.reads.open.set(Open::Nothing);
         done
+    }
+
+    /// A `BEGIN IMMEDIATE` failed. It can do so in its last step, and then the transaction is
+    /// open and has the write lock, which no other process could get until this one ends.
+    pub(crate) fn not_begun(&self, e: &rusqlite::Error) -> StoreError {
+        if !self.conn.is_autocommit() {
+            self.reads.open.set(Open::One);
+            // What fails here is tried again before the next read or write.
+            let _ = self.end_reads();
+        }
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy) => StoreError::Locked,
+            _ => sql_err(e),
+        }
     }
 
     /// See [`swarm_kernel_core::traits::DamageStore::read_together`].

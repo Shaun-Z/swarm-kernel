@@ -16,7 +16,7 @@ use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord, SwarmOrigin
 use swarm_kernel_core::binding::intent_may_have_run;
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ext_paseo::READ_METHODS;
 use swarm_kernel_core::ext_paseo::shadow::{WindowRecord, WindowState};
 use swarm_kernel_core::ext_paseo::switch::ConfirmedDifference;
@@ -330,7 +330,7 @@ fn body<S: Store>(
         Params::PolicyCommit(p) => return commit_lines(service, *p, facts),
         Params::MemberApprove(p) => approve_lines(service, p)?.into(),
         Params::IntentResolve(p) => intent_lines(service, p)?.into(),
-        Params::DeliveryResolve(p) => delivery_lines(store, p)?.into(),
+        Params::DeliveryResolve(p) => delivery_lines(service, p)?.into(),
         Params::SessionOpen(p) => open_lines(service, *p)?.into(),
         Params::SessionCredentialIssue(p) => issue_lines(store, *p)?.into(),
         _ => {
@@ -1318,7 +1318,11 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
     Ok(lines)
 }
 
-fn delivery_lines<S: Store>(store: &S, p: DeliveryResolveParams) -> Result<Lines, String> {
+fn delivery_lines<S: Store>(
+    service: &Service<S>,
+    p: DeliveryResolveParams,
+) -> Result<Lines, String> {
+    let store = service.store();
     let DeliveryResolveParams {
         swarm_id,
         delivery_id,
@@ -1326,6 +1330,7 @@ fn delivery_lines<S: Store>(store: &S, p: DeliveryResolveParams) -> Result<Lines
         accept_duplicate,
         operation_id: _, // in the head
     } = p;
+    let again = action == wire::ResolveAction::Requeue;
     let (action, effect) = match action {
         wire::ResolveAction::Cancel => return Err("a cancel needs no approval".to_owned()),
         wire::ResolveAction::Abandon => (
@@ -1346,6 +1351,20 @@ fn delivery_lines<S: Store>(store: &S, p: DeliveryResolveParams) -> Result<Lines
         return Err(format!(
             "only an uncertain delivery can be resolved; this one is {}",
             d.status.state.as_str()
+        ));
+    }
+    if again && let Some(why) = service.requeue_refusal(&d).map_err(unreadable)? {
+        let (from, to) = (quoted(d.sender.as_str()), quoted(d.recipient.as_str()));
+        let why = match why {
+            KernelError::NotFound => format!("its recipient {to} is no member any more"),
+            KernelError::Refused(Reason::NotLive) => {
+                format!("its sender {from} is no member any more")
+            }
+            _ => format!("its sender {from} may no longer write to {to}"),
+        };
+        return Err(format!(
+            "the message cannot be delivered again: {why}. To close the delivery, use the \
+             action abandon"
         ));
     }
     Ok(vec![

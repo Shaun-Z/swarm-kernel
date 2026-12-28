@@ -23,7 +23,7 @@ mod tests {
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, Prepared, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -45,6 +45,12 @@ mod tests {
             Some(result) => Ok(Value::Object(result.clone())),
             None => Err(r.code().unwrap().to_owned()),
         }
+    }
+
+    fn one(h: &H, sql: &str) -> String {
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = Connection::open(file).unwrap();
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
     /// `lead` and the generated member `gen` have a session each, with a message under way.
@@ -508,5 +514,542 @@ mod tests {
         assert!(!store.read_together(false), "the outer read goes on");
         panics();
         assert!(!store.read_together(false), "a read that panicked goes on");
+    }
+
+    // ------------------------------------------------ what a write rests on is still so
+
+    /// Asks `ask` with the revocation at each `stride`-th step, runs the command afterwards if it
+    /// did not fit in, and `check`s what is left. Returns every different answer.
+    fn write_beside_a_revocation(
+        ready: &Prepared,
+        stride: u64,
+        ask: impl Fn(&mut H) -> String + Sync,
+        check: impl Fn(&mut H, &str) + Sync,
+    ) -> BTreeSet<String> {
+        at_steps(ready, stride, |mut h, at| {
+            h.faults.hook("never", || {});
+            let left = Arc::new(AtomicU64::new(0));
+            let handler = revoke_at(&left, Command::of(&h));
+            h.service.store_mut().at_each_step(handler).unwrap();
+            left.store(at, Ordering::Relaxed);
+            let answer = ask(&mut h);
+            let reached = left.swap(0, Ordering::Relaxed) == 0;
+            if !reached {
+                assert!(Command::of(&h).run(), "step {at}: the kernel kept the lock");
+            }
+            check(&mut h, &format!("step {at}: {answer}"));
+            (reached, answer)
+        })
+    }
+
+    fn count(h: &H, sql: &str) -> i64 {
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = Connection::open(file).unwrap();
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// SPEC §15.4 "Stale resets end with it": also when the session ends while the request for the
+    /// reset runs.
+    #[test]
+    fn no_reset_waits_for_a_session_that_is_over() {
+        let h = world();
+        let (swarm, member) = (SWARM.parse().unwrap(), "gen".parse().unwrap());
+        let gen_ = h
+            .service
+            .store()
+            .latest_session(&swarm, &member)
+            .unwrap()
+            .unwrap();
+        let session = json!({"session_id": gen_.session_id.to_string(), "epoch": 1});
+        let p = json!({"swarm_id": SWARM, "member_id": "gen", "expected_session": session,
+            "replay_key": "again", "operation_id": "reset"});
+        let ready = h.prepared().unwrap();
+        let ask = |h: &mut H| match call(h, "operator", "member.reset", &p) {
+            Ok(_) => "ok".to_owned(),
+            Err(code) => code,
+        };
+        let answers = write_beside_a_revocation(&ready, 3, ask, |h, step| {
+            assert_eq!(count(h, STRANGE_RESETS), 0, "{step}");
+        });
+        println!("{answers:?}");
+        assert!(answers.contains("ok"));
+        assert!(!answers.contains("unavailable"), "{answers:?}");
+    }
+
+    /// The human's approval for this one request, and the caller sends it.
+    fn approved(h: &mut H, method: &str, p: &Value) -> String {
+        h.approve("operator", method, p).unwrap();
+        match call(h, "operator", method, p) {
+            Ok(_) => "ok".to_owned(),
+            Err(code) => code,
+        }
+    }
+
+    const STRANGE_RESETS: &str = "SELECT count(*) FROM intents AS i WHERE i.kind = 'reset'
+        AND i.state NOT IN ('done', 'failed', 'cancelled') AND NOT EXISTS
+        (SELECT 1 FROM sessions AS s WHERE s.session_id = i.expected_session)";
+    const UNMARKED: &str = "SELECT count(*) FROM deliveries AS d WHERE d.state = 'dispatching' OR
+        d.state IN ('queued', 'uncertain') AND d.outcome_unknown = 1 AND d.stranded = 0
+        AND NOT EXISTS (SELECT 1 FROM sessions AS s WHERE s.member = d.recipient)";
+    /// A stranded delivery waits for no lease, so such a row counts as damaged.
+    const WAITS_STRANDED: &str =
+        "SELECT count(*) FROM deliveries WHERE state = 'queued' AND stranded = 1";
+
+    /// The same for the reset of an Apply plan (SPEC §14.8).
+    #[test]
+    fn no_reset_of_a_plan_waits_for_a_session_that_is_over() {
+        let h = world();
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let stored = h.service.store().policy(&SWARM.parse().unwrap()).unwrap();
+        let stored = stored.unwrap();
+        let policy: PolicyWire = serde_json::from_slice(&stored.policy).unwrap();
+        let p = json!({"swarm_id": SWARM, "expected_revision": stored.revision,
+            "digest": digest("d"), "policy": policy, "operation_id": "commit",
+            "publication": {"publication_digest": digest("e"), "binding_kind": "paseo",
+                "replay_key": "publication"},
+            "plan": [{"action": "reset", "member_id": "lead", "binding_kind": "paseo",
+                "expected_session": {"session_id": LEAD, "epoch": 1},
+                "launch_digest": digest("b"), "prompt_digest": digest("c"),
+                "replay_key": "plan"}]});
+        let ready = h.prepared().unwrap();
+        let ask = |h: &mut H| approved(h, "policy.commit", &p);
+        let answers = write_beside_a_revocation(&ready, 7, ask, |h, step| {
+            assert_eq!(count(h, STRANGE_RESETS), 0, "{step}");
+        });
+        // The plan names a session that is over.
+        let all = ["ok", "invalid_params"].map(String::from);
+        assert_eq!(answers, BTreeSet::from(all));
+    }
+
+    /// A `requeue` rests on the session of the recipient as well.
+    #[test]
+    fn a_requeue_beside_a_revocation_strands_its_delivery() {
+        let mut h = world();
+        call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        h.clock.advance(10 * 60_000);
+        h.service.tick().unwrap();
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = Connection::open(file).unwrap();
+        let sql = "SELECT delivery_id, state FROM deliveries";
+        let (id, state): (String, String) =
+            (db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+        assert_eq!(state, "uncertain");
+        drop(db);
+        let p = json!({"swarm_id": SWARM, "delivery_id": id, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "requeue"});
+        let ready = h.prepared().unwrap();
+        // Also the request that loses the race is told why, because it is run again.
+        let ask = |h: &mut H| {
+            h.approve("operator", "delivery.resolve", &p).unwrap();
+            let c = h.caller("operator").unwrap().on(ConnectionId(1));
+            let r = h.call(&c, "delivery.resolve", &p);
+            let raw: Value = serde_json::from_slice(&r.raw).unwrap();
+            let reason = raw["error"]["data"]["reason"].as_str();
+            r.code()
+                .map_or("ok".to_owned(), |code| format!("{code} {reason:?}"))
+        };
+        let answers = write_beside_a_revocation(&ready, 3, ask, |h, step| {
+            assert_eq!(count(h, UNMARKED), 0, "{step}");
+            assert_eq!(count(h, WAITS_STRANDED), 0, "{step}");
+        });
+        let all = ["ok", "conflict Some(\"owner_changed\")"].map(String::from);
+        assert_eq!(answers, BTreeSet::from(all));
+    }
+
+    /// SPEC §8: a session that is only suspended may be accepted again, so its message may wait.
+    #[test]
+    fn a_suspended_sender_has_not_lost_its_right() {
+        let mut h = world();
+        call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        h.clock.advance(10 * 60_000);
+        h.service.tick().unwrap();
+        let id = one(&h, "SELECT delivery_id FROM deliveries");
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let suspend = "UPDATE sessions SET suspended = 1 WHERE member = 'lead'";
+        let db = Connection::open(file).unwrap();
+        assert_eq!(db.execute(suspend, []).unwrap(), 1);
+        let p = json!({"swarm_id": SWARM, "delivery_id": id, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "requeue"});
+        assert_eq!(approved(&mut h, "delivery.resolve", &p), "ok");
+        let leased = call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        assert_eq!(leased["leases"], json!([]));
+        assert_eq!(one(&h, "SELECT state FROM deliveries"), "queued");
+    }
+
+    /// The driver refuses a message for now that an earlier driver may have handed over.
+    #[test]
+    fn a_refusal_for_now_beside_a_revocation_strands_its_delivery() {
+        let mut h = world();
+        call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        h.clock.advance(10 * 60_000);
+        h.service.tick().unwrap();
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = Connection::open(file).unwrap();
+        let sql = "SELECT delivery_id FROM deliveries";
+        let id: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        drop(db);
+        let p = json!({"swarm_id": SWARM, "delivery_id": id, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "requeue"});
+        assert_eq!(approved(&mut h, "delivery.resolve", &p), "ok");
+        let leased = call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        assert_eq!(leased["leases"].as_array().unwrap().len(), 1);
+        let p = json!({"delivery_id": id, "lease_epoch": 2,
+            "outcome": {"kind": "refused", "retryable": true}});
+        let ready = h.prepared().unwrap();
+        let ask = |h: &mut H| match call(h, "driver", "driver.report", &p) {
+            Ok(r) => r["state"].as_str().unwrap().to_owned(),
+            Err(code) => code,
+        };
+        let answers = write_beside_a_revocation(&ready, 3, ask, |h, step| {
+            // One whose lease is open is looked at when that ends.
+            let waits = "SELECT count(*) FROM deliveries WHERE state = 'queued'
+                AND recipient NOT IN (SELECT member FROM sessions)";
+            assert_eq!(count(h, waits), 0, "{step}");
+        });
+        // The driver that reports is the one that is revoked, and its write sees that.
+        let all = ["queued", "unauthenticated"].map(String::from);
+        assert_eq!(answers, BTreeSet::from(all));
+    }
+
+    /// SPEC §15.9: a lease that ends after the session of the recipient strands the delivery.
+    #[test]
+    fn a_lease_that_ends_beside_a_revocation_strands_its_delivery() {
+        let mut h = world();
+        let leased = call(&mut h, "driver", "driver.lease", &json!({"max": 1})).unwrap();
+        assert_eq!(leased["leases"].as_array().unwrap().len(), 1);
+        let ready = h.prepared().unwrap();
+        let answers = write_beside_a_revocation(
+            &ready,
+            3,
+            |h| {
+                h.clock.advance(60 * 60_000);
+                format!("{}", h.service.tick().is_ok())
+            },
+            |h, step| {
+                h.service.tick().unwrap();
+                assert_eq!(count(h, UNMARKED), 0, "{step}");
+            },
+        );
+        assert_eq!(answers, BTreeSet::from(["true".to_owned()]));
+    }
+
+    /// The write that meets the revocation is refused, and the same pass ends the lease of the
+    /// driver that is gone. The lease of another delivery ends in that pass as well.
+    #[test]
+    fn a_lease_that_meets_a_revocation_holds_up_no_other() {
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack"]})
+        };
+        let member = |id: &str| json!({"member_id": id, "role_id": "boss", "pool": "p"});
+        let session = |id: &str, member: &str, driver: &str| json!({"session_id": id, "member_id": member, "driver_id": driver, "epoch": 1});
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "boss",
+                    "grants": [{"capability": "team.message", "scope": "*"}]}],
+                "members": [member("lead"), member("bob")],
+                "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": driver(DRV), "other": driver(OTHER)},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "sessions": [session(LEAD, "lead", DRV), session(GEN, "bob", OTHER)]
+        }))
+        .unwrap();
+        for (who, from, to) in [("driver", LEAD, "bob"), ("other", GEN, "lead")] {
+            let attach = json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": format!("attach-{who}")});
+            call(&mut h, who, "driver.attach", &attach).unwrap();
+            let send = json!({"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1},
+                "to": to, "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": who});
+            call(&mut h, who, "message.send", &send).unwrap();
+        }
+        for who in ["driver", "other"] {
+            let leased = call(&mut h, who, "driver.lease", &json!({"max": 1})).unwrap();
+            assert_eq!(leased["leases"].as_array().unwrap().len(), 1, "{who}");
+        }
+        h.service.store_mut().seed_switches().unwrap();
+        let ready = h.prepared().unwrap();
+        let of = |state: &str, to: &str| {
+            format!(
+                "SELECT count(*) FROM deliveries WHERE state = '{state}' AND recipient = '{to}'"
+            )
+        };
+        let ask = |h: &mut H| {
+            h.clock.advance(10 * 60_000);
+            h.service.tick().unwrap();
+            assert_eq!(
+                count(h, &of("uncertain", "bob")),
+                1,
+                "the lease of the other driver"
+            );
+            format!("{} still leased", count(h, &of("dispatching", "lead")))
+        };
+        let answers = write_beside_a_revocation(&ready, 3, ask, |h, step| {
+            h.service.tick().unwrap();
+            assert_eq!(count(h, &of("uncertain", "lead")), 1, "{step}");
+            assert_eq!(count(h, UNMARKED), 0, "{step}");
+        });
+        assert_eq!(answers, BTreeSet::from(["0 still leased".to_owned()]));
+    }
+
+    /// Power goes at both places at once, and neither stops the other.
+    #[test]
+    fn a_revocation_does_not_stop_a_stop_all() {
+        let ready = world().prepared().unwrap();
+        for scope in ["stop_all", "remove"] {
+            let mut p = json!({"swarm_id": SWARM, "scope": scope, "operation_id": "stop"});
+            if scope == "remove" {
+                p["target_member_id"] = json!("gen");
+            }
+            let ask = |h: &mut H| match call(h, "operator", "member.terminate", &p) {
+                Ok(_) => "ok".to_owned(),
+                Err(code) => code,
+            };
+            let answers = write_beside_a_revocation(&ready, 3, ask, |h, step| {
+                let left = "SELECT count(*) FROM lineage WHERE state <> 'terminated'";
+                assert_eq!(count(h, left), 0, "{step}");
+            });
+            assert_eq!(answers, BTreeSet::from(["ok".to_owned()]), "{scope}");
+        }
+    }
+
+    /// Another process takes the next number of the lineage before the write of the request, once
+    /// or twice.
+    fn overtaken(h: &H, times: u32) {
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let faults = h.faults.clone();
+        h.faults.hook(points::LIFECYCLE, move || {
+            let db = Connection::open(&file).unwrap();
+            let next = "UPDATE swarm_authority SET lineage_revision = lineage_revision + 1";
+            assert_eq!(db.execute(next, []).unwrap(), 1);
+            if times > 1 {
+                faults.hook(points::LIFECYCLE, move || {
+                    assert_eq!(db.execute(next, []).unwrap(), 1);
+                });
+            }
+        });
+    }
+
+    /// A request that loses one race is run again and answers for the new state. When it loses the
+    /// second one too, the caller is asked to try again, and nothing of either run is stored.
+    #[test]
+    fn a_request_that_loses_two_races_is_busy() {
+        let ready = world().prepared().unwrap();
+        let p = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"});
+        for (times, answer, left) in [(0, None, 0), (1, None, 0), (2, Some("busy"), 1)] {
+            let mut h = ready.copy().unwrap();
+            if times > 0 {
+                overtaken(&h, times);
+            }
+            let before = h.faults.hits(points::LIFECYCLE);
+            let c = h.caller("operator").unwrap().on(ConnectionId(1));
+            let r = h.call(&c, "member.terminate", &p);
+            assert_eq!(r.code(), answer, "{times}: {r:?}");
+            let runs = h.faults.hits(points::LIFECYCLE) - before;
+            assert_eq!(runs, u64::from(times.min(1)) + 1, "{times}");
+            let active = "SELECT count(*) FROM lineage WHERE state = 'active'";
+            assert_eq!(count(&h, active), left, "{times}");
+            let stored = "SELECT count(*) FROM operations WHERE operation_id = 'stop'";
+            assert_eq!(count(&h, stored), 1 - left, "{times}");
+            // The same request works when nobody is in the way.
+            assert!(call(&mut h, "operator", "member.terminate", &p).is_ok());
+        }
+    }
+
+    /// The same for a reset.
+    #[test]
+    fn a_reset_that_loses_two_races_is_busy() {
+        let ready = world().prepared().unwrap();
+        // `gen` was bound with a launch, which a reset needs.
+        let sql = "SELECT session_id FROM sessions WHERE member = 'gen'";
+        let p = json!({"swarm_id": SWARM, "member_id": "gen", "replay_key": "reset",
+            "expected_session": {"session_id": one(&ready.copy().unwrap(), sql), "epoch": 1},
+            "operation_id": "reset"});
+        for (times, answer, stored) in [(1, "ok", 1), (2, "busy", 0)] {
+            let mut h = ready.copy().unwrap();
+            overtaken(&h, times);
+            let before = h.faults.hits(points::LIFECYCLE);
+            let said = call(&mut h, "operator", "member.reset", &p);
+            let said = said.map_or_else(|code| code, |_| "ok".to_owned());
+            assert_eq!(said, answer, "{times}");
+            assert_eq!(h.faults.hits(points::LIFECYCLE) - before, 2, "{times}");
+            let resets = "SELECT count(*) FROM intents WHERE kind = 'reset'";
+            assert_eq!(count(&h, resets), stored, "{times}");
+        }
+    }
+
+    /// The lock that a command holds over several writes is given back too.
+    #[test]
+    fn a_hold_that_stops_gives_the_lock_back() {
+        let ready = world().prepared().unwrap();
+        let mut stopped = 0;
+        for at in 1..200 {
+            let mut h = ready.copy().unwrap();
+            let stop = h.service.store_mut().stop_at_step().unwrap();
+            stop.store(at, Ordering::Relaxed);
+            let held = h.service.store_mut().hold_writes();
+            stop.swap(0, Ordering::Relaxed);
+            if held.is_ok() {
+                break;
+            }
+            stopped += 1;
+            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = Connection::open(file).unwrap();
+            db.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let free = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            assert!(free.is_ok(), "step {at}: {held:?}, {free:?}");
+        }
+        assert!(stopped > 0);
+    }
+
+    /// The caller's own number that is too old is a `conflict`, and the request is not run again.
+    #[test]
+    fn an_old_revision_of_the_caller_is_a_conflict() {
+        let mut h = world();
+        let stored = h.service.store().policy(&SWARM.parse().unwrap()).unwrap();
+        let stored = stored.unwrap();
+        let policy: PolicyWire = serde_json::from_slice(&stored.policy).unwrap();
+        let p = json!({"swarm_id": SWARM, "expected_revision": stored.revision + 1,
+            "digest": format!("sha256:{}", "d".repeat(64)), "policy": policy,
+            "operation_id": "commit", "plan": []});
+        let before = h.faults.hits(points::LIFECYCLE);
+        assert_eq!(approved(&mut h, "policy.commit", &p), "conflict");
+        assert_eq!(h.faults.hits(points::LIFECYCLE), before);
+    }
+
+    /// What a request adds to the audit and to the operations.
+    fn stored(h: &H) -> (Vec<String>, i64) {
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = Connection::open(file).unwrap();
+        let mut events = db.prepare("SELECT kind FROM audit ORDER BY id").unwrap();
+        let events = events.query_map([], |r| r.get(0)).unwrap();
+        let events = events.map(Result::unwrap).collect();
+        (events, count(h, "SELECT count(*) FROM operations"))
+    }
+
+    fn a_send(from: &Value, to: &str) -> Value {
+        json!({"swarm_id": SWARM, "from": from, "to": to, "thread_id": "t", "summary": "s",
+            "body": "b", "idempotency_key": "one more"})
+    }
+
+    /// Lead #2355: a request that is refused leaves its event and its mark, and nothing else.
+    #[test]
+    fn a_refusal_leaves_what_it_always_left() {
+        let ready = world().prepared().unwrap();
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        for what in ["a send", "a spawn", "damage", "a stale revision"] {
+            let mut h = ready.copy().unwrap();
+            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = Connection::open(file).unwrap();
+            let sql = "SELECT session_id FROM sessions WHERE member = 'gen'";
+            let of_gen: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+            // It may not send.
+            let of_gen = json!({"session_id": of_gen, "epoch": 1});
+            let (who, method, p, code, events) = match what {
+                "a send" => (
+                    "driver",
+                    "message.send",
+                    a_send(&of_gen, "lead"),
+                    "forbidden",
+                    vec![],
+                ),
+                "a spawn" => (
+                    "driver",
+                    "member.spawn",
+                    json!({"swarm_id": SWARM, "member_id": "third",
+                        "parent": {"session_id": LEAD, "epoch": 1},
+                        "binding_kind": "paseo", "pool": "other", "grants": [], "replay_key": "third",
+                        "request_digest": digest("a"), "launch_digest": digest("b"),
+                        "prompt_digest": digest("c"), "operation_id": "third"}),
+                    "forbidden",
+                    vec!["member.spawn"],
+                ),
+                "damage" => {
+                    let broken = "UPDATE sessions SET binding = x'00ff' WHERE member = 'lead'";
+                    assert_eq!(db.execute(broken, []).unwrap(), 1);
+                    let lead = json!({"session_id": LEAD, "epoch": 1});
+                    let p = a_send(&lead, "gen");
+                    ("driver", "message.send", p, "corrupt_store", vec![])
+                }
+                _ => {
+                    let stored = h.service.store().policy(&SWARM.parse().unwrap()).unwrap();
+                    let stored = stored.unwrap();
+                    let policy: PolicyWire = serde_json::from_slice(&stored.policy).unwrap();
+                    let p = json!({"swarm_id": SWARM, "expected_revision": stored.revision + 1,
+                        "digest": digest("d"), "policy": policy, "operation_id": "commit",
+                        "plan": []});
+                    h.approve("operator", "policy.commit", &p).unwrap();
+                    let used = vec!["operator.grant.consumed"];
+                    ("operator", "policy.commit", p, "conflict", used)
+                }
+            };
+            let before = stored(&h);
+            let answer = call(&mut h, who, method, &p);
+            assert_eq!(answer, Err(code.to_owned()), "{what}");
+            let after = stored(&h);
+            assert_eq!(after.0[before.0.len()..], events, "{what}");
+            assert_eq!(after.1, before.1, "{what}");
+            let served = h.service.is_served(&SWARM.parse().unwrap());
+            assert_eq!(served, what != "damage", "{what}");
+        }
+    }
+
+    /// Lead #2355: while somebody else has the lock, a request is told to try again, and nothing
+    /// of it is stored.
+    #[test]
+    fn a_request_that_gets_no_lock_wrote_nothing() {
+        let ready = world().prepared().unwrap();
+        let lead = json!({"session_id": LEAD, "epoch": 1});
+        for (who, method, p) in [
+            ("driver", "message.send", a_send(&lead, "gen")),
+            ("driver", "driver.lease", json!({"max": 1})),
+            (
+                "operator",
+                "member.terminate",
+                json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"}),
+            ),
+        ] {
+            let mut h = ready.copy().unwrap();
+            h.service.store().set_busy_timeout_ms(1).unwrap();
+            let before = stored(&h);
+            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let other = Connection::open(file).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let answer = call(&mut h, who, method, &p);
+            assert_eq!(answer, Err("busy".to_owned()), "{method}");
+            assert_eq!(stored(&h), before, "{method}");
+            other.execute_batch("ROLLBACK").unwrap();
+            let again = call(&mut h, who, method, &p);
+            assert!(again.is_ok(), "{method}: {again:?}");
+        }
+    }
+
+    /// A write that is interrupted anywhere, also while its transaction begins, gives the lock
+    /// back, and the same request works afterwards.
+    #[test]
+    fn a_write_that_stops_gives_the_lock_back() {
+        let ready = world().prepared().unwrap();
+        let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1}, "to": "gen",
+            "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "stopped"});
+        let answers = at_steps(&ready, 1, |mut h, at| {
+            let stop = h.service.store_mut().stop_at_step().unwrap();
+            stop.store(at, Ordering::Relaxed);
+            let answer = call(&mut h, "driver", "message.send", &p);
+            let reached = stop.swap(0, Ordering::Relaxed) == 0;
+            let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = Connection::open(file).unwrap();
+            db.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let free = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            assert!(free.is_ok(), "step {at}: {answer:?}, {free:?}");
+            let again = call(&mut h, "driver", "message.send", &p);
+            assert!(again.is_ok(), "step {at}: {answer:?}, then {again:?}");
+            let sent = "SELECT count(*) FROM messages";
+            assert_eq!(count(&h, sent), 2, "step {at}");
+            (reached, answer.map_or_else(|e| e, |_| "ok".to_owned()))
+        });
+        println!("{answers:?}");
+        assert!(answers.contains("ok"));
     }
 }

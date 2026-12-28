@@ -37,8 +37,9 @@ use swarm_kernel_core::leaked::{
     SessionRow, StoredForms, WorkRow,
 };
 use swarm_kernel_core::lineage::{
-    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
-    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow, TerminationReason,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, IntentUpsert, LifecycleStore,
+    LifecycleWrite, LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
+    TerminationReason,
 };
 use swarm_kernel_core::operator::{
     Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, OperatorStore,
@@ -392,6 +393,10 @@ impl MemoryStore {
                 .lineage
                 .insert((m.swarm, m.member_id.clone(), m.generation), m);
         }
+    }
+
+    pub fn seed_intent(&mut self, u: &IntentUpsert) -> Result<(), StoreError> {
+        upsert_intent(&mut self.t, u)
     }
 
     pub fn used_row(&self, swarm: &SwarmId, member: &MemberId) -> Option<Used> {
@@ -1802,6 +1807,14 @@ impl ControlStore for MemoryStore {
 /// used by lifecycle settlements).
 fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), StoreError> {
     for w in writes {
+        let known = t.deliveries.get(&w.delivery_id);
+        if known.is_some_and(|d| {
+            w.revives(&d.domain)
+                || w.needs_session(&d.domain)
+                    && !(t.current).contains_key(&(d.message_id.swarm, d.recipient.clone()))
+        }) {
+            return Err(StoreError::Conflict);
+        }
         let record = t
             .deliveries
             .get_mut(&w.delivery_id)
@@ -3274,6 +3287,20 @@ fn lifecycle_audit(t: &mut Tables, w: &LifecycleWrite) {
     }
 }
 
+fn upsert_intent(t: &mut Tables, u: &IntentUpsert) -> Result<(), StoreError> {
+    let i = &u.intent;
+    let stored = t
+        .intents
+        .get(&i.intent_id)
+        .map(|s| (s.state, s.lease_epoch));
+    let taken = |o: &Intent| o.swarm == i.swarm && o.seq == i.seq;
+    if stored != u.expected || u.expected.is_none() && t.intents.values().any(taken) {
+        return Err(StoreError::Conflict);
+    }
+    t.intents.insert(i.intent_id, i.clone());
+    Ok(())
+}
+
 fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
     if w.sessions_only {
         return Err(StoreError::Conflict);
@@ -3338,25 +3365,16 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
     }
     t.spawn_history.extend(w.spawn_history.iter().cloned());
     for u in &w.intents {
-        let i = &u.intent;
-        if i.swarm != w.swarm {
+        if u.intent.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        let stored = t
-            .intents
-            .get(&i.intent_id)
-            .map(|s| (s.state, s.lease_epoch));
-        if stored != u.expected {
+        if u.needs_session().is_some_and(|pin| {
+            let current = t.current.values().any(|id| *id == pin.session_id);
+            !current || t.sessions.get(&pin.session_id).map(|s| s.epoch.get()) != Some(pin.epoch)
+        }) {
             return Err(StoreError::Conflict);
         }
-        if u.expected.is_none()
-            && t.intents
-                .values()
-                .any(|o| o.swarm == i.swarm && o.seq == i.seq)
-        {
-            return Err(StoreError::Conflict);
-        }
-        t.intents.insert(i.intent_id, i.clone());
+        upsert_intent(t, u)?;
     }
     if let Some(l) = &w.launch {
         t.launches
@@ -4325,6 +4343,18 @@ mod tests {
     fn lease_open_is_stored_and_audit_only_events_change_no_state() {
         let mut s = MemoryStore::default();
         s.admit(admission("k", "hi", 1)).unwrap();
+        // Without a session of the recipient, only a stranded delivery changes like this.
+        let a = admission("k", "hi", 1);
+        s.seed_session(SessionRecord {
+            session_id: "sess_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+            swarm: a.swarm,
+            member: a.recipient,
+            epoch: Epoch::FIRST,
+            owner: SessionOwner::Driver(DriverId::from_u128(7)),
+            binding: Vec::new(),
+            ended: None,
+            suspended: None,
+        });
         let id = DeliveryId::from_u128(1);
         assert!(!s.delivery(&id).unwrap().unwrap().lease_open);
         let lease = Some(LeaseEpoch::FIRST);

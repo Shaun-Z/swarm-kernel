@@ -45,6 +45,7 @@ use crate::content::{SenderAuth, StoredContent, state_params};
 use crate::damage::only_removes_power;
 use crate::event::{Event, Reply};
 use crate::ext_paseo::{ExtState, ExtStore};
+use crate::members::Members;
 use crate::methods::page::{ENVELOPE, encoded_len};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
@@ -1080,6 +1081,15 @@ impl<S: Store> Service<S> {
             debug_assert!(false, "live() reached without a committed policy");
             return Ok(Live::default());
         };
+        self.live_among(swarm, &members)
+    }
+
+    /// As [`Self::live`], for the `members` that the caller has read.
+    pub(crate) fn live_among(
+        &self,
+        swarm: &SwarmId,
+        members: &Members,
+    ) -> Result<Live, KernelError> {
         let ids: Vec<MemberId> = members
             .policy
             .members()

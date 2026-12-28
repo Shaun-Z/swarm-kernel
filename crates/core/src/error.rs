@@ -351,6 +351,19 @@ pub enum KernelError {
     OpenDeliveries { count: u64, until: WallMs },
 }
 
+/// The message of [`crate::traits::StoreError::Conflict`]: another writer changed what the
+/// refused write rests on. A `conflict` that a request finds by itself says something else.
+const STATE_CHANGED: &str = "the stored state changed";
+
+impl KernelError {
+    /// Whether another writer came between the checks of a request and its write, so the same
+    /// request can succeed now, or get the refusal for the new state.
+    #[must_use]
+    pub fn is_lost_race(&self) -> bool {
+        matches!(self, KernelError::Conflict(STATE_CHANGED))
+    }
+}
+
 fn refusal_message(reason: Reason) -> String {
     match reason.code() {
         ErrorCode::Forbidden => "the operation is not permitted".to_owned(),
@@ -400,7 +413,7 @@ impl From<crate::traits::StoreError> for KernelError {
         match error {
             // The store has recorded it ([`StoreError::corrupt`]).
             StoreError::Corrupt(_) => KernelError::CorruptStore(Recorded(())),
-            StoreError::Conflict => KernelError::Conflict("the stored state changed"),
+            StoreError::Conflict => KernelError::Conflict(STATE_CHANGED),
             StoreError::SecretChanged => {
                 KernelError::Conflict("the passphrase was changed meanwhile; nothing was done")
             }
@@ -411,6 +424,10 @@ impl From<crate::traits::StoreError> for KernelError {
             StoreError::OpenDeliveries { count, until } => {
                 KernelError::OpenDeliveries { count, until }
             }
+            // The write has waited already, so the caller need not.
+            StoreError::Locked => KernelError::Busy {
+                retry_after_ms: 1_000,
+            },
             StoreError::Exhausted | StoreError::Injected(_) | StoreError::Unavailable => {
                 KernelError::Internal
             }

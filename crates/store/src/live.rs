@@ -8,6 +8,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner, owner_fits_bytes};
 use swarm_kernel_core::ids::{Epoch, MemberId, SessionId, SwarmId};
+use swarm_kernel_core::lineage::SessionPin;
 use swarm_kernel_core::traits::{
     AuditEvent, DamagedSession, Epochs, SessionEnded, SessionKey, SessionRecord, StoreError, WallMs,
 };
@@ -251,6 +252,38 @@ pub(crate) fn with_id(
         to.columns()
     );
     one(c, &sql, params![id])
+}
+
+/// Whether the current session that `pin` names is still there. What its row says is not read:
+/// the plan did that, and a revocation in another process takes the row away.
+pub(crate) fn is_there(
+    c: &Connection,
+    swarm: &SwarmId,
+    pin: SessionPin,
+) -> Result<bool, StoreError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM sessions
+                 WHERE session_id = ?1 AND swarm_id = ?2 AND epoch = ?3)";
+    let named = params![
+        pin.session_id.to_string(),
+        swarm.to_string(),
+        int(pin.epoch)?
+    ];
+    c.query_row(sql, named, |r| r.get(0))
+        .map_err(|e| sql_err(&e))
+}
+
+/// Whether `member` still has a current session, as [`is_there`].
+pub(crate) fn has_one(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<bool, StoreError> {
+    // The member first: it tells most rows apart, and a pass that ends many leases asks this
+    // for each of them.
+    let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE member = ?2 AND swarm_id = ?1)";
+    let whose = params![swarm.to_string(), member.as_str()];
+    c.query_row(sql, whose, |r| r.get(0))
+        .map_err(|e| sql_err(&e))
 }
 
 /// The current sessions whose column `$column` is `key`, in the order of their members. `Err`

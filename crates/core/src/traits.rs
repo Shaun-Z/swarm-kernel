@@ -198,6 +198,10 @@ pub enum StoreError {
     OpenDeliveries { count: u64, until: WallMs },
     #[error(transparent)]
     Injected(#[from] InjectedFault),
+    /// Another process of this kernel home kept the write lock for the whole time that a write
+    /// waits. The write has not begun.
+    #[error("another process is writing to the ledger")]
+    Locked,
     #[error("storage is unavailable")]
     Unavailable,
 }
@@ -592,6 +596,29 @@ pub struct TransitionWrite {
 }
 
 impl TransitionWrite {
+    /// Whether the change rests on the recipient's having a session (SPEC §15.9): a lease ends
+    /// in `uncertain`, and the delivery is not stranded. The store requires that the recipient
+    /// still has one, inside the transaction: `principal revoke` can end it in another process
+    /// after the plan, and strands no delivery whose lease is open.
+    #[must_use]
+    pub fn needs_session(&self, stored: &crate::binding::DeliveryDomain) -> bool {
+        self.expected.state == DeliveryState::Dispatching
+            && self.next.state == DeliveryState::Uncertain
+            && !self.domain.as_ref().unwrap_or(stored).stranded
+    }
+
+    /// Whether the change would hand out a stranded delivery again, or let it wait for that
+    /// (SPEC §15.9). `principal revoke` can strand it in another process after the plan, which
+    /// changes neither its state nor its lease.
+    #[must_use]
+    pub fn revives(&self, stored: &crate::binding::DeliveryDomain) -> bool {
+        stored.stranded
+            && matches!(
+                self.next.state,
+                DeliveryState::Queued | DeliveryState::Dispatching
+            )
+    }
+
     /// Whether the change puts the message into the history of its recipient (SPEC §15.9): a
     /// lease and an acknowledgement.
     #[must_use]
