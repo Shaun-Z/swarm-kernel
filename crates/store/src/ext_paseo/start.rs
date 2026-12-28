@@ -212,6 +212,19 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
     ]
 }
 
+/// The Swarms whose authority is not what the last change left.
+#[derive(Default)]
+pub(crate) struct Unlike {
+    /// A stored switch or hand-back says something else at the same `mode_revision` or a higher
+    /// one. Somebody else can have the Swarm.
+    pub(crate) older: BTreeSet<SwarmId>,
+    /// No stored change explains it, because a row is lost or does not read. A start does not
+    /// serve such a Swarm. A hand-back is its way out.
+    unexplained: BTreeSet<SwarmId>,
+    /// A row whose Swarm cannot be read: it stops a start and no command.
+    of_no_swarm: bool,
+}
+
 impl SqliteStore {
     /// Records the Swarms with an intent whose mark and row disagree on whether it has a part
     /// here (SPEC §15.12), or whose part does not read. Both tables are read whole: a row that
@@ -275,7 +288,14 @@ impl SqliteStore {
     /// What the last change of a Swarm's authority left, and the open one.
     pub(crate) fn extension_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
         self.switches_as_begun(swarms)?;
-        self.authority_as_switched(swarms)
+        let unlike = self.authorities_unlike_the_last_change(swarms)?;
+        if unlike.of_no_swarm {
+            return Err(OpenError::Corrupt);
+        }
+        for swarm in unlike.older.into_iter().chain(unlike.unexplained) {
+            self.damaged(Some(swarm), "authority");
+        }
+        Ok(())
     }
 
     /// Records the Swarms that were never under the kernel by their authority record and have
@@ -344,8 +364,8 @@ impl SqliteStore {
         })
     }
 
-    /// Records the Swarms whose authority or `mode_revision` is not what the last change
-    /// left. Every commit raises the revision by one, and so does the offline downgrade,
+    /// The Swarms whose authority or `mode_revision` is not what the last change
+    /// left, for the start and for a command that gives a Swarm back. Every commit raises the revision by one, and so does the offline downgrade,
     /// which writes no transition but a hand-back with both revisions. No clock decides
     /// what came last. A Swarm without either has the authority of its origin and revision
     /// 0.
@@ -357,14 +377,21 @@ impl SqliteStore {
     /// The number that the last hand-back left beside its record is asked too, but only to
     /// refuse: an authority from before that hand-back was put back from a copy, also when the
     /// record is lost. It never makes an authority right that the rest does not explain.
-    fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    pub(crate) fn authorities_unlike_the_last_change(
+        &self,
+        swarms: &Swarms,
+    ) -> Result<Unlike, OpenError> {
+        let mut unlike = Unlike::default();
         // What each change left: the revision, and whether the Swarm was `kernel`.
         let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
         let sql = "SELECT swarm_id, mode_revision, to_authority = 'kernel', transition_id,
                        phase = 'committed'
                    FROM paseo_swarm_transitions NOT INDEXED";
         self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            let Some(swarm) = swarms.registered_at(row, 0) else {
+                unlike.of_no_swarm = true;
+                return Ok(());
+            };
             let id = row.get::<_, String>(3).ok();
             let (Some(_), Ok(revision), Ok(to_kernel), Ok(committed)) = (
                 id.and_then(|id| id.parse::<TransitionId>().ok()),
@@ -389,7 +416,10 @@ impl SqliteStore {
         let mut unread: BTreeSet<SwarmId> = BTreeSet::new();
         let sql = "SELECT swarm_id, handback_id, transition_id FROM paseo_handbacks NOT INDEXED";
         self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            let Some(swarm) = swarms.registered_at(row, 0) else {
+                unlike.of_no_swarm = true;
+                return Ok(());
+            };
             let of = row.get::<_, Option<String>>(2).ok().flatten();
             if of.is_some_and(|t| t.parse::<TransitionId>().is_ok()) {
                 return Ok(());
@@ -449,13 +479,16 @@ impl SqliteStore {
                    FROM swarm_authority NOT INDEXED
                    NATURAL LEFT JOIN paseo_swarms NOT INDEXED";
         self.each(sql, |row| {
-            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            let Some(swarm) = swarms.registered_at(row, 0) else {
+                unlike.of_no_swarm = true;
+                return Ok(());
+            };
             let (Ok(kernel), Ok(revision), Ok(created)) = (
                 row.get::<_, bool>(1),
                 row.get::<_, i64>(2),
                 row.get::<_, bool>(3),
             ) else {
-                self.damaged(Some(swarm), "authority");
+                unlike.unexplained.insert(swarm);
                 return Ok(());
             };
             // A created Swarm never switches (SPEC §15.5).
@@ -468,11 +501,14 @@ impl SqliteStore {
             let before_it = handed_back
                 .get(&swarm)
                 .is_some_and(|&n| n > revision || kernel && n == revision);
-            if before_it || (revision, kernel) != left && !hidden {
-                self.damaged(Some(swarm), "authority");
+            if before_it || left.0 >= revision && (revision, kernel) != left {
+                unlike.older.insert(swarm);
+            } else if revision > left.0 && !hidden {
+                unlike.unexplained.insert(swarm);
             }
             Ok(())
-        })
+        })?;
+        Ok(unlike)
     }
 
     /// Every open drain, its manifest and the answers that are its own or name it, for the

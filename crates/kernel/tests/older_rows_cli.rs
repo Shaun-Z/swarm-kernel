@@ -323,6 +323,69 @@ mod tests {
         assert!(again.ok, "{}", again.printed);
     }
 
+    /// Lead #2384: whichever of the tables of a hand-back are older together, with the event in
+    /// the log and without it. The two that go on are what nobody can tell from a Swarm that
+    /// needs its hand-back: nothing stored says any more that it was handed back.
+    #[test]
+    fn a_hand_back_is_known_from_whatever_is_left_of_it() {
+        const OLDER: [&[&str]; 4] = [
+            &["swarm_authority"],
+            &["paseo_swarms"],
+            &["paseo_handed_back"],
+            &["paseo_handbacks", "paseo_handback_items"],
+        ];
+        let w = World::new();
+        let old = w.kept();
+        let first = w.downgrade("first");
+        assert!(first.ok, "{}", first.printed);
+        let new = w.kept();
+        let mut goes_on = Vec::new();
+        for event in [true, false] {
+            if !event {
+                w.sql(&session_rows::in_log(
+                    "DELETE FROM audit WHERE kind = 'swarm.mode.commit';",
+                ));
+            }
+            for set in 0..1_u32 << OLDER.len() {
+                let tables: Vec<&str> = (0..OLDER.len())
+                    .filter(|i| set & 1 << i != 0)
+                    .flat_map(|i| OLDER[i])
+                    .copied()
+                    .collect();
+                w.put_back(&new, &HANDED_BACK);
+                w.put_back(&old, &tables);
+                let known = event || set & 0b1100 != 0b1100;
+                // The host has it: `native` with its number, or without anything against it.
+                let sound = set & 0b1 == 0 && (set & 0b10 == 0 || !known);
+                let (prepared, _) = w.prepare("again");
+                if prepared.ok {
+                    goes_on.push((event, tables));
+                    continue;
+                }
+                let why = if sound {
+                    "already_in_mode"
+                } else {
+                    "corrupt_store"
+                };
+                w.refuses(why, |w| w.downgrade("again"));
+                assert!(
+                    prepared.printed.contains(why),
+                    "{event} {tables:?}: {}",
+                    prepared.printed
+                );
+                let named = prepared.printed.contains("(swarm.mode.commit)");
+                assert_eq!(named, event && !sound, "{tables:?}: {}", prepared.printed);
+            }
+        }
+        let all_but_the_number = [&HANDED_BACK[..1], &HANDED_BACK[4..], &HANDED_BACK[2..4]];
+        let mut expected = vec![(false, all_but_the_number.concat())];
+        expected.push((
+            false,
+            [&HANDED_BACK[..2], &HANDED_BACK[4..], &HANDED_BACK[2..4]].concat(),
+        ));
+        assert_eq!(goes_on, expected);
+    }
+
     /// The hand-back is a way out of other damage, and the human reads of it first.
     #[test]
     fn a_swarm_with_another_older_row_is_handed_back() {
@@ -361,6 +424,32 @@ mod tests {
         w.refuses("the store refused the change", |w| {
             w.at_terminal(&["principal", "create", "--kind", "driver", "--operator", OP])
         });
+    }
+
+    /// Lead #2379: the next start would refuse the new token.
+    #[test]
+    fn a_principal_that_was_revoked_gets_no_new_token() {
+        let w = World::new();
+        let old = w.kept();
+        let revoke = ["principal", "revoke", "--id", OP];
+        let (ok, v) = w.home.cli(&revoke);
+        assert!(ok, "{v}");
+        w.put_back(&old, &["principals", "grants", "operator_passphrase"]);
+        let file = w.home.root.join("token");
+        let rotate = ["principal", "rotate", "--id", OP];
+        let to_file = ["--token-file", file.to_str().unwrap()];
+        for more in [&[][..], &["--leaked"], &to_file] {
+            w.refuses(&format!("principal revoke --id {OP}"), |w| {
+                w.at_terminal(&[&rotate[..], more].concat())
+            });
+        }
+        assert!(!file.exists());
+        // What the refusal names makes the row agree with the log.
+        let (ok, v) = w.home.cli(&revoke);
+        assert!(ok, "{v}");
+        let done = w.at_terminal(&rotate);
+        assert!(!done.ok, "{}", done.printed);
+        assert!(!done.printed.contains("corrupt_store"), "{}", done.printed);
     }
 
     #[test]

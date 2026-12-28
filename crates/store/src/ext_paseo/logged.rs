@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::ext_paseo::other_events::OTHER_EVENTS;
 use swarm_kernel_core::ext_paseo::switch::{GIVEN_EVENTS, HandbackMeta};
 use swarm_kernel_core::ids::SwarmId;
 
 use crate::logged::{Event, Unreadable, older};
-use crate::start::Swarms;
+use crate::start::{Swarms, readable};
 use crate::{OpenError, SqliteStore};
 
 pub(crate) const KINDS: [&str; 3] = [
@@ -38,14 +39,37 @@ impl KeptBack {
     pub(crate) fn authority(&self, swarm: &SwarmId) -> bool {
         self.authorities.contains(swarm)
     }
+
+    pub(crate) fn older_authorities(&mut self, of: BTreeSet<SwarmId>) {
+        self.authorities.extend(of);
+    }
 }
 
 /// The open hand-back records and switches by ID, each with the event that ended it.
 pub(crate) struct Rows {
     handbacks: BTreeMap<String, Open>,
     switches: BTreeMap<String, Open>,
-    /// The `mode_revision` of each Swarm that was switched, with the newest commit of a later one.
-    authorities: BTreeMap<SwarmId, (u64, Option<(i64, String)>)>,
+    authorities: BTreeMap<SwarmId, Held>,
+}
+
+/// The `mode_revision` of a Swarm, its authority when that can be read, and the last commit.
+struct Held {
+    revision: u64,
+    authority: Option<Authority>,
+    last: Option<Commit>,
+}
+
+/// A commit in the log: the `mode_revision` that it left, the event, and to whom the Swarm went.
+type Commit = (u64, i64, Option<String>);
+
+impl Held {
+    /// The event that this authority is older than. Every commit raises the revision by one, so
+    /// another authority at the same revision is from before the commit too.
+    fn against(&self) -> Option<i64> {
+        let (given, event, to) = self.last.as_ref()?;
+        let other = matches!((self.authority, to), (Some(a), Some(to)) if a.as_str() != to);
+        (*given > self.revision || *given == self.revision && other).then_some(*event)
+    }
 }
 
 type Open = (SwarmId, Option<(i64, String)>);
@@ -64,11 +88,17 @@ impl Rows {
         };
         let mut authorities = BTreeMap::new();
         store.each(
-            "SELECT swarm_id, mode_revision FROM paseo_swarms NOT INDEXED",
+            "SELECT swarm_id, mode_revision, authority FROM paseo_swarms NOT INDEXED
+             NATURAL LEFT JOIN swarm_authority NOT INDEXED",
             |r| {
                 let revision = r.get::<_, i64>(1).ok().and_then(|n| u64::try_from(n).ok());
                 if let (Some(swarm), Some(revision)) = (swarms.registered_at(r, 0), revision) {
-                    authorities.insert(swarm, (revision, None));
+                    let held = Held {
+                        revision,
+                        authority: readable(r, 2),
+                        last: None,
+                    };
+                    authorities.insert(swarm, held);
                 }
                 Ok(())
             },
@@ -92,10 +122,10 @@ impl Rows {
         if commit {
             let given = e.number("mode_revision")?.ok_or(Unreadable)?;
             let swarm = e.swarm.ok_or(Unreadable)?;
-            if let Some((revision, against)) = self.authorities.get_mut(&swarm)
-                && given > *revision
-            {
-                *against = Some((e.id, e.kind.to_owned()));
+            let commit = (given, e.id, e.word("to").ok().map(str::to_owned));
+            if let Some(held) = self.authorities.get_mut(&swarm) {
+                // The highest one, and the later one of two with the same number.
+                held.last = held.last.take().max(Some(commit));
             }
         }
         let row = if e.kind == "swarm.handback.consumed" {
@@ -113,12 +143,12 @@ impl Rows {
     }
 
     pub(crate) fn found(&self, store: &mut SqliteStore, notes: &mut Vec<String>) {
-        for (swarm, (revision, against)) in &self.authorities {
-            if let Some((event, why)) = against {
+        for (swarm, held) in &self.authorities {
+            if let Some(event) = held.against() {
                 store.damaged(Some(*swarm), "authority");
                 store.outdated.ext.authorities.insert(*swarm);
-                let what = format!("with mode_revision {revision}");
-                let line = older("authority", &what, *event, why);
+                let what = format!("with mode_revision {}", held.revision);
+                let line = older("authority", &what, event, "swarm.mode.commit");
                 notes.push(format!("swarm {swarm}: {line}"));
             }
         }

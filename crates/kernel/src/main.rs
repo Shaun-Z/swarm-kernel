@@ -392,6 +392,14 @@ fn run(inv: Invocation) -> Result<(), String> {
                 }
             })?;
             store.take_damage();
+            // The next start would refuse the new token (SPEC §15.11).
+            if store.revoked_in_log(&id) {
+                return Err(format!(
+                    "corrupt_store: the log says that {id} was revoked, so it gets no new token. \
+                     Its stored row is older. To correct the row, run: \
+                     swarm-kernel principal revoke --id {id}"
+                ));
+            }
             // Before a token file is written; the rotation reads the row again.
             let known = store.principal(&id).map_err(|e| needed(&store, e.into()))?;
             if leaked && known.as_ref().is_some_and(|p| p.revoked) {

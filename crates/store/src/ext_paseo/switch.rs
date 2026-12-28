@@ -1097,21 +1097,7 @@ impl SwitchStore for SqliteStore {
     }
 
     fn authority_is_older(&self, swarm: &SwarmId) -> Result<bool, StoreError> {
-        if self.outdated.ext.authority(swarm) {
-            return Ok(true);
-        }
-        self.read_for(swarm, "authority", |c| {
-            c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM paseo_handed_back h NOT INDEXED
-                     JOIN paseo_swarms p NOT INDEXED ON p.swarm_id = h.swarm_id
-                     JOIN swarm_authority a NOT INDEXED ON a.swarm_id = h.swarm_id
-                     WHERE h.swarm_id = ?1 AND (h.mode_revision > p.mode_revision
-                         OR h.mode_revision = p.mode_revision AND a.authority = 'kernel'))",
-                [swarm.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(|e| sql_err(&e))
-        })
+        Ok(self.outdated.ext.authority(swarm))
     }
 
     fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError> {

@@ -792,6 +792,8 @@ impl SqliteStore {
         let mut notes = Vec::new();
         let swarms = self.swarms_that_read()?;
         self.rows_as_logged(&swarms, &mut notes)?;
+        let unlike = self.authorities_unlike_the_last_change(&swarms)?;
+        self.outdated.ext.older_authorities(unlike.older);
         self.damage.take();
         self.start_notes = notes;
         Ok(())

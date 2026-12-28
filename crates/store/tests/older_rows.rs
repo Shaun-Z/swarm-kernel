@@ -750,29 +750,38 @@ mod tests {
         );
     }
 
-    /// Another host has the Swarm since the hand-back, and nothing but the log says so.
+    /// Another host has the Swarm since the hand-back, and nothing but the log says so: by the
+    /// number, or by the authority at the same number.
     #[test]
     fn an_older_authority() {
-        let mut w = World::taken_over();
-        let old = w.kept();
-        w.hand_back();
-        for table in [
-            "swarm_authority",
-            "paseo_swarms",
-            "paseo_swarm_transitions",
-            "paseo_switch_manifest",
-            "paseo_switch_settlements",
-            "paseo_handbacks",
-            "paseo_handback_items",
-            "paseo_handed_back",
-        ] {
-            w.put_back(&old, table);
+        let numbered = ["swarm_authority", "paseo_swarms"];
+        for (tables, revision) in [(&numbered[..], 1), (&numbered[..1], 2)] {
+            let mut w = World::taken_over();
+            let old = w.kept();
+            w.hand_back();
+            for table in [
+                tables,
+                &[
+                    "paseo_swarm_transitions",
+                    "paseo_switch_manifest",
+                    "paseo_switch_settlements",
+                    "paseo_handbacks",
+                    "paseo_handback_items",
+                    "paseo_handed_back",
+                ],
+            ]
+            .concat()
+            {
+                w.put_back(&old, table);
+            }
+            let line = format!(
+                "swarm {SWARM}: the stored authority with mode_revision {revision} is older"
+            );
+            let (kinds, notes) = w.start();
+            assert!(kinds.contains(&"authority"), "{kinds:?}");
+            assert!(notes.iter().any(|n| n.starts_with(&line)), "{notes:?}");
+            assert!(!w.restarted().served());
         }
-        let line = format!("swarm {SWARM}: the stored authority with mode_revision 1 is older");
-        let (kinds, notes) = w.start();
-        assert!(kinds.contains(&"authority"), "{kinds:?}");
-        assert!(notes.iter().any(|n| n.starts_with(&line)), "{notes:?}");
-        assert!(!w.restarted().served());
     }
 
     #[test]
