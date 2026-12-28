@@ -4,6 +4,9 @@
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
     use serde_json::{Value, json};
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
@@ -236,5 +239,101 @@ mod tests {
         println!("{good} requests succeed in a sound Swarm");
         assert!(good >= 20, "{good}");
         assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// Beside a damaged row each read of the ledger fails, once or from then on. Whoever asks gets
+    /// the right answer or an error that names no damage. Nothing is marked: the next request, and
+    /// one that does not read these rows, get what they got before.
+    #[test]
+    fn a_failed_read_beside_a_damaged_driver_marks_nothing() {
+        let of = json!({"swarm_id": SWARM});
+        let mut failed = 0;
+        let states = ["kernel", "away", "native", "back"];
+        for (state, change) in states.into_iter().zip(DAMAGE) {
+            let mut w = at(state);
+            let sql = format!("UPDATE grants SET {change} WHERE principal = '{}'", drv(1));
+            assert_eq!(w.h.service.store_mut().change_silently(&sql).unwrap(), 1);
+            let whole = w.done("operator", MODE, &of);
+            assert_eq!(whole["drivers_damaged"], json!(true), "{whole}");
+            let policy = w.done("operator", "policy.get", &of);
+            for (at, on) in (1..).flat_map(|at| [(at, false), (at, true)]) {
+                let step = Arc::new(AtomicU64::new(0));
+                let here = Arc::clone(&step);
+                let stop = move || {
+                    let n = here.fetch_add(1, Relaxed).saturating_add(1);
+                    n == at || on && n > at
+                };
+                w.h.service.store_mut().at_each_step(stop).unwrap();
+                let r = w.ask(if on { "operator" } else { "d1" }, MODE, &of);
+                let met = step.load(Relaxed) >= at;
+                w.h.service.store_mut().at_each_step(|| false).unwrap();
+                let said = format!("{state}, {change}, {at}, {on}");
+                if let Some(r) = r.ok() {
+                    assert_eq!(Value::Object(r.clone()), whole, "{said}");
+                } else {
+                    failed += 1;
+                    assert_eq!(r.code(), Some("internal"), "{said}");
+                }
+                assert_eq!(w.done("operator", MODE, &of), whole, "{said}");
+                assert_eq!(w.done("operator", "policy.get", &of), policy, "{said}");
+                if !met {
+                    break;
+                }
+            }
+        }
+        println!("{failed} requests failed");
+        assert!(failed > 100, "{failed}");
+    }
+
+    /// The record of the hand-back and a driver row are both damaged: the answer says so twice, and
+    /// takes no more away than the damage of the hand-back alone.
+    #[test]
+    fn a_damaged_driver_beside_a_damaged_handback_takes_no_more_away() {
+        let of = json!({"swarm_id": SWARM});
+        for change in DAMAGE {
+            let mut said = Vec::new();
+            for driver_too in [false, true] {
+                let mut w = at("native");
+                let back = back(&mut w);
+                let s = w.h.service.store_mut();
+                let sql = "UPDATE paseo_handbacks SET digest = 'x'";
+                assert_eq!(s.change_silently(sql).unwrap(), 1);
+                if driver_too {
+                    let sql = format!("UPDATE grants SET {change} WHERE principal = '{}'", drv(1));
+                    assert_eq!(s.change_silently(&sql).unwrap(), 1);
+                }
+                w.h.take_notes();
+                let mut r = w.done("operator", MODE, &of);
+                let notes = w.h.take_notes().join(" ");
+                assert!(notes.contains("a stored handback row"), "{notes}");
+                assert_eq!(
+                    notes.contains("a stored attachment row"),
+                    driver_too,
+                    "{notes}"
+                );
+                assert_eq!(r["handback_damaged"], json!(true), "{r}");
+                // Each world has an ID of its own for the switch.
+                let id = r["last_transition"]["transition_id"].take();
+                assert!(id.is_string(), "{r}");
+                let r = r.as_object_mut().unwrap();
+                let rows = r.remove("drivers");
+                let damaged = r.remove("drivers_damaged");
+                assert_eq!(rows.is_none(), driver_too, "{change}: {rows:?}");
+                assert_eq!(rows.is_none(), damaged == Some(json!(true)));
+                let method = "paseo.swarm.mode.begin";
+                w.h.approve("operator", method, &back).unwrap();
+                let codes: Vec<_> = [
+                    ("policy.get", &of),
+                    ("message.list", &of),
+                    ("paseo.swarm.mode.begin", &back),
+                    (MODE, &of),
+                ]
+                .map(|(m, p)| w.ask("operator", m, p).code().map(str::to_owned))
+                .into();
+                said.push((r.clone(), codes));
+            }
+            assert_eq!(said[0], said[1], "{change}");
+            println!("{:?}", said[0].1);
+        }
     }
 }
