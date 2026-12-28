@@ -575,15 +575,14 @@ impl SqliteStore {
     }
 
     /// Opens the database; when `migrate` is false an older schema is refused with
-    /// [`OpenError::NeedsMigration`] instead of being upgraded.
+    /// [`OpenError::NeedsMigration`] instead of being upgraded. What the log says is over
+    /// counts here as little as for a kernel (`logged.rs`).
     pub fn open_with(
         dir: &Path,
         faults: Arc<dyn FaultInjector>,
         migrate: bool,
     ) -> Result<Self, OpenError> {
-        let store = Self::unchecked(dir, faults, migrate)?;
-        store.integrity()?;
-        Ok(store)
+        Self::unchecked(dir, faults, migrate)?.checked(Self::check_to_command)
     }
 
     /// As [`Self::open`], for a kernel that will serve: a broken value stops only what
@@ -722,8 +721,8 @@ impl SqliteStore {
     /// the ledger's mode, so a file that its owner cannot write is refused: it would
     /// leave a `-wal` that no later kernel can write either.
     pub fn open_read_only(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
-        let store = Self::read_only(dir, faults)?;
-        store.integrity()?;
+        let mut store = Self::read_only(dir, faults)?;
+        store.check_to_command()?;
         Ok(store)
     }
 
@@ -3066,6 +3065,30 @@ pub(crate) fn principal_in(
     .transpose()
 }
 
+/// How often the log up to the event `up_to` has a rotation of a principal.
+#[derive(Clone, Copy, Default)]
+struct Rotations {
+    count: i64,
+    up_to: i64,
+}
+
+/// Reads the whole log, which takes about 0.5 s with 3,000,000 events. So it runs before the
+/// write lock is taken, and [`rotate_in`] adds what came after it.
+fn rotations_in(c: &Connection, id: &PrincipalRef) -> Result<Rotations, StoreError> {
+    c.query_row(
+        "SELECT count(*) FILTER (WHERE kind = 'principal.rotated' AND detail = ?1),
+             coalesce(max(id), 0) FROM audit NOT INDEXED",
+        [principal(id)],
+        |r| {
+            Ok(Rotations {
+                count: r.get(0)?,
+                up_to: r.get(1)?,
+            })
+        },
+    )
+    .map_err(|e| sql_err(&e))
+}
+
 /// The rotation of `id` in its transaction: its new epoch, or `None` if it is unknown or
 /// revoked.
 fn rotate_in(
@@ -3073,17 +3096,18 @@ fn rotate_in(
     id: &PrincipalRef,
     token_hash: [u8; 32],
     at: WallMs,
+    logged: Rotations,
 ) -> Result<Option<u64>, StoreError> {
     // A new token would bring a revoked principal back whose mark is damaged.
     principal_in(tx, id)?;
     let changed = tx
         .execute(
             // Above the number of its rotations in the log, also when the row is older than that.
-            "UPDATE principals SET token_hash = ?2, epoch = 1 + max(epoch, 1 + (
+            "UPDATE principals SET token_hash = ?2, epoch = 1 + max(epoch, 1 + ?3 + (
                  SELECT count(*) FROM audit NOT INDEXED
-                 WHERE kind = 'principal.rotated' AND detail = ?1))
+                 WHERE id > ?4 AND kind = 'principal.rotated' AND detail = ?1))
              WHERE principal_id = ?1 AND revoked = 0",
-            params![principal(id), &token_hash[..]],
+            params![principal(id), &token_hash[..], logged.count, logged.up_to],
         )
         .map_err(|e| sql_err(&e))?;
     if changed != 1 {
@@ -3164,6 +3188,10 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
 }
 
 impl PrincipalStore for SqliteStore {
+    fn revoked_in_log(&self, id: &PrincipalRef) -> bool {
+        self.outdated.revoked(id)
+    }
+
     fn act_as(&mut self, actor: Actor) {
         self.actor = actor;
     }
@@ -3347,6 +3375,9 @@ impl PrincipalStore for SqliteStore {
         token_hash: [u8; 32],
         at: WallMs,
     ) -> Result<(), StoreError> {
+        if operator.is_some_and(|op| self.outdated.revoked(&PrincipalRef::Operator(op))) {
+            return Err(corrupt());
+        }
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, Of::Nobody("principal"), |tx, _| {
             let (kind, parent) = match (id, operator) {
                 (PrincipalRef::Operator(_), None) => ("operator", None),
@@ -3396,11 +3427,12 @@ impl PrincipalStore for SqliteStore {
         token_hash: [u8; 32],
         at: WallMs,
     ) -> Result<Option<u64>, StoreError> {
+        let logged = self.read(Of::Nobody("principal"), |c| rotations_in(c, id))?;
         self.write(
             points::PRINCIPAL,
             points::PRINCIPAL_COMMIT,
             Of::Nobody("principal"),
-            |tx, _| rotate_in(tx, id, token_hash, at),
+            |tx, _| rotate_in(tx, id, token_hash, at, logged),
         )
     }
 
@@ -3411,12 +3443,13 @@ impl PrincipalStore for SqliteStore {
         at: WallMs,
         forms: &dyn StoredForms,
     ) -> Result<Option<Leaked>, StoreError> {
+        let logged = self.read(Of::Nobody("principal"), |c| rotations_in(c, id))?;
         self.write(
             points::PRINCIPAL,
             points::PRINCIPAL_COMMIT,
             Of::Nobody("principal"),
             |tx, faults| {
-                if rotate_in(tx, id, token_hash, at)?.is_none() {
+                if rotate_in(tx, id, token_hash, at, logged)?.is_none() {
                     return Ok(None);
                 }
                 leaked::end_leaked(tx, faults, id, at, forms, false).map(Some)

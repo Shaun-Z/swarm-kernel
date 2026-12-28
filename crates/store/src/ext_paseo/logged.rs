@@ -21,14 +21,22 @@ pub(crate) fn every_kind() -> impl Iterator<Item = &'static str> {
     OTHER_EVENTS.into_iter().chain(GIVEN_EVENTS)
 }
 
-/// The hand-back records whose rows say `open` although the log has their consumption. The
-/// Swarm is served, and the record is shown to nobody.
+/// What the log says is over. A hand-back record whose row says `open` although it was consumed
+/// is shown to nobody, and the Swarm is served.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct KeptBack(BTreeSet<String>);
+pub(crate) struct KeptBack {
+    handbacks: BTreeSet<String>,
+    /// The Swarms whose authority is from before a switch or a hand-back.
+    authorities: BTreeSet<SwarmId>,
+}
 
 impl KeptBack {
     pub(crate) fn handback(&self, h: &HandbackMeta) -> bool {
-        h.consumed.is_none() && self.0.contains(&h.handback_id.to_string())
+        h.consumed.is_none() && self.handbacks.contains(&h.handback_id.to_string())
+    }
+
+    pub(crate) fn authority(&self, swarm: &SwarmId) -> bool {
+        self.authorities.contains(swarm)
     }
 }
 
@@ -108,6 +116,7 @@ impl Rows {
         for (swarm, (revision, against)) in &self.authorities {
             if let Some((event, why)) = against {
                 store.damaged(Some(*swarm), "authority");
+                store.outdated.ext.authorities.insert(*swarm);
                 let what = format!("with mode_revision {revision}");
                 let line = older("authority", &what, *event, why);
                 notes.push(format!("swarm {swarm}: {line}"));
@@ -123,7 +132,7 @@ impl Rows {
                     let line = older(kind, id, *event, why);
                     notes.push(format!("swarm {swarm}: {line}"));
                     if kind == "handback" {
-                        store.outdated.ext.0.insert(id.clone());
+                        store.outdated.ext.handbacks.insert(id.clone());
                     }
                 }
             }

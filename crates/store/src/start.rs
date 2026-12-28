@@ -784,6 +784,29 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The check of a command that a damaged value must not stop, because it may be the way out:
+    /// `PRAGMA quick_check`, and what the log says is over. No Swarm is marked. What a command
+    /// may not go on from, it asks for.
+    pub(crate) fn check_to_command(&mut self) -> Result<(), OpenError> {
+        self.integrity()?;
+        let mut notes = Vec::new();
+        let swarms = self.swarms_that_read()?;
+        self.rows_as_logged(&swarms, &mut notes)?;
+        self.damage.take();
+        self.start_notes = notes;
+        Ok(())
+    }
+
+    /// The Swarms whose IDs can be read. One that cannot is damage that stops a start.
+    fn swarms_that_read(&self) -> Result<Swarms, OpenError> {
+        let mut swarms = Swarms::default();
+        self.each("SELECT swarm_id FROM swarms NOT INDEXED", |row| {
+            swarms.registered.extend(readable::<SwarmId>(row, 0));
+            Ok(())
+        })?;
+        Ok(swarms)
+    }
+
     /// What even a revocation needs: tables that can be read. The opening has compared their
     /// schema, so that no trigger would undo it.
     pub(crate) fn check_to_revoke(&self) -> Result<(), OpenError> {

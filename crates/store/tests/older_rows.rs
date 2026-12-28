@@ -7,18 +7,19 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use swarm_kernel_core::credential::CredentialStore as _;
     use swarm_kernel_core::ext_paseo::switch::SettlementKind;
-    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore as _};
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore as _, Secret};
     use swarm_kernel_core::traits::{
-        AuditEvent, Clock as _, DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _,
-        WallMs,
+        AuditEvent, Clock as _, DamageStore as _, FaultInjector, InjectedFault, NoFaults,
+        PrincipalRef, PrincipalStore as _, WallMs,
     };
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{self, Harness, SWARM};
     use swarm_kernel_testkit::session_rows::{self, EVERY_SESSION};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -820,9 +821,40 @@ mod tests {
             // The written way out, in the same kernel and at the next start.
             w.rotate(B, 40);
             let store = w.h.service.store();
+            let epoch = store.live_principal(&who(B)).unwrap().unwrap().epoch;
+            assert_eq!(epoch, u64::from(times) + 2);
             assert!(store.principal_by_token(&[40; 32]).unwrap().is_some());
             assert_eq!(w.start(), (vec![], vec![]), "{times}");
         }
+    }
+
+    /// The rotations are counted before the write lock is taken, and one can come in between.
+    #[test]
+    fn a_rotation_beside_the_way_out_of_an_older_token() {
+        /// Before the first write of a principal, another process rotates B, and then its row
+        /// is older again.
+        struct Beside(PathBuf, AtomicBool);
+        impl FaultInjector for Beside {
+            fn check(&self, point: &'static str) -> Result<(), InjectedFault> {
+                if point == points::PRINCIPAL && !self.1.swap(true, Ordering::SeqCst) {
+                    let mut other = SqliteStore::open(&self.0, Arc::new(NoFaults)).unwrap();
+                    let new = other.rotate_principal(&who(B), [30; 32], WallMs(NOW + 1));
+                    assert_eq!(new, Ok(Some(2)));
+                    let db = Connection::open(self.0.join("ledger.sqlite3")).unwrap();
+                    let sql = format!("UPDATE principals SET epoch = 1 WHERE principal_id = '{B}'");
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1);
+                }
+                Ok(())
+            }
+        }
+        let w = World::new();
+        let dir = w.h.service.store().dir().unwrap().to_owned();
+        let beside = Arc::new(Beside(dir.clone(), AtomicBool::new(false)));
+        let mut store = SqliteStore::open(&dir, beside.clone()).unwrap();
+        let new = store.rotate_principal(&who(B), [31; 32], WallMs(NOW + 2));
+        assert!(beside.1.load(Ordering::SeqCst));
+        assert_eq!(new, Ok(Some(3)));
+        assert_eq!(w.start(), (vec![], vec![]));
     }
 
     #[test]
@@ -918,6 +950,13 @@ mod tests {
         w.put_back(&old, "operator_passphrase");
         let mut w = only(w, &format!("the stored passphrase of {OP} is older"));
         assert!(w.h.service.store().passphrase(&op).is_err());
+        // No command asks for it, and none compares what was typed.
+        assert!(w.h.service.store().attempts(&op).is_err());
+        for secret in [Secret::Passphrase, Secret::Recovery] {
+            let store = w.h.service.store_mut();
+            let booked = store.book_attempt(&op, secret, "test", &|| WallMs(NOW + 7));
+            assert!(booked.is_err(), "{booked:?}");
+        }
         w.rotate(OP, 52);
         assert!(w.h.service.store().passphrase(&op).unwrap().is_none());
         assert_eq!(w.start(), (vec![], vec![]));

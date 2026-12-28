@@ -128,6 +128,9 @@ impl<S: Store> Service<S> {
     /// revoked, `not_found` when the Swarm is outside its scopes.
     fn offline_operator(&self, r: &OfflineRequest) -> Result<u64, KernelError> {
         let swarm = r.params.swarm_id.0;
+        if (self.store).revoked_in_log(&PrincipalRef::Operator(r.operator)) {
+            return Err(self.damaged_unnamed("principal"));
+        }
         match self
             .store
             .live_principal(&PrincipalRef::Operator(r.operator))?
@@ -210,6 +213,10 @@ impl<S: Store> Service<S> {
         &self,
         swarm: &SwarmId,
     ) -> Result<(AuthorityRecord, PolicyRecord, Revisions), KernelError> {
+        // Another host can have the Swarm by now: nobody hands it back a second time.
+        if self.store.authority_is_older(swarm)? {
+            return Err(self.damaged(swarm, "authority"));
+        }
         let record = self.store.authority(swarm)?.ok_or_else(not_found)?;
         if record.authority != Authority::Kernel {
             return Err(refused(Reason::AlreadyInMode));

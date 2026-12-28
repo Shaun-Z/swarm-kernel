@@ -628,6 +628,21 @@ mod tests {
         }
     }
 
+    /// The log says that the adopter was revoked, and its row is an older one.
+    #[test]
+    fn an_operator_that_was_revoked_adopts_nothing() {
+        let h = adoptable();
+        run(
+            &h,
+            &format!(
+                "INSERT INTO audit (at, swarm, kind, detail, actor)
+                 VALUES (1, NULL, 'principal.revoked', '{NEW}', '{NEW}')"
+            ),
+        );
+        let mut h = h.restart().unwrap();
+        assert_eq!(adoption(&mut h, BAD), Err("corrupt_store".to_owned()));
+    }
+
     /// Which damage of a principal or a grant stops an adoption, and which does not.
     #[test]
     fn an_adoption_goes_on_beside_damage_that_is_not_its_own() {

@@ -217,6 +217,11 @@ pub fn downgrade<S: Store, T: Terminal>(
     let (record, replayed) = match check {
         OfflineCheck::Replay(record) => (*record, true),
         OfflineCheck::Proceed { operator_epoch } => {
+            // An older passphrase approves nothing: refused before anything is shown.
+            service
+                .store()
+                .attempts(&request.offline.operator)
+                .map_err(|e| kernel_err(&e.into()))?;
             t.show(&summary(request))
                 .map_err(|e: TerminalError| e.to_string())?;
             let by = operator::verify(

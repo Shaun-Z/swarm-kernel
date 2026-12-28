@@ -49,7 +49,11 @@ pub(crate) fn approved(e: &StoreError, otherwise: &str) -> String {
 
 /// The live operator's credential epoch.
 pub(crate) fn live_operator<S: PrincipalStore>(store: &S, op: &OperatorId) -> Result<u64, String> {
-    match store.live_principal(&PrincipalRef::Operator(*op)) {
+    let id = PrincipalRef::Operator(*op);
+    if store.revoked_in_log(&id) {
+        return Err("corrupt_store: the log says that this operator was revoked".into());
+    }
+    match store.live_principal(&id) {
         Ok(Some(p)) => Ok(p.epoch),
         Ok(None) => Err("unknown or revoked operator".into()),
         Err(e) => Err(store_err(e)),

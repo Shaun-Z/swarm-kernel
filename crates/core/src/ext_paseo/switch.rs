@@ -644,6 +644,11 @@ pub trait SwitchStore {
     /// Whether a committed switch or a hand-back of `swarm` is stored. Then its
     /// `mode_revision` is not 0, whatever its authority record says.
     fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError>;
+    /// Whether the authority record of `swarm` is from before a switch or a hand-back that the
+    /// store still knows of (SPEC §15.11). Then somebody else can have the Swarm.
+    fn authority_is_older(&self, _swarm: &SwarmId) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// Every readable open switch to `native`, for the check of a start (SPEC §15.11).
     fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError>;
     /// Every readable hand-back record, for the check of a start (SPEC §15.11).

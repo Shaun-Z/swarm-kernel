@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, Row, params};
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ids::{CredentialId, DeliveryId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, DeliveryId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::PassphraseRecord;
 use swarm_kernel_core::traits::{PrincipalRecord, PrincipalRef};
 
@@ -38,12 +38,21 @@ impl Outdated {
         of.is_some_and(|epoch| epoch.is_none_or(|e| e == p.epoch))
     }
 
+    pub(crate) fn revoked(&self, id: &PrincipalRef) -> bool {
+        self.principals.get(&id.to_string()) == Some(&None)
+    }
+
     pub(crate) fn credential(&self, id: &CredentialId) -> bool {
         self.credentials.contains(&id.to_string())
     }
 
     pub(crate) fn passphrase(&self, p: &PassphraseRecord) -> bool {
-        self.passphrases.get(&p.principal.to_string()) == Some(&p.changed_at.0)
+        self.passphrase_from(&p.principal) == Some(p.changed_at.0)
+    }
+
+    /// `changed_at` of the passphrase of `op` that approves nothing.
+    pub(crate) fn passphrase_from(&self, op: &OperatorId) -> Option<u64> {
+        self.passphrases.get(&op.to_string()).copied()
     }
 
     /// Whether an answer of `who` to `method` was lost, so that none proves nothing.

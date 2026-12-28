@@ -599,6 +599,8 @@ mod tests {
         used(home.prepare_for(OTHER, "op-d", &home.file("refused.json")));
         change(&mut home.store(), |a| {
             a.authority = swarm_kernel_core::authority::Authority::Kernel;
+            // As every switch does.
+            a.ext.mode_revision += 1;
         });
         used(home.prepare("op-d", "refused.json"));
         let out = home.prepare("op-e", "next.json");

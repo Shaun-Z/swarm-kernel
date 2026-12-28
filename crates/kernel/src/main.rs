@@ -78,6 +78,17 @@ fn complain(text: &str) {
     );
 }
 
+/// Says what the log says is over of the rows that `named` name, as the start of a kernel does
+/// (SPEC §15.11 "The start compares the rows with the log"). It explains a refusal, and tells
+/// whoever goes on what the ledger is worth.
+fn say_what_is_over(store: &mut SqliteStore, named: &[&str]) {
+    for note in store.take_start_notes() {
+        if named.iter().any(|n| note.contains(n)) {
+            complain(&note);
+        }
+    }
+}
+
 /// Prints one JSON object on stdout.
 fn emit(value: &Value) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
@@ -252,12 +263,14 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .parse()
                 .map_err(|_| "--id is not an operator ID".to_owned())?;
             if action == PassphraseAction::Status {
-                let (store, _lock) = open_store(&home)?;
+                let (mut store, _lock) = open_store(&home)?;
+                say_what_is_over(&mut store, &[&id]);
                 return emit(&operator::status(&store, &op, os::now())?);
             }
             // The terminal first: no secret input means nothing else happens.
             let mut tty = terminal::open().map_err(|e| e.to_string())?;
             let (mut store, _lock) = open_store(&home)?;
+            say_what_is_over(&mut store, &[&id]);
             let out = match action {
                 PassphraseAction::Set => {
                     operator::set(&mut store, &mut tty, &os::OsRandom, &op, os::now())
@@ -340,7 +353,8 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .map_err(|_| "--digest is not a sha256 digest".to_owned())?;
             // Beside a running `serve` the store opens without migrating; the consume
             // is one store transaction (SPEC §12.5, ruling #1504 item 11).
-            let (store, _lock) = open_store(&home)?;
+            let (mut store, _lock) = open_store(&home)?;
+            say_what_is_over(&mut store, &[&receipt_id]);
             let mut service = local_service(store);
             let record = service
                 .handback_consume_local(&id, &swarm, &operation_id, &digest, &consumer)
@@ -716,10 +730,12 @@ fn prepare(
             return Err("kernel_running: stop `swarm-kernel serve` first".into());
         }
     };
-    let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
+    let mut store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
         OpenError::Corrupt | OpenError::NobodysPassphrase => format!("corrupt_store: {e}"),
         e => not_opened(e),
     })?;
+    // The operator is found only now, so every line about one is said.
+    say_what_is_over(&mut store, &[swarm, " op_"]);
     let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
     let mut service = service_over(store, settings.config);
     let done = steps::prepare(&mut service, &args, &mut |path, body| {
@@ -765,10 +781,15 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
             );
         }
     };
-    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
+    let mut store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(not_opened)?;
     let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
     let request = offline::parse_request(&bytes)?;
     let receipt = offline::receipt_path(receipt, &request)?;
+    let (swarm, operator) = (
+        &request.offline.params.swarm_id.0,
+        &request.offline.operator,
+    );
+    say_what_is_over(&mut store, &[&swarm.to_string(), &operator.to_string()]);
     let mut service = offline_service(home, store)?;
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);

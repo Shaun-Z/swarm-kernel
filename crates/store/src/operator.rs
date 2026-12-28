@@ -143,6 +143,21 @@ fn read_attempts(c: &Connection, op: &OperatorId) -> Result<Option<Attempts>, St
     }
 }
 
+/// Refuses the passphrase that has `over` as its `changed_at`: the log knows of a later one, or
+/// that it was taken away.
+fn not_over(c: &Connection, op: &OperatorId, over: Option<u64>) -> Result<(), StoreError> {
+    let Some(over) = over else { return Ok(()) };
+    let stored: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_passphrase NOT INDEXED
+                           WHERE principal_id = ?1 AND changed_at = ?2)",
+            params![op.to_string(), int(over)?],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    if stored { Err(corrupt()) } else { Ok(()) }
+}
+
 fn set_attempts(tx: &Connection, op: &OperatorId, attempts: Attempts) -> Result<(), StoreError> {
     let last = attempts.last.map(|t| int(t.0)).transpose()?;
     let known = tx
@@ -500,7 +515,12 @@ impl OperatorStore for SqliteStore {
     }
 
     fn attempts(&self, operator: &OperatorId) -> Result<Option<Attempts>, StoreError> {
-        self.read(Of::Nobody("passphrase"), |c| read_attempts(c, operator))
+        // Before anybody is asked for a secret that approves nothing.
+        let over = self.outdated.passphrase_from(operator);
+        self.read(Of::Nobody("passphrase"), |c| {
+            not_over(c, operator, over)?;
+            read_attempts(c, operator)
+        })
     }
 
     fn set_passphrase(
@@ -596,11 +616,13 @@ impl OperatorStore for SqliteStore {
         command: &str,
         now: &dyn Fn() -> WallMs,
     ) -> Result<Booking, StoreError> {
+        let over = self.outdated.passphrase_from(operator);
         self.write(
             points::PASSPHRASE,
             points::PASSPHRASE_COMMIT,
             Of::Nobody("passphrase"),
             |tx, _| {
+                not_over(tx, operator, over)?;
                 let Some(mut attempts) = read_attempts(tx, operator)? else {
                     return Ok(Booking::Nothing);
                 };

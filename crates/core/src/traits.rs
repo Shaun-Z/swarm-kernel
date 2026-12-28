@@ -1340,6 +1340,11 @@ pub trait PrincipalStore {
     fn release_writes(&mut self, _commit: bool) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Whether the log says that `id` was revoked although its row does not (SPEC §15.11).
+    /// Nobody acts as it.
+    fn revoked_in_log(&self, _id: &PrincipalRef) -> bool {
+        false
+    }
     /// Names who writes while no [`WriteFence`] is set. A store starts as
     /// [`Actor::LocalCli`]; a service that serves makes it [`Actor::Kernel`].
     fn act_as(&mut self, actor: Actor);

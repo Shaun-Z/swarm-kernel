@@ -160,6 +160,9 @@ impl<S: Store> Service<S> {
         operator: OperatorId,
         swarm: &SwarmId,
     ) -> Result<AdoptCheck, KernelError> {
+        if (self.store).revoked_in_log(&PrincipalRef::Operator(operator)) {
+            return Err(self.damaged_unnamed("principal"));
+        }
         self.adopt_view(operator, swarm, None)
     }
 
