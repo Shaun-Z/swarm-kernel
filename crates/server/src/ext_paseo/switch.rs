@@ -155,6 +155,8 @@ impl<S: Store> Service<S> {
         } else {
             None
         };
+        // Nothing decides with these rows who may send, and a host needs the rest of the answer.
+        let drivers = self.record_apart(swarm, |s| s.driver_rows(&record))?;
         Ok(SwarmModeGetResult {
             record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
@@ -163,7 +165,8 @@ impl<S: Store> Service<S> {
             last_handback,
             handback_damaged,
             last_origin_seq,
-            drivers: self.driver_rows(&record)?,
+            drivers_damaged: drivers.is_none(),
+            drivers,
         })
     }
 

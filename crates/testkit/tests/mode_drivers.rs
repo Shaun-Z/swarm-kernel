@@ -4,6 +4,9 @@
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
     use serde_json::{Value, json};
     use swarm_kernel_core::traits::{PrincipalRef, WallMs};
     use swarm_kernel_proto::wire::PolicyWire;
@@ -94,6 +97,19 @@ mod tests {
             self.h.approve("operator", method, p).unwrap();
             self.done("operator", method, p)
         }
+
+        /// The whole switch to Paseo.
+        fn away(&mut self) {
+            let open = self.gated("paseo.swarm.mode.begin", &to_native());
+            let p = json!({"operation_id": "away-2", "transition_id": open["transition_id"]});
+            self.done("operator", "paseo.swarm.mode.commit", &p);
+        }
+    }
+
+    fn to_native() -> Value {
+        json!({"swarm_id": SWARM, "operation_id": "away", "to": "native", "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "drain_timeout_ms": 600_000, "host": host()})
     }
 
     fn host() -> Value {
@@ -138,10 +154,7 @@ mod tests {
         assert_eq!(mode.code(), status.code());
 
         // A switch away, while it is open and after it.
-        let p = json!({"swarm_id": SWARM, "operation_id": "away", "to": "native",
-            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "drain_timeout_ms": 600_000, "host": host()});
-        let open = w.gated("paseo.swarm.mode.begin", &p);
+        let open = w.gated("paseo.swarm.mode.begin", &to_native());
         let during = w.rows();
         assert_eq!(during[0]["worker_generation"], 5);
         let p = json!({"operation_id": "away-2", "transition_id": open["transition_id"]});
@@ -194,37 +207,171 @@ mod tests {
         under_every_authority::<SqliteStore>();
     }
 
-    /// A row that does not read is no missing row, and no 0.
+    const DAMAGE: [&str; 4] = [
+        "worker_generation = -1",
+        "attach_epoch = -1",
+        "kinds = ''",
+        "kinds = 'no kind'",
+    ];
+
+    /// Two drivers that have attached, under the kernel or under Paseo. The row of the second
+    /// one has the `change`.
+    fn damaged(native: bool, change: &str) -> World<SqliteStore> {
+        let mut w = World::<SqliteStore>::new(2);
+        assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
+        assert!(w.attach(1, 9, &json!(["paseo"])).ok().is_some());
+        if native {
+            w.away();
+        }
+        let sql = format!("UPDATE grants SET {change} WHERE principal = '{}'", drv(1));
+        assert_eq!(store(&mut w.h).change_silently(&sql).unwrap(), 1);
+        w.h.take_notes();
+        w
+    }
+
+    /// The log lines since the last call that name a damaged row.
+    fn told(w: &mut World<SqliteStore>) -> Vec<String> {
+        let mut notes = w.h.take_notes();
+        notes.retain(|n| n.contains("damaged"));
+        notes
+    }
+
+    /// A row that does not read is no missing row, and no 0: the answer has no rows then and says
+    /// so. The rest of it is there, the Swarm is not marked, and the log names it once.
     #[test]
     fn a_damaged_row_is_refused() {
+        let of = json!({"swarm_id": SWARM});
         for native in [false, true] {
-            for change in [
-                "worker_generation = -1",
-                "attach_epoch = -1",
-                "kinds = ''",
-                "kinds = 'no kind'",
-            ] {
-                let mut w = World::<SqliteStore>::new(2);
-                assert!(w.attach(0, 5, &json!(["paseo"])).ok().is_some());
-                assert!(w.attach(1, 9, &json!(["paseo"])).ok().is_some());
+            for change in DAMAGE {
+                let mut w = damaged(native, change);
+                let mut sound = World::<SqliteStore>::new(2);
+                sound.attach(0, 5, &json!(["paseo"]));
+                sound.attach(1, 9, &json!(["paseo"]));
                 if native {
-                    let p = json!({"swarm_id": SWARM, "operation_id": "away", "to": "native",
-                        "native_mode": "off", "expected_mode_revision": 1,
-                        "expected_policy_revision": 1, "drain_timeout_ms": 600_000,
-                        "host": host()});
-                    let open = w.gated("paseo.swarm.mode.begin", &p);
-                    let p =
-                        json!({"operation_id": "away-2", "transition_id": open["transition_id"]});
-                    w.done("operator", "paseo.swarm.mode.commit", &p);
+                    sound.away();
                 }
-                let sql = format!("UPDATE grants SET {change} WHERE principal = '{}'", drv(1));
-                assert_eq!(store(&mut w.h).change_silently(&sql).unwrap(), 1);
-                let r = w.ask("operator", MODE, &json!({"swarm_id": SWARM}));
-                assert_eq!(
-                    r.code(),
-                    Some("corrupt_store"),
-                    "{change}, native {native}: {r:?}"
+                let mut wanted = sound.done("operator", MODE, &of);
+                wanted.as_object_mut().unwrap().remove("drivers").unwrap();
+                wanted["drivers_damaged"] = json!(true);
+                for who in ["operator", "d0", "d1", "operator"] {
+                    let r = w.done(who, MODE, &of);
+                    if native {
+                        // The hand-back has an ID and a digest of its own.
+                        assert_eq!(r["record"], wanted["record"]);
+                        assert_eq!(r["drivers_damaged"], json!(true));
+                        assert!(r.get("drivers").is_none(), "{r}");
+                        assert!(r["last_handback"].is_object(), "{r}");
+                    } else {
+                        assert_eq!(r, wanted, "{change}, {who}");
+                    }
+                }
+                let line = format!(
+                    "swarm {SWARM}: a stored attachment row is damaged; that record is not \
+                     shown, and the swarm is served"
                 );
+                assert_eq!(told(&mut w), [line], "{change}, native {native}");
+
+                w.done("operator", "policy.get", &of);
+                w.done("operator", "message.list", &of);
+                if native {
+                    let h = w.done("operator", MODE, &of)["last_handback"].clone();
+                    let p = json!({"swarm_id": SWARM, "handback_id": h["handback_id"],
+                        "part": "policy"});
+                    w.done("operator", "paseo.swarm.handback.get", &p);
+                    let p = json!({"swarm_id": SWARM, "handback_id": h["handback_id"],
+                        "handback_digest": h["handback_digest"],
+                        "consumer_operation_id": "take"});
+                    w.done("operator", "paseo.swarm.handback.consume", &p);
+                } else {
+                    let open = w.gated("paseo.swarm.mode.begin", &to_native());
+                    assert_eq!(
+                        w.done("operator", MODE, &of)["drivers_damaged"],
+                        json!(true)
+                    );
+                    let p = json!({"operation_id": "stay", "transition_id": open["transition_id"],
+                        "reason": "r"});
+                    w.done("operator", "paseo.swarm.mode.abort", &p);
+                    let mut again = to_native();
+                    again["operation_id"] = json!("away-3");
+                    again["expected_mode_revision"] =
+                        w.done("operator", MODE, &of)["record"]["mode_revision"].clone();
+                    let open = w.gated("paseo.swarm.mode.begin", &again);
+                    w.done("operator", MODE, &of);
+                    let p =
+                        json!({"operation_id": "away-4", "transition_id": open["transition_id"]});
+                    w.done("operator", "paseo.swarm.mode.commit", &p);
+                    let r = w.done("operator", MODE, &of);
+                    assert_eq!(r["record"]["authority"], json!("native"));
+                }
+                assert_eq!(
+                    told(&mut w),
+                    Vec::<String>::new(),
+                    "{change}, native {native}"
+                );
+            }
+        }
+    }
+
+    /// `swarm.status` and `driver.attach` still mark the Swarm, and then nobody gets the record.
+    #[test]
+    fn who_needs_the_row_still_marks_the_swarm() {
+        let of = json!({"swarm_id": SWARM});
+        for change in DAMAGE {
+            for attach in [false, true] {
+                let mut w = damaged(false, change);
+                assert_eq!(
+                    w.done("operator", MODE, &of)["drivers_damaged"],
+                    json!(true)
+                );
+                let r = if attach {
+                    w.attach(1, 10, &json!(["paseo"]))
+                } else {
+                    w.ask("operator", "swarm.status", &of)
+                };
+                assert_eq!(r.code(), Some("corrupt_store"), "{change}: {r:?}");
+                let r = w.ask("operator", MODE, &of);
+                assert_eq!(r.code(), Some("corrupt_store"), "{change}: {r:?}");
+                assert_eq!(told(&mut w).len(), 2, "{change}");
+            }
+        }
+    }
+
+    /// A read that only failed is an error. Whatever read fails: the answer is the right one of
+    /// the two, or none, and no Swarm is marked.
+    #[test]
+    fn a_failed_read_is_no_damaged_row() {
+        let of = json!({"swarm_id": SWARM});
+        for bad in [false, true] {
+            for from_then_on in [false, true] {
+                let mut failed = 0;
+                let mut w = damaged(true, if bad { DAMAGE[0] } else { "kinds = 'paseo'" });
+                let whole = w.done("operator", MODE, &of);
+                assert_eq!(whole.get("drivers_damaged").is_some(), bad);
+                w.h.take_notes();
+                for at in 1.. {
+                    let step = Arc::new(AtomicU64::new(0));
+                    let here = Arc::clone(&step);
+                    let stop = move || {
+                        let n = here.fetch_add(1, Relaxed).saturating_add(1);
+                        n == at || from_then_on && n > at
+                    };
+                    store(&mut w.h).at_each_step(stop).unwrap();
+                    let r = w.ask("operator", MODE, &of);
+                    let reached = step.load(Relaxed) >= at;
+                    store(&mut w.h).at_each_step(|| false).unwrap();
+                    if let Some(r) = r.ok() {
+                        assert_eq!(Value::Object(r.clone()), whole, "{at}");
+                    } else {
+                        failed += 1;
+                        assert_ne!(r.code(), Some("corrupt_store"), "{at}: {r:?}");
+                    }
+                    assert_eq!(told(&mut w), Vec::<String>::new(), "{at}");
+                    assert_eq!(w.done("operator", MODE, &of), whole, "{at}");
+                    if !reached {
+                        break;
+                    }
+                }
+                assert!(failed > 0);
             }
         }
     }

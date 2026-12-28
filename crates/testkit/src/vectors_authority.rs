@@ -19,6 +19,8 @@
 //!   {transition_id, operation_id, from, to, phase, started_at_ms, drain_deadline_ms,
 //!   committed_at_ms?, auth_method?}`. `{"missing": true}` deletes the row and
 //!   `{"unreadable": true}` stores a corrupt one; both must fail closed.
+//!   `drivers_unreadable: true` stores a corrupt driver row; it needs `kernel` and a
+//!   `driver_epoch` above 0.
 //! - `transitions`: `[{swarm_id, ...transition}]`, extra (e.g. committed) history.
 //! - `operations[].pre_v6: true` stores the operation without a request digest;
 //!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch, and
@@ -353,6 +355,9 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                     for driver in fixture_drivers(fixture)? {
                         store.seed_attachment(&swarm, &driver, a.clone())?;
                     }
+                }
+                if v.get("drivers_unreadable").and_then(Value::as_bool) == Some(true) {
+                    store.corrupt_driver_row(&swarm)?;
                 }
             }
         }

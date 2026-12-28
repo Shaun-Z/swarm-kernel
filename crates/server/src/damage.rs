@@ -149,6 +149,33 @@ impl<S: Store> Service<S> {
         out
     }
 
+    /// Reads something of `swarm` that the request can do without. `None` when it is damaged:
+    /// that marks no Swarm, and the log says it once. Any other error stays one.
+    pub(crate) fn record_apart<T>(
+        &self,
+        swarm: &SwarmId,
+        read: impl FnOnce(&Self) -> Result<T, KernelError>,
+    ) -> Result<Option<T>, KernelError> {
+        let mut met = self.damaged.met.take();
+        met.append(&mut self.store.take_damage());
+        let out = read(self);
+        let mut here = self.damaged.met.take();
+        here.append(&mut self.store.take_damage());
+        met.extend(here.into_iter().map(|d| match d.whose {
+            Whose::Swarm(s) if s == *swarm => Damage {
+                whose: Whose::Record(s),
+                ..d
+            },
+            _ => d,
+        }));
+        self.damaged.met.replace(met);
+        match out {
+            Ok(value) => Ok(Some(value)),
+            Err(KernelError::CorruptStore(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Marks the Swarms whose damaged rows were met since the last call, with one log
     /// line for each new mark: the Swarm and the kind of row, never its content. Returns
     /// what was met.

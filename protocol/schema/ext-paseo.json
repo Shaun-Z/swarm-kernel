@@ -548,13 +548,38 @@
         },
         "drivers": {
           "$ref": "urn:swarm-kernel:0.4:authority#/$defs/driver_rows"
+        },
+        "drivers_damaged": {
+          "description": "Present, and true, in place of drivers when one of the rows cannot be read (SPEC §15.11).",
+          "const": true
         }
       },
       "required": [
         "record",
         "policy_revision",
-        "lineage_revision",
-        "drivers"
+        "lineage_revision"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "drivers"
+          ],
+          "not": {
+            "required": [
+              "drivers_damaged"
+            ]
+          }
+        },
+        {
+          "required": [
+            "drivers_damaged"
+          ],
+          "not": {
+            "required": [
+              "drivers"
+            ]
+          }
+        }
       ],
       "dependentRequired": {
         "last_origin_seq": [

@@ -26,6 +26,7 @@ mod tests {
     use swarm_kernel_core::traits::{
         AuthorityStore, ControlStore, NoFaults, PrincipalRef, PrincipalStore, WallMs,
     };
+    use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::{Config, OfflineRequest, Service};
     use swarm_kernel_store::{DB_FILE, SqliteStore};
@@ -449,6 +450,37 @@ mod tests {
             );
             assert_eq!(has(&shown, "/mode/last_handback"), handed_back, "{name}");
             assert_eq!(has(&shown, "/mode/record/transition"), open, "{name}");
+        }
+    }
+
+    /// After a downgrade nobody else can say what became of the Swarm. A damaged driver row takes
+    /// only the driver rows out of the answer; the record and the way back stay.
+    #[test]
+    fn a_damaged_driver_row_hides_no_record() {
+        for change in ["kinds = 'no kind'", "worker_generation = -1"] {
+            let mut h = harness(&fixture());
+            let c = h.caller("driver").unwrap().on(ConnectionId(1));
+            let p = json!({"swarm_id": SWARM, "worker_generation": 6, "binding_kinds": ["paseo"],
+                "operation_id": "attach"});
+            assert!(h.call(&c, "driver.attach", &p).ok().is_some());
+            let record = downgrade(&mut h);
+            let mut wanted = Home::crashed(&h).show().json();
+            let mode = wanted["mode"].as_object_mut().unwrap();
+            let rows = mode.remove("drivers").unwrap();
+            assert_eq!(rows[0]["worker_generation"], json!(6));
+            wanted["mode"]["drivers_damaged"] = json!(true);
+
+            let sql = format!("UPDATE grants SET {change} WHERE principal = '{DRV}'");
+            assert_eq!(h.service.store_mut().change_silently(&sql), Ok(1));
+            let home = Home::crashed(&h);
+            assert_eq!(home.show().json(), wanted, "{change}");
+            let id = record["handback"]["header"]["handback_id"].as_str();
+            assert_eq!(home.receipt(id.unwrap()).json(), record, "{change}");
+            // A command that writes refuses every ledger with a value that breaks a `CHECK`.
+            if change.starts_with("kinds") {
+                home.consume(&record, "c-1").json();
+                assert_eq!(home.show().json()["mode"]["drivers_damaged"], json!(true));
+            }
         }
     }
 

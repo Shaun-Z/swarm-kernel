@@ -11,9 +11,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use serde_json::json;
+    use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::traits::{
-        ControlStore as _, DamageStore as _, NoFaults, OutboxStore as _, PrincipalRef,
-        PrincipalStore as _, Reader, StoreError, WallMs, Whose,
+        AuditEvent, ControlStore as _, DamageStore as _, NoFaults, OutboxStore as _, PrincipalRef,
+        PrincipalStore as _, Reader, StoreError, TransitionWrite, WallMs, Whose,
     };
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::{DirGuard, temp_store_dir};
@@ -24,9 +25,10 @@ mod tests {
     const NEW: &str = "op_1123456789ABCDEFGHJKMNPQRS";
     const LATER: &str = "op_2123456789ABCDEFGHJKMNPQRS";
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
 
     /// The functions of the product that use the connection itself, and why each may.
-    const OWN: [(&str, &[&str]); 6] = [
+    const OWN: [(&str, &[&str]); 10] = [
         // The guard.
         (
             "one_commit.rs",
@@ -51,6 +53,7 @@ mod tests {
         (
             "lib.rs",
             &[
+                "over",
                 "checked",
                 "unchecked",
                 "read_only",
@@ -62,10 +65,47 @@ mod tests {
         // No row is read.
         ("lib.rs", &["set_busy_timeout_ms", "pragmas", "checkpoint"]),
         ("written.rs", &["data_version"]),
+        // The checks of a start. No request is served yet.
+        (
+            "start.rs",
+            &[
+                "check_keys",
+                "check_to_rotate",
+                "found_by_index",
+                "last_audit_number",
+                "owners",
+                "passphrases_as_owned",
+            ],
+        ),
+        (
+            "logged.rs",
+            &[
+                "answers_as_logged",
+                "deliveries_as_logged",
+                "log_is_whole",
+                "rows_lost",
+            ],
+        ),
+        ("ext_paseo/start.rs", &["native_from_the_beginning"]),
+        // Checks of a start that a request runs too, inside the guard: see `OF_THE_START`.
+        ("start.rs", &["broken_values", "each", "values_as_declared"]),
     ];
-    /// The files whose functions run only when a ledger is opened.
-    const AT_OPEN: [&str; 4] = ["start.rs", "logged.rs", "opening.rs", "ext_paseo/start.rs"];
-
+    /// The files with the checks of a start.
+    const START: [&str; 3] = ["start.rs", "logged.rs", "ext_paseo/start.rs"];
+    /// Who calls the store's functions in these files from outside. Only `open_rows_of` serves a
+    /// request: the hand-back of a Swarm.
+    const OF_THE_START: [(&str, &str); 9] = [
+        ("ext_paseo/logged.rs", "each"),
+        ("ext_paseo/switch.rs", "open_drains"),
+        ("lib.rs", "check_to_command"),
+        ("lib.rs", "check_to_revoke"),
+        ("lib.rs", "check_to_rotate"),
+        ("lib.rs", "open_admissions"),
+        ("lifecycle.rs", "open_rows_of"),
+        // For tests, which compare the ledger before and after.
+        ("logged/ends.rs", "each"),
+        ("logged/ends.rs", "swarms_that_read"),
+    ];
     fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
@@ -106,32 +146,70 @@ mod tests {
         out
     }
 
-    /// The functions that use the field `conn` of the store, by file.
-    fn users() -> BTreeMap<String, BTreeSet<String>> {
+    /// Whether a line takes the field `conn` of anything: `x.conn`, or a pattern like
+    /// `let Self { conn, .. }`. The declaration of a field takes nothing.
+    fn uses_conn(code: &str) -> bool {
+        code.match_indices("conn").any(|(at, word)| {
+            let (before, after) = (&code[..at], &code[at + word.len()..]);
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            if before.ends_with(ident) || after.starts_with(ident) {
+                return false;
+            }
+            let before = before.trim_end();
+            let in_braces = before.is_empty() || before.ends_with(['{', ',']);
+            let declared = after.starts_with(": Connection") || after.starts_with(": &'a");
+            before.ends_with('.')
+                || in_braces && after.trim_start().starts_with([',', '}', ':']) && !declared
+        })
+    }
+
+    #[test]
+    fn each_way_to_the_connection_is_seen() {
+        for (code, uses) in [
+            ("self.conn", true),
+            (".conn", true),
+            ("this.conn.prepare(sql)", true),
+            ("self.0.conn.prepare(sql)", true),
+            ("let Self { conn, .. } = self;", true),
+            ("let Self { faults, conn: c, .. } = self;", true),
+            ("conn,", true),
+            ("conn: Connection,", false),
+            ("self.connection", false),
+            ("look_at_one_commit(&conn)?;", false),
+        ] {
+            assert_eq!(uses_conn(code), uses, "{code}");
+        }
+    }
+
+    /// The lines of the product, by file.
+    fn files() -> BTreeMap<String, String> {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![];
         sources(&src, &mut files);
-        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for path in files {
+        let read = |path: std::path::PathBuf| {
             let name = path.strip_prefix(&src).unwrap();
             let name = name.to_str().unwrap().replace('\\', "/");
-            let text = std::fs::read_to_string(&path).unwrap();
+            (name, std::fs::read_to_string(&path).unwrap())
+        };
+        files.into_iter().map(read).collect()
+    }
+
+    /// The name of the function that begins in `line`.
+    fn begins(line: &str) -> Option<&str> {
+        let (before, after) = line.split_once("fn ")?;
+        let end = after.find(['(', '<'])?;
+        (before.is_empty() || before.ends_with([' ', '('])).then_some(&after[..end])
+    }
+
+    /// The functions that use the field `conn` of the store, by file.
+    fn users() -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, text) in files() {
             let mut function = "";
             for line in product(&text) {
-                if let Some((before, after)) = line.split_once("fn ")
-                    && (before.is_empty() || before.ends_with([' ', '(']))
-                    && let Some(end) = after.find(['(', '<'])
-                {
-                    function = &after[..end];
-                }
+                function = begins(line).unwrap_or(function);
                 let code = line.trim_start();
-                let uses = ["self.conn", "store.conn", "s.conn"].iter().any(|u| {
-                    code.match_indices(u).any(|(at, _)| {
-                        let next = code[at + u.len()..].chars().next();
-                        !next.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    })
-                });
-                if uses || code == ".conn" || code.starts_with(".conn.") {
+                if uses_conn(code) {
                     let own = out.entry(name.clone()).or_default();
                     own.insert(function.to_owned());
                 }
@@ -148,24 +226,63 @@ mod tests {
         }
         let users = users();
         assert!(users["one_commit.rs"].contains("look"), "{users:?}");
-        for (file, functions) in &users {
-            if AT_OPEN.contains(&file.as_str()) {
-                continue;
-            }
-            for f in functions {
-                let ok = allowed.get(file.as_str()).is_some_and(|a| a.contains(&**f));
-                assert!(ok, "{file}: `{f}` uses the connection past the guard");
-            }
-        }
-        // No line of the list is out of date.
+        let past: Vec<_> = (users.iter())
+            .flat_map(|(file, functions)| functions.iter().map(move |f| (file.as_str(), &**f)))
+            .filter(|(file, f)| !allowed.get(file).is_some_and(|a| a.contains(f)))
+            .collect();
+        assert!(
+            past.is_empty(),
+            "they use the connection past the guard: {past:?}"
+        );
+        // No line of the list is out of date, and none allows a second function.
+        let files = files();
         for (file, functions) in allowed {
             for f in functions {
+                let lines = product(&files[file]);
+                let same = lines.iter().filter(|l| begins(l) == Some(f)).count();
+                assert_eq!(same, 1, "{file}: {f}");
                 assert!(
                     users[file].contains(f),
                     "{file}: {f} does not use it any more"
                 );
             }
         }
+    }
+
+    /// The checks of a start read past the guard. A request may use them only through a function
+    /// that is known here.
+    #[test]
+    fn a_request_reaches_the_checks_of_a_start_only_inside_the_guard() {
+        let files = files();
+        let mut checks = BTreeSet::new();
+        for file in START {
+            let mut of_the_store = false;
+            for line in product(&files[file]) {
+                if line.starts_with("impl") {
+                    of_the_store = line.contains("SqliteStore");
+                }
+                if of_the_store && line.trim_start().starts_with("pub") {
+                    checks.extend(begins(line));
+                }
+            }
+        }
+        let mut callers = BTreeSet::new();
+        for (file, text) in &files {
+            if START.contains(&file.as_str()) {
+                continue;
+            }
+            for line in product(text) {
+                for check in &checks {
+                    if line.contains(&format!(".{check}(")) {
+                        callers.insert((file.as_str(), *check));
+                    }
+                    if *check == "open_rows_of" && line.contains(check) {
+                        assert!(line.contains("self.at_one_commit(|| self."), "{line}");
+                    }
+                }
+            }
+        }
+        assert_eq!(callers, OF_THE_START.into());
     }
 
     fn id(id: &str) -> PrincipalRef {
@@ -182,9 +299,14 @@ mod tests {
 
     /// A Swarm with one session and one message.
     fn swarm() -> Harness<SqliteStore> {
+        swarm_and(false)
+    }
+
+    /// The same, and with `other` a second Swarm with one message.
+    fn swarm_and(other: bool) -> Harness<SqliteStore> {
         let message = json!({"swarm_id": SWARM, "origin_seq": 1,
             "origin_node": "node_0123456789ABCDEFGHJKMNPQRS"});
-        let f = json!({
+        let mut f = json!({
             "policy": {"format": 2, "roles": [{"role_id": "r"}],
                 "members": [{"member_id": "a", "role_id": "r"}, {"member_id": "b", "role_id": "r"}],
                 "concurrency": {"pools": {}, "expiry_minutes": 30}},
@@ -200,7 +322,20 @@ mod tests {
                 "message_id": message, "state": "queued", "outcome_unknown": false,
                 "lease_epoch": 0, "lease_open": false,
                 "expires_at_utc_ms": 1_700_001_800_000_u64}]});
-        authority_harness::<SqliteStore>(&f).unwrap()
+        if other {
+            f["authority"][OTHER] = f["authority"][SWARM].clone();
+            f["principals"]["driver"]["scopes"] = json!([SWARM, OTHER]);
+        }
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        if other {
+            let s = h.service.store_mut();
+            let first = "dlv_0123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+            let mut d = s.delivery(&first).unwrap().unwrap();
+            d.delivery_id = "dlv_1123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+            d.message_id.swarm = OTHER.parse().unwrap();
+            SqliteStore::seed_message(s, d, WallMs(1_700_000_000_000), b"{}".to_vec()).unwrap();
+        }
+        h
     }
 
     /// The number of open sessions is what is stored, not what a failed call left open.
@@ -269,6 +404,73 @@ mod tests {
             }
         }
         assert!(met > 0);
+    }
+
+    /// One write covers two Swarms, and only the row of the second is damaged. Whatever read
+    /// fails while the kernel looks whose the damage is, the first one is never held to account.
+    #[test]
+    fn a_failed_look_never_blames_the_sound_swarm() {
+        let mut found = 0;
+        for (last, from_then_on) in [(false, false), (false, true), (true, false), (true, true)] {
+            for at in 1.. {
+                let mut h = swarm_and(true);
+                let s = h.service.store_mut();
+                let sound = "dlv_0123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+                let bad = "dlv_1123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+                let write = |s: &SqliteStore, id| {
+                    let d = s.delivery(&id).unwrap().unwrap();
+                    let mut next = d.status;
+                    next.state = DeliveryState::Expired;
+                    TransitionWrite {
+                        delivery_id: id,
+                        expected: d.status,
+                        expected_lease: 0,
+                        next,
+                        close_lease: false,
+                        lease: None,
+                        deadline: None,
+                        domain: None,
+                        audit: AuditEvent {
+                            kind: "delivery.deadline",
+                            detail: String::new(),
+                        },
+                        also_audit: None,
+                        at: WallMs(1_700_000_000_001),
+                    }
+                };
+                let mut writes = [write(s, sound), write(s, bad)];
+                if last {
+                    writes.reverse();
+                }
+                let sql = format!("UPDATE deliveries SET state = 'x' WHERE swarm = '{OTHER}'");
+                assert_eq!(s.change_silently(&sql), Ok(1));
+                assert_eq!(s.take_damage(), BTreeSet::new());
+                let step = Arc::new(AtomicU64::new(0));
+                let here = Arc::clone(&step);
+                s.at_each_step(move || {
+                    let n = here.fetch_add(1, Relaxed) + 1;
+                    n == at || from_then_on && n > at
+                })
+                .unwrap();
+                let done = s.apply(&writes, &[], None);
+                let whole = step.load(Relaxed) < at;
+                assert!(done.is_err());
+                let met = s.take_damage();
+                for d in &met {
+                    assert_eq!(
+                        d.whose,
+                        Whose::Swarm(OTHER.parse().unwrap()),
+                        "{at}: {met:?}"
+                    );
+                }
+                found += met.len();
+                if whole {
+                    assert_eq!(met.len(), 1);
+                    break;
+                }
+            }
+        }
+        assert!(found > 4, "{found}");
     }
 
     /// Somebody without the Swarm asks for a damaged delivery. To them it is a missing one, or

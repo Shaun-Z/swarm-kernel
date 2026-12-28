@@ -188,8 +188,17 @@ pub struct SwarmModeGetResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_origin_seq: Option<Uint53>,
-    /// As in `swarm.status`, which a `native` Swarm does not answer.
-    pub drivers: Vec<DriverRow>,
+    /// As in `swarm.status`, which a `native` Swarm does not answer. Always there, unless
+    /// `drivers_damaged` is.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drivers: Option<Vec<DriverRow>>,
+    /// A row that `drivers` would have cannot be read (SPEC §15.11).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub drivers_damaged: bool,
 }
 
 /// Names the hand-back record that made a Swarm `native` (SPEC §14.2): what

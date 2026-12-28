@@ -127,6 +127,8 @@ pub trait FixtureStore: Store + Sized {
     fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String>;
     /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Makes a driver row of a Swarm unreadable.
+    fn corrupt_driver_row(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Inserts a grant exactly as given (SPEC §12.4 fixtures).
     fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String>;
     /// Grants `swarm` to the stored principal `who`, as registration does.
@@ -286,6 +288,10 @@ impl FixtureStore for MemoryStore {
     }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         MemoryStore::corrupt_authority(self, *swarm);
+        Ok(())
+    }
+    fn corrupt_driver_row(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        MemoryStore::corrupt_driver_row(self, *swarm);
         Ok(())
     }
     fn write_point(name: &str) -> Option<&'static str> {
@@ -686,6 +692,15 @@ impl FixtureStore for SqliteStore {
     }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::corrupt_authority(self, swarm).map_err(err)
+    }
+    fn corrupt_driver_row(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        let sql = format!(
+            "UPDATE grants SET kinds = 'no kind' WHERE swarm_id = '{swarm}' AND attach_epoch > 0"
+        );
+        match self.change_silently(&sql).map_err(err)? {
+            0 => Err("no driver row".to_owned()),
+            _ => Ok(()),
+        }
     }
     fn write_point(name: &str) -> Option<&'static str> {
         sql_point(name)

@@ -178,6 +178,8 @@ pub struct Tables {
     authority: BTreeMap<SwarmId, AuthorityRecord>,
     /// Swarms whose record a fixture made unreadable.
     unreadable_authority: BTreeSet<SwarmId>,
+    /// Swarms with a driver row that a fixture made unreadable.
+    unreadable_drivers: BTreeSet<SwarmId>,
     /// Closed switch records per Swarm, in insertion order.
     transitions: Vec<(SwarmId, TransitionRecord)>,
     /// Operator passphrases, the attempt counter and grants (SPEC §12.4).
@@ -527,6 +529,11 @@ impl MemoryStore {
     /// Makes the Swarm's record unreadable (corrupt-row case).
     pub fn corrupt_authority(&mut self, swarm: SwarmId) {
         self.t.unreadable_authority.insert(swarm);
+    }
+
+    /// Makes a driver row of the Swarm unreadable (corrupt-row case).
+    pub fn corrupt_driver_row(&mut self, swarm: SwarmId) {
+        self.t.unreadable_drivers.insert(swarm);
     }
 
     pub fn seed_policy(&mut self, policy: PolicyRecord) {
@@ -1064,9 +1071,11 @@ impl AuthorityStore for MemoryStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
-        Ok(self
-            .read()?
-            .attachments
+        let t = self.read()?;
+        if t.unreadable_drivers.contains(swarm) {
+            return Err(StoreError::corrupt());
+        }
+        Ok(t.attachments
             .iter()
             .filter(|((s, _), _)| s == swarm)
             .map(|((_, d), a)| (*d, a.clone()))
