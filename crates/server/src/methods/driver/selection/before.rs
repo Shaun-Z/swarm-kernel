@@ -184,8 +184,12 @@ impl<S: Store> Service<S> {
                         self.selection_test.meet("no session");
                         continue;
                     };
-                    if session.owner.driver() != driver || !v.declares(session) {
+                    if session.owner.driver() != driver {
                         self.selection_test.meet("another driver");
+                        continue;
+                    }
+                    if !v.declares(session) {
+                        self.selection_test.meet("another kind");
                         continue;
                     }
                     if !v.has_slot(session) {

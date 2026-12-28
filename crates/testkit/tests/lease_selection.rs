@@ -3,6 +3,7 @@
 //! random Swarms: leases, lost ones, their order and the log have to be the same.
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
     use std::collections::BTreeMap;
 
@@ -141,6 +142,8 @@ mod tests {
         n: usize,
         /// The kernel is started again on the way.
         restarts: bool,
+        /// The second driver declares another kind than its sessions have.
+        other_kind: bool,
     }
 
     impl<S: FixtureStore> Run<S> {
@@ -149,7 +152,8 @@ mod tests {
                 h: authority_harness::<S>(&fixture(rng)).unwrap(),
                 leases: vec![],
                 n: 0,
-                restarts: false,
+                restarts: rng.one_in(3),
+                other_kind: rng.one_in(3),
             };
             this.commit(OTHER, 1, policy(rng));
             this.attach();
@@ -172,8 +176,10 @@ mod tests {
             for swarm in [SWARM, OTHER] {
                 for (who, ..) in DRIVERS {
                     let n = self.next();
+                    let other = self.other_kind && who == DRIVERS[1].0;
+                    let kind = if other { "other" } else { "paseo" };
                     let p = json!({"swarm_id": swarm, "worker_generation": n,
-                        "binding_kinds": ["paseo"], "operation_id": format!("attach-{n}")});
+                        "binding_kinds": [kind], "operation_id": format!("attach-{n}")});
                     let r = self.call(who, "driver.attach", &p);
                     assert!(r.ok().is_some(), "{r:?}");
                 }
@@ -316,7 +322,6 @@ mod tests {
         };
         for _ in 0..swarms {
             let mut run = Run::<S>::new(&mut rng);
-            run.restarts = rng.one_in(3);
             for step in 0..60 {
                 match rng.below(10) {
                     0..=4 => (0..4).for_each(|_| run.send(&mut rng)),
@@ -345,6 +350,7 @@ mod tests {
             "another swarm's",
             "no session",
             "another driver",
+            "another kind",
             "no slot",
             "no slot after a lease",
             "cannot work",
@@ -413,6 +419,7 @@ mod tests {
             leases: vec![],
             n: 0,
             restarts: false,
+            other_kind: false,
         };
         run.commit(OTHER, 1, wide_policy(&any));
         run.attach();
