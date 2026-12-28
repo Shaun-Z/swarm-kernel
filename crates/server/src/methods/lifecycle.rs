@@ -530,11 +530,15 @@ impl<S: Store> Service<S> {
     }
 
     pub(crate) fn member_spawn(&mut self, caller: &Caller, p: MemberSpawnParams) -> Outcome {
+        self.once_more(|s| s.spawn_once(caller, &p))
+    }
+
+    fn spawn_once(&mut self, caller: &Caller, p: &MemberSpawnParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberSpawn, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -761,11 +765,15 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ member.approve
 
     pub(crate) fn member_approve(&mut self, caller: &Caller, p: MemberApproveParams) -> Outcome {
+        self.once_more(|s| s.approve_once(caller, &p))
+    }
+
+    fn approve_once(&mut self, caller: &Caller, p: &MemberApproveParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberApprove, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -889,11 +897,15 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ member.reject
 
     pub(crate) fn member_reject(&mut self, caller: &Caller, p: MemberRejectParams) -> Outcome {
+        self.once_more(|s| s.reject_once(caller, &p))
+    }
+
+    fn reject_once(&mut self, caller: &Caller, p: &MemberRejectParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberReject, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

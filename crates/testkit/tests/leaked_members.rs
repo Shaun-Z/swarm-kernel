@@ -4,6 +4,9 @@
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use rusqlite::Connection;
     use serde_json::{Map, Value, json};
     use swarm_kernel_core::asked::AskedBy;
     use swarm_kernel_core::credential::{Leaked, SpawnedMember};
@@ -192,14 +195,20 @@ mod tests {
             name: &str,
             with: &str,
         ) -> Value {
-            let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": epoch},
+            let operation = self.op();
+            let p = Self::asks(parent, epoch, name, with, &operation);
+            Value::Object(self.done(who, "member.spawn", &p))
+        }
+
+        /// The parameters of a `member.spawn` for `name` below `parent`.
+        fn asks(parent: &str, epoch: u64, name: &str, with: &str, operation: &str) -> Value {
+            json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": epoch},
                 "member_id": name, "binding_kind": "paseo", "pool": with,
                 "grants": [{"capability": "team.message", "scope": "*"},
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": format!("rk-{name}"),
-                "operation_id": self.op()});
-            Value::Object(self.done(who, "member.spawn", &p))
+                "operation_id": operation})
         }
 
         /// `asks` spawns `name` below `parent`, and `runs` binds it. The session.
@@ -756,6 +765,148 @@ mod tests {
         }
     }
 
+    /// The state of the proposal, whether `asked` is a member, and how many operations are stored.
+    fn found(db: &Connection) -> (String, bool, i64) {
+        let sql = "SELECT (SELECT state FROM proposals ORDER BY rowid LIMIT 1),
+            EXISTS (SELECT 1 FROM lineage WHERE member_id = 'asked'),
+            (SELECT count(*) FROM operations)";
+        let read = db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        read.expect("read")
+    }
+
+    /// `ok` or the code, and the reason.
+    fn said(done: &Result<Map<String, Value>, String>) -> (String, Option<String>) {
+        let Err(raw) = done else {
+            return ("ok".to_owned(), None);
+        };
+        let e: Value = serde_json::from_str(raw).expect("JSON");
+        let reason = e["error"]["data"]["reason"].as_str().map(str::to_owned);
+        (id(&e["error"]["code"]), reason)
+    }
+
+    /// Who sends it, the method and its parameters.
+    type Request = (&'static str, String, Value);
+
+    /// Driver A asked for `asked` below `lead`, which is at driver B now. The three requests
+    /// about it.
+    fn asked_for() -> (World<SqliteStore>, Connection, [Request; 3]) {
+        let mut w = World::<SqliteStore>::new();
+        let asked = w.spawn("a", LEAD, "asked", "other");
+        let dir = w.h.service.store().dir().expect("dir");
+        let db = Connection::open(dir.join("ledger.sqlite3")).expect("open");
+        let sql = "UPDATE sessions SET driver = ?1 WHERE member = 'lead'";
+        assert_eq!(db.execute(sql, [DRV_B]).expect("moved"), 1);
+        let p = &asked["proposal"];
+        let decision = json!({"swarm_id": SWARM, "proposal_id": p["proposal_id"],
+            "operation_id": "decision"});
+        let mut approval = decision.clone();
+        approval["proposal_digest"] = p["proposal_digest"].clone();
+        let repeat = World::<SqliteStore>::asks(LEAD, 1, "asked", "other", "repeat");
+        let requests = [
+            ("operator", "member.approve".to_owned(), approval),
+            ("operator", "member.reject".to_owned(), decision),
+            ("b", "member.spawn".to_owned(), repeat),
+        ];
+        (w, db, requests)
+    }
+
+    /// The command rejects the proposal between the checks of a request and its write. The caller
+    /// gets the answer for the ledger as it is then (SPEC §14.13): a decision comes too late, and
+    /// a repeated request makes a proposal of its own.
+    #[test]
+    fn a_request_that_a_rotation_overtakes_gets_the_answer_after_it() {
+        for i in 0..3 {
+            let (mut w, db, requests) = asked_for();
+            let (who, method, p) = &requests[i];
+            if *who == "operator" {
+                w.h.approve(who, method, p).expect("grant");
+            }
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let a = w.h.principal_ref("a").expect("principal");
+            w.h.faults.hook(points::LIFECYCLE, move || {
+                let other = SqliteStore::open_beside_damage(&dir, Arc::new(NoFaults), false);
+                let forms = swarm_kernel_testkit::fakes::forms();
+                let done = other
+                    .expect("open")
+                    .rotate_leaked(&a, [9; 32], WallMs(NOW + 1), &forms);
+                let done = done.expect("rotate").expect("stored");
+                assert_eq!(done.total.proposals_rejected, 1);
+            });
+            let done = w.ask(who, method, p);
+            assert!(!w.h.faults.hooked(), "{method}: the command did not run");
+            let (state, member, _) = found(&db);
+            assert_eq!((state.as_str(), member), ("rejected", false), "{method}");
+            if *who == "operator" {
+                let late = ("conflict".to_owned(), Some("proposal_closed".to_owned()));
+                assert_eq!(said(&done), late, "{method}");
+                continue;
+            }
+            let fresh = &done.expect("asked again")["proposal"]["proposal_id"];
+            assert_ne!(*fresh, requests[0].2["proposal_id"]);
+            let row =
+                w.h.service
+                    .store()
+                    .proposal(&id(fresh).parse().expect("id"));
+            let row = row.expect("read").expect("row");
+            assert_eq!(row.state, ProposalState::Pending);
+            assert_eq!(listed(&row.asked_by), Some(vec![DRV_B.to_owned()]));
+        }
+    }
+
+    /// Something else changes the Swarm once, and the request does what it asks for; twice, and
+    /// the caller has to try again. A caller that is out before the second write gets nothing.
+    #[test]
+    fn a_request_about_a_proposal_runs_twice_at_most() {
+        const NEXT: &str = "UPDATE swarm_authority SET lineage_revision = lineage_revision + 1";
+        const OUT: &str = "UPDATE principals SET epoch = epoch + 1";
+        let states = ["approved", "rejected", "pending"];
+        for (i, state) in states.into_iter().enumerate() {
+            for (second, answer) in [
+                (None, "ok"),
+                (Some(NEXT), "busy"),
+                (Some(OUT), "unauthenticated"),
+            ] {
+                let (mut w, db, requests) = asked_for();
+                let (who, method, p) = &requests[i];
+                if *who == "operator" {
+                    w.h.approve(who, method, p).expect("grant");
+                }
+                let before = found(&db);
+                let mut c = w.caller(who);
+                let row = w.h.service.store().principal(&c.principal).expect("read");
+                c.credential_epoch = Some(row.expect("row").epoch);
+                let file =
+                    w.h.service
+                        .store()
+                        .dir()
+                        .expect("dir")
+                        .join("ledger.sqlite3");
+                let faults = w.h.faults.clone();
+                w.h.faults.hook(points::LIFECYCLE, move || {
+                    let db = Connection::open(file).expect("open");
+                    assert_eq!(db.execute(NEXT, []).expect("next"), 1);
+                    if let Some(sql) = second {
+                        faults.hook(points::LIFECYCLE, move || {
+                            assert!(db.execute(sql, []).expect("second") > 0);
+                        });
+                    }
+                });
+                let hits = w.h.faults.hits(points::LIFECYCLE);
+                let r = w.h.call(&c, method, p);
+                assert_eq!(r.code().unwrap_or("ok"), answer, "{method}: {r:?}");
+                let runs = w.h.faults.hits(points::LIFECYCLE).saturating_sub(hits);
+                assert_eq!(runs, 2, "{method} {answer}");
+                let after = found(&db);
+                if second.is_some() {
+                    assert_eq!(after, before, "{method} {answer}");
+                } else {
+                    let stored = before.2.saturating_add(1);
+                    assert_eq!(after, (state.to_owned(), i == 0, stored), "{method}");
+                }
+            }
+        }
+    }
+
     /// The human approves a commit that adopts a live member of a Swarm which is with the native
     /// host. A leaked token ends that member before the write: the commit would bring it back.
     #[test]
@@ -859,7 +1010,7 @@ mod tests {
             }
             let dir = w.h.service.store().dir().expect("dir").to_owned();
             let who = w.h.principal_ref("a").expect("principal");
-            let mut other = SqliteStore::open(&dir, std::sync::Arc::new(NoFaults)).expect("open");
+            let mut other = SqliteStore::open(&dir, Arc::new(NoFaults)).expect("open");
             for _ in 0..3 {
                 w.h.tick().expect("tick");
             }
@@ -1284,7 +1435,7 @@ mod tests {
 
     /// Every row of the ledger, with the name of its table.
     fn tables(dir: &std::path::Path) -> Vec<String> {
-        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+        let db = Connection::open(dir.join("ledger.sqlite3")).expect("open");
         let texts = |sql: &str| -> Vec<String> {
             let mut stmt = db.prepare(sql).expect(sql);
             let rows = stmt.query_map([], |r| r.get(0)).expect(sql);
@@ -1321,7 +1472,7 @@ mod tests {
         w.revoke(&driver_a());
         assert_eq!(tables(&dir), once);
         let left = [&dir, &copy].map(|dir| {
-            let mut store = SqliteStore::open(dir, std::sync::Arc::new(NoFaults)).expect("open");
+            let mut store = SqliteStore::open(dir, Arc::new(NoFaults)).expect("open");
             let random = swarm_kernel_testkit::fakes::SeededRandom::new(7);
             let forms = swarm_kernel_server::Forms(&random);
             let done = store.end_leaked(&driver_a(), WallMs(NOW + 9), &forms);
@@ -1916,7 +2067,7 @@ mod tests {
             w.approve(&asked);
             w.spawn("b", &kid, "open", "other");
             let dir = w.h.service.store().dir().expect("dir").to_owned();
-            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            let db = Connection::open(dir.join("ledger.sqlite3")).expect("open");
             db.execute(&sql, []).expect("sql");
             // The switch that brought the Swarm, which the harness leaves out.
             db.execute_batch(&brought()).expect("switch");
@@ -1993,7 +2144,7 @@ mod tests {
     /// `sql` on the ledger, which changes `rows` rows.
     fn damage(w: &World<SqliteStore>, sql: &str, rows: usize) {
         let dir = w.h.service.store().dir().expect("dir");
-        let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+        let db = Connection::open(dir.join("ledger.sqlite3")).expect("open");
         db.execute_batch("PRAGMA ignore_check_constraints = 1; PRAGMA foreign_keys = 0")
             .expect("sql");
         assert_eq!(db.execute(sql, []), Ok(rows), "{sql}");
@@ -2127,7 +2278,7 @@ mod tests {
             w.rotate_only();
             let suspended = |session: &str| -> bool {
                 let dir = w.h.service.store().dir().expect("dir");
-                let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+                let db = Connection::open(dir.join("ledger.sqlite3")).expect("open");
                 let sql = "SELECT suspended > 0 FROM sessions WHERE session_id = ?1";
                 db.query_row(sql, [session], |r| r.get(0)).expect("row")
             };
