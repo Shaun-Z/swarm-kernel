@@ -109,6 +109,10 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: DriverAvailabilityParams,
     ) -> Outcome {
+        self.once_more(|s| s.availability_once(caller, &p))
+    }
+
+    fn availability_once(&mut self, caller: &Caller, p: &DriverAvailabilityParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let record = self.kernel_record(&swarm)?;
@@ -118,7 +122,7 @@ impl<S: Store> Service<S> {
         }
         let session = self.owned_session(caller, &swarm, &p.session)?;
         let previous = self.store.availability(&swarm, &session.member)?;
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(r) = &previous
             && let Some(last) = &r.report
             && last.id == p.report_id.0
@@ -158,7 +162,7 @@ impl<S: Store> Service<S> {
                     OutageReport {
                         epoch: session.epoch.get(),
                         report: ReportRef {
-                            id: p.report_id.0,
+                            id: p.report_id.0.clone(),
                             digest,
                         },
                         reason,
@@ -216,6 +220,10 @@ impl<S: Store> Service<S> {
 
     /// SPEC §14.15. Order: scope, capability, repeat, authority, member.
     pub(crate) fn member_release(&mut self, caller: &Caller, p: MemberReleaseParams) -> Outcome {
+        self.once_more(|s| s.release_once(caller, &p))
+    }
+
+    fn release_once(&mut self, caller: &Caller, p: &MemberReleaseParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         if !caller.availability {
@@ -223,7 +231,7 @@ impl<S: Store> Service<S> {
         }
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::MemberRelease, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

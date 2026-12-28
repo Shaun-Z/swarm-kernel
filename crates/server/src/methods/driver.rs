@@ -915,12 +915,16 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ driver.report
 
     pub(crate) fn driver_report(&mut self, caller: &Caller, p: DriverReportParams) -> Outcome {
+        self.once_more(|s| s.report_once(caller, &p))
+    }
+
+    fn report_once(&mut self, caller: &Caller, p: &DriverReportParams) -> Outcome {
         let d = self.leased_to_caller(caller, &p.delivery_id.0)?;
         self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, true)?;
         // A stranded delivery past its deadline expires first (SPEC §15.9): the
         // report then meets the terminal rule.
         let d = self.expire_stranded_first(d)?;
-        self.driver_report_on(caller, &p, d)
+        self.driver_report_on(caller, p, d)
     }
 
     /// `driver.report` on the stored record `d` (SPEC §7.1).

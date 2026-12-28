@@ -38,6 +38,10 @@ impl<S: Store> Service<S> {
     /// attachment. Allowed whatever kinds the attachment declares: it
     /// only removes power.
     pub(crate) fn session_end(&mut self, caller: &Caller, p: SessionEndParams) -> Outcome {
+        self.once_more(|s| s.end_once(caller, &p))
+    }
+
+    fn end_once(&mut self, caller: &Caller, p: &SessionEndParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope_to_end(caller, &swarm)?;
         let owner = match (caller.driver_id(), caller.operator_id()) {
@@ -46,7 +50,7 @@ impl<S: Store> Service<S> {
             _ => return Err(KernelError::Forbidden),
         };
         let key = Self::op_key(caller, Method::SessionEnd, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -98,11 +102,15 @@ impl<S: Store> Service<S> {
     /// attachment declares, and while the Swarm is marked as damaged: it only removes
     /// power (SPEC §15.11).
     pub(crate) fn driver_detach(&mut self, caller: &Caller, p: DriverDetachParams) -> Outcome {
+        self.once_more(|s| s.detach_once(caller, &p))
+    }
+
+    fn detach_once(&mut self, caller: &Caller, p: &DriverDetachParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope_to_end(caller, &swarm)?;
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::DriverDetach, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

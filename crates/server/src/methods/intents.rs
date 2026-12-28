@@ -714,6 +714,10 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: DriverIntentReportParams,
     ) -> Outcome {
+        self.once_more(|s| s.intent_report_once(caller, &p))
+    }
+
+    fn intent_report_once(&mut self, caller: &Caller, p: &DriverIntentReportParams) -> Outcome {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let i = self
             .intent_for(caller, &p.intent_id.0)?

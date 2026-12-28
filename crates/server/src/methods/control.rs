@@ -253,10 +253,14 @@ impl<S: Store> Service<S> {
     }
 
     pub(crate) fn session_bind(&mut self, caller: &Caller, p: SessionBindParams) -> Outcome {
+        self.once_more(|s| s.bind_once(caller, &p))
+    }
+
+    fn bind_once(&mut self, caller: &Caller, p: &SessionBindParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::SessionBind, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }

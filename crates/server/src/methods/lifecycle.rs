@@ -2210,7 +2210,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn kernel_session_bind(
         &mut self,
         caller: &Caller,
-        p: SessionBindParams,
+        p: &SessionBindParams,
         record: AuthorityRecord,
         key: swarm_kernel_core::traits::OperationKey,
         digest: [u8; 32],
