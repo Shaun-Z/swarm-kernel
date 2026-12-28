@@ -247,6 +247,8 @@ pub struct Service<S: Store> {
     /// How the request being handled was authorized (SPEC §12.4), recorded with its
     /// operation.
     pub(crate) auth: Option<Auth>,
+    /// The facts that the used grant of the request being handled is bound to (SPEC §12.4).
+    pub(crate) approved: Option<crate::methods::operator::ApprovedFacts>,
     /// `capability.check` budgets (SPEC §14.11, §15.3).
     pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
@@ -303,6 +305,7 @@ impl<S: Store> Service<S> {
             attachments: self.attachments.clone(),
             request_digest: self.request_digest,
             auth: self.auth,
+            approved: self.approved.clone(),
             check_budget: self.check_budget.clone(),
             report_budget: self.report_budget.clone(),
             waits_checked: self.waits_checked,
@@ -557,6 +560,7 @@ impl<S: Store> Service<S> {
             attachments: Default::default(),
             request_digest: None,
             auth: None,
+            approved: None,
             check_budget: Default::default(),
             report_budget: Default::default(),
             waits_checked: false,

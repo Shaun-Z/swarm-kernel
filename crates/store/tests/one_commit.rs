@@ -18,13 +18,14 @@ mod tests {
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::traits::{
         ControlStore as _, DamageStore as _, NoFaults, OpenRows, PrincipalRef, PrincipalStore as _,
+        WallMs,
     };
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
-    use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
+    use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom, forms};
     use swarm_kernel_testkit::harness::{Harness, Prepared, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -293,6 +294,87 @@ mod tests {
             (reached, answer)
         });
         assert_eq!(answers, BTreeSet::from([before, after]));
+    }
+
+    /// The operator approves that a live member is taken over, and `principal rotate --leaked`
+    /// ends it at any step of the request. The request never brings back a member that had ended
+    /// before its write (SPEC §12.4 "Bound facts").
+    #[test]
+    fn an_approval_never_brings_back_who_ends_beside_it() {
+        for authority in ["kernel", "native"] {
+            no_approval_brings_back(authority);
+        }
+    }
+
+    fn no_approval_brings_back(authority: &str) {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let mut h = world();
+        let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
+            "member_id": "kid", "binding_kind": "paseo", "pool": "p", "grants": [],
+            "replay_key": "kid", "request_digest": digest("a"), "launch_digest": digest("b"),
+            "prompt_digest": digest("c"), "operation_id": "kid"});
+        call(&mut h, "driver", "member.spawn", &p).unwrap();
+        let stored = h.service.store().policy(&SWARM.parse().unwrap()).unwrap();
+        let mut policy: Value = serde_json::from_slice(&stored.unwrap().policy).unwrap();
+        let kid = json!({"member_id": "kid", "role_id": "boss", "pool": "p"});
+        policy["members"].as_array_mut().unwrap().push(kid);
+        let mut p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("d"),
+            "policy": policy, "operation_id": "commit"});
+        if authority == "kernel" {
+            p["plan"] = json!([]);
+        }
+        // As after a switch, as far as the commit reads it.
+        let file = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let native = "UPDATE swarm_authority SET authority = ?1";
+        let db = Connection::open(file).unwrap();
+        assert_eq!(db.execute(native, [authority]).unwrap(), 1);
+        drop(db);
+        h.approve("operator", "policy.commit", &p).unwrap();
+        let ready = h.prepared().unwrap();
+        let answers = at_steps(&ready, 13, |mut h, at| {
+            // The events of the command do not name the caller of the request.
+            h.faults.hook("never", || {});
+            let left = Arc::new(AtomicU64::new(0));
+            // 1 when the command ended `kid` and no commit had named it before.
+            let ended = Arc::new(AtomicU64::new(0));
+            let (counter, seen) = (Arc::clone(&left), Arc::clone(&ended));
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let command = move || {
+                let db = Connection::open(dir.join("ledger.sqlite3")).unwrap();
+                db.busy_timeout(std::time::Duration::ZERO).unwrap();
+                if db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() {
+                    return false;
+                }
+                let revision = "SELECT revision FROM policies";
+                let revision: i64 = db.query_row(revision, [], |r| r.get(0)).unwrap();
+                let faults = Arc::new(NoFaults);
+                let mut store = SqliteStore::open_beside_damage(&dir, faults, false).unwrap();
+                let who = PrincipalRef::Driver(DRV.parse().unwrap());
+                let done = store.rotate_leaked(&who, [9; 32], WallMs(NOW + 1), &forms());
+                let ends = done.unwrap().unwrap().total.members_terminated;
+                seen.store(u64::from(revision == 1 && ends == 1), Ordering::Relaxed);
+                true
+            };
+            let handler = move || {
+                match counter.load(Ordering::Relaxed) {
+                    0 => {}
+                    1 => counter.store(u64::from(!command()), Ordering::Relaxed),
+                    n => counter.store(n.wrapping_sub(1), Ordering::Relaxed),
+                }
+                false
+            };
+            h.service.store_mut().at_each_step(handler).unwrap();
+            left.store(at, Ordering::Relaxed);
+            let answer = call(&mut h, "operator", "policy.commit", &p);
+            let reached = left.swap(0, Ordering::Relaxed) == 0;
+            let answer = answer.map_or_else(|e| e, |_| "ok".to_owned());
+            let ended = ended.load(Ordering::Relaxed) == 1;
+            assert_eq!(answer != "ok", ended, "{authority} step {at}: {answer}");
+            (reached, answer)
+        });
+        // `forbidden` is `approval_required`.
+        let expected = ["forbidden", "ok"].map(str::to_owned);
+        assert_eq!(answers, BTreeSet::from(expected), "{authority}");
     }
 
     /// The import of a switch to `kernel` gives a member the epoch after its latest session. In a

@@ -40,6 +40,7 @@ use super::Outcome;
 use super::domain::Stranded;
 use super::lifecycle::{after, digest_bytes, next_seq, refused, replay_in_use};
 use super::page::{PageBudget, encoded_len};
+use crate::approval::Facts;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
@@ -996,13 +997,18 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ intent.resolve
 
     pub(crate) fn intent_resolve(&mut self, caller: &Caller, p: IntentResolveParams) -> Outcome {
+        self.once_more(|s| s.intent_resolve_once(caller, &p))
+    }
+
+    fn intent_resolve_once(&mut self, caller: &Caller, p: &IntentResolveParams) -> Outcome {
         let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
         let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
         let key = Self::op_key(caller, Method::IntentResolve, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
+        self.still_approved(&Facts::of_intent(&i, p.action))?;
         // `abandon` accepts every non-terminal intent; `retry` only an `uncertain` one
         // (SPEC §15.8).
         let open = match p.action {

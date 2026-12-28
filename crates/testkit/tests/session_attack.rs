@@ -572,7 +572,8 @@ mod tests {
                     policy,
                     ..old
                 };
-                store.commit_policy(next, operation("policy")).unwrap();
+                swarm_kernel_testkit::backend::commit_policy(&mut store, next, operation("policy"))
+                    .unwrap();
             }
             End::Downgraded | End::IssuerRevoked => {
                 let mut cfg = Config::new(node);

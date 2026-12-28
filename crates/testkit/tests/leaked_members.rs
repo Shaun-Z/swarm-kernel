@@ -19,7 +19,7 @@ mod tests {
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::store::MemoryStore;
@@ -752,6 +752,46 @@ mod tests {
             let store = w.h.service.store_mut();
             assert_eq!(store.commit_lifecycle(late), Err(StoreError::Conflict));
             assert_eq!(read(&w).state, ProposalState::Rejected);
+        }
+    }
+
+    /// The human approves a commit that adopts a live member of a Swarm which is with the native
+    /// host. A leaked token ends that member before the write: the commit would bring it back.
+    #[test]
+    fn a_rotation_beside_the_commit_of_a_native_swarm_ends_the_approval() {
+        for at in [points::GRANT_CONSUME, points::LIFECYCLE] {
+            let mut w = World::<SqliteStore>::new();
+            w.spawn("a", LEAD, "kid", "codex");
+            w.hand_back();
+            let get = json!({"swarm_id": SWARM});
+            let now = w.done("operator", "policy.get", &get);
+            let mut with = World::<SqliteStore>::policy(&[]);
+            let kid = json!({"member_id": "kid", "role_id": "w", "pool": "codex",
+                "parent_member_id": "lead"});
+            with["members"].as_array_mut().expect("members").push(kid);
+            let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": with, "operation_id": w.op()});
+            w.h.approve("operator", "policy.commit", &p).expect("grant");
+            assert_eq!(w.lineage("kid"), LineageState::Admitted);
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let a = w.h.principal_ref("a").expect("principal");
+            w.h.faults.hook(at, move || {
+                let other =
+                    SqliteStore::open_beside_damage(&dir, std::sync::Arc::new(NoFaults), false);
+                let forms = swarm_kernel_testkit::fakes::forms();
+                let done = other
+                    .expect("open")
+                    .rotate_leaked(&a, [9; 32], WallMs(NOW + 1), &forms);
+                let done = done.expect("rotate").expect("stored");
+                assert_eq!(done.total.members_terminated, 1);
+            });
+            let r = w.ask("operator", "policy.commit", &p);
+            let refused = r.expect_err("the approval is over");
+            assert!(refused.contains("\"approval_required\""), "{at}: {refused}");
+            assert!(!w.h.faults.hooked(), "{at}");
+            assert_eq!(w.lineage("kid"), LineageState::Terminated, "{at}");
+            let after = w.done("operator", "policy.get", &get);
+            assert_eq!(after["revision"], now["revision"], "{at}");
         }
     }
 

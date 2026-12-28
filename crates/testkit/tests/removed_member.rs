@@ -399,6 +399,35 @@ mod tests {
             assert_eq!(states(&mut h), [row("between", "expired", false)]);
         }
 
+        /// It raises the revision of the policy and no other, says so in one event and in its
+        /// answer, and changes nothing else.
+        pub fn a_native_commit_that_ends_nothing<S: FixtureStore>() {
+            let mut h = waiting::<S>("native");
+            let before = states(&mut h);
+            let session = session_of(&h, "alice");
+            let lineage = |h: &Harness<S>| {
+                let row = h.service.store().authority(&h.swarm).expect("read");
+                row.expect("row").lineage_revision
+            };
+            let (revision, mark) = (lineage(&h), h.service.store().audit_mark());
+            let r = commit(&mut h, 1, &["lead", "alice", "bob"]);
+            assert!(r.events.is_empty(), "{:?}", r.events);
+            let r = ok(&r);
+            let keys: Vec<&String> = r.as_object().expect("object").keys().collect();
+            assert_eq!(keys, ["policy_digest", "revision"]);
+            assert_eq!(r["revision"], json!(2));
+            assert_eq!(lineage(&h), revision);
+            let added = h.service.store().audit_after(mark);
+            let (kinds, details): (Vec<_>, Vec<_>) =
+                added.iter().map(|e| (e.0.as_str(), e.2.as_str())).unzip();
+            assert_eq!(kinds, ["operator.grant.consumed", "policy.committed"]);
+            let digest = r["policy_digest"].as_str().expect("digest");
+            let says = format!("{SWARM} revision 2 digest {digest}");
+            assert!(details[1].starts_with(&says), "{details:?}");
+            assert_eq!(states(&mut h), before);
+            assert_eq!(session_of(&h, "alice"), session);
+        }
+
         /// A commit on `native` takes the same from a removed member as one on `kernel`: her session
         /// and her open deliveries, of the others none.
         pub fn a_native_commit_takes_the_session_and_the_deliveries<S: FixtureStore>() {
@@ -577,6 +606,7 @@ mod tests {
         a_removed_member_leaves_nothing_open,
         an_adopted_member_keeps_its_deliveries,
         a_removed_parent_and_its_child,
+        a_native_commit_that_ends_nothing,
         a_native_commit_takes_the_session_and_the_deliveries,
         a_member_that_comes_back_on_native_has_no_session,
     );

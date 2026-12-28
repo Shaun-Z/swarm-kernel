@@ -3,14 +3,18 @@
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::{Value, json};
     use swarm_kernel::operator;
     use swarm_kernel_core::lineage::{ADMISSION_DEADLINE_MS, LifecycleStore as _};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
-    use swarm_kernel_core::traits::{Clock as _, ControlStore as _, WallMs};
+    use swarm_kernel_core::traits::{
+        Clock as _, ControlStore as _, NoFaults, PrincipalRef, PrincipalStore as _, WallMs,
+    };
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_server::caller::ConnectionId;
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -282,6 +286,81 @@ mod tests {
         w.end("kid");
         refused(w.call("operator", "policy.commit", &p));
         assert_eq!(w.used_up("facts_changed"), 1);
+    }
+
+    /// The approval is for a live member, and `principal rotate --leaked` ends it in another
+    /// process: after the gate compared the facts, or after the request decided and before it
+    /// writes. Each run compares them again.
+    #[test]
+    fn a_rotation_beside_the_commit_ends_the_approval() {
+        for at in [points::GRANT_CONSUME, points::LIFECYCLE] {
+            let mut w = World::new();
+            w.spawn("kid").unwrap();
+            let p = w.commit(&["lead", "bob", "kid"], json!([]));
+            let shown = w.approve("policy.commit", &p).unwrap();
+            assert!(shown.contains("adopted:        1\n"), "{shown}");
+            let dir = w.h.service.store().dir().unwrap().to_owned();
+            let now = WallMs(w.h.clock.wall().0 + 1);
+            w.h.faults.hook(at, move || {
+                let faults = Arc::new(NoFaults);
+                let mut other = SqliteStore::open_beside_damage(&dir, faults, false).unwrap();
+                let who = PrincipalRef::Driver(DRV.parse().unwrap());
+                let forms = swarm_kernel_testkit::fakes::forms();
+                let done = other.rotate_leaked(&who, [9; 32], now, &forms);
+                assert_eq!(done.unwrap().unwrap().total.members_terminated, 1);
+            });
+            refused(w.call("operator", "policy.commit", &p));
+            assert!(!w.h.faults.hooked(), "{at}: the command did not run");
+            let used = (w.used_up("consumed"), w.used_up("facts_changed"));
+            assert_eq!(used, (1, 1), "{at}");
+            assert_eq!(w.open_grants(), 0, "{at}");
+            let store = w.h.service.store();
+            assert_eq!(store.policy(&w.h.swarm).unwrap().unwrap().revision, 1);
+            let kid = store.latest_lineage(&w.h.swarm, &"kid".parse().unwrap());
+            assert!(kid.unwrap().unwrap().is_terminated(), "{at}");
+            // The same request goes on once a human has seen what it does now.
+            let shown = w.approve("policy.commit", &p).unwrap();
+            assert!(shown.contains("coming back:    1\n"), "{shown}");
+            w.call("operator", "policy.commit", &p).unwrap();
+        }
+    }
+
+    /// The same for a retry and a requeue, whose approval is for the attempt that was shown.
+    #[test]
+    fn another_attempt_beside_a_resolve_ends_the_approval() {
+        let requeue = json!({"swarm_id": SWARM, "delivery_id": DELIVERY, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "again"});
+        let retry = json!({"intent_id": INTENT, "action": "retry", "accept_duplicate": true,
+            "operation_id": "again"});
+        let of_message = ("delivery.resolve", &requeue, "deliveries");
+        let of_intent = ("intent.resolve", &retry, "intents");
+        for (at, (method, p, table)) in [
+            (points::GRANT_CONSUME, of_message),
+            (points::APPLY, of_message),
+            (points::GRANT_CONSUME, of_intent),
+            (points::LIFECYCLE, of_intent),
+        ] {
+            let mut w = match table {
+                "intents" => uncertain_create(),
+                _ => uncertain_message(),
+            };
+            w.approve(method, p).unwrap();
+            let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+            w.h.faults.hook(at, move || {
+                let db = rusqlite::Connection::open(file).unwrap();
+                let next = format!("UPDATE {table} SET lease_epoch = lease_epoch + 1");
+                assert_eq!(db.execute(&next, []).unwrap(), 1);
+            });
+            refused(w.call("operator", method, p));
+            assert!(!w.h.faults.hooked(), "{method} {at}");
+            let used = (w.used_up("consumed"), w.used_up("facts_changed"));
+            assert_eq!(used, (1, 1), "{method} {at}");
+            let state = format!("SELECT state FROM {table}");
+            let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(file).unwrap();
+            let state: String = db.query_row(&state, [], |r| r.get(0)).unwrap();
+            assert_eq!(state, "uncertain", "{method} {at}");
+        }
     }
 
     /// No agent can keep its removal from being committed: what it spawns meanwhile ends too.

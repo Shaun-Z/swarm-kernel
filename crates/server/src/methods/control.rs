@@ -169,10 +169,16 @@ impl<S: Store> Service<S> {
             .policy
             .to_core()
             .map_err(|_| invalid("the policy is not valid"))?;
+        // What the write compares comes first, and what the approval rests on after it.
+        let authority = self.authority_of(&swarm)?;
+        let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        if self.approved.is_some() {
+            let facts = self.members_with_a_past(&swarm, &next)?;
+            self.still_approved(&facts)?;
+        }
         // `kernel` Swarms: lineage rules and the Apply plan, committed with the
         // policy (SPEC §14.5, §14.8).
-        let lifecycle = self.kernel_policy_commit(&swarm, &next, p, caller)?;
-        let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        let lifecycle = self.kernel_policy_commit(&authority, &next, p, caller)?;
         if p.expected_revision.get() != current {
             return Err(KernelError::Conflict("expected_revision is not current"));
         }
@@ -209,18 +215,6 @@ impl<S: Store> Service<S> {
             ));
         }
         self.given_again(&swarm, &next)?;
-        // On a `native` Swarm its generated members stay: the host decides there.
-        let ends = match &lifecycle {
-            Some(_) => None,
-            None => self.ends_of_removed(&swarm, &next)?,
-        };
-        if let Some(mut write) = ends {
-            write.policy = Some(record);
-            write.operation = Some(self.operation(key, digest, &result)?);
-            let deliveries = write.deliveries.clone();
-            self.commit_lifecycle_write(write)?;
-            return Ok((result, self.committed_events(&deliveries)));
-        }
         if let Some(kernel) = lifecycle {
             let mut write = kernel.write;
             write.policy = Some(record);
@@ -229,10 +223,14 @@ impl<S: Store> Service<S> {
             let events = self.committed_events(&kernel.deliveries);
             return Ok((result, events));
         }
-        let op = self.operation(key, digest, &result)?;
-        self.store.commit_policy(record, op)?;
-        self.committed()?;
-        Ok((result, Vec::new()))
+        // On a `native` Swarm its generated members stay: the host decides there. The write
+        // compares the lineage all the same, which the approval rests on.
+        let mut write = self.ends_of_removed(&authority, &next)?;
+        write.policy = Some(record);
+        write.operation = Some(self.operation(key, digest, &result)?);
+        let deliveries = write.deliveries.clone();
+        self.commit_lifecycle_write(write)?;
+        Ok((result, self.committed_events(&deliveries)))
     }
 
     pub(crate) fn policy_get(&mut self, caller: &Caller, p: PolicyGetParams) -> Outcome {

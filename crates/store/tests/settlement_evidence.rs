@@ -27,6 +27,7 @@ mod tests {
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection as Session, Step};
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::commit_policy;
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::{Harness, NoTokens, Response, SWARM};
     use swarm_kernel_testkit::session_rows::{COUNT_EPOCHS, replaced};
@@ -629,7 +630,7 @@ mod tests {
         let sql = "UPDATE sessions SET epoch = 7 WHERE member = 'alice'";
         let repair = damage(&h, "sessions", sql);
         let store = h.service.store_mut();
-        let e = store.commit_policy(policy.clone(), operation.clone());
+        let e = commit_policy(store, policy.clone(), operation.clone());
         assert!(matches!(e, Err(StoreError::Corrupt(_))), "{e:?}");
         assert_eq!(rows_met(store).len(), 1);
         assert_eq!(live(&h), [true, true]);
@@ -639,7 +640,7 @@ mod tests {
             store.policy(&swarm()).unwrap().unwrap().revision,
             policy.revision
         );
-        store.commit_policy(policy, operation).unwrap();
+        commit_policy(store, policy, operation).unwrap();
     }
 
     /// A login that succeeds passed the damage over; one that fails was refused for it.

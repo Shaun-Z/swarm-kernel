@@ -34,6 +34,20 @@ pub fn bind_session<S: Store>(
     store.commit_lifecycle(write)
 }
 
+/// Commits `policy` as `policy.commit` does for one that ends no member.
+pub fn commit_policy<S: Store>(
+    store: &mut S,
+    policy: PolicyRecord,
+    operation: OperationRecord,
+) -> Result<(), StoreError> {
+    let authority = store.authority(&policy.swarm)?;
+    let revision = authority.ok_or(StoreError::Conflict)?.lineage_revision;
+    let mut write = LifecycleWrite::new(policy.swarm, operation.at, revision);
+    write.policy = Some(policy);
+    write.operation = Some(operation);
+    store.commit_lifecycle(write)
+}
+
 /// Fixture seeding and inspection that bypass the protocol, for tests.
 pub trait FixtureStore: Store + Sized {
     /// A fresh, empty store using `faults`.

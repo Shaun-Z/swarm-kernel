@@ -7,6 +7,10 @@
 //!
 //! A fact is bound when it changes what the human agrees to, the request does not already
 //! fix it, and it can change without another approval.
+//!
+//! A request that used a grant compares them once more ([`Service::still_approved`]): each run
+//! reads first what its write compares, and the facts after that. So a change before that read
+//! is seen here, and one after it makes the write fail.
 
 use std::sync::Arc;
 
@@ -15,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::authz::{Liveness, effective_grants};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
-use swarm_kernel_core::lineage::{LineageMember, ProposalState};
+use swarm_kernel_core::lineage::{Intent, LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::DeliveryRecord;
 use swarm_kernel_proto::envelope::{Method, Params};
@@ -75,6 +79,30 @@ pub enum Facts {
 }
 
 impl Facts {
+    /// Those of an `intent.resolve` of `i`.
+    pub(crate) fn of_intent(i: &Intent, action: ResolveAction) -> Self {
+        match action {
+            // It ends the intent however far that got (SPEC §15.8). A driver that tries again
+            // and again changes its progress all the time, and must not keep the operator from
+            // ending it.
+            ResolveAction::Abandon => Self::None,
+            ResolveAction::Retry => Self::Progress {
+                state: i.state.as_str(),
+                outcome_unknown: i.outcome_unknown,
+                lease_epoch: i.lease_epoch,
+            },
+        }
+    }
+
+    /// Those of a `delivery.resolve` of `d`.
+    pub(crate) fn of_delivery(d: &DeliveryRecord) -> Self {
+        Self::Progress {
+            state: d.status.state.as_str(),
+            outcome_unknown: d.status.outcome_unknown,
+            lease_epoch: d.lease_epoch,
+        }
+    }
+
     /// SHA-256 of the canonical JSON (SPEC §12.4 `C`) of the format, the method and the
     /// facts. It is stored with the grant and never sent.
     pub fn digest(&self, method: Method) -> Result<[u8; 32], KernelError> {
@@ -122,27 +150,14 @@ impl<S: Store> Service<S> {
                 Some(self.members_with_a_past(&swarm, &next)?)
             }
             Params::IntentResolve(p) => {
-                self.store.intent(&p.intent_id.0)?.map(|i| match p.action {
-                    // It ends the intent however far that got (SPEC §15.8). A driver that
-                    // tries again and again changes its progress all the time, and must not
-                    // keep the operator from ending it.
-                    ResolveAction::Abandon => Facts::None,
-                    ResolveAction::Retry => Facts::Progress {
-                        state: i.state.as_str(),
-                        outcome_unknown: i.outcome_unknown,
-                        lease_epoch: i.lease_epoch,
-                    },
-                })
+                let intent = self.store.intent(&p.intent_id.0)?;
+                intent.map(|i| Facts::of_intent(&i, p.action))
             }
             Params::DeliveryResolve(p) => self
                 .store
                 .delivery(&p.delivery_id.0)?
                 .filter(|d| d.message_id.swarm == p.swarm_id.0)
-                .map(|d| Facts::Progress {
-                    state: d.status.state.as_str(),
-                    outcome_unknown: d.status.outcome_unknown,
-                    lease_epoch: d.lease_epoch,
-                }),
+                .map(|d| Facts::of_delivery(&d)),
             _ => Some(Facts::None),
         })
     }
@@ -255,7 +270,11 @@ impl<S: Store> Service<S> {
 
     /// The members of `next` that the committed policy does not have and whose ID was used
     /// before (SPEC §14.3).
-    fn members_with_a_past(&self, swarm: &SwarmId, next: &Policy) -> Result<Facts, KernelError> {
+    pub(crate) fn members_with_a_past(
+        &self,
+        swarm: &SwarmId,
+        next: &Policy,
+    ) -> Result<Facts, KernelError> {
         let committed = self.committed_policy(swarm)?;
         let (mut adopted, mut returning) = (Vec::new(), Vec::new());
         let ids: Vec<&MemberId> = next.members().map(|m| &m.id).collect();

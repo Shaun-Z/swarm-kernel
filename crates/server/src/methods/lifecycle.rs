@@ -1509,12 +1509,12 @@ impl<S: Store> Service<S> {
     /// `None` on other Swarms.
     pub(crate) fn kernel_policy_commit(
         &mut self,
-        swarm: &SwarmId,
+        record: &AuthorityRecord,
         next: &Policy,
         p: &swarm_kernel_proto::wire::PolicyCommitParams,
         caller: &Caller,
     ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
-        let record = self.authority_of(swarm)?;
+        let swarm = &record.swarm;
         if !record.is_kernel() {
             // The plan exists only on `kernel` Swarms (§14.8).
             if p.has_plan_fields() {
@@ -1705,27 +1705,26 @@ impl<S: Store> Service<S> {
     }
 
     /// The write with what the members lose that `next` removes from a `native` Swarm: the open
-    /// deliveries, the current sessions and their credentials, as on a `kernel` one. `None` when
-    /// they have none, as always in a sound ledger. Without it a member that comes back under the
-    /// ID would find the session and the messages of the earlier one as its own (SPEC §15.4).
-    /// The generated members below them stay: they are the host's, and the next switch
-    /// retires them (SPEC §14.8).
+    /// deliveries, the current sessions and their credentials, as on a `kernel` one. In a sound
+    /// ledger they have none. Without it a member that comes back under the ID would find the
+    /// session and the messages of the earlier one as its own (SPEC §15.4). The generated
+    /// members below them stay: they are the host's, and the next switch retires them
+    /// (SPEC §14.8).
     pub(crate) fn ends_of_removed(
         &mut self,
-        swarm: &SwarmId,
+        record: &AuthorityRecord,
         next: &Policy,
-    ) -> Result<Option<LifecycleWrite>, KernelError> {
+    ) -> Result<LifecycleWrite, KernelError> {
+        let swarm = &record.swarm;
+        let mut write = LifecycleWrite::new(*swarm, self.now(), record.lineage_revision);
         let Some(members) = self.members(swarm)? else {
-            return Ok(None);
+            return Ok(write);
         };
         self.removed_are_known(swarm, &members, next)?;
-        let record = self.authority_of(swarm)?;
-        let mut write = LifecycleWrite::new(*swarm, self.now(), record.lineage_revision);
         let removed = removed_by(&members, next);
         self.settle_removed_deliveries(&mut write, &removed)?;
         self.end_removed_sessions(&mut write, &removed)?;
-        let ends = !(write.ended_sessions.is_empty() && write.deliveries.is_empty());
-        Ok(ends.then_some(write))
+        Ok(write)
     }
 
     /// Settles, in the commit's write, the open deliveries of the members the new policy

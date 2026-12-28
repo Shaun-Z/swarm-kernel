@@ -606,12 +606,25 @@ mod tests {
     #[test]
     fn every_crash_point_rolls_back_completely() {
         let mut tested = 0;
-        for point in points::WRITE_POINTS {
+        // A policy is written by the lifecycle write, so each step of that one counts for it.
+        let of_policy = [
+            points::LIFECYCLE,
+            points::LIFECYCLE_AFTER_CAS,
+            points::POLICY_AFTER_CAS,
+            points::LIFECYCLE_AFTER_ROWS,
+            points::LIFECYCLE_AFTER_DELIVERIES,
+            points::LIFECYCLE_COMMIT,
+        ];
+        let others = points::WRITE_POINTS.into_iter();
+        let others = others.filter(|p| *p != points::POLICY_AFTER_CAS);
+        let all = others.chain(of_policy);
+        for point in all {
             if point.starts_with("store.prune") {
                 continue; // covered by the retention test
             }
-            let op = op_for(point);
-            let mut h = if point.starts_with("store.commit_policy") {
+            let policy = of_policy.contains(&point);
+            let op = op_for(if policy { "store.commit_policy" } else { point });
+            let mut h = if policy {
                 H::from_fixture(&on_native()).unwrap()
             } else {
                 harness()
@@ -636,7 +649,7 @@ mod tests {
             );
             check_invariants(&db(&h), Some(&before));
             // A restart ends the attachment and what was leased under it (SPEC §14.2).
-            if !point.starts_with("store.commit_policy") {
+            if !policy {
                 h.attach().unwrap();
             }
             let again = op(&mut h);
@@ -652,7 +665,7 @@ mod tests {
             check_invariants(&db(&h), Some(&before));
             tested += 1;
         }
-        assert_eq!(tested, points::WRITE_POINTS.len() - 1);
+        assert_eq!(tested, points::WRITE_POINTS.len() - 2 + of_policy.len());
     }
 
     /// The operator write points (SPEC §12.4) the CLI reaches: a failure inside

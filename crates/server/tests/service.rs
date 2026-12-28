@@ -134,11 +134,14 @@ macro_rules! service_tests {
         point: &'static str,
         op: impl Fn(&mut Harness<S>) -> swarm_kernel_testkit::harness::Response,
     ) {
-        let policy = point == points::COMMIT_POLICY;
-        let mut h = if policy { native() } else { harness() };
-        if point == points::LIFECYCLE {
-            to_bind(&mut h, "lead");
-        }
+        atomic_on(harness(), point, op);
+    }
+
+    fn atomic_on(
+        mut h: Harness<S>,
+        point: &'static str,
+        op: impl Fn(&mut Harness<S>) -> swarm_kernel_testkit::harness::Response,
+    ) {
         let before = h.service.store().snapshot_text();
         h.faults.arm(point, 1);
         let r = op(&mut h);
@@ -179,7 +182,6 @@ macro_rules! service_tests {
     #[test]
     fn every_store_failpoint_leaves_no_partial_state() {
         atomic(points::ADMIT, |h| send(h, "alice", "bob", "k1"));
-        atomic(points::COMMIT_POLICY, |h| commit(h, 1, "op-1"));
         atomic(points::REGISTER_SWARM, |h| {
             let o = h.caller("operator").unwrap();
             h.call(
@@ -188,7 +190,10 @@ macro_rules! service_tests {
                 &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
             )
         });
-        atomic(points::LIFECYCLE, |h| {
+        atomic_on(native(), points::LIFECYCLE, |h| commit(h, 1, "op-1"));
+        let mut to = harness();
+        to_bind(&mut to, "lead");
+        atomic_on(to, points::LIFECYCLE, |h| {
             let d = h.caller("driver").unwrap();
             h.call(
                 &d,

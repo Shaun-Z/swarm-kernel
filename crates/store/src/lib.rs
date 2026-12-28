@@ -106,9 +106,7 @@ pub mod points {
     pub const REGISTER_SWARM: &str = "store.register_swarm";
     pub const REGISTER_AFTER_SWARM: &str = "store.register_swarm.after_swarm";
     pub const REGISTER_COMMIT: &str = "store.register_swarm.commit";
-    pub const COMMIT_POLICY: &str = "store.commit_policy";
     pub const POLICY_AFTER_CAS: &str = "store.commit_policy.after_cas";
-    pub const POLICY_COMMIT: &str = "store.commit_policy.commit";
     pub const BIND_AFTER_EPOCH: &str = "store.bind_session.after_epoch";
     pub const PRUNE: &str = "store.prune";
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
@@ -176,7 +174,7 @@ pub mod points {
     pub const READ: &str = "store.read";
 
     /// Every point inside a write transaction, for crash matrices.
-    pub const WRITE_POINTS: [&str; 20] = [
+    pub const WRITE_POINTS: [&str; 18] = [
         ADMIT,
         ADMIT_AFTER_SEQ,
         ADMIT_AFTER_MESSAGE,
@@ -192,9 +190,7 @@ pub mod points {
         REGISTER_SWARM,
         REGISTER_AFTER_SWARM,
         REGISTER_COMMIT,
-        COMMIT_POLICY,
         POLICY_AFTER_CAS,
-        POLICY_COMMIT,
         BIND_AFTER_EPOCH,
         PRUNE,
     ];
@@ -2315,24 +2311,6 @@ impl ControlStore for SqliteStore {
         })
     }
 
-    fn commit_policy(
-        &mut self,
-        policy: PolicyRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError> {
-        self.write(
-            points::COMMIT_POLICY,
-            points::POLICY_COMMIT,
-            Of::Swarm(&policy.swarm, "policy, member, session or credential"),
-            |tx, faults| {
-                let removed = credential::configured(tx, &policy.swarm)?;
-                commit_policy_in(tx, faults, &policy, operation.at, &operation, false)?;
-                credential::settle_in(tx, &policy.swarm, operation.at, &removed, false)?;
-                record_operation(tx, &operation)
-            },
-        )
-    }
-
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read_by_id(
             "session",
@@ -2684,8 +2662,8 @@ pub(crate) fn apply_transitions(
     Ok(())
 }
 
-/// The compare-and-set policy write of [`ControlStore::commit_policy`], inside a
-/// caller's transaction (also used by `member.terminate` `stop_all`), for `operation`.
+/// The compare-and-set policy write of `commit_lifecycle`, for `operation`: the revision
+/// must be the stored one + 1 (1 if there is none).
 /// With `keep_committer` the revision keeps the committer of the one it replaces.
 pub(crate) fn commit_policy_in(
     tx: &Tx<'_>,

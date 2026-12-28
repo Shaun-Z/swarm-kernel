@@ -24,7 +24,7 @@ mod tests {
     use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
     use swarm_kernel_server::caller::Caller;
     use swarm_kernel_store::SqliteStore;
-    use swarm_kernel_testkit::backend::{FixtureStore, bind_session};
+    use swarm_kernel_testkit::backend::{FixtureStore, bind_session, commit_policy};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -287,24 +287,15 @@ mod tests {
         issue(&mut h, 1, "alice", ALICE, DRV_A);
         issue(&mut h, 2, "kid", KID, DRV_A);
         let same = policy(&h, &["lead", "alice"]);
-        h.service
-            .store_mut()
-            .commit_policy(same, operation(1))
-            .expect("kept");
+        commit_policy(h.service.store_mut(), same, operation(1)).expect("kept");
         assert!(works(&h, 1) && works(&h, 2));
         assert!(events(&h).is_empty());
         let without = policy(&h, &["lead"]);
-        h.service
-            .store_mut()
-            .commit_policy(without, operation(2))
-            .expect("removed");
+        commit_policy(h.service.store_mut(), without, operation(2)).expect("removed");
         assert_eq!(state(&h, 1), ended(NOW + 1, EndCause::MemberEnded));
         assert!(works(&h, 2));
         let again = policy(&h, &["lead", "alice"]);
-        h.service
-            .store_mut()
-            .commit_policy(again, operation(3))
-            .expect("added");
+        commit_policy(h.service.store_mut(), again, operation(3)).expect("added");
         assert_eq!(state(&h, 1), ended(NOW + 1, EndCause::MemberEnded));
         assert!(!works(&h, 1));
 

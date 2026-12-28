@@ -31,7 +31,8 @@ mod tests {
         // Messages and deliveries.
         (
             "admit",
-            "the idempotency key and the limits; members change only in the kernel itself",
+            "the idempotency key and the limits; a command beside the kernel ends only members that \
+             never had a session, and those get no messages",
             Inside,
         ),
         (
@@ -54,7 +55,6 @@ mod tests {
             "that the operator lives; the natural key and the Project of the locator",
             Compared,
         ),
-        ("commit_policy", "the policy revision", Compared),
         (
             "attach",
             "that the driver lives; the authority, both revisions and its own attachment",
@@ -72,7 +72,8 @@ mod tests {
             "commit_lifecycle",
             "members: the lineage revision, which every command that ends one raises; \
              policy and placement: their revisions; \
-             intents: the state and lease epoch of each, and that the session is current which \
+             intents: the state and lease epoch of each, which hold `outcome_unknown` too, \
+             because only the kernel changes it; and that the session is current which \
              a new `reset` or `rebind` replaces (`IntentUpsert::needs_session`); a new one \
              waits only for others of the same write; \
              proposals: that each one which it writes is still pending, also when only who \

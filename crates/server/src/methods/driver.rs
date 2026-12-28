@@ -33,6 +33,7 @@ use super::domain::session_domain;
 use super::intents::session_kind;
 use super::lifecycle::{check, refused};
 use super::page::{ENVELOPE, encoded_len};
+use crate::approval::Facts;
 use crate::caller::Caller;
 use crate::content::{record, told};
 use crate::members::Members;
@@ -1316,6 +1317,7 @@ impl<S: Store> Service<S> {
             .delivery(&p.delivery_id.0)?
             .filter(|d| d.message_id.swarm == swarm)
             .ok_or_else(not_found)?;
+        self.still_approved(&Facts::of_delivery(&d))?;
         let event = match (p.action, p.accept_duplicate) {
             (ResolveAction::Abandon | ResolveAction::Cancel, Some(_)) => {
                 return Err(invalid("accept_duplicate applies only to requeue"));

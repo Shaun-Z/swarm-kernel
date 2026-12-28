@@ -1076,12 +1076,6 @@ pub trait ControlStore {
     fn granted_swarms(&self, principal: PrincipalRef) -> Result<Vec<SwarmId>, StoreError>;
 
     fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError>;
-    /// Compare-and-set: `policy.revision` must be the current revision + 1 (1 if none).
-    fn commit_policy(
-        &mut self,
-        policy: PolicyRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
     /// How the lookups work from now on ([`Lookups`]). A store without indexes that can

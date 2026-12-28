@@ -63,7 +63,6 @@ pub mod points {
     pub const APPLY: &str = "store.apply";
     pub const AUDIT: &str = "store.audit";
     pub const REGISTER_SWARM: &str = "store.register_swarm";
-    pub const COMMIT_POLICY: &str = "store.commit_policy";
     pub const PRUNE: &str = "store.prune";
     pub const PRINCIPAL: &str = "store.principal";
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
@@ -95,15 +94,7 @@ pub mod points {
     pub const AUTHORITY: [&str; 3] = [REGISTER_SWARM, ATTACH, AUTHORITY_AUDIT];
     /// The shadow write points (SPEC §13).
     pub const SHADOW: [&str; 3] = [SHADOW_WINDOW, SHADOW_RECORD, SHADOW_PRUNE];
-    pub const ALL: [&str; 7] = [
-        ADMIT,
-        APPLY,
-        AUDIT,
-        REGISTER_SWARM,
-        COMMIT_POLICY,
-        PRUNE,
-        PRINCIPAL,
-    ];
+    pub const ALL: [&str; 6] = [ADMIT, APPLY, AUDIT, REGISTER_SWARM, PRUNE, PRINCIPAL];
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1711,20 +1702,6 @@ impl ControlStore for MemoryStore {
 
     fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError> {
         Ok(self.read()?.policies.get(swarm).cloned())
-    }
-
-    fn commit_policy(
-        &mut self,
-        policy: PolicyRecord,
-        operation: OperationRecord,
-    ) -> Result<(), StoreError> {
-        self.write(points::COMMIT_POLICY, |t| {
-            let swarm = policy.swarm;
-            let by = Some(operation.key.principal);
-            commit_policy_in(t, policy, operation.at, by, operation.auth.as_ref())?;
-            settle_credentials(t, &swarm, operation.at)?;
-            record_operation(t, operation)
-        })
     }
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {

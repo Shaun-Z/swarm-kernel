@@ -1364,7 +1364,7 @@ fn corrupt_and_internal<S: FixtureStore>(v: &Vector) -> R {
         }
         match text(scenario, "fault")? {
             "corrupt_sqlite_store" => h.set_corrupt(true),
-            "injected_internal_panic_or_io_error" => h.faults.arm(points::COMMIT_POLICY, 1),
+            "injected_internal_panic_or_io_error" => h.faults.arm(points::LIFECYCLE, 1),
             other => return Err(format!("unknown fault `{other}`")),
         }
         let r = h.call(&operator, "policy.commit", &params);

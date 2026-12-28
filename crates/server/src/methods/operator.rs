@@ -12,10 +12,29 @@ use swarm_kernel_proto::envelope::{Method, Named, Params};
 use swarm_kernel_proto::wire::ResolveAction;
 
 use crate::Caller;
+use crate::approval::Facts;
 use crate::service::{Service, Store, Together, audit};
 
 fn approval_required() -> KernelError {
     KernelError::Refused(Reason::ApprovalRequired)
+}
+
+/// What the used grant of a request is bound to (SPEC §12.4 "Bound facts").
+#[derive(Clone)]
+pub(crate) struct ApprovedFacts {
+    method: Method,
+    facts: [u8; 32],
+    /// The event when they have changed.
+    detail: String,
+}
+
+fn grant_detail(g: &Grant, outcome: &str) -> String {
+    format!(
+        "grant_id {} method {} operation_id {} outcome {outcome}",
+        g.grant_id,
+        g.method,
+        g.operation_id.as_ref().map_or("-", |o| o.as_str())
+    )
 }
 
 /// The `operation_id` of a gated operation's params.
@@ -138,19 +157,26 @@ impl<S: Store> Service<S> {
 
     /// Consumes the grant in its own transaction. The audit event says why.
     fn consume(&mut self, g: &Grant, outcome: &str, now: WallMs) -> Result<(), KernelError> {
-        let event = audit(
-            "operator.grant.consumed",
-            format!(
-                "grant_id {} method {} operation_id {} outcome {outcome}",
-                g.grant_id,
-                g.method,
-                g.operation_id.as_ref().map_or("-", |o| o.as_str())
-            ),
-        );
+        let event = audit("operator.grant.consumed", grant_detail(g, outcome));
         match self.store.consume_grant(&g.grant_id, event, now) {
             Err(StoreError::Conflict) => Err(approval_required()),
             other => Ok(other?),
         }
+    }
+
+    /// Refuses the request when `facts`, read for this run of it, are not those that its grant
+    /// is bound to (SPEC §12.4 "Bound facts"). The caller has read before what its write
+    /// compares. Without a grant there is nothing to compare.
+    pub(crate) fn still_approved(&mut self, facts: &Facts) -> Result<(), KernelError> {
+        let Some(approved) = &self.approved else {
+            return Ok(());
+        };
+        if facts.digest(approved.method)? == approved.facts {
+            return Ok(());
+        }
+        let event = audit("operator.grant.consumed", approved.detail.clone());
+        self.store.operator_audit(event, self.wall_now())?;
+        Err(approval_required())
     }
 
     /// SPEC §12.4 "When a request needs a grant". Sets `self.auth` for the
@@ -164,6 +190,7 @@ impl<S: Store> Service<S> {
         params: &Params,
     ) -> Result<(), KernelError> {
         self.auth = None;
+        self.approved = None;
         let PrincipalRef::Operator(operator) = caller.principal else {
             return Ok(());
         };
@@ -273,6 +300,11 @@ impl<S: Store> Service<S> {
                 self.auth = Some(Auth {
                     method: AuthMethod::TokenPassphrase,
                     grant: Some(grant.grant_id),
+                });
+                self.approved = grant.facts_digest.map(|facts| ApprovedFacts {
+                    method,
+                    facts,
+                    detail: grant_detail(grant, "facts_changed"),
                 });
                 Ok(())
             }
