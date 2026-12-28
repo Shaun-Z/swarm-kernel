@@ -41,6 +41,7 @@ pub const COMPARED_EVENTS: &[(&str, &[&str])] = &[
         "member.approve",
         &["proposal <id> member <member> generation <n> …"],
     ),
+    ("member.imported", &["member <member> generation <n> …"]),
     ("member.proposal_expired", &["proposal <id> …"]),
     ("member.proposal_superseded", &["proposal <id> …"]),
     ("member.reject", &["proposal <id> …"]),

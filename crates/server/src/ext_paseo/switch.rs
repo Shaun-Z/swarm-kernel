@@ -46,7 +46,7 @@ use swarm_kernel_proto::wire::{DriverBinding, MemberWire, PolicyWire};
 
 use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
-use crate::ext_paseo::downgrade::OPEN_DELIVERY;
+use crate::ext_paseo::downgrade::{OPEN_DELIVERY, ended_by_switch};
 use crate::methods::Outcome;
 use crate::methods::intents::{Freed, settle, upsert};
 use crate::methods::lifecycle::session_wire;
@@ -806,6 +806,15 @@ impl<S: Store> Service<S> {
             ended.terminated_at = Some(now);
             ended.terminated_reason = Some(TerminationReason::SwitchRetired);
             ended.terminated_by = Some(by.clone());
+            write.audit.push(audit(
+                "member.terminated",
+                format!(
+                    "member {} generation {} reason {} by {by}",
+                    m.member_id,
+                    m.generation,
+                    TerminationReason::SwitchRetired
+                ),
+            ));
             write.lineage.push(ended);
             retired.insert(m.member_id.clone());
         }
@@ -818,6 +827,7 @@ impl<S: Store> Service<S> {
         for i in &old {
             let mut next = settle(i, IntentState::Failed, Some(abandoned), now);
             next.outcome_unknown |= i.state == IntentState::Dispatching;
+            write.audit.push(ended_by_switch(i, abandoned));
             write.intents.push(upsert(next, i));
         }
         if !old.is_empty() {
@@ -854,6 +864,14 @@ impl<S: Store> Service<S> {
                 });
                 sessions.push(session);
             }
+            // Its number can be one that the log has of somebody else, whom retention removed.
+            write.audit.push(audit(
+                "member.imported",
+                format!(
+                    "member {} generation {} by {by}",
+                    member.member_id, member.generation
+                ),
+            ));
             write.lineage.push(member);
         }
         // Kept configured members with a binding get a new session as well.

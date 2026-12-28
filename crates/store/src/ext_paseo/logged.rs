@@ -123,9 +123,8 @@ impl Rows {
         })
     }
 
-    /// Whether the lineage of the Swarm of `e` starts anew with it: a switch to the kernel
-    /// retires every generation, and counts the imported ones from what retention left.
-    pub(crate) fn take(&mut self, e: &Event<'_>) -> Result<bool, Unreadable> {
+    /// Takes in what `e` says.
+    pub(crate) fn take(&mut self, e: &Event<'_>) -> Result<(), Unreadable> {
         let commit = e.kind == "swarm.mode.commit";
         // The offline command commits no switch, and has an event for the one it aborts.
         let offline = commit && e.detail.starts_with("operation ");
@@ -157,7 +156,7 @@ impl Rows {
         if let Some((_, against)) = row {
             *against = Some((e.id, e.kind.to_owned()));
         }
-        Ok(commit && e.word("to")? == "kernel")
+        Ok(())
     }
 
     pub(crate) fn found(&self, store: &mut SqliteStore, notes: &mut Vec<String>) {

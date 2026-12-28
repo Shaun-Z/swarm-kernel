@@ -116,6 +116,8 @@ pub const AUDIT_KINDS: &[(&str, Cause)] = &[
                 KERNEL,
             ),
             ("intent * kind * reason binding_in_use session *", KERNEL),
+            ("intent * kind * reason downgraded", CALL),
+            ("intent * kind * reason switch_abandoned", CALL),
             ("intent * kind * session *", CALL),
             ("intent * kind * session * reason bound_again", CALL),
             (
@@ -127,6 +129,7 @@ pub const AUDIT_KINDS: &[(&str, Cause)] = &[
     ("intent.uncertain", Call),
     ("member.approve", Call),
     ("member.available", Call),
+    ("member.imported", Call),
     ("member.probing", Call),
     ("member.proposal_expired", Kernel),
     (

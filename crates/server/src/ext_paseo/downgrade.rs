@@ -28,7 +28,7 @@ use swarm_kernel_core::lineage::{
     Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
     ProposalState, SettlementReason,
 };
-use swarm_kernel_core::traits::{DeliveryRecord, OperationKey, PrincipalRef, WallMs};
+use swarm_kernel_core::traits::{AuditEvent, DeliveryRecord, OperationKey, PrincipalRef, WallMs};
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
@@ -216,6 +216,15 @@ pub(super) struct Settled {
     pub(super) lineage: Vec<Vec<u8>>,
     pub(super) intents: Vec<Vec<u8>>,
     pub(super) deliveries: Vec<Vec<u8>>,
+}
+
+/// What the log says of an intent that a switch or a hand-back ends. A start knows an older row
+/// of the intent by it (SPEC §15.11).
+pub(super) fn ended_by_switch(i: &Intent, reason: SettlementReason) -> AuditEvent {
+    audit(
+        "intent.superseded",
+        format!("intent {} kind {} reason {reason}", i.intent_id, i.kind),
+    )
 }
 
 impl<S: Store> Service<S> {
@@ -825,6 +834,9 @@ impl<S: Store> Service<S> {
                 }
             }
             count(SettledKind::Intent, next.state.as_str());
+            if next.state.is_terminal() {
+                write.audit.push(ended_by_switch(i, reason));
+            }
             write.intents.push(IntentUpsert {
                 intent: next.clone(),
                 expected: Some((i.state, i.lease_epoch)),

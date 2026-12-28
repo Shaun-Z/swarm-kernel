@@ -3,7 +3,10 @@
 //! come back with it.
 //!
 //! Every conclusion comes from a row that is there and an event that contradicts it. A row that
-//! retention removed is no contradiction, and an event that is lost only hides one.
+//! retention removed is no contradiction, and an event that is lost hides one. Where a later
+//! event takes an earlier one back, the loss of the later one makes a sound row look older too:
+//! the acceptance of a suspended session, a new passphrase, or a generation whose number came
+//! again. So a line about a lost or unreadable event is read before any row is corrected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +69,7 @@ const NAMED: usize = 10;
 
 /// The kinds of the kernel itself that end or replace something. Those of deliveries are looked
 /// up for each open delivery ([`SqliteStore::deliveries_as_logged`]).
-const KINDS: [&str; 27] = [
+const KINDS: [&str; 28] = [
     "credential.expired",
     "credential.revoked",
     "driver.attached",
@@ -78,6 +81,7 @@ const KINDS: [&str; 27] = [
     "intent.refused",
     "intent.superseded",
     "member.approve",
+    "member.imported",
     "member.proposal_expired",
     "member.proposal_superseded",
     "member.reject",
@@ -230,18 +234,8 @@ struct Rows {
 }
 
 impl Rows {
-    /// What the log said until now of the generations in `swarm` is not about those that have
-    /// the numbers from now on.
-    fn lineage_anew(&mut self, swarm: SwarmId) {
-        for ((of, ..), against) in &mut self.lineage {
-            if *of == swarm {
-                *against = None;
-            }
-        }
-    }
-
-    /// `ended` has another member from now on. The number comes twice when the record of a used
-    /// ID was lost after retention removed the member.
+    /// `ended` has another member from now on. The number comes twice when a member is imported,
+    /// or when the record of a used ID was lost, after retention removed the member.
     fn admitted(&mut self, ended: &(SwarmId, String, u64)) {
         if let Some(against) = self.lineage.get_mut(ended) {
             *against = None;
@@ -341,8 +335,8 @@ impl Rows {
                     }
                 }
             }
-            "member.spawn" => {
-                if e.word("outcome")? == "admitted" {
+            "member.spawn" | "member.imported" => {
+                if e.kind == "member.imported" || e.word("outcome")? == "admitted" {
                     let generation = e.number("generation")?.ok_or(Unreadable)?;
                     let of = (e.in_swarm()?, e.word("member")?.to_owned(), generation);
                     self.admitted(&of);
@@ -443,13 +437,7 @@ impl SqliteStore {
                         detail,
                     };
                     if ext::KINDS.contains(&e.kind) {
-                        more.take(&e).and_then(|anew| match anew {
-                            true => {
-                                rows.lineage_anew(e.in_swarm()?);
-                                Ok(())
-                            }
-                            false => Ok(()),
-                        })
+                        more.take(&e)
                     } else if KINDS.contains(&e.kind) {
                         rows.take(&e, text(row, 5).as_deref())
                     } else {
@@ -861,7 +849,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Whether the numbers of the log go on without a gap. A lost event only hides something.
+    /// Whether the numbers of the log go on without a gap.
     fn log_is_whole(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
         let (events, last): (i64, i64) = self
             .conn

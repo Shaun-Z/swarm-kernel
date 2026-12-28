@@ -4,7 +4,7 @@
 /// order. A kind that is in neither list may be a damaged one of those, so nobody adopts a
 /// Swarm beside it (SPEC §12.6). `vector_runner.rs` fails when a kind of the kernel is missing
 /// here.
-pub const OTHER_EVENTS: [&str; 86] = [
+pub const OTHER_EVENTS: [&str; 87] = [
     "capability.checked",
     "credential.ended",
     "credential.expired",
@@ -43,6 +43,7 @@ pub const OTHER_EVENTS: [&str; 86] = [
     "intent.uncertain",
     "member.approve",
     "member.available",
+    "member.imported",
     "member.probing",
     "member.proposal_expired",
     "member.proposal_superseded",
