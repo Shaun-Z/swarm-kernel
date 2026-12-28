@@ -778,6 +778,12 @@ impl CredentialStore for SqliteStore {
                         Ok(decode(r).and_then(|cred| {
                             let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
                             let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                            // The log says that it ended.
+                            if cred.state == CredentialState::Live
+                                && self.outdated.credential(&cred.credential_id)
+                            {
+                                return Err(corrupt());
+                            }
                             Ok((cred, hash))
                         }))
                     },

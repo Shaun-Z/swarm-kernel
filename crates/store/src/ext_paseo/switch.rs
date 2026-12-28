@@ -1085,9 +1085,15 @@ impl SwitchStore for SqliteStore {
     ) -> Result<Option<HandbackMeta>, StoreError> {
         // Found by its ID alone: a damaged one belongs to the Swarm its row names, not to
         // the one the request names.
-        self.read_by_id("handback", HANDBACK_SWARM, &id.to_string(), |c| {
-            handback_in(c, swarm, id)
-        })
+        self.read_by_id(
+            "handback",
+            HANDBACK_SWARM,
+            &id.to_string(),
+            |c| match handback_in(c, swarm, id)? {
+                Some(h) if self.outdated.ext.handback(&h) => Err(corrupt()),
+                found => Ok(found),
+            },
+        )
     }
 
     fn was_switched(&self, swarm: &SwarmId) -> Result<bool, StoreError> {

@@ -826,6 +826,17 @@ mod tests {
             &[("Registration", 2), ("registration", 2)],
         ),
         (
+            "store/src/logged.rs",
+            "stays: the start hands the extension the events of its rows, and asks it for every kind",
+            &[
+                ("KINDS", 5),
+                ("KeptBack", 1),
+                ("Rows", 7),
+                ("every_kind", 1),
+                ("paseo", 1),
+            ],
+        ),
+        (
             "store/src/lifecycle.rs",
             "stays: `placement` of `swarm.create` is one opaque text, and each intent has a copy",
             &[("Placement", 1), ("placement", 13)],

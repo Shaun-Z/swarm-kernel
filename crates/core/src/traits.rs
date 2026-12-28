@@ -996,6 +996,11 @@ pub enum Lookups {
 /// record; a failed write leaves no trace. Reads see only committed writes.
 pub trait ControlStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError>;
+    /// Whether the start found that stored answers of `who` to `method` were lost. An operation
+    /// that is not found may then have been carried out all the same (SPEC §15.11).
+    fn lost_answers(&self, _who: &PrincipalRef, _method: &str) -> bool {
+        false
+    }
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError>;
     fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError>;

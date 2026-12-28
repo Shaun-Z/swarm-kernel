@@ -489,7 +489,14 @@ impl OperatorStore for SqliteStore {
     }
 
     fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
-        self.read(Of::Nobody("passphrase"), |c| read_passphrase(c, operator))
+        self.read(Of::Nobody("passphrase"), |c| {
+            let found = read_passphrase(c, operator)?;
+            // The log knows of a later one, so the old one approves nothing.
+            match found {
+                Some(p) if self.outdated.passphrase(&p) => Err(corrupt()),
+                found => Ok(found),
+            }
+        })
     }
 
     fn attempts(&self, operator: &OperatorId) -> Result<Option<Attempts>, StoreError> {

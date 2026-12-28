@@ -216,7 +216,7 @@ const METHODS: [&str; 40] = [
 const AUDIT_NUMBERS_END: u64 = 1 << 62;
 
 /// `'a', 'b'` for a SQL `IN`.
-fn list(words: impl Iterator<Item = &'static str>) -> String {
+pub(crate) fn list(words: impl Iterator<Item = &'static str>) -> String {
     let quoted: Vec<String> = words.map(|w| format!("'{w}'")).collect();
     quoted.join(", ")
 }
@@ -315,7 +315,8 @@ fn half_settled(table: &str) -> String {
 }
 
 /// SQL for whether a row of `table` waits for something, or does not say readably that it is
-/// over. Every row of `sessions` does: a session that is over is not there. A settled word alone does not say it: damage can make one of any state.
+/// over. Every row of `sessions` does: a session that is over is not there. A settled word alone
+/// does not say it: damage can make one of any state.
 pub(crate) fn unsettled(table: &str) -> String {
     let over = match settled(table) {
         Some((words, time)) => format!("state IN ({words}) AND {time} IS NOT NULL"),
@@ -433,6 +434,7 @@ impl SqliteStore {
                     .to_owned(),
             );
         }
+        self.rows_as_logged(&swarms, &mut notes)?;
         self.start_notes = notes;
         Ok(())
     }

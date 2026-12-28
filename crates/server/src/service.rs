@@ -321,19 +321,20 @@ struct Fenced<'a, S: Store>(&'a mut Service<S>);
 
 /// A service whose reads see one commit up to a write, and one after it
 /// ([`DamageStore::read_together`](swarm_kernel_core::traits::DamageStore::read_together)): a
-/// request compares what several reads say, and `principal revoke` runs beside it.
-pub(crate) struct Together<'a, S: Store>(pub(crate) &'a mut Service<S>);
+/// request compares what several reads say, and `principal revoke` runs beside it. Inside another
+/// one it ends nothing.
+pub(crate) struct Together<'a, S: Store>(pub(crate) &'a mut Service<S>, bool);
 
 impl<'a, S: Store> Together<'a, S> {
     pub(crate) fn new(service: &'a mut Service<S>) -> Self {
-        service.store.read_together(true);
-        Self(service)
+        let before = service.store.read_together(true);
+        Self(service, before)
     }
 }
 
 impl<S: Store> Drop for Together<'_, S> {
     fn drop(&mut self) {
-        self.0.store.read_together(false);
+        self.0.store.read_together(self.1);
     }
 }
 

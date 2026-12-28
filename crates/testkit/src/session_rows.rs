@@ -23,13 +23,40 @@ pub fn old_page(filter: &str) -> String {
     format!("INSERT INTO sessions ({COLUMNS}) SELECT {COLUMNS} FROM past_sessions WHERE {filter};")
 }
 
-/// The rows are current again and nothing in the two tables says that they were over. Only the
-/// audit log can. It stands also for a session that was never ended.
+/// The rows are current again, and nothing in the ledger says that they were over: the events of
+/// their end say something else. It stands for a session that was never ended.
 #[must_use]
 pub fn reopened(filter: &str) -> String {
+    let unsaid = format!(
+        "UPDATE audit SET kind = 'member.probing' WHERE kind = 'session.ended' AND EXISTS (
+             SELECT 1 FROM past_sessions WHERE ({filter})
+                 AND substr(audit.detail, 1, length(session_id) + 9)
+                     = 'session ' || session_id || ' ');"
+    );
     format!(
-        "{} DELETE FROM past_sessions WHERE {filter};",
+        "{} {} DELETE FROM past_sessions WHERE {filter};",
+        in_log(&unsaid),
         old_page(filter)
+    )
+}
+
+/// `sql` may change and delete events: the log refuses that otherwise.
+#[must_use]
+pub fn in_log(sql: &str) -> String {
+    // The start compares the text of the schema.
+    let guard = |change: &str| {
+        format!(
+            "CREATE TRIGGER audit_no_{} BEFORE {change} ON audit
+BEGIN
+    SELECT RAISE(ABORT, 'audit is append-only');
+END;",
+            change.to_lowercase()
+        )
+    };
+    format!(
+        "DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete; {sql} {} {}",
+        guard("UPDATE"),
+        guard("DELETE")
     )
 }
 

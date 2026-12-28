@@ -880,6 +880,9 @@ impl<S: Store> Service<S> {
             operation_id: p.operation_id.0.clone(),
         };
         let Some(op) = self.store.operation(&key)? else {
+            if self.store.lost_answers(&key.principal, key.method) {
+                return Err(self.missing("operation"));
+            }
             return Ok((absent()?, Vec::new()));
         };
         // Committed before store v6: its request digest was never recorded, and the

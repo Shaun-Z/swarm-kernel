@@ -22,6 +22,7 @@ mod ext_paseo;
 mod leaked;
 mod lifecycle;
 mod live;
+mod logged;
 mod one_commit;
 mod open;
 mod opening;
@@ -399,6 +400,8 @@ pub struct SqliteStore {
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
     start_notes: Vec<String>,
+    /// What that check found older than the log, and that marks no Swarm.
+    outdated: logged::Outdated,
     /// The Swarms whose authority a test wrote, see [`Self::seed_switches`].
     #[cfg(feature = "test-fixtures")]
     seeded: BTreeSet<SwarmId>,
@@ -700,6 +703,7 @@ impl SqliteStore {
             lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
+            outdated: logged::Outdated::default(),
             #[cfg(feature = "test-fixtures")]
             seeded: BTreeSet::new(),
         }
@@ -2125,6 +2129,10 @@ impl ControlStore for SqliteStore {
         Ok(row)
     }
 
+    fn lost_answers(&self, who: &PrincipalRef, method: &str) -> bool {
+        self.outdated.answers(who, method)
+    }
+
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
         self.read_for(id, "swarm", |c| {
             c.query_row(
@@ -2710,9 +2718,10 @@ pub(crate) fn commit_policy_in(
         &AuditEvent {
             kind: "policy.committed",
             detail: format!(
-                "{} revision {}{}",
+                "{} revision {} digest {}{}",
                 policy.swarm,
                 policy.revision,
+                policy.policy_digest,
                 Auth::note(operation.auth.as_ref())
             ),
         },
@@ -3069,7 +3078,10 @@ fn rotate_in(
     principal_in(tx, id)?;
     let changed = tx
         .execute(
-            "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
+            // Above the number of its rotations in the log, also when the row is older than that.
+            "UPDATE principals SET token_hash = ?2, epoch = 1 + max(epoch, 1 + (
+                 SELECT count(*) FROM audit NOT INDEXED
+                 WHERE kind = 'principal.rotated' AND detail = ?1))
              WHERE principal_id = ?1 AND revoked = 0",
             params![principal(id), &token_hash[..]],
         )
@@ -3238,7 +3250,12 @@ impl PrincipalStore for SqliteStore {
             )
             .optional()
             .map_err(|e| sql_err(&e))?
-            .map(|row| principal_from(c, row))
+            .map(|row| {
+                let found = principal_from(c, row)?;
+                // The log knows of a later token, or of its revocation.
+                let old = self.outdated.principal(&found.record);
+                if old { Err(corrupt()) } else { Ok(found) }
+            })
             .transpose()
         })?;
         Ok(found.map(|found| self.principal_record(found)))
@@ -3602,6 +3619,7 @@ pub struct StoreMemory {
     left_out: String,
     lookups: Lookups,
     start_notes: Vec<String>,
+    outdated: logged::Outdated,
     seeded: BTreeSet<SwarmId>,
 }
 
@@ -3630,6 +3648,7 @@ impl SqliteStore {
             lookups,
             reader,
             start_notes,
+            outdated,
             seeded,
         } = self;
         debug_assert!(reads.idle() && !held && fence.is_none() && !kernel_acts && reader.is_none());
@@ -3642,6 +3661,7 @@ impl SqliteStore {
             left_out,
             lookups,
             start_notes,
+            outdated,
             seeded,
         }
     }
@@ -3662,6 +3682,7 @@ impl SqliteStore {
         store.left_out = memory.left_out;
         store.lookups = memory.lookups;
         store.start_notes = memory.start_notes;
+        store.outdated = memory.outdated;
         store.seeded = memory.seeded;
         Ok(store)
     }
