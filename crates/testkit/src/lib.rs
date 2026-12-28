@@ -6,6 +6,7 @@
 
 pub mod audit_kinds;
 pub mod backend;
+pub mod compared_events;
 pub mod fakes;
 pub mod growth;
 pub mod harness;

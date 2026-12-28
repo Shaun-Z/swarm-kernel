@@ -661,6 +661,26 @@ mod tests {
         assert_eq!(w.start(), (vec![], vec![]));
     }
 
+    /// The name of a member can be the name of a key in the events about it.
+    #[test]
+    fn a_member_with_the_name_of_a_key() {
+        for name in ["generation", "epoch", "member", "session", "outcome"] {
+            let named = |w: &mut World| {
+                w.spawn("a", name);
+                json!(null)
+            };
+            marks("sessions", "session", "session.ended", named, |w, _| {
+                w.bind("a", name, "agent-y").unwrap();
+                w.end(&w.latest(name)).unwrap();
+                w.end(&w.latest("bob")).unwrap();
+            });
+            let event = "member.terminated";
+            marks("lineage", "lineage member", event, named, |w, _| {
+                w.remove(name);
+            });
+        }
+    }
+
     #[test]
     fn an_older_delivery() {
         fn queued(w: &mut World) -> Value {

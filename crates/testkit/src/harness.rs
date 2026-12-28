@@ -37,6 +37,7 @@ use swarm_kernel_store::{SqliteStore, StoreMemory};
 
 use crate::audit_kinds::is_the_kernels;
 use crate::backend::{self, DirGuard, FixtureStore};
+use crate::compared_events::has_its_form;
 use crate::fakes::{Failpoints, FixedRandom, ManualClock, SeededRandom};
 use crate::store::MemoryStore;
 
@@ -888,6 +889,7 @@ impl<S: FixtureStore> Harness<S> {
                 caller
             };
             assert_eq!(actor, want, "the actor of {kind}, written by {call}");
+            formed(&kind, &detail);
         }
     }
 
@@ -1431,6 +1433,14 @@ pub fn approval<S: FixtureStore>(store: &mut S, operator: &OperatorId) -> Verifi
     }
 }
 
+/// A start reads the event whatever somebody chose in it (`compared_events.rs`).
+fn formed(kind: &str, detail: &str) {
+    assert!(
+        has_its_form(kind, detail),
+        "{kind} with {detail:?} has none of its forms in COMPARED_EVENTS"
+    );
+}
+
 /// [`OperatorStore::accept_sessions`] with the [`approval`] of `operator`.
 pub fn accept_sessions<S: FixtureStore>(
     store: &mut S,
@@ -1441,7 +1451,12 @@ pub fn accept_sessions<S: FixtureStore>(
     at: WallMs,
 ) -> Result<Acceptance, StoreError> {
     let by = approval(store, operator);
-    store.accept_sessions(operator, epoch, by, swarm, seen, at)
+    let mark = store.audit_mark();
+    let done = store.accept_sessions(operator, epoch, by, swarm, seen, at);
+    for (kind, _, detail) in store.audit_after(mark) {
+        formed(&kind, &detail);
+    }
+    done
 }
 
 /// [`Service::offline_downgrade`] with the [`approval`] of its operator.
@@ -1451,7 +1466,12 @@ pub fn offline_downgrade<S: FixtureStore>(
     epoch: u64,
 ) -> Result<HandbackRecordOutput, KernelError> {
     let by = approval(service.store_mut(), &request.operator);
-    service.offline_downgrade(request, epoch, by)
+    let mark = service.store().audit_mark();
+    let done = service.offline_downgrade(request, epoch, by);
+    for (kind, _, detail) in service.store().audit_after(mark) {
+        formed(&kind, &detail);
+    }
+    done
 }
 
 /// [`Service::adopt`] with the [`approval`] of its operator.

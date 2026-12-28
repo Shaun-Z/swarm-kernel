@@ -46,6 +46,7 @@ impl KeptBack {
 }
 
 /// The open hand-back records and switches by ID, each with the event that ended it.
+#[derive(Default)]
 pub(crate) struct Rows {
     handbacks: BTreeMap<String, Open>,
     switches: BTreeMap<String, Open>,
@@ -73,6 +74,13 @@ impl Held {
 }
 
 type Open = (SwarmId, Option<(i64, String)>);
+
+/// What an offline hand-back says after its operation ID. That is any printable text (SPEC
+/// §7.1), so it can hold these words too, and nothing after the last of them is free text.
+fn own_words(detail: &str) -> Result<&str, Unreadable> {
+    let id = detail.rfind(" to native native_mode ").ok_or(Unreadable)?;
+    detail.get(id.saturating_add(1)..).ok_or(Unreadable)
+}
 
 impl Rows {
     pub(crate) fn load(store: &SqliteStore, swarms: &Swarms) -> Result<Self, OpenError> {
@@ -119,6 +127,17 @@ impl Rows {
     /// retires every generation, and counts the imported ones from what retention left.
     pub(crate) fn take(&mut self, e: &Event<'_>) -> Result<bool, Unreadable> {
         let commit = e.kind == "swarm.mode.commit";
+        // The offline command commits no switch, and has an event for the one it aborts.
+        let offline = commit && e.detail.starts_with("operation ");
+        let own = Event {
+            detail: if offline {
+                own_words(e.detail)?
+            } else {
+                e.detail
+            },
+            ..*e
+        };
+        let e = &own;
         if commit {
             let given = e.number("mode_revision")?.ok_or(Unreadable)?;
             let swarm = e.swarm.ok_or(Unreadable)?;
@@ -130,8 +149,7 @@ impl Rows {
         }
         let row = if e.kind == "swarm.handback.consumed" {
             self.handbacks.get_mut(e.word("handback")?)
-        } else if commit && e.detail.starts_with("operation ") {
-            // The offline command commits no switch, and has an event for the one it aborts.
+        } else if offline {
             None
         } else {
             self.switches.get_mut(e.word("transition")?)

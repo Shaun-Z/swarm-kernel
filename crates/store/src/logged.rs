@@ -114,15 +114,34 @@ pub(crate) struct Event<'a> {
     pub detail: &'a str,
 }
 
+/// The kinds whose detail begins with who or what it is about, without a key before it.
+const SUBJECT_FIRST: [&str; 3] = ["delivery.leased", "driver.attached", "policy.committed"];
+
 /// The event does not say what every event of its kind says.
 pub(crate) struct Unreadable;
 
 impl<'a> Event<'a> {
-    /// The word after `key`. The kernel writes `unreadable` for what it could not read itself.
+    /// The value of `key`. The detail is read as pairs, because a value can be the name of a
+    /// key: `member generation generation 2` ends generation 2 of the member `generation`. The
+    /// kernel writes `unreadable` for what it could not read itself.
     pub(crate) fn word(&self, key: &str) -> Result<&'a str, Unreadable> {
+        let word = self.value(key);
+        #[cfg(test)]
+        tests::note_read(key, word.as_ref().ok().copied());
+        word
+    }
+
+    fn value(&self, key: &str) -> Result<&'a str, Unreadable> {
         let mut words = self.detail.split(' ');
-        words.find(|w| *w == key);
-        words.next().filter(|w| !w.is_empty()).ok_or(Unreadable)
+        if SUBJECT_FIRST.contains(&self.kind) {
+            words.next();
+        }
+        while let (Some(name), Some(value)) = (words.next(), words.next()) {
+            if name == key {
+                return Some(value).filter(|w| !w.is_empty()).ok_or(Unreadable);
+            }
+        }
+        Err(Unreadable)
     }
 
     pub(crate) fn number(&self, key: &str) -> Result<Option<u64>, Unreadable> {
@@ -910,4 +929,151 @@ fn after(e: &Event<'_>) -> Result<After, Unreadable> {
         "driver.reconcile" => After::One(&S::ALL),
         _ => After::Same,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    use swarm_kernel_testkit::audit_kinds::AUDIT_KINDS;
+    use swarm_kernel_testkit::compared_events::{COMPARED_EVENTS, has_its_form};
+
+    use super::*;
+
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+
+    thread_local! {
+        /// What the comparison asked of the events, and what it got.
+        static READ: RefCell<Vec<(String, Option<String>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note_read(key: &str, word: Option<&str>) {
+        READ.with_borrow_mut(|r| r.push((key.to_owned(), word.map(str::to_owned))));
+    }
+
+    /// The real reader of the event, and all that it asked for.
+    fn read(kind: &str, detail: &str) -> (bool, Vec<(String, Option<String>)>) {
+        READ.with_borrow_mut(Vec::clear);
+        let e = Event {
+            id: 1,
+            at: Some(1),
+            swarm: SWARM.parse().ok(),
+            kind,
+            detail,
+        };
+        let read = if ext::KINDS.contains(&kind) {
+            ext::Rows::default().take(&e).is_ok()
+        } else if KINDS.contains(&kind) {
+            Rows::default().take(&e, None).is_ok()
+        } else {
+            after(&e).is_ok()
+        };
+        (read, READ.with_borrow(Vec::clone))
+    }
+
+    /// Every fixed word of an event, and those that the comparison looks for in a value.
+    fn words() -> BTreeSet<&'static str> {
+        let forms = COMPARED_EVENTS.iter().flat_map(|(_, forms)| *forms);
+        let fixed = forms.flat_map(|f| f.split(' ')).filter(|w| {
+            let mut letters = w.bytes();
+            letters.all(|b| b.is_ascii_alphabetic() || b == b'_')
+        });
+        fixed.chain(["true", "unreadable"]).collect()
+    }
+
+    /// The form with a value for each of its places, and what each key says.
+    fn fill(form: &str, name: &str, text: &str, rest: &str) -> (String, Vec<(String, String)>) {
+        let mut said = Vec::new();
+        for word in form.split(' ').filter(|w| *w != "…") {
+            said.push(
+                word.replace("<id>", "tr_0123456789ABCDEFGHJKMNPQRS")
+                    .replace("<principal>", "op_0123456789ABCDEFGHJKMNPQRS")
+                    .replace("<n>", "7")
+                    .replace("<member>", name)
+                    .replace("<word>", name)
+                    .replace("<text>", text),
+            );
+        }
+        let mut detail = said.join(" ");
+        if form.ends_with('…') {
+            detail.push_str(rest);
+        }
+        let first = usize::from(form.starts_with('<'));
+        let (pairs, _) = said.get(first..).unwrap_or_default().as_chunks::<2>();
+        let facts = pairs.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+        (detail, facts)
+    }
+
+    /// A new event with free text before a field fails here: what somebody chose says nothing
+    /// but itself, whatever it is.
+    #[test]
+    fn what_somebody_chose_in_an_event_says_nothing_else() {
+        let words = words();
+        let every = |value: &str| {
+            let pairs = words.iter().map(|w| format!(" {w} {value}"));
+            pairs.collect::<String>()
+        };
+        let rests = [
+            String::new(),
+            every("900"),
+            every("kernel"),
+            " to native native_mode off".to_owned(),
+        ];
+        for (kind, forms) in COMPARED_EVENTS {
+            for form in *forms {
+                // What follows the text of the last form is the kernel's own.
+                let rests = if form.contains("<text>") {
+                    &rests[..3]
+                } else {
+                    &rests[..]
+                };
+                for name in &words {
+                    let texts = [
+                        (*name).to_owned(),
+                        format!("a {name} 900 b"),
+                        format!("{name} kernel"),
+                        format!("a to native native_mode off by me {name} 900"),
+                        format!("a to native native_mode {name}"),
+                    ];
+                    for (text, rest) in texts.iter().flat_map(|t| rests.iter().map(move |r| (t, r)))
+                    {
+                        let (detail, facts) = fill(form, name, text, rest);
+                        assert!(has_its_form(kind, &detail), "{kind}: {detail}");
+                        let (good, read) = read(kind, &detail);
+                        assert!(good, "{kind} cannot be read: {detail}");
+                        for (key, got) in read {
+                            let mut of = facts.iter().filter(|(k, _)| *k == key);
+                            let want = of.next().map(|(_, v)| v.clone());
+                            assert!(want.is_some(), "{kind}: no form says {key}");
+                            assert_eq!(got, want, "{key} of {kind}: {detail}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without a form in the table, the test above would not see the event.
+    #[test]
+    fn every_event_that_is_read_has_its_form_in_the_table() {
+        let table: Vec<&str> = COMPARED_EVENTS.iter().map(|(kind, _)| *kind).collect();
+        assert!(table.is_sorted_by(|a, b| a < b));
+        for (kind, _) in AUDIT_KINDS {
+            // An event of a delivery that says nothing is read only when nothing is read of it.
+            let compared = KINDS.contains(kind) || ext::KINDS.contains(kind) || !read(kind, "").0;
+            assert_eq!(table.contains(kind), compared, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_hand_back_without_its_own_words_cannot_be_read() {
+        // As pairs, the second one would say everything.
+        for id in ["a", "a b", ""] {
+            let detail = format!("operation {id} to kernel mode_revision 4");
+            assert!(!read("swarm.mode.commit", &detail).0, "{detail}");
+        }
+        let detail = "operation to kernel mode_revision 4";
+        assert!(!read("swarm.mode.commit", detail).0, "{detail}");
+    }
 }

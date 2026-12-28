@@ -105,6 +105,25 @@ impl Home {
         (out.status.success(), v)
     }
 
+    /// A start reads every event of the real program whatever somebody chose in it
+    /// (`compared_events.rs`). A ledger that a test made unreadable is passed over.
+    fn events_have_their_forms(&self) {
+        let file = self.path.join("ledger.sqlite3");
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let Ok(db) = rusqlite::Connection::open_with_flags(file, flags) else {
+            return;
+        };
+        let Ok(mut events) = db.prepare("SELECT kind, detail FROM audit") else {
+            return;
+        };
+        let rows = events.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)));
+        for (kind, detail) in rows.into_iter().flatten().flatten() {
+            let detail: String = detail;
+            let good = swarm_kernel_testkit::compared_events::has_its_form(&kind, &detail);
+            assert!(good, "{kind} with {detail:?} has none of its forms");
+        }
+    }
+
     /// Creates a principal and returns (id, token) via a token file.
     pub fn principal(&self, kind: &str, operator: Option<&str>) -> (String, String) {
         let file = self.root.join(format!("tok-{}", rand_suffix()));
@@ -170,6 +189,9 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.events_have_their_forms();
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

@@ -1960,9 +1960,10 @@ fn commit_policy_in(
         None,
         "policy.committed",
         format!(
-            "{} revision {}{}",
+            "{} revision {} digest {}{}",
             policy.swarm,
             policy.revision,
+            policy.policy_digest,
             Auth::note(auth)
         ),
     ));

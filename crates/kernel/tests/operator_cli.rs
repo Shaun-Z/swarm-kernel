@@ -16,6 +16,7 @@ mod tests {
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::compared_events::has_its_form;
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
@@ -355,6 +356,9 @@ mod tests {
             let mark = s.audit_mark().unwrap();
             f(&mut s);
             let rows = s.audit_after(mark).unwrap();
+            for (kind, _, detail) in &rows {
+                assert!(has_its_form(kind, detail), "{kind}: {detail}");
+            }
             rows.into_iter().map(|(k, a, _)| (k, a)).collect::<Vec<_>>()
         };
         let event = |kind: &str, actor: &str| (format!("operator.{kind}"), actor.to_owned());

@@ -448,7 +448,7 @@ mod tests {
         let w = World::new();
         w.sql(&format!(
             "INSERT INTO audit (at, swarm, kind, detail, actor)
-             VALUES (1, '{SWARM}', 'policy.committed', 'revision 9 digest x', '{OP}')"
+             VALUES (1, '{SWARM}', 'policy.committed', '{SWARM} revision 9 digest x', '{OP}')"
         ));
         let line = format!("swarm {SWARM}: the stored policy revision 1 is older");
         let (prepared, _) = w.prepare("first");
