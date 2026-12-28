@@ -21,7 +21,7 @@ mod tests {
 
     use super::common::mcp::private;
     use super::common::terminal::{Done, at_terminal};
-    use super::common::{Home, rand_suffix};
+    use super::common::{Home, rand_suffix, store_its_switch};
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const PASSPHRASE: &str = "a passphrase of the older rows";
@@ -63,6 +63,7 @@ mod tests {
             w.sql(&format!(
                 "INSERT OR IGNORE INTO grants VALUES ('{OP}', '{SWARM}', 0, 0, '')"
             ));
+            store_its_switch(&w.db(), SWARM);
             let set = w.at_terminal(&["operator", "passphrase", "set", "--id", OP]);
             assert!(set.ok, "{}", set.printed);
             w
@@ -132,7 +133,11 @@ mod tests {
         }
 
         fn downgrade(&self, operation: &str) -> Done {
-            let (request, receipt) = (self.request(operation), self.home.root.join("receipt"));
+            self.downgrade_with(&self.request(operation))
+        }
+
+        fn downgrade_with(&self, request: &Path) -> Done {
+            let receipt = self.home.root.join("receipt");
             let _ = std::fs::remove_file(&receipt);
             let done = self.at_terminal(&[
                 "swarm",
@@ -193,6 +198,10 @@ mod tests {
             });
             self.refuses(why, |w| w.downgrade("again"));
         }
+    }
+
+    fn unexplained() -> String {
+        format!("swarm {SWARM}: no stored switch explains the authority of this Swarm")
     }
 
     fn copy(from: &Connection, to: &Path) {
@@ -354,10 +363,15 @@ mod tests {
                     .collect();
                 w.put_back(&new, &HANDED_BACK);
                 w.put_back(&old, &tables);
-                let known = event || set & 0b1100 != 0b1100;
-                // The host has it: `native` with its number, or without anything against it.
-                let sound = set & 0b1 == 0 && (set & 0b10 == 0 || !known);
+                // An authority that is `native` and has its number is the new one.
+                let sound = set & 0b11 == 0;
                 let (prepared, _) = w.prepare("again");
+                assert_eq!(
+                    prepared.printed.contains(&unexplained()),
+                    !event && set == 0b1101,
+                    "{event} {tables:?}: {}",
+                    prepared.printed
+                );
                 if prepared.ok {
                     goes_on.push((event, tables));
                     continue;
@@ -384,6 +398,48 @@ mod tests {
             [&HANDED_BACK[..2], &HANDED_BACK[4..], &HANDED_BACK[2..4]].concat(),
         ));
         assert_eq!(goes_on, expected);
+    }
+
+    /// Lead #2388: nobody hands a Swarm back without having read that another host may have it,
+    /// when no stored switch explains its authority.
+    #[test]
+    fn an_authority_that_nothing_explains_is_named_before_the_passphrase() {
+        let says = |w: &World, operation: &str| {
+            let (prepared, request) = w.prepare(operation);
+            assert!(prepared.ok, "{}", prepared.printed);
+            assert!(
+                prepared.printed.contains(&unexplained()),
+                "{}",
+                prepared.printed
+            );
+            let done = w.downgrade_with(&request);
+            assert!(done.ok, "{}", done.printed);
+            assert!(done.before.contains(&unexplained()), "{}", done.printed);
+        };
+        let w = World::new();
+        let old = w.kept();
+        let first = w.downgrade("first");
+        assert!(first.ok, "{}", first.printed);
+        assert!(
+            !first.printed.contains("no stored switch"),
+            "{}",
+            first.printed
+        );
+        // The number is all that is left of that hand-back.
+        w.sql(&session_rows::in_log(
+            "DELETE FROM audit WHERE kind = 'swarm.mode.commit';",
+        ));
+        for table in HANDED_BACK {
+            if table != "paseo_swarms" {
+                w.put_back(&old, &[table]);
+            }
+        }
+        says(&w, "again");
+
+        // The row of the switch that gave the Swarm to the kernel is lost.
+        let w = World::new();
+        w.sql("DELETE FROM paseo_swarm_transitions");
+        says(&w, "first");
     }
 
     /// The hand-back is a way out of other damage, and the human reads of it first.

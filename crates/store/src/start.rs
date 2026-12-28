@@ -24,6 +24,7 @@ use crate::codec::{MAX_NUMBER, NO_POOL, Row, sql_err};
 use crate::damage::Of;
 use crate::ext_paseo::start::{
     EXT_BROUGHT, EXT_DECODED, EXT_METHODS, EXT_PARENTS, EXT_TABLES, EXT_WORDS, ext_contradictions,
+    unexplained,
 };
 use crate::{OpenError, SqliteStore, live, parse_principal};
 
@@ -794,6 +795,11 @@ impl SqliteStore {
         self.rows_as_logged(&swarms, &mut notes)?;
         let unlike = self.authorities_unlike_the_last_change(&swarms)?;
         self.outdated.ext.older_authorities(unlike.older);
+        for (swarm, kernel) in unlike.unexplained {
+            if kernel && !self.outdated.ext.authority(&swarm) {
+                notes.push(unexplained(&swarm));
+            }
+        }
         self.damage.take();
         self.start_notes = notes;
         Ok(())

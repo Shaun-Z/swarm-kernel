@@ -26,6 +26,8 @@ pub struct Done {
     pub printed: String,
     /// What the person saw.
     pub seen: String,
+    /// What was on stdout and stderr when it first asked for a passphrase. Empty if it never did.
+    pub before: String,
 }
 
 /// Runs the program with `args`. The person types `secret` whenever it asks for a passphrase.
@@ -65,16 +67,20 @@ pub fn at_terminal(home: &Home, args: &[&str], secret: &str) -> Done {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (shown, typed) = (seen.clone(), format!("{secret}\n"));
     let mut person = std::fs::File::from(person);
+    let printing = out.clone();
     let reader = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut before = None;
         // The program shows the prompt when it is ready to read.
         while let Ok(n @ 1..) = person.read(&mut buf) {
             let mut shown = shown.lock().unwrap();
             shown.extend_from_slice(&buf[..n]);
             if shown.ends_with(b"assphrase: ") {
+                before.get_or_insert_with(|| std::fs::read_to_string(&printing).unwrap());
                 person.write_all(typed.as_bytes()).unwrap();
             }
         }
+        before.unwrap_or_default()
     });
     let started = Instant::now();
     let status = loop {
@@ -89,7 +95,7 @@ pub fn at_terminal(home: &Home, args: &[&str], secret: &str) -> Done {
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     drop(held);
-    reader.join().unwrap();
+    let before = reader.join().unwrap();
     let seen = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
     let printed = std::fs::read_to_string(&out).unwrap();
     let json = printed.lines().rev().find(|l| l.starts_with('{'));
@@ -98,6 +104,7 @@ pub fn at_terminal(home: &Home, args: &[&str], secret: &str) -> Done {
         out: json.map_or(Value::Null, |l| serde_json::from_str(l).unwrap()),
         printed,
         seen,
+        before,
     }
 }
 

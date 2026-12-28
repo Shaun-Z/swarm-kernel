@@ -8,6 +8,9 @@
 #![cfg(unix)]
 
 #[cfg(test)]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
@@ -33,6 +36,8 @@ mod tests {
     use swarm_kernel_store::{DB_FILE, SqliteStore};
     use swarm_kernel_testkit::harness::Harness;
     use swarm_kernel_testkit::vectors::authority_harness;
+
+    use super::common::store_its_switch;
 
     const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
@@ -148,6 +153,9 @@ mod tests {
         let mut record = store.authority(&swarm()).unwrap().unwrap();
         f(&mut record);
         store.seed_authority(&record).unwrap();
+        // Every change of the authority has its switch.
+        let db = rusqlite::Connection::open(store.dir().unwrap().join(DB_FILE)).unwrap();
+        store_its_switch(&db, SWARM);
     }
 
     // ------------------------------------------------------------ the home

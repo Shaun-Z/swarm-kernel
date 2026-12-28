@@ -212,6 +212,15 @@ pub(crate) fn ext_contradictions() -> [(&'static str, &'static str, &'static str
     ]
 }
 
+/// What a command says about a Swarm whose authority no stored change explains. A hand-back whose
+/// every trace is lost but its number looks the same.
+pub(crate) fn unexplained(swarm: &SwarmId) -> String {
+    format!(
+        "swarm {swarm}: no stored switch explains the authority of this Swarm, so another host may \
+         have the Swarm already. Ask that host before you hand it back"
+    )
+}
+
 /// The Swarms whose authority is not what the last change left.
 #[derive(Default)]
 pub(crate) struct Unlike {
@@ -219,8 +228,9 @@ pub(crate) struct Unlike {
     /// one. Somebody else can have the Swarm.
     pub(crate) older: BTreeSet<SwarmId>,
     /// No stored change explains it, because a row is lost or does not read. A start does not
-    /// serve such a Swarm. A hand-back is its way out.
-    unexplained: BTreeSet<SwarmId>,
+    /// serve such a Swarm. A hand-back is its way out, and the human reads [`unexplained`] first.
+    /// With whether the kernel has the Swarm, so that it could be handed back.
+    pub(crate) unexplained: BTreeMap<SwarmId, bool>,
     /// A row whose Swarm cannot be read: it stops a start and no command.
     of_no_swarm: bool,
 }
@@ -292,7 +302,11 @@ impl SqliteStore {
         if unlike.of_no_swarm {
             return Err(OpenError::Corrupt);
         }
-        for swarm in unlike.older.into_iter().chain(unlike.unexplained) {
+        for swarm in unlike
+            .older
+            .into_iter()
+            .chain(unlike.unexplained.into_keys())
+        {
             self.damaged(Some(swarm), "authority");
         }
         Ok(())
@@ -488,7 +502,7 @@ impl SqliteStore {
                 row.get::<_, i64>(2),
                 row.get::<_, bool>(3),
             ) else {
-                unlike.unexplained.insert(swarm);
+                unlike.unexplained.insert(swarm, true);
                 return Ok(());
             };
             // A created Swarm never switches (SPEC §15.5).
@@ -504,7 +518,7 @@ impl SqliteStore {
             if before_it || left.0 >= revision && (revision, kernel) != left {
                 unlike.older.insert(swarm);
             } else if revision > left.0 && !hidden {
-                unlike.unexplained.insert(swarm);
+                unlike.unexplained.insert(swarm, kernel);
             }
             Ok(())
         })?;

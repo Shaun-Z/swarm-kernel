@@ -14,6 +14,23 @@ use swarm_kernel_proto::handshake::{HelloParams, HelloResult, transcript, verify
 use swarm_kernel_testkit::growth;
 use swarm_kernel_testkit::schema::handshake_faults;
 
+/// Stores the switch that left the authority of `swarm` as it is, in place of an earlier one.
+pub fn store_its_switch(db: &rusqlite::Connection, swarm: &str) {
+    db.execute(
+        "INSERT OR REPLACE INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
+             from_authority, to_authority, phase, started_at, drain_deadline, committed_at,
+             principal, begin_params, mode_revision, policy_revision, lineage_revision,
+             placement_revision, closed_at, begin_policy_digest)
+         SELECT 'trn_7123456789ABCDEFGHJKMNPQRS', swarm_id, 'the-last-switch',
+             iif(authority = 'kernel', 'native', 'kernel'), authority, 'committed', 1, 1, 1,
+             'op_7123456789ABCDEFGHJKMNPQRS', x'7b7d', mode_revision - 1, 0, 0, 0, 1,
+             iif(authority = 'native', 'none', NULL)
+         FROM paseo_swarms NATURAL JOIN swarm_authority WHERE swarm_id = ?1",
+        [swarm],
+    )
+    .unwrap();
+}
+
 /// Every way of this system to give a program a stdout or stderr that takes nothing: a pipe
 /// that nobody reads, and on Linux a full device too.
 pub fn unwritable() -> Vec<fn() -> Stdio> {

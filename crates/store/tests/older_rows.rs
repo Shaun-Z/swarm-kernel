@@ -784,6 +784,23 @@ mod tests {
         }
     }
 
+    /// Lead #2388: a command says it, and only when the row of the switch is lost.
+    #[test]
+    fn an_authority_without_its_switch() {
+        let w = World::taken_over();
+        let said = |w: &World| {
+            let dir = w.h.service.store().dir().unwrap();
+            let mut s = SqliteStore::open_read_only(dir, Arc::new(NoFaults)).unwrap();
+            s.take_start_notes()
+        };
+        assert_eq!(said(&w), [""; 0]);
+        w.db()
+            .execute("DELETE FROM paseo_swarm_transitions", [])
+            .unwrap();
+        let line = format!("swarm {SWARM}: no stored switch explains the authority");
+        assert!(said(&w).iter().any(|n| n.starts_with(&line)));
+    }
+
     #[test]
     fn an_older_switch() {
         let begun = |w: &mut World| w.begin_hand_back();
