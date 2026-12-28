@@ -671,8 +671,9 @@ mod tests {
     }
 
     /// The methods of a session and of a connection. No request of a session names a mode.
-    const APART: [&str; 5] = [
+    const APART: [&str; 6] = [
         "session.info",
+        "session.members",
         "message.ack",
         "message.inbox",
         "hello",

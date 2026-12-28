@@ -331,7 +331,10 @@ mod tests {
             ("message.inbox", json!({}), "session", session.clone()),
             ("message.inbox", json!({}), "member_id", json!("bob")),
             ("message.inbox", json!({}), "swarm_id", json!(SWARM)),
-            ("session.info", json!({}), "session", session),
+            ("session.info", json!({}), "session", session.clone()),
+            ("session.members", json!({}), "session", session),
+            ("session.members", json!({}), "member_id", json!("bob")),
+            ("session.members", json!({}), "swarm_id", json!(SWARM)),
         ] {
             let mut p = base;
             p[field] = value;
@@ -351,6 +354,7 @@ mod tests {
             "message.ack",
             "message.inbox",
             "session.info",
+            "session.members",
             "capability.check",
         ];
         let mut refused = 0;

@@ -2912,10 +2912,12 @@ mod tests {
     }
 
     /// Methods whose params name no stored row: nothing of another Swarm is asked for.
-    const NO_ROW: [&str; 10] = [
+    const NO_ROW: [&str; 11] = [
         "hello",
         "auth",
         "session.info",
+        // Its cursor is only a place in the order of the names.
+        "session.members",
         "swarm.list",
         "operation.lookup",
         "driver.lease",
@@ -5308,6 +5310,7 @@ mod tests {
                 "auth",
                 "driver.lease",
                 "session.info",
+                "session.members",
                 "paseo.swarm.register",
                 "swarm.create",
             ];
@@ -18045,11 +18048,12 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
         use super::native_and_login::native;
         use super::*;
 
-        const READS: [&str; 18] = [
+        const READS: [&str; 19] = [
             "message.get",
             "message.list",
             "message.inbox",
             "session.info",
+            "session.members",
             "swarm.list",
             "operation.lookup",
             "driver.intents",
@@ -18108,6 +18112,7 @@ INSERT INTO paseo_swarms SELECT * FROM kept_part; DROP TABLE kept_part"
             let mut all = by_id(&Ids::of_bad(h), BAD);
             all.push(("session", "message.inbox", json!({})));
             all.push(("session", "session.info", json!({})));
+            all.push(("session", "session.members", json!({})));
             all.push(("operator", "swarm.list", json!({})));
             all.push((
                 "driver",
