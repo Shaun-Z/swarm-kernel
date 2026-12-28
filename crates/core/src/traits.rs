@@ -1027,9 +1027,6 @@ pub enum Lookups {
     PastDamage,
 }
 
-/// Swarms, policies, sessions, scopes and operation records. Every write is one
-/// all-or-nothing transaction that also writes its audit event and its operation
-/// record; a failed write leaves no trace. Reads see only committed writes.
 /// Where commits changed something that can end a member: its Swarm's policy, authority or
 /// lineage, or a principal ([`ControlStore::take_written`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1055,6 +1052,9 @@ impl Written {
     }
 }
 
+/// Swarms, policies, sessions, scopes and operation records. Every write is one
+/// all-or-nothing transaction that also writes its audit event and its operation
+/// record; a failed write leaves no trace. Reads see only committed writes.
 pub trait ControlStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError>;
     /// Whether the start found that stored answers of `who` to `method` were lost. An operation
