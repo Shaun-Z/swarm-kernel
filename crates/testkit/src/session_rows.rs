@@ -60,6 +60,20 @@ END;",
     )
 }
 
+/// No delivery of these is stranded, and no event says that one was: a kernel before SPEC §15.9
+/// "Stranded" left the ledger like that.
+#[must_use]
+pub fn never_stranded(filter: &str) -> String {
+    let unsaid = "UPDATE audit SET detail = replace(detail, ' stranded reason owner_changed', ''),
+             kind = iif(kind = 'delivery.stranded', 'member.probing', kind)
+         WHERE (kind = 'delivery.stranded' OR detail LIKE '% stranded reason owner_changed%')
+             AND delivery_id IN (SELECT delivery_id FROM deliveries WHERE stranded = 0);";
+    format!(
+        "UPDATE deliveries SET stranded = 0 WHERE {filter}; {}",
+        in_log(unsaid)
+    )
+}
+
 /// The current sessions are over at `at` because of `reason`, without anything else that belongs
 /// to an end.
 #[must_use]

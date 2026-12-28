@@ -1760,8 +1760,9 @@ mod tests {
         fn talk(&mut self) -> Option<&'static str> {
             // The messages go on when the kernel has the Swarm again.
             if self.w.rows("SELECT authority FROM swarm_authority") == ["native"] {
+                let name = Self::NAMES[self.dice.roll(3)];
                 let what = [6, 8, 6, 8, 6, 8, 10, 11][self.dice.roll(8)];
-                return self.ask(what);
+                return self.ask(name, what);
             }
             let sessions = self.sessions();
             // Nobody talks alone.
@@ -1778,7 +1779,7 @@ mod tests {
                         "idempotency_key": self.w.op()});
                     self.w.call("a", "message.send", &p).ok().map(|_| "send")
                 }
-                5..=8 => {
+                5..=7 => {
                     let r = self.w.call("a", "driver.lease", &json!({"max": 2})).ok()?;
                     let new = r["leases"].as_array()?.clone();
                     let some = !new.is_empty();
@@ -1788,7 +1789,7 @@ mod tests {
                     self.leases.drain(..over);
                     some.then_some("lease")
                 }
-                9..=12 => {
+                8..=12 => {
                     // The newest is the one that the driver still has.
                     let d = self.leases.last()?.clone();
                     let (outcome, says) = match self.dice.roll(4) {
@@ -1889,12 +1890,12 @@ mod tests {
 
         /// One thing that somebody asks for. The kernel may refuse it.
         fn step(&mut self) -> Option<&'static str> {
+            let name = Self::NAMES[self.dice.roll(3)];
             let what = self.dice.roll(14);
-            self.ask(what)
+            self.ask(name, what)
         }
 
-        fn ask(&mut self, what: usize) -> Option<&'static str> {
-            let name = Self::NAMES[self.dice.roll(3)];
+        fn ask(&mut self, name: &str, what: usize) -> Option<&'static str> {
             let w = &mut self.w;
             let native = w.rows("SELECT authority FROM swarm_authority") == ["native"];
             match what {
@@ -2037,7 +2038,7 @@ mod tests {
                 leases: Vec::new(),
             };
             let mut steps = Vec::new();
-            for n in 0..150 {
+            for n in 0..if talks { 200 } else { 150 } {
                 let step = if n % 12 == 11 {
                     walk.w = walk.w.restarted();
                     let p = json!({"swarm_id": SWARM, "worker_generation": 1,

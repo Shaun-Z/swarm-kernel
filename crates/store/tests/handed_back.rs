@@ -26,7 +26,7 @@ mod tests {
     use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{self, Harness, SWARM};
     use swarm_kernel_testkit::session_rows::{
-        COUNT_EPOCHS, EVERY_SESSION, ended, old_page, reopened, replaced,
+        COUNT_EPOCHS, EVERY_SESSION, ended, never_stranded, old_page, reopened, replaced,
     };
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -465,9 +465,9 @@ mod tests {
                  WHERE end_reason = 'authority_changed'
                      AND EXISTS (SELECT 1 FROM {EVERY_SESSION} AS t WHERE t.swarm_id = s.swarm_id
                          AND t.member = s.member AND t.epoch = s.epoch + 1);
-                 {}
-                 UPDATE deliveries SET stranded = 0",
-                reopened("end_reason = 'authority_changed'")
+                 {} {}",
+                reopened("end_reason = 'authority_changed'"),
+                never_stranded("true")
             );
             self.db().execute_batch(&sql).unwrap();
         }

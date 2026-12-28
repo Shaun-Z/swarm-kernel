@@ -221,6 +221,12 @@ fn unexplained(swarm: &SwarmId) -> String {
     )
 }
 
+/// What a command says when something stored says more than the authority, and the log does not
+/// say that the authority is the older one. Then a row of a switch can be the wrong one.
+fn contradicted(swarm: &SwarmId) -> String {
+    format!("swarm {swarm}: a stored switch or hand-back contradicts the authority of this Swarm")
+}
+
 /// The Swarms whose authority is not what the last change left.
 #[derive(Default)]
 struct Unlike {
@@ -386,6 +392,11 @@ impl SqliteStore {
         notes: &mut Vec<String>,
     ) -> Result<(), OpenError> {
         let unlike = self.authorities_unlike_the_last_change(swarms)?;
+        for swarm in &unlike.older {
+            if !self.outdated.ext.authority(swarm) {
+                notes.push(contradicted(swarm));
+            }
+        }
         self.outdated.ext.older_authorities(unlike.older);
         for (swarm, kernel) in unlike.unexplained {
             if kernel && !self.outdated.ext.authority(&swarm) {

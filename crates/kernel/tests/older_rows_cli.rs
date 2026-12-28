@@ -442,6 +442,28 @@ mod tests {
         says(&w, "first");
     }
 
+    /// The refusal is right, because nobody can say which of the two is wrong. It names both.
+    #[test]
+    fn a_switch_that_contradicts_the_authority_is_named() {
+        let why = format!("swarm {SWARM}: a stored switch or hand-back contradicts the authority");
+        for wrong in [
+            "mode_revision = 7",
+            "to_authority = 'native', begin_policy_digest = 'x'",
+        ] {
+            let w = World::new();
+            w.sql(&format!("UPDATE paseo_swarm_transitions SET {wrong}"));
+            w.refuses_the_downgrade(&why);
+        }
+        // The line of the log says more, so it stands alone.
+        let w = World::new();
+        let old = w.kept();
+        assert!(w.downgrade("first").ok);
+        w.put_back(&old, &HANDED_BACK);
+        let (done, _) = w.prepare("again");
+        assert!(!done.ok && !done.printed.contains(&why), "{}", done.printed);
+        assert!(done.printed.contains("is older than"), "{}", done.printed);
+    }
+
     /// The hand-back is a way out of other damage, and the human reads of it first.
     #[test]
     fn a_swarm_with_another_older_row_is_handed_back() {
@@ -553,5 +575,24 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Only a revoked principal gets no new token. For one whose row is merely from before a
+    /// rotation, the rotation is the way out that the line names (SPEC §15.11).
+    #[test]
+    fn verifier_a_principal_that_is_only_older_is_rotated() {
+        let w = World::new();
+        let old = w.kept();
+        let rotate = ["principal", "rotate", "--id", OP];
+        let done = w.at_terminal(&rotate);
+        assert!(done.ok, "{}", done.printed);
+        w.put_back(&old, &["principals"]);
+        let line = format!("the stored principal {OP} is older than the ledger around it");
+        let (before, _) = w.prepare("again");
+        assert!(before.printed.contains(&line), "{}", before.printed);
+        let again = w.at_terminal(&rotate);
+        assert!(again.ok, "{}", again.printed);
+        let (after, _) = w.prepare("again");
+        assert!(!after.printed.contains(&line), "{}", after.printed);
     }
 }

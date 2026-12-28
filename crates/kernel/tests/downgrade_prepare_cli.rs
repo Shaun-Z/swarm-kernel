@@ -651,6 +651,11 @@ mod tests {
             );
         });
         drop(store);
+        // Nobody ever switched it.
+        let db = rusqlite::Connection::open(home.ledger()).unwrap();
+        db.execute("DELETE FROM paseo_swarm_transitions", [])
+            .unwrap();
+        drop(db);
         home.refused("conflict: not_extension_swarm");
         let before = home.bytes();
         let (done, shown) = home.downgrade("request.json");
