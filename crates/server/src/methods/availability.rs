@@ -6,7 +6,7 @@
 //! The service decides every change and hands it to the store as a compare-and-set,
 //! in the transaction of its cause, so no cause commits without it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityState, AvailabilityWrite, AvailableCause, Deadline,
@@ -313,11 +313,41 @@ impl<S: Store> Service<S> {
         record: AvailabilityRecord,
         cause: AvailableCause,
     ) -> Result<AvailabilityWrite, KernelError> {
-        let now = self.wall_now();
         let open = QueueLimits::OCCUPYING;
-        let deadlines = self
-            .deliveries_to(&record.swarm, &record.member, &open)?
-            .iter()
+        let held = self.deliveries_to(&record.swarm, &record.member, &open)?;
+        Ok(self.ended_with(record, &held, cause))
+    }
+
+    /// The ends of `records`, all of `swarm`, which is read once for all of them.
+    fn all_ended(
+        &self,
+        swarm: &SwarmId,
+        records: Vec<AvailabilityRecord>,
+        cause: AvailableCause,
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut held: BTreeMap<MemberId, Vec<DeliveryRecord>> = BTreeMap::new();
+        for d in (self.store).deliveries_open(swarm, &QueueLimits::OCCUPYING)? {
+            held.entry(d.recipient.clone()).or_default().push(d);
+        }
+        let ends = records.into_iter().map(|r| {
+            let held = held.remove(&r.member).unwrap_or_default();
+            self.ended_with(r, &held, cause)
+        });
+        Ok(ends.collect())
+    }
+
+    /// [`Self::ended`], when `held` are the open deliveries to the member.
+    fn ended_with(
+        &self,
+        record: AvailabilityRecord,
+        held: &[DeliveryRecord],
+        cause: AvailableCause,
+    ) -> AvailabilityWrite {
+        let now = self.wall_now();
+        let deadlines = (held.iter())
             .filter_map(|d| {
                 Some(DeadlineWrite {
                     delivery: d.delivery_id,
@@ -326,7 +356,7 @@ impl<S: Store> Service<S> {
                 })
             })
             .collect();
-        Ok(AvailabilityWrite {
+        AvailabilityWrite {
             swarm: record.swarm,
             member: record.member.clone(),
             audit: vec![audit(
@@ -340,7 +370,7 @@ impl<S: Store> Service<S> {
             next: None,
             deadlines,
             at: now,
-        })
+        }
     }
 
     // ------------------------------------------------------------ the probe
@@ -449,8 +479,12 @@ impl<S: Store> Service<S> {
     /// committed and have one waiting (SPEC §14.15). A failed read never turns the
     /// committed change into an error; the tick tries that wake-up again.
     pub(super) fn mark_leasable(&mut self, writes: &[AvailabilityWrite]) {
+        let mut of: BTreeMap<SwarmId, BTreeSet<MemberId>> = BTreeMap::new();
         for w in writes {
-            self.wake_if_waiting(&w.swarm, &w.member);
+            of.entry(w.swarm).or_default().insert(w.member.clone());
+        }
+        for (swarm, members) in of {
+            self.wake_waiting(&swarm, members);
         }
     }
 
@@ -481,6 +515,19 @@ impl<S: Store> Service<S> {
         record.map(|r| self.ended(r, cause)).transpose()
     }
 
+    /// [`Self::availability_end`] of each of `members`.
+    pub(super) fn availability_ends<'m>(
+        &self,
+        swarm: &SwarmId,
+        members: impl IntoIterator<Item = &'m MemberId>,
+        cause: AvailableCause,
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        let records = (members.into_iter())
+            .filter_map(|m| self.store.availability(swarm, m).transpose())
+            .collect::<Result<_, _>>()?;
+        self.all_ended(swarm, records, cause)
+    }
+
     /// The end of every record of `swarm`.
     pub(crate) fn availability_end_all(
         &self,
@@ -488,7 +535,7 @@ impl<S: Store> Service<S> {
         cause: AvailableCause,
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
         let records = self.store.availabilities(swarm)?;
-        records.into_iter().map(|r| self.ended(r, cause)).collect()
+        self.all_ended(swarm, records, cause)
     }
 
     /// Ends the availability records of the members whose current session `driver`
@@ -499,17 +546,17 @@ impl<S: Store> Service<S> {
         driver: &DriverId,
         cause: AvailableCause,
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
-        let mut out = Vec::new();
+        let mut own = Vec::new();
         for r in self.store.availabilities(swarm)? {
             let owner = self
                 .store
                 .current_session(swarm, &r.member)?
                 .and_then(|s| s.owner.driver());
             if owner.as_ref() == Some(driver) {
-                out.push(self.ended(r, cause)?);
+                own.push(r);
             }
         }
-        Ok(out)
+        self.all_ended(swarm, own, cause)
     }
 
     // ------------------------------------------------------------ timer
@@ -586,12 +633,15 @@ impl<S: Store> Service<S> {
     }
 
     /// Ends the wait `r`, unless something changed it since it was listed. A failed write is
-    /// tried again by the next pass; it returns false.
+    /// or a failed read is tried again by the next pass; it returns false.
     pub(crate) fn end_wait(&mut self, r: AvailabilityRecord, now: WallMs) -> bool {
-        if self.is_damaged(&r.swarm)
-            || !matches!(self.store.availability(&r.swarm, &r.member), Ok(Some(is)) if is == r)
-        {
+        if self.is_damaged(&r.swarm) {
             return true;
+        }
+        match self.store.availability(&r.swarm, &r.member) {
+            Ok(Some(is)) if is == r => {}
+            Ok(_) => return true,
+            Err(_) => return false,
         }
         let next = r.probing();
         let write = to_probing(r, next, ProbingCause::Time, now);

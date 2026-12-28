@@ -233,6 +233,8 @@ pub struct Service<S: Store> {
     /// (EVENTS-AUDIT, Lead #336, #342), and those of members to whom a waiting delivery
     /// ended, so that the next one of its pair can go (SPEC §7.1).
     missed_wakes: BTreeSet<Wake>,
+    /// A timer pass is at work ([`Self::wake_waiting`]).
+    pub(crate) in_pass: bool,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7), apart for the
     /// connections with the `ext.paseo` echo (`true`) and without: who has no echo cannot
     /// tell from a hint, or from one that comes late, that the extension has work.
@@ -314,6 +316,7 @@ impl<S: Store> Service<S> {
             policies: self.policies.clone(),
             available: self.available.clone(),
             missed_wakes: self.missed_wakes.clone(),
+            in_pass: false,
             lifecycle_available: self.lifecycle_available.clone(),
             inbox_available: self.inbox_available.clone(),
             intent_leases: self.intent_leases.clone(),
@@ -577,6 +580,7 @@ impl<S: Store> Service<S> {
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
             missed_wakes: BTreeSet::new(),
+            in_pass: false,
             lifecycle_available: BTreeMap::new(),
             inbox_available: BTreeMap::new(),
             intent_leases: BTreeMap::new(),
@@ -1518,7 +1522,19 @@ impl<S: Store> Service<S> {
 
     /// As [`Self::wake_member`], when it is not known that a delivery waits.
     pub(crate) fn wake_if_waiting(&mut self, swarm: &SwarmId, member: &MemberId) {
-        self.wake(Some(swarm), [Wake::Member(*swarm, member.clone())].into());
+        self.wake_waiting(swarm, [member.clone()].into());
+    }
+
+    /// [`Self::wake_if_waiting`] for `members`. This reads all that waits in the Swarm, once for
+    /// all of them. A timer pass, in which many members come one after the other, therefore
+    /// collects them and wakes them together.
+    pub(crate) fn wake_waiting(&mut self, swarm: &SwarmId, members: BTreeSet<MemberId>) {
+        let these = members.into_iter().map(|m| Wake::Member(*swarm, m));
+        if self.in_pass {
+            self.missed_wakes.extend(these);
+        } else {
+            self.wake(Some(swarm), these.collect());
+        }
     }
 
     /// A wake-up did not complete because a read failed with `e`. It is kept for the

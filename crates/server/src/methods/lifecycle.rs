@@ -1286,6 +1286,7 @@ impl<S: Store> Service<S> {
         let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         let mut unnamed = None;
         let mut lost = None;
+        let mut over = Vec::new();
         for (id, reason) in targets {
             let m = members.latest.get(id).ok_or(KernelError::Internal)?;
             let mut ended = m.clone();
@@ -1416,13 +1417,14 @@ impl<S: Store> Service<S> {
                 )?,
                 reason: Str(*reason),
             });
-            write.availability.extend(self.availability_end(
-                &swarm,
-                id,
-                AvailableCause::Terminated,
-            )?);
             write.lineage.push(ended);
+            over.push(id);
         }
+        (write.availability).extend(self.availability_ends(
+            &swarm,
+            over,
+            AvailableCause::Terminated,
+        )?);
         // Proposals of terminated parents.
         for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state == ProposalState::Pending && set.contains(&proposal.parent) {
@@ -1548,13 +1550,11 @@ impl<S: Store> Service<S> {
         if let Some(members) = &members {
             self.removed_are_known(swarm, members, next)?;
             let removed = members.policy.members().map(|m| &m.id);
-            for id in removed.filter(|id| next.member(id).is_none()) {
-                write.availability.extend(self.availability_end(
-                    swarm,
-                    id,
-                    AvailableCause::Removed,
-                )?);
-            }
+            write.availability.extend(self.availability_ends(
+                swarm,
+                removed.filter(|id| next.member(id).is_none()),
+                AvailableCause::Removed,
+            )?);
             // A lineage member whose ID the new policy adopts stays in the lineage
             // until terminated; it is shadowed by the policy member (§14.3). It ends
             // with that policy member (`end_adopted_generations`).

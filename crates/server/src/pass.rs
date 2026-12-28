@@ -207,6 +207,7 @@ impl<S: Store> Service<S> {
             pass.items = self.list(&mut pass, now);
         }
         let mut done = 0_usize;
+        self.in_pass = true;
         let next = loop {
             if let Some(item) = pass.items.pop_front() {
                 self.work(&mut pass, item, now, &mut events);
@@ -224,6 +225,7 @@ impl<S: Store> Service<S> {
                 break pass.next();
             }
         };
+        self.in_pass = false;
         let stranded = std::mem::take(&mut self.stranded);
         events.extend(self.stranded_events(&stranded));
         self.contain_damage();

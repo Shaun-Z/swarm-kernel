@@ -4,8 +4,11 @@
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use swarm_kernel_server::Event;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::pass::Next;
     use swarm_kernel_store::{SqliteStore, points};
@@ -200,5 +203,144 @@ mod tests {
         // The deadlines of the leases that ended last.
         pass(&mut h);
         assert_eq!(count(&h, &of("uncertain")), all);
+    }
+
+    const WAITING: usize = 900;
+
+    /// The work of `then`, which sets the first `free` members of a Swarm free. `WAITING` messages
+    /// wait for ten others, who have a longer wait. In steps of SQLite, so no clock counts.
+    fn work(free: usize, probes: bool, then: &impl Fn(&mut H)) -> u64 {
+        let wait = |m: usize, ms: u64| {
+            let of = json!({"state": "unavailable", "reason": "overloaded", "since_ms": NOW,
+                "reported_at_ms": NOW, "retry_after_ms": ms, "wait_end_ms": NOW + ms});
+            (format!("{SWARM}/m{m}"), of)
+        };
+        let all: serde_json::Map<_, _> = (0..free)
+            .map(|m| wait(m, MINUTE))
+            .chain((MEMBERS - 10..MEMBERS).map(|m| wait(m, 20 * MINUTE)))
+            .collect();
+        let mut h = world(json!({"availability": all}));
+        for n in 0..WAITING {
+            let (from, to) = (n % 100, MEMBERS - 1 - n / 100);
+            send(&mut h, from, to, n);
+        }
+        if probes {
+            h.clock.advance(MINUTE);
+            while pass(&mut h) != Next::Later {}
+            for m in 0..free {
+                send(&mut h, 100, m, WAITING + m);
+            }
+            while !(call(&mut h, "driver.lease", &json!({"max": 64}))["leases"].as_array())
+                .expect("leases")
+                .is_empty()
+            {}
+            let probes = "availability WHERE probe IS NOT NULL";
+            assert_eq!(count(&h, probes), free);
+        }
+        let waiting = "deliveries WHERE state = 'queued'";
+        assert_eq!(count(&h, waiting), WAITING);
+        let steps = h.service.store_mut().count_steps().expect("steps");
+        let before = steps.load(Ordering::Relaxed);
+        then(&mut h);
+        steps.load(Ordering::Relaxed) - before
+    }
+
+    fn send(h: &mut H, from: usize, to: usize, n: usize) {
+        let p = json!({"swarm_id": SWARM, "to": format!("m{to}"), "thread_id": "t",
+            "from": {"session_id": session(0, from), "epoch": 1}, "summary": "s", "body": "x",
+            "idempotency_key": format!("w{n}")});
+        call(h, "message.send", &p);
+    }
+
+    /// What waits in a Swarm is read once for all members that get free together, and not once
+    /// more for each of them: that alone would be more than `each` steps.
+    fn woken_together(probes: bool, each: u64, then: impl Fn(&mut H)) {
+        let (few, many) = (work(4, probes, &then), work(64, probes, &then));
+        assert!(many - few < 60 * each, "4 members: {few} steps, 64: {many}");
+    }
+
+    /// A driver that cannot report waits any more ends all of its Swarm.
+    #[test]
+    fn members_that_get_free_with_an_attach_are_woken_together() {
+        woken_together(false, 5_000, |h| {
+            let mut caller = h.caller("driver").expect("caller").on(ConnectionId(1));
+            caller.availability = false;
+            let p = json!({"swarm_id": SWARM, "worker_generation": 2, "binding_kinds": ["paseo"],
+                "operation_id": "again"});
+            assert!(h.call(&caller, "driver.attach", &p).ok().is_some());
+            assert_eq!(count(h, "availability"), 0);
+        });
+    }
+
+    #[test]
+    fn members_whose_probe_lapses_are_woken_together() {
+        woken_together(true, 25_000, |h| {
+            let ttl = h.service.config().lease_ttl_ms;
+            h.clock.advance(ttl);
+            while pass(h) != Next::Later {}
+            assert_eq!(count(h, "availability WHERE probe IS NOT NULL"), 0);
+        });
+    }
+
+    /// Only a pass collects them: a request behind one wakes the member at once.
+    #[test]
+    fn a_member_that_a_request_sets_free_is_woken_at_once() {
+        let wait = json!({"state": "unavailable", "reason": "overloaded", "since_ms": NOW,
+            "reported_at_ms": NOW, "retry_after_ms": 20 * MINUTE,
+            "wait_end_ms": NOW + 20 * MINUTE});
+        let mut h = world(json!({"availability": {format!("{SWARM}/m1"): wait}}));
+        send(&mut h, 0, 1, 1);
+        assert_eq!(pass(&mut h), Next::Later);
+        h.clock.advance(MINUTE);
+        let caller = h.caller("driver").expect("caller").on(ConnectionId(1));
+        let p = json!({"swarm_id": SWARM, "report_id": "back", "state": "available",
+            "session": {"session_id": session(0, 1), "epoch": 1}});
+        let r = h.call(&caller, "driver.availability", &p);
+        assert!(r.ok().is_some(), "{r:?}");
+        let hint = |e: &Event| matches!(e, Event::DeliveryAvailable { .. });
+        assert!(r.events.iter().any(hint), "{:?}", r.events);
+    }
+
+    /// Wherever the store begins to fail: a pass that settles none of too many waits is followed
+    /// by a pause, and nothing is lost by it.
+    #[test]
+    fn a_pass_that_can_read_nothing_is_followed_by_a_pause() {
+        let waiting = json!({"state": "unavailable", "reason": "overloaded", "since_ms": NOW,
+            "reported_at_ms": NOW, "retry_after_ms": MINUTE, "wait_end_ms": NOW + MINUTE});
+        let all: serde_json::Map<_, _> = [SWARM, OTHER]
+            .iter()
+            .flat_map(|s| (0..MEMBERS).map(move |m| format!("{s}/m{m}")))
+            .map(|m| (m, waiting.clone()))
+            .collect();
+        let h = world(json!({"availability": all}));
+        h.clock.advance(MINUTE);
+        let ready = h.prepared().expect("prepared");
+        let open = "availability WHERE wait_end IS NOT NULL";
+        // What the next pass is when each step from `at` on fails, if no wait ended.
+        let failing = |at: u64| {
+            let mut h = ready.copy().expect("copy");
+            let mut n = 0_u64;
+            let stop = move || {
+                n += 1;
+                n >= at
+            };
+            h.service.store_mut().at_each_step(stop).expect("steps");
+            let next = pass(&mut h);
+            h.service.store_mut().at_each_step(|| false).expect("steps");
+            (count(&h, open) == 2 * MEMBERS).then_some(next)
+        };
+        let (mut none, mut one) = (1, 1_000_000);
+        while one - none > 1 {
+            let at = u64::midpoint(none, one);
+            if failing(at).is_some() {
+                none = at;
+            } else {
+                one = at;
+            }
+        }
+        // The first wait is read again right before that, behind the list of all.
+        for at in none - 150..=none {
+            assert_eq!(failing(at), Some(Next::Later), "from step {at}");
+        }
     }
 }
