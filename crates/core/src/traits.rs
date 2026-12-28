@@ -1030,6 +1030,31 @@ pub enum Lookups {
 /// Swarms, policies, sessions, scopes and operation records. Every write is one
 /// all-or-nothing transaction that also writes its audit event and its operation
 /// record; a failed write leaves no trace. Reads see only committed writes.
+/// Where commits changed something that can end a member: its Swarm's policy, authority or
+/// lineage, or a principal ([`ControlStore::take_written`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// In these Swarms.
+    Swarms(BTreeSet<SwarmId>),
+    /// It can be any Swarm.
+    Anywhere,
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        Self::Swarms(BTreeSet::new())
+    }
+}
+
+impl Written {
+    pub fn add(&mut self, more: Self) {
+        match (&mut *self, more) {
+            (Self::Swarms(have), Self::Swarms(more)) => have.extend(more),
+            _ => *self = Self::Anywhere,
+        }
+    }
+}
+
 pub trait ControlStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError>;
     /// Whether the start found that stored answers of `who` to `method` were lost. An operation
@@ -1040,6 +1065,14 @@ pub trait ControlStore {
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError>;
     fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError>;
+    /// The Swarms for which a timer pass can have something to do: with a delivery at a driver,
+    /// an intent that is not over, a pending proposal or an admitted member. A row whose state
+    /// cannot be read counts, so that a pass finds it.
+    fn swarms_with_work(&self) -> Result<BTreeSet<SwarmId>, StoreError>;
+    /// What was written since the last call, by this store and by other processes. The first
+    /// call, and one that cannot tell, says [`Written::Anywhere`]. A caller that then reads the
+    /// Swarms misses nothing: a later commit is in the next answer.
+    fn take_written(&mut self) -> Written;
     /// The swarm with natural key (`locator`, `team_id`) on this node. Only its ID, so
     /// that the caller's scope is checked before the rest of the record is read.
     fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError>;

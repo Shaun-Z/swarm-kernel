@@ -47,6 +47,7 @@ use crate::event::{Event, Reply};
 use crate::ext_paseo::{ExtState, ExtStore};
 use crate::members::Members;
 use crate::methods::page::{ENVELOPE, encoded_len};
+use crate::turns::{AT_LEAST, Turns};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
 pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
@@ -234,6 +235,8 @@ pub struct Service<S: Store> {
     last_prune: Option<MonoMs>,
     /// The last lifecycle retention pass (SPEC §14.4).
     pub(crate) last_lifecycle_prune: Option<MonoMs>,
+    /// The place of the timer among the Swarms without work.
+    turns: Turns,
     /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
     pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
@@ -299,6 +302,7 @@ impl<S: Store> Service<S> {
             intent_leases: self.intent_leases.clone(),
             last_prune: self.last_prune,
             last_lifecycle_prune: self.last_lifecycle_prune,
+            turns: self.turns.clone(),
             last_credential_prune: self.last_credential_prune,
             notes: self.notes.clone(),
             ext: self.ext.clone(),
@@ -555,6 +559,7 @@ impl<S: Store> Service<S> {
             last_prune: None,
             last_credential_prune: None,
             last_lifecycle_prune: None,
+            turns: Turns::default(),
             notes: Vec::new(),
             ext: ExtState::default(),
             attachments: Default::default(),
@@ -1737,9 +1742,12 @@ impl<S: Store> Service<S> {
         // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
         self.availability_tick(now);
         self.credential_tick(now, mono);
-        events.extend(self.revoke_tick());
+        let turn = self.in_turn(mono);
+        events.extend(self.revoke_tick(&turn));
         self.intent_lease_tick(now, mono);
-        events.extend(self.lifecycle_tick(now));
+        let mut failed = BTreeSet::new();
+        events.extend(self.lifecycle_tick(&turn, now, &mut failed));
+        self.turns.done(&turn, failed);
         self.retention(now, mono);
         // Full capability.check buckets carry no debt (Lead ruling #1709).
         self.check_budget
@@ -1754,6 +1762,29 @@ impl<S: Store> Service<S> {
         events.extend(self.flush_available());
         self.keep_served(&mut events);
         Ok(events)
+    }
+
+    /// The Swarms that this pass looks at one by one: those with work, those where something was
+    /// written that can have ended a member, and some of the others. When nobody can say which
+    /// have work, all of them.
+    fn in_turn(&mut self, mono: MonoMs) -> BTreeSet<SwarmId> {
+        // First: what somebody commits after it is in the answer to the next pass.
+        let written = self.store.take_written();
+        self.turns.note(written);
+        let Ok(all) = self.store.swarms() else {
+            return BTreeSet::new();
+        };
+        let all: BTreeSet<SwarmId> = all.into_iter().map(|s| s.swarm_id).collect();
+        self.turns.only(&all);
+        let sound: BTreeSet<SwarmId> = (all.into_iter()).filter(|s| !self.is_damaged(s)).collect();
+        // So few have their turn in every pass, with work or without.
+        if sound.len() <= AT_LEAST {
+            return sound;
+        }
+        match self.store.swarms_with_work() {
+            Ok(with_work) => self.turns.take(&sound, &with_work, mono),
+            Err(_) => sound,
+        }
     }
 
     /// A retention pass when a period is configured and the last pass is at least

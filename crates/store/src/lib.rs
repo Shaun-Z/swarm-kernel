@@ -31,6 +31,7 @@ mod schema;
 mod sessions;
 mod start;
 mod used;
+mod written;
 
 use damage::Of;
 use live::{Over, To};
@@ -372,6 +373,7 @@ pub struct SqliteStore {
     faults: Arc<dyn FaultInjector>,
     path: PathBuf,
     reads: one_commit::Reads,
+    written: written::Notes,
     /// Lifecycle rows (lineage, proposals, intents) returned by reads since open,
     /// so tests can show that reads stay bounded (P3-10b3).
     rows_counter: std::sync::atomic::AtomicU64,
@@ -702,6 +704,7 @@ impl SqliteStore {
             lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
+            written: written::Notes::default(),
             outdated: logged::Outdated::default(),
             #[cfg(feature = "test-fixtures")]
             seeded: BTreeSet::new(),
@@ -998,6 +1001,9 @@ impl SqliteStore {
         self.check_integrity_point()?;
         let mut fenced = false;
         let out = self.write_unrecorded(point, commit, &mut fenced, f);
+        if out.is_ok() {
+            self.note_written(written::by(point, &of));
+        }
         // The caller itself, not what it writes.
         let of = if fenced {
             of
@@ -2175,6 +2181,29 @@ impl ControlStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             self.readable("swarm", rows, usize::MAX)
         })
+    }
+
+    fn swarms_with_work(&self) -> Result<BTreeSet<SwarmId>, StoreError> {
+        let mut found = BTreeSet::new();
+        for (kind, sql) in open::with_work() {
+            self.read(Of::All(kind), |c| {
+                let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+                let rows = stmt
+                    .query_map([], |r| Ok(r.get::<_, String>(0).ok()))
+                    .map_err(|e| sql_err(&e))?;
+                for row in rows {
+                    // A row that names no Swarm is found by the start.
+                    let swarm = row.map_err(|e| sql_err(&e))?;
+                    found.extend(swarm.and_then(|s| s.parse::<SwarmId>().ok()));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(found)
+    }
+
+    fn take_written(&mut self) -> swarm_kernel_core::traits::Written {
+        self.written_since()
     }
 
     fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {
@@ -3672,6 +3701,8 @@ impl SqliteStore {
             reads,
             // It counts since the store was opened, and a copy is opened anew.
             rows_counter: _,
+            // The copy says that anything can have been written.
+            written: _,
             held,
             fence,
             actor,
@@ -3788,6 +3819,16 @@ impl SqliteStore {
         };
         (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))?;
         Ok(count)
+    }
+
+    /// Runs `sql` on the own connection, past [`Self::write`]: a change that nothing announces, as
+    /// damage of the file.
+    pub fn change_silently(&mut self, sql: &str) -> Result<usize, StoreError> {
+        let checks = |on: u8| format!("PRAGMA ignore_check_constraints = {on}");
+        (self.conn.execute_batch(&checks(1))).map_err(|e| sql_err(&e))?;
+        let rows = self.conn.execute(sql, []).map_err(|e| sql_err(&e));
+        (self.conn.execute_batch(&checks(0))).map_err(|e| sql_err(&e))?;
+        rows
     }
 
     /// Calls `handler` before each step of the virtual machine of SQLite. `true` stops the

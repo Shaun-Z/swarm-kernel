@@ -2441,27 +2441,31 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ tick
 
-    /// Lifecycle timers of every `kernel` Swarm (SPEC §14.4, §14.7): admission
+    /// Lifecycle timers of the `kernel` Swarms of this pass (SPEC §14.4, §14.7): admission
     /// deadlines (`never_bound`), proposal and intent expiry, and the bounded
-    /// lifecycle retention pass. Everything is re-derived from the store, so a
-    /// failed write is retried on the next tick, including after a restart.
-    pub(crate) fn lifecycle_tick(&mut self, now: WallMs) -> Vec<Event> {
+    /// lifecycle retention pass. Everything is re-derived from the store. A Swarm where
+    /// it did not succeed goes into `failed` and is in the next pass again.
+    pub(crate) fn lifecycle_tick(
+        &mut self,
+        swarms: &BTreeSet<SwarmId>,
+        now: WallMs,
+        failed: &mut BTreeSet<SwarmId>,
+    ) -> Vec<Event> {
         let mut events = Vec::new();
-        let Ok(swarms) = self.store.swarms() else {
-            return events;
-        };
         for s in swarms {
-            if self.is_damaged(&s.swarm_id) {
+            if self.is_damaged(s) {
                 continue;
             }
-            let kernel = self
-                .store
-                .authority(&s.swarm_id)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.is_kernel());
-            if kernel && let Ok(more) = self.expire_lifecycle(&s.swarm_id, now) {
-                events.extend(more);
+            let done = match self.store.authority(s) {
+                Ok(Some(r)) if r.is_kernel() => self.expire_lifecycle(s, now),
+                Ok(_) => Ok(Vec::new()),
+                Err(e) => Err(e.into()),
+            };
+            match done {
+                Ok(more) => events.extend(more),
+                Err(_) => {
+                    failed.insert(*s);
+                }
             }
             self.contain_damage();
         }

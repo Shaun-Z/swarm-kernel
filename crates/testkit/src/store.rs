@@ -51,7 +51,7 @@ use swarm_kernel_core::traits::{
     ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, Revocation,
     SessionKey, SessionRecord, StoreError, StoredMessage, StoredPrincipal, StoredPrincipals,
-    SwarmRecord, TransitionWrite, WallMs,
+    SwarmRecord, TransitionWrite, WallMs, Written,
 };
 
 mod shadow;
@@ -1623,6 +1623,15 @@ impl ControlStore for MemoryStore {
 
     fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError> {
         Ok(self.read()?.swarms.values().cloned().collect())
+    }
+
+    /// It does not know which: every pass looks at every Swarm.
+    fn swarms_with_work(&self) -> Result<BTreeSet<SwarmId>, StoreError> {
+        Ok(self.read()?.swarms.keys().copied().collect())
+    }
+
+    fn take_written(&mut self) -> Written {
+        Written::Anywhere
     }
 
     fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {

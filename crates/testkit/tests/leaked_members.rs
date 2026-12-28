@@ -14,7 +14,8 @@ mod tests {
     };
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{
-        DamageStore as _, NoFaults, PrincipalRef, PrincipalStore as _, StoreError, WallMs,
+        AuthorityStore as _, ControlStore as _, DamageStore as _, NoFaults, PrincipalRef,
+        PrincipalStore as _, StoreError, WallMs,
     };
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
@@ -837,6 +838,48 @@ mod tests {
             }
             w = w.restarted();
             assert!(w.acts("bob")[1]);
+        }
+    }
+
+    /// The rotation runs beside a kernel with many Swarms, in which nothing is under way, or on
+    /// its own connection. The next pass of the kernel ends those below, also when it is not the turn of their Swarm.
+    #[test]
+    fn a_rotation_beside_the_kernel_reaches_below_in_the_next_pass() {
+        for (counts, beside) in [(true, true), (false, true), (true, false)] {
+            let mut w = World::<SqliteStore>::imported(counts);
+            for i in 0..12 {
+                let id: SwarmId = format!("swarm_00{i:024}").parse().expect("id");
+                let store = w.h.service.store_mut();
+                let mut s = store.swarm(&swarm()).expect("read").expect("row");
+                let mut r = store.authority(&swarm()).expect("read").expect("row");
+                (s.swarm_id, r.swarm) = (id, id);
+                s.locator = format!("other-{i}");
+                FixtureStore::seed_swarm(store, s).expect("swarm");
+                FixtureStore::seed_authority(store, r).expect("authority");
+            }
+            let dir = w.h.service.store().dir().expect("dir").to_owned();
+            let who = w.h.principal_ref("a").expect("principal");
+            let mut other = SqliteStore::open(&dir, std::sync::Arc::new(NoFaults)).expect("open");
+            for _ in 0..3 {
+                w.h.tick().expect("tick");
+            }
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = match beside {
+                true => &mut other,
+                false => w.h.service.store_mut(),
+            };
+            let done = store.rotate_leaked(&who, [9; 32], WallMs(NOW + 1), &forms);
+            let done = done.expect("rotate").expect("stored");
+            assert_eq!(done.ends_with_parent, BELOW.map(|m| (swarm(), name(m))));
+            let left = w.h.service.store().swarms_with_work().expect("read");
+            assert!(left.is_empty(), "nothing is under way: {left:?}");
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Active, "{m}");
+            }
+            w.h.tick().expect("tick");
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Terminated, "{m}");
+            }
         }
     }
 

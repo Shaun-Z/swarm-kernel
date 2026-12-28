@@ -30,6 +30,36 @@ pub(crate) fn due() -> String {
     )
 }
 
+/// The Swarms with something that a timer pass can have to end, one question for each table and
+/// none for each Swarm. What is left out is named, so a state that nobody can read is found.
+/// Proposals are read by their state alone, here as everywhere.
+pub(crate) fn with_work() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            "delivery",
+            concat!(
+                "SELECT DISTINCT swarm FROM deliveries WHERE ",
+                not_settled!(),
+                " AND (state IN ('queued', 'uncertain')) IS NOT 1"
+            ),
+        ),
+        (
+            "intent",
+            // Without the name SQLite takes `intents_by_state`, with every intent that is over.
+            "SELECT DISTINCT swarm_id FROM intents INDEXED BY intents_open
+             WHERE state NOT IN ('done', 'failed', 'cancelled')",
+        ),
+        (
+            "proposal",
+            "SELECT DISTINCT swarm_id FROM proposals WHERE state = 'pending'",
+        ),
+        (
+            "lineage",
+            "SELECT DISTINCT swarm_id FROM lineage WHERE state != 'terminated' AND state != 'active'",
+        ),
+    ]
+}
+
 macro_rules! count {
     ($($of:tt)+) => {
         concat!(
@@ -91,6 +121,17 @@ mod tests {
         for (sql, by) in all {
             let plan = plan(&db, &sql);
             assert!(plan.contains(by), "{sql}: {plan}");
+        }
+        let indexes = [
+            "deliveries_open",
+            "intents_open",
+            "proposals_pending",
+            "lineage_live",
+        ];
+        for ((_, sql), by) in with_work().into_iter().zip(indexes) {
+            let plan = plan(&db, sql);
+            assert!(plan.contains(&format!("INDEX {by}")), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
         // In the order of the index, without a sort.
         for sql in [of_swarm(""), page] {

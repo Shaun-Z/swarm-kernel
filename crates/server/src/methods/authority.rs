@@ -621,20 +621,18 @@ impl<S: Store> Service<S> {
         events
     }
 
-    /// The timer's revocation pass, over every served Swarm.
-    pub(crate) fn revoke_tick(&mut self) -> Vec<Event> {
-        let Ok(swarms) = self.store.swarms() else {
-            return Vec::new();
-        };
+    /// The timer's revocation pass, over the served Swarms of this pass. It ends only leases, and
+    /// a Swarm with one is in every pass, so one where this failed is in the next too.
+    pub(crate) fn revoke_tick(&mut self, swarms: &BTreeSet<SwarmId>) -> Vec<Event> {
         self.drop_revoked_attachments();
         let mut events = Vec::new();
         self.contain_damage();
         for s in swarms {
-            if self.is_damaged(&s.swarm_id) {
+            if self.is_damaged(s) {
                 continue;
             }
             // No note: a failure repeats with every pass until it is over.
-            events.extend(self.lapse_revoked(&s.swarm_id, &[]).0);
+            events.extend(self.lapse_revoked(s, &[]).0);
             self.contain_damage();
         }
         events
