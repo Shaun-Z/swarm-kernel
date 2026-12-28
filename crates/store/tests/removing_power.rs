@@ -15,7 +15,7 @@ mod tests {
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::session_rows::{
@@ -483,6 +483,46 @@ mod tests {
                 // The same answer again.
                 let again = ok(&call(&mut h, "operator", "member.terminate", &p));
                 assert_eq!(again, r, "{case}");
+            }
+        }
+    }
+
+    /// The log says what happened to a member after it happened: once when the request had to be
+    /// run again, and not at all when nothing was stored.
+    #[test]
+    fn a_note_about_an_end_waits_for_the_commit() {
+        let next = "UPDATE swarm_authority SET lineage_revision = lineage_revision + 1";
+        for (sql, says) in [
+            (
+                "DELETE FROM sessions WHERE member = 'kid'",
+                "kid terminated with a damaged or missing session row",
+            ),
+            (
+                "UPDATE policies SET policy_digest = 'x'",
+                "every generated member ended, but the policy does not match its digest",
+            ),
+        ] {
+            for (races, answer, times) in [(0, None, 1), (1, None, 1), (2, Some("busy"), 0)] {
+                let mut h = harness();
+                let db = raw(&h);
+                assert_eq!(db.execute(sql, []).unwrap(), 1);
+                let faults = h.faults.clone();
+                if races > 0 {
+                    h.faults.hook(points::LIFECYCLE, move || {
+                        assert_eq!(db.execute(next, []).unwrap(), 1);
+                        if races > 1 {
+                            faults.hook(points::LIFECYCLE, move || {
+                                assert_eq!(db.execute(next, []).unwrap(), 1);
+                            });
+                        }
+                    });
+                }
+                h.take_notes();
+                let r = call(&mut h, "operator", "member.terminate", &stop_all());
+                assert_eq!(r.code(), answer, "{sql} {races}: {r:?}");
+                let notes = h.take_notes();
+                let said = notes.iter().filter(|n| n.contains(says)).count();
+                assert_eq!(said, times, "{sql} {races}: {notes:?}");
             }
         }
     }

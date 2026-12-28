@@ -1042,6 +1042,8 @@ impl<S: Store> Service<S> {
         let by = Self::who(caller);
         let settled =
             self.settle_terminations(&mut write, &members, &targets, scope.origin(), &by, now)?;
+        // They say what happened, so they wait for the commit.
+        let mut notes: Vec<String> = Vec::new();
         let mut policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if scope == TerminateScope::StopAll {
             match self.stop_all_policy(&swarm, now)? {
@@ -1056,7 +1058,7 @@ impl<S: Store> Service<S> {
                         "policy.kept",
                         format!("revision {policy_revision}, it does not match its digest"),
                     ));
-                    self.notes.push(format!(
+                    notes.push(format!(
                         "swarm {swarm}: every generated member ended, but the policy does not \
                          match its digest and was left as it is; repeat the call with a new \
                          operation_id after the repair, which turns auto_approve off"
@@ -1076,7 +1078,7 @@ impl<S: Store> Service<S> {
                 "member.unarchived",
                 format!("members {}", names(&settled.unarchived)),
             ));
-            self.notes.push(format!(
+            notes.push(format!(
                 "swarm {swarm}: {} terminated with a damaged or missing session row; no archive intent \
                  could be issued, so a native session may still run",
                 names(&settled.unarchived)
@@ -1098,6 +1100,7 @@ impl<S: Store> Service<S> {
         let result = self.store_result(caller, key, digest, &mut write, result)?;
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
+        self.notes.append(&mut notes);
         let events = self.committed_events(&deliveries);
         Ok((result, events))
     }
