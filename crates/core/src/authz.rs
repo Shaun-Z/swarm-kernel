@@ -363,16 +363,9 @@ fn actor_chain<'p>(
 fn holds(grants: Option<&[Grant]>, kind: &str, scope: Option<&str>) -> bool {
     match grants {
         None => crate::policy::IMPLIED_BY_OMITTED.contains(&kind),
-        Some(grants) => grants.iter().any(|grant| {
-            grant.kind() == kind
-                && match scope {
-                    None => true,
-                    Some(wanted) => match grant.scope_values() {
-                        None => true,
-                        Some(values) => values.iter().any(|v| v == wanted),
-                    },
-                }
-        }),
+        Some(grants) => grants
+            .iter()
+            .any(|grant| grant.kind() == kind && scope.is_none_or(|wanted| grant.covers(wanted))),
     }
 }
 

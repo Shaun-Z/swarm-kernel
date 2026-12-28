@@ -142,6 +142,33 @@ impl Grant {
         }
     }
 
+    /// Whether the grant holds its capability for `wanted`: it is unscoped, or its scope has
+    /// exactly this value. The same answer as [`Self::scope_values`] gives, without a copy of
+    /// the scope: a list of members asks this for each of them.
+    pub fn covers(&self, wanted: &str) -> bool {
+        match self {
+            Grant::TeamMessage {
+                scope: MessageScope::Members(m),
+            } => MemberId::parse(wanted).is_ok_and(|id| m.contains(&id)),
+            Grant::FilesRead { scope: Some(s) }
+            | Grant::FilesWrite { scope: Some(s) }
+            | Grant::WebFetch { scope: Some(s) }
+            | Grant::Extension { scope: Some(s), .. } => s.iter().any(|v| v == wanted),
+            // Named one by one: a new kind of grant says here what its scope means.
+            Grant::TeamMessage {
+                scope: MessageScope::Any,
+            }
+            | Grant::FilesRead { scope: None }
+            | Grant::FilesWrite { scope: None }
+            | Grant::WebFetch { scope: None }
+            | Grant::Extension { scope: None, .. }
+            | Grant::SwarmSpawn
+            | Grant::SwarmTerminate
+            | Grant::Shell
+            | Grant::WebSearch => true,
+        }
+    }
+
     /// The same capability with `scope` (`None` = unscoped). A capability without
     /// scopes ignores it, and a value that is no member ID is left out of
     /// `team.message`.
@@ -507,5 +534,59 @@ mod tests {
         }
         assert!(Grant::unscoped_core("acme:read").is_none());
         assert_eq!(Grant::implied_by_omitted().len(), IMPLIED_BY_OMITTED.len());
+    }
+    /// The question about one value and the list of the values say the same of every grant.
+    #[test]
+    fn a_grant_covers_exactly_the_values_of_its_scope() {
+        let id = |s: &str| MemberId::parse(s).unwrap();
+        let some = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let read = ExtensionCapability::parse("acme:read").unwrap();
+        let of = |scope: Option<Vec<String>>| {
+            [
+                Grant::FilesRead {
+                    scope: scope.clone(),
+                },
+                Grant::FilesWrite {
+                    scope: scope.clone(),
+                },
+                Grant::WebFetch {
+                    scope: scope.clone(),
+                },
+                Grant::Extension {
+                    capability: read.clone(),
+                    scope,
+                },
+            ]
+        };
+        let to = |m: &[&str]| Grant::TeamMessage {
+            scope: MessageScope::Members(m.iter().copied().map(id).collect()),
+        };
+        let mut grants = vec![
+            Grant::TeamMessage {
+                scope: MessageScope::Any,
+            },
+            to(&[]),
+            to(&["bob", "carol"]),
+            Grant::SwarmSpawn,
+            Grant::SwarmTerminate,
+            Grant::Shell,
+            Grant::WebSearch,
+        ];
+        for scope in [None, some(&[]), some(&["bob", "*", "/a b", ""])] {
+            grants.extend(of(scope));
+        }
+        let mut held = 0;
+        for g in &grants {
+            for wanted in [
+                "bob", "bo", "bobb", "BOB", "carol", "*", "/a b", "/a", "", " bob",
+            ] {
+                let listed = g
+                    .scope_values()
+                    .is_none_or(|v| v.iter().any(|v| v == wanted));
+                assert_eq!(g.covers(wanted), listed, "{g:?} {wanted:?}");
+                held += usize::from(g.scope_values().is_some() && listed);
+            }
+        }
+        assert_eq!(held, 2 + 4 * 4);
     }
 }

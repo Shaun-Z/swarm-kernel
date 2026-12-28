@@ -26,6 +26,7 @@ use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 use super::Outcome;
 use super::authority::Attachment;
 use super::intents::session_kind;
+use super::sending::Sending;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::members::Members;
@@ -215,9 +216,7 @@ impl<S: Store> Service<S> {
         let decision = match (q.capability, q.scope) {
             (CheckedCapability::TeamMessage, Some(scope)) => {
                 match MemberId::parse(scope.as_str()) {
-                    Ok(to) => {
-                        super::messages::send_decision(members, &live, q.member, &to, q.ceiling)
-                    }
+                    Ok(to) => Sending::new(members, &live, q.member, q.ceiling).decide(&to),
                     Err(_) => Decision::Deny(DenyReason::UnknownTarget),
                 }
             }

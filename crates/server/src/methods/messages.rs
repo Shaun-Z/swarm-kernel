@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
+use swarm_kernel_core::authz::{Decision, DenyReason};
 use swarm_kernel_core::availability::Deadline;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
@@ -26,6 +26,7 @@ use super::authority::SESSION_VIEWER;
 use super::availability::recipient_availability;
 use super::credential::OwnCredential;
 use super::inbox::again;
+use super::sending::Sending;
 
 /// The longest text around the message record of the only lease, and of the only item of
 /// an inbox (its fields beside the record, the sender's credential and `as_of`).
@@ -40,8 +41,7 @@ const READ_AT_ONCE: usize = 256;
 use crate::caller::Caller;
 use crate::content::{SenderAuth, StoredContent, record};
 use crate::cursor;
-use crate::members::Members;
-use crate::service::{Live, Service, Store, invalid, not_found, to_object};
+use crate::service::{Service, Store, invalid, not_found, to_object};
 
 /// Whether an unsettled message says what its fingerprint was made of.
 fn as_admitted(a: &AdmittedOnce) -> bool {
@@ -104,34 +104,6 @@ fn viewer_shape(caller: &Caller, viewer: Option<&SessionRef>) -> Result<(), Kern
 }
 
 const MS_PER_MINUTE: u64 = 60_000;
-
-/// Whether `sender` may message `to` (SPEC §7.1 `message.send` steps 2–3): `to`
-/// is a policy member or an `active` lineage member (§14.3), not the sender, and
-/// the policy allows the pair, including the rule-4 topology exception. The one
-/// code path for `message.send` and `capability.check` `team.message` with a
-/// recipient scope (Lead ruling #1720), so a check never disagrees with the send.
-/// `ceiling` is a session credential's (SPEC §15.7); a driver's call has none.
-pub(crate) fn send_decision(
-    members: &Members,
-    live: &Live,
-    sender: &MemberId,
-    to: &MemberId,
-    ceiling: Option<&[Grant]>,
-) -> Decision {
-    if !members.reachable(to) {
-        return Decision::Deny(DenyReason::UnknownTarget);
-    }
-    if to == sender {
-        return Decision::Deny(DenyReason::SelfTarget);
-    }
-    authorize_with_ceiling(
-        &members.effective(),
-        live,
-        sender,
-        Action::MessageSend { to },
-        ceiling,
-    )
-}
 
 impl<S: Store> Service<S> {
     /// Marks the Swarms with an unsettled message that is not the one its sender
@@ -228,7 +200,7 @@ impl<S: Store> Service<S> {
         // unreachable recipient is `not_found`, the sender itself
         // `invalid_params`, any other denial `forbidden`.
         let live = self.live(&swarm)?;
-        match send_decision(&members, &live, &sender, &to, ceiling) {
+        match Sending::new(&members, &live, &sender, ceiling).decide(&to) {
             Decision::Allow => {}
             Decision::Deny(DenyReason::UnknownTarget) => return Err(not_found()),
             Decision::Deny(DenyReason::SelfTarget) => {
