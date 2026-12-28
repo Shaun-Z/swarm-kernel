@@ -52,7 +52,7 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 
 - Development runs on one shared x86_64 Linux machine (Ubuntu 22.04, glibc 2.35, 64 CPUs) that other people also use. `.cargo/config.toml` caps builds at 16 parallel jobs; leave the rest of the machine to its other users and do not raise the cap with `-j` or `CARGO_BUILD_JOBS`. CI may set its own value.
 - `target/` of this checkout is shared, and Cargo serializes concurrent builds on its lock. Members who work in their own worktree or export set `CARGO_TARGET_DIR` and keep one full target directory each. Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`); announce release builds to the other members first.
-- The disk is nearly full and shared too. For builds outside this checkout set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`. Start no full gate with less than 30 GB free on `/`, and delete exports and build output you no longer need.
+- The disk is nearly full and shared too. For builds outside this checkout set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`. Start no full gate with less than 30 GB free on `/`; several builds at once count together. A whole test build may go to `/dev/shm` instead, one per member at a time, with at least 60 GB free there and 60 GB of available memory. Delete exports and build output right after the run, wherever they are. A failure while the disk was full proves nothing: run it again.
 - A full gate may run test binaries side by side, with at most 32 test threads in total (processes times `RUST_TEST_THREADS`). Run every test of `crates/store/tests/damaged_swarm.rs` in a process of its own: in one process its threads block each other for more than 20 minutes. Count the runs that ended against the runs that were started, so that a test that never ran is noticed.
 - For the whole suite set `CARGO_PROFILE_TEST_OPT_LEVEL=1`. The run then needs about 40% less CPU time, which is more than the longer build costs. Overflow checks and debug assertions stay on. Set it always or never in one target directory, because every change builds everything again. CI does not set it: there each job builds for itself, and the build would cost what the run saves.
 - Every gate (format, lint, tests, cross checks, the release binary that the plugin pins, and the plugin's tests against it) runs on this host. Report host, target, toolchain version and the Git tree hash with each result.
@@ -94,7 +94,7 @@ CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs
 - A passing `cross-check` job is Checked for its `--target`.
 - A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
 
-Newest run with every job passed: CI run 52211828828 on the published commit `03b83635` (2026-12-28).
+Newest run with every job passed: CI run 52264157666 on the published commit `3283df7d` (2026-12-28).
 
 | Target | Level or report |
 |--------|-----------------|
