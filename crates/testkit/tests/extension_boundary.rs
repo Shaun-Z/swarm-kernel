@@ -170,7 +170,7 @@ mod tests {
         member.terminate lineage.get member.proposals driver.intents \
         driver.intent_report intent.resolve intent.list member.reset member.release \
         driver.detach session.end session.open session.credential.issue \
-        session.credential.revoke session.info message.ack message.inbox \
+        session.credential.revoke session.info session.members message.ack message.inbox \
         capability.check swarm.status";
 
     /// Modules of the extension that are also reached by a path without its name.

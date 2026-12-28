@@ -254,6 +254,8 @@ pub struct Service<S: Store> {
     pub(crate) approved: Option<crate::methods::operator::ApprovedFacts>,
     /// `capability.check` budgets (SPEC §14.11, §15.3).
     pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
+    /// The budget of `session.members`, for each member.
+    pub(crate) list_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The stored waits were checked against the clock since the start (SPEC §14.15).
@@ -308,6 +310,7 @@ impl<S: Store> Service<S> {
             auth: self.auth,
             approved: self.approved.clone(),
             check_budget: self.check_budget.clone(),
+            list_budget: self.list_budget.clone(),
             report_budget: self.report_budget.clone(),
             waits_checked: self.waits_checked,
             started: self.started,
@@ -563,6 +566,7 @@ impl<S: Store> Service<S> {
             auth: None,
             approved: None,
             check_budget: Default::default(),
+            list_budget: Default::default(),
             report_budget: Default::default(),
             waits_checked: false,
             started: false,
@@ -797,6 +801,7 @@ impl<S: Store> Service<S> {
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
             Params::SessionCapabilityCheck(p) => self.session_capability_check(caller, p),
             Params::SessionInfo(_) => self.session_info(caller),
+            Params::SessionMembers(p) => self.session_members(caller, &p),
             Params::MessageAck(p) => self.message_ack(caller, &p),
             Params::MessageInbox(p) => self.message_inbox(caller, &p),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),
@@ -1743,6 +1748,8 @@ impl<S: Store> Service<S> {
         self.retention(now, mono);
         // Full capability.check buckets carry no debt (Lead ruling #1709).
         self.check_budget
+            .evict_full(self.config.capability_check, mono);
+        self.list_budget
             .evict_full(self.config.capability_check, mono);
         self.report_budget
             .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);

@@ -1,10 +1,13 @@
 //! Who may message whom: the one decision of `message.send` and of everything that says what it
 //! would do.
 
+use std::collections::BTreeSet;
+
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, Liveness, authorize_with_ceiling};
 use swarm_kernel_core::ids::MemberId;
 use swarm_kernel_core::lineage::Effective;
 use swarm_kernel_core::policy::Grant;
+use swarm_kernel_proto::credential::NoneBecause;
 
 use crate::members::Members;
 
@@ -53,11 +56,33 @@ impl<'a> Sending<'a> {
             self.ceiling,
         )
     }
+
+    /// Every name that [`Self::decide`] can allow, in their order, and some that it does not.
+    pub(crate) fn names(&self) -> BTreeSet<&MemberId> {
+        let configured = self.effective.policy().members().map(|m| &m.id);
+        let generated = self.effective.lineage_members().map(|(id, _)| id);
+        configured.chain(generated).collect()
+    }
+
+    /// Why [`Self::decide`] allows nobody, when it does: what the sender lacks for any
+    /// recipient, or nothing.
+    pub(crate) fn none_because(&self) -> NoneBecause {
+        let any = Action::Capability {
+            kind: "team.message",
+            scope: None,
+        };
+        match authorize_with_ceiling(&self.effective, self.live, self.sender, any, self.ceiling) {
+            Decision::Allow => NoneBecause::NoRecipient,
+            Decision::Deny(DenyReason::NotGranted) => NoneBecause::NotGranted,
+            // The chain itself: a session above is missing, or the chain is broken.
+            Decision::Deny(_) => NoneBecause::AboveNotLive,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use swarm_kernel_core::ids::RoleId;

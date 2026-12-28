@@ -287,6 +287,68 @@ impl Limits for SessionCapabilityCheckParams {
     }
 }
 
+/// `session.members.params`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMembersParams {
+    /// The page begins after this name. It need not be one of a member.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u16>,
+}
+
+impl SessionMembersParams {
+    pub const DEFAULT_LIMIT: u16 = 512;
+    pub const MAX_LIMIT: u16 = 512;
+}
+
+impl Limits for SessionMembersParams {
+    fn within_limits(&self) -> bool {
+        self.limit
+            .is_none_or(|l| (1..=Self::MAX_LIMIT).contains(&l))
+    }
+}
+
+/// Why a session can write to nobody now (SPEC §15.3 `session.members`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoneBecause {
+    /// A member above this one has no live session.
+    AboveNotLive,
+    /// The member, one above it or the ceiling holds no `team.message`.
+    NotGranted,
+    /// `team.message` is held, and reaches no member of now.
+    NoRecipient,
+}
+
+/// `session.members.result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMembersResult {
+    pub members: Vec<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub none_because: Option<NoneBecause>,
+}
+
 /// `session.info.result`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

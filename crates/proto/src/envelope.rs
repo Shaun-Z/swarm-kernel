@@ -69,12 +69,13 @@ pub enum Method {
     SessionCredentialIssue,
     SessionCredentialRevoke,
     SessionInfo,
+    SessionMembers,
     MessageAck,
     MessageInbox,
 }
 
 impl Method {
-    const CORE: [Method; 40] = [
+    const CORE: [Method; 41] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -113,13 +114,14 @@ impl Method {
         Method::SessionCredentialIssue,
         Method::SessionCredentialRevoke,
         Method::SessionInfo,
+        Method::SessionMembers,
         Method::MessageAck,
         Method::MessageInbox,
     ];
 
     /// Every method, those of the extension last.
-    pub const ALL: [Method; 58] = {
-        let mut all = [Method::Hello; 58];
+    pub const ALL: [Method; 59] = {
+        let mut all = [Method::Hello; 59];
         let (core, mut slots) = all.split_at_mut(Self::CORE.len());
         core.copy_from_slice(&Self::CORE);
         let mut left: &[ExtMethod] = &ExtMethod::ALL;
@@ -169,6 +171,7 @@ impl Method {
             Method::SessionCredentialIssue => "session.credential.issue",
             Method::SessionCredentialRevoke => "session.credential.revoke",
             Method::SessionInfo => "session.info",
+            Method::SessionMembers => "session.members",
             Method::MessageAck => "message.ack",
             Method::MessageInbox => "message.inbox",
             Method::CapabilityCheck => "capability.check",
@@ -207,9 +210,10 @@ impl Method {
             Method::MessageSend | Method::CapabilityCheck => {
                 matches!(role, ClientRole::Driver | ClientRole::Session)
             }
-            Method::SessionInfo | Method::MessageAck | Method::MessageInbox => {
-                role == ClientRole::Session
-            }
+            Method::SessionInfo
+            | Method::SessionMembers
+            | Method::MessageAck
+            | Method::MessageInbox => role == ClientRole::Session,
             Method::SessionBind
             | Method::DriverLease
             | Method::DriverReport
@@ -721,6 +725,7 @@ pub enum Params {
     SessionCredentialIssue(Box<credential::SessionCredentialIssueParams>),
     SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
     SessionInfo(wire::Empty),
+    SessionMembers(credential::SessionMembersParams),
     MessageAck(inbox::MessageAckParams),
     MessageInbox(inbox::MessageInboxParams),
     /// `message.send` from a session principal (SPEC §15.3).
@@ -784,6 +789,7 @@ impl Params {
             | Params::IntentResolve(_)
             // Name no Swarm: it is the credential's (SPEC §15.3).
             | Params::SessionInfo(_)
+            | Params::SessionMembers(_)
             | Params::MessageAck(_)
             | Params::MessageInbox(_)
             | Params::SessionMessageSend(_)
@@ -869,6 +875,7 @@ pub fn parse_params_or(
             Params::SessionCredentialRevoke(checked_or(params, unknown)?)
         }
         Method::SessionInfo => Params::SessionInfo(typed_or(params, unknown)?),
+        Method::SessionMembers => Params::SessionMembers(checked_or(params, unknown)?),
         Method::MessageAck => Params::MessageAck(checked_or(params, unknown)?),
         Method::MessageInbox => Params::MessageInbox(checked_or(params, unknown)?),
         Method::CapabilityCheck => Params::CapabilityCheck(typed_or(params, unknown)?),
@@ -1160,6 +1167,7 @@ mod tests {
                         | Method::MessageList
                         | Method::CapabilityCheck
                         | Method::SessionInfo
+                        | Method::SessionMembers
                         | Method::MessageAck
                         | Method::MessageInbox
                 ),

@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn the_conditions_are_the_ones_with_a_call() {
-        let rows = table("| Method | Caller | Purpose | Schema family | Rules |", 31);
+        let rows = table("| Method | Caller | Purpose | Schema family | Rules |", 32);
         let found: BTreeSet<(String, &str)> = (rows.iter())
             .filter(|r| r[1].contains('(') || r[1].contains(" for "))
             .map(|r| (codes(r[0]).join(", "), r[1]))

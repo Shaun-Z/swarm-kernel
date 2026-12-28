@@ -21,14 +21,16 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::credential::{
     SessionCredentialIssueParams, SessionCredentialIssueResult, SessionCredentialRevokeParams,
-    SessionCredentialRevokeResult, SessionInfoResult, Withheld,
+    SessionCredentialRevokeResult, SessionInfoResult, SessionMembersParams, SessionMembersResult,
+    Withheld,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{GrantWire, SessionRef, grant_from_core, grant_to_core};
 
 use super::Outcome;
-use super::page::{ENVELOPE, encoded_len};
+use super::page::{ENVELOPE, PageBudget, encoded_len};
+use super::sending::Sending;
 use crate::auth::token_hash;
 use crate::caller::Caller;
 use crate::members::{Members, lineage_grants};
@@ -580,6 +582,59 @@ impl<S: Store> Service<S> {
         })?;
         Ok((result, Vec::new()))
     }
+
+    /// `session.members` (SPEC §15.3): the members that this session may message now, decided
+    /// one by one as `message.send` does. It names no other member and stores nothing.
+    pub(crate) fn session_members(&mut self, caller: &Caller, p: &SessionMembersParams) -> Outcome {
+        let own = self.own_credential(caller)?;
+        self.kernel_record(&own.swarm)?;
+        let mono = self.mono();
+        self.list_budget
+            .take(
+                self.config.capability_check,
+                (own.swarm, own.member.clone()),
+                mono,
+            )
+            .map_err(|wait| KernelError::Busy {
+                retry_after_ms: wait.max(1),
+            })?;
+        let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
+        let live = self.live_among(&own.swarm, &members)?;
+        let sending = Sending::new(&members, &live, &own.member, own.ceiling.as_deref());
+        let allowed = |to: &&&MemberId| sending.decide(to).is_allowed();
+        let names = sending.names();
+        let after = p.cursor.as_ref().map(|c| &c.0);
+        let limit = usize::from(p.limit.unwrap_or(SessionMembersParams::DEFAULT_LIMIT));
+        let mut result = SessionMembersResult {
+            members: Vec::new(),
+            // As long as a cursor can be.
+            next_cursor: names.iter().max_by_key(|n| n.as_str().len()).map(wire_name),
+            none_because: None,
+        };
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        result.next_cursor = None;
+        for name in names
+            .iter()
+            .filter(|n| after.is_none_or(|a| **n > a))
+            .filter(allowed)
+        {
+            let name = wire_name(name);
+            if result.members.len() >= limit || !budget.take(encoded_len(&name)?) {
+                result.next_cursor = result.members.last().cloned();
+                break;
+            }
+            result.members.push(name);
+        }
+        // Said on whichever page, and only when no name before the cursor is allowed either.
+        if result.members.is_empty() && !names.iter().any(|n| allowed(&n)) {
+            result.none_because = Some(sending.none_because());
+        }
+        Ok((to_object(&result)?, Vec::new()))
+    }
+}
+
+fn wire_name(name: &&MemberId) -> Str<MemberId> {
+    Str(MemberId::clone(name))
 }
 
 /// Credentials whose expiry one tick records at most (the rest wait for the next).

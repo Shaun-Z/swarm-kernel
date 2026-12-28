@@ -63,6 +63,7 @@ mod tests {
             | Method::CapabilityCheck
             | Method::SessionCredentialIssue
             | Method::SessionInfo
+            | Method::SessionMembers
             | Method::MessageAck
             | Method::MessageInbox => Uses::Power,
             // With `scope: one` it is an act of a session, with the others one of an operator.
@@ -399,7 +400,9 @@ mod tests {
                     ("operator", short(w.ask("operator", name, &p))),
                 ]
             }
-            Method::SessionInfo => one("credential", w.ask_as(&lead, name, &json!({}))),
+            Method::SessionInfo | Method::SessionMembers => {
+                one("credential", w.ask_as(&lead, name, &json!({})))
+            }
             Method::MessageInbox => one("credential", w.ask_as(&alice, name, &json!({}))),
             Method::MessageAck => {
                 let p = json!({"message_ids": [w.lease["message"]["message_id"]]});

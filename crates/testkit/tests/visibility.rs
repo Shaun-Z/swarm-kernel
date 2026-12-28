@@ -791,6 +791,7 @@ mod tests {
         let id = issued["credential_id"].as_str().unwrap().parse().unwrap();
         let alice = Caller::session(id, ON.parse().unwrap()).on(ConnectionId(2));
         w.call_as(&alice, "alice", "session.info", &json!({}));
+        w.call_as(&alice, "alice", "session.members", &json!({}));
         w.call_as(&alice, "alice", "message.inbox", &json!({}));
         w.call_as(&alice, "alice", "message.list", &swarm);
         w.call_as(

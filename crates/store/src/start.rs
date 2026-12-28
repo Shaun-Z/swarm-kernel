@@ -168,7 +168,7 @@ const WORDS: &[Word] = &[
 ];
 
 /// The methods of the core protocol.
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 41] = [
     "hello",
     "auth",
     "policy.commit",
@@ -205,6 +205,7 @@ const METHODS: [&str; 40] = [
     "session.credential.issue",
     "session.credential.revoke",
     "session.info",
+    "session.members",
     "message.ack",
     "message.inbox",
     "capability.check",

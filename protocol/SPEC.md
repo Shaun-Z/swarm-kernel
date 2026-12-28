@@ -252,6 +252,7 @@ The table names the principals that may call each method, and where its rules ar
 | `session.end` | driver; operator for its pull-only sessions | End a session | `session.json` | §15.4 |
 | `session.credential.issue`, `session.credential.revoke` | driver, operator | Give out and end the credential with which a session speaks for itself | `credential.json` | §15.3 |
 | `session.info` | session | What the session is and may do | `credential.json` | §15.3 |
+| `session.members` | session | The members that the session may message now | `credential.json` | §15.3 |
 | `message.send` | driver (attesting the session in `from`), session | Admit a message. Result: `message_id`, `state: "admitted"` | `message.json` | §7.1 |
 | `message.get`, `message.list` | operator, driver (attesting the session in `viewer`), session | Read the messages visible to the caller, `message.list` in pages | `message.json` | §7.1 |
 | `message.inbox`, `message.ack` | session | Read the messages to the own member, and say which were received | `message.json` | §15.9 |
@@ -1595,7 +1596,27 @@ The kernel checks every row at each request from a session principal, and at eac
 | `message.inbox` | §15.9 |
 | `message.ack` | §15.9 |
 | `session.info` | No params. Result: `{swarm_id, member_id, session, credential_id, expires_at_ms, ceiling?, effective: <the grants that apply now>, as_of}` |
+| `session.members` | Params `cursor?` (a `member_id`), `limit?` (1–512, default 512). The members that this session may message now; see below |
 | `capability.check` | Params `capability`, `scope?`, `purpose` (required; opaque, 1–64 bytes, §15.6). `swarm_id`, `actor`, `from` or `viewer` gets `invalid_params`: the actor is the credential's session, and the ceiling applies. The §14.11 budget is kept per (member, Swarm), shared by every credential of the member, so revoking and issuing again never refreshes it. The audit record names the `credential_id` |
+
+**`session.members`** answers to whom the session may write at this moment. Result: `{members, next_cursor?, none_because?}`.
+
+- **`members`** has a `member_id` exactly when steps 2 and 3 of `message.send` (§7.1) allow a message of this session to it. The same kernel function decides both, with the ceiling and the topology exception of §15.6. The list is in the order of the bytes, and the caller is never in it.
+- **It is about rights, not about delivery.** A member without a session is in it, because a message to it waits. A full queue changes nothing. While an open switch refuses every `message.send` with `transition_in_progress`, the list still says what the rights are.
+- **Nobody else.** The answer gives no name, number, time, parent, Role or state of a member that is left out. That keeps no secret: `message.send` answers `forbidden` for a member and `not_found` for a name of nobody.
+- **It holds for one moment.** Every send is decided anew.
+- **Pages.** A page has at most `limit` names and fits `max_frame`. `next_cursor` is there only when more names follow, and is the last name of the page. The next page begins after the name in `cursor`, whether or not a member has it, and the answer does not say so. Each page is decided on its own: a member that ends between two pages moves no other, and none comes twice. A member that joins with a name before the cursor is missed.
+- **`none_because`** is there only when the session may message nobody at all, on whichever page:
+
+  | Value | Meaning |
+  |---|---|
+  | `above_not_live` | The live chain (§14.3) is broken: a member above this one has no live session. This can pass by itself |
+  | `not_granted` | The chain is live, but the member, one above it or the ceiling holds no `team.message` |
+  | `no_recipient` | `team.message` is held, and reaches no member of now |
+
+  The first one that applies is given. It never says which member it is.
+- **Budget.** Each (member, Swarm) pair has a bucket of its own, shared by every credential of the member, with the configured size and refill of the `capability.check` budget (§14.11). Each page takes one call. Over budget: `busy` with `retry_after_ms`.
+- The call stores nothing and writes no audit event. In a damaged Swarm it answers as `message.send` does (§15.11).
 
 A session principal never binds, leases, reports, spawns, terminates, resolves or reads another member's messages.
 
@@ -2064,7 +2085,7 @@ This list is in `docs/vectors-needed.md` (§10).
 
 ### 15.15 Changes within 0.4
 
-Clients of many harnesses use one kernel, and they are not updated at the same time. So a later 0.4 kernel may say more than this text, and a 0.4 client goes on working with it. A client MUST follow the third column from its first release.
+Clients of many harnesses use one kernel, and they are not updated at the same time. So a later 0.4 kernel may say more than this text, and a 0.4 client goes on working with it. "Later" means later than the first released kernel: what that kernel has belongs to 0.4 and needs no capability. A client MUST follow the third column from its first release.
 
 | Change in a later 0.4 kernel | Rule | What a client does that does not know it |
 |---|---|---|
