@@ -702,13 +702,17 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: SwarmModeCommitParams,
     ) -> Outcome {
+        self.once_more(|s| s.mode_commit_once(caller, &p))
+    }
+
+    fn mode_commit_once(&mut self, caller: &Caller, p: &SwarmModeCommitParams) -> Outcome {
         let detail = self.own_transition(caller, &p.transition_id.0)?;
         let key = Self::op_key(
             caller,
             Method::Extension(ExtMethod::SwarmModeCommit),
             &p.operation_id.0,
         );
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -716,7 +720,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::TransitionClosed));
         }
         if detail.record.to == Authority::Native {
-            return self.commit_native(caller, &p, detail, key, digest);
+            return self.commit_native(caller, p, detail, key, digest);
         }
         let swarm = detail.swarm;
         let record = self.authority_of(&swarm)?;
