@@ -113,6 +113,8 @@ pub mod points {
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
     pub const PRINCIPAL: &str = "store.principal";
     pub const PRINCIPAL_COMMIT: &str = "store.principal.commit";
+    /// Before the commit of held writes.
+    pub const HELD_COMMIT: &str = "store.held.commit";
     pub const REVOKE_AFTER_ATTACHMENTS: &str = "store.principal.revoke.after_attachments";
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
     pub const SHADOW_WINDOW_COMMIT: &str = "store.shadow_window.commit";
@@ -3265,12 +3267,19 @@ impl PrincipalStore for SqliteStore {
         }
         self.held = false;
         if commit {
-            if let Err(e) = self.conn.execute_batch("COMMIT") {
+            let done = self
+                .faults
+                .check(points::HELD_COMMIT)
+                .map_err(StoreError::from);
+            let done = done.and_then(|()| {
+                let done = self.conn.execute_batch("COMMIT");
+                done.map_err(|e| sql_err(&e))
+            });
+            if done.is_err() {
                 // Nothing of it may stay half done.
                 let _ = self.conn.execute_batch("ROLLBACK");
-                return Err(sql_err(&e));
             }
-            return Ok(());
+            return done;
         }
         self.conn.execute_batch("ROLLBACK").map_err(|e| sql_err(&e))
     }

@@ -868,12 +868,13 @@ impl<S: Store> Service<S> {
     ///   connection has already lapsed the lease when the Driver reconnects. Every
     ///   new lease raises `lease_epoch`, so a matching one names the lapsed lease.
     ///
-    /// Other entries are ignored. One transaction per Swarm, after the deliveries.
+    /// Other entries are ignored. One write per Swarm, after the deliveries, all in the
+    /// transaction of the caller. Returns the intents whose lease ends when it commits.
     pub(crate) fn reconcile_intents(
         &mut self,
         caller: &Caller,
         entries: &[IntentEvidenceWire],
-    ) -> Result<(), KernelError> {
+    ) -> Result<Vec<IntentId>, KernelError> {
         let now = self.now();
         let mut by_swarm: BTreeMap<SwarmId, (AuthorityRecord, Vec<(Intent, IntentEvidence)>)> =
             BTreeMap::new();
@@ -906,25 +907,26 @@ impl<S: Store> Service<S> {
                 entry.1.push((i, e.evidence));
             }
         }
+        let mut ended = Vec::new();
         for (swarm, (record, items)) in by_swarm {
             if self.is_damaged(&swarm) {
                 continue;
             }
             // Damage of one Swarm keeps no evidence from another.
             let done = self.reconcile_swarm(swarm, &record, items, now);
-            self.contained(done)?;
+            ended.extend(self.contained(done)?.unwrap_or_default());
         }
-        Ok(())
+        Ok(ended)
     }
 
-    /// The evidence for the intents of one Swarm, in one transaction.
+    /// The evidence for the intents of one Swarm, in one write.
     fn reconcile_swarm(
         &mut self,
         swarm: SwarmId,
         record: &AuthorityRecord,
         items: Vec<(Intent, IntentEvidence)>,
         now: WallMs,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Vec<IntentId>, KernelError> {
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let mut ended: Vec<IntentId> = Vec::new();
         let mut archived: Vec<Intent> = Vec::new();
@@ -987,11 +989,7 @@ impl<S: Store> Service<S> {
         if !write.intents.is_empty() || !write.audit.is_empty() {
             self.commit_intents(write)?;
         }
-        // Only now: a lease whose evidence was not stored still has to lapse.
-        for id in ended {
-            self.intent_leases.remove(&id);
-        }
-        Ok(())
+        Ok(ended)
     }
 
     // ------------------------------------------------------------ intent.resolve

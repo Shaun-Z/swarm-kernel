@@ -65,6 +65,7 @@ pub mod points {
     pub const REGISTER_SWARM: &str = "store.register_swarm";
     pub const PRUNE: &str = "store.prune";
     pub const PRINCIPAL: &str = "store.principal";
+    pub const HELD_COMMIT: &str = "store.held.commit";
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
     pub const SHADOW_RECORD: &str = "store.shadow_record";
     pub const SHADOW_PRUNE: &str = "store.shadow_prune";
@@ -238,6 +239,8 @@ pub struct MemoryStore {
     faults: Arc<dyn FaultInjector>,
     corrupt: bool,
     t: Tables,
+    /// The tables as they were when the writes were held.
+    held: Option<Box<Tables>>,
     /// Lineage, proposal, intent and session rows returned by reads (P3-10b3), as
     /// `SqliteStore` counts them.
     rows_counter: std::sync::atomic::AtomicU64,
@@ -279,6 +282,7 @@ impl MemoryStore {
             actor: Actor::LocalCli,
             kernel_acts: false,
             relied: Vec::new(),
+            held: None,
             fence_tripped: false,
             left_out: BTreeSet::new(),
         }
@@ -2064,6 +2068,31 @@ fn bind_in(
 }
 
 impl PrincipalStore for MemoryStore {
+    fn hold_writes(&mut self) -> Result<(), StoreError> {
+        if self.held.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        self.held = Some(Box::new(self.t.clone()));
+        Ok(())
+    }
+
+    fn release_writes(&mut self, commit: bool) -> Result<(), StoreError> {
+        let Some(before) = self.held.take() else {
+            return Ok(());
+        };
+        let done = if commit {
+            self.faults
+                .check(points::HELD_COMMIT)
+                .map_err(StoreError::from)
+        } else {
+            Ok(())
+        };
+        if !commit || done.is_err() {
+            self.t = *before;
+        }
+        done
+    }
+
     fn act_as(&mut self, actor: Actor) {
         self.actor = actor;
     }

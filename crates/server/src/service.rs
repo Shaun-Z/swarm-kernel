@@ -265,9 +265,6 @@ pub struct Service<S: Store> {
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
     pub(crate) stranded: Vec<crate::methods::domain::Stranded>,
-    /// Events of writes that committed before a later step of the same request
-    /// failed: they go out with the reply all the same (Lead #307).
-    pub(crate) landed: Vec<Event>,
     /// The Swarms this process no longer serves (SPEC §15.11 "A damaged Swarm").
     pub(crate) damaged: crate::damage::Damaged,
 }
@@ -316,7 +313,6 @@ impl<S: Store> Service<S> {
             started: self.started,
             waits_noted: self.waits_noted,
             stranded: self.stranded.clone(),
-            landed: self.landed.clone(),
             damaged: self.damaged.clone(),
         }
     }
@@ -572,7 +568,6 @@ impl<S: Store> Service<S> {
             started: false,
             waits_noted: false,
             stranded: Vec::new(),
-            landed: Vec::new(),
             damaged: Default::default(),
         }
     }
@@ -723,9 +718,6 @@ impl<S: Store> Service<S> {
             },
             Err(e) => Reply::error(e),
         };
-        // Writes that committed before the fence refused a later one stand (SPEC
-        // §12.2), and so do their events (Lead #307).
-        reply.events.extend(std::mem::take(&mut self.landed));
         if self.store.take_fence_tripped() {
             reply.result = Err(KernelError::Unauthenticated);
         }

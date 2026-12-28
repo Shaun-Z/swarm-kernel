@@ -222,7 +222,7 @@ Additional rules:
 | `not_found` | The resource does not exist or is not visible to the caller (indistinguishable) |
 | `invalid_params` | Schema violation |
 | `conflict` | Idempotency key reused with a different request fingerprint, or a stale expected revision or epoch |
-| `busy` | Backpressure, or another process holds the write lock of the ledger, so nothing of the request was stored. Two exceptions: an approval that the request needed can be used up (§12.4 "Consume first"), and `driver.reconcile` can have stored the evidence about deliveries (§7.1). `data.retry_after_ms` |
+| `busy` | Backpressure, or another process holds the write lock of the ledger, so nothing of the request was stored. One exception: an approval that the request needed can be used up (§12.4 "Consume first"). `data.retry_after_ms` |
 | `stale_lease` | A driver report for a non-current `lease_epoch` |
 | `corrupt_store` | Integrity failure detected; the operation is refused |
 | `internal` | Unexpected kernel failure; no details are leaked |
@@ -374,7 +374,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 | `not_attempted` | `queued`, `outcome_unknown` unchanged (the evidence covers only the current lease) | Stays `uncertain` (§8 allows only `handed_off` or `failed`) |
 | `unknown` | No change; the lease keeps its TTL | No change |
 
-The evidence about deliveries is stored before the evidence about intents (§14.7). When the second one cannot be stored, the call gets an error, also `busy` or `conflict`, although the evidence about deliveries stands. The repeat of the call then names none of these deliveries in `resolved`, and `message.get` tells their state.
+The evidence of one call, about deliveries and about intents (§14.7), is stored in one transaction. A call that gets an error has stored none of it, so the driver sends the same call again and gets the whole answer.
 
 `refused` is allowed only when the driver holds a durable record that the harness definitely and non-retryably refused this lease's handoff. `not_attempted` is allowed only when the driver holds a durable record, written before any handoff call for this lease, showing that it never called the harness. The harness merely lacking the delivery is **not** `not_attempted`: an absent native queue row after a handoff is inconclusive, because the harness may already have consumed and dropped it. The driver MUST report `unknown` in that case. Other entries are ignored. `resolved` in the result has each delivery that the call changed: its state then, with both marks (§15.16). A call whose answer would not fit `max_frame` gets `invalid_params` and changes nothing. That can happen only when the call itself takes more than three quarters of `max_frame`; the driver then sends fewer deliveries in one call, and the session entries with the last of these calls, because an `idle` closes a probe only after its delivery has left `dispatching` (§14.15). Session entries update occupancy. Reported sessions whose epoch is not current are returned in `stale_sessions`. The list says only that the kernel took nothing from these entries: the epoch is not current, this connection may not act on the Swarm (§15.4), or the Swarm is damaged and not served (§15.11). It is no instruction: a driver MUST NOT end, archive or reset a native session because it is listed. Only an intent (§14.7) asks for that, and the session may be served again after a repair or a new attach.
 

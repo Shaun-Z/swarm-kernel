@@ -15,7 +15,9 @@ use swarm_kernel_core::delivery::{
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
-use swarm_kernel_core::ids::{BindingKind, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
+use swarm_kernel_core::ids::{
+    BindingKind, IntentId, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId,
+};
 use swarm_kernel_core::traits::{
     DeliveryRecord, MonoMs, ReliedSession, SessionRecord, TransitionWrite,
 };
@@ -222,6 +224,15 @@ struct OccupancyPlan {
     stale: Vec<SessionRef>,
     /// The members whose current session is reported `idle`.
     idle: BTreeSet<(SwarmId, MemberId)>,
+}
+
+/// What a `driver.reconcile` stored, and its answer.
+struct Reconciled {
+    writes: Vec<TransitionWrite>,
+    /// The intents whose lease ends.
+    intents: Vec<IntentId>,
+    occupancy: OccupancyUpdates,
+    result: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A delivery chosen for a lease, before the transaction.
@@ -1091,11 +1102,42 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// With evidence about intents the store's write lock is held from the first read to the
+    /// commit: everything is stored together or nothing is. The answer names each delivery that
+    /// the call changed, and the repeat of a call that failed could not name one again.
     pub(crate) fn driver_reconcile(
         &mut self,
         caller: &Caller,
         p: DriverReconcileParams,
     ) -> Outcome {
+        if p.intents.as_ref().is_none_or(Vec::is_empty) {
+            let done = self.reconcile_once(caller, &p)?;
+            return self.reconciled(done);
+        }
+        self.store.hold_writes()?;
+        let done = self.reconcile_once(caller, &p);
+        let kept = self.store.release_writes(done.is_ok());
+        let done = done?;
+        kept?;
+        self.reconciled(done)
+    }
+
+    /// What follows the commit, never a failed call.
+    fn reconciled(&mut self, done: Reconciled) -> Outcome {
+        for id in &done.intents {
+            self.intent_leases.remove(id);
+        }
+        self.apply_occupancy(done.occupancy);
+        self.committed()?;
+        let events = self.committed_events(&done.writes);
+        Ok((done.result, events))
+    }
+
+    fn reconcile_once(
+        &mut self,
+        caller: &Caller,
+        p: &DriverReconcileParams,
+    ) -> Result<Reconciled, KernelError> {
         let mut occupancy = self.plan_occupancy(caller, &p.sessions)?;
         // Apply entries in order on a working copy, so two entries for one delivery
         // compose; all changes then commit in one transaction.
@@ -1210,21 +1252,16 @@ impl<S: Store> Service<S> {
         if !writes.is_empty() || !closed.is_empty() {
             self.commit_transitions(&writes, closed, None)?;
         }
-        // Intent evidence, one lifecycle transaction per `kernel` Swarm.
-        if let Some(intents) = &p.intents
-            && let Err(e) = self.reconcile_intents(caller, intents)
-        {
-            // The delivery writes above committed and stand: their events and
-            // timers follow them even though the call fails (Lead #307).
-            let events = self.committed_events(&writes);
-            self.landed.extend(events);
-            return Err(e);
-        }
-        // Occupancy and timers follow the committed state, never a failed call.
-        self.apply_occupancy(occupancy.updates);
-        self.committed()?;
-        let events = self.committed_events(&writes);
-        Ok((result, events))
+        let intents = match &p.intents {
+            Some(intents) => self.reconcile_intents(caller, intents)?,
+            None => Vec::new(),
+        };
+        Ok(Reconciled {
+            writes,
+            intents,
+            occupancy: occupancy.updates,
+            result,
+        })
     }
 
     // ------------------------------------------------------------ driver.occupancy
