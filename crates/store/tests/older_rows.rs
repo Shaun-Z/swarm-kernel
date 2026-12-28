@@ -539,6 +539,25 @@ mod tests {
         });
     }
 
+    /// A command says the same lines, and marks nothing: a refusal would name a row that the
+    /// command never met.
+    #[test]
+    fn a_command_beside_an_older_row() {
+        let mut w = World::new();
+        let old = w.kept();
+        let carol = json!({"member_id": "carol", "role_id": "worker", "pool": "p"});
+        w.commit(&[carol], "", Some(json!([]))).unwrap();
+        w.put_back(&old, "policies");
+        let (kinds, notes) = w.start();
+        assert!(kinds.contains(&"policy") && !notes.is_empty(), "{kinds:?}");
+        let dir = w.h.service.store().dir().unwrap();
+        for open in [SqliteStore::open, SqliteStore::open_read_only] {
+            let mut s = open(dir, Arc::new(NoFaults)).unwrap();
+            assert_eq!(s.take_start_notes(), notes);
+            assert!(s.take_damage().is_empty());
+        }
+    }
+
     /// The policy of another copy of the ledger, with the same revision.
     #[test]
     fn another_policy_of_the_same_revision() {
@@ -584,6 +603,29 @@ mod tests {
             w.commit(&[], "", Some(plan)).unwrap();
             w.bind("a", "bob", "agent-bob-2").unwrap();
         });
+    }
+
+    /// As earlier kernels of 0.4 wrote the event. It says as much, and is no damage.
+    #[test]
+    fn an_event_of_an_earlier_kernel() {
+        let mut w = World::new();
+        let old = w.kept();
+        let s = w.latest("bob");
+        let plan = w.plan("reset", "bob", Some(&s));
+        w.commit(&[], "", Some(plan)).unwrap();
+        w.bind("a", "bob", "agent-bob-2").unwrap();
+        let sql = "UPDATE audit SET detail = 'bob epoch 2'
+            WHERE kind = 'session.bound' AND detail LIKE '% member bob epoch 2 %'";
+        in_log(&w, sql);
+        let sql = "SELECT count(*) FROM audit WHERE detail = 'bob epoch 2'";
+        let changed: i64 = w.db().query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(w.start(), (vec![], vec![]));
+        w.put_back(&old, "sessions");
+        let (kinds, notes) = w.start();
+        assert!(kinds.contains(&"session"), "{kinds:?}");
+        let said = notes.iter().any(|n| n.contains("(session.bound)"));
+        assert!(said, "{notes:?}");
     }
 
     #[test]

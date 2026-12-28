@@ -132,6 +132,15 @@ impl<'a> Event<'a> {
         }
     }
 
+    /// The member and the epoch of a `session.bound` as earlier kernels of 0.4 wrote it:
+    /// `<member> epoch <n>`.
+    fn as_bound_before(&self) -> Option<(&'a str, u64)> {
+        let mut words = self.detail.split(' ');
+        let (member, epoch, given) = (words.next()?, words.next()?, words.next()?);
+        let old = self.kind == "session.bound" && epoch == "epoch" && words.next().is_none();
+        given.parse().ok().filter(|_| old).map(|n| (member, n))
+    }
+
     fn in_swarm(&self) -> Result<SwarmId, Unreadable> {
         self.swarm.ok_or(Unreadable)
     }
@@ -285,13 +294,16 @@ impl Rows {
                 }
             }
             "session.bound" | "session.opened" => {
-                let given = if e.kind == "session.bound" {
-                    e.number("epoch")?.ok_or(Unreadable)?
+                let (member, given) = if let Some(before) = e.as_bound_before() {
+                    before
+                } else if e.kind == "session.bound" {
+                    (e.word("member")?, e.number("epoch")?.ok_or(Unreadable)?)
                 } else {
                     let session = e.word("session")?.split_once('/').ok_or(Unreadable)?;
-                    session.1.parse().map_err(|_| Unreadable)?
+                    let given = session.1.parse().map_err(|_| Unreadable)?;
+                    (e.word("member")?, given)
                 };
-                let key = (e.in_swarm()?, e.word("member")?.to_owned());
+                let key = (e.in_swarm()?, member.to_owned());
                 if let Some((epoch, against)) = self.bound.get_mut(&key)
                     && given > *epoch
                 {
