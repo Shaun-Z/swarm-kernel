@@ -14,8 +14,8 @@ pub struct Giving {
     credentials: BTreeMap<String, [String; 3]>,
     /// The Swarm and the name of each generated member that ended.
     over: BTreeSet<(String, String)>,
-    /// The state and the lease of each open delivery.
-    deliveries: BTreeMap<String, (String, u64)>,
+    /// The state and the lease of each open delivery, and whether it is stranded.
+    deliveries: BTreeMap<String, (String, u64, bool)>,
 }
 
 /// What a call did to the rows that gave something.
@@ -79,12 +79,14 @@ impl SqliteStore {
         )?;
         let mut deliveries = BTreeMap::new();
         let open = format!(
-            "SELECT delivery_id, state, lease_epoch FROM deliveries WHERE state NOT IN ({})",
+            "SELECT delivery_id, state, lease_epoch, stranded FROM deliveries WHERE state NOT IN ({})",
             terminal_states()
         );
         self.each(&open, |r| {
-            if let (Some(id), Some(state), Some(lease)) = (text(r, 0), text(r, 1), number(r, 2)) {
-                deliveries.insert(id, (state, lease));
+            if let (Some(id), Some(state), Some(lease), Some(stranded)) =
+                (text(r, 0), text(r, 1), number(r, 2), number(r, 3))
+            {
+                deliveries.insert(id, (state, lease, stranded != 0));
             }
             Ok(())
         })?;
@@ -110,7 +112,7 @@ impl SqliteStore {
         }
         let mut kinds = BTreeSet::new();
         let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut said: BTreeMap<String, Against> = BTreeMap::new();
+        let mut said: BTreeMap<String, Delivery> = BTreeMap::new();
         let read = self.swarms_that_read().and_then(|swarms| {
             let sql = format!(
                 "SELECT id, at, swarm, kind, detail, actor, delivery_id FROM audit
@@ -137,22 +139,12 @@ impl SqliteStore {
                     own.entry(id).or_default().insert(kind.clone());
                 }
                 if let Some(id) = text(r, 6)
-                    && let Some((state, lease)) = before.deliveries.get(&id)
+                    && let Some((state, lease, stranded)) = before.deliveries.get(&id)
                 {
-                    let against = said.entry(id).or_default();
-                    match after(&e) {
-                        Ok(After::Leased(epoch)) if epoch > *lease => note_against(against, &e),
-                        Ok(After::One(can)) if !can.iter().any(|s| s.as_str() == state) => {
-                            note_against(against, &e);
-                        }
-                        Ok(After::Same) | Err(Unreadable) => {}
-                        // As in a start: a later event says where the delivery is.
-                        Ok(_)
-                            if against
-                                .as_ref()
-                                .is_some_and(|(_, k)| k == "delivery.leased") => {}
-                        Ok(_) => *against = None,
-                    }
+                    said.entry(id)
+                        .or_insert_with(|| Delivery::new(state.clone(), *lease, *stranded))
+                        .take(&e)
+                        .ok();
                 }
                 kinds.insert(kind);
                 Ok(())
@@ -171,7 +163,9 @@ impl SqliteStore {
                     .filter(|_| table == "deliveries");
                 out.silent.push(Silent {
                     table,
-                    from: delivery.map(|(state, _)| state.clone()).unwrap_or_default(),
+                    from: delivery
+                        .map(|(state, ..)| state.clone())
+                        .unwrap_or_default(),
                     row: what.to_owned(),
                     events: match delivery {
                         Some(_) => own.get(what).cloned().unwrap_or_default(),
@@ -262,7 +256,8 @@ impl SqliteStore {
         for (id, row) in &before.deliveries {
             let now = now.deliveries.get(id);
             if now != Some(row) {
-                end("deliveries", id, said.get(id).and_then(kind));
+                let against = said.remove(id).and_then(Delivery::against);
+                end("deliveries", id, kind(&against));
             }
         }
         before.ext.ends(&now.ext, &mut end);

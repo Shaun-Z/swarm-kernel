@@ -1385,6 +1385,10 @@ mod tests {
             of("deliveries", "delivery.stranded", again, |w, _| {
                 w.end(&w.latest("lead")).unwrap();
             }),
+            // It stays `uncertain`, so only the mark is lost.
+            of("deliveries", "delivery.stranded", uncertain, |w, _| {
+                w.end(&w.latest("lead")).unwrap();
+            }),
             of("deliveries", "delivery.switch_abandoned", for_bob, hands_back)
                 .in_a(World::taken_over),
             of("deliveries", "driver.reconcile", leased, |w, d| {
@@ -1393,7 +1397,11 @@ mod tests {
             of("deliveries", "driver.reconcile", leased, |w, d| {
                 reconcile(w, &known(d, "refused"), &json!([]));
             }),
+            of("deliveries", "driver.reconcile", uncertain, |w, d| {
+                reconcile(w, &known(d, "handed_off"), &json!([]));
+            }),
             of("deliveries", "driver.report", leased, handed_off),
+            of("deliveries", "driver.report", uncertain, handed_off),
             of("deliveries", "driver.report", leased, |w, d| {
                 report(w, d, &json!({"kind": "uncertain", "reason": "lost"}));
             }),
@@ -1539,7 +1547,7 @@ mod tests {
             Change,
             Then,
         );
-        let ways: [Quiet; 4] = [
+        let ways: [Quiet; 2] = [
             (
                 "intents",
                 "",
@@ -1555,24 +1563,6 @@ mod tests {
                 stranded,
                 a_few_hours,
                 "expired",
-            ),
-            (
-                "deliveries",
-                "uncertain",
-                "driver.report",
-                uncertain,
-                handed_off,
-                "uncertain",
-            ),
-            (
-                "deliveries",
-                "uncertain",
-                "driver.reconcile",
-                uncertain,
-                |w, d| {
-                    reconcile(w, &known(d, "handed_off"), &json!([]));
-                },
-                "uncertain",
             ),
         ];
         for (table, from, beside, before, change, then) in ways {
@@ -1736,6 +1726,9 @@ mod tests {
         w: World,
         dice: Dice,
         open: Option<(Value, bool)>,
+        /// The deliveries that the driver has, or had.
+        leases: Vec<Value>,
+        talks: bool,
     }
 
     impl Walk {
@@ -1747,12 +1740,164 @@ mod tests {
             members.iter().any(|m| m["member_id"] == name)
         }
 
+        fn one_of(&mut self, all: &[Value]) -> Option<Value> {
+            (!all.is_empty()).then(|| all[self.dice.roll(all.len())].clone())
+        }
+
+        /// The members with a session, and that session.
+        fn sessions(&self) -> Vec<Value> {
+            let db = self.w.db();
+            let sql = "SELECT member, session_id, epoch FROM sessions";
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| {
+                Ok(json!({"member": r.get::<_, String>(0)?, "session":
+                    {"session_id": r.get::<_, String>(1)?, "epoch": r.get::<_, i64>(2)?}}))
+            });
+            rows.unwrap().map(Result::unwrap).collect()
+        }
+
+        /// One thing that happens to a message or to who sends and gets it.
+        fn talk(&mut self) -> Option<&'static str> {
+            // The messages go on when the kernel has the Swarm again.
+            if self.w.rows("SELECT authority FROM swarm_authority") == ["native"] {
+                let what = [6, 8, 6, 8, 6, 8, 10, 11][self.dice.roll(8)];
+                return self.ask(what);
+            }
+            let sessions = self.sessions();
+            // Nobody talks alone.
+            let what = match self.dice.roll(24) {
+                n if sessions.len() < 2 => [20, 21, 22][n % 3],
+                n => n,
+            };
+            match what {
+                0..=4 => {
+                    let from = self.one_of(&sessions)?;
+                    let to = self.one_of(&sessions)?;
+                    let p = json!({"swarm_id": SWARM, "from": from["session"], "to": to["member"],
+                        "thread_id": "t", "summary": "s", "body": "b",
+                        "idempotency_key": self.w.op()});
+                    self.w.call("a", "message.send", &p).ok().map(|_| "send")
+                }
+                5..=8 => {
+                    let r = self.w.call("a", "driver.lease", &json!({"max": 2})).ok()?;
+                    let new = r["leases"].as_array()?.clone();
+                    let some = !new.is_empty();
+                    self.leases.extend(new);
+                    // The oldest are over, and the kernel would only refuse them.
+                    let over = self.leases.len().saturating_sub(6);
+                    self.leases.drain(..over);
+                    some.then_some("lease")
+                }
+                9..=12 => {
+                    // The newest is the one that the driver still has.
+                    let d = self.leases.last()?.clone();
+                    let (outcome, says) = match self.dice.roll(4) {
+                        0 => (json!({"kind": "handed_off"}), "report handed_off"),
+                        1 => (
+                            json!({"kind": "refused", "retryable": true}),
+                            "report retryable",
+                        ),
+                        2 => (
+                            json!({"kind": "refused", "retryable": false}),
+                            "report refused",
+                        ),
+                        _ => (
+                            json!({"kind": "uncertain", "reason": "lost"}),
+                            "report uncertain",
+                        ),
+                    };
+                    let p = json!({"delivery_id": d["delivery_id"],
+                        "lease_epoch": d["lease_epoch"], "outcome": outcome});
+                    self.leases.rotate_right(1);
+                    self.w.call("a", "driver.report", &p).ok().map(|_| says)
+                }
+                13..=15 => {
+                    let d = self.one_of(&self.leases.clone())?;
+                    let (evidence, says) = match self.dice.roll(4) {
+                        0 => ("handed_off", "reconcile handed_off"),
+                        1 => ("refused", "reconcile refused"),
+                        2 => ("not_attempted", "reconcile not_attempted"),
+                        _ => ("unknown", "reconcile unknown"),
+                    };
+                    let p = json!({"sessions": [], "intents": [], "deliveries": [
+                        {"delivery_id": d["delivery_id"], "lease_epoch": d["lease_epoch"],
+                            "evidence": evidence}]});
+                    let r = self.w.call("a", "driver.reconcile", &p);
+                    r.ok().map(|_| says)
+                }
+                16..=18 => {
+                    let sql = "SELECT delivery_id FROM deliveries
+                        WHERE state IN ('queued', 'uncertain') ORDER BY state DESC, delivery_id";
+                    let ids: Vec<Value> = self.w.rows(sql).into_iter().map(Value::from).collect();
+                    let id = self.one_of(&ids)?;
+                    let (action, says) = match self.dice.roll(6) {
+                        0 => ("cancel", "cancel"),
+                        1 => ("abandon", "abandon"),
+                        _ => ("requeue", "requeue"),
+                    };
+                    let mut p = json!({"swarm_id": SWARM, "delivery_id": id, "action": action,
+                        "operation_id": self.w.op()});
+                    if action == "requeue" {
+                        p["accept_duplicate"] = json!(true);
+                    }
+                    self.w.gated("delivery.resolve", &p).ok().map(|_| says)
+                }
+                19 => {
+                    let s = self.one_of(&sessions)?;
+                    if s["member"] != "lead" && s["member"] != "bob" {
+                        let p = json!({"swarm_id": SWARM, "scope": "remove",
+                            "target_member_id": s["member"], "operation_id": self.w.op()});
+                        self.w.call("operator", "member.terminate", &p).ok()?;
+                        return Some("a generated member ends");
+                    }
+                    let r = self.w.end(&s["session"]);
+                    r.ok().map(|_| "a session ends")
+                }
+                20 => {
+                    let of = |m: &str| sessions.iter().find(|s| s["member"] == m);
+                    let some = ["lead", "bob"][self.dice.roll(2)];
+                    let member = ["lead", "bob"].into_iter().find(|m| of(m).is_none());
+                    let member = member.unwrap_or(some);
+                    let s = of(member);
+                    let action = if s.is_some() { "reset" } else { "create" };
+                    let plan = self.w.plan(action, member, s.map(|s| &s["session"]));
+                    self.w.commit(&[], "", Some(plan)).ok()?;
+                    Some(action)
+                }
+                21 | 22 => {
+                    let p = json!({"swarm_id": SWARM});
+                    let all = self.w.call("a", "driver.intents", &p).ok()?;
+                    let binds = |i: &&Value| i["kind"] == "create" || i["kind"] == "reset";
+                    let all = all["intents"].as_array()?.clone();
+                    let i = all.iter().find(binds)?;
+                    let p = json!({"swarm_id": SWARM, "operation_id": self.w.op(),
+                        "member_id": i["member_id"], "intent_id": i["intent_id"],
+                        "binding": agent(&self.w.op())});
+                    self.w.call("a", "session.bind", &p).ok().map(|_| "bind")
+                }
+                _ => {
+                    let (ms, says) = match self.dice.roll(3) {
+                        0 => (3 * 60 * 60_000, "a few hours"),
+                        _ => (10 * 60_000, "ten minutes"),
+                    };
+                    self.w.h.clock.advance(ms);
+                    self.w.h.tick().unwrap();
+                    Some(says)
+                }
+            }
+        }
+
         /// One thing that somebody asks for. The kernel may refuse it.
         fn step(&mut self) -> Option<&'static str> {
+            let what = self.dice.roll(14);
+            self.ask(what)
+        }
+
+        fn ask(&mut self, what: usize) -> Option<&'static str> {
             let name = Self::NAMES[self.dice.roll(3)];
             let w = &mut self.w;
             let native = w.rows("SELECT authority FROM swarm_authority") == ["native"];
-            match self.dice.roll(14) {
+            match what {
                 0 | 1 => {
                     let mut p = w.ask(name);
                     p["grants"] = json!([{"capability": "team.message", "scope": "*"}]);
@@ -1802,8 +1947,14 @@ mod tests {
                     let (t, to_kernel) = self.open.take()?;
                     let mut p = json!({"operation_id": w.op(), "transition_id": t});
                     if to_kernel {
-                        p["bindings"] = json!([{"member_id": "lead", "driver_id": A,
-                            "binding": agent(&w.op())}]);
+                        let mut bind = |m: &str| {
+                            json!({"member_id": m, "driver_id": A,
+                            "binding": agent(&w.op())})
+                        };
+                        p["bindings"] = json!([bind("lead")]);
+                        if self.talks {
+                            p["bindings"] = json!([bind("lead"), bind("bob")]);
+                        }
                     } else {
                         w.h.clock.advance(60_000);
                     }
@@ -1872,14 +2023,18 @@ mod tests {
     }
 
     /// The dangerous side of the comparison is a sound ledger: a wrong mark stops a Swarm
-    /// (Lead #2446). Whatever the history, no start says a word.
-    fn walks(seeds: std::ops::Range<u64>) {
+    /// (Lead #2446). Whatever the history, no start says a word. Of `sides` steps one is about
+    /// the Swarm and the others are about messages.
+    fn walks(seeds: std::ops::Range<u64>, sides: usize, all: &[&str]) {
         let mut done: BTreeMap<&str, u32> = BTreeMap::new();
         for seed in seeds {
+            let talks = sides > 1;
             let mut walk = Walk {
+                talks,
                 w: World::taken_over(),
                 dice: Dice(seed),
                 open: None,
+                leases: Vec::new(),
             };
             let mut steps = Vec::new();
             for n in 0..150 {
@@ -1889,6 +2044,8 @@ mod tests {
                         "binding_kinds": ["paseo"], "operation_id": walk.w.op()});
                     walk.w.call("a", "driver.attach", &p).ok();
                     Some("restart")
+                } else if talks && walk.dice.roll(sides) > 0 {
+                    walk.talk()
                 } else {
                     walk.step()
                 };
@@ -1901,45 +2058,102 @@ mod tests {
                 *n = n.saturating_add(1);
             }
         }
-        let all = [
-            "spawn",
-            "bind",
-            "terminate",
-            "retention",
-            "begin to kernel",
-            "begin to native",
-            "offline",
-            "offline, with a switch under way",
-            "to native",
-            "to kernel",
-            "to kernel, with an import",
-            "to kernel, with a number that came again",
-            "abort to kernel",
-            "abort to native",
-            "ended while native",
-            "added while native",
-            "adopted",
-            "configured",
-            "left the policy",
-            "restart",
-        ];
         let few: Vec<_> = all.iter().filter(|s| !done.contains_key(*s)).collect();
         assert!(few.is_empty(), "{few:?} did not happen: {done:#?}");
     }
 
+    const SWITCHES: &[&str] = &[
+        "spawn",
+        "bind",
+        "terminate",
+        "retention",
+        "begin to kernel",
+        "begin to native",
+        "offline",
+        "offline, with a switch under way",
+        "to native",
+        "to kernel",
+        "to kernel, with an import",
+        "to kernel, with a number that came again",
+        "abort to kernel",
+        "abort to native",
+        "ended while native",
+        "added while native",
+        "adopted",
+        "configured",
+        "left the policy",
+        "restart",
+    ];
+
+    const MESSAGES: &[&str] = &[
+        "send",
+        "lease",
+        "report handed_off",
+        "report retryable",
+        "report refused",
+        "report uncertain",
+        "reconcile handed_off",
+        "reconcile refused",
+        "reconcile not_attempted",
+        "reconcile unknown",
+        "cancel",
+        "abandon",
+        "requeue",
+        "a session ends",
+        "create",
+        "reset",
+        "bind",
+        "a few hours",
+        "ten minutes",
+        "a generated member ends",
+        "to native",
+        "offline",
+        "restart",
+    ];
+
     #[test]
     fn a_sound_history_gets_no_line_1() {
-        walks(0..10);
+        walks(0..10, 1, SWITCHES);
     }
 
     #[test]
     fn a_sound_history_gets_no_line_2() {
-        walks(10..20);
+        walks(10..20, 1, SWITCHES);
     }
 
     #[test]
     fn a_sound_history_gets_no_line_3() {
-        walks(20..30);
+        walks(20..30, 1, SWITCHES);
+    }
+
+    #[test]
+    fn a_sound_history_with_messages_gets_no_line_1() {
+        walks(0..10, 7, MESSAGES);
+    }
+
+    #[test]
+    fn a_sound_history_with_messages_gets_no_line_2() {
+        walks(10..20, 7, MESSAGES);
+    }
+
+    #[test]
+    fn a_sound_history_with_messages_gets_no_line_3() {
+        walks(20..30, 7, MESSAGES);
+    }
+
+    /// A row that ends beside the call, with no event of its own, stops the harness, so nobody
+    /// can add such a way without an entry in the list.
+    #[test]
+    #[should_panic(expected = "message.send ends rows in a new way")]
+    fn an_end_that_nothing_names_stops_the_harness() {
+        let mut w = World::new();
+        let id = queued(&mut w);
+        let sql = format!(
+            "CREATE TRIGGER beside AFTER INSERT ON messages BEGIN
+                UPDATE deliveries SET state = 'failed' WHERE delivery_id = {id}; END"
+        );
+        w.db().execute_batch(&sql.replace('"', "'")).unwrap();
+        w.send("a", "lead", "bob").ok();
     }
 
     // --------------------------------------------------------------- the log itself

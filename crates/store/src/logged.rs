@@ -125,7 +125,31 @@ pub(crate) struct Event<'a> {
 }
 
 /// The kinds whose detail begins with who or what it is about, without a key before it.
-const SUBJECT_FIRST: [&str; 3] = ["delivery.leased", "driver.attached", "policy.committed"];
+const SUBJECT_FIRST: [&str; 11] = [
+    "delivery.authorization_lost",
+    "delivery.deadline",
+    "delivery.downgraded",
+    "delivery.lapsed",
+    "delivery.leased",
+    "delivery.member_terminated",
+    "delivery.switch_abandoned",
+    "driver.attached",
+    "driver.reconcile",
+    "driver.report",
+    "policy.committed",
+];
+
+/// The changes of a delivery that can strand it too (SPEC §15.9).
+const MAY_STRAND: [&str; 8] = [
+    "delivery.authorization_lost",
+    "delivery.deadline",
+    "delivery.downgraded",
+    "delivery.lapsed",
+    "delivery.member_terminated",
+    "delivery.switch_abandoned",
+    "driver.reconcile",
+    "driver.report",
+];
 
 /// The event does not say what every event of its kind says.
 pub(crate) struct Unreadable;
@@ -723,24 +747,25 @@ impl SqliteStore {
             )
             .map_err(|e| open_err(&e))?;
         let open = format!(
-            "SELECT delivery_id, swarm, state, lease_epoch FROM deliveries NOT INDEXED
+            "SELECT delivery_id, swarm, state, lease_epoch, stranded FROM deliveries NOT INDEXED
              WHERE state NOT IN ({})",
             terminal_states()
         );
         self.each(&open, |r| {
-            let (Some(id), Some(swarm), Some(state), Some(lease)) = (
+            let (Some(id), Some(swarm), Some(state), Some(lease), Some(stranded)) = (
                 text(r, 0),
                 swarms.registered_at(r, 1),
                 text(r, 2),
                 number(r, 3),
+                number(r, 4),
             ) else {
                 return Ok(());
             };
-            let mut against: Against = None;
+            let mut row = Delivery::new(state, lease, stranded != 0);
             let mut rows = events.query([&id]).map_err(|e| open_err(&e))?;
-            while let Some(row) = rows.next().map_err(|e| open_err(&e))? {
-                let event: i64 = row.get(0).map_err(|e| open_err(&e))?;
-                let (Some(kind), Some(detail)) = (text(row, 1), text(row, 2)) else {
+            while let Some(r) = rows.next().map_err(|e| open_err(&e))? {
+                let event: i64 = r.get(0).map_err(|e| open_err(&e))?;
+                let (Some(kind), Some(detail)) = (text(r, 1), text(r, 2)) else {
                     unreadable.push(event);
                     continue;
                 };
@@ -751,26 +776,11 @@ impl SqliteStore {
                     kind: &kind,
                     detail: &detail,
                 };
-                match after(&e) {
-                    Ok(After::Same) => {}
-                    Ok(After::Leased(epoch)) if epoch > lease => {
-                        note_against(&mut against, &e);
-                        break;
-                    }
-                    Ok(After::Leased(_)) => against = None,
-                    Ok(After::One(can)) => {
-                        against = None;
-                        if !can.iter().any(|s| s.as_str() == state) {
-                            note_against(&mut against, &e);
-                        }
-                    }
-                    Err(Unreadable) => {
-                        against = None;
-                        unreadable.push(event);
-                    }
+                if row.take(&e).is_err() {
+                    unreadable.push(event);
                 }
             }
-            if let Some((event, why)) = against {
+            if let Some((event, why)) = row.against() {
                 self.damaged(Some(swarm), "delivery");
                 let line = older("delivery", &id, event, &why);
                 notes.push(format!("swarm {swarm}: {line}"));
@@ -897,6 +907,71 @@ impl SqliteStore {
     }
 }
 
+/// An open delivery, and what its events say against it.
+struct Delivery {
+    state: String,
+    lease: u64,
+    stranded: bool,
+    /// A later lease, which nothing takes back.
+    leased: Against,
+    /// The last event that changed the state.
+    last: Against,
+    /// Nothing takes it back either: a stranded delivery is never handed out again.
+    strand: Against,
+}
+
+impl Delivery {
+    fn new(state: String, lease: u64, stranded: bool) -> Self {
+        Self {
+            state,
+            lease,
+            stranded,
+            leased: None,
+            last: None,
+            strand: None,
+        }
+    }
+
+    fn take(&mut self, e: &Event<'_>) -> Result<(), Unreadable> {
+        if !self.stranded && strands(e) {
+            note_against(&mut self.strand, e);
+        }
+        let after = after(e);
+        if !matches!(after, Ok(After::Same)) {
+            self.last = None;
+        }
+        match after? {
+            After::Leased(epoch) if epoch > self.lease => note_against(&mut self.leased, e),
+            After::One(can) if !can.iter().any(|s| s.as_str() == self.state) => {
+                note_against(&mut self.last, e);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn against(self) -> Against {
+        self.leased.or(self.last).or(self.strand)
+    }
+}
+
+/// Whether the delivery is stranded from this event on. A strand can be part of another change,
+/// which says it at its end. Nobody chose a word of these events, so the word stands for itself.
+fn strands(e: &Event<'_>) -> bool {
+    let says = |e: &Event<'_>| e.detail.split(' ').any(|w| w == "stranded");
+    e.kind == "delivery.stranded" || MAY_STRAND.contains(&e.kind) && says(e)
+}
+
+/// The states that an event names itself. Kernels before this rule wrote none.
+fn named_state(e: &Event<'_>) -> Result<Option<&'static [DeliveryState]>, Unreadable> {
+    static ALL: &[DeliveryState] = &DeliveryState::ALL;
+    let Ok(word) = e.word("state") else {
+        return Ok(None);
+    };
+    let of = ALL.iter().find(|s| s.as_str() == word);
+    of.map(|s| Some(std::slice::from_ref(s))).ok_or(Unreadable)
+}
+
 /// What a delivery can be after one of its events.
 enum After {
     Same,
@@ -910,9 +985,12 @@ fn after(e: &Event<'_>) -> Result<After, Unreadable> {
         "delivery.leased" => After::Leased(e.number("epoch")?.ok_or(Unreadable)?),
         // Nothing of these is still with a driver: a reconciliation that changes nothing writes no
         // event.
-        "driver.report" | "driver.reconcile" => {
-            After::One(&[S::Queued, S::Uncertain, S::HandedOff, S::Failed])
-        }
+        "driver.report" | "driver.reconcile" => After::One(named_state(e)?.unwrap_or(&[
+            S::Queued,
+            S::Uncertain,
+            S::HandedOff,
+            S::Failed,
+        ])),
         "delivery.lapsed" => After::One(&[S::Queued, S::Uncertain]),
         "delivery.deadline"
         | "delivery.authorization_lost"
@@ -951,16 +1029,20 @@ mod tests {
         READ.with_borrow_mut(|r| r.push((key.to_owned(), word.map(str::to_owned))));
     }
 
-    /// The real reader of the event, and all that it asked for.
-    fn read(kind: &str, detail: &str) -> (bool, Vec<(String, Option<String>)>) {
-        READ.with_borrow_mut(Vec::clear);
-        let e = Event {
+    fn says<'a>(kind: &'a str, detail: &'a str) -> Event<'a> {
+        Event {
             id: 1,
             at: Some(1),
             swarm: SWARM.parse().ok(),
             kind,
             detail,
-        };
+        }
+    }
+
+    /// The real reader of the event, and all that it asked for.
+    fn read(kind: &str, detail: &str) -> (bool, Vec<(String, Option<String>)>) {
+        READ.with_borrow_mut(Vec::clear);
+        let e = says(kind, detail);
         let read = if ext::KINDS.contains(&kind) {
             ext::Rows::default().take(&e).is_ok()
         } else if KINDS.contains(&kind) {
@@ -1059,10 +1141,58 @@ mod tests {
         let table: Vec<&str> = COMPARED_EVENTS.iter().map(|(kind, _)| *kind).collect();
         assert!(table.is_sorted_by(|a, b| a < b));
         for (kind, _) in AUDIT_KINDS {
-            // An event of a delivery that says nothing is read only when nothing is read of it.
-            let compared = KINDS.contains(kind) || ext::KINDS.contains(kind) || !read(kind, "").0;
+            // An event of a delivery that says nothing is read only when nothing is read of it,
+            // or when it says no more than that the delivery is stranded.
+            let compared = KINDS.contains(kind)
+                || ext::KINDS.contains(kind)
+                || strands(&says(kind, " stranded"))
+                || !read(kind, "").0;
             assert_eq!(table.contains(kind), compared, "{kind}");
         }
+    }
+
+    /// These are read by a word at any place, so nobody else may choose one of them.
+    #[test]
+    fn a_strand_is_read_from_each_change_that_can_make_it() {
+        for (kind, forms) in COMPARED_EVENTS {
+            if !MAY_STRAND.contains(kind) {
+                continue;
+            }
+            for form in *forms {
+                let chosen = ["<member>", "<word>", "<text>", "…"];
+                assert!(!chosen.iter().any(|c| form.contains(c)), "{kind}: {form}");
+                let (detail, _) = fill(form, "", "", "");
+                let strand = form.contains(" stranded reason owner_changed");
+                assert_eq!(strands(&says(kind, &detail)), strand, "{kind}: {detail}");
+                let has = |ends: &str| forms.iter().any(|f| f.ends_with(ends));
+                assert!(has(" stranded reason owner_changed"), "{kind}");
+            }
+        }
+        let own = "tr_0123456789ABCDEFGHJKMNPQRS member stranded after lease reason owner_changed";
+        assert!(strands(&says("delivery.stranded", own)));
+        assert!(!strands(&says("message.consumed", own)));
+    }
+
+    /// Kernels before this rule wrote no state.
+    #[test]
+    fn a_driver_s_evidence_names_the_state_that_it_leaves() {
+        use DeliveryState as S;
+        let of = |detail: &str| {
+            let detail = format!("drv_0123456789ABCDEFGHJKMNPQRS epoch 5{detail}");
+            match after(&says("driver.report", &detail)) {
+                Ok(After::One(can)) => can.to_vec(),
+                _ => Vec::new(),
+            }
+        };
+        let any = vec![S::Queued, S::Uncertain, S::HandedOff, S::Failed];
+        assert_eq!(of(""), any);
+        assert_eq!(of(" stranded reason owner_changed"), any);
+        assert_eq!(of(" state handed_off"), [S::HandedOff]);
+        assert_eq!(
+            of(" state uncertain stranded reason owner_changed"),
+            [S::Uncertain]
+        );
+        assert_eq!(of(" state somewhere"), []);
     }
 
     #[test]

@@ -81,18 +81,6 @@ pub const QUIET: &[Quiet] = &[
         beside: "delivery.deadline",
         why: "its deadline has passed, so the next pass of the timer ends it again",
     },
-    Quiet {
-        table: "deliveries",
-        from: "uncertain",
-        beside: "driver.report",
-        why: "nobody leases it; an operator can requeue it (K-WRITE-COMPARE)",
-    },
-    Quiet {
-        table: "deliveries",
-        from: "uncertain",
-        beside: "driver.reconcile",
-        why: "nobody leases it; an operator can requeue it (K-WRITE-COMPARE)",
-    },
 ];
 
 /// What gives something now, for [`check`] after the call.

@@ -919,9 +919,10 @@ impl<S: Store> Service<S> {
                     "driver.report",
                     format!("{} epoch {}", Self::who(caller), d.lease_epoch),
                 );
-                let Some(w) = self.plan(&d, event, leased_traits(&d), note)? else {
+                let Some(mut w) = self.plan(&d, event, leased_traits(&d), note)? else {
                     return Ok((state(d.status)?, Vec::new()));
                 };
+                says_state(&mut w);
                 self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
                 // The report committed: what follows only reads, and a failed read
                 // keeps the reply (EVENTS-AUDIT).
@@ -1182,6 +1183,7 @@ impl<S: Store> Service<S> {
             let swarm = working.get(&w.delivery_id).map(|d| d.message_id.swarm);
             !swarm.is_some_and(|s| self.is_damaged(&s))
         });
+        writes.iter_mut().for_each(says_state);
         closed.retain(|w| !self.is_damaged(&w.swarm));
         let resolved = writes.iter().map(|w| {
             let exposed = working.get(&w.delivery_id).is_some_and(|d| d.exposed);
@@ -1379,4 +1381,12 @@ impl<S: Store> Service<S> {
         let events = self.committed_events(std::slice::from_ref(&w));
         Ok((result, events))
     }
+}
+
+/// Adds to the event of a driver's evidence what the delivery is now, before what stranded it. A
+/// start knows an older row by it, also one that was `uncertain` before (SPEC §15.11).
+fn says_state(w: &mut TransitionWrite) {
+    let detail = &mut w.audit.detail;
+    let at = detail.find(" stranded ").unwrap_or(detail.len());
+    detail.insert_str(at, &format!(" state {}", w.next.state.as_str()));
 }

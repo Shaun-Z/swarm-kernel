@@ -14,7 +14,41 @@
 pub const COMPARED_EVENTS: &[(&str, &[&str])] = &[
     ("credential.expired", &["credential <id> …"]),
     ("credential.revoked", &["credential <id> …"]),
+    (
+        "delivery.authorization_lost",
+        &["<id>", "<id> stranded reason owner_changed"],
+    ),
+    (
+        "delivery.deadline",
+        &["<id>", "<id> stranded reason owner_changed"],
+    ),
+    (
+        "delivery.downgraded",
+        &[
+            "<id> reason downgraded",
+            "<id> reason downgraded stranded reason owner_changed",
+        ],
+    ),
+    (
+        "delivery.lapsed",
+        &[
+            "<id>",
+            "<id> stranded reason owner_changed",
+            "<id> attachment <principal> attach_epoch <n> revoked",
+            "<id> attachment <principal> attach_epoch <n> revoked stranded reason owner_changed",
+            "<id> attachment <principal> attach_epoch <n> gone",
+            "<id> attachment <principal> attach_epoch <n> gone stranded reason owner_changed",
+        ],
+    ),
     ("delivery.leased", &["<principal> epoch <n>"]),
+    (
+        "delivery.member_terminated",
+        &[
+            "<id> reason member_terminated",
+            "<id> reason member_terminated stranded reason owner_changed",
+            "<id> reason member_terminated stranded reason owner_changed session unreadable",
+        ],
+    ),
     (
         "delivery.resolved",
         &[
@@ -24,8 +58,39 @@ pub const COMPARED_EVENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "delivery.stranded",
+        &["<id> member <member> after <word> reason <word>"],
+    ),
+    (
+        "delivery.switch_abandoned",
+        &[
+            "<id> reason switch_abandoned",
+            "<id> reason switch_abandoned stranded reason owner_changed",
+        ],
+    ),
+    (
         "driver.attached",
         &["<principal> worker_generation <n> driver_epoch <n> attach_epoch <n> …"],
+    ),
+    (
+        "driver.reconcile",
+        &[
+            "<principal> epoch <n> state queued",
+            "<principal> epoch <n> state uncertain",
+            "<principal> epoch <n> state uncertain stranded reason owner_changed",
+            "<principal> epoch <n> state handed_off",
+            "<principal> epoch <n> state failed",
+        ],
+    ),
+    (
+        "driver.report",
+        &[
+            "<principal> epoch <n> state queued",
+            "<principal> epoch <n> state uncertain",
+            "<principal> epoch <n> state uncertain stranded reason owner_changed",
+            "<principal> epoch <n> state handed_off",
+            "<principal> epoch <n> state failed",
+        ],
     ),
     ("intent.abandoned", &["intent <id> …"]),
     ("intent.dependency_failed", &["intent <id> …"]),
