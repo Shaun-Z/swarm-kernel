@@ -521,4 +521,37 @@ mod tests {
             w.consume(&record.out, "two")
         });
     }
+
+    /// An operation ID is any printable text (SPEC §7.1). Its words are no words of the event:
+    /// they neither make a sound Swarm older nor hide a hand-back.
+    #[test]
+    fn verifier_the_words_of_an_operation_id_say_nothing_about_a_hand_back() {
+        let ids = [
+            "to",
+            "hand it back to Paseo",
+            "back to kernel",
+            "a mode_revision 900 b",
+            "a mode_revision 0 b",
+            "undo mode_revision",
+            "x to native native_mode off mode_revision 0",
+        ];
+        let mut wrong = Vec::new();
+        for id in ids {
+            let w = World::new();
+            let old = w.kept();
+            let done = w.downgrade(id);
+            assert!(done.ok, "{id}: {}", done.printed);
+            let (sound, _) = w.prepare("again");
+            assert!(!sound.ok, "{id}: {}", sound.printed);
+            if !sound.printed.contains("already_in_mode") {
+                wrong.push(format!("{id:?}: a sound Swarm counts as older"));
+            }
+            w.put_back(&old, &HANDED_BACK);
+            let (older, _) = w.prepare("again");
+            if older.ok || !older.printed.contains("(swarm.mode.commit)") {
+                wrong.push(format!("{id:?}: the log does not tell of the hand-back"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
