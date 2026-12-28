@@ -17,6 +17,7 @@ mod tests {
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const BOB: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
 
     struct World {
         h: Harness<SqliteStore>,
@@ -646,17 +647,34 @@ mod tests {
 
     const DELIVERY: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
 
+    /// Everybody may write to everybody.
+    fn may_write(members: &[&str]) -> Value {
+        let mut p = policy(members);
+        p["roles"][0]["grants"] = json!([{"capability": "team.message", "scope": "*"}]);
+        p["roles"][1]["grants"] = json!([{"capability": "swarm.spawn"},
+            {"capability": "team.message", "scope": "*"}]);
+        p
+    }
+
     /// A message to `lead` whose first hand-off may have happened.
     fn uncertain_message() -> World {
+        uncertain_between("bob", "lead", &[(LEAD, "lead")])
+    }
+
+    /// The same between these two, with these sessions.
+    fn uncertain_between(from: &str, to: &str, sessions: &[(&str, &str)]) -> World {
         const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
         const NOW: u64 = 1_700_000_000_000;
         let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
-        let mut may_send = policy(&["lead", "bob"]);
-        may_send["roles"][0]["grants"] = json!([{"capability": "team.message"}]);
+        let session = |(id, member): &(&str, &str)| {
+            json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "acme.chat", "handle": member}})
+        };
         World::with(json!({
-            "policy": may_send,
+            "sessions": sessions.iter().map(session).collect::<Vec<_>>(),
+            "policy": may_write(&["lead", "bob"]),
             "messages": [{"message_id": id, "thread_id": "t", "summary": "s", "body": "b",
-                "from_member_id": "bob", "to_member_id": "lead", "admitted_at_utc_ms": NOW}],
+                "from_member_id": from, "to_member_id": to, "admitted_at_utc_ms": NOW}],
             "deliveries": [{"delivery_id": DELIVERY, "message_id": id, "state": "uncertain",
                 "outcome_unknown": true, "lease_epoch": 1, "driver_epoch": 1,
                 "lease_holder": "driver", "expires_at_utc_ms": NOW + 1_800_000}]}))
@@ -722,6 +740,68 @@ mod tests {
             assert!(told.contains(why), "{told}");
             assert!(told.contains("abandon"), "{told}");
             assert!(w.approve("delivery.resolve", &resolve("abandon")).is_ok());
+        }
+    }
+
+    /// The human reads the reason that is true, also where another one would be true as well, and
+    /// a message that can go out again is shown.
+    #[test]
+    fn a_requeue_is_refused_for_the_real_reason() {
+        fn commits(w: &mut World, revision: u32, members: &[&str], plan: &Value) {
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": may_write(members), "operation_id": w.op(),
+                "plan": plan});
+            w.approve("policy.commit", &p).unwrap();
+            w.call("operator", "policy.commit", &p).unwrap();
+        }
+        fn removed(w: &mut World) {
+            let archive = json!([{"action": "archive", "member_id": "bob", "replay_key": "k",
+                "expected_session": {"session_id": BOB, "epoch": 1}}]);
+            commits(w, 1, &["lead"], &archive);
+        }
+        fn back_again(w: &mut World) {
+            removed(w);
+            commits(w, 2, &["lead", "bob"], &json!([]));
+        }
+        fn another_session(w: &mut World) {
+            let p = json!({"swarm_id": SWARM, "session": {"session_id": LEAD, "epoch": 1},
+                "reason": "exited", "operation_id": w.op()});
+            w.call("driver", "session.end", &p).unwrap();
+        }
+        fn suspended(w: &mut World) {
+            w.sql("UPDATE sessions SET suspended = 1 WHERE member = 'bob'");
+        }
+        let p = json!({"swarm_id": SWARM, "delivery_id": DELIVERY, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "again"});
+        type Change = fn(&mut World);
+        for (from, to, change, why) in [
+            (
+                "bob",
+                "lead",
+                back_again as Change,
+                Some("its sender \"bob\" was removed after it sent it"),
+            ),
+            (
+                "lead",
+                "bob",
+                removed,
+                Some("its recipient \"bob\" is no member any more"),
+            ),
+            (
+                "bob",
+                "lead",
+                another_session,
+                Some("\"lead\" has not had the session that it was handed to"),
+            ),
+            ("bob", "lead", suspended, None),
+        ] {
+            let mut w = uncertain_between(from, to, &[(LEAD, "lead"), (BOB, "bob")]);
+            change(&mut w);
+            match (w.approve("delivery.resolve", &p), why) {
+                (Ok(shown), None) => assert!(shown.contains("requeue"), "{shown}"),
+                (Err(told), Some(why)) => assert!(told.contains(why), "{told}"),
+                (got, _) => panic!("{why:?}: {got:?}"),
+            }
         }
     }
 
