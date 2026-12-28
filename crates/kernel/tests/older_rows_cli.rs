@@ -225,6 +225,61 @@ mod tests {
         assert!(!done.printed.contains("older"), "{}", done.printed);
     }
 
+    /// VTEST DAMAGE-CONTAIN-4A (verifier): the authority is older together with the trace that
+    /// the hand-back left. The number beside the authority is the new one, so no number is
+    /// higher than another; but the log says to whom the Swarm went at this very number.
+    #[test]
+    fn verifier_a_swarm_is_not_handed_back_twice_when_its_trace_is_older_too() {
+        let mut wrong = Vec::new();
+        for tables in [
+            &["swarm_authority"][..],
+            &["swarm_authority", "paseo_handed_back"],
+            // Everything that the hand-back wrote, except the number beside the authority.
+            &[
+                "swarm_authority",
+                "paseo_handbacks",
+                "paseo_handback_items",
+                "paseo_handed_back",
+            ],
+        ] {
+            let w = World::new();
+            let old = w.kept();
+            let first = w.downgrade("first");
+            assert!(first.ok, "{}", first.printed);
+            w.put_back(&old, tables);
+            let before = w.state();
+            let (prepared, request) = w.prepare("again");
+            if !prepared.ok {
+                assert!(
+                    prepared.printed.contains("corrupt_store"),
+                    "{tables:?}: {}",
+                    prepared.printed
+                );
+                assert_eq!(
+                    (prepared.seen.as_str(), w.state()),
+                    ("", before),
+                    "{tables:?}"
+                );
+                continue;
+            }
+            let receipt = w.home.root.join("second-receipt");
+            let done = w.at_terminal(&[
+                "swarm",
+                "downgrade",
+                "--request",
+                request.to_str().unwrap(),
+                "--receipt",
+                receipt.to_str().unwrap(),
+            ]);
+            let said = done.printed.contains("older") || prepared.printed.contains("older");
+            wrong.push(format!(
+                "{tables:?}: prepared; handed back again: {}; a line named it: {said}; {:?} -> {:?}",
+                done.ok, before, w.state()
+            ));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_swarm_is_not_handed_back_twice() {
         let w = World::new();
