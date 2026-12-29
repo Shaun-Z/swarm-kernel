@@ -36,6 +36,8 @@
 # compares them by test binary and test name: each test once, with the same result.
 # The Bash entry point runs once per part. Cargo starts the native runner directly
 # for each binary, including on Windows ARM64, without an intervening Bash process.
+# An incomplete binary makes the part red. Later binaries still run. If the interrupted
+# binary never committed its assignment, later placement proceeds without that binary.
 # With nounset, Bash 3.2 treats empty arrays as unbound.
 set -eo pipefail
 

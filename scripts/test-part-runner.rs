@@ -32,11 +32,6 @@ struct State {
 
 impl State {
     fn read(dir: &Path, parts: usize) -> io::Result<Self> {
-        if let Some(name) = read_optional(&dir.join("pending"))? {
-            return Err(io::Error::other(format!(
-                "{name} began but has no confirmed result"
-            )));
-        }
         let Some(snapshot) = read_optional(&dir.join("state"))? else {
             return Ok(Self {
                 load: vec![0; parts],
@@ -161,8 +156,19 @@ fn run() -> io::Result<i32> {
     }
     let mut state = State::read(&dir, parts)?;
     if mode == "summarize" {
+        let mut incomplete = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            if let Some(binary) = name.to_str().and_then(|name| name.strip_prefix("pending-")) {
+                incomplete.push(binary.to_owned());
+            }
+        }
+        incomplete.sort_unstable();
+        for name in &incomplete {
+            eprintln!("test-part: {name} began but has no confirmed result");
+        }
         state.summarize(&dir)?;
-        return Ok(0);
+        return Ok(i32::from(!incomplete.is_empty()));
     }
     if mode != "run" {
         return Err(io::Error::other("unknown runner mode"));
@@ -180,11 +186,16 @@ fn run() -> io::Result<i32> {
     let stem = name.strip_suffix(".exe").unwrap_or(name);
     let label = stem.rsplit_once('-').map_or(stem, |(label, _)| label);
 
-    // Cargo invokes the runner serially within a part. Leave the name before launching
-    // anything, and clear it only after the inventory and counted results are committed.
-    replace(&dir, "pending", name)?;
+    // Cargo invokes each binary serially within a part. The assignment is committed
+    // before executing any tests, so even a failed binary contributes to later placement.
+    let pending = dir.join(format!("pending-{name}"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)?;
     let tests = list(&exe)?;
     let selected = state.assign(label, &tests, part)?;
+    state.record(&dir)?;
     println!(
         "test-part: {label}: {} of {} tests",
         selected.len(),
@@ -214,7 +225,7 @@ fn run() -> io::Result<i32> {
     }
     state.exits.push(code);
     state.record(&dir)?;
-    fs::remove_file(dir.join("pending"))?;
+    fs::remove_file(pending)?;
     Ok(code)
 }
 
