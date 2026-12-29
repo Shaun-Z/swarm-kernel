@@ -7,12 +7,12 @@
 #                                               read what the parts wrote to $GITHUB_OUTPUT, as
 #                                               JSON, on stdin: together they must be the whole
 #
-# Cargo builds and starts the test binaries as always, but through this script as its runner,
+# Cargo builds the test binaries as always and starts them through the shard runner,
 # so each has the directory and the environment that it always has. The runner asks the binary
 # for its tests and gives them to the parts. All tests of a binary go to the part that has the
 # least to do so far, so that they run beside each other there: one test alone leaves the other
 # processors idle. Only a binary that takes longer than a part is shared by all, test by test.
-# How long a binary takes is a guess from its number of tests, except for those in `seconds`.
+# How long a binary takes is a guess from its number of tests, except for the measured weights in test-part-runner.rs.
 # That list says only where a test runs. A binary that is not in it, or that is gone, changes
 # nothing about the rule that each test is in exactly one part. The doc tests go to the last part.
 #
@@ -34,6 +34,8 @@
 # tests, starts another test than the chosen one, or skips the same binary in every part. So
 # whoever changes this script runs all parts and a full `cargo test --workspace --locked`, and
 # compares them by test binary and test name: each test once, with the same result.
+# The Bash entry point runs once per part. Cargo starts the native runner directly
+# for each binary, including on Windows ARM64, without an intervening Bash process.
 # With nounset, Bash 3.2 treats empty arrays as unbound.
 set -eo pipefail
 
@@ -76,158 +78,9 @@ list_digest() {
     fi
 }
 
-# seconds <binary> <tests>: the larger elapsed time from the two Windows targets in
-# run 52514851317. Binaries with a small timing difference from the default use the
-# estimate. "shared" permits splitting a binary across the parts.
-seconds() {
-    case $1 in
-        damaged_swarm) echo 7104 shared ;;
-        authority_change) echo 2689 ;;
-        verifier_leaked_two_damage) echo 1933 ;;
-        verifier_switch) echo 1119 ;;
-        one_commit) echo 999 ;;
-        handed_back) echo 969 ;;
-        left_over) echo 953 ;;
-        verifier_nobodys) echo 794 ;;
-        settle_reads) echo 652 ;;
-        verifier_damage) echo 534 ;;
-        verifier_reconcile_reads) echo 512 ;;
-        held_writes) echo 450 ;;
-        downgrade) echo 415 ;;
-        lost_race) echo 360 ;;
-        session_move) echo 329 ;;
-        verifier_leaked_walk) echo 301 ;;
-        stale_index) echo 297 ;;
-        one_way_in) echo 287 ;;
-        timer_shares) echo 261 ;;
-        verifier_gate) echo 259 ;;
-        verifier_one_commit) echo 246 ;;
-        verifier_used_members) echo 239 ;;
-        verifier_second_run) echo 232 ;;
-        older_rows) echo 215 ;;
-        verifier_timer_wakes) echo 211 ;;
-        timer_instants) echo 200 ;;
-        verifier_timer_full) echo 188 ;;
-        mode_drivers) echo 176 ;;
-        verifier_session_members) echo 157 ;;
-        verifier_credential_member) echo 148 ;;
-        verifier_interleaved) echo 144 ;;
-        verifier_approval) echo 140 ;;
-        closed_connection) echo 138 ;;
-        removing_power) echo 134 ;;
-        verifier_open_deliveries) echo 124 ;;
-        timer_slices) echo 115 ;;
-        verifier_handback_exposed) echo 107 ;;
-        verifier_leaked_two) echo 96 ;;
-        verifier_switch_rows) echo 95 ;;
-        damaged_identity) echo 85 ;;
-        frame_limits) echo 81 ;;
-        verifier_timer_bound) echo 81 ;;
-        visibility) echo 80 ;;
-        vectors) echo 73 ;;
-        verifier_past_sessions) echo 71 ;;
-        verifier_settle_passes) echo 71 ;;
-        manifest) echo 70 ;;
-        session_members) echo 67 ;;
-        verifier_turns) echo 66 ;;
-        verifier_settle_stranger) echo 64 ;;
-        lease_selection) echo 63 ;;
-        shown) echo 61 ;;
-        timer_turns) echo 53 ;;
-        verifier_damaged_driver) echo 52 ;;
-        vector_runner) echo 50 ;;
-        revocation_damage) echo 48 ;;
-        verifier_inbox_bytes) echo 45 ;;
-        intent_evidence) echo 42 ;;
-        verifier_timer_turns) echo 42 ;;
-        switch_approval) echo 38 ;;
-        verifier_consumed) echo 37 ;;
-        verifier_inbox) echo 36 ;;
-        verifier_marks_told) echo 36 ;;
-        leaked_token) echo 35 ;;
-        verifier_hint) echo 32 ;;
-        settlement_evidence) echo 30 ;;
-        suspended) echo 30 ;;
-        verifier_no_native) echo 30 ;;
-        credential_events) echo 28 ;;
-        credential_attack) echo 26 ;;
-        verifier_leaked) echo 25 ;;
-        verifier_removal) echo 25 ;;
-        *) echo $((1 + $2 / 2)) ;;
-    esac
-}
-
 # add <file> <n>: adds to a count of this part.
 add() {
     echo $(($(cat "$1") + $2)) >"$1"
-}
-
-# What cargo starts for each test binary.
-one() {
-    local state=$1 part=$2 parts=$3 exe=$4
-    shift 4
-    # Until this ends well, the part is not complete.
-    local name label before line i
-    name=${exe##*[/\\]}
-    echo "$name" >>"$state/open"
-    label=${name%.exe}
-    label=${label%-*}
-    if command -v cygpath >/dev/null; then exe=$(cygpath -u "$exe"); fi
-
-    "$exe" --list >"$state/raw" || die "$name cannot list its tests"
-    names <"$state/raw" >"$state/names" || die "$name: the list of tests is not complete"
-    local all=()
-    while IFS= read -r line; do all+=("$line"); done <"$state/names"
-    before=$(cat "$state/total")
-    add "$state/total" "${#all[@]}"
-    # The parts, first the one with the least to do; of equal ones the first.
-    local load=() order=() mine=() weight shared p
-    while IFS= read -r line; do load+=("$line"); done <"$state/load"
-    read -r weight shared <<<"$(seconds "$label" "${#all[@]}")"
-    while IFS= read -r line; do order+=("$line"); done < <(
-        for p in "${!load[@]}"; do echo "${load[p]} $p"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2
-    )
-    ((${#order[@]} == parts)) || die "$name: ${#order[@]} parts instead of $parts"
-    if ((${#all[@]} == 0)); then
-        order=()
-    elif [[ -n $shared ]]; then
-        weight=$((weight / parts))
-    else
-        order=("${order[0]}")
-    fi
-    for p in "${order[@]}"; do load[p]=$((load[p] + weight)); done
-    printf '%s\n' "${load[@]}" >"$state/load"
-    for i in "${!all[@]}"; do
-        [[ ${all[i]} =~ ^[A-Za-z0-9_:]+$ ]] || die "$name: unexpected name of a test: ${all[i]}"
-        line="$((before + i)) $label ${all[i]}"
-        echo "$line" >>"$state/list"
-        if ((order[i % ${#order[@]}] == part - 1)); then
-            mine+=("${all[i]}")
-            echo "$line" >>"$state/mine"
-        fi
-    done
-    echo "test-part: $label: ${#mine[@]} of ${#all[@]} tests"
-    add "$state/chosen" "${#mine[@]}"
-
-    # A command line on Windows has at most 32,767 characters.
-    local status=0 code size chosen got
-    while ((${#mine[@]} > 0)); do
-        chosen=() size=0
-        while ((${#mine[@]} > ${#chosen[@]})) && ((size < 24000)); do
-            line=${mine[${#chosen[@]}]}
-            chosen+=("$line")
-            size=$((size + ${#line} + 1))
-        done
-        mine=("${mine[@]:${#chosen[@]}}")
-        code=0
-        "$exe" --exact "${chosen[@]}" "$@" | tee "$state/out" || code=$?
-        got=$(results <"$state/out") || die "$name ended without a result"
-        ((got == ${#chosen[@]})) || die "$name: $got results for ${#chosen[@]} tests"
-        add "$state/ran" "$got"
-        if ((code != 0)); then status=$code; fi
-    done
-    echo "$name" >>"$state/ended"
-    return "$status"
 }
 
 run() {
@@ -236,17 +89,19 @@ run() {
     number "$parts"
     ((part <= parts)) || die "there is no part $part of $parts"
     local tool
-    for tool in awk cargo cat cmp cut dirname basename mktemp paste rm rustc sed sort tee tr wc; do
+    for tool in awk cargo cat cut dirname mkdir mktemp paste rm rustc sed tee tr wc; do
         command -v "$tool" >/dev/null || die "required tool is missing: $tool"
     done
     command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
         die "required tool is missing: sha256sum or shasum"
-    local state host bash=$BASH self status=0 broken=0
+    local state host native source status=0 runner_root
+    runner_root="${CARGO_TARGET_DIR:-target}/test-part"
+    mkdir -p "$runner_root"
     # Not local: the trap runs after this function.
-    part_state=$(mktemp -d "${TMPDIR:-/tmp}/swarm-test.XXXXXXXX")
+    part_state=$(mktemp -d "$runner_root/run.XXXXXXXX")
     trap 'rm -rf "$part_state"' EXIT
-    state=$part_state
-    self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    state=$(cd "$part_state" && pwd)
+    source=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-part-runner.rs
     # For every call of cargo below, so that nothing is built twice.
     local crate profile=()
     if [[ -z ${CARGO_PROFILE_TEST_OPT_LEVEL:-} ]]; then
@@ -256,26 +111,28 @@ run() {
         done
     fi
     export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
-    : >"$state/list" >"$state/mine" >"$state/open" >"$state/ended"
-    for i in total chosen ran; do echo 0 >"$state/$i"; done
-    for ((i = 0; i < parts; i++)); do echo 0; done >"$state/load"
     host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
     [[ -n $host ]] || die "rustc names no host"
-    # Windows would find its own bash first, and that one is for WSL.
+    native="$state/test-part-runner"
+    if [[ $host == *-windows-* ]]; then
+        native="$native.exe"
+    fi
     if command -v cygpath >/dev/null; then
-        bash=$(cygpath -m /usr/bin/bash.exe)
-        self=$(cygpath -m "$self")
+        source=$(cygpath -m "$source")
+        native=$(cygpath -m "$native")
         state=$(cygpath -m "$state")
     fi
-    [[ "$bash$self$state" != *[\'$'\n']* ]] || die "a path has a quote or a line break"
-    # In a file, because Git's bash rewrites arguments that look like paths.
+    [[ "$native$state" != *[\'$'\n']* ]] || die "a path has a quote or a line break"
+    rustc --edition=2024 --target "$host" -D warnings "$source" -o "$native"
+    # Use the native binary directly both to run tests and to materialize the inventory
+    # after Cargo. In a file, because Git's bash rewrites arguments that look like paths.
     cat >"$state/runner.toml" <<TOML
 [target.$host]
-runner = ['$bash', '$self', 'one', '$state', '$part', '$parts']
+runner = ['$native', 'run', '$state', '$parts', '$part']
 TOML
-    # Without --no-fail-fast one failing binary would hide the results of the others.
     cargo "${profile[@]}" --config "$state/runner.toml" test --workspace --locked --no-fail-fast --tests || status=$?
-    cmp -s "$state/open" "$state/ended" || broken=1
+    "$native" summarize "$state" "$parts" || die "not every test binary gave its results"
+    if [[ $status == 0 && $(cat "$state/failed") == 1 ]]; then status=1; fi
 
     cargo "${profile[@]}" test --workspace --locked --doc -- --list >"$state/raw" || die "no list of doc tests"
     names <"$state/raw" >"$state/names" || die "the list of doc tests is not complete"
@@ -296,7 +153,6 @@ TOML
     total=$(cat "$state/total") chosen=$(cat "$state/chosen") ran=$(cat "$state/ran")
     digest=$(list_digest "$state/list" | cut -d' ' -f1)
     echo "test-part: part $part of $parts: chose $chosen of $total tests, $ran results, list $digest"
-    ((broken == 0)) || die "not every test binary gave its results: see above"
     ((chosen > 0)) || die "this part has no tests"
     ((ran == chosen)) || die "$ran results for $chosen tests"
     # Also when a test failed: the part is complete, and it is red by itself.
@@ -349,7 +205,6 @@ check() {
 }
 
 case "${1:-} $#" in
-    'one '*) shift && one "$@" ;;
     'run 3') run "$2" "$3" ;;
     'check '*) shift && (($# > 0)) && check "$@" ;;
     *) die "usage: test-part.sh run <part> <parts> | check <parts> <target>..." ;;
