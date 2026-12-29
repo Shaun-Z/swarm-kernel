@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::OperationId;
 
-use crate::envelope::{Named, Object, checked_or, typed_or};
+use crate::envelope::{Named, Object, Runs, checked_or, typed_or};
 use crate::ext_paseo::{handback, plan, register, shadow, switch};
 use crate::handshake::{CapabilityName, ClientRole};
 use crate::text::Str;
@@ -96,6 +96,30 @@ impl ExtMethod {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
             }
             _ => role == ClientRole::Operator,
+        }
+    }
+
+    /// When a request runs, as [`crate::envelope::Method::runs`] says. Each method is named.
+    pub const fn runs(self) -> Runs {
+        match self {
+            ExtMethod::SwarmRegister
+            | ExtMethod::ShadowWindowOpen
+            | ExtMethod::ShadowWindowClose
+            | ExtMethod::ShadowWindowDiscard
+            | ExtMethod::ShadowSubmit
+            | ExtMethod::ShadowGap
+            | ExtMethod::ShadowReport
+            | ExtMethod::ShadowWindows
+            | ExtMethod::ShadowStages
+            | ExtMethod::SwarmModeGet
+            | ExtMethod::PlacementChange
+            | ExtMethod::SwarmModeBegin
+            | ExtMethod::SwarmModeSettle
+            | ExtMethod::SwarmModeCommit
+            | ExtMethod::SwarmModeAbort
+            | ExtMethod::SwarmHandbackGet
+            | ExtMethod::SwarmHandbackConsume
+            | ExtMethod::SwarmModeManifest => Runs::InItsTurn,
         }
     }
 

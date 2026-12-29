@@ -261,6 +261,66 @@ impl Method {
             | Method::IntentList => matches!(role, ClientRole::Operator | ClientRole::Driver),
         }
     }
+
+    /// Each method is named here, so that a new one is not forgotten. One whose answer or effect
+    /// settles what became of earlier requests of the same principal belongs behind them.
+    pub const fn runs(self) -> Runs {
+        match self {
+            // It ends the leases of the attachment before, and an earlier report needs its lease.
+            Method::DriverAttach
+            // Nothing that it calls `absent` may be carried out afterwards.
+            | Method::OperationLookup => Runs::BehindEarlier,
+            Method::Extension(m) => m.runs(),
+            Method::Hello
+            | Method::Auth
+            | Method::PolicyCommit
+            | Method::PolicyGet
+            | Method::SwarmCreate
+            | Method::SessionBind
+            | Method::MessageSend
+            | Method::MessageGet
+            | Method::MessageList
+            | Method::DriverLease
+            | Method::DriverReport
+            | Method::DriverReconcile
+            | Method::DriverOccupancy
+            | Method::DriverAvailability
+            | Method::DeliveryResolve
+            | Method::SwarmList
+            | Method::MemberSpawn
+            | Method::MemberApprove
+            | Method::MemberReject
+            | Method::MemberTerminate
+            | Method::LineageGet
+            | Method::MemberProposals
+            | Method::DriverIntents
+            | Method::DriverIntentReport
+            | Method::IntentResolve
+            | Method::IntentList
+            | Method::MemberReset
+            | Method::MemberRelease
+            | Method::CapabilityCheck
+            | Method::SwarmStatus
+            | Method::DriverDetach
+            | Method::SessionEnd
+            | Method::SessionOpen
+            | Method::SessionCredentialIssue
+            | Method::SessionCredentialRevoke
+            | Method::SessionInfo
+            | Method::SessionMembers
+            | Method::MessageAck
+            | Method::MessageInbox => Runs::InItsTurn,
+        }
+    }
+}
+
+/// When a request runs, among those of the same principal on several connections (SPEC §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    InItsTurn,
+    /// Behind everything of the principal that was read before it: its answer or effect settles
+    /// what became of that.
+    BehindEarlier,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

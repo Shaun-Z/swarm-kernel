@@ -192,8 +192,8 @@ impl<T> Turns<T> {
         self.pop_after_older(|_| false)
     }
 
-    /// The same, but a request of a driver that `waits` comes behind everything older of the same
-    /// driver, on any of its connections. An older one runs in its place, so its turn is not lost.
+    /// The same, but one that `waits` comes behind everything older of the same payer and member,
+    /// on any of their connections. An older one runs in its place, so its turn is not lost.
     ///
     /// What comes later does not hold it up: the oldest of them waits for none.
     pub(crate) fn pop_after_older(&mut self, waits: impl Fn(&T) -> bool) -> Option<(Place, T)> {
@@ -209,7 +209,7 @@ impl<T> Turns<T> {
             conn,
         };
         let mut place = at(conn);
-        if conns.waiting.len() > 1 && matches!(payer, Payer::Driver(_)) {
+        if conns.waiting.len() > 1 {
             let came = |p: &Place| self.queues.get(p)?.front().map(|(n, _)| *n);
             let oldest = (conns.waiting.iter().map(|(_, c)| at(*c)))
                 .min_by_key(|p| came(p).unwrap_or(u64::MAX))?;

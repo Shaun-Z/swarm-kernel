@@ -10,7 +10,7 @@ use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECT
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
+use swarm_kernel_proto::envelope::{self, Envelope, Method, Params, Runs};
 use swarm_kernel_proto::ext_paseo::shadow::{
     ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
 };
@@ -170,14 +170,10 @@ fn request_id(payload: &[u8]) -> Option<u64> {
     }
 }
 
-fn is_attach(payload: &[u8]) -> bool {
-    matches!(
-        envelope::decode(payload),
-        Ok(Envelope::Request {
-            method: Method::DriverAttach,
-            ..
-        })
-    )
+/// Whether it runs behind everything older of its principal (SPEC §8).
+fn comes_behind(payload: &[u8]) -> bool {
+    matches!(envelope::decode(payload),
+        Ok(Envelope::Request { method, .. }) if method.runs() == Runs::BehindEarlier)
 }
 
 fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
@@ -363,9 +359,9 @@ impl<S: Store> Engine<S> {
 
     /// Runs the request whose turn it is.
     fn turn(&mut self) -> bool {
-        // A new attachment ends the leases of the one before, so a report that the driver sent on
-        // its last connection has to come first, also while the kernel has not seen its end yet.
-        let next = (self.turns).pop_after_older(|w| is_attach(&w.payload));
+        // Whoever logs in again after a lost connection asks or attaches while the kernel may not
+        // have seen the end of the old one. What it had sent there has to come first.
+        let next = (self.turns).pop_after_older(|w| comes_behind(&w.payload));
         let Some((place, Waiting { payload, id })) = next else {
             return false;
         };
@@ -421,7 +417,7 @@ impl<S: Store> Engine<S> {
     /// none of its Swarms is open at the same moment. A Swarm opens in two ways only:
     /// - A connection with an attachment to it closes. The attachment ends with that, and a new
     ///   one needs a `driver.attach`, which waits behind every older request that has waited for
-    ///   the Swarm ([`Self::attaches_early`]). So only the attachments that were there are left.
+    ///   the Swarm ([`Self::comes_early`]). So only the attachments that were there are left.
     /// - A request asks for the first time for a Swarm that failed before. It does not try one for
     ///   which a parked request has waited ([`Service::waits_beside`]).
     ///
@@ -442,10 +438,13 @@ impl<S: Store> Engine<S> {
             held.insert(*conn)
                 && match p {
                     Parked::Request {
-                        waits_for, params, ..
+                        waits_for,
+                        method,
+                        params,
+                        ..
                     } => {
                         !waits_for.iter().any(|s| self.service.is_unsettled(s))
-                            && !self.attaches_early(*conn, params, at)
+                            && !self.comes_early(*conn, *method, params, at)
                     }
                     Parked::Frame { .. } => true,
                 }
@@ -471,20 +470,36 @@ impl<S: Store> Engine<S> {
         self.end_if_through(conn);
     }
 
-    /// Whether `params` attach to a Swarm for which a request before the place `at` has waited, or
-    /// which the timer has to reach first, or before what the same driver has there on another
-    /// connection: a report must not find that its lease has ended with the attachment.
-    fn attaches_early(&self, conn: u64, params: &Params, at: usize) -> bool {
+    /// Whether the request may not run yet, because
+    /// - it has to come behind what the same principal has before the place `at` on another
+    ///   connection ([`Method::runs`]), or
+    /// - it attaches to a Swarm for which a request before that place has waited, or which the timer
+    ///   has to reach first.
+    fn comes_early(&self, conn: u64, method: Method, params: &Params, at: usize) -> bool {
+        let Some(state) = self.conns.get(&conn) else {
+            return false;
+        };
+        let whose = |conn, state: &ConnState| {
+            let place = state.place(conn);
+            (place.payer, place.member)
+        };
+        let older = || {
+            let mine = whose(conn, state);
+            (self.parked.iter().take(at)).any(|(c, _)| {
+                *c != conn && (self.conns.get(c)).is_some_and(|s| whose(*c, s) == mine)
+            })
+        };
+        if method.runs() == Runs::BehindEarlier && older() {
+            return true;
+        }
         let Params::DriverAttach(p) = params else {
             return false;
         };
-        let payer = |conn: &u64, c: &ConnState| c.place(*conn).payer;
-        let mine = self.conns.get(&conn).map(|c| payer(&conn, c));
-        awaited(self.parked.iter().take(at), &p.swarm_id.0)
-            || self.service.awaits_pass(&p.swarm_id.0)
-            || (self.parked.iter().take(at)).any(|(c, _)| {
-                *c != conn && (self.conns.get(c)).is_some_and(|s| Some(payer(c, s)) == mine)
-            })
+        let swarm = &p.swarm_id.0;
+        // A driver that may not see the Swarm need not wait, and learns nothing of it. So that is
+        // read whether somebody waits or not.
+        (state.conn.caller()).is_some_and(|c| self.service.caller_sees_swarm(c, swarm))
+            && (awaited(self.parked.iter().take(at), swarm) || self.service.awaits_pass(swarm))
     }
 
     /// What the service thread does between two looks at its messages: the request whose turn it
@@ -721,11 +736,7 @@ impl<S: Store> Engine<S> {
                 let parked = &self.parked;
                 let waits_for = (self.service)
                     .waits_beside(caller, &params, true, |s| awaited(parked.iter(), s));
-                // A driver that may not see the Swarm need not wait, and learns nothing of it. So
-                // that is read whether somebody waits or not.
-                let early = matches!(&params, Params::DriverAttach(p)
-                    if self.service.caller_sees_swarm(caller, &p.swarm_id.0))
-                    && self.attaches_early(conn, &params, at);
+                let early = self.comes_early(conn, method, &params, at);
                 if waits_for.is_empty() && !early {
                     self.execute(conn, req, method, params, None);
                 } else {
@@ -2562,12 +2573,13 @@ mod tests {
             }
         }
 
-        /// One driver with up to four connections attaches, reports, leases and closes in a random
-        /// order, beside an operator. No attach runs while something older of the driver waits,
-        /// also when that is parked, or when another attach waits too. And everything ends.
+        /// One driver with up to four connections attaches, asks for an operation, reports, leases
+        /// and closes in a random order, beside an operator. No attach and no look-up runs while
+        /// something older of the driver waits, also when that is parked, or when another of them
+        /// waits too. So nothing that a look-up calls `absent` runs later. And everything ends.
         #[test]
         #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
-        fn no_attach_runs_before_something_older() {
+        fn no_attach_and_no_lookup_runs_before_something_older() {
             fn waits<S: Store>(e: &Engine<S>) -> BTreeSet<u64> {
                 let parked = e.parked.iter().map(|(_, p)| match p {
                     Parked::Request { id, .. } => *id,
@@ -2575,8 +2587,8 @@ mod tests {
                 });
                 parked.chain(e.turns.all().map(|w| w.id.unwrap())).collect()
             }
-            // How often an attach had to wait for a parked one, for a full connection, for another
-            // attach.
+            // How often one had to wait for a parked one, for a full connection, for another one
+            // that waits too.
             let mut met = [0; 3];
             for seed in 1..=5_u64 {
                 let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -2592,12 +2604,12 @@ mod tests {
                 kit.engine.limits.tick_interval = Duration::ZERO;
                 let (mut beat, mut last, mut next) = (Beat::new(), 0, 100);
                 let mut open = vec![DRIVER, STAYS];
-                // Every request of the driver, and whether it attaches.
+                // Every request of the driver, and whether it has to come behind the older ones.
                 let mut mine: BTreeMap<u64, bool> = BTreeMap::new();
                 for step in 0..700 {
                     let conn = open.get(usize::try_from(r(4)).unwrap()).copied();
                     let mut asks = Vec::new();
-                    match (if step < 300 { r(14) } else { 13 }, conn) {
+                    match (if step < 300 { r(15) } else { 13 }, conn) {
                         (0 | 1, None) => {
                             next += 1;
                             kit.connect(next, DRIVER, 1);
@@ -2634,6 +2646,15 @@ mod tests {
                             let list = (conn, "swarm.list", serde_json::json!({}));
                             asks.extend(std::iter::repeat_n(list, 64));
                         }
+                        (14, Some(conn)) => {
+                            asks.push((
+                                conn,
+                                "operation.lookup",
+                                serde_json::json!({
+                                "method": "driver.attach",
+                                "operation_id": format!("o{}", r(300))}),
+                            ));
+                        }
                         (7, _) => asks.push((OPERATOR, "swarm.list", serde_json::json!({}))),
                         (what, _) => {
                             let before = waits(&kit.engine);
@@ -2667,7 +2688,10 @@ mod tests {
                     for (conn, method, params) in asks {
                         last += 1;
                         if conn != OPERATOR {
-                            mine.insert(last, method == "driver.attach");
+                            mine.insert(
+                                last,
+                                matches!(method, "driver.attach" | "operation.lookup"),
+                            );
                         }
                         kit.waits(conn, last, method, &params);
                     }
