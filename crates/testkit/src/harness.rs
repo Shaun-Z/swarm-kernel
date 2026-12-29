@@ -91,8 +91,8 @@ impl Response {
 pub struct NoTokens;
 
 impl TokenVerifier for NoTokens {
-    fn verify(&self, _token: &[u8; 32]) -> Option<Login> {
-        None
+    fn verify(&self, _token: &[u8; 32]) -> Result<Login, KernelError> {
+        Err(KernelError::Unauthenticated)
     }
 }
 

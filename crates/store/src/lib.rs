@@ -3352,6 +3352,29 @@ impl PrincipalStore for SqliteStore {
         self.principal_found(|c| live_principal_in(c, id))
     }
 
+    fn callers_readable(&self) -> Result<(), StoreError> {
+        self.read_at_login("principal", |c| {
+            for table in [
+                "principals",
+                "grants",
+                "credentials",
+                "sessions",
+                "swarm_authority",
+                "policies",
+                "lineage",
+            ] {
+                let sql = format!("SELECT EXISTS (SELECT 1 FROM {table})");
+                c.query_row(&sql, [], |r| r.get::<_, bool>(0))
+                    .map_err(|e| sql_err(&e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn last_failure(&self) -> Option<i32> {
+        codec::LAST_FAILURE.get()
+    }
+
     fn principal_by_token(
         &self,
         token_hash: &[u8; 32],

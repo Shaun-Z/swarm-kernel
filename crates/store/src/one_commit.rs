@@ -200,6 +200,10 @@ impl SqliteStore {
     /// A transaction that does not begin or end says nothing about the ledger.
     fn run(&self, sql: &str) -> Result<(), StoreError> {
         let done = self.conn.execute_batch(sql);
-        done.map_err(|_| StoreError::Unavailable)
+        done.map_err(|e| {
+            let number = e.sqlite_error().map(|f| f.extended_code);
+            crate::codec::LAST_FAILURE.set(number);
+            StoreError::Unavailable
+        })
     }
 }

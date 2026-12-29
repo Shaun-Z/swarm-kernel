@@ -44,8 +44,12 @@ impl std::fmt::Debug for KernelHello {
 
 /// Resolves a bearer token to the principal it was issued to. Implementations compare
 /// tokens in constant time and never log them.
+///
+/// # Errors
+/// [`KernelError::Unauthenticated`] for every token that stands for nobody, and
+/// [`KernelError::NOT_READ`] for every token while nobody can read whose it is.
 pub trait TokenVerifier {
-    fn verify(&self, token: &[u8; 32]) -> Option<Login>;
+    fn verify(&self, token: &[u8; 32]) -> Result<Login, KernelError>;
 }
 
 /// What a token stands for. The answer names only the principal (SPEC §5): the number of
@@ -248,11 +252,10 @@ impl PreAuth {
             // A session credential (SPEC §15.3).
             ClientRole::Session => PrincipalKind::Session,
         };
-        let Some(login) = tokens
-            .verify(token)
-            .filter(|r| r.principal.kind == expected && r.principal.is_valid())
-        else {
-            return close(Some(id), &KernelError::Unauthenticated);
+        let login = match tokens.verify(token) {
+            Ok(r) if r.principal.kind == expected && r.principal.is_valid() => r,
+            Ok(_) => return close(Some(id), &KernelError::Unauthenticated),
+            Err(e) => return close(Some(id), &e),
         };
         let answer = AuthResult {
             principal: login.principal.clone(),
@@ -298,15 +301,16 @@ mod tests {
 
     struct OneToken;
     impl TokenVerifier for OneToken {
-        fn verify(&self, token: &[u8; 32]) -> Option<Login> {
-            (token == &[0x33; 32]).then(|| Login {
+        fn verify(&self, token: &[u8; 32]) -> Result<Login, KernelError> {
+            let login = (token == &[0x33; 32]).then(|| Login {
                 principal: Principal::new(
                     PrincipalKind::Driver,
                     "drv_0123456789ABCDEFGHJKMNPQRS".into(),
                     None,
                 ),
                 scopes: vec![Str(SwarmId::from_u128(1))],
-            })
+            });
+            login.ok_or(KernelError::Unauthenticated)
         }
     }
 

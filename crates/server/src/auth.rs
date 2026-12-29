@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use sha2::{Digest, Sha256};
+use swarm_kernel_core::KernelError;
 use swarm_kernel_core::credential::{CredentialState, CredentialStore};
 use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
@@ -70,6 +71,8 @@ pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore + DamageSto
     /// verifies (refuse when uncertain).
     now: Option<WallMs>,
     expired: Cell<Option<CredentialId>>,
+    /// The ledger could not be read, so nobody knows whose the token is.
+    unread: Cell<bool>,
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> std::fmt::Debug
@@ -87,6 +90,7 @@ impl<'a, S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'a
             epoch: Cell::new(None),
             now: None,
             expired: Cell::new(None),
+            unread: Cell::new(false),
         }
     }
 
@@ -103,6 +107,20 @@ impl<'a, S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'a
         self.expired.get()
     }
 
+    /// Whether the ledger could not be read for the last token (SPEC §15.3).
+    pub fn unread(&self) -> bool {
+        self.unread.get()
+    }
+
+    /// What was read. Damage refuses, because identity is uncertain; a read that failed for
+    /// another reason is noted too.
+    fn read<T>(&self, read: Result<T, StoreError>) -> Option<T> {
+        if read.as_ref().is_err_and(StoreError::is_passing) {
+            self.unread.set(true);
+        }
+        read.ok()
+    }
+
     /// The credential epoch of the last verified principal.
     pub fn epoch(&self) -> Option<u64> {
         self.epoch.get()
@@ -115,7 +133,7 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
     /// is checked by the service, at authentication and at every request.
     fn verify_credential(&self, hash: &[u8; 32]) -> Option<Login> {
         let now = self.now?;
-        let (credential, stored) = self.store.credential_by_token(hash).ok()??;
+        let (credential, stored) = self.read(self.store.credential_by_token(hash))??;
         if !equal(&stored, hash) || credential.state != CredentialState::Live {
             return None;
         }
@@ -123,7 +141,7 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
             self.expired.set(Some(credential.credential_id));
             return None;
         }
-        if !self.store.credential_stands(&credential).ok()? {
+        if !self.read(self.store.credential_stands(&credential))? {
             return None;
         }
         let epoch = Positive::try_from(credential.epoch.get()).ok()?;
@@ -147,23 +165,34 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for PrincipalVerifier<'_, S> {
-    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
-        self.store.at_login(|| self.verify_token(token))
+    fn verify(&self, token: &[u8; 32]) -> Result<Login, KernelError> {
+        self.unread.set(false);
+        let login = self.store.at_login(|| {
+            let login = self.verify_token(token);
+            if login.is_none() && !self.unread.get() {
+                let _ = self.read(self.store.callers_readable());
+            }
+            login
+        });
+        match login {
+            Some(login) => Ok(login),
+            None if self.unread.get() => Err(KernelError::NOT_READ),
+            None => Err(KernelError::Unauthenticated),
+        }
     }
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S> {
     fn verify_token(&self, token: &[u8; 32]) -> Option<Login> {
         let hash = token_hash(token);
-        // Any store failure refuses: identity is uncertain.
-        let Some(record) = self.store.principal_by_token(&hash).ok()? else {
+        let Some(record) = self.read(self.store.principal_by_token(&hash))? else {
             return self.verify_credential(&hash);
         };
         let stored = record.token_hash?;
         if record.revoked || !equal(&stored, &hash) {
             return None;
         }
-        self.store.live_principal(&record.id).ok()??;
+        self.read(self.store.live_principal(&record.id))??;
         let principal = wire_principal(&record)?;
         self.epoch.set(Some(record.epoch));
         Some(Login {

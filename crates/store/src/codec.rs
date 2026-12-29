@@ -2,7 +2,7 @@
 //! integrity failure (`Corrupt`); SQLite errors map to typed store errors without
 //! exposing SQL, paths or content.
 
-use rusqlite::ErrorCode;
+use rusqlite::{ErrorCode, ffi};
 use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
@@ -18,20 +18,51 @@ pub fn missing() -> StoreError {
     StoreError::missing()
 }
 
+thread_local! {
+    /// SQLite's number of the last failure that says nothing about the ledger. Only for the log: a
+    /// store is used by one thread, and its errors do not say more.
+    pub(crate) static LAST_FAILURE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Maps a SQLite error. Corruption is explicit; constraint violations are a lost
-/// compare-and-set; anything else is reported as unavailable.
+/// compare-and-set. What says nothing about the ledger is `Unavailable`, and the rest `Unplaced`.
 pub fn sql_err(e: &rusqlite::Error) -> StoreError {
     match e {
+        // The file system says that the file is broken, or that a part of it is missing.
+        rusqlite::Error::SqliteFailure(f, _)
+            if [
+                ffi::SQLITE_IOERR_SHORT_READ,
+                ffi::SQLITE_IOERR_DATA,
+                ffi::SQLITE_IOERR_CORRUPTFS,
+            ]
+            .contains(&f.extended_code) =>
+        {
+            StoreError::Unplaced
+        }
         rusqlite::Error::SqliteFailure(f, _) => match f.code {
             ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::corrupt(),
             ErrorCode::ConstraintViolation => StoreError::Conflict,
-            _ => StoreError::Unavailable,
+            ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::OutOfMemory
+            | ErrorCode::OperationInterrupted
+            | ErrorCode::OperationAborted
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::DiskFull
+            | ErrorCode::CannotOpen
+            | ErrorCode::FileLockingProtocolFailed
+            | ErrorCode::PermissionDenied
+            | ErrorCode::ReadOnly => {
+                LAST_FAILURE.set(Some(f.extended_code));
+                StoreError::Unavailable
+            }
+            _ => StoreError::Unplaced,
         },
         rusqlite::Error::FromSqlConversionFailure(..)
         | rusqlite::Error::IntegralValueOutOfRange(..)
         | rusqlite::Error::InvalidColumnType(..)
         | rusqlite::Error::Utf8Error(..) => StoreError::corrupt(),
-        _ => StoreError::Unavailable,
+        _ => StoreError::Unplaced,
     }
 }
 

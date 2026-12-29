@@ -264,16 +264,19 @@ impl<S: Store> Service<S> {
     /// Whether a session `caller` whose token was just verified may log in. It reads more
     /// than the token's own row, and what it meets damaged marks no Swarm, because the
     /// caller is not authenticated yet.
-    pub fn login_current(&mut self, caller: &Caller) -> bool {
+    ///
+    /// # Errors
+    /// `unauthenticated`, or [`KernelError::NOT_READ`] while nobody can read it.
+    pub fn login_current(&mut self, caller: &Caller) -> Result<(), KernelError> {
         Together::new(self).0.login_reads_current(caller)
     }
 
-    fn login_reads_current(&mut self, caller: &Caller) -> bool {
+    fn login_reads_current(&mut self, caller: &Caller) -> Result<(), KernelError> {
         let earlier = (
             self.store.take_damage(),
             std::mem::take(&mut *self.damaged.met.borrow_mut()),
         );
-        let current = matches!(self.credential_current(caller), Ok(true));
+        let current = self.caller_stands(caller);
         let mut met = self.store.take_damage();
         met.append(&mut self.damaged.met.borrow_mut());
         let mut keep = earlier.1;

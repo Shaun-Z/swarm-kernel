@@ -361,8 +361,12 @@ impl<S: Store> Engine<S> {
             .conn
             .on_payload(payload, self.service.random(), &verifier);
         let epoch = verifier.epoch();
+        let unread = verifier.unread();
         if let (Some(id), Some(now)) = (verifier.expired(), now) {
             self.service.record_expiry(&id, now);
+        }
+        if unread || matches!(step, Step::Authenticated { .. }) {
+            self.service.callers_read(!unread);
         }
         // Every state change happens before the response is written: a client may send
         // its next request (or reuse the id) as soon as it reads the response.
@@ -444,23 +448,21 @@ impl<S: Store> Engine<S> {
                 };
                 // The member's state is the service's to read: a credential whose
                 // member ended is refused here as at every request (SPEC §15.3).
-                let session_dead = matches!(principal, Some(PrincipalRef::Session(_)))
-                    && authenticated_caller.is_none_or(|mut k| {
+                let refused = match (principal, authenticated_caller) {
+                    (Some(PrincipalRef::Session(_)), Some(mut k)) => {
                         k.credential_epoch = Some(epoch);
-                        !self.service.login_current(&k)
-                    });
+                        self.service.login_current(&k).err()
+                    }
+                    (Some(PrincipalRef::Session(_)), None) => Some(KernelError::Unauthenticated),
+                    _ => None,
+                };
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
-                if session_dead {
+                if let Some(e) = refused {
                     release();
                     if let Some(id) = request_id(payload) {
-                        send(
-                            &shared,
-                            &error_frame(id, &KernelError::Unauthenticated),
-                            false,
-                            budget,
-                        );
+                        send(&shared, &error_frame(id, &e), false, budget);
                     }
                     close(&shared);
                 } else if self.authenticated >= self.limits.authenticated

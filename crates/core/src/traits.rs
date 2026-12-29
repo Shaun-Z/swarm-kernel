@@ -202,8 +202,22 @@ pub enum StoreError {
     /// waits. The write has not begun.
     #[error("another process is writing to the ledger")]
     Locked,
+    /// A read or a write failed for a reason that says nothing about the stored data: the disk,
+    /// the memory, another process. It can work the next time.
     #[error("storage is unavailable")]
     Unavailable,
+    /// SQLite refused for a reason that nobody expects here. It can be damage.
+    #[error("storage failed for an unexpected reason")]
+    Unplaced,
+}
+
+impl StoreError {
+    /// Whether this only says that the ledger could not be read just now. Then nobody knows who
+    /// is calling. Whatever cannot be placed counts as damage (SPEC §15.3).
+    #[must_use]
+    pub const fn is_passing(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Locked | Self::Injected(_))
+    }
 }
 
 /// A message being admitted. The store allocates `origin_seq` and the delivery in one
@@ -1435,6 +1449,14 @@ pub trait PrincipalStore {
     /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record
     /// whether or not it may act.
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Reads a little from each table that says who is calling. An `auth` that is about to be
+    /// refused asks this, so that a failing ledger gives every token the same answer: otherwise
+    /// one that is found would fail in a later read, and one that is not would be refused.
+    fn callers_readable(&self) -> Result<(), StoreError>;
+    /// SQLite's number of the last failure of [`StoreError::is_passing`], for the log.
+    fn last_failure(&self) -> Option<i32> {
+        None
+    }
     /// The live (not revoked) principal whose current token hashes to `token_hash`.
     fn principal_by_token(
         &self,

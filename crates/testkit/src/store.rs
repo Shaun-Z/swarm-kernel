@@ -2142,6 +2142,10 @@ impl PrincipalStore for MemoryStore {
             .map(|p| principal_record(t, *id, p)))
     }
 
+    fn callers_readable(&self) -> Result<(), StoreError> {
+        self.read().map(|_| ())
+    }
+
     fn principal_by_token(
         &self,
         token_hash: &[u8; 32],

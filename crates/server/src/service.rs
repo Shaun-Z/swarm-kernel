@@ -101,6 +101,10 @@ impl<
 /// So many missed wake-ups are tried again in one step of the timer.
 const WAKES_AT_ONCE: usize = 128;
 
+/// So long no check of a caller may have failed before the log says that the ledger can be read
+/// again.
+const CALLERS_READ_AGAIN_MS: u64 = 10_000;
+
 /// Whose driver a missed `delivery.available` is for. At most one entry per queued
 /// delivery and per member.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -257,6 +261,8 @@ pub struct Service<S: Store> {
     pub(crate) under_way: Option<Pass>,
     /// The Swarm whose turn was the last one, for each kind of timer that a pass shares out.
     pub(crate) settled_last: BTreeMap<Step, SwarmId>,
+    /// When a check of a caller last failed because the ledger could not be read.
+    callers_unread: Option<MonoMs>,
     /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
     pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
@@ -328,6 +334,7 @@ impl<S: Store> Service<S> {
             unsettled: self.unsettled.clone(),
             under_way: self.under_way.clone(),
             settled_last: self.settled_last.clone(),
+            callers_unread: self.callers_unread,
             last_credential_prune: self.last_credential_prune,
             notes: self.notes.clone(),
             ext: self.ext.clone(),
@@ -594,6 +601,7 @@ impl<S: Store> Service<S> {
             unsettled: crate::settle::Unsettled::default(),
             under_way: None,
             settled_last: BTreeMap::new(),
+            callers_unread: None,
             notes: Vec::new(),
             ext: ExtState::default(),
             attachments: Default::default(),
@@ -739,15 +747,8 @@ impl<S: Store> Service<S> {
             let now = self.now();
             self.record_expiry(&id, now);
         }
-        match self.credential_current(caller) {
-            Ok(true) => {}
-            // Refuse when uncertain: a credential that cannot be read consistently
-            // is `unauthenticated`, never a partial answer (SPEC §15.3).
-            Ok(false) => return self.refused(KernelError::Unauthenticated),
-            Err(_) if caller.credential_id().is_some() => {
-                return self.refused(KernelError::Unauthenticated);
-            }
-            Err(e) => return self.refused(e),
+        if let Err(e) = self.caller_stands(caller) {
+            return self.refused(e);
         }
         // Observe the clock once, so every write of this request carries its time.
         self.now();
@@ -955,6 +956,48 @@ impl<S: Store> Service<S> {
         match read {
             Err(KernelError::CorruptStore(_)) => Ok(false),
             other => other,
+        }
+    }
+
+    /// The check of a caller at `auth` and before each request (SPEC §15.3). Refuse when
+    /// uncertain: a credential that cannot be read consistently is `unauthenticated`, never a
+    /// partial answer. Only a read that failed for a reason that passes says nothing about the
+    /// credential: nothing of the request has begun, and the caller tries again.
+    pub(crate) fn caller_stands(&mut self, caller: &Caller) -> Result<(), KernelError> {
+        let current = self.credential_current(caller);
+        let unread = current.as_ref().is_err_and(KernelError::is_passing);
+        self.callers_read(!unread);
+        match current {
+            Ok(true) => Ok(()),
+            _ if unread => Err(KernelError::NOT_READ),
+            _ => Err(KernelError::Unauthenticated),
+        }
+    }
+
+    /// Says in the log once when nobody can read who is calling, and once when that is over:
+    /// the callers only hear that they shall come later. It is over when a check succeeds and
+    /// none has failed for a while, so that a failure that comes and goes is no line each time.
+    pub fn callers_read(&mut self, read: bool) {
+        let now = self.mono();
+        match (read, self.callers_unread) {
+            (false, before) => {
+                self.callers_unread = Some(now);
+                if before.is_none() {
+                    let number = self.store.last_failure();
+                    let number =
+                        number.map_or_else(String::new, |n| format!(" (SQLite error {n})"));
+                    self.notes.push(format!(
+                        "the ledger cannot be read{number}, so nobody can check who is calling; \
+                         until that is over, callers get `busy`"
+                    ));
+                }
+            }
+            (true, Some(last)) if now.0 >= last.0.saturating_add(CALLERS_READ_AGAIN_MS) => {
+                self.callers_unread = None;
+                self.notes
+                    .push("the ledger can be read again; callers are checked as before".to_owned());
+            }
+            (true, _) => {}
         }
     }
 

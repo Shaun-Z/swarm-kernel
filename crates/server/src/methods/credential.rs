@@ -489,13 +489,15 @@ const MAX_EFFECTIVE_ENTRIES: usize = 32;
 impl<S: Store> Service<S> {
     /// The credential behind a session principal's request. [`Self::session_live`]
     /// ran before it; whatever cannot be read consistently now is `unauthenticated`,
-    /// never a partial answer (SPEC §15.3).
+    /// never a partial answer (SPEC §15.3). It is the first read of each method that a session
+    /// calls, so nothing has begun when it fails.
     pub(super) fn own_credential(&self, caller: &Caller) -> Result<OwnCredential, KernelError> {
         let id = caller.credential_id().ok_or(KernelError::Forbidden)?;
-        self.read_own_credential(caller, &id)
-            .ok()
-            .flatten()
-            .ok_or(KernelError::Unauthenticated)
+        match self.read_own_credential(caller, &id) {
+            Ok(Some(own)) => Ok(own),
+            Err(e) if e.is_passing() => Err(KernelError::NOT_READ),
+            Ok(None) | Err(_) => Err(KernelError::Unauthenticated),
+        }
     }
 
     fn read_own_credential(

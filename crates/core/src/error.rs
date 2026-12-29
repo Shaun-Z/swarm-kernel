@@ -329,6 +329,11 @@ pub enum KernelError {
     CorruptStore(Recorded),
     #[error("internal error")]
     Internal,
+    /// `internal` too: the ledger could not be read or written just now
+    /// ([`StoreError::is_passing`](crate::traits::StoreError::is_passing)). Before a request has
+    /// begun, the caller gets [`Self::NOT_READ`] instead.
+    #[error("internal error")]
+    Unread,
     /// A refusal under a rule of SPEC §14 or §15 with its closed reason (SPEC §14.13):
     /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`].
     #[error("{}", refusal_message(*.0))]
@@ -385,6 +390,18 @@ impl KernelError {
         KernelError::CorruptStore(Recorded(()))
     }
 
+    /// The answer while nobody can read who is calling (SPEC §15.3): the same one for every
+    /// token, and nothing of the request has begun.
+    pub const NOT_READ: Self = KernelError::Busy {
+        retry_after_ms: 1_000,
+    };
+
+    /// Whether the check of a caller failed only because the ledger could not be read just now.
+    #[must_use]
+    pub const fn is_passing(&self) -> bool {
+        matches!(self, KernelError::Unread | KernelError::Busy { .. })
+    }
+
     pub const fn code(&self) -> ErrorCode {
         match self {
             KernelError::Protocol(_) => ErrorCode::ProtocolError,
@@ -398,7 +415,7 @@ impl KernelError {
             KernelError::Busy { .. } => ErrorCode::Busy,
             KernelError::StaleLease => ErrorCode::StaleLease,
             KernelError::CorruptStore(_) => ErrorCode::CorruptStore,
-            KernelError::Internal => ErrorCode::Internal,
+            KernelError::Internal | KernelError::Unread => ErrorCode::Internal,
             KernelError::Refused(reason) => reason.code(),
             KernelError::SpawnRefused { .. } => Reason::SpawnRefused.code(),
             KernelError::SwarmExists { .. } => Reason::SwarmExists.code(),
@@ -428,9 +445,8 @@ impl From<crate::traits::StoreError> for KernelError {
             StoreError::Locked => KernelError::Busy {
                 retry_after_ms: 1_000,
             },
-            StoreError::Exhausted | StoreError::Injected(_) | StoreError::Unavailable => {
-                KernelError::Internal
-            }
+            StoreError::Injected(_) | StoreError::Unavailable => KernelError::Unread,
+            StoreError::Exhausted | StoreError::Unplaced => KernelError::Internal,
         }
     }
 }
