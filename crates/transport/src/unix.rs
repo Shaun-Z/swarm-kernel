@@ -2353,6 +2353,162 @@ mod tests {
             assert_eq!(kit.answer(7).as_deref(), Some("ok"));
         }
 
+        /// By the verifier: a request has to wait again, because a second Swarm opens while the
+        /// first one is settled. It keeps its place, on its connection and before others.
+        #[test]
+        fn a_request_that_waits_again_keeps_its_place() {
+            let mut kit = three_swarms();
+            for (conn, swarm) in [(100, THREE[0]), (101, THREE[1])] {
+                kit.attach(conn, DRIVER, swarm);
+            }
+            kit.engine.closed(100);
+            let all = [(6, 1), (6, 2), (7, 3)];
+            for (conn, id) in all {
+                if !kit.engine.conns.contains_key(&conn) {
+                    kit.connect(conn, OPERATOR, 1);
+                }
+                let list = serde_json::json!({"id": id, "method": "swarm.list", "params": {}});
+                let list = serde_json::to_vec(&list).unwrap();
+                kit.engine.frame(conn, list, Some(id));
+            }
+            let parked = |kit: &Kit| {
+                let id = |p: &Parked| match p {
+                    Parked::Request { id, .. } => *id,
+                    Parked::Frame { id, .. } => id.unwrap(),
+                };
+                let ids: Vec<_> = (kit.engine.parked.iter().map(|(c, p)| (*c, id(p)))).collect();
+                ids
+            };
+            assert_eq!(parked(&kit), all);
+            kit.engine.settle();
+            assert!(!kit.engine.service.is_settling());
+            kit.engine.closed(101);
+            for _ in 0..4 {
+                kit.engine.unpark();
+                assert_eq!(parked(&kit), all);
+            }
+            assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 3);
+            kit.engine.settle();
+            for left in 1..=3 {
+                kit.engine.unpark();
+                assert_eq!(parked(&kit), all[left..]);
+            }
+            assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
+        }
+
+        /// By the verifier: how many turns a request waits at most beside a driver that does its
+        /// best to hold it up, in random histories.
+        ///
+        /// The driver keeps two of four Swarms open whenever it can: it closes the connection
+        /// that serves one and attaches to one that is settled now. Others ask all the time, some
+        /// writes fail, and in every third history no write for the leases succeeds. Whoever
+        /// asks on a connection that stays is answered within `LIMIT` turns, the driver too.
+        fn churn(seed: u64) -> (u64, usize) {
+            use swarm_kernel_testkit::store::points;
+            const LIMIT: u64 = 40;
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut r = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                usize::try_from(x >> 11).unwrap().checked_rem(n).unwrap()
+            };
+            let (h, ids, _) = four_swarms();
+            let (faults, clock) = (h.faults.clone(), h.clock.clone());
+            let mut kit = Kit::over(h);
+            // Which connection serves a Swarm, which one asked to, and since when others wait.
+            let mut serves: BTreeMap<usize, u64> = [(3, STAYS)].into();
+            let mut attaching: BTreeMap<u64, usize> = BTreeMap::new();
+            let mut waits: BTreeMap<u64, u64> = BTreeMap::new();
+            let (mut next, mut worst, mut parked) = (100_u64, 0, 0);
+            kit.engine.closed(DRIVER);
+            let broken = seed.is_multiple_of(3);
+            // Every second one of these drivers makes no mistake.
+            let slips = seed.is_multiple_of(4) || seed % 4 == 3;
+            for turn in 0..150_u64 {
+                if broken {
+                    faults.arm(points::APPLY, u32::MAX);
+                } else if r(12) == 0 {
+                    faults.arm(points::APPLY, u32::try_from(r(3)).unwrap());
+                }
+                for (n, id) in ids.iter().enumerate() {
+                    // An attach to a Swarm that is open would only wait behind the others.
+                    let now = !kit.engine.service.is_unsettled(&id.parse().unwrap());
+                    let asked = attaching.values().any(|s| *s == n);
+                    let tries = if slips { r(8) != 0 } else { now };
+                    if !serves.contains_key(&n) && !asked && tries {
+                        next = next.saturating_add(1);
+                        kit.attach(next, DRIVER, id);
+                        attaching.insert(next, n);
+                        waits.insert(next, turn);
+                    }
+                }
+                let open = |kit: &Kit<_>| {
+                    let service: &Service<_> = &kit.engine.service;
+                    let ids = ids.iter().map(|id| id.parse().unwrap());
+                    ids.filter(|id| service.is_unsettled(id)).count()
+                };
+                while open(&kit) < 2 && !serves.is_empty() && (!slips || r(16) != 0) {
+                    let n = *serves.keys().nth(r(serves.len())).unwrap();
+                    kit.engine.closed(serves.remove(&n).unwrap());
+                }
+                for _ in 0..r(3) {
+                    next = next.saturating_add(1);
+                    let who = [OPERATOR, OBSERVER][r(2)];
+                    if r(3) == 0 {
+                        kit.ask(next, who, "swarm.list", serde_json::json!({}));
+                    } else {
+                        let p = serde_json::json!({"swarm_id": ids[r(4)]});
+                        kit.ask(next, OPERATOR, "swarm.status", p);
+                    }
+                    waits.insert(next, turn);
+                }
+                clock.advance([0, 1, 300, 1_000][r(4)]);
+                if kit.engine.service.is_settling() && (!slips || r(8) != 0) {
+                    kit.engine.settle();
+                } else {
+                    let _ = kit.engine.tick();
+                }
+                kit.engine.unpark();
+                parked = parked.max(kit.engine.parked.len());
+                for conn in waits.keys().copied().collect::<Vec<_>>() {
+                    let since = turn.saturating_sub(waits[&conn]);
+                    if let Some(code) = kit.answer(conn) {
+                        worst = worst.max(since);
+                        waits.remove(&conn);
+                        let n = attaching.remove(&conn);
+                        if let Some(n) = n.filter(|_| code == "ok") {
+                            serves.insert(n, conn);
+                        }
+                    } else {
+                        assert!(since < LIMIT, "seed {seed}: {conn} waits for {since} turns");
+                    }
+                }
+            }
+            (worst, parked)
+        }
+
+        fn churns(seeds: std::ops::Range<u64>) {
+            let env = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+            let first = env("SEED").unwrap_or(0);
+            let all: Vec<_> = seeds
+                .map(|seed| churn(first.saturating_add(seed)))
+                .collect();
+            let most = all.iter().map(|(_, parked)| parked).max();
+            println!("MEASURED turns {:?}, parked {most:?}", all.iter().max());
+            assert!(most > Some(&4), "nobody waited: {all:?}");
+        }
+
+        #[test]
+        fn whoever_comes_and_goes_holds_up_nobody_for_long_1() {
+            churns(0..6);
+        }
+
+        #[test]
+        fn whoever_comes_and_goes_holds_up_nobody_for_long_2() {
+            churns(6..12);
+        }
+
         /// The service thread settles by itself, and a kernel that is told to stop answers what
         /// waits for that.
         #[test]

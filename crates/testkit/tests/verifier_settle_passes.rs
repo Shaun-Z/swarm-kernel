@@ -614,6 +614,39 @@ mod tests {
         assert!(cuts > 3, "{cuts}");
     }
 
+    /// A driver principal is revoked while the leases of another connection wait in a Swarm where
+    /// it is attached: a pass leaves that Swarm out entirely, so the attachment there ends with the
+    /// next pass, and only once.
+    #[test]
+    fn a_revoked_driver_keeps_an_attachment_in_an_open_swarm_until_the_next_pass() {
+        let mut h = world();
+        for (who, connection) in [("0", 1), ("1", 2)] {
+            let p = json!({"swarm_id": SWARMS[0], "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": who});
+            ask(&mut h, who, connection, "driver.attach", &p).expect("attached");
+        }
+        // By another process: this kernel only finds it in the ledger.
+        let sql = "UPDATE principals SET revoked = 1, token_hash = NULL WHERE principal_id = ?1";
+        assert_eq!(ledger(&h).execute(sql, [DRIVERS[1]]), Ok(1));
+        h.service.connection_ended(ConnectionId(1));
+        let _ = h.take_notes();
+        let pass = |h: &mut H| {
+            while h.service.slice().1 == Next::GoOn {}
+            let notes = h.service.take_notes();
+            (notes.iter())
+                .filter(|n| n.contains("its attachments end"))
+                .count()
+        };
+        for _ in 0..3 {
+            assert_eq!(pass(&mut h), 0, "in a Swarm that waits");
+            assert!(is_open(&h, 0));
+        }
+        while h.service.is_settling() {
+            let _ = h.service.settle_some();
+        }
+        assert_eq!([pass(&mut h), pass(&mut h)], [1, 0]);
+    }
+
     fn histories(seeds: std::ops::Range<u64>) {
         let ready = world().prepared().expect("prepared");
         let first = std::env::var("SEED").map_or(0, |s| s.parse().expect("seed"));

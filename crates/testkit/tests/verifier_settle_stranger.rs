@@ -300,4 +300,172 @@ mod tests {
             told.join("\n")
         );
     }
+
+    /// Damages the lease, the intent or the window of the other Swarm so that it cannot be read.
+    fn damage(h: &H, what: &str, delivery: &str) {
+        let (table, key, id) = match what {
+            "delivery" => ("deliveries", "delivery_id", delivery),
+            "intent" => ("intents", "intent_id", INTENT),
+            _ => ("paseo_shadow_windows", "window_id", WINDOW),
+        };
+        let db = ledger(h);
+        db.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .expect("pragma");
+        let sql = format!("UPDATE {table} SET state = 'x' WHERE {key} = ?1");
+        assert_eq!(db.execute(&sql, [id]), Ok(1));
+    }
+
+    /// Something of the Swarm that the strangers may see is open, or something of the other one,
+    /// or nothing.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Open {
+        Nothing,
+        Mine,
+        Other,
+        /// The write for the other one failed, but the disk works again.
+        OtherFailed,
+    }
+
+    fn opened(ready: &Prepared, open: Open) -> H {
+        let mut h: H = ready.copy().expect("copy");
+        let caller = who(&h, "own", 7);
+        let attach = json!({"swarm_id": MINE, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "own"});
+        let r = h.call(&caller, "driver.attach", &attach);
+        assert!(r.ok().is_some(), "{:?}", r.result);
+        match open {
+            Open::Nothing => {}
+            Open::Mine => h.service.connection_ended(ConnectionId(7)),
+            Open::Other => h.service.connection_ended(ConnectionId(1)),
+            Open::OtherFailed => {
+                h.faults.arm(points::APPLY, u32::MAX);
+                h.service.connection_closed(ConnectionId(1));
+                h.faults.disarm(points::APPLY);
+            }
+        }
+        h
+    }
+
+    /// SPEC §6, §15.11: a damaged record of a Swarm is an unknown one for whoever may not see the
+    /// Swarm. Nobody waits longer or shorter for it, hears of it, or stops the Swarm by naming it.
+    /// Asked as the transport does (`handle_waited` behind `waits_for`) and as a caller in the
+    /// process does.
+    fn damaged_records(what: &str) {
+        let ready: Prepared = world().prepared().expect("prepared");
+        let other: SwarmId = OTHER.parse().expect("id");
+        let h: H = ready.copy().expect("copy");
+        let delivery = leases(&h).first().expect("a lease").clone();
+        drop(h);
+        let unknown = "dlv_7123456789ABCDEFGHJKMNPQRS";
+        let (mut told, mut marks) = (Vec::new(), std::collections::BTreeSet::new());
+        // Only a record that the request names can be met.
+        let prefix = match what {
+            "delivery" => delivery.as_str(),
+            "intent" => INTENT,
+            _ => WINDOW,
+        };
+        let requests: Vec<_> = (requests(&delivery).into_iter())
+            .filter(|(_, p)| p.to_string().contains(prefix))
+            .collect();
+        assert!(!requests.is_empty());
+        for (method, p) in &requests {
+            let missing = p.to_string().replace(
+                prefix,
+                match what {
+                    "delivery" => unknown,
+                    "intent" => "int_7123456789ABCDEFGHJKMNPQRS",
+                    _ => "win_7123456789ABCDEFGHJKMNPQRS",
+                },
+            );
+            let missing: Value = serde_json::from_str(&missing).expect("json");
+            for open in [Open::Nothing, Open::Mine, Open::Other, Open::OtherFailed] {
+                for (name, parks) in [("one", true), ("one", false), ("own", true), ("own", false)]
+                {
+                    let ask = |p: &Value| {
+                        let mut h = opened(&ready, open);
+                        damage(&h, what, &delivery);
+                        let caller = who(&h, name, 8).with_extension(true);
+                        let waits = h.service.waits_for(&caller, &params(method, p), true);
+                        let got = if parks {
+                            while h.service.is_settling() {
+                                let _ = h.service.settle_some();
+                            }
+                            let m = Method::parse(method).expect("method");
+                            let got = h.service.handle_waited(&caller, m, params(method, p), None);
+                            got.result.err().map(|e| format!("{e:?}"))
+                        } else {
+                            let got = h.call(&caller, method, p);
+                            got.result.err().map(|e| format!("{e:?}"))
+                        };
+                        (waits, got, h.service.serves(&other))
+                    };
+                    // The kernel itself meets the damage when it settles the other Swarm.
+                    let itself = open == Open::Other && parks && what != "window";
+                    let (got, want) = (ask(p), ask(&missing));
+                    if got != want || got.2 == itself {
+                        told.push(format!(
+                            "{method} {name} {open:?} parks {parks}: {got:?} and not {want:?}"
+                        ));
+                    }
+                }
+                // The control: whoever may see the Swarm meets the damage and contains it.
+                let mut h = opened(&ready, open);
+                damage(&h, what, &delivery);
+                for name in ["operator", "driver"] {
+                    let caller = who(&h, name, 8).with_extension(true);
+                    let _ = h.call(&caller, method, p);
+                }
+                if !h.service.serves(&other) {
+                    marks.insert((method.clone(), format!("{open:?}")));
+                }
+            }
+        }
+        println!(
+            "MEASURED {what}: {} requests, marks {marks:?}",
+            requests.len()
+        );
+        assert!(marks.len() >= 4, "{marks:?}");
+        assert!(told.is_empty(), "{}:\n{}", told.len(), told.join("\n"));
+    }
+
+    #[test]
+    fn a_stranger_that_names_a_damaged_delivery_stops_nothing() {
+        damaged_records("delivery");
+    }
+
+    #[test]
+    fn a_stranger_that_names_a_damaged_intent_stops_nothing() {
+        damaged_records("intent");
+    }
+
+    #[test]
+    fn a_stranger_that_names_a_damaged_window_stops_nothing() {
+        damaged_records("window");
+    }
+
+    /// Refuse when uncertain: a caller whose grants cannot be read for a moment does not stop
+    /// waiting. Otherwise its request could run right after that, and see leases that have ended.
+    #[test]
+    fn who_waits_is_not_asked_less_after_a_failed_read() {
+        let mut h = world();
+        let other: SwarmId = OTHER.parse().expect("id");
+        let db = ledger(&h);
+        h.service.connection_ended(ConnectionId(1));
+        let caller = who(&h, "operator", 2);
+        for (method, p) in [
+            ("swarm.status", json!({"swarm_id": OTHER})),
+            ("swarm.list", json!({})),
+        ] {
+            let parsed = params(method, &p);
+            assert_eq!(h.service.waits_for(&caller, &parsed, true), [other]);
+            db.execute_batch("ALTER TABLE grants RENAME TO away")
+                .expect("away");
+            let waits = h.service.waits_for(&caller, &parsed, true);
+            db.execute_batch("ALTER TABLE away RENAME TO grants")
+                .expect("back");
+            assert_eq!(waits, [other], "{method}");
+            assert_eq!(h.service.waits_for(&caller, &parsed, true), [other]);
+            assert!(h.service.serves(&other), "{method}");
+        }
+    }
 }
