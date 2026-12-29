@@ -4305,7 +4305,7 @@ mod tests {
                         if conn == OBSERVER {
                             let global = &kit.engine.global;
                             global.queued.fetch_add(1, Ordering::AcqRel);
-                            global.shadow_queued.fetch_add(1, Ordering::AcqRel);
+                            assert!(lock(&global.places).take(conn, ONE));
                             lock(&global.shadow_frames).push_back(ShadowFrame {
                                 conn,
                                 payload: request(id, "swarm.list", &serde_json::json!({})),
@@ -4366,11 +4366,7 @@ mod tests {
             }
             let global = &kit.engine.global;
             assert_eq!(global.queued.load(Ordering::Acquire), 0, "seed {seed}");
-            assert_eq!(
-                global.shadow_queued.load(Ordering::Acquire),
-                0,
-                "seed {seed}"
-            );
+            assert_eq!(lock(&global.places).waiting(), 0, "seed {seed}");
             assert!(kit.engine.turns.is_empty() && kit.engine.parked.is_empty());
             for conn in &gone {
                 assert!(!kit.engine.conns.contains_key(conn), "seed {seed}: {conn}");

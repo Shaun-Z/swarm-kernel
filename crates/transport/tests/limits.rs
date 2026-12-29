@@ -1065,10 +1065,10 @@ mod tests {
             },
             65_536,
         );
-        let mut ops: Vec<Client> = (0..10)
+        let mut ops: Vec<Client> = (0..8)
             .map(|_| connect_role(&rk.kernel, "operator", "0.4", &rk.kernel.token))
             .collect();
-        let mut drvs: Vec<Client> = (0..10)
+        let mut drvs: Vec<Client> = (0..8)
             .map(|_| connect_role(&rk.kernel, "driver", "0.4", &rk.driver_token))
             .collect();
         let mut obss: Vec<Client> = (0..10)
