@@ -205,6 +205,99 @@ mod tests {
         assert_eq!(count(&h, &of("uncertain")), all);
     }
 
+    /// How often each value stands in the column `what`.
+    fn kinds(h: &H, what: &str, from: &str) -> Vec<(String, i64)> {
+        let db = ledger(h);
+        let sql = format!("SELECT {what}, count(*) FROM {from} GROUP BY 1 ORDER BY 1");
+        let mut rows = db.prepare(&sql).expect("sql");
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("row")
+    }
+
+    /// 1 ms before the instant `T` the first slice of a pass begins, and the rest of it runs at
+    /// `T`. Or one `tick` does all at `T`.
+    fn around_the_instant(h: &mut H, sliced: bool) {
+        if sliced {
+            assert_eq!(h.service.slice().1, Next::GoOn, "the first slice is full");
+            h.clock.advance(1);
+            pass(h);
+        } else {
+            h.clock.advance(1);
+            h.tick().expect("tick");
+        }
+    }
+
+    /// At the same instant the lease ends before the deadline (SPEC §7.1), also when the instant
+    /// falls between two slices.
+    #[test]
+    fn a_lease_ends_before_a_deadline_at_the_same_instant() {
+        let left = |sliced: bool| {
+            let mut h = world(json!({}));
+            for m in 1..=88 {
+                send(&mut h, 0, m, m);
+            }
+            let ttl = h.service.config().lease_ttl_ms;
+            // All deadlines are at T. 64 leases end 1 ms before T and 24 at T.
+            h.clock.advance(30 * MINUTE - ttl - 1);
+            for want in [64, 24] {
+                let r = call(&mut h, "driver.lease", &json!({"max": 64}));
+                assert_eq!(r["leases"].as_array().map(Vec::len), Some(want));
+                h.clock.advance(u64::from(want == 64));
+            }
+            h.clock.advance(ttl - 1);
+            around_the_instant(&mut h, sliced);
+            if sliced {
+                let open = count(&h, "deliveries WHERE state = 'dispatching'");
+                assert_eq!(open, 24, "they are for the next pass, leases first");
+            }
+            for _ in 0..3 {
+                pass(&mut h);
+            }
+            (
+                kinds(&h, "state", "deliveries"),
+                kinds(&h, "kind", "audit WHERE kind LIKE 'delivery.%'"),
+            )
+        };
+        let (states, audit) = left(true);
+        assert!(
+            audit.contains(&("delivery.lapsed".to_owned(), 88)),
+            "{audit:?}"
+        );
+        assert_eq!((states, audit), left(false));
+    }
+
+    /// At the same instant a message ends before the wait of its member (SPEC §14.15), also when
+    /// the instant falls between two slices.
+    #[test]
+    fn a_message_ends_before_a_wait_at_the_same_instant() {
+        let day = 24 * 60 * MINUTE;
+        let waiting = json!({"state": "unavailable", "reason": "overloaded", "since_ms": NOW,
+            "reported_at_ms": NOW, "retry_after_ms": day, "wait_end_ms": NOW + day});
+        for sliced in [true, false] {
+            let mut h = world(json!({"availability": {format!("{SWARM}/m1"): waiting.clone()}}));
+            send(&mut h, 0, 1, 1);
+            for m in 2..66 {
+                send(&mut h, 0, m, m);
+            }
+            let sent = format!(
+                "deliveries WHERE state = 'queued' AND expires_at = {}",
+                NOW + day
+            );
+            let waits = "availability WHERE wait_end IS NOT NULL";
+            assert_eq!((count(&h, &sent), count(&h, waits)), (1, 1));
+            h.clock.advance(day - 1);
+            around_the_instant(&mut h, sliced);
+            for _ in 0..3 {
+                let left = (count(&h, &sent), count(&h, waits));
+                assert_ne!(left, (1, 0), "the wait ended first, sliced: {sliced}");
+                pass(&mut h);
+            }
+            assert_eq!((count(&h, &sent), count(&h, waits)), (0, 0));
+        }
+    }
+
     const WAITING: usize = 900;
 
     /// The work of `then`, which sets the first `free` members of a Swarm free. `WAITING` messages

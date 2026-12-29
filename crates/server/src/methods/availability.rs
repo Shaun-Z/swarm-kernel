@@ -662,9 +662,9 @@ impl<S: Store> Service<S> {
     }
 
     /// The waits that are over.
-    pub(crate) fn waits_over(&mut self, now: WallMs) -> Vec<AvailabilityRecord> {
+    pub(crate) fn waits_over(&mut self, now: WallMs, by: WallMs) -> Vec<AvailabilityRecord> {
         self.correct_waits(now);
-        let due = self.store.waiting(Some(now)).unwrap_or_default();
+        let due = self.store.waiting(Some(by)).unwrap_or_default();
         self.contain_damage();
         due
     }

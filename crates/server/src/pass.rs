@@ -111,6 +111,10 @@ enum Item {
 #[derive(Clone, Debug)]
 pub(crate) struct Pass {
     limits: Limits,
+    /// When it began. A lease, a deadline or a wait that ends later is for the next pass:
+    /// otherwise a deadline could be settled before a lease that ends at the same instant, only
+    /// because the leases were listed earlier (SPEC §7.1, §14.15).
+    began: (WallMs, MonoMs),
     /// The step whose items are in `items`.
     step: Step,
     items: VecDeque<Item>,
@@ -200,6 +204,7 @@ impl<S: Store> Service<S> {
         let new = self.under_way.is_none();
         let mut pass = self.under_way.take().unwrap_or_else(|| Pass {
             limits,
+            began: (now, began),
             step: Step::Leases,
             items: VecDeque::new(),
             lapsed: BTreeSet::new(),
@@ -293,11 +298,11 @@ impl<S: Store> Service<S> {
     fn list(&mut self, pass: &mut Pass, now: WallMs) -> VecDeque<Item> {
         let mono = self.mono();
         match pass.step {
-            Step::Leases => self.leases_over(pass, mono),
-            Step::Deadlines => self.deadlines_over(pass, now),
+            Step::Leases => self.leases_over(pass, pass.began.1),
+            Step::Deadlines => self.deadlines_over(pass, pass.began.0),
             // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
             Step::Waits => {
-                let due = (self.waits_over(now).into_iter())
+                let due = (self.waits_over(now, pass.began.0).into_iter())
                     .filter(|r| !self.is_damaged(&r.swarm))
                     .map(|r| (r.swarm, r.wait_end.map_or(0, |end| end.0), r))
                     .collect();
