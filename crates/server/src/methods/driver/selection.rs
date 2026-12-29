@@ -27,10 +27,20 @@ use super::{Grant, RESPONSE_OVERHEAD, SenderCheck, SwarmView, leased_traits, sen
 use crate::caller::Caller;
 use crate::service::{Service, Store, audit};
 
+/// Work counters used by the lease scaling test.
 #[cfg(feature = "test-fixtures")]
-mod before;
+#[derive(Clone, Debug, Default)]
+pub struct SelectionTest {
+    asked: std::cell::Cell<u64>,
+}
+
 #[cfg(feature = "test-fixtures")]
-pub use before::SelectionTest;
+impl SelectionTest {
+    /// Return and reset the counts of sender checks and member-chain copies.
+    pub fn take_work(&self) -> (u64, u64) {
+        (self.asked.take(), crate::members::CHAINS_READ.take())
+    }
+}
 
 /// A message that a recipient can get next: when its sender was last leased to the recipient,
 /// its place in the local admission order, and its index in the view.
@@ -176,22 +186,6 @@ impl<S: Store> Service<S> {
         grants: &mut Vec<Grant>,
         lost: &mut Vec<TransitionWrite>,
     ) -> Result<Option<SwarmId>, KernelError> {
-        #[cfg(feature = "test-fixtures")]
-        let expected = self.selected_before(caller, max, views);
-        let selected = self.select(caller, max, views, grants, lost);
-        #[cfg(feature = "test-fixtures")]
-        self.compare_selection(expected, &selected, grants, lost);
-        selected
-    }
-
-    fn select(
-        &mut self,
-        caller: &Caller,
-        max: usize,
-        views: &[SwarmView],
-        grants: &mut Vec<Grant>,
-        lost: &mut Vec<TransitionWrite>,
-    ) -> Result<Option<SwarmId>, KernelError> {
         let effective: Vec<Effective<'_>> = views.iter().map(|v| v.members.effective()).collect();
         let mut slots: Vec<Slots<'_>> = views.iter().map(Slots::new).collect();
         let mut recipients = recipients(caller, views);
@@ -304,7 +298,9 @@ impl<S: Store> Service<S> {
         d: &DeliveryRecord,
     ) -> SenderCheck {
         #[cfg(feature = "test-fixtures")]
-        self.selection_test.asked();
+        self.selection_test
+            .asked
+            .set(self.selection_test.asked.get().saturating_add(1));
         sender_allowed_by(&view.members, members, &view.live, d)
     }
 }

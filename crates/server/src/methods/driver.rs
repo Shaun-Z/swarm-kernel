@@ -83,7 +83,6 @@ pub(crate) struct StatusView {
     pub occupied: BTreeMap<PoolId, u64>,
 }
 
-#[cfg_attr(feature = "test-fixtures", derive(Clone))]
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
