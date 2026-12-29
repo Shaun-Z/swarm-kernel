@@ -1202,7 +1202,13 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   are terminated in one transaction; `queued` deliveries become `expired` with reason
   `member_terminated` (`uncertain` when an earlier outcome is unknown), `dispatching`
   becomes `uncertain`, `uncertain`/terminal stay;
-  pending proposals with a terminated parent are superseded; the single writer
+  pending proposals with a terminated parent are superseded, and `stop_all`
+  supersedes every pending proposal and always writes a new policy revision, except
+  over a policy that is damaged (no commit replaces that one either), so an approval
+  or a `policy.commit` that was asked for before the stop and runs after it has no
+  effect. A proposal that was damaged during the stop ends at the first start
+  after its repair, by the order of the audit trail and not by the time; a damaged
+  `member.terminate` event counts as a `stop_all`; the single writer
   serializes bind/terminate and each transaction re-reads state; an archive failure
   does not undo the kernel revocation; one audit event per member plus a summary.
   Residual: native `send_agent_prompt` from a surviving native session remains a
@@ -1212,7 +1218,13 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   their queued messages and cannot be undone. Configured members are not affected,
   and automatic spawning can only be turned off this way. The audit event names the
   caller and `auth_method: token`. A call that changes nothing still writes one
-  operation and one audit event, without a limit on their number.
+  operation and one audit event, without a limit on their number; a `stop_all`
+  writes a policy revision with its own event too. An audit row whose kind or Swarm
+  cannot be read belongs to nobody: if it is the only trace of a `stop_all`, a
+  proposal that was damaged during that stop stays pending after the repair and can
+  be approved, by an operator with a passphrase grant. A waiting `policy.commit`
+  that makes a generated member a configured one can bring it back when it runs
+  after `remove`.
   `principal rotate` ends the use of a stolen token.
 - **Human Decision**: **Decided** (ADR 261212-193000 §3, 2026-12-12): `remove` and
   `stop_all` run with the operator token alone, so that an emergency stop never waits
@@ -1220,7 +1232,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Phase-3 Closing Evidence**: Token-only `remove`/`stop_all` recorded as `token` with
   an unused grant left unconsumed, the kept policy committer, cascade/`stop_all`,
   configured target, non-ancestor, self-target, queued/dispatching delivery states,
-  bind/terminate interleavings in both orders, archive failure, mutation retry.
+  bind/terminate interleavings in both orders, archive failure, mutation retry;
+  `stop_all` before and after a waiting approval and a waiting `policy.commit`, a
+  proposal and an audit event damaged during the stop, a clock that went back.
 
 #### `ATK-040`: Admission deadline `never_bound` and cap release
 - **Risk**: Medium.
