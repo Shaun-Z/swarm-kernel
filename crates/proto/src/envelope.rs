@@ -270,6 +270,7 @@ impl Method {
             Method::DriverAttach
             // Nothing that it calls `absent` may be carried out afterwards.
             | Method::OperationLookup => Runs::BehindEarlier,
+            Method::SessionCredentialRevoke => Runs::AsItsParamsSay,
             Method::Extension(m) => m.runs(),
             Method::Hello
             | Method::Auth
@@ -305,7 +306,6 @@ impl Method {
             | Method::SessionEnd
             | Method::SessionOpen
             | Method::SessionCredentialIssue
-            | Method::SessionCredentialRevoke
             | Method::SessionInfo
             | Method::SessionMembers
             | Method::MessageAck
@@ -321,6 +321,8 @@ pub enum Runs {
     /// Behind everything of the principal that was read before it: its answer or effect settles
     /// what became of that.
     BehindEarlier,
+    /// [`Params::come_behind`] knows.
+    AsItsParamsSay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -806,6 +808,19 @@ pub enum Named {
 }
 
 impl Params {
+    /// Whether a request of `method` with these params runs behind everything of the same principal
+    /// that was read before it ([`Method::runs`]).
+    pub const fn come_behind(&self, method: Method) -> bool {
+        match (method.runs(), self) {
+            (Runs::InItsTurn, _) => false,
+            (Runs::BehindEarlier, _) => true,
+            // By session it is the way out after a lost answer, so nothing that was asked for
+            // before may come to life later. Whoever names a credential has had the answer.
+            (Runs::AsItsParamsSay, Params::SessionCredentialRevoke(p)) => p.session.is_some(),
+            (Runs::AsItsParamsSay, _) => true,
+        }
+    }
+
     /// The Swarm the request names (SPEC §14.1: a lower session gets `forbidden` for
     /// any request naming a `kernel` Swarm).
     pub fn named(&self) -> Named {

@@ -172,8 +172,16 @@ fn request_id(payload: &[u8]) -> Option<u64> {
 
 /// Whether it runs behind everything older of its principal (SPEC §8).
 fn comes_behind(payload: &[u8]) -> bool {
-    matches!(envelope::decode(payload),
-        Ok(Envelope::Request { method, .. }) if method.runs() == Runs::BehindEarlier)
+    let Ok(Envelope::Request { method, params, .. }) = envelope::decode(payload) else {
+        return false;
+    };
+    match method.runs() {
+        Runs::InItsTurn => false,
+        Runs::BehindEarlier => true,
+        Runs::AsItsParamsSay => {
+            envelope::parse_params(method, params).is_ok_and(|p| p.come_behind(method))
+        }
+    }
 }
 
 fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
@@ -472,7 +480,7 @@ impl<S: Store> Engine<S> {
 
     /// Whether the request may not run yet, because
     /// - it has to come behind what the same principal has before the place `at` on another
-    ///   connection ([`Method::runs`]), or
+    ///   connection ([`Params::come_behind`]), or
     /// - it attaches to a Swarm for which a request before that place has waited, or which the timer
     ///   has to reach first.
     fn comes_early(&self, conn: u64, method: Method, params: &Params, at: usize) -> bool {
@@ -489,7 +497,7 @@ impl<S: Store> Engine<S> {
                 *c != conn && (self.conns.get(c)).is_some_and(|s| whose(*c, s) == mine)
             })
         };
-        if method.runs() == Runs::BehindEarlier && older() {
+        if params.come_behind(method) && older() {
             return true;
         }
         let Params::DriverAttach(p) = params else {
