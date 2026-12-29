@@ -5,6 +5,9 @@
 //! nothing of it back. SQLite only, and without Paseo.
 
 #[cfg(test)]
+mod index_loss;
+
+#[cfg(test)]
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Map, Value, json};
@@ -49,6 +52,17 @@ mod tests {
     /// `driver_a` owns the sessions of `lead` and `kid`, `driver_b` that of `pal`. `kid` and
     /// `pal` are generated. Credentials: 1 and 2 of `kid`, 3 of `pal`, 4 of `lead`.
     fn harness() -> H {
+        harness_with(&json!({"auto_approve": true, "max_generated_members": 6,
+            "max_depth": 2, "allowed_pools": ["codex"]}))
+    }
+
+    /// The same, where each spawn waits for the operator.
+    fn harness_that_asks() -> H {
+        harness_with(&json!({"auto_approve": false, "max_generated_members": 6,
+            "max_depth": 2, "allowed_pools": ["codex"], "out_of_policy": "propose"}))
+    }
+
+    fn harness_with(spawn_policy: &Value) -> H {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
                 "capabilities": ["ack", "lifecycle", "ext.paseo"]})
@@ -65,8 +79,7 @@ mod tests {
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
                 "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
-                "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_pools": ["codex"]}},
+                "spawn_policy": spawn_policy},
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -820,6 +833,17 @@ mod tests {
             let read = json!({"swarm_id": SWARM});
             let status = call(&mut h, "operator", "swarm.status", &read);
             assert_eq!(status.code(), Some("corrupt_store"));
+            // There is no new revision, but a commit from before the stop does nothing either.
+            let commit = json!({"swarm_id": SWARM, "expected_revision": 1, "plan": [],
+                "digest": digest("dd"), "operation_id": "on",
+                "policy": {"format": 2, "orchestrator_member_id": "lead",
+                    "roles": [{"role_id": "boss", "grants": []}],
+                    "members": [{"member_id": "lead", "role_id": "boss", "pool": "claude"}],
+                    "concurrency": {"pools": {}, "expiry_minutes": 30}}});
+            h.approve("operator", "policy.commit", &commit).unwrap();
+            let late = call(&mut h, "operator", "policy.commit", &commit);
+            assert_eq!(late.code(), Some("corrupt_store"));
+            assert_eq!(policy(&h), damaged);
             let mut h = repaired(h, &set(":9", ":6"));
             assert_eq!(policy(&h), sound);
             let mut again = stop_all();
@@ -828,6 +852,151 @@ mod tests {
             assert_eq!(r["policy_revision"], json!(2));
             assert!(policy(&h).contains("\"auto_approve\":false"));
         }
+    }
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    /// `lead` asks for a member, and the operator is ready to approve it.
+    fn proposed(h: &mut H, name: &str) -> Value {
+        let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
+            "member_id": name, "binding_kind": "paseo", "pool": "codex", "grants": [],
+            "request_digest": digest("aa"), "launch_digest": digest("bb"),
+            "prompt_digest": digest("cc"), "replay_key": name, "operation_id": name});
+        let made = ok(&call(h, "driver_a", "member.spawn", &p));
+        let made = &made["proposal"];
+        let p = json!({"swarm_id": SWARM, "proposal_id": made["proposal_id"],
+            "proposal_digest": made["proposal_digest"], "operation_id": format!("approve-{name}")});
+        h.approve("operator", "member.approve", &p).unwrap();
+        p
+    }
+
+    /// The index of the audit trail loses the last Stop All.
+    fn forget_last_stop(h: &H) {
+        let trigger = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_delete'";
+        let trigger = one(h, trigger).unwrap();
+        raw(h).execute("DROP TRIGGER audit_no_delete", []).unwrap();
+        let row = "SELECT CAST(max(id) AS TEXT) FROM audit NOT INDEXED
+            WHERE detail LIKE 'scope stop_all %'";
+        let row = one(h, row).unwrap().parse().unwrap();
+        super::index_loss::lose(|| raw(h), "audit_by_swarm", "audit", row);
+        raw(h).execute(&trigger, []).unwrap();
+        let seen = "SELECT CAST(count(*) AS TEXT) FROM audit INDEXED BY audit_by_swarm
+            WHERE swarm IS NOT NULL AND detail LIKE 'scope stop_all %'";
+        assert_eq!(one(h, seen).unwrap(), "1");
+    }
+
+    /// A proposal that cannot be read does not hold up a Stop All. Nobody can approve it while it
+    /// is damaged, and after the repair the start ends it, but not one that was made after the
+    /// stop (SPEC §14.6, §15.11). Beside a damaged policy the readable ones end with the stop.
+    #[test]
+    fn no_proposal_outlasts_stop_all() {
+        let state = |h: &H, name: &str| {
+            one(
+                h,
+                &format!("SELECT state FROM proposals WHERE member_id = '{name}'"),
+            )
+            .unwrap()
+        };
+        let live = "SELECT CAST(count(*) AS TEXT) FROM lineage WHERE state != 'terminated'";
+        for (column, value, stale) in [
+            ("reasons", "'x'", false),
+            ("parent_member_id", "''", false),
+            ("state", "'x'", false),
+            ("state", "'x'", true),
+        ] {
+            let mut h = harness_that_asks();
+            // The last stop counts and not an earlier one.
+            let mut early = stop_all();
+            early["operation_id"] = json!("early");
+            ok(&call(&mut h, "operator", "member.terminate", &early));
+            h.clock.advance(1);
+            let (hurt, sound) = (proposed(&mut h, "hurt"), proposed(&mut h, "sound"));
+            let was = one(
+                &h,
+                &format!("SELECT quote({column}) FROM proposals WHERE member_id = 'hurt'"),
+            )
+            .unwrap();
+            let set =
+                |v: &str| format!("UPDATE proposals SET {column} = {v} WHERE member_id = 'hurt'");
+            assert_eq!(raw(&h).execute(&set(value), []), Ok(1));
+            ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+            assert_eq!(state(&h, "sound"), "superseded", "{column}");
+            for p in [&hurt, &sound] {
+                let r = call(&mut h, "operator", "member.approve", p);
+                assert!(r.code().is_some(), "{column}: {r:?}");
+            }
+            if stale {
+                forget_last_stop(&h);
+            }
+            let mut h = repaired(h, &set(&was));
+            assert!(h.service.is_served(&h.swarm), "{column}");
+            assert_eq!(state(&h, "hurt"), "superseded", "{column}");
+            let r = call(&mut h, "operator", "member.approve", &hurt);
+            assert_ne!(r.code(), None, "{column}");
+            assert_eq!(one(&h, live).unwrap(), "0", "{column}");
+            assert_eq!(audited(&h, "member.proposal_superseded").len(), 2);
+
+            // A later one stays, and a start that finds nothing writes nothing.
+            h.clock.advance(1);
+            let attach = json!({"swarm_id": SWARM, "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "att2"});
+            ok(&call(&mut h, "driver_a", "driver.attach", &attach));
+            proposed(&mut h, "later");
+            // The end of one member is no Stop All.
+            let other = proposed(&mut h, "other");
+            ok(&call(&mut h, "operator", "member.approve", &other));
+            h.clock.advance(1);
+            let remove = json!({"swarm_id": SWARM, "scope": "remove",
+                "target_member_id": "other", "operation_id": "remove"});
+            ok(&call(&mut h, "operator", "member.terminate", &remove));
+            let h = h.restart().unwrap();
+            assert_eq!(state(&h, "later"), "pending", "{column}");
+            assert_eq!(audited(&h, "swarm.left_over_settled").len(), 1);
+        }
+        let mut h = harness_that_asks();
+        let p = proposed(&mut h, "sound");
+        let set = "UPDATE policies SET policy =
+            CAST(replace(CAST(policy AS TEXT), ':6', ':9') AS BLOB)";
+        assert_eq!(raw(&h).execute(set, []), Ok(1));
+        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert_eq!(state(&h, "sound"), "superseded");
+        let r = call(&mut h, "operator", "member.approve", &p);
+        assert_eq!(r.code(), Some("corrupt_store"));
+        assert_eq!(one(&h, live).unwrap(), "0");
+    }
+
+    /// Stop All again and again: only the operations and the audit trail grow.
+    #[test]
+    fn repeated_stops_let_nothing_else_grow() {
+        let mut h = harness();
+        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        let sizes = |h: &H| -> Vec<(String, i64)> {
+            let db = raw(h);
+            let sql = "SELECT name FROM sqlite_schema WHERE type = 'table'
+                AND name NOT LIKE 'sqlite_%' ORDER BY name";
+            let mut names = db.prepare(sql).unwrap();
+            let names = names.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            names
+                .map(|n| {
+                    let n = n.unwrap();
+                    let sql = format!("SELECT count(*) FROM \"{n}\"");
+                    let count = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+                    (n, count)
+                })
+                .collect()
+        };
+        let before = sizes(&h);
+        for n in 0..10 {
+            let mut again = stop_all();
+            again["operation_id"] = json!(format!("again-{n}"));
+            ok(&call(&mut h, "operator", "member.terminate", &again));
+        }
+        let after = sizes(&h);
+        let grown = before.iter().zip(&after).filter(|(b, a)| a != b);
+        let grown: Vec<&str> = grown.map(|(b, _)| b.0.as_str()).collect();
+        assert_eq!(grown, ["audit", "operations"]);
     }
 
     /// The activation of a member writes its time and its epoch with its state, so a row with

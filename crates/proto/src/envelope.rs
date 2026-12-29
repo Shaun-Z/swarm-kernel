@@ -1258,4 +1258,36 @@ mod tests {
         }
         assert!(!Method::Hello.allowed(ClientRole::Operator));
     }
+
+    /// Exactly three methods run behind the earlier requests of their principal, a revocation
+    /// only when it names a session (SPEC §8 "Whose turn it is").
+    #[test]
+    fn what_runs_behind_earlier_requests_is_a_table() {
+        let behind = |m: Method| match m.runs() {
+            Runs::InItsTurn => 0,
+            Runs::BehindEarlier => 1,
+            Runs::AsItsParamsSay => 2,
+        };
+        for m in Method::ALL {
+            let want = match m {
+                Method::DriverAttach | Method::OperationLookup => 1,
+                Method::SessionCredentialRevoke => 2,
+                _ => 0,
+            };
+            assert_eq!(behind(m), want, "{m:?}");
+        }
+        let swarm = r#""swarm_id":"swarm_0123456789ABCDEFGHJKMNPQRS""#;
+        let (id, revoke) = (
+            "0123456789ABCDEFGHJKMNPQRS",
+            Method::SessionCredentialRevoke,
+        );
+        let asks = |rest: String| {
+            let raw = format!("{{{swarm},{rest}}}");
+            let raw = serde_json::from_str::<Object>(&raw).unwrap();
+            parse_params(revoke, raw).unwrap()
+        };
+        let session = format!(r#""session":{{"session_id":"sess_{id}","epoch":1}}"#);
+        assert!(asks(session).come_behind(revoke));
+        assert!(!asks(format!(r#""credential_id":"cred_{id}""#)).come_behind(revoke));
+    }
 }

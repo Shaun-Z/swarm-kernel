@@ -79,13 +79,20 @@ impl<S: Store> Service<S> {
         // Read once: the store lists these for all Swarms.
         let live = self.store.credentials_expiring(EVER, usize::MAX)?;
         let proposals = self.store.proposals_at_start()?;
+        // Only the damage of a proposal lets it wait past a Stop All, so mostly nobody asks.
+        let stops = if proposals.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store.stops_at_start()?
+        };
         self.contain_damage();
         for s in swarms {
             let swarm = s.swarm_id;
             if self.is_damaged(&swarm) {
                 continue;
             }
-            let mut settled = self.settle_left_over_in(&swarm, &live, &proposals, now);
+            let stop = stops.get(&swarm).copied();
+            let mut settled = self.settle_left_over_in(&swarm, &live, &proposals, stop, now);
             self.contain_damage();
             // A read or write that failed once is no reason to leave a Swarm out.
             if !self.is_damaged(&swarm)
@@ -93,7 +100,7 @@ impl<S: Store> Service<S> {
                     .as_ref()
                     .is_err_and(|e| !matches!(e, KernelError::CorruptStore(_)))
             {
-                settled = self.settle_left_over_in(&swarm, &live, &proposals, now);
+                settled = self.settle_left_over_in(&swarm, &live, &proposals, stop, now);
                 self.contain_damage();
             }
             if let Err(e) = settled {
@@ -110,6 +117,7 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         live: &[Credential],
         proposals: &[Proposal],
+        stop: Option<WallMs>,
         now: WallMs,
     ) -> Result<(), KernelError> {
         let Some(record) = self.store.authority(swarm)?.filter(|r| r.is_kernel()) else {
@@ -150,11 +158,17 @@ impl<S: Store> Service<S> {
         }
         self.settle_open_deliveries(&mut write, &members)?;
         for proposal in proposals.iter().filter(|p| p.swarm == *swarm) {
-            let closed = write.proposals.iter();
-            if closed
-                .clone()
-                .all(|p| p.proposal_id != proposal.proposal_id)
-                && !is_member(&members, &proposal.parent)
+            if write
+                .proposals
+                .iter()
+                .any(|p| p.proposal_id == proposal.proposal_id)
+            {
+                continue;
+            }
+            // What was asked for before a Stop All takes no effect after it (SPEC §14.6).
+            if stop.is_some_and(|at| proposal.created_at <= at) {
+                Self::supersede_stopped(&mut write, proposal.clone());
+            } else if !is_member(&members, &proposal.parent)
                 && let Some(parent) = self.store.latest_lineage(swarm, &proposal.parent)?
                 && parent.is_terminated()
             {

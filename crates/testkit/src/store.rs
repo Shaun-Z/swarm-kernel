@@ -3001,6 +3001,20 @@ impl LifecycleStore for MemoryStore {
         Ok(pending.cloned().collect())
     }
 
+    fn stops_at_start(&self) -> Result<BTreeMap<SwarmId, WallMs>, StoreError> {
+        let mut out = BTreeMap::new();
+        for row in &self.read()?.audit {
+            if let Some(swarm) = row.swarm
+                && row.event.kind == "member.terminate"
+                && row.event.detail.starts_with("scope stop_all ")
+            {
+                let last = out.entry(swarm).or_insert(row.at);
+                *last = row.at.max(*last);
+            }
+        }
+        Ok(out)
+    }
+
     fn proposals_page(
         &self,
         swarm: &SwarmId,

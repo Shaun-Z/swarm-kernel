@@ -1011,6 +1011,10 @@ pub trait LifecycleStore {
     /// Every pending proposal of every Swarm, for the check of a start; a row that does not
     /// decode is recorded as damage and passed over (SPEC §15.11). It reads no index.
     fn proposals_at_start(&self) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    /// When each Swarm had its last Stop All, as the audit trail says. It reads no index.
+    fn stops_at_start(
+        &self,
+    ) -> Result<std::collections::BTreeMap<SwarmId, WallMs>, crate::traits::StoreError>;
     /// At most `limit` proposals of the Swarm, newest first (`created_at`, then
     /// proposal ID text, both descending), strictly after `before` in that order
     /// when given, filtered by state when given (`member.proposals`).

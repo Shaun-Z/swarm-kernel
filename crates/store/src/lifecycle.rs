@@ -4,7 +4,7 @@
 //! delivery settlements, an optional bind and policy revision, audit and the
 //! operation record.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::asked;
@@ -1156,6 +1156,32 @@ impl LifecycleStore for SqliteStore {
                 })
                 .map_err(|e| sql_err(&e))?;
             self.readable("proposal", rows, usize::MAX)
+        })
+    }
+
+    fn stops_at_start(&self) -> Result<BTreeMap<SwarmId, WallMs>, StoreError> {
+        self.read(Of::All("audit"), |c| {
+            // `NOT INDEXED`: an index that lost a row must not hide it.
+            let mut stmt = c
+                .prepare(
+                    "SELECT swarm, max(at) FROM audit NOT INDEXED
+                     WHERE kind = 'member.terminate' AND detail LIKE 'scope stop_all %'
+                       AND swarm IS NOT NULL GROUP BY swarm",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| sql_err(&e))?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (swarm, at) = row.map_err(|e| sql_err(&e))?;
+                // An event names a Swarm of the ledger or nobody's.
+                if let Ok(swarm) = swarm.parse() {
+                    // A time that cannot be right is no reason to approve anything.
+                    out.insert(swarm, WallMs(u64::try_from(at).unwrap_or(u64::MAX)));
+                }
+            }
+            Ok(out)
         })
     }
 

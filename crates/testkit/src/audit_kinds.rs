@@ -139,6 +139,7 @@ pub const AUDIT_KINDS: &[(&str, Cause)] = &[
             ("proposal * member * admitted another way", KERNEL),
             ("proposal * member * offline downgrade", CALL),
             ("proposal * member * out_of_policy refuse", CALL),
+            ("proposal * member * stop_all", CALL),
             ("proposal * member * switch to native", CALL),
             ("proposal * parent * terminated", CALL),
         ]),

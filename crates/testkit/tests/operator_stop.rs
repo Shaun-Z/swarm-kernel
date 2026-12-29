@@ -225,8 +225,120 @@ mod tests {
         assert_eq!(spawn["auto_approve"], json!(true));
     }
 
-    /// Calls that change nothing are committed and audited each time, without a limit
-    /// (the known property of §14.6).
+    /// An approve and a commit that were asked for before a Stop All, and that the kernel comes
+    /// to only after it, change nothing (SPEC §14.6). What is asked for after it works.
+    fn what_was_asked_before_a_stop_has_no_effect_after_it<S: FixtureStore>() {
+        let mut f = fixture();
+        f["policy"]["spawn_policy"]["auto_approve"] = json!(false);
+        let spawn = |k: &mut Kit<S>, name: &str| {
+            let p = json!({"swarm_id": SWARM, "parent": {"session_id": LEAD, "epoch": 1},
+                "member_id": name, "binding_kind": "paseo", "pool": "codex", "grants": [],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": name, "operation_id": name});
+            let made = k.ok("driver", "member.spawn", &p);
+            assert_eq!(made["outcome"], json!("pending"));
+            let p = json!({"swarm_id": SWARM, "proposal_id": made["proposal"]["proposal_id"],
+                "proposal_digest": made["proposal"]["proposal_digest"],
+                "operation_id": format!("approve-{name}")});
+            k.h.approve("operator", "member.approve", &p)
+                .expect("grant");
+            p
+        };
+        let on = |k: &mut Kit<S>, revision: u64, operation: &str| {
+            let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+                "digest": digest("dd"), "policy": fixture()["policy"], "plan": [],
+                "operation_id": operation});
+            k.h.approve("operator", "policy.commit", &p).expect("grant");
+            p
+        };
+        let left = |k: &mut Kit<S>| {
+            let all = k.ok("plain", "lineage.get", &json!({"swarm_id": SWARM}));
+            let live = |m: &&Value| m["state"] != json!("terminated");
+            let live = all["members"].as_array().unwrap().iter().filter(live);
+            let spawn = &k.policy()["policy"]["spawn_policy"];
+            (live.count(), spawn["auto_approve"].clone())
+        };
+        for stop_first in [false, true] {
+            let mut k = Kit::<S>::new(&f);
+            k.ok(
+                "driver",
+                "driver.attach",
+                &json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+                    "operation_id": "op-attach"}),
+            );
+            let approve = spawn(&mut k, "new");
+            let commit = on(&mut k, 1, "op-on");
+            if !stop_first {
+                k.ok("operator", "member.approve", &approve);
+                k.ok("operator", "policy.commit", &commit);
+                assert_eq!(left(&mut k), (2, json!(true)));
+                k.ok("plain", "member.terminate", &stop_all("op-x"));
+                assert_eq!(left(&mut k), (0, json!(false)));
+                continue;
+            }
+            // Another operator than the one who approves.
+            k.ok("plain", "member.terminate", &stop_all("op-x"));
+            // Each uses up its approval, and that is all.
+            for (method, params, reason) in [
+                ("member.approve", &approve, json!("proposal_closed")),
+                ("policy.commit", &commit, Value::Null),
+            ] {
+                let error = k.answer("operator", method, params)["error"].clone();
+                assert_eq!(error["code"], json!("conflict"), "{method}: {error}");
+                assert_eq!(error["data"]["reason"], reason, "{method}: {error}");
+            }
+            for (method, id) in [
+                ("member.approve", "approve-new"),
+                ("policy.commit", "op-on"),
+            ] {
+                let ask = json!({"method": method, "operation_id": id});
+                let found = k.ok("operator", "operation.lookup", &ask);
+                assert_eq!(found, json!({"status": "absent"}), "{method}");
+            }
+            assert_eq!(left(&mut k), (0, json!(false)));
+            let said = k.audit("member.proposal_superseded");
+            assert!(
+                said.len() == 1 && said[0].ends_with(" member new stop_all"),
+                "{said:?}"
+            );
+            let later = spawn(&mut k, "later");
+            k.ok("operator", "member.approve", &later);
+            let commit = on(&mut k, 2, "op-on-2");
+            k.ok("operator", "policy.commit", &commit);
+            assert_eq!(left(&mut k), (1, json!(true)));
+        }
+    }
+
+    /// Each Stop All writes a new revision, also when it has nothing to turn off, and then the
+    /// policy and its digests stay the same. The same operation again does nothing.
+    fn every_stop_is_a_new_revision<S: FixtureStore>() {
+        let mut off = fixture();
+        off["policy"]["spawn_policy"]["auto_approve"] = json!(false);
+        let mut none = fixture();
+        none["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spawn_policy");
+        for f in [off, none] {
+            let mut k = Kit::<S>::new(&f);
+            let (mut old, by) = (k.policy(), k.committer());
+            let out = k.ok("plain", "member.terminate", &stop_all("op-x"));
+            assert_eq!(out["policy_revision"], json!(2));
+            assert_eq!(k.ok("plain", "member.terminate", &stop_all("op-x")), out);
+            let new = k.policy();
+            old["revision"] = json!(2);
+            assert_eq!(new, old);
+            assert_eq!(k.committer(), by);
+            // It is what its digest says, also for the next start.
+            let mut k = Kit {
+                h: k.h.restart().unwrap(),
+            };
+            assert_eq!(k.policy(), old);
+        }
+    }
+
+    /// Calls that change nothing but the revision are committed and audited each time, without a
+    /// limit (the known property of §14.6): the call itself and the new revision.
     fn repeated_stops_are_not_limited<S: FixtureStore>() {
         let mut k = Kit::<S>::new(&fixture());
         k.ok("plain", "member.terminate", &stop_all("op-first"));
@@ -235,12 +347,16 @@ mod tests {
             let operation = format!("op-{i}");
             let out = k.ok("plain", "member.terminate", &stop_all(&operation));
             assert_eq!(out["terminated"], json!([]));
-            assert_eq!(out["policy_revision"], json!(2));
+            assert_eq!(out["policy_revision"], json!(i.checked_add(2)));
             assert_eq!(k.recorded("plain", &operation), (AuthMethod::Token, false));
             let now = k.h.service.store().audit_len();
-            assert_eq!(now.checked_sub(events), Some(i), "one event for each call");
+            let two = i.checked_mul(2);
+            assert_eq!(now.checked_sub(events), two, "two events for each call");
+            assert_eq!(k.audit("member.terminate").len(), i.saturating_add(1));
         }
-        assert_eq!(k.policy(), policy);
+        let mut last = policy;
+        last["revision"] = json!(52);
+        assert_eq!(k.policy(), last);
     }
 
     /// The revision of a Stop All keeps the committer of the one it replaces; the audit event names the caller.
@@ -259,10 +375,15 @@ mod tests {
     }
 
     /// Stop All during the drain of a hand-back, by an operator without a passphrase: the
-    /// record has automatic spawning off. That operator's window over the revision is
-    /// trusted only if it had committed the policy before.
+    /// record has automatic spawning off, whether it was on before or not. That operator's
+    /// window over the revision is trusted only if it had committed the policy before.
     fn a_stop_during_the_hand_back<S: FixtureStore>() {
-        for (committer, trusted) in [(None, false), (Some(OP), false), (Some(PLAIN), true)] {
+        for (committer, trusted, on) in [
+            (None, false, true),
+            (Some(OP), false, true),
+            (Some(PLAIN), true, true),
+            (Some(PLAIN), true, false),
+        ] {
             let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
                 "native_mode": "shadow", "expected_mode_revision": 1,
                 "expected_policy_revision": 1,
@@ -270,6 +391,7 @@ mod tests {
                 "host": {"control_revision": 7, "worker_ref": "worker-1",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
             let mut f = fixture();
+            f["policy"]["spawn_policy"]["auto_approve"] = json!(on);
             grant(&mut f, "paseo.swarm.mode.begin", &begin);
             let mut k = Kit::<S>::new(&f);
             if let Some(id) = committer {
@@ -336,6 +458,9 @@ mod tests {
         stop_all_changes_only_automatic_spawning => only_automatic_spawning_changes;
         stops_that_change_nothing_are_recorded_without_a_limit => repeated_stops_are_not_limited;
         a_stop_all_revision_keeps_its_committer => the_committer_is_kept;
+        what_waited_for_a_stop_all_has_no_effect =>
+            what_was_asked_before_a_stop_has_no_effect_after_it;
+        every_stop_all_is_a_new_revision => every_stop_is_a_new_revision;
         a_stop_all_during_a_hand_back_trusts_no_baseline => a_stop_during_the_hand_back;
     }
 }

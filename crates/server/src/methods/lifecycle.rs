@@ -260,7 +260,8 @@ fn names(members: &[MemberId]) -> String {
 
 /// What `stop_all` does with the stored policy.
 enum StopAllPolicy {
-    Unchanged,
+    /// There is none.
+    Absent,
     Replaced(PolicyRecord),
     /// It is not the one of its digest, so it stays as it is (SPEC §15.11).
     Damaged,
@@ -1047,8 +1048,19 @@ impl<S: Store> Service<S> {
         let mut notes: Vec<String> = Vec::new();
         let mut policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if scope == TerminateScope::StopAll {
+            // Whoever asked before the stop asks again (SPEC §14.6). An approval that is on its
+            // way must not bring in a member after it.
+            let closed: BTreeSet<ProposalId> =
+                write.proposals.iter().map(|p| p.proposal_id).collect();
+            for proposal in self.store.pending_proposals(&swarm)? {
+                if proposal.state == ProposalState::Pending
+                    && !closed.contains(&proposal.proposal_id)
+                {
+                    Self::supersede_stopped(&mut write, proposal);
+                }
+            }
             match self.stop_all_policy(&swarm, now)? {
-                StopAllPolicy::Unchanged => {}
+                StopAllPolicy::Absent => {}
                 StopAllPolicy::Replaced(policy) => {
                     policy_revision = policy.revision;
                     write.policy = Some(policy);
@@ -1436,26 +1448,35 @@ impl<S: Store> Service<S> {
 
     /// Closes the pending `proposal`, whose parent has ended (SPEC §14.6).
     pub(super) fn supersede_proposal(write: &mut LifecycleWrite, proposal: Proposal) {
+        let why = format!("parent {} terminated", proposal.parent);
+        Self::supersede(write, proposal, &why);
+    }
+
+    /// Closes the pending `proposal`, which was made before a Stop All (SPEC §14.6).
+    pub(super) fn supersede_stopped(write: &mut LifecycleWrite, proposal: Proposal) {
+        let why = format!("member {} stop_all", proposal.member_id);
+        Self::supersede(write, proposal, &why);
+    }
+
+    fn supersede(write: &mut LifecycleWrite, proposal: Proposal, why: &str) {
         let mut closed = proposal;
         closed.state = ProposalState::Superseded;
         closed.decided_at = Some(write.at);
         write.audit.push(audit(
             "member.proposal_superseded",
-            format!(
-                "proposal {} parent {} terminated",
-                closed.proposal_id, closed.parent
-            ),
+            format!("proposal {} {why}", closed.proposal_id),
         ));
         write.proposals.push(closed);
     }
 
     /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
-    /// next revision, when it is `true` (SPEC §14.6); `out_of_policy` stays. The plugin's
-    /// definition digest is carried over unchanged. A policy that is not the one of its
-    /// digest gets no new revision.
+    /// next revision (SPEC §14.6); `out_of_policy` stays. It is a new revision also when nothing
+    /// changes, so that a `policy.commit` from before the stop does not turn spawning on after
+    /// it. The plugin's definition digest is carried over unchanged. A policy that is not the
+    /// one of its digest gets no new revision.
     fn stop_all_policy(&self, swarm: &SwarmId, now: WallMs) -> Result<StopAllPolicy, KernelError> {
         let Some(current) = self.store.policy(swarm)? else {
-            return Ok(StopAllPolicy::Unchanged);
+            return Ok(StopAllPolicy::Absent);
         };
         // A new revision of it would get a digest of its own, and the damage would hold.
         if policy_digest(&current.policy) != current.policy_digest {
@@ -1464,16 +1485,17 @@ impl<S: Store> Service<S> {
         }
         let mut wire: PolicyWire =
             self.decoded(swarm, "policy", serde_json::from_slice(&current.policy))?;
-        let Some(spawn) = wire.spawn_policy.as_mut() else {
-            return Ok(StopAllPolicy::Unchanged);
+        let on = wire.spawn_policy.as_mut().filter(|s| s.auto_approve);
+        let (policy_digest, policy) = match on {
+            Some(spawn) => {
+                spawn.auto_approve = false;
+                let digest = wire.digest().map_err(internal)?;
+                let canonical = serde_json::to_vec(&serde_json::to_value(&wire).map_err(internal)?)
+                    .map_err(internal)?;
+                (digest.as_str().to_owned(), canonical)
+            }
+            None => (current.policy_digest, current.policy),
         };
-        if !spawn.auto_approve {
-            return Ok(StopAllPolicy::Unchanged);
-        }
-        spawn.auto_approve = false;
-        let digest = wire.digest().map_err(internal)?;
-        let canonical = serde_json::to_vec(&serde_json::to_value(&wire).map_err(internal)?)
-            .map_err(internal)?;
         Ok(StopAllPolicy::Replaced(PolicyRecord {
             swarm: *swarm,
             revision: current
@@ -1481,8 +1503,8 @@ impl<S: Store> Service<S> {
                 .checked_add(1)
                 .ok_or(KernelError::Internal)?,
             digest: current.digest,
-            policy_digest: digest.as_str().to_owned(),
-            policy: canonical,
+            policy_digest,
+            policy,
             committed_at: now,
         }))
     }
