@@ -126,7 +126,7 @@ fn existing_swarms_read_native_off_revision_zero() {
             {"name": "get", "result": {
                 "record": {"authority": "native", "native_mode": "off", "mode_revision": 0,
                     "driver_epoch": 0, "worker_generation": 0, "placement_revision": 0},
-                "policy_revision": 1, "lineage_revision": 0, "drivers": []}},
+                "policy_revision": 1, "lineage_revision": 0, "message_counter": 1, "drivers": []}},
             {"name": "get_driver", "result_fields": {"policy_revision": 1}},
             {"name": "unknown", "error_code": "not_found"}
         ]}),

@@ -546,6 +546,14 @@
         "last_origin_seq": {
           "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
+        "message_counter": {
+          "description": "The number that the next message of the Swarm follows on this kernel's own node, 0 when none was taken yet (EXT-PASEO §14.9).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+        },
+        "message_counter_damaged": {
+          "description": "Present, and true, in place of message_counter when the counter is lost or cannot be read (SPEC §15.11).",
+          "const": true
+        },
         "drivers": {
           "$ref": "urn:swarm-kernel:0.4:authority#/$defs/driver_rows"
         },
@@ -577,6 +585,27 @@
           "not": {
             "required": [
               "drivers"
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "message_counter_damaged"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "message_counter"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "message_counter"
             ]
           }
         }

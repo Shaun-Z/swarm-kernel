@@ -188,6 +188,17 @@ pub struct SwarmModeGetResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_origin_seq: Option<Uint53>,
+    /// The number that the next message of the Swarm follows on this kernel's own node, 0 when
+    /// none was taken yet. Always there, unless `message_counter_damaged` is.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_counter: Option<Uint53>,
+    /// The counter is lost or cannot be read (SPEC §15.11).
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub message_counter_damaged: bool,
     /// As in `swarm.status`, which a `native` Swarm does not answer. Always there, unless
     /// `drivers_damaged` is.
     #[serde(

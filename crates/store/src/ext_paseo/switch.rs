@@ -13,7 +13,9 @@ use swarm_kernel_core::ext_paseo::switch::{
     SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchStore, SwitchWrite,
     TransitionDetail, TransitionPhase, TransitionRecord, gave, operator_given,
 };
-use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{
+    HandbackId, NodeId, OperationId, OperatorId, Seq, SwarmId, TransitionId,
+};
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 
@@ -797,10 +799,11 @@ pub(crate) fn insert_transition(
                 placement_revision, closed_at, begin_policy_digest)
              SELECT swarm_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 'op_00000000000000000000000000',
-                CAST(json_object('swarm_id', swarm_id, 'operation_id', ?3, 'to', ?5,
+                CAST(json_patch(iif(?5 = 'kernel', '{{\"last_native_seq\":0}}', '{{}}'),
+                    json_object('swarm_id', swarm_id, 'operation_id', ?3, 'to', ?5,
                     'drain_timeout_ms', ?8 - ?7, 'expected_mode_revision', mode,
                     'expected_policy_revision', policy, 'expected_lineage_revision',
-                    lineage_revision, 'expected_placement_revision', placement_revision) AS BLOB),
+                    lineage_revision, 'expected_placement_revision', placement_revision)) AS BLOB),
                 mode, policy, lineage_revision, placement_revision,
                 iif(?6 IN ('fencing_in', 'draining_out'), NULL, coalesce(?9, ?7)),
                 iif(?5 = 'native', coalesce((SELECT policy_digest FROM policies AS p
@@ -916,6 +919,19 @@ fn settlement_rows(
     }
     Ok(out)
 }
+
+/// Whether the counter `?3` of node `?2` in Swarm `?1` is below a number that it had: one of a
+/// stored message, of the last hand-back or of a host that a switch took it over from. A switch
+/// that does not say its number is damaged and never read as 0.
+const BELOW_A_NUMBER: &str = "SELECT
+    EXISTS (SELECT 1 FROM messages WHERE swarm = ?1 AND node = ?2 AND seq > ?3)
+    OR EXISTS (SELECT 1 FROM paseo_handed_back
+        WHERE swarm_id = ?1 AND node = ?2 AND last_origin_seq > ?3)
+    OR EXISTS (SELECT 1 FROM paseo_swarm_transitions
+        WHERE swarm_id = ?1 AND phase = 'committed' AND to_authority = 'kernel'
+            AND CASE WHEN json_valid(CAST(begin_params AS TEXT)) THEN
+                coalesce(json_extract(CAST(begin_params AS TEXT), '$.last_native_seq') > ?3, 1)
+                ELSE 1 END)";
 
 impl SwitchStore for SqliteStore {
     fn may_leave_native(&self, swarm: &SwarmId) -> Result<(), StoreError> {
@@ -1069,6 +1085,36 @@ impl SwitchStore for SqliteStore {
             let certain = counter == Some(left.last_origin_seq)
                 && stored.is_some_and(|highest| highest <= left.last_origin_seq);
             Ok(certain.then_some(left))
+        })
+    }
+
+    fn message_counter(&self, swarm: &SwarmId, node: &NodeId) -> Result<u64, StoreError> {
+        self.read(Of::Swarm(swarm, "message counter"), |c| {
+            let (swarm, node) = (swarm.to_string(), node.to_string());
+            let last: Option<i64> = c
+                .query_row(
+                    "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
+                    [&swarm, &node],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            // 0 is no number of a message, and nobody writes it here.
+            let last = (last.map(uint).transpose()?)
+                .map(Seq::new)
+                .transpose()
+                .map_err(|_| StoreError::corrupt())?;
+            let last = last.map_or(0, Seq::get);
+            let below: bool = c
+                .query_row(BELOW_A_NUMBER, params![swarm, node, int(last)?], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| sql_err(&e))?;
+            if below {
+                Err(StoreError::corrupt())
+            } else {
+                Ok(last)
+            }
         })
     }
 

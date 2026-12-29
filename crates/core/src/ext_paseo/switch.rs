@@ -611,6 +611,11 @@ pub trait SwitchStore {
     /// counter is 0), and no stored message of the node has a higher one. Otherwise `None`,
     /// and no damage is recorded: nothing else rests on it while the Swarm is `native`.
     fn handed_back(&self, swarm: &SwarmId) -> Result<Option<HandedBack>, StoreError>;
+    /// The counter of `node` in `swarm`: the number that the next message follows, 0 when none
+    /// was taken. One below a number that a stored message, a committed switch or the last
+    /// hand-back names is damage, and so is none beside such a number. The audit is not asked:
+    /// it has no bound.
+    fn message_counter(&self, swarm: &SwarmId, node: &NodeId) -> Result<u64, StoreError>;
     /// The manifest a `to: native` switch froze at begin, by `item_ref`.
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError>;
     /// At most `limit` manifest rows of `id` whose `item_ref` is bytewise greater

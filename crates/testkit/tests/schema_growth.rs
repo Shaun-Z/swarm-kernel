@@ -14,7 +14,7 @@ const SPEC: &str = include_str!("../../../protocol/SPEC.md");
 const EXT: &str = include_str!("../../../protocol/EXT-PASEO.md");
 
 /// Each field of an answer with a fixed value.
-const FIXED: [&str; 31] = [
+const FIXED: [&str; 32] = [
     "authority/operation.lookup.result/status",
     "authority/swarm.list.result/incomplete",
     "authority/swarm.status.result/properties/members/items/pull_only",
@@ -37,6 +37,7 @@ const FIXED: [&str; 31] = [
     "ext-paseo/handback_delivery/exposed",
     "ext-paseo/paseo.swarm.mode.get.result/drivers_damaged",
     "ext-paseo/paseo.swarm.mode.get.result/handback_damaged",
+    "ext-paseo/paseo.swarm.mode.get.result/message_counter_damaged",
     "handshake/auth.result/properties/principal/kind",
     "handshake/auth.result_session/properties/principal/kind",
     "lifecycle/member.spawn.result/outcome",

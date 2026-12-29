@@ -156,6 +156,10 @@ impl<S: Store> Service<S> {
             None
         };
         let drivers = self.driver_rows_if_sound(&record)?;
+        // A host that finishes a hand-back needs the rest of the answer and not this number.
+        let message_counter = self.record_apart(swarm, "message counter", |s| {
+            Ok(s.store.message_counter(swarm, &s.config.node_id)?)
+        })?;
         Ok(SwarmModeGetResult {
             record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
@@ -164,6 +168,8 @@ impl<S: Store> Service<S> {
             last_handback,
             handback_damaged,
             last_origin_seq,
+            message_counter_damaged: message_counter.is_none(),
+            message_counter: message_counter.map(uint).transpose()?,
             drivers_damaged: drivers.is_none(),
             drivers,
         })

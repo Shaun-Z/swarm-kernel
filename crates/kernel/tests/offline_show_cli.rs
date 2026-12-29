@@ -21,7 +21,7 @@ mod tests {
     use swarm_kernel_core::error::KernelError;
     use swarm_kernel_core::ext_paseo::switch::HandbackPart;
     use swarm_kernel_core::ext_paseo::switch::SwitchStore;
-    use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
+    use swarm_kernel_core::ids::{HandbackId, SwarmId};
     use swarm_kernel_core::operator::{OperatorStore, PassphraseRecord};
     use swarm_kernel_core::traits::{
         AuthorityStore, ControlStore, NoFaults, PrincipalRef, PrincipalStore, WallMs,
@@ -278,12 +278,13 @@ mod tests {
         /// A service over the ledger as the two commands open it.
         fn reader(&self) -> Service<SqliteStore> {
             let store = SqliteStore::open_read_only(&self.path, Arc::new(NoFaults)).unwrap();
+            let node = store.stored_node().unwrap().unwrap();
             Service::new(
                 store,
                 Arc::new(swarm_kernel::os::SystemClock::new()),
                 Arc::new(swarm_kernel::os::OsRandom),
                 Arc::new(NoFaults),
-                Config::new(NodeId::from_u128(0)),
+                Config::new(node),
             )
             .unwrap()
         }
@@ -482,6 +483,54 @@ mod tests {
                 assert_eq!(home.show().json()["mode"]["drivers_damaged"], json!(true));
             }
         }
+    }
+
+    /// Who finishes a downgrade does not need the message counter. When only a switch or the
+    /// hand-back says that one is missing, it takes only itself out of the answer. Beside a stored
+    /// message with a higher number the ledger contradicts itself, and the command refuses it.
+    #[test]
+    fn a_lost_message_counter_hides_no_record() {
+        let lose = |h: &mut Harness<SqliteStore>, tables: &[&str]| {
+            for table in tables {
+                let done = h
+                    .service
+                    .store_mut()
+                    .change_silently(&format!("DELETE FROM {table}"));
+                assert!(done.is_ok(), "{table}");
+            }
+        };
+        let messages = ["idempotency", "deliveries", "messages"];
+        let (mut h, record, id) = downgraded();
+        lose(&mut h, &messages);
+        let mut wanted = Home::crashed(&h).show().json();
+        let mode = wanted["mode"].as_object_mut().unwrap();
+        assert!(mode.remove("message_counter").unwrap().as_u64().unwrap() > 0);
+        mode.insert("message_counter_damaged".to_owned(), json!(true));
+        lose(&mut h, &["seqs"]);
+        let home = Home::crashed(&h);
+        assert_eq!(home.show().json(), wanted);
+        assert_eq!(home.receipt(&id).json(), record);
+
+        // The record is lost too. The copy of its number stays, and says that one is missing.
+        forget_message_number(h.service.store_mut(), &id.parse().unwrap());
+        let shown = Home::crashed(&h).show().json();
+        assert_eq!(shown["mode"]["handback_damaged"], json!(true));
+        assert_eq!(shown["mode"]["message_counter_damaged"], json!(true));
+        assert!(shown["mode"].get("last_origin_seq").is_none());
+
+        // Without the node nobody knows which counter is its own, and nothing is shown.
+        for change in [
+            "DELETE FROM meta WHERE key = 'node_id'",
+            "UPDATE meta SET value = 'no node' WHERE key = 'node_id'",
+        ] {
+            let (mut h, _, _) = downgraded();
+            assert_eq!(h.service.store_mut().change_silently(change), Ok(1));
+            Home::crashed(&h).show().refused("corrupt_store");
+        }
+
+        let (mut h, _, _) = downgraded();
+        lose(&mut h, &["seqs"]);
+        Home::crashed(&h).show().refused("corrupt_store");
     }
 
     /// The whole record that the downgrade printed, as one line; a consumed one with who

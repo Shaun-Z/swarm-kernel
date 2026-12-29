@@ -1233,6 +1233,32 @@ impl SwitchStore for MemoryStore {
         Ok((counter == h.last_origin_seq && !above).then_some(h))
     }
 
+    fn message_counter(&self, swarm: &SwarmId, node: &NodeId) -> Result<u64, StoreError> {
+        let t = self.read()?;
+        let last = t.seqs.get(&(*swarm, *node)).map_or(0, |s| s.get());
+        let message = t
+            .messages
+            .keys()
+            .any(|m| m.swarm == *swarm && m.origin_node == *node && m.origin_seq.get() > last);
+        let handed_back =
+            (t.handed_back.get(swarm)).is_some_and(|h| h.node == *node && h.last_origin_seq > last);
+        let took_over = t.transitions.iter().any(|(s, r)| {
+            let said = |d: &TransitionDetail| {
+                let p = serde_json::from_slice::<serde_json::Value>(&d.begin_params).ok()?;
+                p.get("last_native_seq")?.as_u64()
+            };
+            s == swarm
+                && (r.phase, r.to) == (TransitionPhase::Committed, Authority::Kernel)
+                && (t.switch_details.get(&r.transition_id))
+                    .is_some_and(|d| said(d).is_none_or(|n| n > last))
+        });
+        if message || handed_back || took_over {
+            Err(StoreError::corrupt())
+        } else {
+            Ok(last)
+        }
+    }
+
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
         Ok(self
             .read()?
