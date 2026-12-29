@@ -1115,6 +1115,34 @@ mod tests {
         );
     }
 
+    /// By the verifier. One event of the audit trail that is no text any more is damage of that
+    /// event. It stops neither the start nor any Swarm, and beside a Stop All it gives nothing.
+    #[test]
+    fn an_unreadable_event_stops_no_start() {
+        // Without its event, a proposal counts as made before the stop.
+        for (row, column, left) in [
+            ("kind = 'member.spawn'", "detail", "superseded"),
+            ("detail LIKE 'scope stop_all %'", "detail", "pending"),
+            ("kind = 'member.spawn'", "swarm", "superseded"),
+        ] {
+            let mut h = harness_that_asks();
+            ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+            proposed(&mut h, "later");
+            let trigger = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_update'";
+            let trigger = one(&h, trigger).unwrap();
+            raw(&h).execute("DROP TRIGGER audit_no_update", []).unwrap();
+            let hurt = format!("UPDATE audit SET {column} = CAST(x'ff' AS TEXT) WHERE {row}");
+            assert_eq!(raw(&h).execute(&hurt, []), Ok(1), "{row}");
+            raw(&h).execute(&trigger, []).unwrap();
+            let h = h
+                .restart()
+                .unwrap_or_else(|e| panic!("{row}, {column}: {e}"));
+            assert!(h.service.is_served(&h.swarm), "{row}, {column}");
+            let state = one(&h, "SELECT state FROM proposals").unwrap();
+            assert_eq!(state, left, "{row}, {column}");
+        }
+    }
+
     /// Stop All again and again: only the operations and the audit trail grow.
     #[test]
     fn repeated_stops_let_nothing_else_grow() {
