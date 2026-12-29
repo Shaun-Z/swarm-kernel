@@ -1030,8 +1030,8 @@ mod tests {
 
     /// One statement stops at any step of the request, also after another change has overtaken its
     /// first write. An error leaves nothing of the request but a used approval, and the answer of the
-    /// request says that all of it is stored. What it reads after its commit can only cost an event or
-    /// the mark that the session is running. Two requests have two commits: what the first one
+    /// request says that all of it is stored. What it reads after its commit can only cost an
+    /// event. Two requests have two commits: what the first one
     /// leaves open, the next pass finishes.
     #[test]
     fn a_statement_that_stops_at_any_step_leaves_all_or_nothing() {
@@ -1122,7 +1122,6 @@ mod tests {
             "asked again",
             "all",
             "all, an event lost",
-            "all, not marked as running",
             COMMIT,
         ] {
             assert!(found.get(which).is_some_and(|n| *n > 1), "{found:?}");
@@ -1231,11 +1230,7 @@ mod tests {
             };
         }
         if got.4 != done.4 {
-            return if got.4.contains("\"occupied\":0") && done.4.contains("\"occupied\":1") {
-                Ok("all, not marked as running")
-            } else {
-                Err(format!("status {} instead of {}", got.4, done.4))
-            };
+            return Err(format!("status {} instead of {}", got.4, done.4));
         }
         if got.1 == done.1 {
             Ok("all")

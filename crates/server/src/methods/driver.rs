@@ -819,8 +819,7 @@ impl<S: Store> Service<S> {
                     && s.owner.driver() == Some(holder.driver)
             }),
             // Nobody knows whether it is still that session. If it is, a free slot would be
-            // wrong; if it is not, nobody asks for this session and epoch any more. What a
-            // later epoch reported stays.
+            // wrong; if it is not, nobody asks for it any more: a session ID has one epoch.
             Err(e) => {
                 self.notes.push(format!(
                     "the session after the handoff of {} could not be read ({}): its slot counts \
@@ -828,7 +827,7 @@ impl<S: Store> Service<S> {
                     d.delivery_id,
                     KernelError::from(e).code()
                 ));
-                (self.occupancy.get(&leased.session_id)).is_none_or(|o| o.epoch <= epoch)
+                true
             }
         };
         if theirs {
