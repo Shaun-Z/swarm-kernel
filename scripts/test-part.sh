@@ -2,7 +2,7 @@
 # Runs one part of the tests of `cargo test --workspace --locked`, so that several machines
 # can share them.
 #
-#   scripts/test-part.sh run <part> <parts>     run part 1..<parts>; needs bash and sha256sum
+#   scripts/test-part.sh run <part> <parts>     run part 1..<parts>; needs Bash 3.2 and a SHA-256 utility
 #   scripts/test-part.sh check <parts> <target>...
 #                                               read what the parts wrote to $GITHUB_OUTPUT, as
 #                                               JSON, on stdin: together they must be the whole
@@ -18,9 +18,8 @@
 #
 # A part fails when a binary does not list its tests, when the part has no test at all, or
 # when the number of results is not the number of tests that it chose. It says how many tests
-# there are in all, the SHA-256 of their list, and a checksum of the whole list and of its own
-# tests. `check` wants the same list from every part, and that the numbers and the checksums of
-# the parts add up to the whole: they do not when a test is left out and another one runs twice.
+# there are in all, the SHA-256 of their list, and the exact ordinals of the tests it ran.
+# `check` requires the same list from every part and each ordinal exactly once.
 #
 # The tests are built without debug information, and with optimization level 1 except in three
 # crates. Most of the time of a part goes into two programs of the crate `store`, which are faster
@@ -35,7 +34,8 @@
 # tests, starts another test than the chosen one, or skips the same binary in every part. So
 # whoever changes this script runs all parts and a full `cargo test --workspace --locked`, and
 # compares them by test binary and test name: each test once, with the same result.
-set -euo pipefail
+# With nounset, Bash 3.2 treats empty arrays as unbound.
+set -eo pipefail
 
 die() {
     echo "test-part: $*" >&2
@@ -67,41 +67,92 @@ results() {
         END { if (!ends) exit 1; print n + 0 }'
 }
 
-# The checksum of the lines on stdin: the sum of a number for each, so their order is no matter
-# and those of the parts add up.
-SUM=1000000007
-checksum() {
-    awk -v m=$SUM '
-        BEGIN { for (i = 1; i < 256; i++) code[sprintf("%c", i)] = i }
-        {
-            h = 0
-            for (i = 1; i <= length($0); i++) h = (h * 257 + code[substr($0, i, 1)]) % m
-            s = (s + h) % m
-        }
-        END { print s + 0 }'
+# Write the SHA-256 digest with GNU coreutils or the BSD runner's shasum.
+list_digest() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum <"$1"
+    else
+        shasum -a 256 <"$1"
+    fi
 }
 
-# seconds <binary> <tests>: about how long the binary takes with 4 processors, all its tests
-# together, and "shared" when the parts share it. Measured on Windows x86_64 in the CI run of
-# 2026-12-29. Only the order of size matters, so it needs a look only when the parts differ a lot.
+# seconds <binary> <tests>: the larger elapsed time from the two Windows targets in
+# run 52514851317. Binaries with a small timing difference from the default use the
+# estimate. "shared" permits splitting a binary across the parts.
 seconds() {
     case $1 in
-        damaged_swarm) echo 7000 shared ;;
-        authority_change) echo 2300 ;;
-        verifier_leaked_two_damage) echo 1100 ;;
-        handed_back) echo 850 ;;
-        one_commit | verifier_switch) echo 670 ;;
-        verifier_reconcile_reads | left_over) echo 360 ;;
-        held_writes | verifier_damage | verifier_second_run | settle_reads | lost_race | downgrade | \
-            stale_index | verifier_leaked_walk | verifier_timer_wakes) echo 185 ;;
-        verifier_interleaved | one_way_in | timer_shares | verifier_session_members | \
-            verifier_credential_member | verifier_approval | verifier_one_commit | \
-            closed_connection | verifier_used_members | older_rows | session_move | \
-            timer_instants) echo 115 ;;
-        verifier_nobodys | verifier_timer_full | frame_limits | verifier_gate | visibility | \
-            lease_selection | timer_slices | removing_power | verifier_turns | \
-            verifier_open_deliveries | mode_drivers | verifier_leaked_two | vectors | \
-            verifier_handback_exposed) echo 70 ;;
+        damaged_swarm) echo 7104 shared ;;
+        authority_change) echo 2689 ;;
+        verifier_leaked_two_damage) echo 1933 ;;
+        verifier_switch) echo 1119 ;;
+        one_commit) echo 999 ;;
+        handed_back) echo 969 ;;
+        left_over) echo 953 ;;
+        verifier_nobodys) echo 794 ;;
+        settle_reads) echo 652 ;;
+        verifier_damage) echo 534 ;;
+        verifier_reconcile_reads) echo 512 ;;
+        held_writes) echo 450 ;;
+        downgrade) echo 415 ;;
+        lost_race) echo 360 ;;
+        session_move) echo 329 ;;
+        verifier_leaked_walk) echo 301 ;;
+        stale_index) echo 297 ;;
+        one_way_in) echo 287 ;;
+        timer_shares) echo 261 ;;
+        verifier_gate) echo 259 ;;
+        verifier_one_commit) echo 246 ;;
+        verifier_used_members) echo 239 ;;
+        verifier_second_run) echo 232 ;;
+        older_rows) echo 215 ;;
+        verifier_timer_wakes) echo 211 ;;
+        timer_instants) echo 200 ;;
+        verifier_timer_full) echo 188 ;;
+        mode_drivers) echo 176 ;;
+        verifier_session_members) echo 157 ;;
+        verifier_credential_member) echo 148 ;;
+        verifier_interleaved) echo 144 ;;
+        verifier_approval) echo 140 ;;
+        closed_connection) echo 138 ;;
+        removing_power) echo 134 ;;
+        verifier_open_deliveries) echo 124 ;;
+        timer_slices) echo 115 ;;
+        verifier_handback_exposed) echo 107 ;;
+        verifier_leaked_two) echo 96 ;;
+        verifier_switch_rows) echo 95 ;;
+        damaged_identity) echo 85 ;;
+        frame_limits) echo 81 ;;
+        verifier_timer_bound) echo 81 ;;
+        visibility) echo 80 ;;
+        vectors) echo 73 ;;
+        verifier_past_sessions) echo 71 ;;
+        verifier_settle_passes) echo 71 ;;
+        manifest) echo 70 ;;
+        session_members) echo 67 ;;
+        verifier_turns) echo 66 ;;
+        verifier_settle_stranger) echo 64 ;;
+        lease_selection) echo 63 ;;
+        shown) echo 61 ;;
+        timer_turns) echo 53 ;;
+        verifier_damaged_driver) echo 52 ;;
+        vector_runner) echo 50 ;;
+        revocation_damage) echo 48 ;;
+        verifier_inbox_bytes) echo 45 ;;
+        intent_evidence) echo 42 ;;
+        verifier_timer_turns) echo 42 ;;
+        switch_approval) echo 38 ;;
+        verifier_consumed) echo 37 ;;
+        verifier_inbox) echo 36 ;;
+        verifier_marks_told) echo 36 ;;
+        leaked_token) echo 35 ;;
+        verifier_hint) echo 32 ;;
+        settlement_evidence) echo 30 ;;
+        suspended) echo 30 ;;
+        verifier_no_native) echo 30 ;;
+        credential_events) echo 28 ;;
+        credential_attack) echo 26 ;;
+        verifier_leaked) echo 25 ;;
+        verifier_removal) echo 25 ;;
         *) echo $((1 + $2 / 2)) ;;
     esac
 }
@@ -126,14 +177,16 @@ one() {
     "$exe" --list >"$state/raw" || die "$name cannot list its tests"
     names <"$state/raw" >"$state/names" || die "$name: the list of tests is not complete"
     local all=()
-    mapfile -t all <"$state/names"
+    while IFS= read -r line; do all+=("$line"); done <"$state/names"
     before=$(cat "$state/total")
     add "$state/total" "${#all[@]}"
     # The parts, first the one with the least to do; of equal ones the first.
     local load=() order=() mine=() weight shared p
-    mapfile -t load <"$state/load"
+    while IFS= read -r line; do load+=("$line"); done <"$state/load"
     read -r weight shared <<<"$(seconds "$label" "${#all[@]}")"
-    mapfile -t order < <(for p in "${!load[@]}"; do echo "${load[p]} $p"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2)
+    while IFS= read -r line; do order+=("$line"); done < <(
+        for p in "${!load[@]}"; do echo "${load[p]} $p"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2
+    )
     ((${#order[@]} == parts)) || die "$name: ${#order[@]} parts instead of $parts"
     if ((${#all[@]} == 0)); then
         order=()
@@ -161,8 +214,9 @@ one() {
     while ((${#mine[@]} > 0)); do
         chosen=() size=0
         while ((${#mine[@]} > ${#chosen[@]})) && ((size < 24000)); do
-            chosen+=("${mine[${#chosen[@]}]}")
-            size=$((size + ${#chosen[-1]} + 1))
+            line=${mine[${#chosen[@]}]}
+            chosen+=("$line")
+            size=$((size + ${#line} + 1))
         done
         mine=("${mine[@]:${#chosen[@]}}")
         code=0
@@ -181,9 +235,15 @@ run() {
     number "$part"
     number "$parts"
     ((part <= parts)) || die "there is no part $part of $parts"
+    local tool
+    for tool in awk cargo cat cmp cut dirname basename mktemp paste rm rustc sed sort tee tr wc; do
+        command -v "$tool" >/dev/null || die "required tool is missing: $tool"
+    done
+    command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
+        die "required tool is missing: sha256sum or shasum"
     local state host bash=$BASH self status=0 broken=0
     # Not local: the trap runs after this function.
-    part_state=$(mktemp -d)
+    part_state=$(mktemp -d "${TMPDIR:-/tmp}/swarm-test.XXXXXXXX")
     trap 'rm -rf "$part_state"' EXIT
     state=$part_state
     self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -219,7 +279,7 @@ TOML
 
     cargo "${profile[@]}" test --workspace --locked --doc -- --list >"$state/raw" || die "no list of doc tests"
     names <"$state/raw" >"$state/names" || die "the list of doc tests is not complete"
-    local docs total chosen ran sum all_sum
+    local docs total chosen ran digest ordinals
     docs=$(wc -l <"$state/names" | tr -d ' ')
     awk -v n="$(cat "$state/total")" '{ print n++ " doc " $0 }' "$state/names" >"$state/docs"
     cat "$state/docs" >>"$state/list"
@@ -234,45 +294,56 @@ TOML
     fi
 
     total=$(cat "$state/total") chosen=$(cat "$state/chosen") ran=$(cat "$state/ran")
-    sum=$(sha256sum "$state/list" | cut -d' ' -f1)
-    all_sum=$(checksum <"$state/list")
-    echo "test-part: part $part of $parts: chose $chosen of $total tests, $ran results, list $sum"
+    digest=$(list_digest "$state/list" | cut -d' ' -f1)
+    echo "test-part: part $part of $parts: chose $chosen of $total tests, $ran results, list $digest"
     ((broken == 0)) || die "not every test binary gave its results: see above"
     ((chosen > 0)) || die "this part has no tests"
     ((ran == chosen)) || die "$ran results for $chosen tests"
     # Also when a test failed: the part is complete, and it is red by itself.
     if [[ -n ${GITHUB_OUTPUT:-} ]]; then
-        echo "$host-$part=$part/$parts $chosen $(checksum <"$state/mine") $total $all_sum $sum" >>"$GITHUB_OUTPUT"
+        ordinals=$(cut -d' ' -f1 "$state/mine" | paste -s -d ',' -)
+        echo "$host-$part=$part/$parts $chosen $total $digest $ordinals" >>"$GITHUB_OUTPUT"
     fi
     return "$status"
 }
 
 check() {
     local parts=$1 given target part value first whole list bad=0
-    local chosen mine total all n sum
+    local chosen total digest ordinals n combined
     shift
     number "$parts"
     (($# > 0)) || die "no target to check"
     given=$(cat)
     for target; do
-        first='' n=0 sum=0
+        first='' n=0 combined=''
         for ((part = 1; part <= parts; part++)); do
-            value=$(sed -n "s|^.*\"$target-$part\": *\"$part/$parts \([0-9 ]* [0-9a-f]\{64\}\)\".*\$|\1|p" <<<"$given")
+            value=$(sed -n "s|^.*\"$target-$part\": *\"$part/$parts \([0-9][0-9]* [0-9][0-9]* [0-9a-f]\{64\} [0-9,][0-9,]*\)\".*\$|\1|p" <<<"$given")
             if [[ -z $value ]]; then
                 echo "test-part: $target: part $part of $parts is missing or not complete" >&2
                 bad=1
                 continue
             fi
-            read -r chosen mine total all list <<<"$value"
-            whole="$total $all $list"
+            read -r chosen total digest ordinals <<<"$value"
+            whole="$total $digest"
             if [[ ${first:=$whole} != "$whole" ]]; then
                 echo "test-part: $target: part $part has another list of tests" >&2
                 bad=1
             fi
-            n=$((n + chosen)) sum=$(((sum + mine) % SUM))
+            n=$((n + chosen))
+            combined+=${combined:+$'\n'}"$ordinals"
         done
         echo "test-part: $target: $n tests in $parts parts, of ${first%% *}"
-        [[ "$n $sum" == "${first% *}" ]] || bad=1
+        total=${first%% *}
+        [[ "$n" == "$total" ]] || bad=1
+        awk -F, -v total="$total" '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i !~ /^(0|[1-9][0-9]*)$/ || $i + 0 >= total || seen[$i]++) exit 1
+                    count++
+                }
+            }
+            END { if (count != total) exit 1 }
+        ' <<<"$combined" || bad=1
     done
     ((bad == 0)) || die "the parts are not the whole"
 }
