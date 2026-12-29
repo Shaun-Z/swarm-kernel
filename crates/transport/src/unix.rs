@@ -2562,6 +2562,138 @@ mod tests {
             }
         }
 
+        /// One driver with up to four connections attaches, reports, leases and closes in a random
+        /// order, beside an operator. No attach runs while something older of the driver waits,
+        /// also when that is parked, or when another attach waits too. And everything ends.
+        #[test]
+        #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
+        fn no_attach_runs_before_something_older() {
+            fn waits<S: Store>(e: &Engine<S>) -> BTreeSet<u64> {
+                let parked = e.parked.iter().map(|(_, p)| match p {
+                    Parked::Request { id, .. } => *id,
+                    Parked::Frame { id, .. } => id.unwrap(),
+                });
+                parked.chain(e.turns.all().map(|w| w.id.unwrap())).collect()
+            }
+            // How often an attach had to wait for a parked one, for a full connection, for another
+            // attach.
+            let mut met = [0; 3];
+            for seed in 1..=5_u64 {
+                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut r = |n: u64| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 11) % n
+                };
+                let (h, ids, leases) = four_swarms();
+                let mut kit = Kit::over(h);
+                kit.connect(STAYS, DRIVER, 1);
+                kit.engine.limits.tick_interval = Duration::ZERO;
+                let (mut beat, mut last, mut next) = (Beat::new(), 0, 100);
+                let mut open = vec![DRIVER, STAYS];
+                // Every request of the driver, and whether it attaches.
+                let mut mine: BTreeMap<u64, bool> = BTreeMap::new();
+                for step in 0..700 {
+                    let conn = open.get(usize::try_from(r(4)).unwrap()).copied();
+                    let mut asks = Vec::new();
+                    match (if step < 300 { r(14) } else { 13 }, conn) {
+                        (0 | 1, None) => {
+                            next += 1;
+                            kit.connect(next, DRIVER, 1);
+                            open.push(next);
+                        }
+                        (0, Some(conn)) => {
+                            kit.engine.closed(conn);
+                            open.retain(|c| *c != conn);
+                        }
+                        (2 | 3, Some(conn)) => {
+                            let swarm = &ids[usize::try_from(r(4)).unwrap()];
+                            asks.push((
+                                conn,
+                                "driver.attach",
+                                serde_json::json!({
+                                "swarm_id": swarm, "worker_generation": step + 2,
+                                "binding_kinds": ["paseo"], "operation_id": format!("o{step}")}),
+                            ));
+                        }
+                        (4, Some(conn)) => {
+                            asks.push((conn, "driver.lease", serde_json::json!({"max": 1})));
+                        }
+                        (5, Some(conn)) => {
+                            let lease = leases[usize::try_from(r(4)).unwrap()].to_string();
+                            asks.push((
+                                conn,
+                                "driver.report",
+                                serde_json::json!({
+                                "delivery_id": lease, "lease_epoch": 1,
+                                "outcome": {"kind": "handed_off"}}),
+                            ));
+                        }
+                        (6, Some(conn)) if r(6) == 0 => {
+                            let list = (conn, "swarm.list", serde_json::json!({}));
+                            asks.extend(std::iter::repeat_n(list, 64));
+                        }
+                        (7, _) => asks.push((OPERATOR, "swarm.list", serde_json::json!({}))),
+                        (what, _) => {
+                            let before = waits(&kit.engine);
+                            if what < 11 {
+                                kit.engine.turn();
+                            } else {
+                                kit.engine.round(&mut beat);
+                            }
+                            let now = waits(&kit.engine);
+                            for ran in before
+                                .difference(&now)
+                                .filter(|id| mine.get(id) == Some(&true))
+                            {
+                                let older = now.range(..ran).find(|id| mine.contains_key(id));
+                                assert_eq!(older, None, "seed {seed}, step {step}: {ran}");
+                            }
+                            for (n, attach) in now
+                                .iter()
+                                .filter(|id| mine.get(id) == Some(&true))
+                                .enumerate()
+                            {
+                                let parked = (kit.engine.parked.iter()).any(|(_, p)| {
+                                    matches!(p, Parked::Request { id, .. } if id < attach && mine.contains_key(id))
+                                });
+                                met[0] += u64::from(parked);
+                                met[1] += u64::from(now.range(..attach).count() > 60);
+                                met[2] += u64::from(n > 0);
+                            }
+                        }
+                    }
+                    for (conn, method, params) in asks {
+                        last += 1;
+                        if conn != OPERATOR {
+                            mine.insert(last, method == "driver.attach");
+                        }
+                        kit.waits(conn, last, method, &params);
+                    }
+                }
+                assert_eq!(waits(&kit.engine), BTreeSet::new(), "seed {seed}");
+            }
+            assert!(met.iter().all(|n| *n > 10), "{met:?}");
+        }
+
+        /// Only an attach waits for older requests. Everything else of a driver goes round between its
+        /// connections.
+        #[test]
+        fn other_requests_of_a_driver_take_turns() {
+            let mut kit = Kit::over(one_swarm());
+            kit.connect(7, DRIVER, 1);
+            let list = serde_json::json!({});
+            for id in 1..=8 {
+                kit.waits(DRIVER, id, "swarm.list", &list);
+            }
+            kit.waits(7, 1, "swarm.list", &list);
+            for _ in 0..3 {
+                kit.engine.turn();
+            }
+            assert_eq!(kit.answer(7).as_deref(), Some("ok"));
+        }
+
         /// The same while the report waits behind a parked request, and the end of its connection is
         /// seen only when all of them have run.
         #[test]

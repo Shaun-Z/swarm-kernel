@@ -243,6 +243,11 @@ impl<T> Turns<T> {
         self.queues.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn all(&self) -> impl Iterator<Item = &T> {
+        self.queues.values().flatten().map(|(_, what)| what)
+    }
+
     /// Whether something of this connection waits.
     pub(crate) fn holds(&self, place: &Place) -> bool {
         self.queues.contains_key(place)
