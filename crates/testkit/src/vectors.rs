@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use swarm_kernel_core::ErrorCode;
+use swarm_kernel_core::{ErrorCode, KernelError};
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits};
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
@@ -574,15 +574,24 @@ impl RandomSource for BytesRandom {
     }
 }
 
-struct Tokens(Vec<([u8; 32], Principal)>);
+/// The tokens that somebody has, and whether the ledger with them can be read.
+struct Tokens(Vec<([u8; 32], Principal)>, bool);
 
 impl TokenVerifier for Tokens {
     fn verify(&self, token: &[u8; 32]) -> Option<Login> {
-        let (_, principal) = self.0.iter().find(|(t, _)| t == token)?;
+        let (_, principal) = self.0.iter().find(|(t, _)| self.1 && t == token)?;
         Some(Login {
             principal: principal.clone(),
             scopes: Vec::new(),
         })
+    }
+
+    fn refusal(&self) -> KernelError {
+        if self.1 {
+            KernelError::Unauthenticated
+        } else {
+            KernelError::NOT_READ
+        }
     }
 }
 
@@ -662,7 +671,10 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
             secret,
         },
         nonce: BytesRandom(nonce),
-        tokens: Tokens(tokens),
+        tokens: Tokens(
+            tokens,
+            ctx.get("ledger_unread").and_then(Value::as_bool) != Some(true),
+        ),
     })
 }
 

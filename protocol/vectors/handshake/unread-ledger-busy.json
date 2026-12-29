@@ -1,0 +1,60 @@
+{
+  "id": "handshake-unread-ledger-busy",
+  "spec_section": "5, 6",
+  "applies_to": "kernel",
+  "description": "SPEC §6 \"Unread caller\": while the kernel cannot read its ledger for a reason other than damage, auth gets busy for a valid and for an unknown token alike, and the connection closes. Nothing says whether the token is one. [V1-SEC-02, V1-SEC-18]",
+  "input": {
+    "context": {
+      "hello_completed": true,
+      "version": "0.4",
+      "role": "driver",
+      "ledger_unread": true,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {
+            "kind": "driver",
+            "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+          }
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "valid_token",
+        "auth_frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        },
+        "expected": {
+          "authenticated": false,
+          "error_code": "busy",
+          "close_connection": true,
+          "must_not_contain_secret": true
+        }
+      },
+      {
+        "name": "unknown_token",
+        "auth_frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "REREREREREREREREREREREREREREREREREREREREREQ"
+          }
+        },
+        "expected": {
+          "authenticated": false,
+          "error_code": "busy",
+          "close_connection": true,
+          "must_not_contain_secret": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}
