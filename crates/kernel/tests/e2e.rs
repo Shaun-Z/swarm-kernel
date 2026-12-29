@@ -1513,7 +1513,7 @@ mod tests {
             &OsRandom,
             &request,
             &shown,
-            Path::new("/receipt"),
+            Some(Path::new("/receipt")),
             300_000,
             kernel,
             &os::now,

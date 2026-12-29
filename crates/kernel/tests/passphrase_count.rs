@@ -236,7 +236,16 @@ mod tests {
         let to = Path::new("receipt");
         let write = &mut write;
         operator::approve(
-            s, t, &OsRandom, &request, &shown, to, 1_000, kernel, &now, write,
+            s,
+            t,
+            &OsRandom,
+            &request,
+            &shown,
+            Some(to),
+            1_000,
+            kernel,
+            &now,
+            write,
         )
         .map(drop)
     }

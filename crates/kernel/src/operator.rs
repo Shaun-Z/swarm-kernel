@@ -477,7 +477,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     random: &dyn RandomSource,
     request: &Request,
     shown: &Approval,
-    receipt: &Path,
+    receipt: Option<&Path>,
     ttl_ms: u64,
     kernel: Kernel,
     now: &dyn Fn() -> WallMs,
@@ -537,23 +537,25 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
             "the grant was not stored (the operator changed meanwhile?)",
         )
     })?;
-    let body = json!({
-        "operationId": request.params.get("operation_id").cloned().unwrap_or(Value::Null),
-        "digest": digest,
-        "grantId": grant_id.to_string(),
-    })
-    .to_string();
-    if let Err(e) = write_receipt(receipt, &body) {
-        let deleted = AuditEvent {
-            kind: "operator.grant.deleted",
-            detail: format!("grant_id {grant_id} reason receipt_not_written"),
-        };
-        return match store.delete_grant(&grant_id, deleted, now()) {
-            Ok(()) => Err(format!("{e}; the grant was withdrawn")),
-            Err(_) => Err(format!(
-                "{e}; the grant could not be withdrawn and expires unused"
-            )),
-        };
+    if let Some(receipt) = receipt {
+        let body = json!({
+            "operationId": request.params.get("operation_id").cloned().unwrap_or(Value::Null),
+            "digest": digest,
+            "grantId": grant_id.to_string(),
+        })
+        .to_string();
+        if let Err(e) = write_receipt(receipt, &body) {
+            let deleted = AuditEvent {
+                kind: "operator.grant.deleted",
+                detail: format!("grant_id {grant_id} reason receipt_not_written"),
+            };
+            return match store.delete_grant(&grant_id, deleted, now()) {
+                Ok(()) => Err(format!("{e}; the grant was withdrawn")),
+                Err(_) => Err(format!(
+                    "{e}; the grant could not be withdrawn and expires unused"
+                )),
+            };
+        }
     }
     Ok(json!({"grant_id": grant_id.to_string(), "expires_at_ms": expires_at.0}))
 }

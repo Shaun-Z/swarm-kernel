@@ -345,6 +345,45 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_without_a_receipt_is_usable_over_the_socket() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let (op_id, token) = home.principal("operator", None);
+        let set = at_terminal(
+            &home,
+            &["operator", "passphrase", "set", "--id", &op_id],
+            PASSPHRASE,
+        );
+        assert!(set.ok, "{}", set.printed);
+
+        let request = home.root.join("request");
+        let params = swarm();
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&request)
+            .unwrap();
+        let body = json!({"format": 1, "operator": op_id, "kind": "operation",
+            "method": "swarm.create", "params": params});
+        file.write_all(body.to_string().as_bytes()).unwrap();
+        let approved = at_terminal(
+            &home,
+            &[
+                "operator",
+                "approve",
+                "--request",
+                request.to_str().unwrap(),
+            ],
+            PASSPHRASE,
+        );
+        assert!(approved.ok, "{}", approved.printed);
+        let mut client = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
+        let created = client.call("swarm.create", params).unwrap();
+        assert!(created["swarm_id"].is_string());
+    }
+
+    #[test]
     fn two_drivers_and_three_agents_work_through_the_kernel_alone() {
         let mut w = World::new();
         let swarm = w.swarm.clone();

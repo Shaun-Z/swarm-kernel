@@ -489,11 +489,13 @@ fn approve(
         (Some(flag), Some(file)) if flag != *file => {
             return Err("--receipt differs from the request file's receipt".into());
         }
-        (Some(p), _) => p,
-        (None, Some(p)) => p.clone(),
-        (None, None) => return Err("no receipt path: give --receipt or `receipt`".into()),
+        (Some(path), _) => Some(path),
+        (None, path) => path.clone(),
     };
-    let receipt = std::path::absolute(&receipt).map_err(|_| "cannot resolve the receipt path")?;
+    let receipt = receipt
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|_| "cannot resolve the receipt path")?;
     let ttl = operator::ttl_ms(ttl_seconds.as_deref())?;
     // Step 2: a running kernel, whose instance the grant is bound to.
     if !home::running(home)? {
@@ -546,7 +548,7 @@ fn approve(
         &os::OsRandom,
         &request,
         &shown,
-        &receipt,
+        receipt.as_deref(),
         ttl,
         kernel,
         &os::now,

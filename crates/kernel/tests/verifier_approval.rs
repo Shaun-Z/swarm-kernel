@@ -243,7 +243,7 @@ mod tests {
                 &*random,
                 &r,
                 &shown,
-                Path::new("/receipt"),
+                Some(Path::new("/receipt")),
                 300_000,
                 kernel,
                 &|| clock.wall(),
