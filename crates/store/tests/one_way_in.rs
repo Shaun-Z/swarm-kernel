@@ -244,10 +244,7 @@ mod tests {
                 in_read.push(line.trim());
             }
         }
-        assert_eq!(
-            in_read,
-            [r#"let _ = self.conn.execute_batch("ROLLBACK");"#]
-        );
+        assert_eq!(in_read, [r#"let _ = self.conn.execute_batch("ROLLBACK");"#]);
         // No line of the list is out of date, and none allows a second function.
         for (file, functions) in allowed {
             for f in functions {

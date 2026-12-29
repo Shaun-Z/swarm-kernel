@@ -38,7 +38,8 @@ pub struct Silent {
 }
 
 impl SqliteStore {
-    /// `None` when the ledger has damage: then a row can end without a word that names it.
+    /// `None` when the ledger has damage or cannot be read: then a row can end without a word that
+    /// names it. For tests.
     pub fn giving(&self) -> Option<Giving> {
         self.read_giving().ok()
     }

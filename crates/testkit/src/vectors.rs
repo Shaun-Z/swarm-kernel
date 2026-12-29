@@ -18,11 +18,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use swarm_kernel_core::{ErrorCode, KernelError};
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits};
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
 use swarm_kernel_core::traits::{MonoMs, RandomError, RandomSource, WallMs};
+use swarm_kernel_core::{ErrorCode, KernelError};
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::envelope::{self, Envelope, Method};
 use swarm_kernel_proto::frame::{FrameDecoder, FrameError, PRE_AUTH_MAX_FRAME};

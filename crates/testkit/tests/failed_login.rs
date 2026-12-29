@@ -290,6 +290,53 @@ mod tests {
         }
     }
 
+    /// Behind the check a failed read is `internal`: nobody can promise in general that nothing
+    /// was stored. It never says that the access has ended either.
+    #[test]
+    fn a_read_that_fails_later_ends_no_access() {
+        let mut h = world();
+        let (credential, _) = issue(&mut h, BOB, 60 * MINUTE);
+        let failing = Failing::new(&mut h);
+        let send = json!({"swarm_id": SWARM, "from": {"session_id": BOB, "epoch": 1}, "to": "lead",
+            "thread_id": "t", "summary": "s", "body": "b"});
+        let mut all = requests(&credential);
+        all.push(("driver".to_owned(), "message.send", send));
+        let mut later = 0;
+        for (n, (name, method, p)) in all.iter().enumerate() {
+            let caller = who(&h, name);
+            let mut p = p.clone();
+            // Each try of a message is one of its own.
+            let mut key = 0;
+            let mut call = |h: &mut H| {
+                if *method == "message.send" {
+                    key += 1;
+                    p["idempotency_key"] = json!(format!("k{n}-{key}"));
+                }
+                let r = h.call(&caller, method, &p);
+                r.code().map(str::to_owned)
+            };
+            failing.steps(u64::MAX, u64::MAX);
+            assert_eq!(call(&mut h), None, "{method}");
+            let steps = failing.over();
+            // Each step for the short ones, and that many places in the long ones. A pair of members
+            // has room for 256 messages.
+            let places = if *method == "message.send" { 60 } else { 300 };
+            for from in (1..=steps).step_by(usize::try_from(steps / places + 1).expect("small")) {
+                for to in [from + 1, u64::MAX] {
+                    failing.steps(from, to);
+                    let code = call(&mut h);
+                    failing.over();
+                    let at = format!("{method} by {name}, step {from} of {steps}: {code:?}");
+                    let code = code.as_deref();
+                    assert!(matches!(code, None | Some("busy" | "internal")), "{at}");
+                    later += usize::from(code == Some("internal"));
+                }
+                assert_eq!(call(&mut h), None, "{method}, {from}");
+            }
+        }
+        assert!(later > 100, "{later}");
+    }
+
     /// `busy` promises that nothing of the request has begun, so its approval is not used up.
     #[test]
     fn an_approval_outlives_a_check_that_failed() {
