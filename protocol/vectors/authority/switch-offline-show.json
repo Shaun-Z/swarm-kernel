@@ -70,6 +70,7 @@
                   },
                   "policy_revision": 0,
                   "lineage_revision": 0,
+                  "message_counter": 0,
                   "drivers": []
                 },
                 "policy": null
@@ -231,6 +232,7 @@
                   },
                   "policy_revision": 1,
                   "lineage_revision": 5,
+                  "message_counter": 0,
                   "last_transition": {
                     "transition_id": "trn_1123456789ABCDEFGHJKMNPQRS",
                     "operation_id": "op-in",
