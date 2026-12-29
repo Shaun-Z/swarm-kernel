@@ -216,29 +216,144 @@ mod tests {
 
     /// The ledger without the times at which something was written.
     fn left(h: &H) -> Vec<String> {
-        let db = ledger(h);
-        [
-            "SELECT delivery_id, state, outcome_unknown, lease_open FROM deliveries ORDER BY 1",
-            "SELECT swarm_id, member_id, state, wait_end FROM availability ORDER BY 1, 2",
-            "SELECT intent_id, state, outcome_unknown, reason FROM intents ORDER BY 1",
-            "SELECT swarm_id, member_id, state, terminated_reason FROM lineage ORDER BY 1, 2",
-            "SELECT swarm_id, member, state, end_cause FROM credentials ORDER BY 1, 2",
-            "SELECT id, swarm, kind, detail FROM audit ORDER BY id",
+        lines(
+            h,
+            &[
+                "SELECT delivery_id, state, outcome_unknown, lease_open FROM deliveries ORDER BY 1",
+                "SELECT swarm_id, member_id, state, wait_end FROM availability ORDER BY 1, 2",
+                "SELECT intent_id, state, outcome_unknown, reason FROM intents ORDER BY 1",
+                "SELECT swarm_id, member_id, state, terminated_reason FROM lineage ORDER BY 1, 2",
+                "SELECT swarm_id, member, state, end_cause FROM credentials ORDER BY 1, 2",
+                "SELECT id, swarm, kind, detail FROM audit ORDER BY id",
+            ],
+        )
+    }
+
+    /// The same of Swarm `n` alone. What the audit tells is in no order.
+    fn left_in(h: &H, n: usize) -> Vec<String> {
+        let of = SWARMS[n];
+        let sql = [
+            "SELECT delivery_id, state, outcome_unknown, lease_open FROM deliveries
+             WHERE swarm = '?' ORDER BY 1",
+            "SELECT member_id, state, wait_end, reason FROM availability
+             WHERE swarm_id = '?' ORDER BY 1",
+            "SELECT intent_id, state, outcome_unknown, reason FROM intents
+             WHERE swarm_id = '?' ORDER BY 1",
+            "SELECT member_id, state, terminated_reason, depth FROM lineage
+             WHERE swarm_id = '?' ORDER BY 1",
+            "SELECT member, state, end_cause, credential_id FROM credentials
+             WHERE swarm_id = '?' ORDER BY 1, 4",
+            "SELECT kind, detail, delivery_id, swarm FROM audit WHERE swarm = '?'
+             ORDER BY 1, 2, 3",
         ]
-        .iter()
-        .flat_map(|sql| {
-            let mut stmt = db.prepare(sql).expect("sql");
-            stmt.query_map([], |r| {
-                (0..4)
-                    .map(|i| Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?)))
-                    .collect::<Result<Vec<_>, rusqlite::Error>>()
-                    .map(|v| v.join(" "))
+        .map(|sql| sql.replace('?', of));
+        lines(h, &sql.each_ref().map(String::as_str))
+    }
+
+    fn lines(h: &H, sql: &[&str]) -> Vec<String> {
+        let db = ledger(h);
+        sql.iter()
+            .flat_map(|sql| {
+                let mut stmt = db.prepare(sql).expect("sql");
+                stmt.query_map([], |r| {
+                    (0..4)
+                        .map(|i| Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?)))
+                        .collect::<Result<Vec<_>, rusqlite::Error>>()
+                        .map(|v| v.join(" "))
+                })
+                .expect("rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("row")
             })
-            .expect("rows")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("row")
-        })
-        .collect()
+            .collect()
+    }
+
+    /// A kernel at T whose clock goes on by a slice in each slice, once `begin` was called.
+    fn sliced(ready: &Prepared) -> (H, Arc<Goes>) {
+        let mut h = ready.copy().expect("copy");
+        at(&h, T);
+        let looks = Arc::new(Goes(h.clock.clone(), AtomicU64::new(10)));
+        let dir = h.service.store().dir().expect("dir").to_owned();
+        let mut store = SqliteStore::open(&dir, h.faults.clone()).expect("open");
+        store.act_as(Actor::Kernel);
+        let random = Arc::new(SeededRandom::new(1));
+        h.service = (h.service).copy_over(store, looks.clone(), random, h.faults.clone());
+        (h, looks)
+    }
+
+    fn slice(h: &mut H, looks: &Goes) -> (Vec<Event>, Next) {
+        looks.1.store(0, Ordering::Relaxed);
+        let done = h.service.slice();
+        looks.1.store(10, Ordering::Relaxed);
+        done
+    }
+
+    /// The driver of the second Swarm goes away behind the first slice, behind the second one and
+    /// so on. While its Swarm is not settled, a pass changes and tells nothing there, also not
+    /// what it had listed before, and does everything for the other one. Then the next one does
+    /// what an undivided settling leaves (SPEC §14.2).
+    #[test]
+    fn a_pass_leaves_out_a_swarm_that_is_not_settled() {
+        let ready = ready();
+        let of_second = |e: &Event| match e {
+            Event::MessageState { swarm, .. } | Event::InboxAvailable { swarm, .. } => {
+                swarm.to_string() == SWARMS[1]
+            }
+            _ => false,
+        };
+        let last = |h: &mut H| {
+            for _ in 0..3 {
+                h.service.tick().expect("pass");
+            }
+            [0, 1].map(|n| left_in(h, n))
+        };
+        let mut left_out = BTreeSet::new();
+        for k in 0.. {
+            let (mut h, looks) = sliced(&ready);
+            let (mut once, once_looks) = sliced(&ready);
+            let mut ended = false;
+            for _ in 0..k {
+                ended |= slice(&mut h, &looks).1 != Next::GoOn;
+                slice(&mut once, &once_looks);
+            }
+            if ended {
+                assert!(k > 12, "{k} slices");
+                break;
+            }
+            once.service.connection_closed(ConnectionId(2));
+            h.service.connection_ended(ConnectionId(2));
+            let before = left_in(&h, 1);
+            // The rest of this pass and a whole one.
+            for _ in 0..2 {
+                loop {
+                    let (events, next) = slice(&mut h, &looks);
+                    assert!(!events.iter().any(of_second), "slice {k}: {events:?}");
+                    if next != Next::GoOn {
+                        break;
+                    }
+                }
+            }
+            assert!(h.service.is_settling());
+            assert_eq!(left_in(&h, 1), before, "slice {k}");
+            let first = left_in(&h, 0);
+            while h.service.is_settling() {
+                h.service.settle_some();
+            }
+            let (got, want) = (last(&mut h), last(&mut once));
+            assert_eq!(got, want, "slice {k}");
+            assert_eq!(got[0], first, "slice {k}: the other Swarm had to wait");
+            left_out.extend(got[1].iter().filter(|l| !before.contains(l)).cloned());
+        }
+        for kind in [
+            "delivery.lapsed",
+            "delivery.deadline",
+            "probing",
+            "intent.expired",
+            "member.terminated",
+            "credential.expired",
+        ] {
+            assert!(left_out.iter().any(|l| l.contains(kind)), "{kind}");
+        }
     }
 
     /// Four passes, the first one `early` ms before T: what each of them told and left, and the

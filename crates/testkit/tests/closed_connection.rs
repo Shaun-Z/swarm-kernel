@@ -14,9 +14,10 @@ mod tests {
     use swarm_kernel_proto::envelope::{Method, Params, parse_params};
     use swarm_kernel_server::Event;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_server::pass::Next;
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::SeededRandom;
-    use swarm_kernel_testkit::harness::{Harness, Prepared, SWARM};
+    use swarm_kernel_testkit::harness::{Harness, NODE, Prepared, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -25,6 +26,8 @@ mod tests {
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     /// An operator who sees the first Swarm only.
     const ONE: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+    /// Its driver.
+    const FAR: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
     const MINUTE: u64 = 60_000;
     const SWARMS: usize = 4;
@@ -78,6 +81,8 @@ mod tests {
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": ids},
                 "one": {"kind": "operator", "id": ONE, "scopes": [ids[0]]},
+                "far": {"kind": "driver", "id": FAR, "scopes": [ids[0]], "operator": ONE,
+                    "capabilities": ["ack", "lifecycle"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": ids, "operator": OP,
                     "capabilities": capabilities}},
             "authority": authority,
@@ -109,8 +114,8 @@ mod tests {
         let mut caller = h.caller(who).expect("caller");
         caller.connection = Some(ConnectionId(1));
         let r = h.call(&caller, method, p);
-        let r = r.ok().cloned();
-        Value::Object(r.unwrap_or_else(|| panic!("{method} {p}")))
+        let ok = r.ok().cloned();
+        Value::Object(ok.unwrap_or_else(|| panic!("{method} {p}: {:?}", r.result)))
     }
 
     fn count(h: &H, n: usize, state: &str) -> usize {
@@ -178,7 +183,7 @@ mod tests {
     fn who(h: &H, who: &str, connection: u64) -> Caller {
         let mut caller = h.caller(who).expect("caller");
         caller.connection = Some(ConnectionId(connection));
-        caller
+        caller.with_extension(true)
     }
 
     fn params(method: &str, p: &Value) -> Params {
@@ -310,6 +315,183 @@ mod tests {
         );
     }
 
+    /// Requests that name something of `swarm`, itself or through a record, each with the name of a
+    /// caller who does not see it. `ids` are a delivery, an intent and a window of it.
+    fn strange(
+        swarm: &str,
+        member: &str,
+        [delivery, intent, window]: [&str; 3],
+    ) -> Vec<(&'static str, &'static str, Value)> {
+        let who = json!({"session_id": member, "epoch": 1});
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let message = json!({"swarm_id": swarm, "origin_node": NODE, "origin_seq": 1});
+        vec![
+            ("one", "swarm.status", json!({"swarm_id": swarm})),
+            ("one", "policy.get", json!({"swarm_id": swarm})),
+            ("one", "lineage.get", json!({"swarm_id": swarm})),
+            ("one", "message.list", json!({"swarm_id": swarm})),
+            ("one", "message.get", json!({"message_id": message})),
+            ("one", "intent.list", json!({"swarm_id": swarm})),
+            ("one", "paseo.swarm.mode.get", json!({"swarm_id": swarm})),
+            ("one", "paseo.shadow.windows", json!({"swarm_id": swarm})),
+            (
+                "one",
+                "paseo.shadow.report",
+                json!({"swarm_id": swarm, "window_id": window}),
+            ),
+            (
+                "one",
+                "paseo.shadow.window.close",
+                json!({"window_id": window, "operation_id": "c", "reason": "r"}),
+            ),
+            (
+                "one",
+                "member.terminate",
+                json!({"swarm_id": swarm, "scope": "stop_all", "operation_id": "t"}),
+            ),
+            (
+                "one",
+                "session.credential.revoke",
+                json!({"swarm_id": swarm, "session": who}),
+            ),
+            (
+                "one",
+                "intent.resolve",
+                json!({"intent_id": intent, "action": "abandon",
+                "operation_id": "i"}),
+            ),
+            (
+                "one",
+                "delivery.resolve",
+                json!({"swarm_id": swarm, "delivery_id": delivery,
+                "action": "abandon", "operation_id": "d"}),
+            ),
+            (
+                "far",
+                "driver.report",
+                json!({"delivery_id": delivery, "lease_epoch": 1,
+                "outcome": {"kind": "handed_off"}}),
+            ),
+            (
+                "far",
+                "driver.intent_report",
+                json!({"intent_id": intent, "lease_epoch": 1,
+                "outcome": {"kind": "refused", "retryable": false, "reason": "r"}}),
+            ),
+            (
+                "far",
+                "driver.reconcile",
+                json!({
+                "sessions": [{"state": "idle", "session": who}],
+                "deliveries": [{"delivery_id": delivery, "lease_epoch": 1,
+                    "evidence": "handed_off"}],
+                "intents": [{"intent_id": intent, "lease_epoch": 1,
+                    "evidence": "not_attempted"}]}),
+            ),
+            (
+                "far",
+                "driver.occupancy",
+                json!({"sessions": [{"state": "idle", "session": who}]}),
+            ),
+            ("far", "driver.intents", json!({"swarm_id": swarm})),
+            (
+                "far",
+                "driver.attach",
+                json!({"swarm_id": swarm, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": "a"}),
+            ),
+            (
+                "far",
+                "driver.detach",
+                json!({"swarm_id": swarm, "end_sessions": false, "operation_id": "e"}),
+            ),
+            (
+                "far",
+                "message.send",
+                json!({"swarm_id": swarm, "from": who, "to": "lead",
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k"}),
+            ),
+            (
+                "far",
+                "session.bind",
+                json!({"swarm_id": swarm, "member_id": "bob",
+                "intent_id": intent, "binding": {"kind": "paseo", "handle": "h"},
+                "operation_id": "b"}),
+            ),
+            (
+                "far",
+                "member.spawn",
+                json!({"swarm_id": swarm, "parent": who, "member_id": "new",
+                "grants": [], "request_digest": digest, "launch_digest": digest,
+                "prompt_digest": digest, "replay_key": "r", "binding_kind": "paseo",
+                "pool": "p", "operation_id": "s"}),
+            ),
+        ]
+    }
+
+    /// SPEC §6: whoever may not see a Swarm gets the answer of an unknown ID, as fast, also while
+    /// its leases have not lapsed or could not. And he starts no new try.
+    #[test]
+    fn a_stranger_learns_nothing_of_a_swarm_that_waits() {
+        const NOBODY: &str = "sess_7123456789ABCDEFGHJKMNPQRS";
+        const WINDOW: &str = "win_0123456789ABCDEFGHJKMNPQRS";
+        let of = ids()[1].clone();
+        let mut ready = leased(&[]);
+        let remove = json!({"swarm_id": of, "scope": "remove", "target_member_id": "m9",
+            "operation_id": "remove"});
+        call(&mut ready, "operator", "member.terminate", &remove);
+        let window = "INSERT INTO paseo_shadow_windows VALUES (?1, ?2, ?3, ?4, 'open', 1, NULL,
+             NULL, NULL, 1, 1, 1, x'7b7d', 0, 0, 'v', x'7b7d', 'o', NULL, NULL, 0, 0, 0, '', '')";
+        let observer = "obs_0123456789ABCDEFGHJKMNPQRS";
+        assert_eq!(
+            ledger(&ready).execute(window, [WINDOW, &of, observer, OP]),
+            Ok(1)
+        );
+        let leases = count(&ready, 1, "dispatching");
+        let intent: String = ledger(&ready)
+            .query_row("SELECT intent_id FROM intents", [], |r| r.get(0))
+            .expect("intent");
+        let delivery = lease_of(&ready, 1)["delivery_id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let ready = ready.prepared().expect("prepared");
+        let nobody = [
+            "dlv_7123456789ABCDEFGHJKMNPQRS",
+            "int_7123456789ABCDEFGHJKMNPQRS",
+            "win_7123456789ABCDEFGHJKMNPQRS",
+        ];
+        let theirs = strange(&of, &session(1, 1), [&delivery, &intent, WINDOW]);
+        let nobodys = strange("swarm_7123456789ABCDEFGHJKMNPQRS", NOBODY, nobody);
+        for ((name, method, p), (_, _, unknown)) in theirs.iter().zip(&nobodys) {
+            for fails in [false, true] {
+                // Each request meets the Swarms as the disconnect left them.
+                let ask = |p: &Value| {
+                    let mut h = ready.copy().expect("copy");
+                    if fails {
+                        h.faults.arm(points::APPLY, u32::MAX);
+                    }
+                    h.service.connection_ended(ConnectionId(1));
+                    while fails && h.service.is_settling() {
+                        h.service.settle_some();
+                    }
+                    // Its own Swarm waits too, and some requests name none.
+                    let waits = waits(&mut h, name, method, p);
+                    assert!(waits.iter().all(|s| *s == swarm(0)), "{method}");
+                    let caller = who(&h, name, 2);
+                    let r = h.call(&caller, method, p);
+                    assert_eq!(count(&h, 1, "dispatching"), leases, "{method} {fails}");
+                    // An answer repeats what the request named.
+                    let answer = serde_json::to_string(&r.ok()).expect("json");
+                    let answer = answer.replace(&session(1, 1), NOBODY);
+                    let code = r.result.err().map(|e| e.code.0);
+                    (answer, code, r.events.len(), waits)
+                };
+                assert_eq!(ask(p), ask(unknown), "{method} {fails}");
+            }
+        }
+    }
+
     /// Whoever calls the service without asking first gets no other picture.
     #[test]
     fn a_direct_call_settles_what_it_can_touch() {
@@ -378,8 +560,17 @@ mod tests {
             assert_eq!(count(&h, n, "dispatching"), MEMBERS.len() - 2, "{n}");
             assert_eq!(count(&h, n, "uncertain"), 1, "{n}");
         }
-        // The disk is well again: the next request finds everything settled.
+        // The disk is well again. For a second after the last try nobody makes the kernel try once
+        // more; then the next request finds everything settled.
         h.faults.disarm(points::APPLY);
+        h.clock.advance(999);
+        h.service.slice();
+        assert!(calls(&mut h, "operator", "swarm.list", &json!({})).is_err());
+        assert_eq!(
+            rows(&h, "SELECT * FROM deliveries WHERE state = 'dispatching'").len(),
+            SWARMS * (MEMBERS.len() - 1) - 2
+        );
+        h.clock.advance(1);
         assert!(calls(&mut h, "operator", "swarm.list", &json!({})).is_ok());
         for n in 0..SWARMS {
             assert_eq!(count(&h, n, "dispatching"), 0, "{n}");
@@ -491,6 +682,7 @@ mod tests {
         arm(&mut h);
         let mut events = h.service.connection_closed(ConnectionId(1));
         disarm(&mut h);
+        h.clock.advance(1_000);
         assert!(
             SWARMS
                 == (0..SWARMS)
@@ -614,6 +806,7 @@ mod tests {
     /// Random requests of two connections of the driver and of the operator, while the driver's
     /// connections close again and again. With `late`, the Swarms are settled in steps with
     /// those requests in between.
+    /// Slices of the timer pass come between the steps too, also right after time went on.
     fn history(ready: &Prepared, seed: u64, late: bool) -> Left {
         let mut h = ready.copy().expect("copy");
         let clock: Arc<dyn Clock> = if late {
@@ -676,7 +869,17 @@ mod tests {
                 2 => {
                     h.clock
                         .advance([1_000, 40_000, 130_000, 31 * MINUTE][outcome + pick(2)]);
-                    events = h.tick().expect("pass");
+                    if late {
+                        while h.service.is_settling() {
+                            events.extend(passed(&mut h, true));
+                            events.extend(h.service.settle_some());
+                        }
+                    }
+                    // What one pass leaves to the next one is done too, so that a pass that comes
+                    // later finds nothing at this instant.
+                    for _ in 0..3 {
+                        events.extend(passed(&mut h, false));
+                    }
                     Vec::new()
                 }
                 3 => vec![attach(n, step)],
@@ -735,9 +938,13 @@ mod tests {
                 left.answers.push(format!("{step} {method} {:?}", r.result));
                 events.extend(r.events);
             }
-            if late {
-                for _ in 0..pick_late(seed, step) {
+            // What a request made due is done right behind it in both.
+            for _ in 0..pick_late(seed, step) {
+                if late {
                     events.extend(h.service.settle_some());
+                }
+                for _ in 0..3 {
+                    events.extend(passed(&mut h, late));
                 }
             }
             keep(&mut left, &events);
@@ -758,6 +965,21 @@ mod tests {
         left.answers = even(left.answers);
         left.lapses = rows(&h, "SELECT id FROM audit WHERE kind = 'delivery.lapsed'").len();
         left
+    }
+
+    /// A whole pass: beside the Swarms that wait, or behind all of them.
+    fn passed(h: &mut H, beside: bool) -> Vec<Event> {
+        if !beside {
+            return h.tick().expect("pass");
+        }
+        let mut events = Vec::new();
+        loop {
+            let (more, next) = h.service.slice();
+            events.extend(more);
+            if next != Next::GoOn {
+                return events;
+            }
+        }
     }
 
     fn attach(n: usize, step: u64) -> (&'static str, &'static str, Value) {

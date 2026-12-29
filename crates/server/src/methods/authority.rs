@@ -641,15 +641,14 @@ impl<S: Store> Service<S> {
 
     /// The timer's revocation in one Swarm of this pass. It ends only leases, and a Swarm with
     /// one is in every pass, so one where this failed is in the next too.
-    pub(crate) fn revoked_over(&mut self, s: &SwarmId) -> Vec<Event> {
-        if self.is_damaged(s) {
+    /// It does nothing when the last try failed less than `pause` ago.
+    pub(crate) fn revoked_over(&mut self, s: &SwarmId, pause: u64) -> Vec<Event> {
+        if self.is_damaged(s) || self.unsettled.tried(s, self.mono(), pause) {
             return Vec::new();
         }
-        // No note: a failure repeats with every pass until it is over.
+        // No note: a failure repeats until it is over.
         let (writes, failed) = self.lapse_revoked(s, &[]);
-        if failed.is_none() {
-            self.unsettled.done(s);
-        }
+        self.unsettled.again(s, self.mono(), failed);
         let events = self.committed_events(&writes);
         self.contain_damage();
         events
@@ -660,13 +659,11 @@ impl<S: Store> Service<S> {
     /// already refused by the credential check; this pass ends the attachments
     /// themselves, so the lease revocation that follows lapses their leases. A
     /// principal that cannot be read keeps its attachment until the next pass.
-    /// Ending the sessions it owns is H1-2g.
-    pub(crate) fn drop_revoked_attachments(&mut self) {
-        let drivers: BTreeSet<DriverId> = self
-            .attachments
-            .by_swarm
-            .values()
-            .flat_map(|m| m.keys().copied())
+    /// Ending the sessions it owns is H1-2g. In the Swarms of `without` it is for the next pass.
+    pub(crate) fn drop_revoked_attachments(&mut self, without: &BTreeSet<SwarmId>) {
+        let drivers: BTreeSet<DriverId> = (self.attachments.by_swarm.iter())
+            .filter(|(s, _)| !without.contains(s))
+            .flat_map(|(_, m)| m.keys().copied())
             .collect();
         for driver in drivers {
             // Only a stored revocation counts. An unstored principal is an in-process
@@ -678,8 +675,10 @@ impl<S: Store> Service<S> {
             if !gone {
                 continue;
             }
-            for by_driver in self.attachments.by_swarm.values_mut() {
-                by_driver.remove(&driver);
+            for (swarm, by_driver) in &mut self.attachments.by_swarm {
+                if !without.contains(swarm) {
+                    by_driver.remove(&driver);
+                }
             }
             self.notes
                 .push(format!("driver {driver} is revoked: its attachments end"));

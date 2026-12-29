@@ -13,6 +13,7 @@ use swarm_kernel_core::traits::{MonoMs, WallMs};
 
 use crate::event::Event;
 use crate::service::{Service, Store, Together, Wake, audit, holder_traits};
+use crate::settle::RETRY_MS;
 
 /// How far one call goes.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +27,8 @@ struct Limits {
     /// turn.
     of_swarm: usize,
     of_pass: usize,
+    /// How long a Swarm is left alone whose leases could not lapse (SPEC §14.2).
+    retry_ms: u64,
 }
 
 impl Limits {
@@ -34,12 +37,14 @@ impl Limits {
         slice_items: 64,
         of_swarm: 64,
         of_pass: 256,
+        retry_ms: RETRY_MS,
     };
     const NONE: Self = Self {
         slice_ms: u64::MAX,
         slice_items: usize::MAX,
         of_swarm: usize::MAX,
         of_pass: usize::MAX,
+        retry_ms: 0,
     };
 }
 
@@ -92,19 +97,40 @@ impl Step {
 
 #[derive(Clone, Debug)]
 enum Item {
-    Lease(DeliveryId, u64),
-    Deadline(DeliveryId),
+    Lease(SwarmId, DeliveryId, u64),
+    Deadline(SwarmId, DeliveryId),
     Wait(Box<AvailabilityRecord>),
-    Credential(CredentialId),
+    Credential(SwarmId, CredentialId),
     CredentialPrune,
     Attachments,
     Revoked(SwarmId),
-    IntentLease(IntentId, u64),
+    IntentLease(SwarmId, IntentId, u64),
     Lifecycle(SwarmId),
     LifecyclePrune,
     Retention,
     Extension,
     Wakes(BTreeSet<Wake>),
+}
+
+impl Item {
+    /// The Swarm that it is of. The others are of no single one, and touch no lease.
+    fn swarm(&self) -> Option<SwarmId> {
+        match self {
+            Self::Lease(s, ..)
+            | Self::Deadline(s, _)
+            | Self::Credential(s, _)
+            | Self::Revoked(s)
+            | Self::IntentLease(s, ..)
+            | Self::Lifecycle(s) => Some(*s),
+            Self::Wait(r) => Some(r.swarm),
+            Self::Wakes(these) => these.first().and_then(Wake::of),
+            Self::CredentialPrune
+            | Self::Attachments
+            | Self::LifecyclePrune
+            | Self::Retention
+            | Self::Extension => None,
+        }
+    }
 }
 
 /// A pass that has begun.
@@ -122,6 +148,10 @@ pub(crate) struct Pass {
     /// later one.
     lapsed: BTreeSet<DeliveryId>,
     turn: BTreeSet<SwarmId>,
+    /// A closed connection had left leases there that had not lapsed, or the events of that were
+    /// not sent, when a slice began. All that is due there is for the next pass, also when they
+    /// are settled before this one ends: otherwise a later step could come before an earlier one.
+    without: BTreeSet<SwarmId>,
     /// They are for the next pass again.
     failed: BTreeSet<SwarmId>,
     /// Timers were left out for a limit, and whether one that was not is done with.
@@ -192,7 +222,7 @@ impl<S: Store> Service<S> {
     }
 
     /// Goes on with the timer pass, or begins one, for a short time. The events are those of
-    /// what it did. Not while [`Self::is_settling`].
+    /// what it did. It leaves out the Swarms of a closed connection that are not settled.
     pub fn slice(&mut self) -> (Vec<Event>, Next) {
         Together::new(self).0.go_on(Limits::SLICE)
     }
@@ -209,10 +239,12 @@ impl<S: Store> Service<S> {
             items: VecDeque::new(),
             lapsed: BTreeSet::new(),
             turn: BTreeSet::new(),
+            without: BTreeSet::new(),
             failed: BTreeSet::new(),
             left: false,
             settled: false,
         });
+        pass.without.extend(self.unsettled.open());
         if new {
             pass.items = self.list(&mut pass, now);
         }
@@ -220,6 +252,10 @@ impl<S: Store> Service<S> {
         self.in_pass = true;
         let next = loop {
             if let Some(item) = pass.items.pop_front() {
+                // It is listed again: nothing was changed.
+                if item.swarm().is_some_and(|s| pass.without.contains(&s)) {
+                    continue;
+                }
                 self.work(&mut pass, item, now, &mut events);
                 done = done.saturating_add(1);
                 let took = self.mono().0.saturating_sub(began.0);
@@ -246,7 +282,8 @@ impl<S: Store> Service<S> {
 
     fn end_step(&mut self, pass: &mut Pass) {
         if pass.step == Step::Lifecycle {
-            let failed = std::mem::take(&mut pass.failed);
+            let mut failed = std::mem::take(&mut pass.failed);
+            failed.extend(pass.turn.intersection(&pass.without));
             self.turns.done(&pass.turn, failed);
         }
     }
@@ -271,26 +308,26 @@ impl<S: Store> Service<S> {
     /// on the next tick instead of being lost.
     fn leases_over(&mut self, pass: &mut Pass, mono: MonoMs) -> VecDeque<Item> {
         let due = (self.leases.iter())
-            .filter(|(_, t)| mono >= t.ends)
-            .map(|(id, t)| (t.swarm, t.ends.0, (*id, t.epoch)))
+            .filter(|(_, t)| mono >= t.ends && !pass.without.contains(&t.swarm))
+            .map(|(id, t)| (t.swarm, t.ends.0, (t.swarm, *id, t.epoch)))
             .collect();
         let (these, later) = self.shared(pass, due);
-        pass.lapsed.extend(later.into_iter().map(|(id, _)| id));
+        pass.lapsed.extend(later.into_iter().map(|(_, id, _)| id));
         (these.into_iter())
-            .map(|(id, epoch)| Item::Lease(id, epoch))
+            .map(|(swarm, id, epoch)| Item::Lease(swarm, id, epoch))
             .collect()
     }
 
     fn intent_leases_over(&mut self, pass: &mut Pass, mono: MonoMs) -> VecDeque<Item> {
         let due = (self.intent_leases.iter())
-            .filter(|(_, t)| mono >= t.ends)
-            .map(|(id, t)| (t.swarm, t.ends.0, (*id, t.epoch, t.swarm)))
+            .filter(|(_, t)| mono >= t.ends && !pass.without.contains(&t.swarm))
+            .map(|(id, t)| (t.swarm, t.ends.0, (t.swarm, *id, t.epoch)))
             .collect();
         let (these, later) = self.shared(pass, due);
         // The lifecycle of a Swarm comes after its intent leases, so it waits with them.
-        pass.failed.extend(later.into_iter().map(|(_, _, s)| s));
+        pass.failed.extend(later.into_iter().map(|(s, ..)| s));
         (these.into_iter())
-            .map(|(id, epoch, _)| Item::IntentLease(id, epoch))
+            .map(|(swarm, id, epoch)| Item::IntentLease(swarm, id, epoch))
             .collect()
     }
 
@@ -303,7 +340,7 @@ impl<S: Store> Service<S> {
             // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
             Step::Waits => {
                 let due = (self.waits_over(now, pass.began.0).into_iter())
-                    .filter(|r| !self.is_damaged(&r.swarm))
+                    .filter(|r| !self.is_damaged(&r.swarm) && !pass.without.contains(&r.swarm))
                     .map(|r| (r.swarm, r.wait_end.map_or(0, |end| end.0), r))
                     .collect();
                 let (these, _) = self.shared(pass, due);
@@ -312,7 +349,7 @@ impl<S: Store> Service<S> {
                     .collect()
             }
             Step::Credentials => (self.credentials_over(pass.began.0).into_iter())
-                .map(Item::Credential)
+                .map(|(swarm, id)| Item::Credential(swarm, id))
                 .chain([Item::CredentialPrune])
                 .collect(),
             Step::Revoked => {
@@ -351,19 +388,30 @@ impl<S: Store> Service<S> {
         let due = due
             .iter()
             .filter(|d| {
-                !pass.lapsed.contains(&d.delivery_id) && !self.is_damaged(&d.message_id.swarm)
+                let swarm = &d.message_id.swarm;
+                !pass.lapsed.contains(&d.delivery_id)
+                    && !pass.without.contains(swarm)
+                    && !self.is_damaged(swarm)
             })
-            .map(|d| (d.message_id.swarm, d.expires_at.0, d.delivery_id))
+            .map(|d| {
+                (
+                    d.message_id.swarm,
+                    d.expires_at.0,
+                    (d.message_id.swarm, d.delivery_id),
+                )
+            })
             .collect();
         // In the order of the list, which is the one of the sender (SPEC §7.1).
         let (these, _) = self.shared(pass, due);
-        these.into_iter().map(Item::Deadline).collect()
+        (these.into_iter())
+            .map(|(swarm, id)| Item::Deadline(swarm, id))
+            .collect()
     }
 
     fn work(&mut self, pass: &mut Pass, item: Item, now: WallMs, events: &mut Vec<Event>) {
         let mono = self.mono();
         match item {
-            Item::Lease(id, epoch) => {
+            Item::Lease(_, id, epoch) => {
                 let (spent, more) = self.lease_over(&id, epoch);
                 pass.settled |= spent;
                 if let Some(more) = more {
@@ -371,21 +419,21 @@ impl<S: Store> Service<S> {
                     events.extend(more);
                 }
             }
-            Item::Deadline(id) => {
+            Item::Deadline(_, id) => {
                 if let Some(more) = self.deadline_over(&id, now) {
                     pass.settled = true;
                     events.extend(more);
                 }
             }
             Item::Wait(r) => pass.settled |= self.end_wait(*r, now),
-            Item::Credential(id) => self.record_expiry(&id, now),
+            Item::Credential(_, id) => self.record_expiry(&id, now),
             Item::CredentialPrune => self.credential_prune(now, mono),
             Item::Attachments => {
-                self.drop_revoked_attachments();
+                self.drop_revoked_attachments(&pass.without);
                 self.contain_damage();
             }
-            Item::Revoked(s) => events.extend(self.revoked_over(&s)),
-            Item::IntentLease(id, epoch) => {
+            Item::Revoked(s) => events.extend(self.revoked_over(&s, pass.limits.retry_ms)),
+            Item::IntentLease(_, id, epoch) => {
                 pass.settled |= self.intent_lease_over(&id, epoch, now);
             }
             Item::Lifecycle(s) => match self.lifecycle_over(&s, now, pass.began.0) {

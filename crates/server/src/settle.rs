@@ -1,15 +1,16 @@
 //! The leases of a connection that closed (SPEC §14.2 "Revocation"). A driver can hold thousands
 //! of them, so the Swarms are settled one by one and requests that have nothing to do with them
-//! run in between. A request never sees a Swarm that waits: whoever could touch one waits too,
-//! until its leases have lapsed and the events of that are sent.
+//! and slices of the timer pass run in between. A request never sees a Swarm that waits: whoever
+//! could touch one waits too, until its leases have lapsed and the events of that are sent. The
+//! pass leaves it out.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::TerminateScope;
-use swarm_kernel_core::traits::TransitionWrite;
-use swarm_kernel_proto::envelope::Params;
+use swarm_kernel_core::traits::{MonoMs, TransitionWrite};
+use swarm_kernel_proto::envelope::{Named, Params};
 
 use crate::caller::{Caller, ConnectionId};
 use crate::event::Event;
@@ -18,6 +19,8 @@ use crate::service::{Service, Store, Together};
 /// The events of one step: it ends after this time, or after so many, whichever comes first.
 const STEP_MS: u64 = 25;
 const STEP_EVENTS: usize = 512;
+/// A try costs as much as the Swarm has leases, so nobody makes the kernel try without a pause.
+pub(crate) const RETRY_MS: u64 = 1_000;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Unsettled {
@@ -28,8 +31,10 @@ pub(crate) struct Unsettled {
     sending: Option<SwarmId>,
     events: VecDeque<TransitionWrite>,
     /// The last try failed, not for damage. Whoever touches one tries again, and so does the
-    /// timer.
+    /// timer, but not before [`RETRY_MS`] have passed. It stands in `waiting` too until then.
     failed: BTreeMap<SwarmId, KernelError>,
+    /// When a try failed last, also one of the timer for another reason.
+    tried: BTreeMap<SwarmId, MonoMs>,
 }
 
 impl Unsettled {
@@ -41,9 +46,40 @@ impl Unsettled {
         self.sending == Some(*swarm) || self.waiting.contains(swarm)
     }
 
+    fn wait(&mut self, swarm: SwarmId) {
+        if !self.waiting.contains(&swarm) {
+            self.waiting.push_back(swarm);
+        }
+    }
+
+    /// Whether the last try is less than `pause` ago and failed.
+    pub(crate) fn tried(&self, swarm: &SwarmId, now: MonoMs, pause: u64) -> bool {
+        (self.tried.get(swarm)).is_some_and(|at| now.0.saturating_sub(at.0) < pause)
+    }
+
+    /// The timer tried, and `failed` says how that ended.
+    pub(crate) fn again(&mut self, swarm: &SwarmId, now: MonoMs, failed: Option<KernelError>) {
+        let Some(e) = failed else {
+            self.done(swarm);
+            return;
+        };
+        self.tried.insert(*swarm, now);
+        // Requests only wait for what a closed connection left.
+        if let Some(last) = self.failed.get_mut(swarm) {
+            *last = e;
+        }
+    }
+
     /// `swarm` has no lease of a closed connection left.
-    pub(crate) fn done(&mut self, swarm: &SwarmId) {
+    fn done(&mut self, swarm: &SwarmId) {
         self.failed.remove(swarm);
+        self.tried.remove(swarm);
+    }
+
+    /// The Swarms that a pass leaves out: their leases have not lapsed, or the events of that are
+    /// not sent.
+    pub(crate) fn open(&self) -> impl Iterator<Item = SwarmId> {
+        self.waiting.iter().copied().chain(self.sending)
     }
 }
 
@@ -58,9 +94,13 @@ impl<S: Store> Service<S> {
     /// A transport connection closed: its attachments end now. Their leases lapse with
     /// [`Self::settle_some`], Swarm by Swarm.
     pub fn connection_ended(&mut self, connection: ConnectionId) {
+        let now = self.mono();
         for swarm in self.end_attachments(connection) {
-            if !self.is_damaged(&swarm) && !self.unsettled.waiting.contains(&swarm) {
-                self.unsettled.waiting.push_back(swarm);
+            // One that has just failed keeps its pause, and the next try is for these leases too.
+            let kept = self.unsettled.failed.contains_key(&swarm)
+                && self.unsettled.tried(&swarm, now, RETRY_MS);
+            if !kept && !self.is_damaged(&swarm) {
+                self.unsettled.wait(swarm);
             }
         }
     }
@@ -95,7 +135,7 @@ impl<S: Store> Service<S> {
     /// The leases of `swarm` that belong to no attachment lapse. A failure is kept for whoever
     /// asks next.
     fn settle(&mut self, swarm: &SwarmId) {
-        self.unsettled.failed.remove(swarm);
+        self.unsettled.done(swarm);
         if self.is_damaged(swarm) {
             return;
         }
@@ -118,6 +158,8 @@ impl<S: Store> Service<S> {
             e.code()
         ));
         self.unsettled.failed.insert(*swarm, e);
+        // After the try, however long it took.
+        self.unsettled.tried.insert(*swarm, self.mono());
     }
 
     fn send_some(&mut self) -> Vec<Event> {
@@ -142,16 +184,19 @@ impl<S: Store> Service<S> {
 
     /// The Swarms that a request has to wait for: it runs when [`Self::is_unsettled`] is true for
     /// none of them. `new` when it asks for the first time: then a Swarm that could not be
-    /// settled before is tried again.
+    /// settled before is tried again, unless that was just now.
     pub fn waits_for(&mut self, caller: &Caller, params: &Params, new: bool) -> Vec<SwarmId> {
         if self.unsettled.is_idle() && self.unsettled.failed.is_empty() {
             return Vec::new();
         }
         let mut touched = self.touched(caller, params);
         if new {
+            let now = self.mono();
             for swarm in &touched {
-                if self.unsettled.failed.remove(swarm).is_some() {
-                    self.unsettled.waiting.push_back(*swarm);
+                if self.unsettled.failed.contains_key(swarm)
+                    && !self.unsettled.tried(swarm, now, RETRY_MS)
+                {
+                    self.unsettled.wait(*swarm);
                 }
             }
         }
@@ -188,27 +233,30 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// The unsettled Swarms that `params` can touch: the one that it names, those of the
-    /// deliveries that it names, or else all that the caller may see.
+    /// The unsettled Swarms that `params` can touch: the one that it names, itself or through a
+    /// record, or else all. The caller may see each of them: for one that it may
+    /// not see the answer is that of an unknown ID, and so is the time until it comes (SPEC §6).
     fn touched(&self, caller: &Caller, params: &Params) -> Vec<SwarmId> {
-        let open = (self.unsettled.waiting.iter().copied())
+        let open: BTreeSet<SwarmId> = (self.unsettled.waiting.iter().copied())
             .chain(self.unsettled.sending)
-            .chain(self.unsettled.failed.keys().copied());
+            .chain(self.unsettled.failed.keys().copied())
+            .collect();
+        // A record that is unknown is of no Swarm, as one of a Swarm that the caller may not see.
         // One that cannot be read counts as not named.
-        let named = self.swarm_named(Some(caller), params).ok().flatten();
-        let these = match (named, params) {
-            (Some(s), _) => Some(vec![s]),
-            (None, Params::DriverReport(p)) => (self.store.delivery(&p.delivery_id.0).ok())
-                .map(|d| d.map(|d| d.message_id.swarm).into_iter().collect()),
-            _ => None,
+        let these = match params {
+            Params::DriverReport(p) => {
+                (self.store.delivery(&p.delivery_id.0).ok()).map(|d| d.map(|d| d.message_id.swarm))
+            }
+            Params::IntentResolve(_) => self.swarm_named(Some(caller), params).ok(),
+            _ if params.named() == Named::None => None,
+            _ => self.swarm_named(Some(caller), params).ok(),
         };
-        open.filter(|s| !self.is_damaged(s))
-            .filter(|s| match &these {
-                Some(these) => these.contains(s),
-                // Whoever may see it is asked again when the request runs. Until then nobody has to
-                // wait less because that could not be read.
-                None => self.is_granted(caller, s).unwrap_or(true),
-            })
+        (open.into_iter())
+            .filter(|s| these.as_ref().is_none_or(|these| *these == Some(*s)))
+            .filter(|s| !self.is_damaged(s))
+            // The request itself asks again. Until then nobody has to wait less because that could
+            // not be read.
+            .filter(|s| self.is_granted(caller, s).unwrap_or(true))
             .collect()
     }
 }

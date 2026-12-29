@@ -734,6 +734,8 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     let mut last_tick = Instant::now();
     // The timer has more to do: it goes on after the next request, or at once without one.
     let mut next = Next::Later;
+    // The last turn was a step of the settling.
+    let mut settled = false;
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
     engine.note_start();
@@ -767,13 +769,16 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             Ok(ToService::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if engine.service.is_settling() {
-            // The timer sees no Swarm that waits either. Every Swarm that waits has taken a
-            // driver a request of its own, so this cannot hold up the timer for good.
+        // A step of the settling and a slice of the timer take turns, so that the time between two
+        // passes does not grow with what a closed connection left.
+        let due = next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval;
+        if engine.service.is_settling() && !(due && settled) {
             engine.settle();
-        } else if next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval {
+            settled = true;
+        } else if due {
             next = engine.tick();
             last_tick = Instant::now();
+            settled = false;
         }
         engine.unpark();
         if let Some(d) = deadline
@@ -1530,6 +1535,7 @@ mod tests {
         use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
         use swarm_kernel_core::traits::WallMs;
         use swarm_kernel_server::auth::{revoke_principal, rotate_principal};
+        use swarm_kernel_testkit::backend::FixtureStore;
         use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
         use swarm_kernel_testkit::harness::{Harness, SWARM};
         use swarm_kernel_testkit::store::MemoryStore;
@@ -1539,8 +1545,8 @@ mod tests {
         const DRIVER: u64 = 2;
         const OBSERVER: u64 = 3;
 
-        struct Kit {
-            engine: Engine<MemoryStore>,
+        struct Kit<S: Store = MemoryStore> {
+            engine: Engine<S>,
             principals: BTreeMap<u64, Caller>,
             received: BTreeMap<u64, amsc::UnboundedReceiver<Out>>,
         }
@@ -1558,8 +1564,10 @@ mod tests {
                 .unwrap();
                 Self::over(h)
             }
+        }
 
-            fn over(h: Harness<MemoryStore>) -> Self {
+        impl<S: Store + FixtureStore> Kit<S> {
+            fn over(h: Harness<S>) -> Self {
                 let principals: BTreeMap<u64, Caller> =
                     [(OPERATOR, "op"), (DRIVER, "drv"), (OBSERVER, "obs")]
                         .map(|(conn, label)| (conn, h.caller(label).unwrap()))
@@ -1615,7 +1623,9 @@ mod tests {
                 self.engine.authenticated = self.engine.authenticated.saturating_add(1);
                 self.received.insert(conn, received);
             }
+        }
 
+        impl Kit {
             fn rotate(&mut self, who: u64) {
                 let id = self.principals[&who].principal;
                 let random = SeededRandom::new(who);
@@ -1761,7 +1771,6 @@ mod tests {
         #[test]
         fn the_timer_logs_a_mark_at_once() {
             use swarm_kernel_core::traits::{AuthorityStore, PolicyRecord, WallMs};
-            use swarm_kernel_testkit::backend::FixtureStore;
             let mut kit = Kit::new();
             let lines = Arc::new(Lines::default());
             kit.engine.log = lines.clone();
@@ -1943,6 +1952,148 @@ mod tests {
                 ["message.state", "1 ", "2 not_found", "3 "]
             );
             assert_eq!(queued(&kit), 0);
+        }
+
+        /// A driver goes away with leases in three Swarms, and in the fourth one, which it never
+        /// had, a lease is over. The pass that ends it runs between the first steps, also while
+        /// the leases cannot lapse and requests that touch them come without a pause (SPEC §7.1).
+        #[test]
+        fn a_pass_runs_while_swarms_are_settled() {
+            for fails in [false, true] {
+                pass_beside(fails);
+            }
+        }
+
+        fn pass_beside(fails: bool) {
+            use swarm_kernel_core::delivery::DeliveryState;
+            use swarm_kernel_core::ids::DeliveryId;
+            use swarm_kernel_testkit::backend::SqliteStore;
+            use swarm_kernel_testkit::vectors::authority_harness;
+            /// The connection of the driver whose leases stay.
+            const STAYS: u64 = 4;
+            let ids: Vec<String> = (1..4)
+                .map(|i| format!("swarm_00{i:024}"))
+                .chain([SWARM.to_owned()])
+                .collect();
+            let session = |n: usize, m: usize| format!("sess_00{n:023}{m}");
+            let op = "op_0123456789ABCDEFGHJKMNPQRS";
+            let drv = "drv_0123456789ABCDEFGHJKMNPQRS";
+            let kernel = serde_json::json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
+            let sessions: Vec<_> = (0..ids.len())
+                .flat_map(|n| [(n, 0, "lead"), (n, 1, "bob")])
+                .map(|(n, m, member)| {
+                    serde_json::json!({"session_id": session(n, m), "member_id": member,
+                        "swarm_id": ids[n], "driver_id": drv, "epoch": 1,
+                        "binding": {"kind": "paseo", "handle": format!("{member}-{n}")}})
+                })
+                .collect();
+            let mut h = authority_harness::<SqliteStore>(&serde_json::json!({
+                "policy": {"format": 2,
+                    "roles": [{"role_id": "w", "grants": [
+                        {"capability": "team.message", "scope": "*"}]}],
+                    "members": [{"member_id": "lead", "role_id": "w"},
+                        {"member_id": "bob", "role_id": "w"}],
+                    "concurrency": {"pools": {}, "expiry_minutes": 30}},
+                "principals": {
+                    "op": {"kind": "operator", "id": op, "scopes": ids},
+                    "drv": {"kind": "driver", "id": drv, "operator": op, "scopes": ids,
+                        "capabilities": ["ack"]},
+                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": ids}},
+                "authority": ids.iter().map(|id| (id.clone(), kernel.clone()))
+                    .collect::<serde_json::Map<_, _>>(),
+                "sessions": sessions}))
+            .unwrap();
+            let policies = format!(
+                "INSERT INTO policies SELECT s.swarm_id, p.revision, p.digest, p.policy_digest,
+                     p.policy, p.committed_at, p.committed_by
+                 FROM swarms s JOIN policies p ON p.swarm_id = '{SWARM}'
+                 WHERE s.swarm_id != '{SWARM}'"
+            );
+            let store = h.service.store_mut();
+            assert_eq!(store.change_silently(&policies), Ok(3));
+            let mut driver = h.caller("drv").unwrap();
+            let mut leases: Vec<DeliveryId> = Vec::new();
+            for (n, swarm) in ids.iter().enumerate() {
+                driver.connection = Some(ConnectionId(if n == 3 { STAYS } else { DRIVER }));
+                for (method, p) in [
+                    (
+                        "driver.attach",
+                        serde_json::json!({"swarm_id": swarm, "worker_generation": 1,
+                        "binding_kinds": ["paseo"], "operation_id": format!("att{n}")}),
+                    ),
+                    (
+                        "message.send",
+                        serde_json::json!({"swarm_id": swarm, "to": "bob",
+                        "from": {"session_id": session(n, 0), "epoch": 1}, "thread_id": "t",
+                        "summary": "s", "body": "b", "idempotency_key": "m"}),
+                    ),
+                    ("driver.lease", serde_json::json!({"max": 1})),
+                ] {
+                    let r = h.call(&driver, method, &p);
+                    let ok = r.ok().unwrap_or_else(|| panic!("{method} {:?}", r.result));
+                    if let Some(lease) = ok.get("leases").and_then(|l| l.get(0)) {
+                        leases.push(lease["delivery_id"].as_str().unwrap().parse().unwrap());
+                    }
+                }
+            }
+            let held = |s: &Service<SqliteStore>| {
+                let state = |id| s.delivery_status(id).unwrap().unwrap().state;
+                leases
+                    .iter()
+                    .map(|id| state(id) == DeliveryState::Dispatching)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(held(&h.service), [true; 4]);
+            // Every write to a delivery of the first three fails.
+            let full = format!(
+                "CREATE TRIGGER fails BEFORE UPDATE ON deliveries WHEN OLD.swarm != '{SWARM}'
+                 BEGIN SELECT RAISE(ABORT, 'full'); END"
+            );
+            if fails {
+                h.service.store_mut().change_silently(&full).unwrap();
+            }
+            h.clock.advance(10 * 60_000);
+            let mut kit = Kit::over(h);
+            let mut received = kit.received.remove(&OPERATOR).unwrap();
+            let lines = Arc::new(Lines::default());
+            kit.engine.log = lines.clone();
+            kit.engine.limits.tick_interval = std::time::Duration::ZERO;
+            let (tx, rx) = mpsc::channel();
+            assert!(tx.send(ToService::Closed { conn: DRIVER }).is_ok());
+            for id in 1..=300_u64 {
+                let frame = serde_json::json!({"id": id, "method": "swarm.list", "params": {}});
+                kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                let payload = serde_json::to_vec(&frame).unwrap();
+                let frame = ToService::Frame {
+                    conn: OPERATOR,
+                    payload,
+                    id: Some(id),
+                };
+                assert!(tx.send(frame).is_ok());
+            }
+            drop(tx);
+            let report = run_engine(kit.engine, rx);
+            assert_eq!(held(&report.service), [fails, fails, fails, false]);
+            let (mut answers, mut ends) = (0, Vec::new());
+            while let Ok(Out::Frame(bytes)) = received.try_recv() {
+                let v: serde_json::Value = serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                if v.get("id").is_some() {
+                    assert_eq!(v.get("error").is_some(), fails, "{v}");
+                    answers = u32::saturating_add(answers, 1);
+                } else if v["event"] == "message.state" {
+                    ends.push(v["params"]["message_id"]["swarm_id"] == SWARM);
+                }
+            }
+            assert!(answers > 200, "{answers}");
+            // Right behind the first step. The clock of the kernel stands still, so what failed
+            // is tried once.
+            let tries = lines.0.lock().unwrap().len();
+            if fails {
+                assert_eq!((ends, tries), (vec![true], 3));
+            } else {
+                assert_eq!((ends, tries), (vec![false, true, false, false], 0));
+            }
         }
 
         /// The service thread settles by itself, and a kernel that is told to stop answers what

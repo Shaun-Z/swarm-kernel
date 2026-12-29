@@ -710,11 +710,11 @@ impl<S: Store> Service<S> {
     }
 
     /// The credentials whose expiry nobody has recorded yet, at most a batch.
-    pub(crate) fn credentials_over(&mut self, now: WallMs) -> Vec<CredentialId> {
+    pub(crate) fn credentials_over(&mut self, now: WallMs) -> Vec<(SwarmId, CredentialId)> {
         let due = self.store.credentials_expiring(now, EXPIRE_BATCH);
         due.map_or_else(
             |_| Vec::new(),
-            |d| d.iter().map(|c| c.credential_id).collect(),
+            |d| d.iter().map(|c| (c.swarm, c.credential_id)).collect(),
         )
     }
 

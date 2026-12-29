@@ -111,7 +111,7 @@ pub(crate) enum Wake {
 }
 
 impl Wake {
-    fn of(&self) -> Option<SwarmId> {
+    pub(crate) fn of(&self) -> Option<SwarmId> {
         match self {
             Self::Delivery(_) => None,
             Self::Member(swarm, _) => Some(*swarm),
@@ -1677,9 +1677,12 @@ impl<S: Store> Service<S> {
                 events.push(Event::DeliveryAvailable { driver: *driver });
             }
         }
+        // Hints of a Swarm come after the events of what a closed connection left there.
+        let open: BTreeSet<SwarmId> = self.unsettled.open().collect();
         // Of a damaged Swarm, `keep_served` drops them.
         for ((swarm, member), (last, pending)) in &mut self.inbox_available {
-            if *pending && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval)) {
+            let now_due = *pending && !open.contains(swarm);
+            if now_due && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval)) {
                 *pending = false;
                 *last = Some(now);
                 events.push(Event::InboxAvailable {
@@ -1691,7 +1694,7 @@ impl<S: Store> Service<S> {
         self.inbox_available.retain(|_, (last, pending)| {
             *pending || last.is_some_and(|l| now.0 < l.0.saturating_add(interval))
         });
-        events.extend(self.flush_lifecycle(now));
+        events.extend(self.flush_lifecycle(now, &open));
         events
     }
 
@@ -1699,7 +1702,7 @@ impl<S: Store> Service<S> {
     /// only; with no attachment the hint is dropped (an attach leases from the store). A
     /// connection without the `ext.paseo` echo gets one only for work that it can lease
     /// (SPEC §15.12).
-    fn flush_lifecycle(&mut self, now: MonoMs) -> Vec<Event> {
+    fn flush_lifecycle(&mut self, now: MonoMs, open: &BTreeSet<SwarmId>) -> Vec<Event> {
         let interval = self.config.available_interval_ms;
         let mut events = Vec::new();
         for ((swarm, _), (_, pending)) in &mut self.lifecycle_available {
@@ -1708,8 +1711,10 @@ impl<S: Store> Service<S> {
         let due: Vec<(SwarmId, bool)> = self
             .lifecycle_available
             .iter()
-            .filter(|(_, (last, pending))| {
-                *pending && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval))
+            .filter(|((swarm, _), (last, pending))| {
+                *pending
+                    && !open.contains(swarm)
+                    && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval))
             })
             .map(|(key, _)| *key)
             .collect();

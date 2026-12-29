@@ -15,7 +15,8 @@ use swarm_kernel_core::traits::{
     StoreError, SwarmRecord, WallMs,
 };
 use swarm_kernel_server::Store;
-use swarm_kernel_store::{DB_FILE, SqliteStore, points as sql_points};
+pub use swarm_kernel_store::SqliteStore;
+use swarm_kernel_store::{DB_FILE, points as sql_points};
 
 use crate::fakes::Failpoints;
 use crate::store::MemoryStore;
