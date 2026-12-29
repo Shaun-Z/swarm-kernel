@@ -4,9 +4,11 @@
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
+    use std::io::{Seek as _, SeekFrom, Write as _};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use swarm_kernel_core::KernelError;
     use swarm_kernel_core::traits::WallMs;
@@ -155,7 +157,7 @@ mod tests {
         };
         let mut pre = PreAuth::new(kernel).expect("pre");
         let random = SeededRandom::new(1);
-        let tokens = PrincipalVerifier::new(h.service.store()).at(WallMs(NOW));
+        let tokens = PrincipalVerifier::new(h.service.store()).at(WallMs(NOW + 2 * MINUTE));
         let capabilities = if role == "observer" {
             json!(["ext.paseo"])
         } else {
@@ -186,8 +188,14 @@ mod tests {
     fn nobody_learns_that_a_token_has_another_role() {
         let mut h = world();
         let (_, live) = issue(&mut h, BOB, 60 * MINUTE);
+        // The logins come two minutes later.
+        let (_, late) = issue(&mut h, LEAD, MINUTE);
         let mut tokens = tokens(&mut h);
-        tokens.extend([("session", live, true), ("invented", [0x5a; 32], false)]);
+        tokens.extend([
+            ("session", live, true),
+            ("expired", late, false),
+            ("invented", [0x5a; 32], false),
+        ]);
         let failing = Failing::new(&mut h);
         for role in ["operator", "driver", "observer", "session"] {
             let mut steps = 0;
@@ -202,14 +210,94 @@ mod tests {
             assert!(steps > 200, "{role}: {steps}");
             // The lookups before the second look differ by a few steps, so the last ones are left out.
             for from in 1..=steps - 100 {
+                let mut said = None;
                 for (name, token, _) in &tokens {
                     failing.steps(from, u64::MAX);
                     let got = enters(&h, role, token);
                     failing.over();
                     let quiet = *name == role && got == "in" || got.contains("\"busy\"");
                     assert!(quiet, "{name} as {role}, step {from} of {steps}: {got}");
+                    if got != "in" {
+                        assert_eq!(said.get_or_insert(got.clone()), &got, "{name}: {role}");
+                    }
                 }
             }
+        }
+    }
+
+    /// The first page of the table with this number is no page any more. False: there is none.
+    fn damage(h: &H, at: usize) -> bool {
+        let file = h.service.store().dir().expect("dir").join("ledger.sqlite3");
+        let db = Connection::open(&file).expect("open");
+        let size: u32 = db
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .expect("size");
+        let sql = "SELECT rootpage FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+        let mut stmt = db.prepare(sql).expect("sql");
+        let pages: Result<Vec<u32>, _> = stmt.query_map([], |r| r.get(0)).expect("rows").collect();
+        drop(stmt);
+        let Some(page) = pages.expect("pages").get(at).copied() else {
+            return false;
+        };
+        let truncate = "PRAGMA wal_checkpoint(TRUNCATE)";
+        let busy: u32 = db.query_row(truncate, [], |r| r.get(0)).expect("wal");
+        assert_eq!(busy, 0);
+        let mut bytes = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("file");
+        let start = u64::from(page - 1) * u64::from(size);
+        bytes.seek(SeekFrom::Start(start)).expect("seek");
+        bytes.write_all(&[0xff; 512]).expect("write");
+        // A commit makes every reader look again.
+        db.pragma_update(None, "user_version", 1_000)
+            .expect("version");
+        true
+    }
+
+    /// The second look reads tables that the login of a stranger did not touch before. Whatever it
+    /// meets there, it decides nothing for the others: what works beside this damage works after
+    /// any number of invented tokens too, no Swarm is marked, and the log does not grow with them.
+    #[test]
+    fn a_stranger_who_meets_damage_marks_nothing() {
+        let mut h = world();
+        let (credential, _) = issue(&mut h, BOB, 60 * MINUTE);
+        let ready = h.prepared().expect("ready");
+        let of = json!({"swarm_id": SWARM});
+        let mut lines = 0;
+        for at in 0.. {
+            let mut seen = Vec::new();
+            for strangers in [0, 1, 20] {
+                let mut h = ready.copy().expect("copy");
+                if !damage(&h, at) {
+                    assert!(at > 20, "{at}");
+                    assert!(lines > 0, "no stranger met any damage");
+                    return;
+                }
+                h.take_notes();
+                for _ in 0..strangers {
+                    let got = enters(&h, "driver", &[0x5a; 32]);
+                    assert!(got.contains("unauthenticated"), "table {at}: {got}");
+                }
+                let served = h.service.is_served(&SWARM.parse().expect("id"));
+                let mut answers = vec![served.to_string()];
+                for (who_asks, method, p) in [
+                    ("operator", "swarm.list", &json!({})),
+                    ("operator", "swarm.status", &of),
+                    ("driver", "driver.intents", &of),
+                    (credential.as_str(), "session.info", &json!({})),
+                ] {
+                    let caller = who(&h, who_asks);
+                    let r = h.call(&caller, method, p);
+                    answers.push(format!("{method}: {:?}", r.code()));
+                }
+                answers.push(h.service.is_served(&SWARM.parse().expect("id")).to_string());
+                seen.push((answers, h.take_notes().len()));
+            }
+            assert_eq!(seen[0].0, seen[1].0, "table {at}");
+            assert_eq!(seen[1], seen[2], "table {at}");
+            assert!(seen[1].1 <= seen[0].1 + 1, "table {at}: {seen:?}");
+            lines += seen[1].1 - seen[0].1;
         }
     }
 }

@@ -10,11 +10,12 @@ mod common;
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -26,17 +27,43 @@ mod tests {
     use swarm_kernel_server::service::Service;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
-    use swarm_kernel_transport::{Limits, NoLog};
+    use swarm_kernel_transport::{Limits, Log};
     use tokio::sync::oneshot;
 
     use super::common::mcp::{Mcp, Pair, mode, private};
     use super::common::{BIN, Client, code};
+
+    /// What the kernel has logged.
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>, Condvar);
+
+    impl Lines {
+        /// The kernel writes a line about a login only with its next timer.
+        fn wait_for(&self, part: &str) {
+            let missing = |lines: &mut Vec<String>| !lines.iter().any(|l| l.contains(part));
+            let lines = self.0.lock().expect("log");
+            let limit = Duration::from_secs(30);
+            let (lines, got) = (self.1.wait_timeout_while(lines, limit, missing)).expect("log");
+            assert!(!got.timed_out(), "no line says '{part}': {lines:?}");
+        }
+    }
+
+    impl Log for Lines {
+        fn info(&self, message: &str) {
+            self.0.lock().expect("log").push(message.to_owned());
+            self.1.notify_all();
+        }
+        fn warn(&self, message: &str) {
+            self.info(message);
+        }
+    }
 
     /// The kernel of a home, inside the test.
     struct Inside {
         fails: Arc<AtomicBool>,
         /// The steps of SQLite that still work before it fails; 0 for no limit.
         left: Arc<AtomicU64>,
+        log: Arc<Lines>,
         stop: Option<oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -87,6 +114,8 @@ mod tests {
             let uid = std::fs::metadata(&home).expect("home").uid();
             let (ready, is_ready) = std::sync::mpsc::channel();
             let (stop, stopped) = oneshot::channel::<()>();
+            let log = Arc::new(Lines::default());
+            let lines = log.clone();
             let thread = std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -100,26 +129,34 @@ mod tests {
                     let end = async {
                         let _ = stopped.await;
                     };
-                    let log = Arc::new(NoLog);
-                    let limits = Limits::default();
-                    swarm_kernel_transport::serve(listener, service, hello, limits, uid, end, log)
-                        .await
-                        .expect("serve");
+                    // A connection that is left open must not be closed by this deadline instead.
+                    let limits = Limits {
+                        handshake_deadline: Duration::from_secs(3_600),
+                        ..Limits::default()
+                    };
+                    swarm_kernel_transport::serve(
+                        listener, service, hello, limits, uid, end, lines,
+                    )
+                    .await
+                    .expect("serve");
                 });
             });
             is_ready.recv().expect("ready");
             Self {
                 fails,
                 left,
+                log,
                 stop: Some(stop),
                 thread: Some(thread),
             }
         }
 
-        fn end(mut self) {
+        /// Ends it; what it has logged.
+        fn end(mut self) -> Vec<String> {
             self.fails.store(false, Relaxed);
             let _ = self.stop.take().expect("once").send(());
             self.thread.take().expect("once").join().expect("kernel");
+            std::mem::take(&mut *self.log.0.lock().expect("log"))
         }
     }
 
@@ -165,6 +202,55 @@ mod tests {
         swarm_kernel_proto::b64::encode(&[0x5a; 32])
     }
 
+    /// Logs in. Whoever is refused has lost the connection too, whatever the answer was.
+    fn enters(w: &Pair, role: &str, token: &str) -> Result<Client, Value> {
+        let stream = Client::raw(&w.home);
+        let mut same = stream.try_clone().expect("stream");
+        let capabilities: &[&str] = if role == "driver" { &["ack"] } else { &[] };
+        let got = Client::connect_over(&w.home, stream, (role, token), "0.4", capabilities);
+        if let Err(e) = &got {
+            // It is closed already, so this needs no time. On Darwin the call can fail then.
+            let _ = same.set_read_timeout(Some(Duration::from_secs(10)));
+            let rest = same.read(&mut [0; 64]);
+            assert!(
+                matches!(rest, Ok(0)),
+                "{role}: {e}, and it stays open: {rest:?}"
+            );
+        }
+        got
+    }
+
+    /// Refused logins alone say in the log that nobody can be checked: once, however many come,
+    /// and whether somebody has the token or nobody.
+    #[test]
+    fn logins_that_nobody_can_check_are_one_line_in_the_log() {
+        let mut w = Pair::new();
+        let (live, _) = w.token("alice");
+        let driver = w.secrets[1].clone();
+        let mut said = Vec::new();
+        for (role, token) in [
+            ("driver", driver),
+            ("session", live),
+            ("session", invented()),
+        ] {
+            let kernel = Inside::over(&mut w);
+            kernel.fails.store(true, Relaxed);
+            for _ in 0..3 {
+                let e = enters(&w, role, &token).err().expect("nobody comes in");
+                assert_eq!(code(&e), "busy", "{role}: {e}");
+            }
+            let part = "nobody can check who is calling";
+            kernel.log.wait_for(part);
+            let lines = kernel.end();
+            let about = |l: &&String| l.contains(part);
+            let lines: Vec<_> = lines.iter().filter(about).cloned().collect();
+            assert_eq!(lines.len(), 1, "{role}: {lines:?}");
+            said.push(lines);
+            w.kernel = Some(w.home.serve());
+        }
+        assert!(said.iter().all(|l| *l == said[0]), "{said:?}");
+    }
+
     /// The ledger fails in the middle of the login of a session, which reads the credential twice:
     /// for the token, and for whether its session may still come in.
     #[test]
@@ -175,7 +261,7 @@ mod tests {
         let mut waits = 0;
         for steps in (1..).step_by(3) {
             kernel.left.store(steps, Relaxed);
-            let got = Client::connect_at(&w.home, "session", &live, "0.4").map(drop);
+            let got = enters(&w, "session", &live).map(drop);
             let whole = kernel.left.swap(0, Relaxed) > 0;
             kernel.fails.store(false, Relaxed);
             match got {
@@ -233,7 +319,7 @@ mod tests {
         kernel.fails.store(true, Relaxed);
         let mut answers = Vec::new();
         for (role, token, _) in &tokens {
-            let e = connect(role, token).err().expect("nobody comes in");
+            let e = enters(&w, role, token).err().expect("nobody comes in");
             assert_eq!(code(&e), "busy", "{role}: {e}");
             answers.push(e["data"].clone());
         }
