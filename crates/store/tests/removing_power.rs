@@ -1143,6 +1143,130 @@ mod tests {
         }
     }
 
+    /// By the verifier. What the start reads of the audit trail, for two Swarms whose events are
+    /// mixed and damaged at random, against a model: damage in one of them changes nothing for the
+    /// other, takes only away, and stops no read.
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
+    fn a_damaged_trail_of_one_swarm_leaves_the_other_alone() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use swarm_kernel_core::ids::{ProposalId, SwarmId};
+        use swarm_kernel_core::lineage::LifecycleStore as _;
+        const ODD: &str = "CAST(x'ff' AS TEXT)";
+        let swarms = [SWARM, "swarm_1123456789ABCDEFGHJKMNPQRS"].map(|s| s.to_owned());
+        // Damaged events that counted as a stop, or that lost a proposal.
+        let mut met = [0; 2];
+        for seed in 1..=30_u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut r = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) % n
+            };
+            let h = harness();
+            let before = h.service.store().proposed_since_stop().unwrap();
+            assert_eq!(before, BTreeMap::new());
+            let mut want: BTreeMap<SwarmId, BTreeSet<ProposalId>> = BTreeMap::new();
+            let db = raw(&h);
+            for n in 0..60_u128 {
+                let swarm = &swarms[usize::try_from(r(2)).unwrap()];
+                let id = ProposalId::from_u128(n + 1);
+                let (kind, detail) = match r(8) {
+                    0 => ("member.terminate", "scope stop_all target - x".to_owned()),
+                    1 => ("member.terminate", "scope one target kid x".to_owned()),
+                    2 => ("member.terminate", "scope remove target kid x".to_owned()),
+                    // A name of a member is no word of the kernel.
+                    3 => (
+                        "member.spawn",
+                        "parent lead member stop_all outcome refused reasons x".to_owned(),
+                    ),
+                    4 => (
+                        "member.approve",
+                        format!("x outcome pending proposal {id} x"),
+                    ),
+                    _ => (
+                        "member.spawn",
+                        format!("parent lead member m outcome pending proposal {id} reasons x"),
+                    ),
+                };
+                let (no_swarm, no_detail) = (r(12) == 0, r(8) == 0);
+                let quoted = |v: &str| format!("'{v}'");
+                let swarm_sql = if no_swarm {
+                    ODD.to_owned()
+                } else {
+                    quoted(swarm)
+                };
+                let detail_sql = if no_detail {
+                    ODD.to_owned()
+                } else {
+                    quoted(&detail)
+                };
+                let sql = format!(
+                    "INSERT INTO audit (at, swarm, kind, detail, actor)
+                     VALUES ({}, {swarm_sql}, '{kind}', {detail_sql}, 'kernel')",
+                    1 + r(100)
+                );
+                db.execute(&sql, []).unwrap();
+                if no_swarm {
+                    continue;
+                }
+                let swarm: SwarmId = swarm.parse().unwrap();
+                if kind == "member.terminate" && (no_detail || detail.starts_with("scope stop_all"))
+                {
+                    want.insert(swarm, BTreeSet::new());
+                    met[0] += u64::from(no_detail);
+                } else if kind == "member.spawn" && detail.contains(" pending proposal ") {
+                    met[1] += u64::from(no_detail);
+                    if let Some(since) = want.get_mut(&swarm).filter(|_| !no_detail) {
+                        since.insert(id);
+                    }
+                }
+            }
+            let found = h.service.store().proposed_since_stop().unwrap();
+            assert_eq!(found, want, "seed {seed}");
+        }
+        assert!(met.iter().all(|n| *n > 20), "{met:?}");
+    }
+
+    /// By the verifier. The stop met a damaged proposal, and later its own event is damaged too.
+    /// After the repair of the proposal the start still ends it. The end of one member is no stop.
+    #[test]
+    fn a_lost_stop_event_gives_no_proposal_back() {
+        for scope in ["stop_all", "one"] {
+            let mut h = harness_that_asks();
+            let hurt = proposed(&mut h, "hurt");
+            let set =
+                |v: &str| format!("UPDATE proposals SET state = {v} WHERE member_id = 'hurt'");
+            assert_eq!(raw(&h).execute(&set("'x'"), []), Ok(1));
+            // An agent asks for the end of one member through its driver.
+            let (who, stop) = if scope == "one" {
+                let actor = json!({"session_id": LEAD, "epoch": 1});
+                let p = json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "kid",
+                    "actor": actor, "operation_id": "stop"});
+                ("driver_a", p)
+            } else {
+                ("operator", stop_all())
+            };
+            ok(&call(&mut h, who, "member.terminate", &stop));
+            if scope == "stop_all" {
+                let guard = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_update'";
+                let guard = one(&h, guard).unwrap();
+                raw(&h).execute("DROP TRIGGER audit_no_update", []).unwrap();
+                let lose =
+                    "UPDATE audit SET detail = CAST(x'ff' AS TEXT) WHERE kind = 'member.terminate'";
+                assert_eq!(raw(&h).execute(lose, []), Ok(1));
+                raw(&h).execute(&guard, []).unwrap();
+            }
+            let mut h = repaired(h, &set("'pending'"));
+            assert!(h.service.is_served(&h.swarm));
+            h.approve("operator", "member.approve", &hurt).unwrap();
+            let late = call(&mut h, "operator", "member.approve", &hurt);
+            let want = (scope == "stop_all").then_some("conflict");
+            assert_eq!(late.code(), want, "{scope}");
+        }
+    }
+
     /// Stop All again and again: only the operations and the audit trail grow.
     #[test]
     fn repeated_stops_let_nothing_else_grow() {
