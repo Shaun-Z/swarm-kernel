@@ -115,6 +115,10 @@ const MOST: [&str; 4] = [
     "message.consumed",
 ];
 
+/// It is not compared with rows, but the start goes by it for what a Stop All has ended, so one
+/// that does not read is named.
+const TERMINATE: &str = "member.terminate";
+
 /// An event as the log has it.
 pub(crate) struct Event<'a> {
     pub id: i64,
@@ -449,11 +453,12 @@ impl SqliteStore {
         let mut more = ext::Rows::load(self, swarms)?;
         let mut unreadable: Vec<i64> = Vec::new();
         // What names no kind of the kernel may be a damaged one of those that count.
+        let passed = |k: &&str| !KINDS.contains(k) && !ext::KINDS.contains(k) && *k != TERMINATE;
         let sql = format!(
             "SELECT id, at, swarm, kind, detail, actor FROM audit NOT INDEXED
              WHERE {} AND kind NOT IN ({}) ORDER BY id",
             MOST.map(|k| format!("kind IS NOT '{k}'")).join(" AND "),
-            list(ext::every_kind().filter(|k| !KINDS.contains(k) && !ext::KINDS.contains(k)))
+            list(ext::every_kind().filter(passed))
         );
         self.each(&sql, |row| {
             let id: i64 = row.get(0).map_err(|e| open_err(&e))?;
@@ -474,6 +479,8 @@ impl SqliteStore {
                         more.take(&e)
                     } else if KINDS.contains(&e.kind) {
                         rows.take(&e, text(row, 5).as_deref())
+                    } else if e.kind == TERMINATE {
+                        Ok(())
                     } else {
                         Err(Unreadable)
                     }

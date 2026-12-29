@@ -942,9 +942,11 @@ pub struct IntentFilter {
     pub before: Option<u64>,
 }
 
-/// Whether `detail` of a `member.terminate` event is that of a Stop All.
-pub fn is_stop_all(detail: &str) -> bool {
-    detail.starts_with("scope stop_all ")
+/// Whether `detail` of a `member.terminate` event is that of a Stop All. One that is damaged
+/// counts as one: what is lost gives no power.
+pub fn is_stop_all(detail: Option<&str>) -> bool {
+    let of_one = |d: &str| d.starts_with("scope one ") || d.starts_with("scope remove ");
+    !detail.is_some_and(of_one)
 }
 
 /// The proposal that the `detail` of a `member.spawn` event says it made.
@@ -1024,7 +1026,9 @@ pub trait LifecycleStore {
     fn proposals_at_start(&self) -> Result<Vec<Proposal>, crate::traits::StoreError>;
     /// For each Swarm that had a Stop All, the proposals that were made after the last one: by the
     /// order of the audit trail and not by the time, which can go back between two runs. A
-    /// proposal without its event is not among them. It reads no index.
+    /// proposal without its event is not among them. A damaged event counts as a Stop All or
+    /// names no proposal, and one that does not say of which Swarm it is counts for none. It reads
+    /// no index.
     fn proposed_since_stop(
         &self,
     ) -> Result<

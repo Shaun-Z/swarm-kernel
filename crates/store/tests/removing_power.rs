@@ -20,6 +20,7 @@ mod tests {
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::fakes::Failpoints;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::session_rows::{
         COUNT_EPOCHS, EVERY_SESSION, ended, replaced as over,
@@ -997,6 +998,66 @@ mod tests {
             let want = format!("lost {lost}, whole pending");
             assert_eq!(one(&h, states).unwrap(), want);
         }
+    }
+
+    /// A damaged event of the audit trail stops no start and marks no Swarm (Lead, #3056). It can
+    /// only take away: a damaged `member.terminate` counts as a Stop All, a damaged
+    /// `member.spawn` names no proposal, and one of an unreadable Swarm counts for nobody.
+    #[test]
+    fn a_damaged_event_beside_a_proposal_stops_no_start() {
+        let own = format!("'{SWARM}'");
+        let states = "SELECT group_concat(member_id || ' ' || state, ', ') FROM
+            (SELECT * FROM proposals ORDER BY member_id)";
+        for stopped in [false, true] {
+            for detail in ["CAST(x'ff' AS TEXT)", "'scope'", "'scope stop_al'"] {
+                for (kind, swarm, ends) in [
+                    ("member.terminate", own.as_str(), true),
+                    ("member.terminate", "CAST(x'ff' AS TEXT)", false),
+                    ("member.spawn", own.as_str(), false),
+                    ("member.spawn", "CAST(x'ff' AS TEXT)", false),
+                ] {
+                    let case = format!("{stopped} {detail} {kind} {swarm}");
+                    let mut h = harness_that_asks();
+                    if stopped {
+                        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+                    }
+                    proposed(&mut h, "before");
+                    let sql = format!(
+                        "INSERT INTO audit (at, swarm, kind, detail, actor)
+                         VALUES (1, {swarm}, '{kind}', {detail}, 'kernel')"
+                    );
+                    raw(&h).execute(&sql, []).unwrap();
+                    proposed(&mut h, "later");
+                    if detail.starts_with("CAST") {
+                        let dir = h.service.store().dir().unwrap();
+                        let faults = std::sync::Arc::new(Failpoints::new());
+                        let mut store = SqliteStore::open_to_serve(dir, faults).unwrap();
+                        let mut notes = store.take_start_notes();
+                        notes.retain(|n| n.ends_with(" was not compared with the rows"));
+                        assert_eq!(notes.len(), 1, "{case}: {notes:?}");
+                    }
+                    let h = h.restart().unwrap();
+                    assert!(h.service.is_served(&h.swarm), "{case}");
+                    let before = if ends { "superseded" } else { "pending" };
+                    let want = format!("before {before}, later pending");
+                    assert_eq!(one(&h, states).unwrap(), want, "{case}");
+                }
+            }
+        }
+        // The own event of a proposal, after a Stop All.
+        let mut h = harness_that_asks();
+        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        proposed(&mut h, "hurt");
+        proposed(&mut h, "later");
+        let guard = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_update'";
+        let guard = one(&h, guard).unwrap();
+        raw(&h).execute("DROP TRIGGER audit_no_update", []).unwrap();
+        let hurt = "UPDATE audit SET detail = CAST(x'ff' AS TEXT)
+            WHERE kind = 'member.spawn' AND detail LIKE '% member hurt %'";
+        assert_eq!(raw(&h).execute(hurt, []), Ok(1));
+        raw(&h).execute(&guard, []).unwrap();
+        let h = h.restart().unwrap();
+        assert_eq!(one(&h, states).unwrap(), "hurt superseded, later pending");
     }
 
     /// By the verifier. The time of the host can go back while the kernel is stopped, and the kernel

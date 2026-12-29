@@ -1172,17 +1172,18 @@ impl LifecycleStore for SqliteStore {
             let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
             let mut out: BTreeMap<SwarmId, BTreeSet<ProposalId>> = BTreeMap::new();
             while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
-                let text = |n: usize| row.get::<_, String>(n).map_err(|e| sql_err(&e));
-                // An event names a Swarm of the ledger or nobody's.
-                let Ok(swarm) = text(0)?.parse() else {
+                // A damaged row costs nobody the start (SPEC §15.11). The start names it in the log.
+                let text = |n: usize| row.get::<_, String>(n).ok();
+                let Some(swarm) = text(0).and_then(|s| s.parse().ok()) else {
                     continue;
                 };
-                let detail = text(2)?;
-                if text(1)? == "member.terminate" {
-                    if is_stop_all(&detail) {
+                let detail = text(2);
+                if text(1).as_deref() == Some("member.terminate") {
+                    if is_stop_all(detail.as_deref()) {
                         out.insert(swarm, BTreeSet::new());
                     }
-                } else if let (Some(since), Some(id)) = (out.get_mut(&swarm), proposed_in(&detail))
+                } else if let Some(since) = out.get_mut(&swarm)
+                    && let Some(id) = detail.as_deref().and_then(proposed_in)
                 {
                     since.insert(id);
                 }

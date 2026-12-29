@@ -3007,7 +3007,7 @@ impl LifecycleStore for MemoryStore {
             let (Some(swarm), detail) = (row.swarm, &row.event.detail) else {
                 continue;
             };
-            if row.event.kind == "member.terminate" && is_stop_all(detail) {
+            if row.event.kind == "member.terminate" && is_stop_all(Some(detail)) {
                 out.insert(swarm, BTreeSet::new());
             } else if row.event.kind == "member.spawn"
                 && let (Some(since), Some(id)) = (out.get_mut(&swarm), proposed_in(detail))
