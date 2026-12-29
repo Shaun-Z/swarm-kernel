@@ -234,8 +234,21 @@ mod tests {
             past.is_empty(),
             "they use the connection past the guard: {past:?}"
         );
-        // No line of the list is out of date, and none allows a second function.
+        // What may use it in `read` is the planted fault alone, which reads nothing.
         let files = files();
+        let mut function = "";
+        let mut in_read = Vec::new();
+        for line in product(&files["lib.rs"]) {
+            function = begins(line).unwrap_or(function);
+            if function == "read" && uses_conn(line.trim_start()) {
+                in_read.push(line.trim());
+            }
+        }
+        assert_eq!(
+            in_read,
+            [r#"let _ = self.conn.execute_batch("ROLLBACK");"#]
+        );
+        // No line of the list is out of date, and none allows a second function.
         for (file, functions) in allowed {
             for f in functions {
                 let lines = product(&files[file]);
