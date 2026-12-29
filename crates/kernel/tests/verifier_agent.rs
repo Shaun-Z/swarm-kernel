@@ -313,31 +313,57 @@ mod tests {
     fn a_command_killed_at_any_time_leaves_at_most_one_message() {
         let mut w = Pair::new();
         let file = w.file("alice");
-        // The kills are spread over the time of a command that nobody disturbs, on this machine.
-        let mut undisturbed = Vec::new();
-        for n in 0..5 {
-            let start = Instant::now();
-            let input = note("bob", &format!("undisturbed {n}"));
-            assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
-            undisturbed.push(start.elapsed());
+        // The kills of one round are spread over the time that a command that nobody disturbs
+        // still takes from `begin` returning until it ends. A round measures that time anew,
+        // because the speed of the host changes; further rounds go on until enough kills have
+        // caught a command before its end, within a fixed number of rounds and time.
+        const KILLS_IN_ROUND: u32 = 40;
+        const ENOUGH: usize = 5;
+        const MAX_ROUNDS: usize = 5;
+        const LIMIT: Duration = Duration::from_secs(60);
+        let started = Instant::now();
+        let mut unfinished = 0_usize;
+        let mut rounds = 0_usize;
+        let mut last_step = Duration::ZERO;
+        while rounds < MAX_ROUNDS
+            && (rounds == 0 || started.elapsed() < LIMIT)
+            && unfinished <= ENOUGH
+        {
+            let mut undisturbed = Vec::new();
+            for n in 0..5 {
+                let input = note("bob", &format!("undisturbed {rounds} {n}"));
+                let child = begin(agent(&w.home.path, &file, &["send"]), &input);
+                let at = Instant::now();
+                let done = child.wait_with_output().unwrap();
+                assert_eq!(code(&done), 0);
+                undisturbed.push(at.elapsed());
+            }
+            undisturbed.sort();
+            let step = undisturbed[2] / KILLS_IN_ROUND;
+            last_step = step;
+            rounds += 1;
+            for n in 0..KILLS_IN_ROUND {
+                let mut input = note("bob", &format!("killed {rounds} {n}"));
+                input["retry_key"] = json!(new_key());
+                let before = w.messages().len();
+                let mut child = begin(agent(&w.home.path, &file, &["send"]), &input);
+                std::thread::sleep(step * n);
+                child.kill().unwrap();
+                let done = child.wait_with_output().unwrap();
+                unfinished += usize::from(done.status.code().is_none());
+                assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
+                assert_eq!(w.messages().len(), before + 1);
+            }
         }
-        undisturbed.sort();
-        let step = undisturbed[2] / 40;
-        let mut unfinished = 0;
-        for n in 0..40_u32 {
-            let mut input = note("bob", &format!("killed {n}"));
-            input["retry_key"] = json!(new_key());
-            let mut child = begin(agent(&w.home.path, &file, &["send"]), &input);
-            std::thread::sleep(step * n);
-            child.kill().unwrap();
-            let done = child.wait_with_output().unwrap();
-            unfinished += usize::from(done.status.code().is_none());
-            assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
-            assert_eq!(w.messages().len(), 5 + n as usize + 1);
-        }
+        let killed = rounds as u32 * KILLS_IN_ROUND;
+        println!(
+            "{unfinished} of {killed} killed in the middle after {rounds} rounds, last step {last_step:?}"
+        );
         // Some of them have to be caught in the middle, or this shows nothing.
-        println!("{unfinished} of 40 killed in the middle, {:?} apart", step);
-        assert!(unfinished > 5, "{unfinished}");
+        assert!(
+            unfinished > ENOUGH,
+            "{unfinished} of {killed} after {rounds} rounds"
+        );
     }
 
     /// An input of the greatest size may make a frame that is too large for the kernel. This
