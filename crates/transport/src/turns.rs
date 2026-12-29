@@ -557,6 +557,109 @@ mod tests {
         }
     }
 
+    impl<K: Clone + Ord + std::fmt::Debug> Used<K> {
+        fn fits(&self) {
+            let of = |waits: bool| {
+                (self.times.iter())
+                    .filter(move |(_, (_, w))| *w == waits)
+                    .map(|(k, (t, _))| (*t, k.clone()))
+                    .collect::<BTreeSet<_>>()
+            };
+            assert_eq!(self.waiting, of(true));
+            assert_eq!(self.idle, of(false));
+        }
+    }
+
+    impl<T> Turns<T> {
+        /// Everything that is noted twice says the same, and nothing is beyond its room.
+        fn fits(&self) {
+            self.payers.fits();
+            self.members.values().for_each(Used::fits);
+            self.conns.values().for_each(Used::fits);
+            let sizes = (self.members.iter()).map(|(p, u)| (u.times.len(), p.clone()));
+            assert_eq!(self.sizes, sizes.collect());
+            let noted = self.members.values().map(|u| u.times.len()).sum::<usize>();
+            assert_eq!(self.noted, noted);
+            assert!(noted <= MEMBERS && self.payers.times.len() <= PAYERS);
+            // Whoever waits is noted at each level.
+            let known = |p: &&Payer| self.payers.times.contains_key(p);
+            assert_eq!(
+                self.members.keys().filter(known).count(),
+                self.members.len()
+            );
+            for place in self.queues.keys() {
+                assert!(self.payers.get(&place.payer).1);
+                assert!(self.members[&place.payer].get(&place.member).1);
+            }
+        }
+    }
+
+    /// Random histories with many more payers and members than there is room for.
+    #[test]
+    fn the_tables_say_the_same_and_keep_their_size() {
+        for seed in 1..=4 {
+            let mut r = Random(seed);
+            let mut turns = Turns::default();
+            let mut open: Vec<Place> = Vec::new();
+            let (mut last, mut most) = (0, (0, 0));
+            for step in 0..20_000 {
+                match r.below(8) {
+                    what @ (0 | 1 | 5) if open.len() < 64 => {
+                        last += 1;
+                        // Few Swarms with many members, or many with few.
+                        let (swarms, members) = [(3, 3_000), (3_000, 3)][(seed % 2) as usize];
+                        let member = format!("m{}", r.below(members));
+                        let place = match r.below(4) {
+                            0 => at(Payer::Driver(DriverId::from_u128(last.into())), None, last),
+                            _ => at(swarm(r.below(swarms).into()), Some(&member), last),
+                        };
+                        turns.push(&place, ());
+                        if what == 5 {
+                            // It has one request, and is gone.
+                            turns.goes_first(&place);
+                            while turns.holds(&place) {
+                                run(&mut turns, r.below(500));
+                            }
+                            turns.close(&place);
+                        } else {
+                            open.push(place);
+                        }
+                    }
+                    2 if !open.is_empty() => {
+                        let place = open.swap_remove(r.below(open.len() as u64) as usize);
+                        turns.goes_first(&place);
+                        if r.below(2) == 0 {
+                            turns.close(&place);
+                        } else {
+                            // Its requests run first. Then it ends.
+                            while turns.holds(&place) {
+                                run(&mut turns, r.below(500));
+                            }
+                            turns.close(&place);
+                        }
+                        // What it left to settle costs time without a connection.
+                        turns.pays(&place, r.below(900));
+                    }
+                    3 | 4 if !open.is_empty() => {
+                        let place = &open[r.below(open.len() as u64) as usize];
+                        turns.push(place, ());
+                    }
+                    _ => {
+                        run(&mut turns, r.below(700));
+                    }
+                }
+                most = (
+                    most.0.max(turns.noted),
+                    most.1.max(turns.payers.times.len()),
+                );
+                if step % 200 == 0 {
+                    turns.fits();
+                }
+            }
+            assert!(most.0 == MEMBERS || most.1 == PAYERS, "no test: {most:?}");
+        }
+    }
+
     /// By the verifier: requests too short for the clock go round as well.
     #[test]
     fn requests_that_take_no_time_go_round() {

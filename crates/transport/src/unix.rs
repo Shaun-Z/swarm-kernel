@@ -3178,6 +3178,110 @@ mod tests {
             assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
         }
 
+        /// Whoever ends a connection, and wherever its requests are then, nothing of it stays: not
+        /// in the order, not among those that wait, and not among the connections.
+        #[test]
+        fn nothing_of_a_connection_stays() {
+            use swarm_kernel_proto::b64;
+            const CONN: u64 = 7_654_321;
+            let logged_in = ["client", "protocol", "token", "revoked", "idle"];
+            let logins = [
+                "says nothing",
+                "says hello",
+                "nobody",
+                "wrong token",
+                "full",
+                "logs in",
+            ];
+            // Where its last requests are when the end comes.
+            for stage in ["over", "waiting", "parked"] {
+                for how in logged_in.into_iter().chain(logins) {
+                    let name = format!("{how}, {stage}");
+                    let mut kit = Kit::over(one_swarm());
+                    let random = SeededRandom::new(11);
+                    let who = kit.principals[&OPERATOR].principal;
+                    let store = kit.engine.service.store_mut();
+                    let token = rotate_principal(store, &random, &who, AT).unwrap().token;
+                    if stage == "parked" {
+                        // A Swarm that has to be settled first.
+                        kit.engine.closed(DRIVER);
+                    }
+                    kit.connect(CONN, OPERATOR, 2);
+                    let list = |kit: &mut Kit, id: u64| {
+                        kit.waits(CONN, id, "swarm.list", &serde_json::json!({}));
+                    };
+                    if logged_in.contains(&how) {
+                        for id in 1..=2 {
+                            list(&mut kit, id);
+                        }
+                        match how {
+                            "protocol" => kit.waits(CONN, 3, "hello", &serde_json::json!({})),
+                            "token" | "idle" => {
+                                let store = kit.engine.service.store_mut();
+                                rotate_principal(store, &random, &who, AT).unwrap();
+                            }
+                            "revoked" => {
+                                assert!(kit.engine.service.revoke_principal(&who).is_ok());
+                            }
+                            _ => {}
+                        }
+                        list(&mut kit, 4);
+                    } else {
+                        let shared = kit.engine.conns.remove(&CONN).unwrap().shared;
+                        shared.authenticated.store(false, Ordering::Release);
+                        kit.engine.authenticated = kit.engine.conns.len();
+                        kit.engine.open(CONN, shared);
+                        let role = if how == "nobody" { how } else { "operator" };
+                        let hello = serde_json::json!({"versions": ["0.4"], "role": role,
+                            "capabilities": [], "client_nonce": b64::encode(&[1; 32])});
+                        if how != "says nothing" {
+                            kit.waits(CONN, 1, "hello", &hello);
+                        }
+                        let token = match how {
+                            "wrong token" => b64::encode(&[7; 32]),
+                            _ => token,
+                        };
+                        if how == "full" {
+                            kit.engine.limits.authenticated = 0;
+                        }
+                        if ["wrong token", "full", "logs in"].contains(&how) {
+                            kit.waits(CONN, 2, "auth", &serde_json::json!({"token": token}));
+                        }
+                        if how == "logs in" && stage != "waiting" {
+                            while kit.engine.turn() {}
+                            let open = kit.engine.conns.len();
+                            assert_eq!(kit.engine.authenticated, open, "{name}");
+                            list(&mut kit, 3);
+                        }
+                    }
+                    match stage {
+                        "over" => kit.rounds(),
+                        "parked" => while kit.engine.turn() {},
+                        _ => {}
+                    }
+                    if how == "idle" {
+                        kit.engine.close_stale(false);
+                    }
+                    kit.engine.closed(CONN);
+                    // The end can be reported only once, but a second one does no harm.
+                    kit.engine.closed(CONN);
+                    kit.rounds();
+                    kit.rounds();
+                    assert!(!kit.engine.conns.contains_key(&CONN), "{name}");
+                    let left = format!("{:?}", kit.engine.turns);
+                    assert!(!left.contains(&CONN.to_string()), "{name}: {left}");
+                    assert!(kit.engine.parked.is_empty(), "{name}");
+                    assert_eq!(
+                        kit.engine.global.queued.load(Ordering::Acquire),
+                        0,
+                        "{name}"
+                    );
+                    let open = kit.engine.conns.len();
+                    assert_eq!(kit.engine.authenticated, open, "{name}");
+                }
+            }
+        }
+
         impl std::fmt::Debug for Waiting {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "{:?}", self.id)
@@ -3724,6 +3828,15 @@ mod tests {
                 kit.engine
                     .frame(conn, auth.to_string().into_bytes(), Some(2));
                 let caller = kit.engine.conns[&conn].conn.caller().cloned();
+                // From here on it pays for itself, not together with those without a login.
+                let place = kit.engine.conns[&conn].place(conn);
+                let pays = match issued.principal {
+                    PrincipalRef::Operator(id) => Payer::Operator(id),
+                    PrincipalRef::Driver(id) => Payer::Driver(id),
+                    PrincipalRef::Observer(id) => Payer::Observer(id),
+                    PrincipalRef::Session(_) => panic!("no session here"),
+                };
+                assert_eq!(place.payer, pays, "{role}");
                 assert_eq!(
                     caller.map(|c| (c.principal, c.credential_epoch)),
                     Some((issued.principal, Some(2))),
