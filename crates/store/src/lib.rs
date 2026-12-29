@@ -3354,7 +3354,7 @@ impl PrincipalStore for SqliteStore {
 
     fn callers_readable(&self) -> Result<(), StoreError> {
         // Every table: a list of those that a login needs would be out of date one day.
-        self.read_at_login("principal", |c| {
+        self.read_at_login("ledger", |c| {
             let mut stmt = c
                 .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
                 .map_err(|e| sql_err(&e))?;
