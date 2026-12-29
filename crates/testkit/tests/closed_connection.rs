@@ -492,6 +492,38 @@ mod tests {
         }
     }
 
+    /// The deadline of every message is over too. As long as not all is told of the leases that have
+    /// lapsed in a Swarm, a pass tells and changes nothing there.
+    #[test]
+    fn a_pass_waits_for_the_events_of_a_swarm() {
+        let mut h = leased(&["idempotent_deliver"]);
+        h.clock.advance(31 * MINUTE);
+        let clock = Steps(h.clock.clone(), 30, AtomicU64::new(0));
+        with_clock(&mut h, Arc::new(clock));
+        h.service.connection_ended(ConnectionId(1));
+        let all = MEMBERS.len() - 1;
+        for _ in 0..SWARMS {
+            // One event in each step.
+            for n in 1..=all {
+                assert_eq!(told(&h.service.settle_some()).len(), 1);
+                let events = passed(&mut h, true);
+                let of_open = events.iter().any(|e| match e {
+                    Event::MessageState { swarm, .. } => h.service.is_unsettled(swarm),
+                    _ => false,
+                });
+                assert!(!of_open, "event {n}: {events:?}");
+                let open = (0..SWARMS).filter(|n| h.service.is_unsettled(&swarm(*n)));
+                for n in open.collect::<Vec<_>>() {
+                    assert_eq!(count(&h, n, "expired") + count(&h, n, "uncertain"), 0);
+                }
+            }
+        }
+        passed(&mut h, true);
+        for n in 0..SWARMS {
+            assert_eq!(count(&h, n, "uncertain"), all, "{n}");
+        }
+    }
+
     /// Whoever calls the service without asking first gets no other picture.
     #[test]
     fn a_direct_call_settles_what_it_can_touch() {
