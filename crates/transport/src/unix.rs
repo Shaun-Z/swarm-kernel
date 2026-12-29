@@ -2162,27 +2162,28 @@ mod tests {
             }
         }
 
-        const TWO: [&str; 2] = [
+        const THREE: [&str; 3] = [
             "swarm_00000000000000000000000001",
             "swarm_00000000000000000000000002",
+            "swarm_00000000000000000000000003",
         ];
 
-        /// Two Swarms without members, and a driver with neither of them.
-        fn two_swarms() -> Kit {
+        /// Three Swarms without members, and a driver with none of them.
+        fn three_swarms() -> Kit {
             use swarm_kernel_testkit::vectors::authority_harness;
             let op = "op_0123456789ABCDEFGHJKMNPQRS";
             let kernel = serde_json::json!({"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1});
             let h = authority_harness::<MemoryStore>(&serde_json::json!({
                 "principals": {
-                    "op": {"kind": "operator", "id": op, "scopes": TWO},
+                    "op": {"kind": "operator", "id": op, "scopes": THREE},
                     "drv": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS",
-                        "operator": op, "scopes": TWO, "capabilities": ["ack"]},
+                        "operator": op, "scopes": THREE, "capabilities": ["ack"]},
                     "far": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS",
                         "operator": op, "scopes": [], "capabilities": ["ack"]},
                     "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
-                        "operator": op, "scopes": TWO}},
-                "authority": {TWO[0]: kernel, TWO[1]: kernel}}))
+                        "operator": op, "scopes": THREE}},
+                "authority": {THREE[0]: kernel, THREE[1]: kernel, THREE[2]: kernel}}))
             .unwrap();
             let far = h.caller("far").unwrap();
             let mut kit = Kit::over(h);
@@ -2230,65 +2231,68 @@ mod tests {
         }
 
         /// A driver attaches on a new connection before it closes the last one, so that one of its
-        /// two Swarms is always open. A request that needs both of them settled gets its answer
-        /// after a few turns nevertheless (SPEC §7.1).
+        /// Swarms is always open. A request that needs all of them settled gets its answer after a
+        /// few turns nevertheless (SPEC §7.1), also when it did not wait for these at first.
         #[test]
         fn a_driver_that_comes_and_goes_holds_up_nobody() {
-            let mut kit = two_swarms();
-            let one = |conn: u64| TWO[usize::try_from(conn % 2).unwrap()];
-            kit.attach(100, DRIVER, one(100));
-            kit.attach(101, DRIVER, one(101));
-            assert_eq!(kit.answer(100).as_deref(), Some("ok"));
-            assert_eq!(kit.answer(101).as_deref(), Some("ok"));
-            kit.engine.closed(100);
+            let mut kit = three_swarms();
+            kit.attach(98, DRIVER, THREE[0]);
+            let one = |conn: u64| THREE[usize::try_from(conn % 2 + 1).unwrap()];
+            for conn in [99, 100, 101] {
+                kit.attach(conn, DRIVER, one(conn));
+            }
+            for conn in 98..=101 {
+                assert_eq!(kit.answer(conn).as_deref(), Some("ok"));
+            }
+            kit.engine.closed(98);
             kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
             let mut answered = None;
             for turn in 1..=50_u64 {
-                let next = turn.saturating_add(101);
-                // The last one closes before the other Swarm is settled.
-                if kit.engine.conns.contains_key(&next.saturating_sub(1)) {
-                    kit.engine.closed(next.saturating_sub(1));
-                }
+                // The connection to the other Swarm closes before this one is settled.
+                kit.engine.closed(turn.saturating_add(98));
                 kit.turn();
                 if let Some(code) = kit.answer(6) {
                     assert_eq!(code, "ok");
                     answered = Some(turn);
                     break;
                 }
+                let next = turn.saturating_add(101);
                 kit.attach(next, DRIVER, one(next));
+                kit.engine.unpark();
             }
-            assert!(answered.is_some_and(|t| t <= 4), "{answered:?}");
+            assert!(answered.is_some_and(|t| t <= 6), "{answered:?}");
         }
 
-        /// The attach that waits for an older request comes right behind it, whatever else is
+        /// An attach that waits for an older request comes right behind it, whatever else is
         /// asked. A driver that may not see the Swarm does not wait at all.
         #[test]
         fn an_attach_waits_only_for_older_requests() {
-            let mut kit = two_swarms();
-            kit.attach(100, DRIVER, TWO[0]);
-            kit.attach(101, DRIVER, TWO[1]);
-            kit.engine.closed(100);
-            kit.engine.closed(101);
+            let mut kit = three_swarms();
+            for (conn, swarm) in [(100, THREE[0]), (101, THREE[1])] {
+                kit.attach(conn, DRIVER, swarm);
+                kit.engine.closed(conn);
+            }
             kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
             kit.engine.settle();
             // The first Swarm is settled, and only the older request keeps the driver out.
-            kit.attach(102, DRIVER, TWO[0]);
-            kit.attach(103, FAR, TWO[0]);
-            assert_eq!(kit.answer(102), None);
+            kit.attach(102, DRIVER, THREE[0]);
+            kit.attach(103, FAR, THREE[0]);
+            kit.attach(104, DRIVER, THREE[1]);
             assert_eq!(kit.answer(103).as_deref(), Some("not_found"));
             for conn in 10..20 {
                 kit.ask(conn, OPERATOR, "swarm.list", serde_json::json!({}));
             }
-            kit.turn();
-            assert_eq!(kit.answer(6).as_deref(), Some("ok"));
+            kit.engine.unpark();
             assert_eq!(kit.answer(102), None);
-            kit.ask(20, OPERATOR, "swarm.list", serde_json::json!({}));
-            kit.turn();
-            assert_eq!(kit.answer(102).as_deref(), Some("ok"));
+            for conn in [6, 102, 104] {
+                assert_eq!(kit.answer(conn), None);
+                kit.turn();
+                assert_eq!(kit.answer(conn).as_deref(), Some("ok"), "{conn}");
+            }
             for _ in 10..20 {
                 kit.turn();
             }
-            assert!((10..=20).all(|c| kit.answer(c).as_deref() == Some("ok")));
+            assert!((10..20).all(|c| kit.answer(c).as_deref() == Some("ok")));
             assert!(kit.engine.parked.is_empty());
         }
 

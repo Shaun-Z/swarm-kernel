@@ -9,6 +9,8 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::ext_paseo::shadow::ShadowStore as _;
     use swarm_kernel_core::lineage::LifecycleStore as _;
+    use swarm_kernel_core::traits::DamageStore as _;
+    use swarm_kernel_proto::envelope::{Method, parse_params};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -208,6 +210,18 @@ mod tests {
                 assert_eq!(got, ("not_found".to_owned(), true), "{what} {beside:?}");
             }
         }
+    }
+
+    /// The question is over with its answer: what the kernel reads then for itself is not hidden.
+    #[test]
+    fn the_kernel_reads_for_itself_again() {
+        let mut h = world();
+        h.service.connection_ended(ConnectionId(1));
+        let caller = who(&h, "one", 8);
+        let list = parse_params(Method::SwarmList, serde_json::Map::new()).expect("params");
+        assert!(h.service.waits_for(&caller, &list, true).is_empty());
+        let store = h.service.store();
+        assert!(!store.conceals(&OTHER.parse().expect("id")));
     }
 
     /// Whoever may see the Swarm hears of the damage, and the Swarm is not served any more.
