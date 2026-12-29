@@ -1,0 +1,215 @@
+//! K-FAILED-READ, by the verifier: while the ledger cannot be read, the answer to a login says
+//! nothing about the token, whatever role the client gives.
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use serde_json::{Value, json};
+    use swarm_kernel_core::KernelError;
+    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_proto::b64;
+    use swarm_kernel_proto::preauth::{KernelHello, PreAuth, PreAuthStep};
+    use swarm_kernel_server::auth::{PrincipalVerifier, revoke_principal, rotate_principal};
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    type H = Harness<SqliteStore>;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const GONE: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+    const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const BOB: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    const MINUTE: u64 = 60_000;
+
+    fn world() -> H {
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack", "lifecycle"]})
+        };
+        let session = |id: &str, member: &str| {
+            json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "paseo", "handle": member}})
+        };
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "passphrases": ["operator"],
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "w", "grants": [
+                    {"capability": "team.message", "scope": "*"}]}],
+                "members": [{"member_id": "lead", "role_id": "w"},
+                    {"member_id": "bob", "role_id": "w"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": driver(DRV), "gone": driver(GONE),
+                "observer": {"kind": "observer", "id": OBS, "operator": OP, "scopes": [SWARM]}},
+            "sessions": [session(LEAD, "lead"), session(BOB, "bob")],
+        }))
+        .expect("harness");
+        let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": "attach"});
+        ask(&mut h, "driver", "driver.attach", &p).expect("attach");
+        h
+    }
+
+    fn who(h: &H, name: &str) -> Caller {
+        let mut c = match name.parse() {
+            Ok(id) => Caller::session(id, SWARM.parse().expect("id")),
+            Err(_) => h.caller(name).expect("caller"),
+        };
+        c.credential_epoch = Some(1);
+        c.on(ConnectionId(if name == "driver" { 1 } else { 2 }))
+    }
+
+    fn ask(h: &mut H, name: &str, method: &str, p: &Value) -> Result<Value, KernelError> {
+        let caller = who(h, name);
+        let r = h.call(&caller, method, p);
+        let ok = r.ok().cloned().map(Value::Object);
+        ok.ok_or_else(|| {
+            let e: Value = serde_json::from_slice(&r.raw).expect("json");
+            match (r.code(), e["error"]["data"]["retry_after_ms"].as_u64()) {
+                (Some("busy"), Some(retry_after_ms)) => KernelError::Busy { retry_after_ms },
+                (Some("unauthenticated"), _) => KernelError::Unauthenticated,
+                (code, _) => panic!("{method} by {name}: {code:?}"),
+            }
+        })
+    }
+
+    fn issue(h: &mut H, session: &str, ttl_ms: u64) -> (String, [u8; 32]) {
+        let p = json!({"swarm_id": SWARM, "session": {"session_id": session, "epoch": 1},
+            "ttl_ms": ttl_ms});
+        let got = ask(h, "driver", "session.credential.issue", &p).expect("issue");
+        (
+            got["credential_id"].as_str().expect("id").to_owned(),
+            b64::decode_32(got["token"].as_str().expect("token")).expect("token"),
+        )
+    }
+
+    /// Steps of the database fail from the first number on and before the second one.
+    #[derive(Clone)]
+    struct Failing(Arc<[AtomicU64; 3]>);
+
+    impl Failing {
+        fn new(h: &mut H) -> Self {
+            let these = Self(Arc::new([0, u64::MAX, u64::MAX].map(AtomicU64::new)));
+            let of = these.0.clone();
+            let stops = move || {
+                let [count, from, to] = &*of;
+                let n = count.fetch_add(1, Relaxed) + 1;
+                (from.load(Relaxed)..to.load(Relaxed)).contains(&n)
+            };
+            h.service.store_mut().at_each_step(stops).expect("steps");
+            these
+        }
+
+        fn steps(&self, from: u64, to: u64) {
+            for (at, n) in self.0.iter().zip([0, from, to]) {
+                at.store(n, Relaxed);
+            }
+        }
+
+        fn over(&self) -> u64 {
+            let steps = self.0[0].load(Relaxed);
+            self.steps(u64::MAX, u64::MAX);
+            steps
+        }
+    }
+
+    fn tokens(h: &mut H) -> Vec<(&'static str, [u8; 32], bool)> {
+        let at = WallMs(NOW);
+        let mut out = Vec::new();
+        for (n, name) in ["operator", "driver", "observer", "gone"]
+            .iter()
+            .enumerate()
+        {
+            let id = h.caller(name).expect("caller").principal;
+            let random = SeededRandom::new(100 + u64::try_from(n).expect("small"));
+            let issued = rotate_principal(h.service.store_mut(), &random, &id, at).expect("token");
+            let token = b64::decode_32(&issued.token).expect("token");
+            out.push((*name, token, *name != "gone"));
+        }
+        // The tests act for them with the first epoch.
+        let gone = h.caller("gone").expect("caller").principal;
+        revoke_principal(h.service.store_mut(), &gone, at).expect("revoke");
+        out
+    }
+
+    /// What a client hears that logs in with this role: `in`, or the code of the refusal.
+    fn enters(h: &H, role: &str, token: &[u8; 32]) -> String {
+        let kernel = KernelHello {
+            instance: "inst_0123456789ABCDEFGHJKMNPQRS".parse().expect("id"),
+            node: "node_0123456789ABCDEFGHJKMNPQRS".parse().expect("id"),
+            secret: [7; 32],
+            versions: vec!["0.4".parse().expect("version")],
+            max_frame: 65_536,
+        };
+        let mut pre = PreAuth::new(kernel).expect("pre");
+        let random = SeededRandom::new(1);
+        let tokens = PrincipalVerifier::new(h.service.store()).at(WallMs(NOW));
+        let capabilities = if role == "observer" {
+            json!(["ext.paseo"])
+        } else {
+            json!([])
+        };
+        let hello = json!({"id": 1, "method": "hello", "params": {"versions": ["0.4"],
+            "role": role, "capabilities": capabilities, "client_nonce": b64::encode(&[0x11; 32])}});
+        let step = pre.on_payload(hello.to_string().as_bytes(), &random, &tokens);
+        assert!(
+            matches!(step, PreAuthStep::Continue { .. }),
+            "{role}: {step:?}"
+        );
+        let auth = json!({"id": 2, "method": "auth", "params": {"token": b64::encode(token)}});
+        match pre.on_payload(auth.to_string().as_bytes(), &random, &tokens) {
+            PreAuthStep::Authenticated { .. } => "in".to_owned(),
+            PreAuthStep::Close { reply } => {
+                let e: Value = serde_json::from_slice(&reply.expect("reply")).expect("json");
+                e["error"].to_string()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A valid token with the wrong role is refused like an invented one, also while the ledger
+    /// fails behind the first lookup. Otherwise `unauthenticated` beside `busy` for everybody else
+    /// tells its holder that the token is one (SPEC §6 "Unread caller").
+    #[test]
+    fn nobody_learns_that_a_token_has_another_role() {
+        let mut h = world();
+        let (_, live) = issue(&mut h, BOB, 60 * MINUTE);
+        let mut tokens = tokens(&mut h);
+        tokens.extend([("session", live, true), ("invented", [0x5a; 32], false)]);
+        let failing = Failing::new(&mut h);
+        for role in ["operator", "driver", "observer", "session"] {
+            let mut steps = 0;
+            for (name, token, _) in &tokens {
+                failing.steps(u64::MAX, u64::MAX);
+                let got = enters(&h, role, token);
+                // The invented one is the last.
+                steps = failing.over();
+                assert_eq!(got == "in", *name == role, "{name} as {role}: {got}");
+                assert!(got == "in" || got.contains("unauthenticated"), "{got}");
+            }
+            assert!(steps > 200, "{role}: {steps}");
+            // The lookups before the second look differ by a few steps, so the last ones are left out.
+            for from in 1..=steps - 100 {
+                for (name, token, _) in &tokens {
+                    failing.steps(from, u64::MAX);
+                    let got = enters(&h, role, token);
+                    failing.over();
+                    let quiet = *name == role && got == "in" || got.contains("\"busy\"");
+                    assert!(quiet, "{name} as {role}, step {from} of {steps}: {got}");
+                }
+            }
+        }
+    }
+}
