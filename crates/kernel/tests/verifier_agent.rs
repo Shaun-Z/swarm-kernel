@@ -324,6 +324,7 @@ mod tests {
         let started = Instant::now();
         let mut unfinished = 0_usize;
         let mut rounds = 0_usize;
+        let mut expected = 0_usize;
         let mut last_step = Duration::ZERO;
         while rounds < MAX_ROUNDS
             && (rounds == 0 || started.elapsed() < LIMIT)
@@ -336,6 +337,8 @@ mod tests {
                 let at = Instant::now();
                 let done = child.wait_with_output().unwrap();
                 assert_eq!(code(&done), 0);
+                expected += 1;
+                assert_eq!(w.messages().len(), expected);
                 undisturbed.push(at.elapsed());
             }
             undisturbed.sort();
@@ -345,16 +348,17 @@ mod tests {
             for n in 0..KILLS_IN_ROUND {
                 let mut input = note("bob", &format!("killed {rounds} {n}"));
                 input["retry_key"] = json!(new_key());
-                let before = w.messages().len();
                 let mut child = begin(agent(&w.home.path, &file, &["send"]), &input);
                 std::thread::sleep(step * n);
                 child.kill().unwrap();
                 let done = child.wait_with_output().unwrap();
                 unfinished += usize::from(done.status.code().is_none());
                 assert_eq!(code(&send(&w.home.path, &file, &input)), 0);
-                assert_eq!(w.messages().len(), before + 1);
+                expected += 1;
+                assert_eq!(w.messages().len(), expected);
             }
         }
+        assert_eq!(w.messages().len(), expected);
         let killed = rounds as u32 * KILLS_IN_ROUND;
         println!(
             "{unfinished} of {killed} killed in the middle after {rounds} rounds, last step {last_step:?}"
