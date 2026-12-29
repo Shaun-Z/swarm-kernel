@@ -47,7 +47,13 @@ impl std::fmt::Debug for KernelHello {
 pub trait TokenVerifier {
     fn verify(&self, token: &[u8; 32]) -> Option<Login>;
 
-    /// What a token gets for which [`Self::verify`] has just found nobody:
+    /// [`Self::verify`] for a client that logs in as `kind`. A token of another kind is nobody's
+    /// here, and takes the same way to its refusal.
+    fn verify_as(&self, token: &[u8; 32], kind: PrincipalKind) -> Option<Login> {
+        self.verify(token).filter(|l| l.is_a(kind))
+    }
+
+    /// What a token gets for which [`Self::verify_as`] has just found nobody:
     /// [`KernelError::Unauthenticated`], or [`KernelError::NOT_READ`] for every token while nobody
     /// can read whose it is.
     fn refusal(&self) -> KernelError {
@@ -61,6 +67,13 @@ pub trait TokenVerifier {
 pub struct Login {
     pub principal: Principal,
     pub scopes: Vec<Str<SwarmId>>,
+}
+
+impl Login {
+    /// Whether it is a valid principal of `kind`.
+    pub fn is_a(&self, kind: PrincipalKind) -> bool {
+        self.principal.kind == kind && self.principal.is_valid()
+    }
 }
 
 /// The authenticated outcome handed to the post-auth dispatcher.
@@ -255,12 +268,9 @@ impl PreAuth {
             // A session credential (SPEC §15.3).
             ClientRole::Session => PrincipalKind::Session,
         };
-        let Some(login) = tokens.verify(token) else {
+        let Some(login) = tokens.verify_as(token, expected) else {
             return close(Some(id), &tokens.refusal());
         };
-        if login.principal.kind != expected || !login.principal.is_valid() {
-            return close(Some(id), &KernelError::Unauthenticated);
-        }
         let answer = AuthResult {
             principal: login.principal.clone(),
         };

@@ -166,14 +166,11 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for PrincipalVerifier<'_, S> {
     fn verify(&self, token: &[u8; 32]) -> Option<Login> {
-        self.unread.set(false);
-        self.store.at_login(|| {
-            let login = self.verify_token(token);
-            if login.is_none() && !self.unread.get() {
-                let _ = self.read(self.store.callers_readable());
-            }
-            login
-        })
+        self.login(token, |_| true)
+    }
+
+    fn verify_as(&self, token: &[u8; 32], kind: PrincipalKind) -> Option<Login> {
+        self.login(token, |l| l.is_a(kind))
     }
 
     fn refusal(&self) -> KernelError {
@@ -186,6 +183,22 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for Princi
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S> {
+    /// Whoever is refused, for whatever reason, has made the second look too. Otherwise a failure
+    /// behind the first one would tell a token that somebody has from one that nobody has.
+    fn login(&self, token: &[u8; 32], accepts: impl Fn(&Login) -> bool) -> Option<Login> {
+        self.unread.set(false);
+        self.store.at_login(|| {
+            let login = self.verify_token(token).filter(accepts);
+            if login.is_none() {
+                self.epoch.set(None);
+                if !self.unread.get() {
+                    let _ = self.read(self.store.callers_readable());
+                }
+            }
+            login
+        })
+    }
+
     fn verify_token(&self, token: &[u8; 32]) -> Option<Login> {
         let hash = token_hash(token);
         let Some(record) = self.read(self.store.principal_by_token(&hash))? else {

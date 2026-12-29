@@ -229,7 +229,7 @@ Additional rules:
 
 **Unread caller.** Before anything of a request begins, the kernel reads who is calling: at `auth`, and again before each request (§12.2, §15.3). This read can fail for a reason that says nothing about the stored data, such as a disk that does not answer for a while.
 
-- **The answer is `busy`,** with the same `retry_after_ms` for every token: a valid one, an ended or revoked one, and one that nobody ever had. So it says nothing about the token.
+- **The answer is `busy`,** with the same `retry_after_ms` for every token: a valid one, one of another role, an ended or revoked one, and one that nobody ever had. So it says nothing about the token.
 - **Nothing is ended by it.** No approval is consumed, no credential, session or attachment ends, and after `auth` the connection stays open. As soon as the ledger can be read again, the same credential works on the same connection.
 - **A client tries again within its usual limits.** When they are used up it reports that the kernel cannot be reached now. It MUST NOT say that its access has ended.
 - **What is damaged is not covered** (§15.11): there the answer stays `unauthenticated`. A failure that the kernel cannot tell from damage counts as damage.
