@@ -2512,6 +2512,46 @@ mod tests {
             }
         }
 
+        /// By the verifier: an operator loses the answer to a request that the kernel has read, logs
+        /// in again and asks whether it was carried out. `absent` must not be followed by its effect
+        /// (SPEC §14.2, `operation.lookup`).
+        #[test]
+        fn a_lookup_after_a_lost_answer_is_final() {
+            for (used, late) in [(0, 1), (3, 0), (3, 1)] {
+                let mut kit = Kit::over(one_swarm());
+                for id in 80..80 + used {
+                    kit.waits(OPERATOR, id, "swarm.list", &serde_json::json!({}));
+                }
+                kit.rounds();
+                let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                    "operation_id": "stop"});
+                kit.waits(OPERATOR, 1, "member.terminate", &stop);
+                kit.connect(7, OPERATOR, 1);
+                let ask = serde_json::json!({"method": "member.terminate", "operation_id": "stop"});
+                kit.waits(7, 1, "operation.lookup", &ask);
+                for _ in 0..late {
+                    kit.engine.turn();
+                }
+                kit.engine.closed(OPERATOR);
+                kit.rounds();
+                let mut answers = kit.received.remove(&7).unwrap();
+                let Ok(Out::Frame(bytes)) = answers.try_recv() else {
+                    panic!("no answer");
+                };
+                let first = String::from_utf8_lossy(&bytes).into_owned();
+                kit.connect(8, OPERATOR, 1);
+                kit.waits(8, 1, "operation.lookup", &ask);
+                kit.rounds();
+                let mut answers = kit.received.remove(&8).unwrap();
+                let Ok(Out::Frame(bytes)) = answers.try_recv() else {
+                    panic!("no answer");
+                };
+                let later = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(later.contains("committed"), "{used} {late}: {later}");
+                assert!(first.contains("committed"), "{used} {late}: {first}");
+            }
+        }
+
         /// SPEC §8: what the kernel had read before a connection closed is carried out. So a report
         /// finds its lease, also when the driver has a new connection and attaches there at once,
         /// when the report waits behind a request that is parked, and beside a busy operator.
