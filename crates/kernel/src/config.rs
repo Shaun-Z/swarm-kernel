@@ -52,7 +52,8 @@ const MEMBERS: [&str; 22] = [
 pub fn load(home: &Path, base: Config) -> Result<Settings, String> {
     let path = home.join(super::home::CONFIG_FILE);
     let map = match std::fs::symlink_metadata(&path) {
-        Err(_) => Map::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(_) => return Err("config.json cannot be read".into()),
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             return Err("config.json is not a regular file".into());
         }

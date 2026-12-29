@@ -190,6 +190,39 @@ mod tests {
         assert_eq!(state(&h), DeliveryState::HandedOff);
     }
 
+    /// K-FAILED-READ: the session of the lease cannot be read after the handoff. Its slot counts
+    /// as taken all the same, until the driver says how it is.
+    #[test]
+    fn a_failed_read_after_a_handoff_does_not_free_the_slot() {
+        let occupancy = |h: &mut H| {
+            let s = call(h, "operator", "swarm.status", &json!({"swarm_id": SWARM}));
+            let members = s.ok().unwrap()["members"].as_array().unwrap().clone();
+            let bob = members.iter().find(|m| m["member_id"] == "bob").unwrap();
+            bob["occupancy"].clone()
+        };
+        for fails in [false, true] {
+            let mut h = harness();
+            leased(&mut h);
+            let before = occupancy(&mut h);
+            if fails {
+                reads_fail_after(&h, points::APPLY_COMMIT);
+            }
+            let p = json!({"delivery_id": D2, "lease_epoch": 1, "outcome": {"kind": "handed_off"}});
+            let r = wire(&mut h, "driver_b", "driver.report", &p);
+            reads_work(&h);
+            assert!(r.result.is_ok(), "{r:?}");
+            assert_ne!(before, "running");
+            assert_eq!(occupancy(&mut h), "running", "{fails}");
+            let said = |r: &Reply| r.notes.iter().any(|n| n.contains("counts as taken"));
+            assert_eq!(said(&r), fails, "{r:?}");
+            let idle = json!({"sessions": [
+                {"session": {"session_id": BOB, "epoch": 1}, "state": "idle"}]});
+            let r = call(&mut h, "driver_b", "driver.occupancy", &idle);
+            assert!(r.ok().is_some(), "{r:?}");
+            assert_eq!(occupancy(&mut h), "idle", "{fails}");
+        }
+    }
+
     /// `driver.reconcile` with delivery evidence.
     #[test]
     fn a_reconcile_keeps_its_result_when_its_event_cannot_be_built() {

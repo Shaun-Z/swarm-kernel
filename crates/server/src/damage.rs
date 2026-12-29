@@ -267,8 +267,13 @@ impl<S: Store> Service<S> {
     ///
     /// # Errors
     /// `unauthenticated`, or [`KernelError::NOT_READ`] while nobody can read it.
-    pub fn login_current(&mut self, caller: &Caller) -> Result<(), KernelError> {
+    pub fn login_check(&mut self, caller: &Caller) -> Result<(), KernelError> {
         Together::new(self).0.login_reads_current(caller)
+    }
+
+    /// Whether [`Self::login_check`] lets it in.
+    pub fn login_current(&mut self, caller: &Caller) -> bool {
+        self.login_check(caller).is_ok()
     }
 
     fn login_reads_current(&mut self, caller: &Caller) -> Result<(), KernelError> {

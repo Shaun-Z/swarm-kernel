@@ -129,8 +129,12 @@ fn enter(home: Option<&str>) -> Result<(PathBuf, Option<Lock>), Refusal> {
 fn open(home: &Path) -> Result<Service<SqliteStore>, Refusal> {
     let store =
         SqliteStore::open_to_show(home, Arc::new(NoFaults)).map_err(|e| open_refusal(&e))?;
-    // Without a readable node the store says nothing about the numbers of this node.
-    let node = store.stored_node().ok().flatten();
+    // With a damaged node the store says nothing about the numbers of this node. A read that
+    // only failed just now must not look like that.
+    let node = match store.stored_node() {
+        Err(e) if e.is_passing() => return Err(kernel_refusal(&e.into())),
+        node => node.ok().flatten(),
+    };
     let mut service = Service::without_leases(
         store,
         Arc::new(os::SystemClock::new()),

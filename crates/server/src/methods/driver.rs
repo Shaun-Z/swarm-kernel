@@ -15,7 +15,7 @@ use swarm_kernel_core::delivery::{
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::ids::{
-    BindingKind, IntentId, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId,
+    BindingKind, Epoch, IntentId, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::Effective;
 use swarm_kernel_core::traits::{
@@ -794,8 +794,8 @@ impl<S: Store> Service<S> {
     /// After a `handed_off` report, or an acknowledgement before the report, the
     /// recipient's session counts as `running` until the driver's next occupancy report
     /// for it, so the slot does not look free before that report (SPEC §7.1, e2f9a6e,
-    /// §15.9; the plugin's `reserved` flag). `d` is the delivery before the change. A
-    /// failed read costs only the hold: the change is committed.
+    /// §15.9; the plugin's `reserved` flag). `d` is the delivery before the change. The
+    /// change is committed, so a read that fails is no error; the slot then counts as taken.
     ///
     /// Only for the exact session the lease was issued for, while it is still the
     /// member's current session and owned by the lease holder (Lead #224 B1). A late
@@ -806,30 +806,37 @@ impl<S: Store> Service<S> {
         let (Some(leased), Some(holder)) = (d.domain.session, d.lease_holder) else {
             return;
         };
-        let current = match self
+        let current = self
             .store
-            .current_session(&d.message_id.swarm, &d.recipient)
-        {
-            Ok(current) => current,
+            .current_session(&d.message_id.swarm, &d.recipient);
+        let Ok(epoch) = Epoch::new(leased.epoch) else {
+            return;
+        };
+        let theirs = match current {
+            Ok(s) => s.is_some_and(|s| {
+                s.session_id == leased.session_id
+                    && s.epoch == epoch
+                    && s.owner.driver() == Some(holder.driver)
+            }),
+            // Nobody knows whether it is still that session. If it is, a free slot would be
+            // wrong; if it is not, nobody asks for this session and epoch any more. What a
+            // later epoch reported stays.
             Err(e) => {
                 self.notes.push(format!(
-                    "occupancy after the handoff of {} not held ({})",
+                    "the session after the handoff of {} could not be read ({}): its slot counts \
+                     as taken until the driver reports",
                     d.delivery_id,
                     KernelError::from(e).code()
                 ));
-                return;
+                (self.occupancy.get(&leased.session_id)).is_none_or(|o| o.epoch <= epoch)
             }
         };
-        if let Some(s) = current.filter(|s| {
-            s.session_id == leased.session_id
-                && s.epoch.get() == leased.epoch
-                && s.owner.driver() == Some(holder.driver)
-        }) {
+        if theirs {
             self.occupancy.insert(
-                s.session_id,
+                leased.session_id,
                 Occupancy {
-                    swarm: s.swarm,
-                    epoch: s.epoch,
+                    swarm: d.message_id.swarm,
+                    epoch,
                     state: swarm_kernel_proto::wire::OccupancyState::Running,
                     held: true,
                 },

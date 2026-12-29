@@ -189,7 +189,7 @@ The order is mandatory. The client MUST NOT send any credential before step 3.
 
    If `versions` does not contain `"0.4"`, the kernel returns the error `unsupported_version` with `data.supported: ["0.4"]` and the `message` `protocol 0.4 required`, and closes the connection. That comes before `auth`, so such a client sends no credential. A client that reads `versions` from the discovery file and finds no version it speaks MUST report "kernel unavailable: protocol version" without connecting.
 3. The client verifies `proof`. If verification fails, the client MUST close the connection without sending anything else. If it succeeds, the client sends `auth` with params `{"token": <base64url 32 bytes>}`.
-4. The kernel replies with the result `{principal}` or the error `unauthenticated`, then closes on error.
+4. The kernel replies with the result `{principal}` or the error `unauthenticated`, then closes on error. When the ledger cannot be read just now, the error is `busy`, the same for every token (§6), and the connection closes too.
 
 Additional rules:
 
@@ -222,10 +222,19 @@ Additional rules:
 | `not_found` | The resource does not exist or is not visible to the caller (indistinguishable) |
 | `invalid_params` | Schema violation |
 | `conflict` | Idempotency key reused with a different request fingerprint, or a stale expected revision or epoch |
-| `busy` | Backpressure, or another process holds the write lock of the ledger, so nothing of the request was stored. One exception: an approval that the request needed can be used up (§12.4 "Consume first"). `data.retry_after_ms` |
+| `busy` | Backpressure, or another process holds the write lock of the ledger, so nothing of the request was stored. One exception: an approval that the request needed can be used up (§12.4 "Consume first"). Also: the kernel could not read who is calling (**Unread caller**, below). `data.retry_after_ms` |
 | `stale_lease` | A driver report for a non-current `lease_epoch` |
 | `corrupt_store` | Integrity failure detected; the operation is refused |
 | `internal` | Unexpected kernel failure; no details are leaked |
+
+**Unread caller.** Before anything of a request begins, the kernel reads who is calling: at `auth`, and again before each request (§12.2, §15.3). This read can fail for a reason that says nothing about the stored data, such as a disk that does not answer for a while.
+
+- **The answer is `busy`,** with the same `retry_after_ms` for every token: a valid one, an ended or revoked one, and one that nobody ever had. So it says nothing about the token.
+- **Nothing is ended by it.** No approval is consumed, no credential, session or attachment ends, and after `auth` the connection stays open. As soon as the ledger can be read again, the same credential works on the same connection.
+- **A client tries again within its usual limits.** When they are used up it reports that the kernel cannot be reached now. It MUST NOT say that its access has ended.
+- **What is damaged is not covered** (§15.11): there the answer stays `unauthenticated`. A failure that the kernel cannot tell from damage counts as damage.
+- **A read that fails later,** while a method runs, is `internal`.
+- The kernel's log names the cause once when it begins and once when it is over.
 
 ## 7. Methods
 
@@ -1636,7 +1645,7 @@ A session principal never binds, leases, reports, spawns, terminates, resolves o
   - **Deliberate differences from a lease.** `message.inbox` marks a delivery `exposed` without taking a push lease and without waiting for its pair's FIFO head; `message.ack` alone produces `consumed`; and `message.ack` settles a passed deadline as soon as it observes it, ahead of the timer, while `message.inbox` leaves such a delivery out and to the timer. None of these gives the member more than its own messages.
   - **Exposure is history.** An inbox call that commits the `exposed` mark while the credential is valid puts the message into the member's history. A later revocation of a grant or of the credential does not remove it from that history; a revoked credential simply can no longer read anything (§15.3 "Revocation"). **There is no read-only session.** A consumer that must not change any state is an operator view (the operator's `message.get` and `message.list`) and not a session credential.
 
-**Refuse when uncertain:** a credential whose session, member, issuer or Swarm the kernel cannot read consistently in the request's transaction gets `unauthenticated`, never a partial answer.
+**Refuse when uncertain:** a credential whose session, member, issuer or Swarm the kernel cannot read consistently in the request's transaction gets `unauthenticated`, never a partial answer. That is for records that are gone, damaged or contradict each other. When only the read failed, the answer is `busy` (§6 "Unread caller"), and nothing of the request runs either.
 
 ### 15.4 Bindings, drivers and session ownership
 
@@ -2063,7 +2072,7 @@ No start can notice this: the rows and the log are equally old, so they agree. E
 
 #### Principals, commands and the other Swarms
 
-- **A principal whose own record cannot be read** gets `unauthenticated` on every request, whatever its role, and its connection closes. An idle connection closes with the next timer pass. It gets no events meanwhile. Nothing is marked as ended: after a repair the same token works again. The same holds for a session principal when its credential, or a record that the credential rests on, cannot be read.
+- **A principal whose own record cannot be read** gets `unauthenticated` on every request, whatever its role, and its connection closes. An idle connection closes with the next timer pass. It gets no events meanwhile. Nothing is marked as ended: after a repair the same token works again. The same holds for a session principal when its credential, or a record that the credential rests on, cannot be read. A read that fails for another reason than damage is not meant here: see §6 "Unread caller".
 - A command that acts for an operator uses the one rule of §12.2 for who may act.
 - **Every other Swarm is served as if the marked one had nothing to do.** The timer pass goes on past the damaged row with everything it does: deadlines, lapsed leases, availability, the expiry of credentials, lifecycle work and retention. `driver.lease` returns the deliveries of the other Swarms, in the same order as if nothing waited in the marked one. `driver.reconcile` and `driver.occupancy` ignore entries of a marked Swarm and list its sessions as stale.
 - A row that does not say readably which Swarm it belongs to marks no Swarm and is logged once for its kind. Lists and the timer pass go on past it. A request that names the row by its ID gets `corrupt_store`, whoever asks, because the kernel cannot tell whether the caller has access to it. `session.end` and `session.credential.revoke` answer `not_found` when another column of the session, its owner or its epoch, already says that the session is not the one the caller may end. So does `swarm.create` when the stored Project of its locator cannot be read. A stored grant that names no Swarm grants nothing, and its principal keeps its other Swarms: it logs in and acts there as before. Whether another operator holds a Swarm cannot be answered while such a grant exists, because it may be the one that is asked for: `swarm adopt` (§12.6) then refuses with `corrupt_store`.

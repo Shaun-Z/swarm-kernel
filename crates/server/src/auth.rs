@@ -165,19 +165,22 @@ impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S>
 }
 
 impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for PrincipalVerifier<'_, S> {
-    fn verify(&self, token: &[u8; 32]) -> Result<Login, KernelError> {
+    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
         self.unread.set(false);
-        let login = self.store.at_login(|| {
+        self.store.at_login(|| {
             let login = self.verify_token(token);
             if login.is_none() && !self.unread.get() {
                 let _ = self.read(self.store.callers_readable());
             }
             login
-        });
-        match login {
-            Some(login) => Ok(login),
-            None if self.unread.get() => Err(KernelError::NOT_READ),
-            None => Err(KernelError::Unauthenticated),
+        })
+    }
+
+    fn refusal(&self) -> KernelError {
+        if self.unread.get() {
+            KernelError::NOT_READ
+        } else {
+            KernelError::Unauthenticated
         }
     }
 }

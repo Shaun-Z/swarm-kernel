@@ -451,7 +451,7 @@ impl<S: Store> Engine<S> {
                 let refused = match (principal, authenticated_caller) {
                     (Some(PrincipalRef::Session(_)), Some(mut k)) => {
                         k.credential_epoch = Some(epoch);
-                        self.service.login_current(&k).err()
+                        self.service.login_check(&k).err()
                     }
                     (Some(PrincipalRef::Session(_)), None) => Some(KernelError::Unauthenticated),
                     _ => None,

@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::ErrorCode;
-use swarm_kernel_core::KernelError;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits};
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
@@ -578,10 +577,9 @@ impl RandomSource for BytesRandom {
 struct Tokens(Vec<([u8; 32], Principal)>);
 
 impl TokenVerifier for Tokens {
-    fn verify(&self, token: &[u8; 32]) -> Result<Login, KernelError> {
-        let found = self.0.iter().find(|(t, _)| t == token);
-        let (_, principal) = found.ok_or(KernelError::Unauthenticated)?;
-        Ok(Login {
+    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
+        let (_, principal) = self.0.iter().find(|(t, _)| t == token)?;
+        Some(Login {
             principal: principal.clone(),
             scopes: Vec::new(),
         })

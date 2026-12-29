@@ -1,0 +1,250 @@
+//! SPEC §6 "Unread caller", from the outside: the ledger of a running kernel cannot be read for a
+//! while, also not for a ROLLBACK. Everybody hears `busy`, nobody is told that his access has
+//! ended, and the same programs, connections and credentials work again afterwards. The kernel
+//! runs in the test, so that its reads can be made to fail; the clients are the real programs.
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use swarm_kernel_client::texts;
+    use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+    use swarm_kernel_core::traits::{NoFaults, PrincipalStore as _, RandomSource as _, WallMs};
+    use swarm_kernel_proto::preauth::KernelHello;
+    use swarm_kernel_server::config::Config;
+    use swarm_kernel_server::service::Service;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
+    use swarm_kernel_transport::{Limits, NoLog};
+    use tokio::sync::oneshot;
+
+    use super::common::mcp::{Mcp, Pair, mode, private};
+    use super::common::{BIN, Client, code};
+
+    /// The kernel of a home, inside the test.
+    struct Inside {
+        fails: Arc<AtomicBool>,
+        stop: Option<oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Inside {
+        /// Takes over from the real kernel of `w`, which ends first.
+        fn over(w: &mut Pair) -> Self {
+            let kernel = w.kernel.take().expect("kernel");
+            let mut found = w.home.discovery();
+            let socket = w.home.socket();
+            kernel.signal("TERM");
+            assert!(kernel.wait().0);
+            let home = w.home.path.clone();
+            let mut store = SqliteStore::open_to_serve(&home, Arc::new(NoFaults)).expect("open");
+            let fails = Arc::new(AtomicBool::new(false));
+            let now = fails.clone();
+            store
+                .at_each_step(move || now.load(Relaxed))
+                .expect("steps");
+            let node = store.node_id(NodeId::from_u128(1)).expect("node");
+            let rng = SeededRandom::new(77);
+            let instance = KernelInstanceId::generate(&rng).expect("id");
+            let mut secret = [0_u8; 32];
+            rng.fill(&mut secret).expect("secret");
+            let mut config = Config::new(node);
+            config.kernel_instance = Some(instance);
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let at = u64::try_from(at.expect("time").as_millis()).expect("time");
+            let clock = Arc::new(ManualClock::new(WallMs(at)));
+            let mut service =
+                Service::to_serve(store, clock, Arc::new(rng), Arc::new(NoFaults), config)
+                    .expect("service");
+            service.start().expect("start");
+            let hello = KernelHello {
+                versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
+                instance,
+                node,
+                max_frame: 262_144,
+                secret,
+            };
+            found["kernel_instance_id"] = json!(instance.to_string());
+            found["discovery_secret"] = json!(swarm_kernel_proto::b64::encode(&secret));
+            let uid = std::fs::metadata(&home).expect("home").uid();
+            let (ready, is_ready) = std::sync::mpsc::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+                    mode(&socket, 0o600);
+                    private(&home.join("discovery.json"), found.to_string().as_bytes());
+                    ready.send(()).expect("ready");
+                    let end = async {
+                        let _ = stopped.await;
+                    };
+                    let log = Arc::new(NoLog);
+                    let limits = Limits::default();
+                    swarm_kernel_transport::serve(listener, service, hello, limits, uid, end, log)
+                        .await
+                        .expect("serve");
+                });
+            });
+            is_ready.recv().expect("ready");
+            Self {
+                fails,
+                stop: Some(stop),
+                thread: Some(thread),
+            }
+        }
+
+        fn end(mut self) {
+            self.fails.store(false, Relaxed);
+            let _ = self.stop.take().expect("once").send(());
+            self.thread.take().expect("once").join().expect("kernel");
+        }
+    }
+
+    /// `swarm-kernel agent`: its exit code and what it printed.
+    fn agent(home: &Path, file: &Path, args: &[&str]) -> std::process::Child {
+        Command::new(BIN)
+            .arg("--home")
+            .arg(home)
+            .arg("agent")
+            .args(args)
+            .env("SWARM_KERNEL_CREDENTIAL_FILE", file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("agent")
+    }
+
+    fn done(child: std::process::Child) -> (Option<i32>, String) {
+        let out = child.wait_with_output().expect("agent");
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code(), String::from_utf8(text).expect("text"))
+    }
+
+    /// What says who may come in.
+    fn ledger(home: &Path) -> Vec<String> {
+        let db = rusqlite::Connection::open(home.join("ledger.sqlite3")).expect("open");
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT credential_id || state || ifnull(state_at, '') FROM credentials ORDER BY 1",
+            "SELECT principal_id || epoch || revoked FROM principals ORDER BY 1",
+            "SELECT session_id || epoch FROM sessions ORDER BY 1",
+            "SELECT count(*) || '' FROM audit",
+        ] {
+            let mut stmt = db.prepare(sql).expect(sql);
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).expect(sql);
+            out.extend(rows.map(|r| r.expect(sql)));
+        }
+        out
+    }
+
+    fn invented() -> String {
+        swarm_kernel_proto::b64::encode(&[0x5a; 32])
+    }
+
+    #[test]
+    fn everybody_waits_and_nobody_has_ended() {
+        let mut w = Pair::new();
+        let (op, drv) = (w.secrets[0].clone(), w.secrets[1].clone());
+        let (old, id) = w.token("alice");
+        w.revoke(&id);
+        let (live, _) = w.token("alice");
+        let bob = w.file("bob");
+        let kernel = Inside::over(&mut w);
+        let home = w.home.path.clone();
+        let of = json!({"swarm_id": w.swarm});
+        let tokens: [(&str, String, bool); 5] = [
+            ("operator", op, true),
+            ("driver", drv, true),
+            ("session", live, true),
+            ("session", old, false),
+            ("session", invented(), false),
+        ];
+        let connect = |role: &str, token: &str| Client::connect_at(&w.home, role, token, "0.4");
+        let mut open: Vec<(&str, Value, Client)> = Vec::new();
+        for (role, token, works) in &tokens {
+            match connect(role, token) {
+                Ok(client) => {
+                    assert!(works, "{role}");
+                    let (method, p) = match *role {
+                        "operator" => ("swarm.status", of.clone()),
+                        "driver" => ("swarm.list", json!({})),
+                        _ => ("session.info", json!({})),
+                    };
+                    open.push((method, p, client));
+                }
+                Err(e) => assert!(!works && code(&e) == "unauthenticated", "{role}: {e}"),
+            }
+        }
+        // One agent has a connection already when it begins.
+        let mut early_mcp = Mcp::start(&home, &bob, &[]);
+        assert!(!early_mcp.tool("swarm_inbox", json!({})).is_error);
+        let before = ledger(&home);
+        kernel.fails.store(true, Relaxed);
+        let mut answers = Vec::new();
+        for (role, token, _) in &tokens {
+            let e = connect(role, token).err().expect("nobody comes in");
+            assert_eq!(code(&e), "busy", "{role}: {e}");
+            answers.push(e["data"].clone());
+        }
+        for (method, p, client) in &mut open {
+            let e = client.call(method, p.clone()).expect_err("busy");
+            assert_eq!(code(&e), "busy", "{method}: {e}");
+            answers.push(e["data"].clone());
+        }
+        assert!(answers[0]["retry_after_ms"].as_u64().is_some());
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+
+        // It lasts longer than a client tries: "later", and not that the access has ended.
+        let first = agent(&home, &bob, &["inbox"]);
+        let mut late_mcp = Mcp::start(&home, &bob, &[]);
+        let (early, late) = std::thread::scope(|s| {
+            let one = s.spawn(|| early_mcp.tool("swarm_inbox", json!({})));
+            let two = s.spawn(|| late_mcp.tool("swarm_inbox", json!({})));
+            (one.join().expect("early"), two.join().expect("late"))
+        });
+        let (exit, said) = done(first);
+        assert_eq!(exit, Some(4), "{said}");
+        assert!(early.is_error && late.is_error);
+        for said in [&said, &early.raw, &late.raw] {
+            assert!(said.contains(texts::LATER), "{said}");
+        }
+        assert_eq!(ledger(&home), before, "nothing is marked as ended");
+
+        // It is over before a client gives up: whoever waited goes on by himself.
+        let first = agent(&home, &bob, &["inbox"]);
+        std::thread::sleep(Duration::from_millis(1_500));
+        kernel.fails.store(false, Relaxed);
+        let (exit, said) = done(first);
+        assert_eq!(exit, Some(0), "{said}");
+        for (method, p, client) in &mut open {
+            assert!(client.call(method, p.clone()).is_ok(), "{method}");
+        }
+        for (role, token, works) in &tokens {
+            match connect(role, token) {
+                Ok(_) => assert!(works, "{role}"),
+                Err(e) => assert!(!works && code(&e) == "unauthenticated", "{role}: {e}"),
+            }
+        }
+        for mcp in [&mut early_mcp, &mut late_mcp] {
+            let got = mcp.tool("swarm_inbox", json!({}));
+            assert!(!got.is_error, "{}", got.raw);
+        }
+        kernel.end();
+    }
+}

@@ -43,12 +43,22 @@ pub(crate) fn check_approval(
     }
 }
 
-/// The hash of `secret`, or None when [`read_passphrase`] cannot say it.
-fn stored_hash(tx: &Connection, op: &OperatorId, secret: Secret) -> Option<StoredHash> {
-    let record = read_passphrase(tx, op).ok().flatten()?;
-    Some(StoredHash(match secret {
-        Secret::Passphrase => record.phc,
-        Secret::Recovery => record.recovery_phc,
+/// The hash of `secret`, or None when the stored one is gone or damaged. A read that only failed
+/// just now is an error, so that nobody counts a try against it.
+fn stored_hash(
+    tx: &Connection,
+    op: &OperatorId,
+    secret: Secret,
+) -> Result<Option<StoredHash>, StoreError> {
+    let record = match read_passphrase(tx, op) {
+        Err(e) if e.is_passing() => return Err(e),
+        record => record.ok().flatten(),
+    };
+    Ok(record.map(|r| {
+        StoredHash(match secret {
+            Secret::Passphrase => r.phc,
+            Secret::Recovery => r.recovery_phc,
+        })
     }))
 }
 
@@ -635,7 +645,7 @@ impl OperatorStore for SqliteStore {
                     Err(ms) => Ok(Booking::Wait(ms)),
                     Ok(b) => {
                         audit(tx, now, &b.booked_by(operator, command))?;
-                        Ok(Booking::Booked(b, stored_hash(tx, operator, secret)))
+                        Ok(Booking::Booked(b, stored_hash(tx, operator, secret)?))
                     }
                 }
             },
