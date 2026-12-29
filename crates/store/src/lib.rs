@@ -3353,17 +3353,18 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn callers_readable(&self) -> Result<(), StoreError> {
+        // Every table: a list of those that a login needs would be out of date one day.
         self.read_at_login("principal", |c| {
-            for table in [
-                "principals",
-                "grants",
-                "credentials",
-                "sessions",
-                "swarm_authority",
-                "policies",
-                "lineage",
-            ] {
-                let sql = format!("SELECT EXISTS (SELECT 1 FROM {table})");
+            let mut stmt = c
+                .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+                .map_err(|e| sql_err(&e))?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .map_err(|e| sql_err(&e))?;
+            for table in names {
+                let table = table.replace('"', "\"\"");
+                let sql = format!("SELECT EXISTS (SELECT 1 FROM \"{table}\" NOT INDEXED)");
                 c.query_row(&sql, [], |r| r.get::<_, bool>(0))
                     .map_err(|e| sql_err(&e))?;
             }

@@ -14,7 +14,7 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -35,6 +35,8 @@ mod tests {
     /// The kernel of a home, inside the test.
     struct Inside {
         fails: Arc<AtomicBool>,
+        /// The steps of SQLite that still work before it fails; 0 for no limit.
+        left: Arc<AtomicU64>,
         stop: Option<oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -50,10 +52,15 @@ mod tests {
             let home = w.home.path.clone();
             let mut store = SqliteStore::open_to_serve(&home, Arc::new(NoFaults)).expect("open");
             let fails = Arc::new(AtomicBool::new(false));
-            let now = fails.clone();
-            store
-                .at_each_step(move || now.load(Relaxed))
-                .expect("steps");
+            let left = Arc::new(AtomicU64::new(0));
+            let (now, of) = (fails.clone(), left.clone());
+            let stops = move || {
+                if of.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)) == Ok(1) {
+                    now.store(true, Relaxed);
+                }
+                now.load(Relaxed)
+            };
+            store.at_each_step(stops).expect("steps");
             let node = store.node_id(NodeId::from_u128(1)).expect("node");
             let rng = SeededRandom::new(77);
             let instance = KernelInstanceId::generate(&rng).expect("id");
@@ -103,6 +110,7 @@ mod tests {
             is_ready.recv().expect("ready");
             Self {
                 fails,
+                left,
                 stop: Some(stop),
                 thread: Some(thread),
             }
@@ -155,6 +163,33 @@ mod tests {
 
     fn invented() -> String {
         swarm_kernel_proto::b64::encode(&[0x5a; 32])
+    }
+
+    /// The ledger fails in the middle of the login of a session, which reads the credential twice:
+    /// for the token, and for whether its session may still come in.
+    #[test]
+    fn a_login_that_fails_half_way_is_no_refusal() {
+        let mut w = Pair::new();
+        let (live, _) = w.token("alice");
+        let kernel = Inside::over(&mut w);
+        let mut waits = 0;
+        for steps in (1..).step_by(3) {
+            kernel.left.store(steps, Relaxed);
+            let got = Client::connect_at(&w.home, "session", &live, "0.4").map(drop);
+            let whole = kernel.left.swap(0, Relaxed) > 0;
+            kernel.fails.store(false, Relaxed);
+            match got {
+                Ok(()) if whole => break,
+                // It failed right behind the last read.
+                Ok(()) => {}
+                Err(e) => {
+                    assert_eq!(code(&e), "busy", "step {steps}: {e}");
+                    waits += 1;
+                }
+            }
+        }
+        assert!(waits > 20, "{waits}");
+        kernel.end();
     }
 
     #[test]

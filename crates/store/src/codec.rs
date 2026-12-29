@@ -297,6 +297,41 @@ impl Row {
 mod tests {
     use super::*;
 
+    /// What says nothing about the ledger passes. Everything else may be damage, also a number
+    /// that nobody knows yet.
+    #[test]
+    fn what_cannot_be_placed_may_be_damage() {
+        let of = |code: i32| sql_err(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        for passes in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_LOCKED,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_INTERRUPT,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_IOERR_READ,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_PROTOCOL,
+        ] {
+            assert!(of(passes).is_passing(), "{passes}: {:?}", of(passes));
+        }
+        for may_be_damage in [
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_NOTADB,
+            ffi::SQLITE_IOERR_SHORT_READ,
+            ffi::SQLITE_IOERR_DATA,
+            ffi::SQLITE_IOERR_CORRUPTFS,
+            ffi::SQLITE_ERROR,
+            ffi::SQLITE_SCHEMA,
+            ffi::SQLITE_MISMATCH,
+            ffi::SQLITE_TOOBIG,
+            199,
+        ] {
+            let got = of(may_be_damage);
+            assert!(!got.is_passing(), "{may_be_damage}: {got:?}");
+        }
+    }
+
     #[test]
     fn a_member_without_a_pool_says_so() {
         let pool: PoolId = "codex".parse().unwrap();

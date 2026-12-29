@@ -6,6 +6,8 @@
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{Seek as _, SeekFrom, Write as _};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -13,12 +15,12 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::KernelError;
     use swarm_kernel_core::operator::{Booking, OperatorStore as _, Secret};
-    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_core::traits::{PrincipalStore as _, WallMs};
     use swarm_kernel_proto::b64;
     use swarm_kernel_proto::preauth::TokenVerifier as _;
     use swarm_kernel_server::auth::{PrincipalVerifier, revoke_principal, rotate_principal};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::SeededRandom;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -244,6 +246,127 @@ mod tests {
             }
         }
         assert_eq!(ledger(&h), before);
+    }
+
+    /// The same for a failure that lies behind the first lookup: a token that is found needs more
+    /// reads than one that is not, and the answer must not tell the two apart.
+    #[test]
+    fn a_later_read_of_a_login_says_nothing_about_the_token() {
+        let mut h = world();
+        let (_, live) = issue(&mut h, BOB, 60 * MINUTE);
+        let mut tokens = tokens(&mut h);
+        tokens.extend([("session", live, true), ("invented", [0x5a; 32], false)]);
+        let now = h.service.observe_wall();
+        let store = h.service.store();
+        // One verifier for all of them: what it met for one token is not said of the next one.
+        let verifier = PrincipalVerifier::new(store).at(now);
+        let refused =
+            |token: &[u8; 32]| (verifier.verify(token).is_none()).then(|| verifier.refusal());
+        let reads = |token: &[u8; 32]| {
+            let before = h.faults.hits(points::READ);
+            refused(token);
+            h.faults.hits(points::READ) - before
+        };
+        // Its two lookups, and the look at everything that a login needs.
+        let of_refused = tokens.iter().filter(|(_, _, works)| !works);
+        let least = of_refused.map(|(_, t, _)| reads(t)).min();
+        assert_eq!(least, Some(3));
+        for nth in 1..=3 {
+            for (name, token, works) in &tokens {
+                h.faults.arm_at(points::READ, nth);
+                let got = refused(token);
+                h.faults.disarm(points::READ);
+                // Who is in already met no failure.
+                let quiet = got == Some(KernelError::NOT_READ) || *works && got.is_none();
+                assert!(quiet, "{name}, read {nth}: {got:?}");
+                let usual = (!works).then_some(KernelError::Unauthenticated);
+                assert_eq!(refused(token), usual, "{name}");
+            }
+        }
+    }
+
+    /// So a token that is refused looks at every table that the login of another one needs.
+    /// Otherwise a failure of that table alone would tell the two apart.
+    #[test]
+    fn a_refused_token_needs_the_tables_of_every_login() {
+        let mut h = world();
+        let (_, live) = issue(&mut h, BOB, 60 * MINUTE);
+        let mut tokens = tokens(&mut h);
+        tokens.push(("session", live, true));
+        tokens.retain(|(_, _, works)| *works);
+        let ready = h.prepared().expect("ready");
+        let sql = "SELECT name, rootpage FROM sqlite_schema WHERE type = 'table'";
+        let mut needed = BTreeMap::new();
+        for at in 0.. {
+            let mut h = ready.copy().expect("copy");
+            for (name, token, _) in &tokens {
+                assert!(login(&mut h, token).is_ok(), "{name}");
+            }
+            let file = h.service.store().dir().expect("dir").join("ledger.sqlite3");
+            let db = Connection::open(&file).expect("open");
+            let size: u32 = db
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .expect("size");
+            let mut stmt = db.prepare(sql).expect("sql");
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)));
+            let Some(row) = rows.expect("rows").nth(at) else {
+                break;
+            };
+            let (table, page) = row.expect("row");
+            // The first page of the table is no page any more, and a commit makes everybody look.
+            let truncate = "PRAGMA wal_checkpoint(TRUNCATE)";
+            let busy: u32 = db.query_row(truncate, [], |r| r.get(0)).expect("wal");
+            assert_eq!(busy, 0);
+            let mut bytes = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .expect("file");
+            bytes
+                .seek(SeekFrom::Start(u64::from(page - 1) * u64::from(size)))
+                .expect("seek");
+            bytes.write_all(&[0xff; 512]).expect("write");
+            db.pragma_update(None, "user_version", 1_000)
+                .expect("version");
+            let looked = h.service.store().callers_readable().is_err();
+            assert!(looked, "{table}");
+            let all = tokens
+                .iter()
+                .all(|(_, token, _)| login(&mut h, token).is_ok());
+            if !all {
+                needed.insert(table, page);
+            }
+        }
+        assert!(needed.len() >= 4, "{needed:?}");
+    }
+
+    /// An error that nobody can place may be damage. Then the caller is refused as today, and
+    /// nothing is ended by it.
+    #[test]
+    fn an_error_that_nobody_can_place_refuses() {
+        let mut h = world();
+        let status = json!({"swarm_id": SWARM});
+        let rename = |h: &mut H, from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            h.service.store_mut().change_silently(&sql).expect("rename");
+        };
+        for role in ["operator", "driver"] {
+            assert!(ask(&mut h, role, "swarm.status", &status).is_ok());
+            rename(&mut h, "principals", "elsewhere");
+            let got = ask(&mut h, role, "swarm.status", &status);
+            assert_eq!(got, Err(KernelError::Unauthenticated), "{role}");
+            rename(&mut h, "elsewhere", "principals");
+            assert!(ask(&mut h, role, "swarm.status", &status).is_ok());
+        }
+        let tokens = tokens(&mut h);
+        rename(&mut h, "principals", "elsewhere");
+        for (name, token, _) in &tokens {
+            let got = login(&mut h, token);
+            assert_eq!(got, Err(KernelError::Unauthenticated), "{name}");
+        }
+        rename(&mut h, "elsewhere", "principals");
+        for (name, token, works) in &tokens {
+            assert_eq!(login(&mut h, token).is_ok(), *works, "{name}");
+        }
     }
 
     /// Who may read what: one request of each role, which changes nothing.

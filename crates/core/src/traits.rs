@@ -1449,7 +1449,7 @@ pub trait PrincipalStore {
     /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record
     /// whether or not it may act.
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
-    /// Reads a little from each table that says who is calling. An `auth` that is about to be
+    /// Reads a little from each table that a login can need. An `auth` that is about to be
     /// refused asks this, so that a failing ledger gives every token the same answer: otherwise
     /// one that is found would fail in a later read, and one that is not would be refused.
     fn callers_readable(&self) -> Result<(), StoreError>;
