@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use swarm_kernel_core::ids::{DriverId, MemberId, ObserverId, OperatorId, SwarmId};
 
+mod ready;
+use ready::Ready;
+
 /// Who pays for a request.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Payer {
@@ -141,6 +144,15 @@ impl<K: Clone + Ord> Used<K> {
     }
 }
 
+/// Scheduling metadata for a queued request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Order {
+    #[default]
+    Ordinary,
+    Behind,
+    Stop,
+}
+
 /// What waits, in the order of its connection.
 #[derive(Debug)]
 pub(crate) struct Turns<T> {
@@ -152,7 +164,9 @@ pub(crate) struct Turns<T> {
     noted: usize,
     conns: BTreeMap<(Payer, Option<MemberId>), Used<u64>>,
     /// With the number of each one in the order of arrival.
-    queues: BTreeMap<Place, VecDeque<(u64, T)>>,
+    queues: BTreeMap<Place, VecDeque<(u64, Order, T)>>,
+    ready: Ready,
+    blocked: BTreeSet<Place>,
     arrived: u64,
     /// Connections that go before the others of the same payer and member.
     first: BTreeSet<Place>,
@@ -167,6 +181,8 @@ impl<T> Default for Turns<T> {
             noted: 0,
             conns: BTreeMap::new(),
             queues: BTreeMap::new(),
+            ready: Ready::default(),
+            blocked: BTreeSet::new(),
             arrived: 0,
             first: BTreeSet::new(),
         }
@@ -174,17 +190,117 @@ impl<T> Default for Turns<T> {
 }
 
 impl<T> Turns<T> {
+    #[cfg(test)]
     pub(crate) fn push(&mut self, place: &Place, what: T) {
+        self.enqueue(place, Order::Ordinary, what);
+    }
+
+    pub(crate) fn enqueue(&mut self, place: &Place, order: Order, what: T) {
+        let was_empty = !self.holds(place);
         self.arrived = self.arrived.saturating_add(1);
         self.queues
             .entry(place.clone())
             .or_default()
-            .push_back((self.arrived, what));
+            .push_back((self.arrived, order, what));
         self.payers.comes(&place.payer);
         self.change(&place.payer, |members| members.comes(&place.member));
         let whose = (place.payer.clone(), place.member.clone());
         self.conns.entry(whose).or_default().comes(&place.conn);
+        if was_empty {
+            self.refresh(place);
+        }
         self.tidy();
+    }
+
+    fn refresh(&mut self, place: &Place) {
+        let whose = (place.payer.clone(), place.member.clone());
+        let head = self
+            .queues
+            .get(place)
+            .and_then(|q| q.front())
+            .map(|(n, order, _)| {
+                (
+                    *n,
+                    *order,
+                    self.conns
+                        .get(&whose)
+                        .map_or(0, |used| used.get(&place.conn).0),
+                )
+            });
+        self.ready.refresh(
+            place,
+            head,
+            self.blocked.contains(place),
+            self.payers.get(&place.payer).0,
+            self.members
+                .get(&place.payer)
+                .map_or(0, |used| used.get(&place.member).0),
+        );
+    }
+
+    /// Change whether requests may run on this connection, without changing their order.
+    pub(crate) fn block(&mut self, place: &Place, blocked: bool) {
+        let changed = if blocked {
+            self.blocked.insert(place.clone())
+        } else {
+            self.blocked.remove(place)
+        };
+        if changed {
+            self.refresh(place);
+        }
+    }
+
+    pub(crate) fn take_turn(&mut self) -> Option<(Place, u64, Order, T)> {
+        let (place, rank) = self.ready.next()?;
+        let (arrival, order, what) = self.queues.get_mut(&place)?.pop_front()?;
+        if let Some(rank) = rank {
+            self.advance(&place, rank);
+        }
+        if self.queues.get(&place).is_none_or(VecDeque::is_empty) {
+            self.empty(&place);
+        }
+        self.refresh(&place);
+        Some((place, arrival, order, what))
+    }
+
+    /// Return a ready parked stop to the front with its original arrival number.
+    pub(crate) fn wake_stop(&mut self, place: &Place, arrival: u64, what: T) {
+        self.queues
+            .entry(place.clone())
+            .or_default()
+            .push_front((arrival, Order::Stop, what));
+        self.payers.comes(&place.payer);
+        self.change(&place.payer, |members| members.comes(&place.member));
+        let whose = (place.payer.clone(), place.member.clone());
+        self.conns.entry(whose).or_default().comes(&place.conn);
+        self.blocked.remove(place);
+        self.refresh(place);
+        self.tidy();
+    }
+
+    pub(crate) fn stop_has_debt_without_ordinary(&self) -> bool {
+        self.ready.stop_has_debt_without_ordinary()
+    }
+
+    /// Charge a stop attempt or ordinary work towards the next stop.
+    pub(crate) fn worked(&mut self, payer: &Payer, order: Order, time: u64) {
+        self.ready.worked(payer, order, time);
+        if order == Order::Stop && !self.payers.times.contains_key(payer) {
+            self.ready.forget(payer);
+        }
+    }
+
+    fn advance(&mut self, place: &Place, rank: u64) {
+        self.payers.now = self.payers.now.max(self.payers.get(&place.payer).0);
+        if let Some(members) = self.members.get_mut(&place.payer) {
+            members.now = members.now.max(members.get(&place.member).0);
+        }
+        if let Some(conns) = self
+            .conns
+            .get_mut(&(place.payer.clone(), place.member.clone()))
+        {
+            conns.now = conns.now.max(rank);
+        }
     }
 
     /// The next one. Its time has to be noted with [`Self::pays`] before the one after it.
@@ -210,18 +326,19 @@ impl<T> Turns<T> {
         };
         let mut place = at(conn);
         if conns.waiting.len() > 1 {
-            let came = |p: &Place| self.queues.get(p)?.front().map(|(n, _)| *n);
+            let came = |p: &Place| self.queues.get(p)?.front().map(|(n, _, _)| *n);
             let oldest = (conns.waiting.iter().map(|(_, c)| at(*c)))
                 .min_by_key(|p| came(p).unwrap_or(u64::MAX))?;
-            if oldest != place && waits(&self.queues.get(&place)?.front()?.1) {
+            if oldest != place && waits(&self.queues.get(&place)?.front()?.2) {
                 place = oldest;
             }
         }
         let queue = self.queues.get_mut(&place)?;
-        let (_, what) = queue.pop_front()?;
+        let (_, _, what) = queue.pop_front()?;
         if queue.is_empty() {
             self.empty(&place);
         }
+        self.refresh(&place);
         Some((place, what))
     }
 
@@ -236,6 +353,7 @@ impl<T> Turns<T> {
         {
             conns.pays(&place.conn, time);
         }
+        self.refresh(place);
         self.tidy();
     }
 
@@ -245,7 +363,7 @@ impl<T> Turns<T> {
 
     #[cfg(test)]
     pub(crate) fn all(&self) -> impl Iterator<Item = &T> {
-        self.queues.values().flatten().map(|(_, what)| what)
+        self.queues.values().flatten().map(|(_, _, what)| what)
     }
 
     /// Whether something of this connection waits.
@@ -264,6 +382,7 @@ impl<T> Turns<T> {
         if let Some(conns) = self.conns.get_mut(&whose) {
             conns.set(&place.conn, 0, true);
         }
+        self.refresh(place);
     }
 
     /// The connection has closed: what it still had waiting.
@@ -271,6 +390,7 @@ impl<T> Turns<T> {
         let left = self.queues.get_mut(place).map(std::mem::take);
         self.empty(place);
         self.first.remove(place);
+        self.blocked.remove(place);
         let whose = (place.payer.clone(), place.member.clone());
         if let Some(conns) = self.conns.get_mut(&whose) {
             conns.remove(&place.conn);
@@ -278,9 +398,10 @@ impl<T> Turns<T> {
                 self.conns.remove(&whose);
             }
         }
+        self.refresh(place);
         left.unwrap_or_default()
             .into_iter()
-            .map(|(_, w)| w)
+            .map(|(_, _, w)| w)
             .collect()
     }
 
@@ -327,6 +448,7 @@ impl<T> Turns<T> {
         while self.payers.times.len() > PAYERS
             && let Some(payer) = self.payers.forget()
         {
+            self.ready.forget(&payer);
             let members = self.members.remove(&payer).map_or(0, |u| u.times.len());
             self.sizes.remove(&(members, payer));
             self.noted = self.noted.saturating_sub(members);

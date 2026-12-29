@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, ObserverId, SwarmId, WindowId};
+use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, Method, Params, Runs};
 use swarm_kernel_proto::ext_paseo::shadow::{
@@ -28,7 +29,7 @@ use tokio::sync::{mpsc as amsc, oneshot, watch};
 
 use crate::places::{Acts, Ask, Places, Rules};
 use crate::seats::{self, Rest, Seat, Swarms, Verdict};
-use crate::turns::{Payer, Place, Turns};
+use crate::turns::{Order, Payer, Place, Turns};
 use crate::{Limits, Log};
 
 /// What happened at shutdown.
@@ -120,12 +121,12 @@ enum ToService {
         payload: Vec<u8>,
         id: Option<u64>,
     },
-    /// A request that runs behind everything older of its principal (SPEC §8). The reader says so,
-    /// because it decodes the frame anyway and the time of the service belongs to all.
-    Behind {
+    /// A request with scheduling metadata from the reader's decode.
+    Ordered {
         conn: u64,
         payload: Vec<u8>,
         id: u64,
+        order: Order,
     },
     Closed {
         conn: u64,
@@ -208,6 +209,21 @@ fn comes_behind(method: Method, params: envelope::Object) -> bool {
     }
 }
 
+fn request_order(method: Method, params: envelope::Object) -> Order {
+    if method == Method::MemberTerminate {
+        if matches!(
+            envelope::parse_params(method, params),
+            Ok(Params::MemberTerminate(p))
+            if matches!(p.scope.0, TerminateScope::Remove | TerminateScope::StopAll)
+        ) {
+            return Order::Stop;
+        }
+    } else if comes_behind(method, params) {
+        return Order::Behind;
+    }
+    Order::Ordinary
+}
+
 fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
     envelope::encode_error(id, error).unwrap_or_default()
 }
@@ -258,7 +274,7 @@ fn payer(caller: &Caller) -> (Payer, Option<MemberId>) {
 struct Waiting {
     payload: Vec<u8>,
     id: Option<u64>,
-    /// Whether it runs behind everything older of its principal.
+    resumed: bool,
     behind: bool,
 }
 
@@ -269,6 +285,8 @@ enum Parked {
         id: u64,
         method: Method,
         params: Box<Params>,
+        stop_arrival: Option<u64>,
+        ready_stop: bool,
         waits_for: Vec<SwarmId>,
         /// Every Swarm that it was found to wait for since it was parked.
         waited: BTreeSet<SwarmId>,
@@ -292,6 +310,9 @@ struct Engine<S: Store> {
     clock: Box<dyn FnMut() -> u64 + Send>,
     /// With their connections, in the order in which they came.
     parked: VecDeque<(u64, Parked)>,
+    parked_count: BTreeMap<u64, usize>,
+    stop_arrival: Option<u64>,
+    stops_waiting: usize,
     hello: KernelHello,
     limits: Limits,
     conns: BTreeMap<u64, ConnState>,
@@ -395,45 +416,49 @@ impl<S: Store> Engine<S> {
     }
 
     /// Does `work`, for which `place` pays.
-    fn charge(&mut self, place: &Place, work: impl FnOnce(&mut Self)) {
+    fn charge(&mut self, place: &Place, work: impl FnOnce(&mut Self)) -> u64 {
         let began = (self.clock)();
         work(self);
         let took = (self.clock)().saturating_sub(began);
         self.turns.pays(place, took);
+        took
     }
 
     /// A request has arrived.
     fn arrives(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>) {
-        let behind = false;
-        self.waits(
-            conn,
-            Waiting {
-                payload,
-                id,
-                behind,
-            },
-        );
+        self.arrives_in_order(conn, payload, id, Order::Ordinary);
     }
 
-    /// One has arrived that runs behind everything older of its principal.
-    fn arrives_behind(&mut self, conn: u64, payload: Vec<u8>, id: u64) {
-        let (id, behind) = (Some(id), true);
-        self.waits(
-            conn,
-            Waiting {
-                payload,
-                id,
-                behind,
-            },
-        );
-    }
-
-    fn waits(&mut self, conn: u64, waiting: Waiting) {
-        match self.conns.get(&conn) {
-            Some(state) => {
-                let place = state.place(conn);
-                self.turns.push(&place, waiting);
+    fn arrives_in_order(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>, order: Order) {
+        let order = if order == Order::Stop {
+            if self
+                .conns
+                .get(&conn)
+                .is_some_and(|state| matches!(state.pays.0, Payer::Operator(_)))
+            {
+                self.stops_waiting = self.stops_waiting.saturating_add(1);
+                Order::Stop
+            } else {
+                Order::Ordinary
             }
+        } else {
+            order
+        };
+        self.waits(
+            conn,
+            Waiting {
+                payload,
+                id,
+                resumed: false,
+                behind: order == Order::Behind,
+            },
+            order,
+        );
+    }
+
+    fn waits(&mut self, conn: u64, waiting: Waiting, order: Order) {
+        match self.conns.get(&conn) {
+            Some(state) => self.turns.enqueue(&state.place(conn), order, waiting),
             None => {
                 self.global.queued.fetch_sub(1, Ordering::AcqRel);
                 if waiting.id.is_some() {
@@ -459,15 +484,74 @@ impl<S: Store> Engine<S> {
 
     /// Runs the request whose turn it is.
     fn turn(&mut self) -> bool {
-        // Whoever logs in again after a lost connection asks or attaches while the kernel may not
-        // have seen the end of the old one. What it had sent there has to come first.
-        let next = (self.turns).pop_after_older(|w| w.behind);
-        let Some((place, Waiting { payload, id, .. })) = next else {
+        let next = if self.stops_waiting != 0 {
+            self.turns.take_turn()
+        } else {
+            self.turns
+                .pop_after_older(|w| w.behind)
+                .map(|(p, w)| (p, 0, Order::Ordinary, w))
+        };
+        let Some((
+            place,
+            arrival,
+            order,
+            Waiting {
+                payload,
+                id,
+                resumed,
+                ..
+            },
+        )) = next
+        else {
             return false;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
-        let (conn, parked) = (place.conn, self.parked.len());
-        self.charge(&place, |e| e.frame(conn, payload, id));
+        let conn = place.conn;
+        let ready = if resumed {
+            self.parked
+                .iter()
+                .position(|(c, p)| {
+                    *c == conn
+                        && matches!(p, Parked::Request { id: request, ready_stop: true, .. }
+                    if Some(*request) == id)
+                })
+                .and_then(|at| self.take_parked(at).map(|(_, p)| (at, p)))
+        } else {
+            None
+        };
+        let parked = self.parked.len();
+        self.stop_arrival = (order == Order::Stop).then_some(arrival);
+        let took = self.charge(&place, |e| match ready {
+            Some((
+                at,
+                Parked::Request {
+                    id,
+                    method,
+                    params,
+                    waited,
+                    ..
+                },
+            )) => {
+                e.execute(conn, id, method, *params, Some((at, waited)));
+            }
+            _ if resumed => {
+                if let Some(id) = id {
+                    e.refuse_request(conn, id);
+                }
+            }
+            _ => e.frame(conn, payload, id),
+        });
+        if resumed {
+            self.turns
+                .block(&place, self.parked_count.contains_key(&conn));
+        }
+        self.stop_arrival = None;
+        if order == Order::Stop && self.parked.len() == parked {
+            self.stops_waiting = self.stops_waiting.saturating_sub(1);
+        }
+        if order == Order::Stop || self.parked.len() == parked {
+            self.turns.worked(&place.payer, order, took);
+        }
         self.had_its_turn(conn, id, parked);
         true
     }
@@ -509,6 +593,11 @@ impl<S: Store> Engine<S> {
     fn park(&mut self, at: usize, conn: u64, parked: Parked) {
         self.global.queued.fetch_add(1, Ordering::AcqRel);
         self.parked.insert(at, (conn, parked));
+        let count = self.parked_count.entry(conn).or_default();
+        *count = count.saturating_add(1);
+        if let Some(state) = self.conns.get(&conn) {
+            self.turns.block(&state.place(conn), true);
+        }
     }
 
     /// Runs the first parked request that need not wait any more.
@@ -529,6 +618,10 @@ impl<S: Store> Engine<S> {
     /// waits for the timer ([`Service::awaits_pass`]) waits for one pass: no other attach to the
     /// Swarm runs before that, so the pass finds it settled.
     fn unpark(&mut self) {
+        self.resume_parked(false);
+    }
+
+    fn resume_parked(&mut self, ordinary_only: bool) -> bool {
         let mut held = BTreeSet::new();
         let ready = (0..self.parked.len()).position(|at| {
             let Some((conn, p)) = self.parked.get(at) else {
@@ -536,33 +629,66 @@ impl<S: Store> Engine<S> {
             };
             // The first one of a connection holds back the others.
             held.insert(*conn)
+                && (!ordinary_only
+                    || self
+                        .conns
+                        .get(conn)
+                        .is_some_and(|state| !matches!(state.pays.0, Payer::Observer(_))))
                 && match p {
                     Parked::Request {
                         waits_for,
                         method,
                         params,
+                        stop_arrival,
+                        ready_stop,
                         ..
                     } => {
-                        !waits_for.iter().any(|s| self.service.is_unsettled(s))
+                        !ready_stop
+                            && (!ordinary_only || stop_arrival.is_none())
+                            && !waits_for.iter().any(|s| self.service.is_unsettled(s))
                             && !self.comes_early(*conn, *method, params, at)
                     }
                     Parked::Frame { .. } => true,
                 }
         });
-        let Some((at, (conn, parked))) = ready.and_then(|at| Some((at, self.parked.remove(at)?)))
-        else {
-            return;
+        let Some(at) = ready else {
+            return false;
+        };
+        if let Some((
+            conn,
+            Parked::Request {
+                id,
+                stop_arrival: Some(arrival),
+                ready_stop,
+                ..
+            },
+        )) = self.parked.get_mut(at)
+            && let Some(state) = self.conns.get(conn)
+        {
+            *ready_stop = true;
+            let waiting = Waiting {
+                payload: Vec::new(),
+                id: Some(*id),
+                resumed: true,
+                behind: false,
+            };
+            self.turns.wake_stop(&state.place(*conn), *arrival, waiting);
+            return false;
+        }
+        let Some((conn, parked)) = self.take_parked(at) else {
+            return false;
+        };
+        let Some(place) = self.conns.get(&conn).map(|c| c.place(conn)) else {
+            self.global.queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
-        let Some(place) = self.conns.get(&conn).map(|c| c.place(conn)) else {
-            return;
-        };
         let request = match &parked {
             Parked::Request { id, .. } => Some(*id),
             Parked::Frame { id, .. } => *id,
         };
         let others = self.parked.len();
-        self.charge(&place, |e| match parked {
+        let took = self.charge(&place, |e| match parked {
             Parked::Request {
                 id,
                 method,
@@ -572,7 +698,25 @@ impl<S: Store> Engine<S> {
             } => e.execute(conn, id, method, *params, Some((at, waited))),
             Parked::Frame { payload, id } => e.frame_at(conn, &payload, id, at),
         });
+        self.turns
+            .block(&place, self.parked_count.contains_key(&conn));
+        let completed = self.parked.len() == others;
+        if completed && !matches!(place.payer, Payer::Observer(_)) {
+            self.turns.worked(&place.payer, Order::Ordinary, took);
+        }
         self.had_its_turn(conn, request, others);
+        completed
+    }
+
+    fn take_parked(&mut self, at: usize) -> Option<(u64, Parked)> {
+        let (conn, parked) = self.parked.remove(at)?;
+        if let Some(count) = self.parked_count.get_mut(&conn) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.parked_count.remove(&conn);
+            }
+        }
+        Some((conn, parked))
     }
 
     /// Whether the request may not run yet, because
@@ -610,7 +754,8 @@ impl<S: Store> Engine<S> {
     /// What the service thread does between two looks at its messages: the request whose turn it
     /// is, a part of its own work, and one request that has waited for that.
     fn round(&mut self, beat: &mut Beat) {
-        if !self.turn() {
+        let ran_parked = self.turns.stop_has_debt_without_ordinary() && self.resume_parked(true);
+        if !(ran_parked && self.turns.stop_has_debt_without_ordinary()) && !self.turn() {
             self.shadow_turn();
         }
         // A step of the settling and a slice of the timer take turns, so that the time between two
@@ -624,20 +769,40 @@ impl<S: Store> Engine<S> {
             beat.last = Instant::now();
             beat.settled = false;
         }
-        self.unpark();
+        if !ran_parked {
+            self.unpark();
+        }
     }
 
     /// Answers what still waits after the drain deadline: `internal`.
     fn refuse_waiting(&mut self) {
         while let Some((place, w)) = self.turns.pop() {
             self.global.queued.fetch_sub(1, Ordering::AcqRel);
-            self.refuse(place.conn, &w.payload);
+            if w.resumed {
+                if let Some(id) = w.id {
+                    self.refuse_request(place.conn, id);
+                }
+            } else {
+                self.refuse(place.conn, &w.payload);
+            }
         }
         self.refuse_parked();
     }
 
     fn refuse_parked(&mut self) {
+        self.parked_count.clear();
+        self.stops_waiting = 0;
         for (conn, parked) in std::mem::take(&mut self.parked) {
+            if matches!(
+                parked,
+                Parked::Request {
+                    ready_stop: true,
+                    ..
+                }
+            ) {
+                // The run queue owns the response for a stop that has already woken.
+                continue;
+            }
             self.global.queued.fetch_sub(1, Ordering::AcqRel);
             match parked {
                 Parked::Request { id, .. } => self.refuse_request(conn, id),
@@ -648,7 +813,7 @@ impl<S: Store> Engine<S> {
 
     fn frame(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>) {
         let at = self.parked.len();
-        if self.parked.iter().any(|(c, _)| *c == conn) {
+        if self.parked_count.contains_key(&conn) {
             self.park(at, conn, Parked::Frame { payload, id });
         } else {
             self.frame_at(conn, &payload, id, at);
@@ -812,6 +977,8 @@ impl<S: Store> Engine<S> {
                         id: req,
                         method,
                         params,
+                        stop_arrival: self.stop_arrival,
+                        ready_stop: false,
                         waited: waits_for.iter().copied().collect(),
                         waits_for,
                     };
@@ -909,6 +1076,8 @@ impl<S: Store> Engine<S> {
                     id: req,
                     method,
                     params,
+                    stop_arrival: self.stop_arrival,
+                    ready_stop: false,
                     waits_for,
                     waited,
                 };
@@ -1171,12 +1340,17 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
                         engine.arrives(conn, payload, id);
                     }
                 }
-                Ok(ToService::Behind { conn, payload, id }) => {
+                Ok(ToService::Ordered {
+                    conn,
+                    payload,
+                    id,
+                    order,
+                }) => {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         global.queued.fetch_sub(1, Ordering::AcqRel);
                         engine.refuse(conn, &payload);
                     } else {
-                        engine.arrives_behind(conn, payload, id);
+                        engine.arrives_in_order(conn, payload, Some(id), order);
                     }
                 }
                 Ok(ToService::QueueShareDrops {
@@ -1217,7 +1391,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             engine.refuse_waiting();
             while let Ok(msg) = rx.try_recv() {
                 if let ToService::Frame { conn, payload, .. }
-                | ToService::Behind { conn, payload, .. } = msg
+                | ToService::Ordered { conn, payload, .. } = msg
                 {
                     global.queued.fetch_sub(1, Ordering::AcqRel);
                     engine.refuse(conn, &payload);
@@ -1320,6 +1494,9 @@ pub async fn serve<S: Store + Send + 'static>(
         pays: BTreeMap::new(),
         clock: Box::new(move || u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX)),
         parked: VecDeque::new(),
+        parked_count: BTreeMap::new(),
+        stop_arrival: None,
+        stops_waiting: 0,
         hello,
         limits,
         conns: BTreeMap::new(),
@@ -1656,8 +1833,13 @@ async fn reader(
                 None
             };
             global.queued.fetch_add(1, Ordering::AcqRel);
-            let message = match id {
-                Some(id) if comes_behind(method, params) => ToService::Behind { conn, payload, id },
+            let message = match id.map(|id| (id, request_order(method, params))) {
+                Some((id, order @ (Order::Behind | Order::Stop))) => ToService::Ordered {
+                    conn,
+                    payload,
+                    id,
+                    order,
+                },
                 _ => ToService::Frame { conn, payload, id },
             };
             if tx.send(message).is_err() {
@@ -2138,6 +2320,9 @@ mod tests {
                             })
                         },
                         parked: VecDeque::new(),
+                        parked_count: BTreeMap::new(),
+                        stop_arrival: None,
+                        stops_waiting: 0,
                         service: h.service,
                         hello: KernelHello {
                             versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
@@ -2882,11 +3067,12 @@ mod tests {
                 else {
                     panic!("no request");
                 };
-                if comes_behind(method, params) {
-                    self.engine.arrives_behind(conn, payload, id);
-                } else {
-                    self.engine.arrives(conn, payload, Some(id));
-                }
+                self.engine.arrives_in_order(
+                    conn,
+                    payload,
+                    Some(id),
+                    request_order(method, params),
+                );
             }
 
             /// Without the timer.
@@ -3672,6 +3858,156 @@ mod tests {
             }
         }
 
+        #[test]
+        fn only_a_well_formed_operator_stop_uses_a_stop_turn() {
+            let mut kit = Kit::over(one_swarm());
+            let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                "operation_id": "stop"});
+            kit.waits(DRIVER, 1, "member.terminate", &stop);
+            // An agent is a Swarm payer, even when it sends the same frame as an operator.
+            kit.connect(19, DRIVER, 1);
+            kit.engine.conns.get_mut(&19).unwrap().pays =
+                (Payer::Swarm(SWARM.parse().unwrap()), None);
+            kit.waits(19, 2, "member.terminate", &stop);
+            let mut malformed = stop.clone();
+            malformed["target_member_id"] = serde_json::json!("bob");
+            kit.waits(OPERATOR, 3, "member.terminate", &malformed);
+            assert_eq!(kit.engine.stops_waiting, 0);
+            kit.waits(OPERATOR, 4, "member.terminate", &stop);
+            assert_eq!(kit.engine.stops_waiting, 1);
+            for _ in 0..4 {
+                assert!(kit.engine.turn());
+            }
+            assert_eq!(kit.engine.stops_waiting, 0);
+        }
+
+        #[test]
+        fn a_stop_that_parks_still_owes_ordinary_time_and_spends_its_payers_turn() {
+            let h = one_swarm();
+            let other = h.caller("other").unwrap();
+            let mut kit = Kit::over(h);
+            kit.principals.insert(20, other);
+            kit.connect(20, 20, 1);
+            kit.connect(21, 20, 1);
+            kit.connect(22, OPERATOR, 1);
+            kit.engine.closed(DRIVER);
+            assert!(kit.engine.service.is_unsettled(&SWARM.parse().unwrap()));
+            let mut time: u64 = 0;
+            kit.engine.clock = Box::new(move || {
+                time = time.saturating_add(600_000);
+                time
+            });
+            let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                "operation_id": "stop"});
+            kit.waits(OPERATOR, 1, "member.terminate", &stop);
+            for id in 1..=8 {
+                kit.waits(22, id, "member.terminate", &stop);
+            }
+            kit.waits(20, 1, "member.terminate", &stop);
+            kit.waits(21, 1, "swarm.list", &serde_json::json!({}));
+            assert!(kit.engine.turn());
+            assert!(matches!(
+                kit.engine.parked.front(),
+                Some((
+                    OPERATOR,
+                    Parked::Request {
+                        stop_arrival: Some(_),
+                        ..
+                    }
+                ))
+            ));
+            assert!(kit.engine.turn());
+            assert!(
+                kit.answer(21).is_some(),
+                "the parked stop owes ordinary time"
+            );
+            assert!(kit.answer(20).is_none());
+            assert!(kit.engine.turn());
+            assert!(kit.answer(20).is_some(), "the other payer gets its stop");
+        }
+
+        #[test]
+        fn waking_a_parked_stop_does_not_run_it_outside_the_scheduler() {
+            let mut kit = Kit::over(one_swarm());
+            let params = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                "operation_id": "stop"});
+            let payload = request(1, "member.terminate", &params);
+            let Ok(Envelope::Request { params, .. }) = envelope::decode(&payload) else {
+                panic!("request");
+            };
+            let params = envelope::parse_params(Method::MemberTerminate, params).unwrap();
+            let place = kit.engine.conns[&OPERATOR].place(OPERATOR);
+            kit.engine.park(
+                0,
+                OPERATOR,
+                Parked::Request {
+                    id: 1,
+                    method: Method::MemberTerminate,
+                    params: Box::new(params),
+                    stop_arrival: Some(1),
+                    ready_stop: false,
+                    waits_for: Vec::new(),
+                    waited: BTreeSet::new(),
+                },
+            );
+            kit.engine.stops_waiting = 1;
+            kit.engine.turns.worked(&place.payer, Order::Stop, 600_000);
+            kit.engine.unpark();
+            assert!(kit.answer(OPERATOR).is_none());
+            kit.ask(
+                23,
+                OPERATOR,
+                "operation.lookup",
+                serde_json::json!({
+                    "method": "member.terminate", "operation_id": "stop"
+                }),
+            );
+            kit.engine.unpark();
+            assert!(
+                kit.answer(23).is_none(),
+                "the lookup still sees the older parked stop"
+            );
+            kit.waits(DRIVER, 1, "swarm.list", &serde_json::json!({}));
+            assert!(kit.engine.turn());
+            assert!(kit.answer(DRIVER).is_some());
+            assert!(kit.answer(OPERATOR).is_none());
+            assert!(kit.engine.turn());
+            assert!(kit.answer(OPERATOR).is_some());
+            kit.engine.unpark();
+            assert!(kit.answer(23).is_some());
+            assert_eq!(kit.engine.stops_waiting, 0);
+        }
+
+        #[test]
+        fn ready_parked_ordinary_work_can_pay_debt_but_observers_do_not_delay_a_stop() {
+            for (other, expect_stop) in [(DRIVER, false), (OBSERVER, true)] {
+                let mut kit = Kit::over(one_swarm());
+                kit.engine.clock = Box::new(|| 0);
+                let place = kit.engine.conns[&OPERATOR].place(OPERATOR);
+                kit.engine.turns.worked(&place.payer, Order::Stop, 600_000);
+                let list = request(1, "swarm.list", &serde_json::json!({}));
+                kit.engine.park(
+                    0,
+                    other,
+                    Parked::Frame {
+                        payload: list,
+                        id: Some(1),
+                    },
+                );
+                let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                    "operation_id": "stop"});
+                kit.waits(OPERATOR, 1, "member.terminate", &stop);
+                let mut beat = Beat::new();
+                kit.engine.round(&mut beat);
+                assert_eq!(kit.answer(OPERATOR).is_some(), expect_stop);
+                assert!(kit.answer(other).is_some());
+                if !expect_stop {
+                    kit.engine.round(&mut beat);
+                    assert!(kit.answer(OPERATOR).is_some());
+                }
+            }
+        }
+
         /// #3016: an operator has just had a request of 600 ms, as a `stop_all` of a full Swarm is,
         /// and stops something else beside others who never pause.
         #[test]
@@ -3694,8 +4030,10 @@ mod tests {
                     }
                 }
                 let me = kit.engine.conns[&OPERATOR].place(OPERATOR);
-                kit.engine
+                let charged = kit
+                    .engine
                     .charge(&me, |_| std::thread::sleep(Duration::from_millis(600)));
+                kit.engine.turns.worked(&me.payer, Order::Stop, charged);
                 let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
                     "operation_id": "stop"});
                 kit.waits(OPERATOR, 1, "member.terminate", &stop);
