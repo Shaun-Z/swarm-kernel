@@ -1977,6 +1977,41 @@ mod tests {
             h
         }
 
+        /// By the verifier: a driver loses the answer to `session.credential.issue`, logs in again
+        /// and revokes by session, as SPEC §15.3 says. The credential that the kernel had already
+        /// been asked for does not come to life afterwards.
+        #[test]
+        fn a_revocation_after_a_lost_answer_leaves_no_credential() {
+            for (used, late) in [(0, 1), (3, 0), (3, 1)] {
+                let mut kit = Kit::over(one_swarm());
+                for id in 80..80 + used {
+                    kit.waits(DRIVER, id, "swarm.list", &serde_json::json!({}));
+                }
+                kit.rounds();
+                let session = serde_json::json!({"session_id": SESSION, "epoch": 1});
+                let issue = serde_json::json!({"swarm_id": SWARM, "session": session,
+                    "ttl_ms": 3_600_000});
+                kit.waits(DRIVER, 1, "session.credential.issue", &issue);
+                kit.connect(7, DRIVER, 1);
+                let revoke = serde_json::json!({"swarm_id": SWARM, "session": session});
+                kit.waits(7, 1, "session.credential.revoke", &revoke);
+                for _ in 0..late {
+                    kit.engine.turn();
+                }
+                kit.engine.closed(DRIVER);
+                kit.rounds();
+                assert_eq!(kit.answer(7).as_deref(), Some("ok"), "{used} {late}");
+                // A second revocation finds nothing that is still alive.
+                kit.waits(7, 2, "session.credential.revoke", &revoke);
+                kit.rounds();
+                let Ok(Out::Frame(bytes)) = kit.received.get_mut(&7).unwrap().try_recv() else {
+                    panic!("no answer");
+                };
+                let again = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(again.contains("\"revoked\":[]"), "{used} {late}: {again}");
+            }
+        }
+
         /// SPEC §15.9: a stranded message is marked, and nobody gets the mark as `false`.
         #[test]
         fn the_stranded_mark_is_sent_only_when_it_is_set() {
