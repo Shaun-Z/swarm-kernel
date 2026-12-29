@@ -3178,6 +3178,352 @@ mod tests {
             assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
         }
 
+        impl std::fmt::Debug for Waiting {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{:?}", self.id)
+            }
+        }
+
+        /// By the verifier: the agents of a Swarm pay as this Swarm, not together with those of
+        /// others or with logins. One that sends a message and closes at once has sent it.
+        #[test]
+        fn agents_pay_as_their_swarm_and_send_what_they_sent() {
+            let (mut h, ids, _) = four_swarms();
+            let mut driver = h.caller("drv").unwrap();
+            let agents = [(0, DRIVER), (3, STAYS)].map(|(n, conn)| {
+                driver.connection = Some(ConnectionId(conn));
+                let session = format!("sess_00{n:023}0");
+                let p = serde_json::json!({"swarm_id": ids[n], "ttl_ms": 3_600_000,
+                    "session": {"session_id": session, "epoch": 1}});
+                let r = h.call(&driver, "session.credential.issue", &p);
+                let id = r.ok().unwrap()["credential_id"].clone();
+                let id = id.as_str().unwrap().parse().unwrap();
+                let mut agent = Caller::session(id, ids[n].parse().unwrap());
+                agent.member = Some("lead".parse().unwrap());
+                agent
+            });
+            let mut kit = Kit::over(h);
+            for (who, agent) in (20..).zip(agents) {
+                kit.principals.insert(who, agent);
+            }
+            for conn in 100..104 {
+                kit.connect(conn, 20, 1);
+                for id in 1..=30 {
+                    kit.waits(conn, id, "session.info", &serde_json::json!({}));
+                }
+            }
+            kit.connect(200, 21, 1);
+            kit.engine.limits.tick_interval = Duration::from_secs(3_600);
+            let mut beat = Beat::new();
+            for id in 1..=6 {
+                kit.waits(200, id, "session.info", &serde_json::json!({}));
+            }
+            for _ in 0..13 {
+                kit.engine.round(&mut beat);
+            }
+            for _ in 1..=6 {
+                assert_eq!(kit.answer(200).as_deref(), Some("ok"));
+            }
+            let send = serde_json::json!({"to": "bob", "thread_id": "t", "summary": "s",
+                "body": "b", "idempotency_key": "last"});
+            kit.waits(200, 7, "message.send", &send);
+            kit.engine.closed(200);
+            kit.rounds();
+            assert!(!kit.engine.conns.contains_key(&200));
+            assert_eq!(kit.answer(200).as_deref(), Some("ok"));
+        }
+
+        /// By the verifier: the time for the end is over. Whatever still waits gets `internal`, also
+        /// what comes behind the stop, and is counted out (SPEC §12.1).
+        #[test]
+        fn what_waits_when_the_time_is_over_is_refused() {
+            let mut kit = Kit::over(one_swarm());
+            let mut received = kit.received.remove(&OPERATOR).unwrap();
+            let global = kit.engine.global.clone();
+            let (tx, rx) = mpsc::channel();
+            for id in 1..=6 {
+                if id == 5 {
+                    let deadline = Instant::now();
+                    assert!(tx.send(ToService::Shutdown { deadline }).is_ok());
+                }
+                global.queued.fetch_add(1, Ordering::AcqRel);
+                let frame = ToService::Frame {
+                    conn: OPERATOR,
+                    payload: request(id, "swarm.list", &serde_json::json!({})),
+                    id: Some(id),
+                };
+                assert!(tx.send(frame).is_ok());
+            }
+            assert!(!run_engine(kit.engine, rx).drained);
+            let mut got = BTreeMap::new();
+            while let Ok(Out::Frame(bytes)) = received.try_recv() {
+                let v: serde_json::Value = serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                let code = v["error"]["code"].as_str().unwrap_or("ok").to_owned();
+                got.insert(v["id"].as_u64().unwrap(), code);
+            }
+            let codes: Vec<_> = got.values().map(String::as_str).collect();
+            // One request runs in each loop.
+            assert_eq!(
+                codes,
+                [
+                    "ok", "internal", "internal", "internal", "internal", "internal"
+                ]
+            );
+            assert_eq!(global.queued.load(Ordering::Acquire), 0);
+        }
+
+        /// By the verifier: a driver that comes back many times before the timer looks waits for no
+        /// pass (#2958).
+        #[test]
+        fn a_driver_that_comes_back_between_two_passes_waits_for_nothing() {
+            let (h, ids, _) = four_swarms();
+            let mut kit = Kit::over(h);
+            kit.engine.closed(DRIVER);
+            kit.turn();
+            for conn in 100..110 {
+                kit.attach(conn, DRIVER, &ids[0]);
+                kit.turn();
+                assert_eq!(kit.answer(conn).as_deref(), Some("ok"), "{conn}");
+                kit.engine.closed(conn);
+                kit.turn();
+            }
+        }
+
+        /// By the verifier: the report is not the first thing that waits when the connection closes.
+        /// All of that still comes before what the driver asks on its next one (SPEC §8).
+        #[test]
+        fn a_report_behind_other_requests_finds_its_lease() {
+            use swarm_kernel_core::delivery::DeliveryState as State;
+            use swarm_kernel_core::traits::OutboxStore as _;
+            let (h, ids, leases) = four_swarms();
+            let mut kit = Kit::over(h);
+            for id in 1..=5 {
+                kit.waits(DRIVER, id, "swarm.list", &serde_json::json!({}));
+            }
+            let report = serde_json::json!({"delivery_id": leases[0].to_string(),
+                "lease_epoch": 1, "outcome": {"kind": "handed_off"}});
+            kit.waits(DRIVER, 6, "driver.report", &report);
+            kit.engine.closed(DRIVER);
+            kit.connect(7, DRIVER, 1);
+            let attach = serde_json::json!({"swarm_id": ids[0], "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "again"});
+            kit.waits(7, 1, "driver.attach", &attach);
+            kit.rounds();
+            assert_eq!(kit.answer(7).as_deref(), Some("ok"));
+            let store = kit.engine.service.store();
+            let state = store.delivery(&leases[0]).unwrap().unwrap().status.state;
+            assert_eq!(state, State::HandedOff);
+        }
+
+        /// By the verifier: a connection that the kernel itself ended, after an error of the
+        /// protocol, a rotated token or while it was idle, leaves nothing in the order of the
+        /// requests. Otherwise an agent that does this again and again fills the memory.
+        #[test]
+        fn a_connection_that_the_kernel_ended_leaves_nothing_behind() {
+            const CONN: u64 = 7_654_321;
+            for how in ["client", "protocol", "token", "idle"] {
+                let mut kit = Kit::over(one_swarm());
+                kit.connect(CONN, DRIVER, 1);
+                kit.waits(CONN, 1, "swarm.list", &serde_json::json!({}));
+                kit.rounds();
+                assert_eq!(kit.answer(CONN).as_deref(), Some("ok"), "{how}");
+                match how {
+                    "protocol" => kit.waits(CONN, 2, "hello", &serde_json::json!({})),
+                    "token" | "idle" => kit.rotate(DRIVER),
+                    _ => {}
+                }
+                if how == "token" {
+                    kit.waits(CONN, 2, "swarm.list", &serde_json::json!({}));
+                }
+                kit.rounds();
+                if how == "idle" {
+                    kit.engine.close_stale(false);
+                }
+                kit.engine.closed(CONN);
+                kit.rounds();
+                assert!(!kit.engine.conns.contains_key(&CONN), "{how}");
+                let left = format!("{:?}", kit.engine.turns);
+                assert!(!left.contains(&CONN.to_string()), "{how}: {left}");
+            }
+        }
+
+        /// By the verifier: whatever ends a connection, and wherever its requests wait then, each
+        /// one is counted out once. Random histories: logins that are good, wrong or cut off,
+        /// requests, errors of the protocol, attaches and closes, with Swarms that wait to be
+        /// settled. What a connection asked before the end comes in its order, and everything
+        /// is answered on a connection that made no mistake, also when its client is gone.
+        #[test]
+        fn whatever_ends_a_connection_the_count_is_right() {
+            let first = std::env::var("SEED").ok().and_then(|s| s.parse().ok());
+            let first = first.unwrap_or(0_u64);
+            let most = (first..first + 8).map(whatever_ends).max();
+            assert!(most > Some(4), "{most:?}");
+        }
+
+        #[derive(Default)]
+        struct Asked {
+            next: u64,
+            /// What has to be answered, in this order.
+            open: VecDeque<u64>,
+            /// It made a mistake: what comes behind that is not carried out.
+            wrong: bool,
+        }
+
+        #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
+        fn whatever_ends(seed: u64) -> usize {
+            use swarm_kernel_proto::b64;
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut r = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                usize::try_from(x >> 11).unwrap().checked_rem(n).unwrap()
+            };
+            let (h, ids, _) = four_swarms();
+            let mut kit = Kit::over(h);
+            kit.connect(STAYS, DRIVER, 1);
+            let mut asked: BTreeMap<u64, Asked> = [OPERATOR, DRIVER, OBSERVER, STAYS]
+                .map(|c| (c, Asked::default()))
+                .into();
+            let mut logins: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut gone: BTreeSet<u64> = BTreeSet::new();
+            let (mut next, mut parked) = (100_u64, 0);
+            let mut beat = Beat::new();
+            kit.engine.limits.tick_interval = Duration::ZERO;
+            for _ in 0..250 {
+                match r(10) {
+                    0 => {
+                        next += 1;
+                        kit.connect(next, [OPERATOR, DRIVER][r(2)], 1);
+                        asked.insert(next, Asked::default());
+                    }
+                    1 => {
+                        // One that has not logged in, with one request at a time.
+                        next += 1;
+                        kit.connect(next, OPERATOR, 1);
+                        let shared = kit.engine.conns.remove(&next).unwrap().shared;
+                        kit.engine.authenticated -= 1;
+                        shared.authenticated.store(false, Ordering::Release);
+                        kit.engine.open(next, shared);
+                        logins.insert(next, true);
+                        let role = ["operator", "nobody"][r(2)];
+                        let hello = serde_json::json!({"versions": ["0.4"],
+                            "role": role, "capabilities": [],
+                            "client_nonce": b64::encode(&[1; 32])});
+                        kit.waits(next, 1, "hello", &hello);
+                    }
+                    2 => {
+                        if let Some(conn) = logins.keys().nth(r(logins.len().max(1))).copied() {
+                            kit.engine.closed(conn);
+                            logins.remove(&conn);
+                            gone.insert(conn);
+                        }
+                    }
+                    3 | 4 if asked.len() > gone.len() => {
+                        let open: Vec<u64> = asked
+                            .keys()
+                            .filter(|c| !gone.contains(c))
+                            .copied()
+                            .collect();
+                        if let Some(conn) = open.get(r(open.len().max(1))) {
+                            kit.engine.closed(*conn);
+                            gone.insert(*conn);
+                        }
+                    }
+                    _ => {
+                        let open: Vec<u64> = asked
+                            .keys()
+                            .filter(|c| !gone.contains(c))
+                            .copied()
+                            .collect();
+                        let Some(conn) = open.get(r(open.len().max(1))).copied() else {
+                            continue;
+                        };
+                        let a = asked.get_mut(&conn).unwrap();
+                        a.next += 1;
+                        let id = a.next;
+                        let swarm = &ids[r(4)];
+                        if conn == OBSERVER {
+                            let global = &kit.engine.global;
+                            global.queued.fetch_add(1, Ordering::AcqRel);
+                            global.shadow_queued.fetch_add(1, Ordering::AcqRel);
+                            lock(&global.shadow_frames).push_back(ShadowFrame {
+                                conn,
+                                payload: request(id, "swarm.list", &serde_json::json!({})),
+                                id: Some(id),
+                            });
+                            a.open.push_back(id);
+                            continue;
+                        }
+                        let (method, p) = match r(8) {
+                            0 => ("hello", serde_json::json!({})),
+                            1 | 2 => (
+                                "driver.attach",
+                                serde_json::json!({"swarm_id": swarm,
+                                "worker_generation": next, "binding_kinds": ["paseo"],
+                                "operation_id": format!("a{conn}-{id}")}),
+                            ),
+                            3 | 4 => ("swarm.status", serde_json::json!({"swarm_id": swarm})),
+                            _ => ("swarm.list", serde_json::json!({})),
+                        };
+                        if !a.wrong {
+                            a.open.push_back(id);
+                        }
+                        a.wrong |= method == "hello";
+                        kit.waits(conn, id, method, &p);
+                    }
+                }
+                // More requests get their turn than the settling has steps.
+                match r(8) {
+                    0 => kit.engine.round(&mut beat),
+                    1..=3 => {
+                        kit.engine.turn();
+                    }
+                    _ => {}
+                }
+                parked = parked.max(kit.engine.parked.len());
+            }
+            for _ in 0..1_500 {
+                if kit.engine.global.queued.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                kit.engine.round(&mut beat);
+            }
+            for (conn, a) in &mut asked {
+                let received = kit.received.get_mut(conn).unwrap();
+                while let Ok(out) = received.try_recv() {
+                    let Out::Frame(bytes) = out else { continue };
+                    let v: serde_json::Value =
+                        serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                    if let Some(id) = v.get("id") {
+                        assert_eq!(id.as_u64(), a.open.pop_front(), "seed {seed}: {conn} {v}");
+                    }
+                }
+                assert!(
+                    a.open.is_empty(),
+                    "seed {seed}: {conn} waits for {:?}",
+                    a.open
+                );
+            }
+            let global = &kit.engine.global;
+            assert_eq!(global.queued.load(Ordering::Acquire), 0, "seed {seed}");
+            assert_eq!(
+                global.shadow_queued.load(Ordering::Acquire),
+                0,
+                "seed {seed}"
+            );
+            assert!(kit.engine.turns.is_empty() && kit.engine.parked.is_empty());
+            for conn in &gone {
+                assert!(!kit.engine.conns.contains_key(conn), "seed {seed}: {conn}");
+            }
+            assert_eq!(
+                kit.engine.conns.len(),
+                asked.len() + logins.len() - gone.iter().filter(|c| asked.contains_key(c)).count(),
+                "seed {seed}"
+            );
+            parked
+        }
+
         /// What waits is counted. It gets an answer when the kernel stops, and it is carried out
         /// when its client is gone (SPEC §8); only then the connection ends.
         #[test]

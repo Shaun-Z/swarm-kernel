@@ -556,4 +556,76 @@ mod tests {
             assert!(turns.pop().is_some() || others == 0);
         }
     }
+
+    /// By the verifier: requests too short for the clock go round as well.
+    #[test]
+    fn requests_that_take_no_time_go_round() {
+        let mut turns = Turns::default();
+        for payer in 1..=3 {
+            for n in 0..10 {
+                turns.push(&at(swarm(payer), Some("a"), 1), n);
+            }
+        }
+        let order: Vec<_> = (0..9).filter_map(|_| run(&mut turns, 0)).collect();
+        for payer in 1..=3 {
+            let of = order.iter().filter(|(p, _)| p.payer == swarm(payer));
+            assert_eq!(of.count(), 3);
+        }
+    }
+
+    /// By the verifier, a measurement: what a request costs when more payers were seen than the
+    /// table holds, and how long somebody waits after one long request.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_order_beyond_its_room() {
+        for seen in [100_u64, 1_000, 1_100, 2_000, 3_000, 4_000] {
+            for kind in ["drivers", "swarms with 3 members", "members of one swarm"] {
+                let mut turns = Turns::default();
+                let place = |n: u64| match kind {
+                    "drivers" => at(Payer::Driver(DriverId::from_u128(n.into())), None, n),
+                    "members of one swarm" => at(swarm(1), Some(&format!("m{n}")), n),
+                    _ => at(swarm((n / 3).into()), Some(&format!("m{}", n % 3)), n),
+                };
+                for n in 0..seen {
+                    let p = place(n);
+                    turns.push(&p, 0);
+                    run(&mut turns, 30);
+                    turns.close(&p);
+                }
+                let began = std::time::Instant::now();
+                for n in 0..2_000 {
+                    let p = place(seen + n % 4);
+                    turns.push(&p, 0);
+                    run(&mut turns, 30);
+                }
+                let each = began.elapsed().as_nanos() / 2_000;
+                println!(
+                    "MEASURED {seen} {kind}: {each} ns, {} tables",
+                    turns.members.len()
+                );
+            }
+        }
+        for others in [1_u64, 8, 60] {
+            let mut turns = Turns::default();
+            let me = at(Payer::Operator(OperatorId::from_u128(1)), None, 1);
+            for n in 0..others {
+                turns.push(&at(swarm(n.into()), Some("m"), 10 + n), 0);
+            }
+            turns.push(&me, 0);
+            let (mut waited, mut first) = (0, true);
+            loop {
+                let (place, _) = turns.pop().unwrap();
+                let mine = place == me;
+                let cost = if mine { 600_000 } else { 100 };
+                turns.pays(&place, cost);
+                turns.push(&place, 0);
+                if mine && !first {
+                    break;
+                }
+                first &= !mine;
+                waited = if mine { 0 } else { waited + cost };
+            }
+            println!("MEASURED {others} others: {} ms", waited / 1_000);
+        }
+    }
 }
