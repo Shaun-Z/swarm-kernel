@@ -224,6 +224,48 @@ mod tests {
         assert!(!store.conceals(&OTHER.parse().expect("id")));
     }
 
+    /// A read that fails at any step makes nobody wait for less: the request would then see a
+    /// Swarm that is not settled.
+    #[test]
+    fn a_failed_read_makes_nobody_wait_for_less() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut h = world();
+        let id: String = ledger(&h)
+            .query_row("SELECT min(delivery_id) FROM deliveries", [], |r| r.get(0))
+            .expect("delivery");
+        h.service.connection_ended(ConnectionId(1));
+        let left = h.service.store_mut().stop_at_step().expect("steps");
+        for (name, method, p) in [
+            (
+                "driver",
+                Method::DriverReport,
+                json!({"delivery_id": id, "lease_epoch": 1, "outcome": {"kind": "handed_off"}}),
+            ),
+            (
+                "operator",
+                Method::IntentResolve,
+                json!({"intent_id": INTENT, "action": "abandon", "operation_id": "o"}),
+            ),
+            ("operator", Method::SwarmList, json!({})),
+        ] {
+            let caller = who(&h, name, 8);
+            let params = parse_params(method, p.as_object().expect("object").clone());
+            let params = params.expect("params");
+            let mut step = 0;
+            loop {
+                step += 1;
+                left.store(step, Relaxed);
+                let waits = h.service.waits_for(&caller, &params, true);
+                let over = left.swap(0, Relaxed) > 0;
+                assert_eq!(waits, [OTHER.parse().expect("id")], "{method:?} {step}");
+                if over {
+                    break;
+                }
+            }
+            assert!(step > 10, "{method:?}: {step} steps are no test");
+        }
+    }
+
     /// Whoever may see the Swarm hears of the damage, and the Swarm is not served any more.
     #[test]
     fn what_its_own_caller_names_is_contained() {
