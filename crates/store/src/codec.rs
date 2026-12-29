@@ -312,6 +312,8 @@ mod tests {
             ffi::SQLITE_FULL,
             ffi::SQLITE_CANTOPEN,
             ffi::SQLITE_PROTOCOL,
+            ffi::SQLITE_PERM,
+            ffi::SQLITE_READONLY,
         ] {
             assert!(of(passes).is_passing(), "{passes}: {:?}", of(passes));
         }

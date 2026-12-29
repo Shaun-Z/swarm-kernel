@@ -249,6 +249,23 @@ mod tests {
         assert!(limits(of(7.into(), 0.into())).is_err());
     }
 
+    /// Only a file that is not there gives the defaults. Here the look-up fails for another reason:
+    /// the home is no directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_that_cannot_be_looked_up_is_not_a_missing_one() {
+        let base = || Config::new(NodeId::from_u128(1));
+        let home = std::env::temp_dir().join(format!("skl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(load(&home, base()).is_ok());
+        let file = home.join("file");
+        std::fs::write(&file, "").unwrap();
+        let refused = load(&file, base()).err();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(refused.as_deref(), Some("config.json cannot be read"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_a_config_file_writable_by_others() {
