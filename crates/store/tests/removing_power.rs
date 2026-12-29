@@ -999,6 +999,61 @@ mod tests {
         }
     }
 
+    /// By the verifier. The time of the host can go back while the kernel is stopped, and the kernel
+    /// starts with that. What was asked for before a Stop All is a matter of order and not of
+    /// time: a proposal made after the stop can be approved (SPEC §14.6), and one from before it
+    /// ends with the start after its repair (SPEC §15.11).
+    #[test]
+    fn a_stop_all_counts_by_order_also_when_the_time_went_back() {
+        const HOUR: u64 = 3_600_000;
+        let state = |h: &H, name: &str| {
+            let sql = format!("SELECT state FROM proposals WHERE member_id = '{name}'");
+            one(h, &sql).unwrap()
+        };
+        let back = |h: H| {
+            let now = swarm_kernel_core::traits::Clock::wall(h.clock.as_ref());
+            let earlier = now.0.checked_sub(HOUR).unwrap();
+            h.clock.set_wall(swarm_kernel_core::traits::WallMs(earlier));
+            h.restart().unwrap()
+        };
+        let attach = |h: &mut H| {
+            let p = json!({"swarm_id": SWARM, "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "att2"});
+            ok(&call(h, "driver_a", "driver.attach", &p));
+        };
+
+        // Nothing is damaged here.
+        let mut h = harness_that_asks();
+        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        let mut h = back(h);
+        attach(&mut h);
+        let later = proposed(&mut h, "later");
+        let mut h = h.restart().unwrap();
+        let after_start = state(&h, "later");
+        h.approve("operator", "member.approve", &later).unwrap();
+        let approved = call(&mut h, "operator", "member.approve", &later);
+
+        // Damaged during the stop, and repaired afterwards.
+        let mut h = harness_that_asks();
+        let hurt = proposed(&mut h, "hurt");
+        let set = |v: &str| format!("UPDATE proposals SET state = {v} WHERE member_id = 'hurt'");
+        assert_eq!(raw(&h).execute(&set("'x'"), []), Ok(1));
+        let mut h = back(h);
+        ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        let mut h = repaired(h, &set("'pending'"));
+        let repaired = state(&h, "hurt");
+        h.approve("operator", "member.approve", &hurt).unwrap();
+        let late = call(&mut h, "operator", "member.approve", &hurt);
+
+        assert_eq!(
+            [
+                (after_start.as_str(), approved.code()),
+                (repaired.as_str(), late.code())
+            ],
+            [("pending", None), ("superseded", Some("conflict"))]
+        );
+    }
+
     /// Stop All again and again: only the operations and the audit trail grow.
     #[test]
     fn repeated_stops_let_nothing_else_grow() {
