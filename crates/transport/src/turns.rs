@@ -381,6 +381,39 @@ mod tests {
         }
     }
 
+    /// By the verifier. The tables forget only those who do not wait: when more wait at once than
+    /// there is room for, each of them still gets its turn.
+    #[test]
+    fn nobody_who_waits_is_forgotten() {
+        let payers = PAYERS + 50;
+        let many: Vec<Place> = (1..=payers)
+            .map(|n| {
+                let n = u64::try_from(n).expect("small");
+                at(swarm(u128::from(n)), Some("a"), n)
+            })
+            .collect();
+        let members = MEMBERS + 50;
+        let one: Vec<Place> = (1..=members)
+            .map(|n| {
+                let name = format!("m{n}");
+                at(swarm(1), Some(&name), u64::try_from(n).expect("small"))
+            })
+            .collect();
+        for places in [many, one] {
+            let mut turns = Turns::default();
+            for place in &places {
+                turns.push(place, place.conn);
+            }
+            let mut came: Vec<u64> = std::iter::from_fn(|| run(&mut turns, 10).map(|(_, n)| n))
+                .take(places.len() + 1)
+                .collect();
+            came.sort_unstable();
+            let all: Vec<u64> = places.iter().map(|p| p.conn).collect();
+            assert!(came == all, "{} of {} came", came.len(), all.len());
+            assert!(turns.is_empty());
+        }
+    }
+
     /// Everything comes once and in the order of its connection, and in the meantime nobody who
     /// waits falls behind another payer by more than one request.
     #[test]
