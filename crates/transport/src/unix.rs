@@ -3708,6 +3708,72 @@ mod tests {
             assert_eq!(kit.answer(200).as_deref(), Some("ok"));
         }
 
+        /// By the verifier. Whatever the kernel does for a request is time of whoever sent it (SPEC §8
+        /// "Everybody who waits gets the same time"), also when that request has to wait and an
+        /// older one of the same principal runs in its place.
+        #[test]
+        #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
+        fn a_request_that_waits_costs_the_time_of_its_sender() {
+            // Nanoseconds that 63 turns took and that nobody was charged for. An agent may not even
+            // ask for a look-up.
+            let run = |agent: bool, bytes: usize| {
+                let (mut h, ids, _) = four_swarms();
+                let mut driver = h.caller("drv").unwrap();
+                driver.connection = Some(ConnectionId(DRIVER));
+                let p = serde_json::json!({"swarm_id": ids[0], "ttl_ms": 3_600_000,
+                    "session": {"session_id": format!("sess_{}", "0".repeat(26)), "epoch": 1}});
+                let r = h.call(&driver, "session.credential.issue", &p);
+                let id = r.ok().unwrap()["credential_id"].clone();
+                let id = id.as_str().unwrap().parse().unwrap();
+                let mut session = Caller::session(id, ids[0].parse().unwrap());
+                session.member = Some("lead".parse().unwrap());
+                let mut kit = Kit::over(h);
+                kit.principals.insert(20, session);
+                let (who, cheap) = if agent {
+                    (20, "session.info")
+                } else {
+                    (DRIVER, "swarm.list")
+                };
+                kit.connect(6, who, 1);
+                kit.connect(7, who, 1);
+                let start = Instant::now();
+                let nanos = move || u64::try_from(start.elapsed().as_nanos()).unwrap();
+                let charged = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let (note, mut began) = (charged.clone(), None);
+                kit.engine.clock = Box::new(move || {
+                    let now = nanos();
+                    match began.take() {
+                        None => began = Some(now),
+                        Some(b) => {
+                            note.fetch_add(now - b, Ordering::Relaxed);
+                        }
+                    }
+                    now
+                });
+                for id in 1..=63 {
+                    kit.waits(6, id, cheap, &serde_json::json!({}));
+                }
+                let ask = serde_json::json!({"method": "driver.attach",
+                    "operation_id": "x".repeat(bytes)});
+                kit.waits(7, 1, "operation.lookup", &ask);
+                let before = nanos();
+                for _ in 0..63 {
+                    assert!(kit.engine.turn());
+                }
+                let took = nanos() - before;
+                assert!(kit.engine.turns.holds(&kit.engine.conns[&7].place(7)));
+                took - charged.load(Ordering::Relaxed)
+            };
+            // The best of three, because the host has other work too.
+            let best = |agent, bytes| (0..3).map(|_| run(agent, bytes)).min().unwrap();
+            let unpaid = [false, true].map(|agent| (best(agent, 10), best(agent, 1_000_000)));
+            assert!(
+                unpaid.iter().all(|(small, large)| *large < small * 20),
+                "nanoseconds that nobody pays for, for a small and a large request of a driver and \
+                 of an agent: {unpaid:?}"
+            );
+        }
+
         /// By the verifier: the time for the end is over. Whatever still waits gets `internal`, also
         /// what comes behind the stop, and is counted out (SPEC §12.1).
         #[test]
