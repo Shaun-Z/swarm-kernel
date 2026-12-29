@@ -28,6 +28,8 @@ mod tests {
     const ONE: &str = "op_1123456789ABCDEFGHJKMNPQRS";
     /// Its driver.
     const FAR: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+    /// Another driver of the first operator. It holds nothing.
+    const SECOND: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
     const MINUTE: u64 = 60_000;
     const SWARMS: usize = 4;
@@ -82,6 +84,8 @@ mod tests {
                 "operator": {"kind": "operator", "id": OP, "scopes": ids},
                 "one": {"kind": "operator", "id": ONE, "scopes": [ids[0]]},
                 "far": {"kind": "driver", "id": FAR, "scopes": [ids[0]], "operator": ONE,
+                    "capabilities": ["ack", "lifecycle"]},
+                "second": {"kind": "driver", "id": SECOND, "scopes": ids, "operator": OP,
                     "capabilities": ["ack", "lifecycle"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": ids, "operator": OP,
                     "capabilities": capabilities}},
@@ -225,6 +229,13 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn hints(events: &[Event]) -> usize {
+        let hints = events.iter();
+        hints
+            .filter(|e| matches!(e, Event::InboxAvailable { .. }))
+            .count()
     }
 
     /// The Swarms settled one by one, with the events in steps of one, end with the ledger, the
@@ -502,23 +513,29 @@ mod tests {
         with_clock(&mut h, Arc::new(clock));
         h.service.connection_ended(ConnectionId(1));
         let all = MEMBERS.len() - 1;
+        let mut hinted = 0;
         for _ in 0..SWARMS {
             // One event in each step.
             for n in 1..=all {
                 assert_eq!(told(&h.service.settle_some()).len(), 1);
                 let events = passed(&mut h, true);
                 let of_open = events.iter().any(|e| match e {
-                    Event::MessageState { swarm, .. } => h.service.is_unsettled(swarm),
+                    Event::MessageState { swarm, .. } | Event::InboxAvailable { swarm, .. } => {
+                        h.service.is_unsettled(swarm)
+                    }
                     _ => false,
                 });
                 assert!(!of_open, "event {n}: {events:?}");
+                hinted += hints(&events);
                 let open = (0..SWARMS).filter(|n| h.service.is_unsettled(&swarm(*n)));
                 for n in open.collect::<Vec<_>>() {
                     assert_eq!(count(&h, n, "expired") + count(&h, n, "uncertain"), 0);
                 }
             }
         }
-        passed(&mut h, true);
+        hinted += hints(&passed(&mut h, true));
+        // Those of the messages themselves are among them.
+        assert!(hinted >= SWARMS * all, "{hinted}");
         for n in 0..SWARMS {
             assert_eq!(count(&h, n, "uncertain"), all, "{n}");
         }
@@ -551,6 +568,11 @@ mod tests {
     #[test]
     fn a_failing_disk() {
         let mut h = leased(&[]);
+        let second = who(&h, "second", 3);
+        let p = json!({"swarm_id": ids()[0], "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": "second"});
+        let r = h.call(&second, "driver.attach", &p);
+        assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
         let calls = |h: &mut H, name: &str, method: &str, p: &Value| {
             let caller = who(h, name, 2);
             h.call(&caller, method, p).result
@@ -596,6 +618,8 @@ mod tests {
         // more; then the next request finds everything settled.
         h.faults.disarm(points::APPLY);
         h.clock.advance(999);
+        h.service.connection_ended(ConnectionId(3));
+        assert!(!h.service.is_settling(), "another driver goes away");
         h.service.slice();
         assert!(calls(&mut h, "operator", "swarm.list", &json!({})).is_err());
         assert_eq!(
