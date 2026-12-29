@@ -2594,6 +2594,40 @@ mod tests {
             assert_eq!(d.unwrap().unwrap().status.state, State::HandedOff);
         }
 
+        /// By the verifier: the driver reports, closes, and attaches on a connection that is
+        /// ready. The task that reads the old connection sees its end only after the kernel has
+        /// begun with the attach. The report was read long before and still finds its lease.
+        #[test]
+        fn a_report_finds_its_lease_when_the_end_is_seen_late() {
+            use swarm_kernel_core::delivery::DeliveryState as State;
+            use swarm_kernel_core::traits::OutboxStore as _;
+            for (used, late) in [(0, 0), (3, 0), (0, 1), (3, 1), (3, 2)] {
+                let (h, ids, leases) = four_swarms();
+                let mut kit = Kit::over(h);
+                // This connection has used more time than a new one.
+                for id in 80..80 + used {
+                    kit.waits(DRIVER, id, "swarm.list", &serde_json::json!({}));
+                }
+                kit.rounds();
+                let report = serde_json::json!({"delivery_id": leases[0].to_string(),
+                    "lease_epoch": 1, "outcome": {"kind": "handed_off"}});
+                kit.waits(DRIVER, 2, "driver.report", &report);
+                kit.connect(7, DRIVER, 1);
+                let attach = serde_json::json!({"swarm_id": ids[0], "worker_generation": 2,
+                    "binding_kinds": ["paseo"], "operation_id": "again"});
+                kit.waits(7, 1, "driver.attach", &attach);
+                for _ in 0..late {
+                    kit.engine.turn();
+                }
+                kit.engine.closed(DRIVER);
+                kit.rounds();
+                assert_eq!(kit.answer(7).as_deref(), Some("ok"), "{used} {late}");
+                let store = kit.engine.service.store();
+                let d = store.delivery(&leases[0]).unwrap().unwrap();
+                assert_eq!(d.status.state, State::HandedOff, "{used} {late}");
+            }
+        }
+
         /// Two drivers in turn attach to a Swarm on a new connection and close that one, all the time
         /// and as fast as the kernel reads. So the Swarm is open whenever the timer looks. A message
         /// there still ends within a few passes, and the drivers are always served again.
