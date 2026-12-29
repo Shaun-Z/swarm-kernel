@@ -1051,7 +1051,7 @@ mod tests {
     }
 
     /// P3-33 Criteria 1 & 3 (verifier): idle authenticated `operator`, `driver` and
-    /// `observer` connections (>= 10 each) survive past `handshake_deadline` and answer
+    /// `observer` connections (8 operators, 8 drivers, 10 observers) survive past `handshake_deadline` and answer
     /// a later request; `hello` without `auth` closes at `handshake_deadline`; `session`
     /// role is still refused and closed.
     #[test]

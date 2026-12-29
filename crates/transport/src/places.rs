@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use swarm_kernel_core::ids::{SessionId, SwarmId};
+use swarm_kernel_core::ids::{MemberId, SessionId, SwarmId};
 
-use crate::turns::Payer;
+use crate::turns::{Payer, Place};
 
 /// How many requests may wait or be parked.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +48,7 @@ pub(crate) struct Ask {
 #[derive(Debug)]
 struct Conn {
     payer: Payer,
+    member: Option<MemberId>,
     /// In the order in which they came. They end in this order too: nothing overtakes on a
     /// connection, also not what is parked.
     asks: VecDeque<Ask>,
@@ -92,9 +93,10 @@ impl Places {
     }
 
     /// `conn` has logged in.
-    pub(crate) fn open(&mut self, conn: u64, payer: Payer) {
-        self.conns.entry(conn).or_insert(Conn {
-            payer,
+    pub(crate) fn open(&mut self, place: Place) {
+        self.conns.entry(place.conn).or_insert(Conn {
+            payer: place.payer,
+            member: place.member,
             asks: VecDeque::new(),
             left: false,
         });
@@ -139,11 +141,13 @@ impl Places {
             let all = (self.conns.values()).filter(|o| o.observes());
             return all.map(|o| o.asks.len()).sum::<usize>() < self.rules.observers;
         }
-        let closed = || (self.conns.values()).filter(|o| o.left && o.payer == c.payer);
+        let closed = || {
+            (self.conns.values()).filter(|o| o.left && o.payer == c.payer && o.member == c.member)
+        };
         let has = self.payers.get(&c.payer).copied().unwrap_or(0);
         let shared = has < self.rules.payer && self.shared < self.rules.shared;
-        // Its own places are there whatever others do, but not again for each new connection of a
-        // client that has just left requests behind.
+        // A principal or Swarm member with requests left on a closed connection must use
+        // shared places on every open connection until those requests run.
         if !shared && (c.asks.len() >= self.rules.own || closed().next().is_some()) {
             return false;
         }
@@ -203,6 +207,22 @@ mod tests {
         Payer::Operator(OperatorId::from_u128(n))
     }
 
+    fn open_principal(p: &mut Places, conn: u64, payer: Payer) {
+        p.open(Place {
+            conn,
+            payer,
+            member: None,
+        });
+    }
+
+    fn agent(p: &mut Places, conn: u64, swarm: u128, member: &str) {
+        p.open(Place {
+            conn,
+            payer: Payer::Swarm(SwarmId::from_u128(swarm)),
+            member: Some(member.parse().unwrap()),
+        });
+    }
+
     /// So many of `n` requests get a place.
     fn takes(p: &mut Places, conn: u64, n: usize, ask: Ask) -> usize {
         (0..n).filter(|_| p.take(conn, ask)).count()
@@ -222,14 +242,14 @@ mod tests {
     fn each_connection_has_its_own_places_whatever_others_do() {
         let mut p = Places::new(RULES);
         for conn in 0..10 {
-            p.open(conn, payer(conn.into()));
+            open_principal(&mut p, conn, payer(conn.into()));
         }
         // 128 of the shared ones for each, until all 512 are gone.
         for conn in 0..9 {
             let more = if conn < 4 { 128 } else { 0 };
             assert_eq!(takes(&mut p, conn, 200, PLAIN), 8 + more, "{conn}");
         }
-        p.open(10, payer(0));
+        open_principal(&mut p, 10, payer(0));
         assert_eq!(
             takes(&mut p, 10, 200, PLAIN),
             8,
@@ -244,10 +264,10 @@ mod tests {
     #[test]
     fn whoever_comes_and_goes_gets_no_more() {
         let mut p = Places::new(RULES);
-        p.open(0, payer(0));
+        open_principal(&mut p, 0, payer(0));
         let mut got = 0;
         for conn in 1..1_000 {
-            p.open(conn, payer(1));
+            open_principal(&mut p, conn, payer(1));
             got += takes(&mut p, conn, 64, PLAIN);
             p.close(conn);
         }
@@ -260,15 +280,44 @@ mod tests {
                 p.give(conn);
             }
         }
-        p.open(1_000, payer(1));
+        open_principal(&mut p, 1_000, payer(1));
         assert_eq!(takes(&mut p, 1_000, 200, PLAIN), 136);
+    }
+
+    /// Lead: a member that comes and goes, beside another member of its Swarm.
+    #[test]
+    fn lead_a_member_that_comes_and_goes_takes_nothing_from_its_peers() {
+        let mut p = Places::new(RULES);
+        agent(&mut p, 0, 1, "peer");
+        for conn in 1..100 {
+            agent(&mut p, conn, 1, "reconnects");
+            takes(&mut p, conn, 64, PLAIN);
+            p.close(conn);
+        }
+        assert_eq!(
+            takes(&mut p, 0, 8, PLAIN),
+            8,
+            "an open connection of a peer"
+        );
+        agent(&mut p, 1_000, 1, "peer");
+        assert_eq!(
+            takes(&mut p, 1_000, 8, PLAIN),
+            8,
+            "a new connection of a peer"
+        );
+        agent(&mut p, 1_001, 1, "reconnects");
+        assert_eq!(
+            takes(&mut p, 1_001, 8, PLAIN),
+            0,
+            "another connection of the same member"
+        );
     }
 
     #[test]
     fn a_driver_keeps_room_for_its_own_work() {
         let mut p = Places::new(RULES);
         let driver = || Payer::Driver(DriverId::from_u128(1));
-        p.open(1, driver());
+        open_principal(&mut p, 1, driver());
         assert_eq!(takes(&mut p, 1, 20, acts(1, 1)), 8);
         for session in 2..10 {
             takes(&mut p, 1, 20, acts(1, session));
@@ -280,20 +329,20 @@ mod tests {
         assert_eq!(takes(&mut p, 1, 16, PLAIN), 16);
         // What the old connection left counts on the next one.
         p.close(1);
-        p.open(2, driver());
+        open_principal(&mut p, 2, driver());
         assert_eq!(takes(&mut p, 2, 20, acts(4, 40)), 0);
         assert_eq!(takes(&mut p, 2, 20, PLAIN), 20);
         p.give(1);
         assert_eq!(takes(&mut p, 2, 20, acts(4, 40)), 1);
         // Only a driver passes on what others want.
-        p.open(3, payer(3));
+        open_principal(&mut p, 3, payer(3));
         assert_eq!(takes(&mut p, 3, 20, acts(1, 1)), 20);
     }
 
     #[test]
     fn long_requests_fill_a_connection_sooner() {
         let mut p = Places::new(RULES);
-        p.open(1, payer(1));
+        open_principal(&mut p, 1, payer(1));
         let long = Ask {
             bytes: 400,
             acts: None,
@@ -304,7 +353,7 @@ mod tests {
         p.give(1);
         assert!(p.take(1, long));
         // One alone always has room: a frame has its own limit.
-        p.open(2, payer(2));
+        open_principal(&mut p, 2, payer(2));
         let longest = Ask {
             bytes: 5_000,
             acts: None,
@@ -317,17 +366,17 @@ mod tests {
     fn observers_have_their_own_part() {
         let mut p = Places::new(RULES);
         for conn in 0..8 {
-            p.open(conn, Payer::Observer(ObserverId::from_u128(1)));
+            open_principal(&mut p, conn, Payer::Observer(ObserverId::from_u128(1)));
             assert_eq!(
                 takes(&mut p, conn, 64, PLAIN),
                 if conn < 4 { 64 } else { 0 }
             );
             p.close(conn);
         }
-        p.open(9, payer(1));
+        open_principal(&mut p, 9, payer(1));
         assert_eq!(takes(&mut p, 9, 200, PLAIN), 136);
         p.give(0);
-        p.open(10, Payer::Observer(ObserverId::from_u128(2)));
+        open_principal(&mut p, 10, Payer::Observer(ObserverId::from_u128(2)));
         assert_eq!(takes(&mut p, 10, 64, PLAIN), 1);
     }
 
@@ -349,7 +398,17 @@ mod tests {
                 match next(20) {
                     0 | 1 if open.len() < 64 => {
                         last += 1;
-                        p.open(last, payer(next(6).into()));
+                        let who = next(6);
+                        if who < 3 {
+                            agent(
+                                &mut p,
+                                last,
+                                who.into(),
+                                ["alice", "bob", "carol"][next(3) as usize],
+                            );
+                        } else {
+                            open_principal(&mut p, last, payer(who.into()));
+                        }
                         open.push(last);
                     }
                     2 if !open.is_empty() => {
@@ -363,7 +422,10 @@ mod tests {
                     _ if !open.is_empty() => {
                         let conn = open[usize::try_from(next(open.len() as u64)).unwrap()];
                         let c = &p.conns[&conn];
-                        let left = p.conns.values().any(|o| o.left && o.payer == c.payer);
+                        let left = p
+                            .conns
+                            .values()
+                            .any(|o| o.left && o.payer == c.payer && o.member == c.member);
                         let safe = c.asks.len() < RULES.own && !left;
                         let took = p.take(conn, PLAIN);
                         assert!(took || !safe, "seed {seed}");
@@ -383,7 +445,7 @@ mod tests {
                 for n in p.payers.values() {
                     assert!(*n <= RULES.payer + 64 * RULES.own, "seed {seed}: {n}");
                 }
-                assert!(p.shared <= RULES.shared + 64 * RULES.own + 6 * RULES.own);
+                assert!(p.shared <= RULES.shared + 64 * RULES.own + 12 * RULES.own);
             }
             for conn in waiting {
                 p.give(conn);

@@ -776,8 +776,7 @@ impl<S: Store> Engine<S> {
                     // reply, so it is in place before the reply can be read.
                     shared.max_frame.store(max_frame, Ordering::Release);
                     state.since = now;
-                    let payer = state.place(conn).payer;
-                    lock(&self.global.places).open(conn, payer);
+                    lock(&self.global.places).open(state.place(conn));
                     shared.authenticated.store(true, Ordering::Release);
                     self.global.release_unauthenticated(&shared);
                     self.authenticated = self.authenticated.saturating_add(1);
@@ -1412,8 +1411,6 @@ async fn write_frame(
     Ok(())
 }
 
-/// Writes the queued frames. A peer that does not read cannot hold this task: it ends
-/// when one write stalls for too long, and a short time after the connection was closed.
 /// What waits for a client whose connection is closed. It counts until the writer has ended.
 struct Left<'a> {
     global: &'a Global,
@@ -1435,6 +1432,8 @@ impl Drop for Left<'_> {
     }
 }
 
+/// Writes the queued frames. A peer that does not read cannot hold this task: it ends
+/// when one write stalls for too long, and a short time after the connection was closed.
 async fn writer(
     mut write: OwnedWriteHalf,
     mut rx: amsc::UnboundedReceiver<Out>,
@@ -1763,7 +1762,11 @@ mod tests {
                 let (read, _write) = ours.into_split();
                 let global = Arc::new(global());
                 let who = Payer::Operator(swarm_kernel_core::ids::OperatorId::from_u128(1));
-                lock(&global.places).open(1, who);
+                lock(&global.places).open(Place {
+                    conn: 1,
+                    payer: who,
+                    member: None,
+                });
                 drop(client);
                 let limits = Limits::default();
                 reader(read, 1, shared, global, tx, limits, Arc::new(crate::NoLog)).await;
@@ -1792,7 +1795,11 @@ mod tests {
                     let (read, _write) = ours.into_split();
                     let global = Arc::new(global());
                     let who = Payer::Operator(swarm_kernel_core::ids::OperatorId::from_u128(1));
-                    lock(&global.places).open(1, who);
+                    lock(&global.places).open(Place {
+                        conn: 1,
+                        payer: who,
+                        member: None,
+                    });
                     let limits = Limits::default();
                     reader(read, 1, reads, global, tx, limits, Arc::new(crate::NoLog)).await;
                 });
@@ -2180,7 +2187,7 @@ mod tests {
                     since: 0,
                     asked: false,
                 };
-                lock(&self.engine.global.places).open(conn, state.place(conn).payer);
+                lock(&self.engine.global.places).open(state.place(conn));
                 self.engine.conns.insert(conn, state);
                 self.engine.authenticated = self.engine.authenticated.saturating_add(1);
                 self.received.insert(conn, received);
@@ -4409,7 +4416,11 @@ mod tests {
             let global = kit.engine.global.clone();
             let takes = || lock(&global.places).take(OBSERVER, ask);
             let payer = kit.engine.conns[&OBSERVER].place(OBSERVER).payer;
-            lock(&global.places).open(OBSERVER, payer);
+            lock(&global.places).open(Place {
+                conn: OBSERVER,
+                payer,
+                member: None,
+            });
             let all = kit.engine.limits.shadow_queue;
             assert_eq!((0..=all).filter(|_| takes()).count(), all);
             kit.engine.closed(DRIVER);

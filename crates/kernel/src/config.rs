@@ -190,6 +190,11 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
     if let Some(v) = size("request_queue")? {
         limits.queue = v;
     }
+    if limits.queue / 2 < limits.authenticated {
+        return Err(
+            "config.json: request_queue must be at least twice authenticated_connections".into(),
+        );
+    }
     if let Some(v) = size("outbound_queue_bytes")? {
         limits.outbound_bytes = v;
     }
@@ -298,6 +303,22 @@ mod tests {
             assert_eq!(
                 with(n).unwrap_err(),
                 "config.json: authenticated_connections must be at least 3"
+            );
+        }
+    }
+
+    #[test]
+    fn request_queue_has_at_least_two_places_per_authenticated_connection() {
+        let with = |connections, queue| {
+            p(serde_json::json!({
+                "format": 1, "authenticated_connections": connections, "request_queue": queue
+            }))
+        };
+        assert_eq!(with(3, 6).unwrap().limits.queue, 6);
+        for (connections, queue) in [(3, 5), (64, 4), (2048, 1024)] {
+            assert_eq!(
+                with(connections, queue).unwrap_err(),
+                "config.json: request_queue must be at least twice authenticated_connections"
             );
         }
     }

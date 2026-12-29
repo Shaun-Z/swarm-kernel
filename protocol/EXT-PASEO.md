@@ -323,7 +323,7 @@ Defaults, configurable per kernel home:
 | Stored observations per window | 1,000,000; beyond that `dropped` |
 | Stored shadow observations per kernel | 5,000,000; beyond that `dropped` |
 | Observations accepted per observer principal (all its connections together) | 2,000 per second; beyond that `dropped` |
-| Shadow share of the kernel request queue (§8) | 256 of the 1,024 slots, served only when no operator or driver request is waiting (operator and driver requests are always executed first); a `shadow.submit` or `shadow.gap` that would exceed it is answered at once with every item `dropped` (for `shadow.gap`: `busy`), so operator and driver requests always find room |
+| Shadow share of the kernel request queue (§8) | 256 slots separate from the 1,024 request slots for other authenticated roles, served only when no operator or driver request is waiting (operator and driver requests are always executed first); a `shadow.submit` or `shadow.gap` that would exceed it is answered at once with every item `dropped` (for `shadow.gap`: `busy`), so operator and driver requests always find room |
 | Observer connections per principal | 4 |
 | Clock skew for `observed_at` | 60,000 ms |
 | Late threshold | 60,000 ms |
