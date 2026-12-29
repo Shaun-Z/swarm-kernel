@@ -18,7 +18,7 @@ use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState,
     IntentUpsert, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState,
     PROPOSAL_LIFETIME_MS, Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason,
-    TerminationReason,
+    TerminationReason, is_stop_all, proposed_in,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
@@ -1159,26 +1159,32 @@ impl LifecycleStore for SqliteStore {
         })
     }
 
-    fn stops_at_start(&self) -> Result<BTreeMap<SwarmId, WallMs>, StoreError> {
+    fn proposed_since_stop(&self) -> Result<BTreeMap<SwarmId, BTreeSet<ProposalId>>, StoreError> {
         self.read(Of::All("audit"), |c| {
             // `NOT INDEXED`: an index that lost a row must not hide it.
             let mut stmt = c
                 .prepare(
-                    "SELECT swarm, max(at) FROM audit NOT INDEXED
-                     WHERE kind = 'member.terminate' AND detail LIKE 'scope stop_all %'
-                       AND swarm IS NOT NULL GROUP BY swarm",
+                    "SELECT swarm, kind, detail FROM audit NOT INDEXED
+                     WHERE kind IN ('member.terminate', 'member.spawn') AND swarm IS NOT NULL
+                     ORDER BY id",
                 )
                 .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-                .map_err(|e| sql_err(&e))?;
-            let mut out = BTreeMap::new();
-            for row in rows {
-                let (swarm, at) = row.map_err(|e| sql_err(&e))?;
+            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+            let mut out: BTreeMap<SwarmId, BTreeSet<ProposalId>> = BTreeMap::new();
+            while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+                let text = |n: usize| row.get::<_, String>(n).map_err(|e| sql_err(&e));
                 // An event names a Swarm of the ledger or nobody's.
-                if let Ok(swarm) = swarm.parse() {
-                    // A time that cannot be right is no reason to approve anything.
-                    out.insert(swarm, WallMs(u64::try_from(at).unwrap_or(u64::MAX)));
+                let Ok(swarm) = text(0)?.parse() else {
+                    continue;
+                };
+                let detail = text(2)?;
+                if text(1)? == "member.terminate" {
+                    if is_stop_all(&detail) {
+                        out.insert(swarm, BTreeSet::new());
+                    }
+                } else if let (Some(since), Some(id)) = (out.get_mut(&swarm), proposed_in(&detail))
+                {
+                    since.insert(id);
                 }
             }
             Ok(out)

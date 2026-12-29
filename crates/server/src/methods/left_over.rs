@@ -13,7 +13,7 @@ use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::credential::Credential;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, MemberId, SwarmId};
+use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, MemberId, ProposalId, SwarmId};
 use swarm_kernel_core::lineage::{
     Intent, IntentOrigin, IntentState, LifecycleWrite, LineageState, Proposal, SettlementReason,
     TerminationReason,
@@ -80,10 +80,10 @@ impl<S: Store> Service<S> {
         let live = self.store.credentials_expiring(EVER, usize::MAX)?;
         let proposals = self.store.proposals_at_start()?;
         // Only the damage of a proposal lets it wait past a Stop All, so mostly nobody asks.
-        let stops = if proposals.is_empty() {
+        let since_stop = if proposals.is_empty() {
             BTreeMap::new()
         } else {
-            self.store.stops_at_start()?
+            self.store.proposed_since_stop()?
         };
         self.contain_damage();
         for s in swarms {
@@ -91,8 +91,8 @@ impl<S: Store> Service<S> {
             if self.is_damaged(&swarm) {
                 continue;
             }
-            let stop = stops.get(&swarm).copied();
-            let mut settled = self.settle_left_over_in(&swarm, &live, &proposals, stop, now);
+            let since = since_stop.get(&swarm);
+            let mut settled = self.settle_left_over_in(&swarm, &live, &proposals, since, now);
             self.contain_damage();
             // A read or write that failed once is no reason to leave a Swarm out.
             if !self.is_damaged(&swarm)
@@ -100,7 +100,7 @@ impl<S: Store> Service<S> {
                     .as_ref()
                     .is_err_and(|e| !matches!(e, KernelError::CorruptStore(_)))
             {
-                settled = self.settle_left_over_in(&swarm, &live, &proposals, stop, now);
+                settled = self.settle_left_over_in(&swarm, &live, &proposals, since, now);
                 self.contain_damage();
             }
             if let Err(e) = settled {
@@ -117,7 +117,7 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         live: &[Credential],
         proposals: &[Proposal],
-        stop: Option<WallMs>,
+        since_stop: Option<&BTreeSet<ProposalId>>,
         now: WallMs,
     ) -> Result<(), KernelError> {
         let Some(record) = self.store.authority(swarm)?.filter(|r| r.is_kernel()) else {
@@ -166,7 +166,7 @@ impl<S: Store> Service<S> {
                 continue;
             }
             // What was asked for before a Stop All takes no effect after it (SPEC §14.6).
-            if stop.is_some_and(|at| proposal.created_at <= at) {
+            if since_stop.is_some_and(|ids| !ids.contains(&proposal.proposal_id)) {
                 Self::supersede_stopped(&mut write, proposal.clone());
             } else if !is_member(&members, &proposal.parent)
                 && let Some(parent) = self.store.latest_lineage(swarm, &proposal.parent)?

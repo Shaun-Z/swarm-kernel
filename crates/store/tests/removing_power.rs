@@ -872,16 +872,23 @@ mod tests {
         p
     }
 
-    /// The index of the audit trail loses the last Stop All.
-    fn forget_last_stop(h: &H) {
+    /// `change` may delete rows of the audit trail.
+    fn deleting(h: &H, change: impl Fn(&dyn Fn() -> Connection)) {
         let trigger = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_delete'";
         let trigger = one(h, trigger).unwrap();
         raw(h).execute("DROP TRIGGER audit_no_delete", []).unwrap();
+        change(&|| raw(h));
+        raw(h).execute(&trigger, []).unwrap();
+    }
+
+    /// The index of the audit trail loses the last Stop All.
+    fn forget_last_stop(h: &H) {
         let row = "SELECT CAST(max(id) AS TEXT) FROM audit NOT INDEXED
             WHERE detail LIKE 'scope stop_all %'";
         let row = one(h, row).unwrap().parse().unwrap();
-        super::index_loss::lose(|| raw(h), "audit_by_swarm", "audit", row);
-        raw(h).execute(&trigger, []).unwrap();
+        deleting(h, |db| {
+            super::index_loss::lose(db, "audit_by_swarm", "audit", row);
+        });
         let seen = "SELECT CAST(count(*) AS TEXT) FROM audit INDEXED BY audit_by_swarm
             WHERE swarm IS NOT NULL AND detail LIKE 'scope stop_all %'";
         assert_eq!(one(h, seen).unwrap(), "1");
@@ -965,6 +972,31 @@ mod tests {
         let r = call(&mut h, "operator", "member.approve", &p);
         assert_eq!(r.code(), Some("corrupt_store"));
         assert_eq!(one(&h, live).unwrap(), "0");
+    }
+
+    /// A proposal whose event is lost counts as made before the stop: what is missing gives no
+    /// power (SPEC §15.11). In a Swarm without a Stop All it stays.
+    #[test]
+    fn a_proposal_without_its_event_ends_with_a_stop() {
+        for stopped in [true, false] {
+            let mut h = harness_that_asks();
+            if stopped {
+                ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+            }
+            proposed(&mut h, "lost");
+            proposed(&mut h, "whole");
+            deleting(&h, |db| {
+                let sql = "DELETE FROM audit
+                    WHERE kind = 'member.spawn' AND detail LIKE '% member lost %'";
+                assert_eq!(db().execute(sql, []), Ok(1));
+            });
+            let h = h.restart().unwrap();
+            let states = "SELECT group_concat(member_id || ' ' || state, ', ') FROM
+                (SELECT * FROM proposals ORDER BY member_id)";
+            let lost = if stopped { "superseded" } else { "pending" };
+            let want = format!("lost {lost}, whole pending");
+            assert_eq!(one(&h, states).unwrap(), want);
+        }
     }
 
     /// Stop All again and again: only the operations and the audit trail grow.

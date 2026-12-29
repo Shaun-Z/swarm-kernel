@@ -942,6 +942,17 @@ pub struct IntentFilter {
     pub before: Option<u64>,
 }
 
+/// Whether `detail` of a `member.terminate` event is that of a Stop All.
+pub fn is_stop_all(detail: &str) -> bool {
+    detail.starts_with("scope stop_all ")
+}
+
+/// The proposal that the `detail` of a `member.spawn` event says it made.
+pub fn proposed_in(detail: &str) -> Option<ProposalId> {
+    let (_, rest) = detail.split_once(" outcome pending proposal ")?;
+    rest.split(' ').next()?.parse().ok()
+}
+
 /// Lineage, proposals, spawn history and intents (§14.4–§14.7). Reads see only
 /// committed writes; [`LifecycleStore::commit_lifecycle`] is one transaction.
 ///
@@ -1011,10 +1022,15 @@ pub trait LifecycleStore {
     /// Every pending proposal of every Swarm, for the check of a start; a row that does not
     /// decode is recorded as damage and passed over (SPEC §15.11). It reads no index.
     fn proposals_at_start(&self) -> Result<Vec<Proposal>, crate::traits::StoreError>;
-    /// When each Swarm had its last Stop All, as the audit trail says. It reads no index.
-    fn stops_at_start(
+    /// For each Swarm that had a Stop All, the proposals that were made after the last one: by the
+    /// order of the audit trail and not by the time, which can go back between two runs. A
+    /// proposal without its event is not among them. It reads no index.
+    fn proposed_since_stop(
         &self,
-    ) -> Result<std::collections::BTreeMap<SwarmId, WallMs>, crate::traits::StoreError>;
+    ) -> Result<
+        std::collections::BTreeMap<SwarmId, std::collections::BTreeSet<ProposalId>>,
+        crate::traits::StoreError,
+    >;
     /// At most `limit` proposals of the Swarm, newest first (`created_at`, then
     /// proposal ID text, both descending), strictly after `before` in that order
     /// when given, filtered by state when given (`member.proposals`).

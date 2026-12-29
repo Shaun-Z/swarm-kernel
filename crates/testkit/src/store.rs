@@ -39,7 +39,7 @@ use swarm_kernel_core::leaked::{
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, IntentUpsert, LifecycleStore,
     LifecycleWrite, LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
-    TerminationReason,
+    TerminationReason, is_stop_all, proposed_in,
 };
 use swarm_kernel_core::operator::{
     Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, OperatorStore,
@@ -3001,15 +3001,18 @@ impl LifecycleStore for MemoryStore {
         Ok(pending.cloned().collect())
     }
 
-    fn stops_at_start(&self) -> Result<BTreeMap<SwarmId, WallMs>, StoreError> {
-        let mut out = BTreeMap::new();
+    fn proposed_since_stop(&self) -> Result<BTreeMap<SwarmId, BTreeSet<ProposalId>>, StoreError> {
+        let mut out: BTreeMap<SwarmId, BTreeSet<ProposalId>> = BTreeMap::new();
         for row in &self.read()?.audit {
-            if let Some(swarm) = row.swarm
-                && row.event.kind == "member.terminate"
-                && row.event.detail.starts_with("scope stop_all ")
+            let (Some(swarm), detail) = (row.swarm, &row.event.detail) else {
+                continue;
+            };
+            if row.event.kind == "member.terminate" && is_stop_all(detail) {
+                out.insert(swarm, BTreeSet::new());
+            } else if row.event.kind == "member.spawn"
+                && let (Some(since), Some(id)) = (out.get_mut(&swarm), proposed_in(detail))
             {
-                let last = out.entry(swarm).or_insert(row.at);
-                *last = row.at.max(*last);
+                since.insert(id);
             }
         }
         Ok(out)
