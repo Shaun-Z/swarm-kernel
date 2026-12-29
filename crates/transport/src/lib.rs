@@ -21,6 +21,8 @@
 //! [`Connection`]: swarm_kernel_server::conn::Connection
 
 #[cfg(unix)]
+mod turns;
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]

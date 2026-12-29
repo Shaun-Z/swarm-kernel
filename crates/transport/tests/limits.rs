@@ -252,6 +252,25 @@ mod tests {
         }
     }
 
+    /// The time of a whole call on one connection, with nobody beside it.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_time_of_a_call_over_the_socket() {
+        const CALLS: u64 = 5_000;
+        let k = start("time");
+        let mut c = Client::connect_at(&k, "0.4");
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let began = Instant::now();
+            for id in 1..=CALLS {
+                c.ask(json!({"id": id, "method": "swarm.list", "params": {}}));
+            }
+            times.push(began.elapsed().as_nanos() / u128::from(CALLS));
+        }
+        times.sort_unstable();
+        println!("MEASURED {times:?} ns for each call");
+    }
+
     #[test]
     fn the_65th_in_flight_request_is_busy_and_the_connection_stays_open() {
         let k = start("busy");

@@ -268,7 +268,12 @@ impl<S: Store> Service<S> {
                 pass.step = step;
                 pass.items = self.list(&mut pass, now);
             } else {
-                break pass.next();
+                self.unsettled.passed(&pass.without);
+                break if self.unsettled.owes() {
+                    Next::Again
+                } else {
+                    pass.next()
+                };
             }
         };
         self.in_pass = false;

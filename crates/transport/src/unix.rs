@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECTIONS};
 use swarm_kernel_core::error::KernelError;
@@ -27,6 +27,7 @@ use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc as amsc, oneshot, watch};
 
+use crate::turns::{Payer, Place, Turns};
 use crate::{Limits, Log};
 
 /// What happened at shutdown.
@@ -178,6 +179,38 @@ fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
 struct ConnState {
     conn: Connection,
     shared: Arc<Shared>,
+    /// The client is gone. What the kernel had read before is still carried out, and only then
+    /// the attachments end (SPEC §8).
+    left: bool,
+}
+
+impl ConnState {
+    /// Who pays for its requests.
+    fn place(&self, conn: u64) -> Place {
+        let caller = self.conn.caller();
+        let payer = match caller.map(|c| c.principal) {
+            None => Payer::Unknown,
+            Some(PrincipalRef::Operator(id)) => Payer::Operator(id),
+            Some(PrincipalRef::Driver(id)) => Payer::Driver(id),
+            Some(PrincipalRef::Observer(id)) => Payer::Observer(id),
+            // A session has one Swarm.
+            Some(PrincipalRef::Session(_)) => {
+                (caller.and_then(|c| c.scopes.first())).map_or(Payer::Unknown, |s| Payer::Swarm(*s))
+            }
+        };
+        let member = caller.and_then(|c| c.member.clone());
+        Place {
+            payer,
+            member,
+            conn,
+        }
+    }
+}
+
+/// A request that waits for its turn.
+struct Waiting {
+    payload: Vec<u8>,
+    id: Option<u64>,
 }
 
 /// What waits until the kernel has settled the Swarms of a closed connection. It counts as
@@ -202,6 +235,12 @@ fn awaited<'a>(mut parked: impl Iterator<Item = &'a (u64, Parked)>, swarm: &Swar
 
 struct Engine<S: Store> {
     service: Service<S>,
+    /// The requests that wait for their turn, but those of observers.
+    turns: Turns<Waiting>,
+    /// Who pays for the settling of a Swarm: whose connection closed last.
+    pays: BTreeMap<SwarmId, Place>,
+    /// Microseconds since some instant.
+    clock: Box<dyn FnMut() -> u64 + Send>,
     /// With their connections, in the order in which they came.
     parked: VecDeque<(u64, Parked)>,
     hello: KernelHello,
@@ -213,6 +252,11 @@ struct Engine<S: Store> {
 }
 
 impl<S: Store> Engine<S> {
+    /// Whether a request waits for its turn or for the settling.
+    fn has_work(&self) -> bool {
+        !self.parked.is_empty() || !self.turns.is_empty()
+    }
+
     fn budget(&self) -> usize {
         self.limits.outbound_bytes.max(twice(self.hello.max_frame))
     }
@@ -225,6 +269,7 @@ impl<S: Store> Engine<S> {
                     ConnState {
                         conn: Connection::new(pre).with_id(ConnectionId(conn)),
                         shared,
+                        left: false,
                     },
                 );
             }
@@ -232,23 +277,112 @@ impl<S: Store> Engine<S> {
         }
     }
 
+    /// The client is gone, and its place under the caps is free.
     fn closed(&mut self, conn: u64) {
-        if let Some(state) = self.conns.remove(&conn)
-            && state.shared.authenticated.load(Ordering::Acquire)
-        {
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        if state.shared.authenticated.swap(false, Ordering::AcqRel) {
             self.authenticated = self.authenticated.saturating_sub(1);
         }
-        let before = self.parked.len();
-        self.parked.retain(|(c, _)| *c != conn);
-        let gone = before.saturating_sub(self.parked.len());
-        self.global.queued.fetch_sub(gone, Ordering::AcqRel);
-        // A closed connection's Driver attachments end now (SPEC §14.2). Whoever could see
-        // their leases waits until these have lapsed too.
-        self.service.connection_ended(ConnectionId(conn));
+        state.left = true;
+        let place = state.place(conn);
+        if place.payer == Payer::Unknown {
+            // Nobody hears the answer to a login.
+            let gone = self.turns.close(&place).len();
+            self.global.queued.fetch_sub(gone, Ordering::AcqRel);
+        }
+        self.turns.goes_first(&place);
+        self.end_if_through(conn);
+    }
+
+    /// The connection ends behind its last request.
+    fn end_if_through(&mut self, conn: u64) {
+        let Some(state) = self.conns.get(&conn).filter(|c| c.left) else {
+            return;
+        };
+        let place = state.place(conn);
+        if self.turns.holds(&place)
+            || self.parked.iter().any(|(c, _)| *c == conn)
+            || (matches!(place.payer, Payer::Observer(_))
+                && (lock(&self.global.shadow_frames).iter()).any(|f| f.conn == conn))
+        {
+            return;
+        }
+        self.turns.close(&place);
+        self.turns.close(&Place {
+            payer: Payer::Unknown,
+            member: None,
+            conn,
+        });
+        self.conns.remove(&conn);
+        // Its Driver attachments end now (SPEC §14.2). Whoever could see their leases waits until
+        // these have lapsed too.
+        for swarm in self.service.end_connection(ConnectionId(conn)) {
+            self.pays.insert(swarm, place.clone());
+        }
+    }
+
+    /// Does `work`, for which `place` pays.
+    fn charge(&mut self, place: &Place, work: impl FnOnce(&mut Self)) {
+        let began = (self.clock)();
+        work(self);
+        let took = (self.clock)().saturating_sub(began);
+        self.turns.pays(place, took);
+    }
+
+    /// A request has arrived.
+    fn arrives(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>) {
+        match self.conns.get(&conn) {
+            Some(state) => {
+                let place = state.place(conn);
+                self.turns.push(&place, Waiting { payload, id });
+            }
+            None => {
+                self.global.queued.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Runs the request whose turn it is.
+    fn turn(&mut self) -> bool {
+        let Some((place, Waiting { payload, id })) = self.turns.pop() else {
+            return false;
+        };
+        self.global.queued.fetch_sub(1, Ordering::AcqRel);
+        let conn = place.conn;
+        self.charge(&place, |e| e.frame(conn, payload, id));
+        self.end_if_through(conn);
+        true
+    }
+
+    /// Runs the first request of an observer, when nobody else has one (SPEC §13.7).
+    fn shadow_turn(&mut self) {
+        let Some(f) = lock(&self.global.shadow_frames).pop_front() else {
+            return;
+        };
+        self.global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
+        self.global.queued.fetch_sub(1, Ordering::AcqRel);
+        self.frame(f.conn, f.payload, f.id);
+        self.end_if_through(f.conn);
     }
 
     /// Goes on with what a closed connection left.
     fn settle(&mut self) {
+        let place =
+            (self.service.settles_next()).and_then(|s| Some((s, self.pays.get(&s)?.clone())));
+        match place {
+            Some((swarm, place)) => {
+                self.charge(&place, Self::settle_some);
+                if !self.service.is_unsettled(&swarm) {
+                    self.pays.remove(&swarm);
+                }
+            }
+            None => self.settle_some(),
+        }
+    }
+
+    fn settle_some(&mut self) {
         let events = self.service.settle_some();
         self.route(&events);
         for note in self.service.take_notes() {
@@ -275,7 +409,9 @@ impl<S: Store> Engine<S> {
     /// settles the Swarm that waits longest or sends a part of a limited number of events.
     ///
     /// No two wait for each other: a request waits only for steps and for older ones, and it keeps
-    /// its place. For the same reason requests that keep coming do not hold up an attach.
+    /// its place. For the same reason requests that keep coming do not hold up an attach. One that
+    /// waits for the timer ([`Service::awaits_pass`]) waits for one pass: no other attach to the
+    /// Swarm runs before that, so the pass finds it settled.
     fn unpark(&mut self) {
         let mut held = BTreeSet::new();
         let ready = (0..self.parked.len()).position(|at| {
@@ -289,7 +425,7 @@ impl<S: Store> Engine<S> {
                         waits_for, params, ..
                     } => {
                         !waits_for.iter().any(|s| self.service.is_unsettled(s))
-                            && !self.attaches_early(params, at)
+                            && !self.attaches_early(*conn, params, at)
                     }
                     Parked::Frame { .. } => true,
                 }
@@ -299,25 +435,67 @@ impl<S: Store> Engine<S> {
             return;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
-        match parked {
+        let Some(place) = self.conns.get(&conn).map(|c| c.place(conn)) else {
+            return;
+        };
+        self.charge(&place, |e| match parked {
             Parked::Request {
                 id,
                 method,
                 params,
                 waited,
                 ..
-            } => self.execute(conn, id, method, *params, Some((at, waited))),
-            Parked::Frame { payload, id } => self.frame_at(conn, &payload, id, at),
+            } => e.execute(conn, id, method, *params, Some((at, waited))),
+            Parked::Frame { payload, id } => e.frame_at(conn, &payload, id, at),
+        });
+        self.end_if_through(conn);
+    }
+
+    /// Whether `params` attach to a Swarm for which a request before the place `at` has waited, or
+    /// which the timer has to reach first, or before what a closed connection of the same driver
+    /// has there: a report must not find that its lease has ended with the attachment.
+    fn attaches_early(&self, conn: u64, params: &Params, at: usize) -> bool {
+        let Params::DriverAttach(p) = params else {
+            return false;
+        };
+        let payer = |conn: &u64, c: &ConnState| c.place(*conn).payer;
+        let mine = self.conns.get(&conn).map(|c| payer(&conn, c));
+        awaited(self.parked.iter().take(at), &p.swarm_id.0)
+            || self.service.awaits_pass(&p.swarm_id.0)
+            || (self.parked.iter().take(at)).any(|(c, _)| {
+                (self.conns.get(c)).is_some_and(|s| s.left && Some(payer(c, s)) == mine)
+            })
+    }
+
+    /// What the service thread does between two looks at its messages: the request whose turn it
+    /// is, a part of its own work, and one request that has waited for that.
+    fn round(&mut self, beat: &mut Beat) {
+        if !self.turn() {
+            self.shadow_turn();
         }
+        // A step of the settling and a slice of the timer take turns, so that the time between two
+        // passes does not grow with what a closed connection left.
+        let due = beat.next != Next::Later || beat.last.elapsed() >= self.limits.tick_interval;
+        if self.service.is_settling() && !(due && beat.settled) {
+            self.settle();
+            beat.settled = true;
+        } else if due {
+            beat.next = self.tick();
+            beat.last = Instant::now();
+            beat.settled = false;
+        }
+        self.unpark();
     }
 
-    /// Whether `params` attach to a Swarm for which a request before the place `at` has waited.
-    fn attaches_early(&self, params: &Params, at: usize) -> bool {
-        matches!(params, Params::DriverAttach(p)
-            if awaited(self.parked.iter().take(at), &p.swarm_id.0))
+    /// Answers what still waits after the drain deadline: `internal`.
+    fn refuse_waiting(&mut self) {
+        while let Some((place, w)) = self.turns.pop() {
+            self.global.queued.fetch_sub(1, Ordering::AcqRel);
+            self.refuse(place.conn, &w.payload);
+        }
+        self.refuse_parked();
     }
 
-    /// Answers what is still parked after the drain deadline: `internal`.
     fn refuse_parked(&mut self) {
         for (conn, parked) in std::mem::take(&mut self.parked) {
             self.global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -524,7 +702,7 @@ impl<S: Store> Engine<S> {
                 // that is read whether somebody waits or not.
                 let early = matches!(&params, Params::DriverAttach(p)
                     if self.service.caller_sees_swarm(caller, &p.swarm_id.0))
-                    && self.attaches_early(&params, at);
+                    && self.attaches_early(conn, &params, at);
                 if waits_for.is_empty() && !early {
                     self.execute(conn, req, method, params, None);
                 } else {
@@ -619,6 +797,7 @@ impl<S: Store> Engine<S> {
     fn audience(&self, event: &Event) -> Vec<&ConnState> {
         self.conns
             .values()
+            .filter(|c| !c.left)
             .filter(|c| {
                 c.conn.caller().is_some_and(|k| {
                     receives(k, event, |k, s| self.service.caller_sees_swarm(k, s))
@@ -642,10 +821,11 @@ impl<S: Store> Engine<S> {
     /// `sessions_only`, only those of session credentials.
     fn close_stale(&mut self, sessions_only: bool) {
         for (conn, state) in &mut self.conns {
-            let stale = state.conn.caller().is_some_and(|k| {
-                (!sessions_only || k.credential_id().is_some())
-                    && matches!(self.service.credential_current(k), Ok(false))
-            });
+            let stale = !state.left
+                && state.conn.caller().is_some_and(|k| {
+                    (!sessions_only || k.credential_id().is_some())
+                        && matches!(self.service.credential_current(k), Ok(false))
+                });
             if stale && lock(&state.shared.in_flight).is_empty() {
                 self.log.info(&format!(
                     "conn {conn}: principal rotated, revoked or unreadable"
@@ -756,93 +936,90 @@ fn principal_name(p: &PrincipalRef) -> String {
     p.to_string()
 }
 
-/// Takes the next message: operator and driver traffic first; a waiting shadow frame
-/// only when nothing else is (SPEC §13.7); otherwise blocks until `wait`.
-fn next_message(
-    rx: &mpsc::Receiver<ToService>,
-    global: &Global,
-    wait: std::time::Duration,
-) -> Result<ToService, RecvTimeoutError> {
-    loop {
-        match rx.try_recv() {
-            Ok(ToService::Wake) => continue,
-            Ok(msg) => return Ok(msg),
-            Err(mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-        if let Some(f) = lock(&global.shadow_frames).pop_front() {
-            global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
-            return Ok(ToService::Frame {
-                conn: f.conn,
-                payload: f.payload,
-                id: f.id,
-            });
-        }
-        match rx.recv_timeout(wait) {
-            // A shadow frame was queued: serve it unless main traffic arrived too.
-            Ok(ToService::Wake) => {}
-            other => return other,
+/// When the timer goes on.
+struct Beat {
+    last: Instant,
+    /// The timer has more to do: it goes on after the next request, or at once without one.
+    next: Next,
+    /// The last turn was a step of the settling.
+    settled: bool,
+}
+
+impl Beat {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            next: Next::Later,
+            settled: false,
         }
     }
 }
 
+/// So many messages are taken before the next piece of work.
+const MESSAGES_AT_ONCE: usize = 4_096;
+
 fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) -> Report<S> {
-    let mut last_tick = Instant::now();
-    // The timer has more to do: it goes on after the next request, or at once without one.
-    let mut next = Next::Later;
-    // The last turn was a step of the settling.
-    let mut settled = false;
+    let mut beat = Beat::new();
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
     engine.note_start();
+    let mut open = true;
     loop {
-        let wait = match next {
-            _ if engine.service.is_settling() || !engine.parked.is_empty() => {
-                std::time::Duration::ZERO
-            }
-            Next::GoOn | Next::Again => std::time::Duration::ZERO,
-            Next::Later => (engine.limits.tick_interval).saturating_sub(last_tick.elapsed()),
+        let shadow = global.shadow_queued.load(Ordering::Acquire) > 0;
+        let wait = match beat.next {
+            _ if engine.service.is_settling() || engine.has_work() || shadow => Duration::ZERO,
+            Next::GoOn | Next::Again => Duration::ZERO,
+            Next::Later => (engine.limits.tick_interval).saturating_sub(beat.last.elapsed()),
         };
-        match next_message(&rx, &global, wait) {
-            Ok(ToService::Open { conn, shared }) => engine.open(conn, shared),
-            Ok(ToService::Frame { conn, payload, id }) => {
-                global.queued.fetch_sub(1, Ordering::AcqRel);
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    engine.refuse(conn, &payload);
-                } else {
-                    engine.frame(conn, payload, id);
+        // All that has arrived, so that everybody who wants something has a turn.
+        let mut message = rx.recv_timeout(wait);
+        for taken in 1..=MESSAGES_AT_ONCE {
+            match message {
+                Ok(ToService::Open { conn, shared }) => engine.open(conn, shared),
+                Ok(ToService::Frame { conn, payload, id }) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        global.queued.fetch_sub(1, Ordering::AcqRel);
+                        engine.refuse(conn, &payload);
+                    } else {
+                        engine.arrives(conn, payload, id);
+                    }
+                }
+                Ok(ToService::QueueShareDrops {
+                    observer,
+                    window,
+                    count,
+                }) => engine
+                    .service
+                    .note_queue_share_drops(observer, window, count),
+                Ok(ToService::Closed { conn }) => engine.closed(conn),
+                Ok(ToService::Shutdown { deadline: d }) => deadline = Some(d),
+                Ok(ToService::Wake) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    open = false;
+                    break;
                 }
             }
-            Ok(ToService::QueueShareDrops {
-                observer,
-                window,
-                count,
-            }) => engine
-                .service
-                .note_queue_share_drops(observer, window, count),
-            Ok(ToService::Closed { conn }) => engine.closed(conn),
-            Ok(ToService::Shutdown { deadline: d }) => deadline = Some(d),
-            Ok(ToService::Wake) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            // Only what is handled is taken: the last one stays in the channel.
+            if taken == MESSAGES_AT_ONCE {
+                break;
+            }
+            message = rx.try_recv().map_err(|e| match e {
+                mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            });
         }
-        // A step of the settling and a slice of the timer take turns, so that the time between two
-        // passes does not grow with what a closed connection left.
-        let due = next != Next::Later || last_tick.elapsed() >= engine.limits.tick_interval;
-        if engine.service.is_settling() && !(due && settled) {
-            engine.settle();
-            settled = true;
-        } else if due {
-            next = engine.tick();
-            last_tick = Instant::now();
-            settled = false;
+        // A stop that was announced ends below, also when nobody can send any more.
+        if !open && deadline.is_none() && !engine.has_work() {
+            break;
         }
-        engine.unpark();
+        engine.round(&mut beat);
         if let Some(d) = deadline
             && (global.queued.load(Ordering::Acquire) == 0 || Instant::now() >= d)
         {
             // Frames that raced the shutdown are answered with `internal`.
             let late = Instant::now() >= d;
-            engine.refuse_parked();
+            engine.refuse_waiting();
             while let Ok(msg) = rx.try_recv() {
                 if let ToService::Frame { conn, payload, .. } = msg {
                     global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -939,8 +1116,12 @@ pub async fn serve<S: Store + Send + 'static>(
     });
     let (tx, rx) = mpsc::channel::<ToService>();
     let (done_tx, done_rx) = oneshot::channel();
+    let began = Instant::now();
     let engine = Engine {
         service,
+        turns: Turns::default(),
+        pays: BTreeMap::new(),
+        clock: Box::new(move || u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX)),
         parked: VecDeque::new(),
         hello,
         limits,
@@ -1416,62 +1597,6 @@ mod tests {
         });
     }
 
-    fn push_shadow(g: &Global, tx: &mpsc::Sender<ToService>, conn: u64) {
-        g.shadow_queued.fetch_add(1, Ordering::AcqRel);
-        lock(&g.shadow_frames).push_back(ShadowFrame {
-            conn,
-            payload: Vec::new(),
-            id: Some(conn),
-        });
-        tx.send(ToService::Wake).unwrap();
-    }
-
-    fn conn_of(m: Result<ToService, RecvTimeoutError>) -> Option<u64> {
-        match m {
-            Ok(ToService::Frame { conn, .. }) => Some(conn),
-            _ => None,
-        }
-    }
-
-    /// SPEC §13.7: shadow work is served only when no operator or driver request is
-    /// waiting, however early it arrived.
-    #[test]
-    fn shadow_frames_wait_for_the_main_queue() {
-        let g = global();
-        let (tx, rx) = mpsc::channel();
-        let wait = std::time::Duration::from_millis(10);
-        push_shadow(&g, &tx, 100);
-        push_shadow(&g, &tx, 101);
-        for conn in [1, 2] {
-            tx.send(ToService::Frame {
-                conn,
-                payload: Vec::new(),
-                id: Some(conn),
-            })
-            .unwrap();
-        }
-        let order: Vec<Option<u64>> = (0..4)
-            .map(|_| conn_of(next_message(&rx, &g, wait)))
-            .collect();
-        assert_eq!(order, vec![Some(1), Some(2), Some(100), Some(101)]);
-        assert_eq!(g.shadow_queued.load(Ordering::Acquire), 0);
-        // Nothing left: the wait times out.
-        assert!(matches!(
-            next_message(&rx, &g, wait),
-            Err(RecvTimeoutError::Timeout)
-        ));
-        // A main frame that arrives with a wake-up still goes first.
-        push_shadow(&g, &tx, 102);
-        tx.send(ToService::Frame {
-            conn: 3,
-            payload: Vec::new(),
-            id: Some(3),
-        })
-        .unwrap();
-        assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(3));
-        assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(102));
-    }
-
     // ------------------------------------------------ event audience (P3-11a)
 
     mod audience {
@@ -1632,6 +1757,16 @@ mod tests {
                         .into();
                 let mut kit = Self {
                     engine: Engine {
+                        turns: Turns::default(),
+                        pays: BTreeMap::new(),
+                        // Each piece of work takes the same time.
+                        clock: {
+                            let mut now = 0_u64;
+                            Box::new(move || {
+                                now = now.saturating_add(1);
+                                now
+                            })
+                        },
                         parked: VecDeque::new(),
                         service: h.service,
                         hello: KernelHello {
@@ -1676,6 +1811,7 @@ mod tests {
                 let state = ConnState {
                     conn: connection,
                     shared,
+                    left: false,
                 };
                 self.engine.conns.insert(conn, state);
                 self.engine.authenticated = self.engine.authenticated.saturating_add(1);
@@ -2059,6 +2195,8 @@ mod tests {
                     "op": {"kind": "operator", "id": op, "scopes": ids},
                     "drv": {"kind": "driver", "id": drv, "operator": op, "scopes": ids,
                         "capabilities": ["ack"]},
+                    "second": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": ids, "capabilities": ["ack"]},
                     "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
                         "operator": op, "scopes": ids}},
                 "authority": ids.iter().map(|id| (id.clone(), kernel.clone()))
@@ -2315,6 +2453,317 @@ mod tests {
             assert!(kit.engine.parked.is_empty());
         }
 
+        fn request(id: u64, method: &str, params: &serde_json::Value) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({"id": id, "method": method, "params": params}))
+                .unwrap()
+        }
+
+        impl<S: Store + FixtureStore> Kit<S> {
+            /// A request arrives and waits for its turn.
+            fn waits(&mut self, conn: u64, id: u64, method: &str, params: &serde_json::Value) {
+                self.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                self.engine
+                    .arrives(conn, request(id, method, params), Some(id));
+            }
+
+            /// Without the timer.
+            fn rounds(&mut self) {
+                self.engine.limits.tick_interval = Duration::from_secs(3_600);
+                let mut beat = Beat::new();
+                for _ in 0..200 {
+                    self.engine.round(&mut beat);
+                }
+                assert_eq!(self.engine.global.queued.load(Ordering::Acquire), 0);
+            }
+        }
+
+        /// SPEC §8: what the kernel had read before a connection closed is carried out. So a report
+        /// finds its lease, also when the driver has a new connection and attaches there at once,
+        /// when the report waits behind a request that is parked, and beside a busy operator.
+        #[test]
+        fn a_report_before_the_close_finds_its_lease() {
+            use swarm_kernel_core::delivery::DeliveryState as State;
+            use swarm_kernel_core::traits::OutboxStore as _;
+            for case in 0..16_u32 {
+                let [again, parked, busy, late] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+                let (h, ids, leases) = four_swarms();
+                let mut kit = Kit::over(h);
+                kit.connect(STAYS, DRIVER, 1);
+                // This connection has used more time than a new one.
+                for id in 80..83 {
+                    kit.waits(DRIVER, id, "swarm.list", &serde_json::json!({}));
+                }
+                kit.rounds();
+                if busy {
+                    for id in 1..=20 {
+                        kit.waits(OPERATOR, id, "swarm.list", &serde_json::json!({}));
+                    }
+                }
+                if parked {
+                    // It waits until the Swarm of the other connection is settled.
+                    kit.engine.closed(STAYS);
+                    kit.waits(DRIVER, 1, "driver.lease", &serde_json::json!({"max": 1}));
+                    while kit.engine.parked.iter().all(|(c, _)| *c != DRIVER) {
+                        assert!(kit.engine.turn(), "{case}");
+                    }
+                }
+                let report = serde_json::json!({"delivery_id": leases[0].to_string(), "lease_epoch": 1,
+                    "outcome": {"kind": "handed_off"}});
+                kit.waits(DRIVER, 2, "driver.report", &report);
+                if late {
+                    kit.engine.turn();
+                }
+                kit.engine.closed(DRIVER);
+                if again {
+                    kit.connect(7, DRIVER, 1);
+                    let attach = serde_json::json!({"swarm_id": ids[0], "worker_generation": 2,
+                        "binding_kinds": ["paseo"], "operation_id": "again"});
+                    kit.waits(7, 1, "driver.attach", &attach);
+                }
+                kit.rounds();
+                assert!(!kit.engine.conns.contains_key(&DRIVER), "{case}");
+                if again {
+                    assert_eq!(kit.answer(7).as_deref(), Some("ok"), "{case}");
+                }
+                let store = kit.engine.service.store();
+                let states: Vec<_> = (leases.iter().take(3))
+                    .map(|id| store.delivery(id).unwrap().unwrap().status.state)
+                    .collect();
+                // The others were leased only, and that ends with the connection.
+                assert_eq!(
+                    states,
+                    [State::HandedOff, State::Uncertain, State::Uncertain],
+                    "{case}"
+                );
+            }
+        }
+
+        /// Two drivers in turn attach to a Swarm on a new connection and close that one, all the time
+        /// and as fast as the kernel reads. So the Swarm is open whenever the timer looks. A message
+        /// there still ends within a few passes, and the drivers are always served again.
+        #[test]
+        fn drivers_that_come_and_go_do_not_stop_the_time() {
+            use swarm_kernel_core::delivery::DeliveryState as State;
+            use swarm_kernel_core::traits::{Clock as _, OutboxStore as _};
+            let (h, ids, leases) = four_swarms();
+            let clock = h.clock.clone();
+            let second = h.caller("second").unwrap();
+            let mut kit = Kit::over(h);
+            kit.principals.insert(FAR, second);
+            kit.connect(STAYS, DRIVER, 1);
+            // This one stays queued until its time is over.
+            let send = serde_json::json!({"swarm_id": ids[3], "to": "bob",
+                "from": {"session_id": format!("sess_00{:023}0", 3), "epoch": 1},
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "late"});
+            kit.waits(STAYS, 1, "message.send", &send);
+            kit.rounds();
+            assert_eq!(kit.answer(STAYS).as_deref(), Some("ok"));
+            kit.engine.closed(STAYS);
+            clock.advance(31 * 60_000);
+            kit.engine.limits.tick_interval = Duration::ZERO;
+            let mut beat = Beat::new();
+            let (mut ended, mut served) = (None, 0);
+            for round in 0..200_u64 {
+                let conn = round + 1_000;
+                kit.connect(conn, if round % 2 == 0 { DRIVER } else { FAR }, 1);
+                let attach = serde_json::json!({"swarm_id": ids[3], "worker_generation": conn,
+                    "binding_kinds": ["paseo"], "operation_id": format!("a{conn}")});
+                kit.waits(conn, 1, "driver.attach", &attach);
+                kit.engine.closed(conn);
+                kit.engine.round(&mut beat);
+                for conn in 1_000..=conn {
+                    served += usize::from(kit.answer(conn).as_deref() == Some("ok"));
+                }
+                let store = kit.engine.service.store();
+                let due = store.deliveries_due(clock.wall()).unwrap();
+                let open = due.iter().any(|d| {
+                    d.message_id.swarm.to_string() == ids[3] && d.status.state == State::Queued
+                });
+                if !open && ended.is_none() {
+                    ended = Some(round);
+                }
+            }
+            println!("ended {ended:?} served {served}, {} leases", leases.len());
+            assert!(ended.is_some_and(|r| r < 40), "{ended:?}");
+            assert!(served > 80, "{served}");
+        }
+
+        /// A driver that closes one connection waits for no pass, however many have left its Swarms
+        /// out, and neither does one that comes back a few times while passes reach the Swarm.
+        #[test]
+        fn a_driver_that_starts_again_waits_for_no_pass() {
+            let (h, ids, _) = four_swarms();
+            let mut kit = Kit::over(h);
+            let swarm = ids[0].parse().unwrap();
+            kit.engine.closed(DRIVER);
+            for _ in 0..5 {
+                while kit.engine.tick() == Next::GoOn {}
+            }
+            assert!(!kit.engine.service.awaits_pass(&swarm));
+            while kit.engine.service.is_settling() {
+                kit.engine.settle();
+            }
+            for conn in 100..110 {
+                kit.attach(conn, DRIVER, &ids[0]);
+                kit.turn();
+                assert_eq!(kit.answer(conn).as_deref(), Some("ok"), "{conn}");
+                kit.engine.closed(conn);
+                kit.turn();
+                while kit.engine.tick() == Next::GoOn {}
+            }
+        }
+
+        /// A Swarm that waits for a pass cannot be settled, because the disk is full. The pass that
+        /// it is owed comes at once and reaches it all the same: an attach is answered, and the
+        /// timer goes back to its usual pauses.
+        #[test]
+        fn a_swarm_that_cannot_be_settled_holds_up_no_attach() {
+            use swarm_kernel_testkit::store::points;
+            let (h, ids, _) = four_swarms();
+            let faults = h.faults.clone();
+            let mut kit = Kit::over(h);
+            let swarm = ids[0].parse().unwrap();
+            kit.engine.closed(DRIVER);
+            while kit.engine.service.is_settling() {
+                kit.engine.settle();
+            }
+            let pass = |kit: &mut Kit<_>| {
+                loop {
+                    match kit.engine.tick() {
+                        Next::GoOn => {}
+                        next => break next,
+                    }
+                }
+            };
+            assert_eq!(pass(&mut kit), Next::Later);
+            for conn in 100..103 {
+                assert!(!kit.engine.service.awaits_pass(&swarm), "{conn}");
+                while kit.engine.service.is_settling() {
+                    kit.engine.settle();
+                }
+                kit.attach(conn, DRIVER, &ids[0]);
+                kit.turn();
+                assert_eq!(kit.answer(conn).as_deref(), Some("ok"), "{conn}");
+                if conn == 102 {
+                    // This one leaves a lease that has to lapse.
+                    let send = serde_json::json!({"swarm_id": ids[0], "to": "lead",
+                        "from": {"session_id": format!("sess_00{:023}1", 0), "epoch": 1},
+                        "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "l"});
+                    for (id, method, params) in [
+                        (2, "message.send", send),
+                        (3, "driver.lease", serde_json::json!({"max": 1})),
+                    ] {
+                        kit.waits(conn, id, method, &params);
+                        assert!(kit.engine.turn());
+                        assert_eq!(kit.answer(conn).as_deref(), Some("ok"), "{method}");
+                    }
+                }
+                kit.engine.closed(conn);
+                let next = if conn == 102 {
+                    Next::Again
+                } else {
+                    Next::Later
+                };
+                assert_eq!(pass(&mut kit), next, "{conn}");
+            }
+            assert!(kit.engine.service.awaits_pass(&swarm));
+            faults.arm(points::APPLY, u32::MAX);
+            kit.attach(200, DRIVER, &ids[0]);
+            let mut beat = Beat::new();
+            beat.next = Next::Again;
+            for _ in 0..20 {
+                kit.engine.round(&mut beat);
+            }
+            assert_eq!(kit.answer(200).as_deref(), Some("internal"));
+            assert!(!kit.engine.service.awaits_pass(&swarm));
+            assert_eq!(beat.next, Next::Later);
+        }
+
+        /// Whoever closes a connection pays for what the kernel has to settle after it.
+        #[test]
+        fn a_closed_connection_costs_its_own_time() {
+            let (h, _, _) = four_swarms();
+            let mut kit = Kit::over(h);
+            kit.connect(STAYS, DRIVER, 1);
+            kit.engine.closed(DRIVER);
+            kit.rounds();
+            for id in 1..=6 {
+                for conn in [STAYS, OPERATOR] {
+                    kit.waits(conn, id, "swarm.list", &serde_json::json!({}));
+                }
+            }
+            let order: Vec<u64> = (0..12)
+                .map(|_| {
+                    assert!(kit.engine.turn());
+                    let mut both = [STAYS, OPERATOR].into_iter();
+                    both.find(|c| kit.answer(*c).is_some()).unwrap()
+                })
+                .collect();
+            // Three Swarms were settled.
+            assert_eq!(order[..3], [OPERATOR; 3], "{order:?}");
+            assert_eq!(order[4..6], [STAYS, OPERATOR], "{order:?}");
+        }
+
+        /// An operator, a driver and the agents of a Swarm want something. Each of the three waits
+        /// for one request of each other at most, however many the others have, and in the Swarm
+        /// each member for one of each other member.
+        #[test]
+        fn everybody_waits_for_one_request_of_each_other() {
+            let mut h = one_swarm();
+            let mut driver = h.caller("drv").unwrap();
+            driver.connection = Some(ConnectionId(DRIVER));
+            let ids = [SESSION, "sess_1123456789ABCDEFGHJKMNPQRS"].map(|session| {
+                let p = serde_json::json!({"swarm_id": SWARM, "ttl_ms": 3_600_000,
+                    "session": {"session_id": session, "epoch": 1}});
+                let r = h.call(&driver, "session.credential.issue", &p);
+                r.ok().unwrap()["credential_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            });
+            let mut kit = Kit::over(h);
+            for (n, (member, id)) in (20..).zip(["lead", "bob"].into_iter().zip(&ids)) {
+                let mut agent = Caller::session(id.parse().unwrap(), SWARM.parse().unwrap());
+                agent.member = Some(member.parse().unwrap());
+                kit.principals.insert(n, agent);
+            }
+            // The first member has four connections, and the operator eight.
+            let many: Vec<u64> = (100..108).chain(200..204).collect();
+            for conn in &many {
+                let who = if *conn < 200 { OPERATOR } else { 20 };
+                kit.connect(*conn, who, 1);
+                for id in 1..=60 {
+                    kit.waits(*conn, id, "swarm.list", &serde_json::json!({}));
+                }
+            }
+            kit.connect(21, 21, 1);
+            // The clock counts, so each request costs the same.
+            kit.engine.limits.tick_interval = Duration::from_secs(3_600);
+            let mut beat = Beat::new();
+            for again in 1..=3 {
+                kit.waits(DRIVER, again, "swarm.list", &serde_json::json!({}));
+                for n in 0..8 {
+                    kit.waits(21, again * 10 + n, "swarm.list", &serde_json::json!({}));
+                }
+                let mut order = Vec::new();
+                for _ in 0..40 {
+                    kit.engine.round(&mut beat);
+                    for conn in many.iter().copied().chain([DRIVER, 21]) {
+                        if kit.answer(conn).is_some() {
+                            order.push(conn);
+                        }
+                    }
+                }
+                let at = |c: u64| order.iter().position(|o| *o == c).unwrap();
+                assert!(at(DRIVER) < 3 && at(21) < 6, "{order:?}");
+                // Not only one of the five connections of the Swarm.
+                assert_eq!(order.iter().filter(|c| **c == 21).count(), 8, "{order:?}");
+                // What the small ones leave, the operator and the Swarm share.
+                let operator = order.iter().filter(|c| (100..200).contains(*c)).count();
+                assert!((18..=20).contains(&operator), "{operator}: {order:?}");
+            }
+        }
+
         /// The disk is full, so three Swarms cannot be settled, and each request that names one
         /// makes the kernel try again. That does not hold up the one that needs all three.
         #[test]
@@ -2511,6 +2960,127 @@ mod tests {
             churns(6..12);
         }
 
+        /// What the order of the requests costs: the time of each one, without the socket.
+        #[test]
+        #[ignore = "a measurement"]
+        fn the_time_of_an_ordinary_call() {
+            const CALLS: u64 = 20_000;
+            for (method, params) in [
+                ("swarm.status", serde_json::json!({"swarm_id": SWARM})),
+                ("swarm.list", serde_json::json!({})),
+            ] {
+                let mut times = Vec::new();
+                for _ in 0..7 {
+                    let mut kit = Kit::over(one_swarm());
+                    kit.engine.limits.tick_interval = std::time::Duration::from_secs(3_600);
+                    for conn in 10..40 {
+                        kit.connect(conn, if conn % 2 == 0 { OPERATOR } else { DRIVER }, 1);
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    for n in 0..CALLS {
+                        let frame = serde_json::json!({"id": n + 1, "method": method,
+                            "params": params});
+                        kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                        tx.send(ToService::Frame {
+                            conn: 10 + n % 30,
+                            payload: serde_json::to_vec(&frame).unwrap(),
+                            id: Some(n + 1),
+                        })
+                        .unwrap();
+                    }
+                    drop(tx);
+                    let began = Instant::now();
+                    run_engine(kit.engine, rx);
+                    times.push(began.elapsed().as_micros() * 1_000 / u128::from(CALLS));
+                }
+                times.sort_unstable();
+                println!("MEASURED {method}: {times:?} ns for each call");
+            }
+        }
+
+        /// The stop and the end of everybody who could send arrive together: that is an orderly
+        /// stop, also with a request that still waits.
+        #[test]
+        fn a_stop_that_comes_with_the_end_of_the_channel_is_in_order() {
+            for waits in [false, true] {
+                let mut kit = Kit::over(one_swarm());
+                let mut received = kit.received.remove(&OPERATOR).unwrap();
+                let (tx, rx) = mpsc::channel();
+                if waits {
+                    let request =
+                        serde_json::json!({"id": 1, "method": "swarm.list", "params": {}});
+                    kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                    let sent = tx.send(ToService::Frame {
+                        conn: OPERATOR,
+                        payload: serde_json::to_vec(&request).unwrap(),
+                        id: Some(1),
+                    });
+                    assert!(sent.is_ok());
+                }
+                let deadline = Instant::now() + std::time::Duration::from_secs(20);
+                assert!(tx.send(ToService::Shutdown { deadline }).is_ok());
+                drop(tx);
+                let report = run_engine(kit.engine, rx);
+                assert!(report.drained, "{waits}");
+                assert_eq!(matches!(received.try_recv(), Ok(Out::Frame(_))), waits);
+            }
+        }
+
+        /// More arrives than the loop takes at once. Wherever a request, the end of a connection
+        /// and the stop stand then, none of them is lost.
+        #[test]
+        fn no_message_is_lost_when_many_arrive_together() {
+            let first = MESSAGES_AT_ONCE - 1;
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                for before in [first - 2, first - 1, first, first + 1, 2 * first + 1] {
+                    let mut kit = Kit::over(one_swarm());
+                    let mut received = kit.received.remove(&OPERATOR).unwrap();
+                    let global = kit.engine.global.clone();
+                    let (tx, rx) = mpsc::channel();
+                    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                    for _ in 0..before {
+                        assert!(tx.send(ToService::Wake).is_ok());
+                    }
+                    for what in order {
+                        let request =
+                            serde_json::json!({"id": 1, "method": "swarm.list", "params": {}});
+                        let message = match what {
+                            0 => {
+                                global.queued.fetch_add(1, Ordering::AcqRel);
+                                ToService::Frame {
+                                    conn: OPERATOR,
+                                    payload: serde_json::to_vec(&request).unwrap(),
+                                    id: Some(1),
+                                }
+                            }
+                            1 => ToService::Closed { conn: DRIVER },
+                            _ => ToService::Shutdown { deadline },
+                        };
+                        assert!(tx.send(message).is_ok());
+                    }
+                    drop(tx);
+                    let at = format!("{order:?} after {before}");
+                    let mut report = run_engine(kit.engine, rx);
+                    assert!(report.drained, "{at}");
+                    // What closed before the stop has ended: nothing is left to end.
+                    let place = |what| order.iter().position(|w| *w == what);
+                    if place(1) < place(2) {
+                        let left = report.service.end_connection(ConnectionId(DRIVER));
+                        assert!(left.is_empty(), "{at}");
+                    }
+                    assert!(matches!(received.try_recv(), Ok(Out::Frame(_))), "{at}");
+                    assert_eq!(global.queued.load(Ordering::Acquire), 0, "{at}");
+                }
+            }
+        }
+
         /// The service thread settles by itself, and a kernel that is told to stop answers what
         /// waits for that.
         #[test]
@@ -2543,10 +3113,64 @@ mod tests {
             assert!(v["result"]["swarms"].is_array(), "{v}");
         }
 
-        /// What waits is counted and gets an answer when the kernel stops, and it goes with its
-        /// connection.
+        /// SPEC §13.7: what an observer asks is served only when nobody else waits, however early
+        /// it came.
         #[test]
-        fn what_waits_ends_with_its_connection_and_with_the_kernel() {
+        fn an_observer_waits_until_nobody_else_does() {
+            let mut kit = Kit::over(one_swarm());
+            let ask = |id: u64| {
+                serde_json::to_vec(
+                    &serde_json::json!({"id": id, "method": "swarm.list", "params": {}}),
+                )
+                .unwrap()
+            };
+            let shadow = |kit: &mut Kit, id: u64| {
+                let global = &kit.engine.global;
+                global.queued.fetch_add(1, Ordering::AcqRel);
+                global.shadow_queued.fetch_add(1, Ordering::AcqRel);
+                lock(&global.shadow_frames).push_back(ShadowFrame {
+                    conn: OBSERVER,
+                    payload: ask(id),
+                    id: Some(id),
+                });
+            };
+            shadow(&mut kit, 1);
+            shadow(&mut kit, 2);
+            let main = |kit: &mut Kit, conn: u64, id: u64| {
+                kit.engine.global.queued.fetch_add(1, Ordering::AcqRel);
+                kit.engine.arrives(conn, ask(id), Some(id));
+            };
+            main(&mut kit, OPERATOR, 3);
+            main(&mut kit, DRIVER, 4);
+            kit.engine.limits.tick_interval = Duration::from_secs(3_600);
+            let mut beat = Beat::new();
+            let mut order = Vec::new();
+            let mut step = |kit: &mut Kit| {
+                kit.engine.round(&mut beat);
+                for conn in [OPERATOR, DRIVER, OBSERVER] {
+                    if kit.answer(conn).is_some() {
+                        order.push(conn);
+                    }
+                }
+            };
+            for _ in 0..3 {
+                step(&mut kit);
+            }
+            // One that comes later still goes first.
+            main(&mut kit, OPERATOR, 5);
+            for _ in 0..3 {
+                step(&mut kit);
+            }
+            assert_eq!(order[2..], [OBSERVER, OPERATOR, OBSERVER]);
+            assert!(!order[..2].contains(&OBSERVER), "{order:?}");
+            assert_eq!(kit.engine.global.shadow_queued.load(Ordering::Acquire), 0);
+            assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
+        }
+
+        /// What waits is counted. It gets an answer when the kernel stops, and it is carried out
+        /// when its client is gone (SPEC §8); only then the connection ends.
+        #[test]
+        fn what_waits_outlasts_its_connection_but_not_the_kernel() {
             for stops in [true, false] {
                 let mut kit = Kit::over(one_swarm());
                 kit.engine.closed(DRIVER);
@@ -2562,6 +3186,12 @@ mod tests {
                     assert_eq!(kit.take(OPERATOR), ["internal", "internal"]);
                 } else {
                     kit.engine.closed(OPERATOR);
+                    assert_eq!(kit.engine.parked.len(), 2);
+                    assert!(kit.engine.conns.contains_key(&OPERATOR));
+                    for _ in 0..20 {
+                        kit.turn();
+                    }
+                    assert!(!kit.engine.conns.contains_key(&OPERATOR));
                 }
                 assert!(kit.engine.parked.is_empty());
                 assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);

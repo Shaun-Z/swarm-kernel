@@ -19,6 +19,10 @@ use crate::service::{Service, Store, Together};
 /// The events of one step: it ends after this time, or after so many, whichever comes first.
 const STEP_MS: u64 = 25;
 const STEP_EVENTS: usize = 512;
+/// So many passes in a row may leave out a Swarm in which so many attachments end meanwhile. One
+/// connection that closes is no reason to wait, however long it takes to settle.
+const MISSED: u32 = 2;
+const ENDS: u32 = 3;
 /// A try costs as much as the Swarm has leases, so nobody makes the kernel try without a pause.
 pub(crate) const RETRY_MS: u64 = 1_000;
 
@@ -35,6 +39,9 @@ pub(crate) struct Unsettled {
     failed: BTreeMap<SwarmId, KernelError>,
     /// When a try failed last, also one of the timer for another reason.
     tried: BTreeMap<SwarmId, MonoMs>,
+    /// The Swarms where an attachment ended with its connection since the last pass that reached
+    /// them: how many passes have left them out since, and how many attachments ended.
+    missed: BTreeMap<SwarmId, (u32, u32)>,
 }
 
 impl Unsettled {
@@ -70,6 +77,29 @@ impl Unsettled {
         }
     }
 
+    /// A pass has ended and has left out `these`.
+    pub(crate) fn passed(&mut self, these: &BTreeSet<SwarmId>) {
+        self.missed.retain(|s, (passes, _)| {
+            *passes = passes.saturating_add(1);
+            these.contains(s)
+        });
+    }
+
+    /// An attachment to `swarm` ended with its connection.
+    fn ended(&mut self, swarm: SwarmId) {
+        let (_, ends) = self.missed.entry(swarm).or_default();
+        *ends = ends.saturating_add(1);
+    }
+
+    fn missed_often(&self, swarm: &SwarmId) -> bool {
+        (self.missed.get(swarm)).is_some_and(|(passes, ends)| *passes >= MISSED && *ends >= ENDS)
+    }
+
+    /// Whether the next pass must not leave out some Swarm.
+    pub(crate) fn owes(&self) -> bool {
+        self.missed.keys().any(|s| self.missed_often(s))
+    }
+
     /// `swarm` has no lease of a closed connection left.
     fn done(&mut self, swarm: &SwarmId) {
         self.failed.remove(swarm);
@@ -94,8 +124,15 @@ impl<S: Store> Service<S> {
     /// A transport connection closed: its attachments end now. Their leases lapse with
     /// [`Self::settle_some`], Swarm by Swarm.
     pub fn connection_ended(&mut self, connection: ConnectionId) {
+        self.end_connection(connection);
+    }
+
+    /// [`Self::connection_ended`], with the Swarms to which it was attached.
+    pub fn end_connection(&mut self, connection: ConnectionId) -> Vec<SwarmId> {
         let now = self.mono();
-        for swarm in self.end_attachments(connection) {
+        let swarms = self.end_attachments(connection);
+        for swarm in swarms.iter().copied() {
+            self.unsettled.ended(swarm);
             // One that has just failed keeps its pause, and the next try is for these leases too.
             let kept = self.unsettled.failed.contains_key(&swarm)
                 && self.unsettled.tried(&swarm, now, RETRY_MS);
@@ -103,6 +140,12 @@ impl<S: Store> Service<S> {
                 self.unsettled.wait(swarm);
             }
         }
+        swarms
+    }
+
+    /// The Swarm of the next [`Self::settle_some`].
+    pub fn settles_next(&self) -> Option<SwarmId> {
+        (self.unsettled.sending).or_else(|| self.unsettled.waiting.front().copied())
     }
 
     /// As [`Self::connection_ended`], with everything that follows from it, and all events.
@@ -216,6 +259,15 @@ impl<S: Store> Service<S> {
         }
         touched.retain(|s| self.is_unsettled(s));
         touched
+    }
+
+    /// Whether a `driver.attach` to `swarm` has to wait until a pass has reached the Swarm.
+    /// Otherwise drivers that attach and close all the time would keep its messages from ever
+    /// ending: only the end of an attachment, or a try after a failure, makes a pass leave it out.
+    /// It counts for the Swarm, whichever driver and connection it was. While attaches wait, only
+    /// the attachments that are there can end, so one of the next passes reaches it.
+    pub fn awaits_pass(&self, swarm: &SwarmId) -> bool {
+        self.unsettled.missed_often(swarm)
     }
 
     /// Whether [`Self::settle_some`] is not through with `swarm`.
