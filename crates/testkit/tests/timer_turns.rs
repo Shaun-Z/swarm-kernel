@@ -16,6 +16,7 @@ mod tests {
     };
     use swarm_kernel_core::traits::ControlStore as _;
     use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::pass::Next;
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM, merge};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -277,6 +278,25 @@ mod tests {
         assert_eq!(h.service.store().swarms_with_work(), Ok(BTreeSet::new()));
         assert!(!noticed(&h));
         pass(&mut h);
+        assert!(noticed(&h));
+    }
+
+    /// A pass leaves out a Swarm that the kernel has not settled after its driver went away. Its
+    /// turn is not used up by that (SPEC §14.2).
+    #[test]
+    fn a_swarm_that_was_left_out_keeps_its_turn() {
+        let mut h = world(OTHERS, &json!({}));
+        assert_eq!(commit(&h, ENDED), 1);
+        h.service.connection_ended(ConnectionId(1));
+        assert!(h.service.is_unsettled(&swarm()));
+        let whole = |h: &mut H| while h.service.slice().1 == Next::GoOn {};
+        whole(&mut h);
+        assert!(!noticed(&h));
+        while h.service.is_settling() {
+            h.service.settle_some();
+        }
+        assert!(!noticed(&h));
+        whole(&mut h);
         assert!(noticed(&h));
     }
 
