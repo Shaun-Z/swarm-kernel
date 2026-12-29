@@ -11,7 +11,7 @@ mod tests {
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -711,6 +711,37 @@ mod tests {
 
     // ------------------------------------------------------------ unknown ends
 
+    /// A call goes on for 10 s and then ends. `before` was taken before the program started, so it
+    /// proves that the call did not give up early. `reached` was taken when the program had just
+    /// reached the other side, so its own time was running by then: the start of the program, which
+    /// can take seconds on a loaded machine, is no part of the upper bound.
+    fn took_its_time(what: &str, before: Instant, reached: Instant, end: Instant) {
+        let (whole, own) = (end.duration_since(before), end.duration_since(reached));
+        assert!(
+            whole >= Duration::from_millis(9_500),
+            "{what}: gave up {whole:?} after its start"
+        );
+        assert!(
+            own < Duration::from_secs(13),
+            "{what}: ended {own:?} after its first try, {whole:?} after its start"
+        );
+    }
+
+    /// A kernel that closes the first connection and is gone from then on. The second value says
+    /// when that connection came.
+    fn vanishing(w: &Pair) -> (PathBuf, Receiver<Instant>) {
+        let (home, listener) = w.detour("k.sock");
+        let (tell, first) = channel();
+        let found = home.join("discovery.json");
+        std::thread::spawn(move || {
+            let connection = listener.accept().unwrap();
+            tell.send(Instant::now()).unwrap();
+            std::fs::remove_file(found).unwrap();
+            drop(connection);
+        });
+        (home, first)
+    }
+
     /// The answer to a `send` is lost, or the credential ends before it. Then the program says
     /// what this call got, and the key makes one message of all tries.
     #[test]
@@ -728,12 +759,15 @@ mod tests {
         // The answer is lost, and the kernel is not to be found any more.
         let found = home.join("discovery.json");
         let (hidden, away) = (found.clone(), home.join("away"));
+        let (tell, arrived) = channel();
         relay.lose("message.send", move || {
+            tell.send(Instant::now()).unwrap();
             std::fs::rename(hidden, away).unwrap()
         });
-        let start = Instant::now();
+        let before = Instant::now();
         let lost = through.send(&note("bob", "one"));
-        assert!(start.elapsed() < Duration::from_secs(13));
+        let end = Instant::now();
+        took_its_time("lost", before, arrived.recv().unwrap(), end);
         assert_eq!(
             (lost.code, lost.status()),
             (5, Caller::Command.words().send_unknown)
@@ -741,16 +775,25 @@ mod tests {
         assert_eq!(lost.v["this_call"], "no_answer");
         let input = with(note("bob", "one"), "retry_key", lost.key());
         // Each of these waits for the kernel until its time is up.
-        let start = Instant::now();
+        type Call<'a> = &'a dyn Fn(&Shell) -> Ran;
+        let waits = |what: &str, (home, first): (PathBuf, Receiver<Instant>), call: Call| {
+            let before = Instant::now();
+            let ran = call(&alice.through(&home));
+            let end = Instant::now();
+            let reached = first.recv_timeout(HANG_LIMIT).expect(what);
+            took_its_time(what, before, reached, end);
+            ran
+        };
+        let [one, other, third] = [(); 3].map(|()| vanishing(&w));
         let [away, two, inbox] = std::thread::scope(|s| {
+            let (waits, input) = (&waits, &input);
             [
-                s.spawn(|| through.send(&input)),
-                s.spawn(|| through.send(&note("bob", "two"))),
-                s.spawn(|| through.run(&["inbox"])),
+                s.spawn(move || waits("with a key", one, &|a| a.send(input))),
+                s.spawn(move || waits("no key", other, &|a| a.send(&note("bob", "two")))),
+                s.spawn(move || waits("inbox", third, &|a| a.run(&["inbox"]))),
             ]
             .map(|t| t.join().unwrap())
         });
-        assert!(start.elapsed() < Duration::from_secs(13));
         assert_eq!((away.code, away.key()), (5, lost.key()));
         assert_eq!(away.v["this_call"], "not_reached");
         // Without a key nothing was sent, and that is another code.
@@ -1027,7 +1070,8 @@ mod tests {
         let start = Instant::now();
         let ran = alice.command(&["send"]).stdin(tty).output().unwrap();
         refused(&Ran::of(ran), texts::INPUT_TERMINAL);
-        assert!(start.elapsed() < Duration::from_secs(20));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
 
         // The other commands do not touch the input: an open pipe holds none of them up.
         let mut open = alice
