@@ -3689,11 +3689,16 @@ mod tests {
                 let me = kit.engine.conns[&OPERATOR].place(OPERATOR);
                 kit.engine
                     .charge(&me, |_| std::thread::sleep(Duration::from_millis(600)));
-                let stop = serde_json::json!({"swarm_id": SWARM, "member_id": "bob",
-                    "scope": "stop_all", "operation_id": "stop"});
+                let stop = serde_json::json!({"swarm_id": SWARM, "scope": "stop_all",
+                    "operation_id": "stop"});
                 kit.waits(OPERATOR, 1, "member.terminate", &stop);
                 let (mut beat, sent, mut runs) = (Beat::new(), Instant::now(), 2);
-                while kit.answer(OPERATOR).is_none() {
+                loop {
+                    if let Some(answer) = kit.answer(OPERATOR) {
+                        assert_eq!(answer, "ok", "{others} other payers");
+                        break;
+                    }
+                    assert!(sent.elapsed() < Duration::from_secs(120), "no stop answer");
                     kit.engine.round(&mut beat);
                     runs += 1;
                     // Whoever has been answered asks again.
