@@ -205,6 +205,83 @@ mod tests {
         assert_eq!(count(&h, &of("uncertain")), all);
     }
 
+    /// Of both Swarms more is over than one pass takes, and the driver of one of them has just gone.
+    /// While that one is not settled, it takes no place from the other one (SPEC §14.2).
+    #[test]
+    fn a_swarm_that_is_not_settled_takes_no_place() {
+        let waiting = json!({"state": "unavailable", "reason": "overloaded", "since_ms": NOW,
+            "reported_at_ms": NOW, "retry_after_ms": MINUTE, "wait_end_ms": NOW + MINUTE});
+        let digest = &format!("sha256:{}", "b".repeat(64));
+        let (mut waits, mut intents) = (serde_json::Map::new(), Vec::new());
+        for (n, swarm) in [SWARM, OTHER].iter().enumerate() {
+            for m in 0..MEMBERS {
+                waits.insert(format!("{swarm}/m{m}"), waiting.clone());
+                intents.push(
+                    json!({"intent_id": format!("int_0{n}{m:024}"), "kind": "create",
+                    "swarm_id": swarm, "member_id": format!("m{m}"), "state": "pending",
+                    "origin": "apply", "replay_key": format!("new-{m}"),
+                    "expires_at_ms": NOW + 60 * MINUTE, "launch_digest": digest,
+                    "prompt_digest": digest}),
+                );
+            }
+        }
+        let leased = "deliveries WHERE state = 'dispatching' AND swarm";
+        let queued = "deliveries WHERE state = 'queued' AND swarm";
+        for (more, lease, minutes, what) in [
+            (json!({}), Some("driver.lease"), 5, leased),
+            (json!({}), None, 31, queued),
+            (
+                json!({"availability": waits}),
+                None,
+                1,
+                "availability WHERE wait_end IS NOT NULL AND swarm_id",
+            ),
+            (
+                json!({"intents": intents}),
+                Some("driver.intents"),
+                5,
+                "intents WHERE state = 'dispatching' AND swarm_id",
+            ),
+        ] {
+            let mut h = world(more);
+            let by = |h: &mut H, connection: u64, method: &str, p: &Value| {
+                let caller = h.caller("driver").expect("caller");
+                let r = h.call(&caller.on(ConnectionId(connection)), method, p);
+                r.ok().cloned().unwrap_or_else(|| panic!("{method} {r:?}"))
+            };
+            let attach = json!({"swarm_id": OTHER, "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "again"});
+            by(&mut h, 2, "driver.attach", &attach);
+            for (n, (swarm, of)) in [SWARM, OTHER].iter().zip(1..).enumerate() {
+                for m in (1..MEMBERS).filter(|_| what.starts_with("deliveries")) {
+                    let p = json!({"swarm_id": swarm, "to": format!("m{m}"), "thread_id": "t",
+                        "from": {"session_id": session(n, 0), "epoch": 1}, "summary": "s",
+                        "body": "x", "idempotency_key": format!("k{m}")});
+                    by(&mut h, of, "message.send", &p);
+                }
+                if let Some(method) = lease {
+                    let mut p = json!({"max": 64});
+                    if method == "driver.intents" {
+                        p["swarm_id"] = json!(swarm);
+                    }
+                    for _ in 0..MEMBERS.div_ceil(64) {
+                        by(&mut h, of, method, &p);
+                    }
+                }
+            }
+            let of = |h: &H, swarm: &str| count(h, &format!("{what} = '{swarm}'"));
+            let both = [SWARM, OTHER].map(|s| of(&h, s));
+            assert!(
+                both[0] >= MEMBERS - 1 && both[0] == both[1],
+                "{what} {both:?}"
+            );
+            h.clock.advance(minutes * MINUTE);
+            h.service.connection_ended(ConnectionId(2));
+            assert_eq!(pass(&mut h), Next::Later, "{what}");
+            assert_eq!([SWARM, OTHER].map(|s| of(&h, s)), [0, both[1]], "{what}");
+        }
+    }
+
     /// How often each value stands in the column `what`.
     fn kinds(h: &H, what: &str, from: &str) -> Vec<(String, i64)> {
         let db = ledger(h);
