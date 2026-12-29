@@ -326,6 +326,42 @@ mod tests {
         );
     }
 
+    /// How much is read to answer that does not grow with the open Swarms, and is the same for the
+    /// name of an open Swarm of others as for an unknown one.
+    #[test]
+    fn the_question_who_waits_costs_the_same_for_every_swarm() {
+        let mut h = leased(&[]);
+        for n in 1..SWARMS {
+            let caller = who(&h, "driver", 10 + u64::try_from(n).expect("small"));
+            let p = json!({"swarm_id": ids()[n], "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": format!("again{n}")});
+            let r = h.call(&caller, "driver.attach", &p);
+            assert!(r.ok().is_some(), "{:?}", r.result);
+        }
+        let steps = h.service.store_mut().count_steps().expect("steps");
+        let cost = |h: &mut H, name: &str, method: &str, p: &Value| {
+            steps.store(0, Ordering::Relaxed);
+            let waits = waits(h, name, method, p).len();
+            (waits, steps.load(Ordering::Relaxed))
+        };
+        let list = json!({});
+        h.service.connection_ended(ConnectionId(1));
+        let (one, of_one) = cost(&mut h, "operator", "swarm.list", &list);
+        let (_, few) = cost(&mut h, "one", "swarm.list", &list);
+        for n in 1..SWARMS {
+            let connection = ConnectionId(10 + u64::try_from(n).expect("small"));
+            h.service.connection_ended(connection);
+        }
+        let (all, of_all) = cost(&mut h, "operator", "swarm.list", &list);
+        assert_eq!((one, all), (1, SWARMS));
+        assert!(of_one > 0, "nothing was read");
+        assert_eq!(of_one, of_all);
+        assert_eq!(cost(&mut h, "one", "swarm.list", &list), (1, few));
+        let [theirs, unknown] = [ids()[2].as_str(), "swarm_7123456789ABCDEFGHJKMNPQRS"]
+            .map(|id| cost(&mut h, "one", "swarm.status", &json!({"swarm_id": id})));
+        assert_eq!(theirs, unknown);
+    }
+
     /// Requests that name something of `swarm`, itself or through a record, each with the name of a
     /// caller who does not see it. `ids` are a delivery, an intent and a window of it.
     fn strange(

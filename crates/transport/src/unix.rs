@@ -188,9 +188,16 @@ enum Parked {
         method: Method,
         params: Box<Params>,
         waits_for: Vec<SwarmId>,
+        /// Every Swarm that it was found to wait for since it was parked.
+        waited: BTreeSet<SwarmId>,
     },
     /// It came behind a parked request of its connection, and nothing overtakes there.
     Frame { payload: Vec<u8>, id: Option<u64> },
+}
+
+/// Whether one of `parked` has waited for `swarm`.
+fn awaited<'a>(mut parked: impl Iterator<Item = &'a (u64, Parked)>, swarm: &SwarmId) -> bool {
+    parked.any(|(_, p)| matches!(p, Parked::Request { waited, .. } if waited.contains(swarm)))
 }
 
 struct Engine<S: Store> {
@@ -255,14 +262,34 @@ impl<S: Store> Engine<S> {
     }
 
     /// Runs the first parked request that need not wait any more.
+    ///
+    /// Each one runs after a limited number of settling steps, whatever others do. It waits until
+    /// none of its Swarms is open at the same moment. A Swarm opens in two ways only:
+    /// - A connection with an attachment to it closes. The attachment ends with that, and a new
+    ///   one needs a `driver.attach`, which waits behind every older request that has waited for
+    ///   the Swarm ([`Self::attaches_early`]). So only the attachments that were there are left.
+    /// - A request asks for the first time for a Swarm that failed before. It does not try one for
+    ///   which a parked request has waited ([`Service::waits_beside`]).
+    ///
+    /// A Swarm for which it has not waited yet can hold it up once more, and is noted then. A step
+    /// settles the Swarm that waits longest or sends a part of a limited number of events.
+    ///
+    /// No two wait for each other: a request waits only for steps and for older ones, and it keeps
+    /// its place. For the same reason requests that keep coming do not hold up an attach.
     fn unpark(&mut self) {
         let mut held = BTreeSet::new();
-        let ready = self.parked.iter().position(|(conn, p)| {
+        let ready = (0..self.parked.len()).position(|at| {
+            let Some((conn, p)) = self.parked.get(at) else {
+                return false;
+            };
             // The first one of a connection holds back the others.
             held.insert(*conn)
                 && match p {
-                    Parked::Request { waits_for, .. } => {
+                    Parked::Request {
+                        waits_for, params, ..
+                    } => {
                         !waits_for.iter().any(|s| self.service.is_unsettled(s))
+                            && !self.attaches_early(params, at)
                     }
                     Parked::Frame { .. } => true,
                 }
@@ -274,10 +301,20 @@ impl<S: Store> Engine<S> {
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
         match parked {
             Parked::Request {
-                id, method, params, ..
-            } => self.execute(conn, id, method, *params, Some(at)),
+                id,
+                method,
+                params,
+                waited,
+                ..
+            } => self.execute(conn, id, method, *params, Some((at, waited))),
             Parked::Frame { payload, id } => self.frame_at(conn, &payload, id, at),
         }
+    }
+
+    /// Whether `params` attach to a Swarm for which a request before the place `at` has waited.
+    fn attaches_early(&self, params: &Params, at: usize) -> bool {
+        matches!(params, Params::DriverAttach(p)
+            if awaited(self.parked.iter().take(at), &p.swarm_id.0))
     }
 
     /// Answers what is still parked after the drain deadline: `internal`.
@@ -478,8 +515,15 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                     return;
                 };
-                let waits_for = self.service.waits_for(caller, &params, true);
-                if waits_for.is_empty() {
+                let parked = &self.parked;
+                let waits_for = (self.service)
+                    .waits_beside(caller, &params, true, |s| awaited(parked.iter(), s));
+                // A driver that may not see the Swarm need not wait, and learns nothing of it. So
+                // that is read whether somebody waits or not.
+                let early = matches!(&params, Params::DriverAttach(p)
+                    if self.service.caller_sees_swarm(caller, &p.swarm_id.0))
+                    && self.attaches_early(&params, at);
+                if waits_for.is_empty() && !early {
                     self.execute(conn, req, method, params, None);
                 } else {
                     let params = Box::new(params);
@@ -487,6 +531,7 @@ impl<S: Store> Engine<S> {
                         id: req,
                         method,
                         params,
+                        waited: waits_for.iter().copied().collect(),
                         waits_for,
                     };
                     self.park(at, conn, parked);
@@ -495,9 +540,16 @@ impl<S: Store> Engine<S> {
         }
     }
 
-    /// Runs a request that has asked for whom it has to wait. One that was parked at `at` can
-    /// have to wait again.
-    fn execute(&mut self, conn: u64, req: u64, method: Method, params: Params, at: Option<usize>) {
+    /// Runs a request that has asked for whom it has to wait. One that was `parked` at a place,
+    /// where it has waited for these Swarms, can have to wait again.
+    fn execute(
+        &mut self,
+        conn: u64,
+        req: u64,
+        method: Method,
+        params: Params,
+        parked: Option<(usize, BTreeSet<SwarmId>)>,
+    ) {
         let budget = self.budget();
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
@@ -508,15 +560,17 @@ impl<S: Store> Engine<S> {
             close(&shared);
             return;
         };
-        if let Some(at) = at {
+        if let Some((at, mut waited)) = parked {
             let waits_for = self.service.waits_for(&caller, &params, false);
             if !waits_for.is_empty() {
+                waited.extend(waits_for.iter().copied());
                 let params = Box::new(params);
                 let parked = Parked::Request {
                     id: req,
                     method,
                     params,
                     waits_for,
+                    waited,
                 };
                 self.park(at, conn, parked);
                 return;
@@ -1544,6 +1598,8 @@ mod tests {
         const OPERATOR: u64 = 1;
         const DRIVER: u64 = 2;
         const OBSERVER: u64 = 3;
+        /// Another connection of the driver, whose leases stay.
+        const STAYS: u64 = 4;
 
         struct Kit<S: Store = MemoryStore> {
             engine: Engine<S>,
@@ -1964,13 +2020,16 @@ mod tests {
             }
         }
 
-        fn pass_beside(fails: bool) {
-            use swarm_kernel_core::delivery::DeliveryState;
+        /// Four Swarms with a lease of the driver in each. Its connection [`DRIVER`] has the first
+        /// three, `STAYS` the last one.
+        fn four_swarms() -> (
+            Harness<swarm_kernel_testkit::backend::SqliteStore>,
+            Vec<String>,
+            Vec<swarm_kernel_core::ids::DeliveryId>,
+        ) {
             use swarm_kernel_core::ids::DeliveryId;
             use swarm_kernel_testkit::backend::SqliteStore;
             use swarm_kernel_testkit::vectors::authority_harness;
-            /// The connection of the driver whose leases stay.
-            const STAYS: u64 = 4;
             let ids: Vec<String> = (1..4)
                 .map(|i| format!("swarm_00{i:024}"))
                 .chain([SWARM.to_owned()])
@@ -2037,6 +2096,13 @@ mod tests {
                     }
                 }
             }
+            (h, ids, leases)
+        }
+
+        fn pass_beside(fails: bool) {
+            use swarm_kernel_core::delivery::DeliveryState;
+            use swarm_kernel_testkit::backend::SqliteStore;
+            let (mut h, _, leases) = four_swarms();
             let held = |s: &Service<SqliteStore>| {
                 let state = |id| s.delivery_status(id).unwrap().unwrap().state;
                 leases
@@ -2094,6 +2160,176 @@ mod tests {
             } else {
                 assert_eq!((ends, tries), (vec![false, true, false, false], 0));
             }
+        }
+
+        const TWO: [&str; 2] = [
+            "swarm_00000000000000000000000001",
+            "swarm_00000000000000000000000002",
+        ];
+
+        /// Two Swarms without members, and a driver with neither of them.
+        fn two_swarms() -> Kit {
+            use swarm_kernel_testkit::vectors::authority_harness;
+            let op = "op_0123456789ABCDEFGHJKMNPQRS";
+            let kernel = serde_json::json!({"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1});
+            let h = authority_harness::<MemoryStore>(&serde_json::json!({
+                "principals": {
+                    "op": {"kind": "operator", "id": op, "scopes": TWO},
+                    "drv": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": TWO, "capabilities": ["ack"]},
+                    "far": {"kind": "driver", "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": [], "capabilities": ["ack"]},
+                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": TWO}},
+                "authority": {TWO[0]: kernel, TWO[1]: kernel}}))
+            .unwrap();
+            let far = h.caller("far").unwrap();
+            let mut kit = Kit::over(h);
+            kit.principals.insert(FAR, far);
+            kit.connect(FAR, FAR, 1);
+            kit
+        }
+
+        /// The driver that has none of the Swarms.
+        const FAR: u64 = 5;
+
+        impl<S: Store + FixtureStore> Kit<S> {
+            /// `method` on a new connection of `who`.
+            fn ask(&mut self, conn: u64, who: u64, method: &str, params: serde_json::Value) {
+                self.connect(conn, who, 1);
+                let frame = serde_json::json!({"id": conn, "method": method, "params": params});
+                let frame = serde_json::to_vec(&frame).unwrap();
+                self.engine.frame(conn, frame, Some(conn));
+            }
+
+            fn attach(&mut self, conn: u64, who: u64, swarm: &str) {
+                let p = serde_json::json!({"swarm_id": swarm, "worker_generation": 1,
+                    "binding_kinds": ["paseo"], "operation_id": format!("a{conn}")});
+                self.ask(conn, who, "driver.attach", p);
+            }
+
+            /// The code of the answer on `conn` since the last look, or `ok`.
+            fn answer(&mut self, conn: u64) -> Option<String> {
+                let received = self.received.get_mut(&conn).unwrap();
+                while let Ok(Out::Frame(bytes)) = received.try_recv() {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                    if v.get("id").is_some() {
+                        return Some(v["error"]["code"].as_str().unwrap_or("ok").to_owned());
+                    }
+                }
+                None
+            }
+
+            /// As the service thread does it, without the timer.
+            fn turn(&mut self) {
+                self.engine.settle();
+                self.engine.unpark();
+            }
+        }
+
+        /// A driver attaches on a new connection before it closes the last one, so that one of its
+        /// two Swarms is always open. A request that needs both of them settled gets its answer
+        /// after a few turns nevertheless (SPEC §7.1).
+        #[test]
+        fn a_driver_that_comes_and_goes_holds_up_nobody() {
+            let mut kit = two_swarms();
+            let one = |conn: u64| TWO[usize::try_from(conn % 2).unwrap()];
+            kit.attach(100, DRIVER, one(100));
+            kit.attach(101, DRIVER, one(101));
+            assert_eq!(kit.answer(100).as_deref(), Some("ok"));
+            assert_eq!(kit.answer(101).as_deref(), Some("ok"));
+            kit.engine.closed(100);
+            kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
+            let mut answered = None;
+            for turn in 1..=50_u64 {
+                let next = turn.saturating_add(101);
+                // The last one closes before the other Swarm is settled.
+                if kit.engine.conns.contains_key(&next.saturating_sub(1)) {
+                    kit.engine.closed(next.saturating_sub(1));
+                }
+                kit.turn();
+                if let Some(code) = kit.answer(6) {
+                    assert_eq!(code, "ok");
+                    answered = Some(turn);
+                    break;
+                }
+                kit.attach(next, DRIVER, one(next));
+            }
+            assert!(answered.is_some_and(|t| t <= 4), "{answered:?}");
+        }
+
+        /// The attach that waits for an older request comes right behind it, whatever else is
+        /// asked. A driver that may not see the Swarm does not wait at all.
+        #[test]
+        fn an_attach_waits_only_for_older_requests() {
+            let mut kit = two_swarms();
+            kit.attach(100, DRIVER, TWO[0]);
+            kit.attach(101, DRIVER, TWO[1]);
+            kit.engine.closed(100);
+            kit.engine.closed(101);
+            kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
+            kit.engine.settle();
+            // The first Swarm is settled, and only the older request keeps the driver out.
+            kit.attach(102, DRIVER, TWO[0]);
+            kit.attach(103, FAR, TWO[0]);
+            assert_eq!(kit.answer(102), None);
+            assert_eq!(kit.answer(103).as_deref(), Some("not_found"));
+            for conn in 10..20 {
+                kit.ask(conn, OPERATOR, "swarm.list", serde_json::json!({}));
+            }
+            kit.turn();
+            assert_eq!(kit.answer(6).as_deref(), Some("ok"));
+            assert_eq!(kit.answer(102), None);
+            kit.ask(20, OPERATOR, "swarm.list", serde_json::json!({}));
+            kit.turn();
+            assert_eq!(kit.answer(102).as_deref(), Some("ok"));
+            for _ in 10..20 {
+                kit.turn();
+            }
+            assert!((10..=20).all(|c| kit.answer(c).as_deref() == Some("ok")));
+            assert!(kit.engine.parked.is_empty());
+        }
+
+        /// The disk is full, so three Swarms cannot be settled, and each request that names one
+        /// makes the kernel try again. That does not hold up the one that needs all three.
+        #[test]
+        fn requests_that_try_again_hold_up_nobody() {
+            use swarm_kernel_testkit::store::points;
+            let (h, ids, _) = four_swarms();
+            let (faults, clock) = (h.faults.clone(), h.clock.clone());
+            faults.arm(points::APPLY, u32::MAX);
+            let mut kit = Kit::over(h);
+            kit.engine.closed(DRIVER);
+            kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
+            let mut answered = None;
+            for turn in 1..=50_u64 {
+                kit.turn();
+                if let Some(code) = kit.answer(6) {
+                    assert_eq!(code, "internal");
+                    answered = Some(turn);
+                    break;
+                }
+                clock.advance(500);
+                for (n, id) in (0..3).zip(&ids) {
+                    let conn = turn.saturating_mul(100).saturating_add(n);
+                    let p = serde_json::json!({"swarm_id": id});
+                    kit.ask(conn, OPERATOR, "swarm.status", p);
+                }
+            }
+            assert!(answered.is_some_and(|t| t <= 4), "{answered:?}");
+            // Nobody waits any more, so the next one tries again.
+            while !kit.engine.parked.is_empty() {
+                kit.turn();
+            }
+            faults.disarm(points::APPLY);
+            clock.advance(1_000);
+            kit.ask(7, OPERATOR, "swarm.list", serde_json::json!({}));
+            for _ in 0..4 {
+                kit.turn();
+            }
+            assert_eq!(kit.answer(7).as_deref(), Some("ok"));
         }
 
         /// The service thread settles by itself, and a kernel that is told to stop answers what

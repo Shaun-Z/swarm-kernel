@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::TerminateScope;
-use swarm_kernel_core::traits::{MonoMs, TransitionWrite};
+use swarm_kernel_core::traits::{MonoMs, Reader, TransitionWrite};
 use swarm_kernel_proto::envelope::{Named, Params};
 
 use crate::caller::{Caller, ConnectionId};
@@ -186,6 +186,19 @@ impl<S: Store> Service<S> {
     /// none of them. `new` when it asks for the first time: then a Swarm that could not be
     /// settled before is tried again, unless that was just now.
     pub fn waits_for(&mut self, caller: &Caller, params: &Params, new: bool) -> Vec<SwarmId> {
+        self.waits_beside(caller, params, new, |_| false)
+    }
+
+    /// [`Self::waits_for`] beside requests that wait already. `awaited` says for which Swarms one
+    /// of them has waited: such a Swarm is not tried again for a new request, or requests that
+    /// keep coming could keep it open for the older one. The timer tries it.
+    pub fn waits_beside(
+        &mut self,
+        caller: &Caller,
+        params: &Params,
+        new: bool,
+        awaited: impl Fn(&SwarmId) -> bool,
+    ) -> Vec<SwarmId> {
         if self.unsettled.is_idle() && self.unsettled.failed.is_empty() {
             return Vec::new();
         }
@@ -195,6 +208,7 @@ impl<S: Store> Service<S> {
             for swarm in &touched {
                 if self.unsettled.failed.contains_key(swarm)
                     && !self.unsettled.tried(swarm, now, RETRY_MS)
+                    && !awaited(swarm)
                 {
                     self.unsettled.wait(*swarm);
                 }
@@ -236,11 +250,29 @@ impl<S: Store> Service<S> {
     /// The unsettled Swarms that `params` can touch: the one that it names, itself or through a
     /// record, or else all. The caller may see each of them: for one that it may
     /// not see the answer is that of an unknown ID, and so is the time until it comes (SPEC §6).
-    fn touched(&self, caller: &Caller, params: &Params) -> Vec<SwarmId> {
+    ///
+    /// It reads as the caller, like the request itself: a damaged record of a Swarm that it may
+    /// not see is an unknown one and marks nothing (SPEC §15.11).
+    fn touched(&mut self, caller: &Caller, params: &Params) -> Vec<SwarmId> {
+        self.store.read_as(Some(Reader {
+            principal: caller.principal,
+            scopes: caller.scopes.clone(),
+        }));
+        let touched = self.touched_as_reader(caller, params);
+        self.store.read_as(None);
+        touched
+    }
+
+    fn touched_as_reader(&self, caller: &Caller, params: &Params) -> Vec<SwarmId> {
         let open: BTreeSet<SwarmId> = (self.unsettled.waiting.iter().copied())
             .chain(self.unsettled.sending)
             .chain(self.unsettled.failed.keys().copied())
             .collect();
+        // Once for all of them, whatever is named: how long it takes says nothing about a Swarm.
+        // The request itself asks again. Until then nobody has to wait less because that could
+        // not be read.
+        let granted: Option<BTreeSet<SwarmId>> = (self.store.granted_swarms(caller.principal).ok())
+            .map(|g| g.into_iter().chain(caller.scopes.iter().copied()).collect());
         // A record that is unknown is of no Swarm, as one of a Swarm that the caller may not see.
         // One that cannot be read counts as not named.
         let these = match params {
@@ -254,9 +286,7 @@ impl<S: Store> Service<S> {
         (open.into_iter())
             .filter(|s| these.as_ref().is_none_or(|these| *these == Some(*s)))
             .filter(|s| !self.is_damaged(s))
-            // The request itself asks again. Until then nobody has to wait less because that could
-            // not be read.
-            .filter(|s| self.is_granted(caller, s).unwrap_or(true))
+            .filter(|s| granted.as_ref().is_none_or(|granted| granted.contains(s)))
             .collect()
     }
 }
