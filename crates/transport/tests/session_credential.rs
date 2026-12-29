@@ -48,6 +48,10 @@ mod tests {
     const EXPIRED: u8 = 5;
     const REPLACED: u8 = 6;
     const REMOVED: u8 = 7;
+    /// Of a member of [`OTHER`], a Swarm that is not under the kernel.
+    const NATIVE: u8 = 8;
+    const OTHER: &str = "swarm_7123456789ABCDEFGHJKMNPQRS";
+    const CAROL: &str = "sess_4123456789ABCDEFGHJKMNPQRS";
 
     fn fixture() -> Value {
         json!({
@@ -64,8 +68,10 @@ mod tests {
                 "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}, OTHER: {"authority": "native", "native_mode": "off",
                 "mode_revision": 1}},
             "sessions": [
+                {"session_id": CAROL, "swarm_id": OTHER, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": BOB, "member_id": "bob", "driver_id": DRV_A, "epoch": 1}],
@@ -114,7 +120,7 @@ mod tests {
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
         /// The stored state of credential 1 once `serve` has returned.
-        first: std::sync::mpsc::Receiver<CredentialState>,
+        first: std::sync::Mutex<std::sync::mpsc::Receiver<CredentialState>>,
     }
 
     impl Kernel {
@@ -123,6 +129,8 @@ mod tests {
                 let _ = s.send(());
             }
             self.first
+                .get_mut()
+                .unwrap()
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the kernel stopped")
         }
@@ -141,7 +149,26 @@ mod tests {
     }
 
     fn start(tag: &str, limits: Limits) -> Kernel {
-        let mut store = authority_harness::<MemoryStore>(&fixture())
+        start_with(tag, limits, 0)
+    }
+
+    /// The credential of the `n`th further member.
+    const fn more(n: u8) -> u8 {
+        n.saturating_add(100)
+    }
+
+    /// With `members` more, each with a session and a credential ([`more`]).
+    fn start_with(tag: &str, limits: Limits, members: u8) -> Kernel {
+        let mut fixture = fixture();
+        let session = |n: u8| format!("sess_3123456789ABCDEFGHJKMNP{n:03}");
+        for n in 0..members {
+            let member = format!("m{n}");
+            let list = fixture["policy"]["members"].as_array_mut().unwrap();
+            list.push(json!({"member_id": member, "role_id": "plain"}));
+            let list = fixture["sessions"].as_array_mut().unwrap();
+            list.push(json!({"session_id": session(n), "member_id": member, "driver_id": DRV_A, "epoch": 1}));
+        }
+        let mut store = authority_harness::<MemoryStore>(&fixture)
             .unwrap()
             .service
             .into_store();
@@ -155,6 +182,10 @@ mod tests {
             store
                 .issue_credential(new(n, "alice", ALICE, issuer, NOW), WallMs(NOW))
                 .unwrap();
+        }
+        for n in 0..members {
+            let credential = new(more(n), &format!("m{n}"), &session(n), issuer, NOW);
+            store.issue_credential(credential, WallMs(NOW)).unwrap();
         }
         let gone = |c: &Credential| AuditEvent {
             kind: "credential.revoked",
@@ -176,6 +207,9 @@ mod tests {
         store
             .issue_credential(new(REMOVED, "bob", BOB, issuer, NOW), WallMs(NOW))
             .unwrap();
+        let mut native = new(NATIVE, "alice", CAROL, issuer, NOW);
+        native.credential.swarm = OTHER.parse().unwrap();
+        store.issue_credential(native, WallMs(NOW)).unwrap();
         // Lead's session is replaced; bob leaves the policy.
         let mut lead = swarm_kernel_core::traits::ControlStore::current_session(
             &store,
@@ -263,7 +297,7 @@ mod tests {
             clock,
             stop: Some(stop),
             thread: Some(thread),
-            first,
+            first: first.into(),
         }
     }
 
@@ -321,6 +355,16 @@ mod tests {
             let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
             self.0.read_exact(&mut buf).ok()?;
             serde_json::from_slice(&buf).ok()
+        }
+
+        /// Whether a call is answered. When the kernel has closed the connection, it is not.
+        fn answers(&mut self) -> bool {
+            let payload = json!({"id": 9, "method": "paseo.swarm.mode.get",
+                "params": {"swarm_id": SWARM}})
+            .to_string();
+            let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+            let sent = self.0.write_all(&[&len, payload.as_bytes()].concat());
+            sent.is_ok() && self.read().is_some()
         }
 
         /// How long until the kernel closed the connection without a byte.
@@ -431,6 +475,113 @@ mod tests {
         let mut op = Client::operator(&k);
         op.send(json!({"id": 2, "method": "paseo.swarm.mode.get", "params": {"swarm_id": SWARM}}));
         assert!(op.read().unwrap().get("result").is_some());
+    }
+
+    /// SPEC §8: 48 of 49 members are connected and at rest, and the last one gets in after about
+    /// a second. An operator gets in at once.
+    #[test]
+    fn one_more_member_than_places_gets_in() {
+        let k = start_with("one-more", Limits::default(), 49);
+        let mut held: Vec<Client> = (0..48)
+            .map(|n| Client::session(&k, more(n)).unwrap())
+            .collect();
+        let began = Instant::now();
+        let mut last = loop {
+            match Client::session(&k, more(48)) {
+                Ok(c) => break c,
+                Err(e) => assert_eq!(e["error"]["code"], json!("busy"), "{e}"),
+            }
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(Client::operator(&k));
+        assert!(last.answers());
+        let open = held.iter_mut().filter_map(|c| c.answers().then_some(()));
+        assert_eq!(open.count(), 47, "one had to go");
+    }
+
+    /// Four places for agents, and a kernel that has run for longer than an agent may rest.
+    fn four_places(tag: &str) -> Kernel {
+        let limits = Limits {
+            authenticated: 20,
+            ..Limits::default()
+        };
+        let k = start_with(tag, limits, 1);
+        std::thread::sleep(Duration::from_millis(1_200));
+        k
+    }
+
+    /// SPEC §8: the time of rest begins with the login, however long the kernel has run. So nobody
+    /// is closed for somebody else before the first request.
+    #[test]
+    fn a_new_connection_has_its_time() {
+        let k = four_places("own-time");
+        for _ in 0..20 {
+            let began = Instant::now();
+            let mut held: Vec<Client> = (0..4).map(|_| Client::session(&k, 1).unwrap()).collect();
+            let refused = Client::session(&k, more(0)).err();
+            if began.elapsed() < Duration::from_millis(900) {
+                let refused = refused.expect("everybody has just come");
+                assert_eq!(refused["error"]["code"], json!("busy"), "{refused}");
+                assert!(held.iter_mut().all(Client::answers));
+                return;
+            }
+        }
+        panic!("the host is too slow for this");
+    }
+
+    /// Nobody has to go for a login that is refused, whether the token is refused or only the
+    /// look at the Swarm behind it: the second one here is not under the kernel.
+    #[test]
+    fn a_refused_login_takes_no_place() {
+        let k = four_places("refused");
+        let mut held: Vec<Client> = (0..4).map(|_| Client::session(&k, 1).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(1_200));
+        for n in [NATIVE, REMOVED, REPLACED, REVOKED, EXPIRED] {
+            let refused = Client::session(&k, n).err().unwrap();
+            assert_eq!(refused["error"]["code"], json!("unauthenticated"));
+        }
+        assert!(held.iter_mut().all(Client::answers));
+        // One that is not refused does get a place.
+        assert!(Client::session(&k, more(0)).is_ok());
+    }
+
+    /// SPEC §8: with more members than places everybody gets on, when all work now and then.
+    #[test]
+    fn many_more_members_than_places_take_turns() {
+        const MEMBERS: u8 = 60;
+        const ROUNDS: usize = 3;
+        let k = start_with("turns", Limits::default(), MEMBERS);
+        let began = Instant::now();
+        // One login at a time: the limit of those without one is not what this is about.
+        let login = std::sync::Mutex::new(());
+        std::thread::scope(|s| {
+            for n in 0..MEMBERS {
+                let (k, login) = (&k, &login);
+                let enter = move || {
+                    let _one = login.lock();
+                    Client::session(k, more(n))
+                };
+                s.spawn(move || {
+                    for round in 0..ROUNDS {
+                        // In, one call, and then it keeps its connection until the kernel closes
+                        // it or nobody needs the place.
+                        loop {
+                            let late = began.elapsed() > Duration::from_secs(40);
+                            assert!(!late, "member {n} waits in round {round}");
+                            if let Ok(mut c) = enter()
+                                && c.answers()
+                            {
+                                let _ = c.0.set_read_timeout(Some(Duration::from_millis(1_500)));
+                                let _ = c.0.read(&mut [0u8; 1]);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// A revocation closes the credential's connections when it commits, not at

@@ -175,6 +175,13 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
         limits.unauthenticated = v;
     }
     if let Some(v) = size("authenticated_connections")? {
+        // Below that an operator and a driver could not be connected at the same time.
+        if v < Limits::FEWEST_CONNECTIONS {
+            return Err(format!(
+                "config.json: authenticated_connections must be at least {}",
+                Limits::FEWEST_CONNECTIONS
+            ));
+        }
         limits.authenticated = v;
     }
     if let Some(v) = size("in_flight_requests")? {
@@ -280,6 +287,19 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load(&home, Config::new(NodeId::from_u128(1))).is_ok());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// One place is kept for operators, so with 2 a driver could not connect beside one.
+    #[test]
+    fn fewer_than_three_connections_are_refused() {
+        let with = |n: u64| p(serde_json::json!({"format": 1, "authenticated_connections": n}));
+        assert_eq!(with(3).unwrap().limits.authenticated, 3);
+        for n in [1, 2] {
+            assert_eq!(
+                with(n).unwrap_err(),
+                "config.json: authenticated_connections must be at least 3"
+            );
+        }
     }
 
     #[test]

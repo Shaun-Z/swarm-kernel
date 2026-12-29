@@ -623,6 +623,31 @@ impl<S: Store> Service<S> {
         )
     }
 
+    /// The connections with an attachment.
+    pub fn attached(&self) -> BTreeSet<ConnectionId> {
+        let all = self
+            .attachments
+            .by_swarm
+            .values()
+            .flat_map(BTreeMap::values);
+        all.map(|a| a.connection).collect()
+    }
+
+    /// Whether the Swarm is under this kernel's authority. One that cannot be read is not.
+    pub fn serves_swarm(&self, swarm: &SwarmId) -> bool {
+        !self.is_damaged(swarm)
+            && matches!(self.store.authority(swarm), Ok(Some(r)) if r.authority == swarm_kernel_core::authority::Authority::Kernel)
+    }
+
+    /// How many Swarms under this kernel's authority are not in `but`, counted up to `most`.
+    pub fn served_beside(&self, but: &BTreeSet<SwarmId>, most: usize) -> usize {
+        let all = self.store.swarms().unwrap_or_default();
+        (all.iter().map(|s| s.swarm_id))
+            .filter(|s| !but.contains(s) && self.serves_swarm(s))
+            .take(most)
+            .count()
+    }
+
     /// Ends the attachments of `connection` (SPEC §14.2) and names their Swarms; other drivers'
     /// attachments stay (§15.4).
     pub(crate) fn end_attachments(&mut self, connection: ConnectionId) -> Vec<SwarmId> {

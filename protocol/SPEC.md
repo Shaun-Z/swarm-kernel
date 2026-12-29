@@ -195,6 +195,7 @@ Additional rules:
 
 - The handshake MUST complete within a deadline: by default 5,000 ms from accepting the connection to sending the `auth` result. On expiry the kernel closes the connection without a response.
 - The kernel caps concurrent unauthenticated connections, by default at 16. It closes connections beyond the cap immediately without reading from them.
+- After the login, the kernel can end the connection of an agent that has no work when somebody else needs the place. A client treats that as normal and connects again (§8).
 - **Capabilities.** A client declares capabilities in `hello.capabilities`, and the kernel echoes the subset that it accepts. Names that it does not accept for the role, unknown ones included, are ignored and not echoed. A client uses what belongs to a capability only after the echo (§15.15).
 
   | Capability | Roles | What it is for |
@@ -468,10 +469,32 @@ Defaults (configurable per kernel home):
 | Outbound queue per connection | 4 MiB of encoded frames | An event that would exceed it is dropped (events are best-effort, §9). A response that would exceed it closes the connection: the client is not reading. Never less than 2 × `max_frame` |
 | Write stall limit | 30,000 ms | A client that takes none of the bytes that wait for it for this long is closed. The time starts again whenever the operating system takes more bytes from the kernel. For that the client may first have to empty most of the socket's buffer, so one that reads very slowly can be closed too. Any other slow client stays connected as long as its answers fit in the outbound queue |
 | Close deadline | 5,000 ms | What a connection may still receive of the answers that were queued when the kernel closed it. After that they are dropped |
+| Answers for closed connections | 64 MiB together | What waits for clients whose connection is closed. When there is more, the connection that closed last gets only what its client takes at once |
 | Drain deadline at shutdown | 5,000 ms | See §12.1 |
 | Ledger retention | Unlimited (no pruning) | When set to N days, see the retention rules below |
 
 **Whose turn it is.** The kernel runs one request at a time. The requests of one connection run in the order in which they came; between connections the order of arrival does not count. One exception: a method whose answer or effect settles what became of earlier requests of the same principal runs behind all requests of that principal that the kernel had read before it, on whatever connection. Later ones do not hold it up. These methods are `driver.attach`, `operation.lookup`, and `session.credential.revoke` with `session`. So a `driver.report` finds its lease also when the driver has already logged in again, before the kernel has seen the end of the old connection, nothing that a look-up calls `absent` is carried out afterwards, and no credential of the session that the same principal had asked for before comes to life after the revocation. What another principal has asked for is not covered. A session that has ended gets no credential any more (§15.4). What the kernel has not read yet is not covered (§14.2). Everybody who waits gets the same time: first the principals among each other, with all session credentials of a Swarm together as one of them, then the members of that Swarm, then the connections of one principal or member. So more connections, more credentials or more requests give nobody more time. What an observer asks runs when nobody else waits (`EXT-PASEO.md` §13.7).
+
+**Which request finds a place.** Under the in-flight limit and the size of the queue there are these limits. A request beyond one of them gets `busy` with `retry_after_ms`, and the connection stays open. The kernel decides that when the request arrives. So nothing is stored, and no approval is used up.
+
+- Each authenticated connection has 8 places of its own, whatever others do. All other places are shared, and one principal has at most a quarter of them. All session credentials of a Swarm together count as one principal here too.
+- A request keeps its place until it has run, also when it has to wait for something else, and also when its connection is closed. All that a closed connection left counts as shared. While a principal has such requests and may take no shared place, its new connections have no places of their own. So a client that connects, sends and closes again and again does not fill the queue.
+- The requests that wait on one connection have at most 4 MiB together. A single one always fits.
+- Of the `message.send` requests of one driver, at most 8 for one session, 32 for one Swarm and 48 together wait at a time. The rest of its places is for its own work, such as `driver.report`.
+- The requests of observers have their own share (`EXT-PASEO.md` §13.7).
+
+**Which connection finds a place.** These limits hold beside the authenticated connection cap. Whoever finds no place gets `busy` as the `auth` error.
+
+- An operator has at most 8 connections. The last 4 places under the cap are only for operators with fewer than 3 connections, so an operator can log in whatever agents, drivers and observers do.
+- A driver has at most 8 connections. One with an attachment does not count.
+- Observers and session credentials have at most 4 each, and all session credentials together the cap minus 16 (§15.3).
+- Up to 8 places, and at most half of those that agents can have, stay free for the first agent of each Swarm under the authority of `kernel` that has no agent connected.
+
+**An agent without work can lose its connection.** When an agent finds no place, the kernel closes a connection of another agent for it. It does the same for an operator or a driver as long as more than 8 agents are connected. It closes only a connection without work: no request waits or runs, no answer is on its way, and no part of a frame has arrived. Its login or its last answer was at least one second ago. The kernel does not wait for that second when the connection has had a request, and its Swarm, or its member when both are of the same Swarm, has at least two connections more than the one that wants the place. It takes the connection from the Swarm with the most connections, there from the member with the most, and there the one that has rested longest.
+
+This end comes without a message, and a frame that the client sends at the same moment is not carried out. **A client MUST treat the end of a connection without work as normal:** it connects again when it needs the kernel, and tells nobody that its access has ended. Only a refused `auth` says that.
+
+These numbers are for the default limits. With another cap a sixteenth of it, at least 1, is kept for operators. The kernel refuses to start with a cap below 3, because an operator and a driver could not be connected at the same time. With another queue the 8 own places become at most half of its share for each connection.
 
 **A closed connection.** Whatever the reason, from the moment the kernel closes a connection it reads no further request from it, and its place under the connection caps is free at once, also when the client reads nothing. Requests it read before are carried out, and answers that are ready only then are lost. The Driver attachments of the connection end behind these requests (§14.2), so a `driver.report` that came before the close still finds its lease. A connection that has not authenticated has the handshake deadline as its limit: the kernel serves it one request at a time and its answers are short. Other connections and the shutdown (§12.1) never wait for a client that does not read.
 

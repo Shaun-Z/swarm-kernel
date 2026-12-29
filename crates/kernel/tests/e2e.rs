@@ -267,10 +267,13 @@ mod tests {
 
     #[test]
     fn the_authenticated_cap_closes_after_auth_with_busy() {
-        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 1})));
+        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 3})));
         let _kernel = home.serve();
         let (_, token) = home.principal("operator", None);
         let mut first = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
+        let _two: Vec<Client> = (0..2)
+            .map(|_| Client::connect(&home, "operator", &token).unwrap())
+            .collect();
         let err = Client::connect(&home, "operator", &token).err().unwrap();
         assert_eq!(code(&err), "busy");
         let reg = json!({"locator": "l", "team_id": "t", "operation_id": "o"});
@@ -657,12 +660,12 @@ mod tests {
     }
 
     /// A rotation or revocation closes the principal's connections although they send
-    /// nothing, and frees their slots (SPEC §12.2). With two slots, the new token can
-    /// connect only when the old connection is gone. A request on such a connection
+    /// nothing, and frees their slots (SPEC §12.2). With three slots, one of
+    /// them kept for operators, the new token can connect only when the old connection is gone. A request on such a connection
     /// is answered `unauthenticated`: see `ended_credentials` in the transport.
     #[test]
     fn rotation_and_revocation_end_live_connections() {
-        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 2})));
+        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 3})));
         let _kernel = home.serve();
         let mut s = setup(&home);
         // principal commands work while serve runs (a second process).

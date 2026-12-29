@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECTIONS};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MemberId, ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
@@ -27,6 +26,8 @@ use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc as amsc, oneshot, watch};
 
+use crate::places::{Acts, Ask, Places, Rules};
+use crate::seats::{self, Rest, Seat, Swarms, Verdict};
 use crate::turns::{Payer, Place, Turns};
 use crate::{Limits, Log};
 
@@ -56,7 +57,11 @@ struct Shared {
     /// Counted against the unauthenticated cap until authenticated or closed.
     counts_unauthenticated: AtomicBool,
     max_frame: AtomicU32,
+    /// The kernel closes a connection without work only under this lock, and a request gets in
+    /// only under it: so none is lost that got in.
     in_flight: Mutex<BTreeSet<u64>>,
+    /// A part of a frame has arrived.
+    partial: AtomicBool,
     /// An unauthenticated connection may have one request queued or executing.
     preauth_pending: AtomicBool,
     out: amsc::UnboundedSender<Out>,
@@ -71,11 +76,14 @@ struct Shared {
 
 /// Kernel-wide counters.
 struct Global {
+    /// The requests that wait or are parked, those of observers too.
     queued: AtomicUsize,
-    /// Observer requests waiting (also counted in `queued`).
-    shadow_queued: AtomicUsize,
+    /// Who may still add one, after the login.
+    places: Mutex<Places>,
     shadow_frames: Mutex<VecDeque<ShadowFrame>>,
     unauthenticated: AtomicUsize,
+    /// Bytes that wait for clients of closed connections.
+    left: AtomicUsize,
     shutting_down: AtomicBool,
 }
 
@@ -125,6 +133,18 @@ enum ToService {
     Shutdown {
         deadline: Instant,
     },
+}
+
+/// For whom a driver passes on a message. The service checks it later.
+fn acts(method: Method, params: &envelope::Object) -> Option<Acts> {
+    if method != Method::MessageSend {
+        return None;
+    }
+    let session = params.get("from")?.get("session_id")?;
+    Some(Acts {
+        swarm: params.get("swarm_id")?.as_str()?.parse().ok()?,
+        session: session.as_str()?.parse().ok()?,
+    })
 }
 
 /// Queues an encoded frame for a connection. An event that does not fit in the
@@ -202,6 +222,9 @@ struct ConnState {
     left: bool,
     /// Noted at the login ([`payer`]).
     pays: (Payer, Option<MemberId>),
+    /// When it logged in or got its last answer, and whether it has had one.
+    since: u64,
+    asked: bool,
 }
 
 impl ConnState {
@@ -277,6 +300,24 @@ struct Engine<S: Store> {
     log: Arc<dyn Log>,
 }
 
+impl<S: Store> Swarms for Service<S> {
+    fn has_authority(&self, swarm: &SwarmId) -> bool {
+        self.serves_swarm(swarm)
+    }
+
+    fn others(&self, but: &BTreeSet<SwarmId>, most: usize) -> usize {
+        self.served_beside(but, most)
+    }
+}
+
+/// Whether a connection has no request, no answer on its way and no part of a frame. The lock of
+/// `in_flight` is held, so that this cannot change before the connection is closed.
+fn idle(shared: &Shared, in_flight: &BTreeSet<u64>) -> bool {
+    in_flight.is_empty()
+        && !shared.partial.load(Ordering::Acquire)
+        && shared.out_bytes.load(Ordering::Acquire) == 0
+}
+
 impl<S: Store> Engine<S> {
     /// Whether a request waits for its turn or for the settling.
     fn has_work(&self) -> bool {
@@ -297,6 +338,8 @@ impl<S: Store> Engine<S> {
                         shared,
                         left: false,
                         pays: (Payer::Unknown, None),
+                        since: 0,
+                        asked: false,
                     },
                 );
             }
@@ -314,6 +357,7 @@ impl<S: Store> Engine<S> {
         }
         state.left = true;
         let place = state.place(conn);
+        lock(&self.global.places).close(conn);
         if place.payer == Payer::Unknown {
             // Nobody hears the answer to a login.
             let gone = self.turns.close(&place).len();
@@ -392,8 +436,25 @@ impl<S: Store> Engine<S> {
             }
             None => {
                 self.global.queued.fetch_sub(1, Ordering::AcqRel);
+                if waiting.id.is_some() {
+                    lock(&self.global.places).give(conn);
+                }
             }
         }
+    }
+
+    /// A request of `conn` has had its turn. When it is parked now, among `parked` others, it keeps
+    /// its place. A login has none.
+    fn had_its_turn(&mut self, conn: u64, id: Option<u64>, parked: usize) {
+        if id.is_some() && self.parked.len() == parked {
+            lock(&self.global.places).give(conn);
+            let now = (self.clock)();
+            if let Some(state) = self.conns.get_mut(&conn) {
+                state.since = now;
+                state.asked = true;
+            }
+        }
+        self.end_if_through(conn);
     }
 
     /// Runs the request whose turn it is.
@@ -405,9 +466,9 @@ impl<S: Store> Engine<S> {
             return false;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
-        let conn = place.conn;
+        let (conn, parked) = (place.conn, self.parked.len());
         self.charge(&place, |e| e.frame(conn, payload, id));
-        self.end_if_through(conn);
+        self.had_its_turn(conn, id, parked);
         true
     }
 
@@ -416,10 +477,10 @@ impl<S: Store> Engine<S> {
         let Some(f) = lock(&self.global.shadow_frames).pop_front() else {
             return;
         };
-        self.global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
+        let parked = self.parked.len();
         self.frame(f.conn, f.payload, f.id);
-        self.end_if_through(f.conn);
+        self.had_its_turn(f.conn, f.id, parked);
     }
 
     /// Goes on with what a closed connection left.
@@ -496,6 +557,11 @@ impl<S: Store> Engine<S> {
         let Some(place) = self.conns.get(&conn).map(|c| c.place(conn)) else {
             return;
         };
+        let request = match &parked {
+            Parked::Request { id, .. } => Some(*id),
+            Parked::Frame { id, .. } => *id,
+        };
+        let others = self.parked.len();
         self.charge(&place, |e| match parked {
             Parked::Request {
                 id,
@@ -506,7 +572,7 @@ impl<S: Store> Engine<S> {
             } => e.execute(conn, id, method, *params, Some((at, waited))),
             Parked::Frame { payload, id } => e.frame_at(conn, &payload, id, at),
         });
-        self.end_if_through(conn);
+        self.had_its_turn(conn, request, others);
     }
 
     /// Whether the request may not run yet, because
@@ -658,45 +724,12 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                     return;
                 };
+                let now = (self.clock)();
                 let principal = state.conn.caller().map(|c| c.principal);
                 let authenticated_caller = state.conn.caller().cloned();
                 let observer = match principal {
                     Some(PrincipalRef::Observer(id)) => Some(id),
                     _ => None,
-                };
-                let observer_full = observer.is_some() && {
-                    let open = self
-                        .conns
-                        .values()
-                        .filter(|c| {
-                            c.shared.authenticated.load(Ordering::Acquire)
-                                && c.conn.caller().map(|k| k.principal) == principal
-                        })
-                        .count();
-                    open >= self.limits.observer_connections
-                };
-                // A session credential: at most 4 connections each, and all of
-                // them together at most the cap minus the 16 kept for operators,
-                // drivers and observers (SPEC §15.3 "Presentation").
-                let session_full = matches!(principal, Some(PrincipalRef::Session(_))) && {
-                    let (mine, sessions) = self
-                        .conns
-                        .values()
-                        .filter(|c| c.shared.authenticated.load(Ordering::Acquire))
-                        .filter_map(|c| c.conn.caller().map(|k| k.principal))
-                        .filter(|p| matches!(p, PrincipalRef::Session(_)))
-                        .fold((0usize, 0usize), |(m, s), p| {
-                            (
-                                m.saturating_add(usize::from(Some(p) == principal)),
-                                s.saturating_add(1),
-                            )
-                        });
-                    mine >= CONNECTIONS_PER_CREDENTIAL
-                        || sessions
-                            >= self
-                                .limits
-                                .authenticated
-                                .saturating_sub(RESERVED_CONNECTIONS)
                 };
                 // The member's state is the service's to read: a credential whose
                 // member ended is refused here as at every request (SPEC §15.3).
@@ -708,6 +741,11 @@ impl<S: Store> Engine<S> {
                     (Some(PrincipalRef::Session(_)), None) => Some(KernelError::Unauthenticated),
                     _ => None,
                 };
+                // Nobody has to give way to one that is refused.
+                let seat = match principal {
+                    Some(p) if refused.is_none() => self.seat(conn, p),
+                    _ => Err("authenticated"),
+                };
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
@@ -717,10 +755,7 @@ impl<S: Store> Engine<S> {
                         send(&shared, &error_frame(id, &e), false, budget);
                     }
                     close(&shared);
-                } else if self.authenticated >= self.limits.authenticated
-                    || observer_full
-                    || session_full
-                {
+                } else if let Err(full) = seat {
                     release();
                     // Closed right after `auth` succeeds, with `busy` (SPEC §8).
                     let busy = KernelError::Busy {
@@ -729,16 +764,7 @@ impl<S: Store> Engine<S> {
                     if let Some(id) = request_id(payload) {
                         send(&shared, &error_frame(id, &busy), false, budget);
                     }
-                    self.log.warn(&format!(
-                        "conn {conn}: {} cap reached",
-                        if observer_full {
-                            "observer connection"
-                        } else if session_full {
-                            "session connection"
-                        } else {
-                            "authenticated"
-                        }
-                    ));
+                    self.log.warn(&format!("conn {conn}: {full} cap reached"));
                     close(&shared);
                 } else {
                     state.conn.set_credential_epoch(epoch);
@@ -749,6 +775,9 @@ impl<S: Store> Engine<S> {
                     // The post-auth frame limit applies to every frame after this
                     // reply, so it is in place before the reply can be read.
                     shared.max_frame.store(max_frame, Ordering::Release);
+                    state.since = now;
+                    let payer = state.place(conn).payer;
+                    lock(&self.global.places).open(conn, payer);
                     shared.authenticated.store(true, Ordering::Release);
                     self.global.release_unauthenticated(&shared);
                     self.authenticated = self.authenticated.saturating_add(1);
@@ -791,6 +820,65 @@ impl<S: Store> Engine<S> {
                 }
             }
         }
+    }
+
+    /// Finds a place for `principal`, who has just logged in on `conn`. Another connection may be
+    /// closed for it. Otherwise it says which limit is reached.
+    fn seat(&mut self, conn: u64, principal: PrincipalRef) -> Result<(), &'static str> {
+        let now = (self.clock)();
+        let attached = self.service.attached();
+        let open =
+            (self.conns.iter()).filter(|(_, c)| c.shared.authenticated.load(Ordering::Acquire));
+        let seats: Vec<Seat> = open
+            .filter_map(|(id, c)| {
+                Some(Seat {
+                    principal: c.conn.caller()?.principal,
+                    place: c.place(*id),
+                    attached: attached.contains(&ConnectionId(*id)),
+                    rests: idle(&c.shared, &lock(&c.shared.in_flight)).then(|| Rest {
+                        since: Duration::from_micros(now.saturating_sub(c.since)),
+                        asked: c.asked,
+                    }),
+                })
+            })
+            .collect();
+        // It is noted only when it stays.
+        let caller = self.conns.get(&conn).and_then(|c| c.conn.caller());
+        let Some((payer, member)) = caller.map(payer) else {
+            return Err("authenticated");
+        };
+        let place = Place {
+            payer,
+            member,
+            conn,
+        };
+        let rules = seats::Rules::of(&self.limits);
+        match rules.admit(&seats, principal, &place, &self.service) {
+            Verdict::Free => Ok(()),
+            Verdict::Full(limit) => Err(limit),
+            Verdict::For(other) if self.gives_way(other) => Ok(()),
+            // A request has just arrived there.
+            Verdict::For(_) => Err("authenticated"),
+        }
+    }
+
+    /// Closes the connection of an agent, unless it has work by now.
+    fn gives_way(&mut self, conn: u64) -> bool {
+        let Some(shared) = self.conns.get(&conn).map(|c| c.shared.clone()) else {
+            return false;
+        };
+        {
+            let in_flight = lock(&shared.in_flight);
+            if !idle(&shared, &in_flight) {
+                return false;
+            }
+            close(&shared);
+        }
+        self.log.info(&format!(
+            "conn {conn}: closed without work, somebody else needs the place"
+        ));
+        self.closed(conn);
+        true
     }
 
     /// Runs a request that has asked for whom it has to wait. One that was `parked` at a place,
@@ -998,6 +1086,33 @@ impl<S: Store> Engine<S> {
     }
 }
 
+/// So much together may wait for clients of closed connections (SPEC §8).
+const LEFT_BYTES: usize = 64 * 1_024 * 1_024;
+/// Beyond that a client gets only what it takes within this time.
+const AT_ONCE: Duration = Duration::from_millis(100);
+
+/// The places after the login. The numbers of SPEC §8 follow from the queue and the connections.
+fn rules(limits: &Limits) -> Rules {
+    let conns = limits.authenticated.max(1);
+    let own = limits
+        .queue
+        .checked_div(conns.saturating_mul(2))
+        .unwrap_or(0)
+        .clamp(1, 8);
+    let shared = limits.queue.saturating_sub(own.saturating_mul(conns));
+    let part = |of: usize, by: usize| of.checked_div(by).unwrap_or(0).max(1);
+    Rules {
+        own,
+        shared,
+        payer: part(shared, 4),
+        bytes: limits.outbound_bytes,
+        member: part(limits.in_flight, 8),
+        swarm: part(limits.in_flight, 2),
+        members: part(limits.in_flight.saturating_mul(3), 4),
+        observers: limits.shadow_queue,
+    }
+}
+
 /// Two frames of `max_frame`: the outbound budget is never below it (SPEC §8).
 fn twice(max_frame: u32) -> usize {
     usize::try_from(max_frame)
@@ -1038,7 +1153,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     engine.note_start();
     let mut open = true;
     loop {
-        let shadow = global.shadow_queued.load(Ordering::Acquire) > 0;
+        let shadow = !lock(&global.shadow_frames).is_empty();
         let wait = match beat.next {
             _ if engine.service.is_settling() || engine.has_work() || shadow => Duration::ZERO,
             Next::GoOn | Next::Again => Duration::ZERO,
@@ -1111,7 +1226,6 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             }
             let waiting: Vec<ShadowFrame> = lock(&global.shadow_frames).drain(..).collect();
             for f in waiting {
-                global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
                 global.queued.fetch_sub(1, Ordering::AcqRel);
                 engine.refuse(f.conn, &f.payload);
             }
@@ -1192,9 +1306,10 @@ pub async fn serve<S: Store + Send + 'static>(
     service.start()?;
     let global = Arc::new(Global {
         queued: AtomicUsize::new(0),
-        shadow_queued: AtomicUsize::new(0),
+        places: Mutex::new(Places::new(rules(&limits))),
         shadow_frames: Mutex::new(VecDeque::new()),
         unauthenticated: AtomicUsize::new(0),
+        left: AtomicUsize::new(0),
         shutting_down: AtomicBool::new(false),
     });
     let (tx, rx) = mpsc::channel::<ToService>();
@@ -1249,6 +1364,7 @@ pub async fn serve<S: Store + Send + 'static>(
                     counts_unauthenticated: AtomicBool::new(true),
                     max_frame: AtomicU32::new(PRE_AUTH_MAX_FRAME),
                     in_flight: Mutex::new(BTreeSet::new()),
+                    partial: AtomicBool::new(false),
                     preauth_pending: AtomicBool::new(false),
                     out: out_tx,
                     out_bytes: AtomicUsize::new(0),
@@ -1259,7 +1375,7 @@ pub async fn serve<S: Store + Send + 'static>(
                     break;
                 }
                 let (read, write) = stream.into_split();
-                tokio::spawn(writer(write, out_rx, conn, shared.clone(), limits, log.clone()));
+                tokio::spawn(writer(write, out_rx, conn, shared.clone(), global.clone(), limits, log.clone()));
                 tokio::spawn(reader(read, conn, shared, global.clone(), tx.clone(), limits, log.clone()));
             }
         }
@@ -1298,17 +1414,50 @@ async fn write_frame(
 
 /// Writes the queued frames. A peer that does not read cannot hold this task: it ends
 /// when one write stalls for too long, and a short time after the connection was closed.
+/// What waits for a client whose connection is closed. It counts until the writer has ended.
+struct Left<'a> {
+    global: &'a Global,
+    bytes: usize,
+}
+
+impl Left<'_> {
+    /// Whether there is room for `bytes` (SPEC §8).
+    fn takes(&mut self, bytes: usize) -> bool {
+        self.bytes = bytes;
+        let others = self.global.left.fetch_add(bytes, Ordering::AcqRel);
+        others.saturating_add(bytes) <= LEFT_BYTES
+    }
+}
+
+impl Drop for Left<'_> {
+    fn drop(&mut self) {
+        self.global.left.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 async fn writer(
     mut write: OwnedWriteHalf,
     mut rx: amsc::UnboundedReceiver<Out>,
     conn: u64,
     shared: Arc<Shared>,
+    global: Arc<Global>,
     limits: Limits,
     log: Arc<dyn Log>,
 ) {
+    let mut left = Left {
+        global: &global,
+        bytes: 0,
+    };
     let too_late = async {
         closing(&shared).await;
-        tokio::time::sleep(limits.close_deadline).await;
+        let mut time = limits.close_deadline;
+        if !left.takes(shared.out_bytes.load(Ordering::Acquire)) {
+            log.warn(&format!(
+                "conn {conn}: too much waits for closed connections"
+            ));
+            time = time.min(AT_ONCE);
+        }
+        tokio::time::sleep(time).await;
     };
     tokio::pin!(too_late);
     while let Some(Out::Frame(bytes)) = rx.recv().await {
@@ -1386,6 +1535,7 @@ async fn reader(
             },
         };
         let Some(data) = buf.get(..n) else { break };
+        shared.partial.store(true, Ordering::Release);
         // The limit can have risen during this wait. A client sends its first long frame
         // after it has read the `auth` reply, so the new limit is in place by now.
         if apply_limit(&mut decoder, &shared).is_err() || decoder.push(data).is_err() {
@@ -1394,7 +1544,11 @@ async fn reader(
         loop {
             let payload = match decoder.next_frame() {
                 Ok(Some(p)) => p,
-                Ok(None) => break,
+                Ok(None) => {
+                    let partial = decoder.buffered() > 0;
+                    shared.partial.store(partial, Ordering::Release);
+                    break;
+                }
                 // An oversized or empty frame: close without a response (SPEC §3).
                 Err(_) => break 'conn,
             };
@@ -1419,20 +1573,26 @@ async fn reader(
                     break 'conn;
                 }
             };
+            let ask = Ask {
+                bytes: payload.len(),
+                acts: acts(method, &params),
+            };
             let observer = *lock(&shared.observer);
             if let Some(observer) = observer {
                 // Observer traffic waits in the shadow share and never answers `busy`
                 // to a submission (SPEC §13.7).
                 let mut in_flight = lock(&shared.in_flight);
+                if *shared.closing.borrow() {
+                    break 'conn;
+                }
                 if in_flight.contains(&request) {
                     drop(in_flight);
                     let e = KernelError::Protocol("request id is already in flight");
                     send(&shared, &error_frame(request, &e), false, budget);
                     break 'conn;
                 }
-                let full = in_flight.len() >= limits.in_flight
-                    || global.shadow_queued.load(Ordering::Acquire) >= limits.shadow_queue
-                    || global.queued.load(Ordering::Acquire) >= limits.queue;
+                let full =
+                    in_flight.len() >= limits.in_flight || !lock(&global.places).take(conn, ask);
                 if full {
                     drop(in_flight);
                     let (frame, drops) =
@@ -1454,7 +1614,6 @@ async fn reader(
                 in_flight.insert(request);
                 drop(in_flight);
                 global.queued.fetch_add(1, Ordering::AcqRel);
-                global.shadow_queued.fetch_add(1, Ordering::AcqRel);
                 lock(&global.shadow_frames).push_back(ShadowFrame {
                     conn,
                     payload,
@@ -1467,14 +1626,17 @@ async fn reader(
             }
             let id = if shared.authenticated.load(Ordering::Acquire) {
                 let mut in_flight = lock(&shared.in_flight);
+                if *shared.closing.borrow() {
+                    break 'conn;
+                }
                 if in_flight.contains(&request) {
                     drop(in_flight);
                     let e = KernelError::Protocol("request id is already in flight");
                     send(&shared, &error_frame(request, &e), false, budget);
                     break 'conn;
                 }
-                let busy = in_flight.len() >= limits.in_flight
-                    || global.queued.load(Ordering::Acquire) >= limits.queue;
+                let busy =
+                    in_flight.len() >= limits.in_flight || !lock(&global.places).take(conn, ask);
                 if busy {
                     // Same encoding and retry_after_ms as the service's `busy`; the id
                     // is not marked in flight and the connection stays open.
@@ -1489,9 +1651,7 @@ async fn reader(
                 Some(request)
             } else {
                 // One request at a time before authentication; a second closes.
-                if shared.preauth_pending.swap(true, Ordering::AcqRel)
-                    || global.queued.load(Ordering::Acquire) >= limits.queue
-                {
+                if shared.preauth_pending.swap(true, Ordering::AcqRel) {
                     break 'conn;
                 }
                 None
@@ -1548,9 +1708,10 @@ mod tests {
     fn global() -> Global {
         Global {
             queued: AtomicUsize::new(0),
-            shadow_queued: AtomicUsize::new(0),
+            places: Mutex::new(Places::new(rules(&Limits::default()))),
             shadow_frames: Mutex::new(VecDeque::new()),
             unauthenticated: AtomicUsize::new(0),
+            left: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -1563,6 +1724,7 @@ mod tests {
             counts_unauthenticated: AtomicBool::new(false),
             max_frame: AtomicU32::new(MAX_FRAME),
             in_flight: Mutex::new(BTreeSet::new()),
+            partial: AtomicBool::new(false),
             preauth_pending: AtomicBool::new(false),
             out,
             out_bytes: AtomicUsize::new(0),
@@ -1600,11 +1762,98 @@ mod tests {
                 let (tx, rx) = mpsc::channel();
                 let (read, _write) = ours.into_split();
                 let global = Arc::new(global());
+                let who = Payer::Operator(swarm_kernel_core::ids::OperatorId::from_u128(1));
+                lock(&global.places).open(1, who);
                 drop(client);
                 let limits = Limits::default();
                 reader(read, 1, shared, global, tx, limits, Arc::new(crate::NoLog)).await;
                 let handed = rx.iter().filter(|m| matches!(m, ToService::Frame { .. }));
                 assert_eq!(handed.count(), usize::from(round == 0), "round {round}");
+            }
+        });
+    }
+
+    /// The kernel closes a connection while a request is about to get in there: it does not.
+    #[test]
+    fn a_request_that_comes_with_the_close_does_not_get_in() {
+        let (shared, _queued) = open();
+        let (tx, rx) = mpsc::channel();
+        let held = shared.clone();
+        let in_flight = lock(&held.in_flight);
+        std::thread::scope(|s| {
+            let shared = shared.clone();
+            let reads = shared.clone();
+            s.spawn(move || {
+                block_on(async {
+                    let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                    let request = br#"{"id":1,"method":"swarm.list","params":{}}"#;
+                    let bytes = frame::encode_frame(request, MAX_FRAME).unwrap();
+                    client.write_all(&bytes).await.unwrap();
+                    let (read, _write) = ours.into_split();
+                    let global = Arc::new(global());
+                    let who = Payer::Operator(swarm_kernel_core::ids::OperatorId::from_u128(1));
+                    lock(&global.places).open(1, who);
+                    let limits = Limits::default();
+                    reader(read, 1, reads, global, tx, limits, Arc::new(crate::NoLog)).await;
+                });
+            });
+            // It has the request and waits for the lock.
+            while !shared.partial.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            close(&shared);
+            drop(in_flight);
+        });
+        assert!(lock(&shared.in_flight).is_empty());
+        assert!(!rx.iter().any(|m| matches!(m, ToService::Frame { .. })));
+    }
+
+    /// SPEC §8: what waits for the clients of closed connections has a limit together. Beyond it a
+    /// client gets only what it takes at once.
+    #[test]
+    fn answers_for_closed_connections_have_a_limit() {
+        block_on(async {
+            // What others left, the frames of this one, and whether it keeps its time.
+            for (others, frames, waits) in [
+                (0, 8, true),
+                (LEFT_BYTES - 1_000_000, 8, false),
+                (LEFT_BYTES, 0, true),
+            ] {
+                let (shared, queued) = open();
+                let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                let (_read, write) = ours.into_split();
+                let limits = Limits {
+                    close_deadline: Duration::from_secs(1),
+                    ..Limits::default()
+                };
+                let global = Arc::new(global());
+                global.left.store(others, Ordering::Release);
+                for _ in 0..frames {
+                    assert!(send(&shared, &[b' '; 1_000_000], false, usize::MAX));
+                }
+                assert!(send(&shared, b"last", false, usize::MAX));
+                close(&shared);
+                let began = Instant::now();
+                let log = Arc::new(crate::NoLog);
+                writer(write, queued, 1, shared, global.clone(), limits, log).await;
+                let took = began.elapsed();
+                assert_eq!(
+                    global.left.load(Ordering::Acquire),
+                    others,
+                    "it is given back"
+                );
+                if frames == 0 {
+                    let mut got = Vec::new();
+                    client.read_to_end(&mut got).await.unwrap();
+                    assert_eq!(
+                        got.get(4..),
+                        Some(&b"last"[..]),
+                        "a short one always goes out"
+                    );
+                } else {
+                    assert_eq!(took >= limits.close_deadline, waits, "{others}: {took:?}");
+                }
             }
         });
     }
@@ -1669,7 +1918,15 @@ mod tests {
             let (_read, write) = ours.into_split();
             let limits = Limits::default();
             let log = Arc::new(crate::NoLog);
-            tokio::spawn(writer(write, queued, 1, shared.clone(), limits, log));
+            tokio::spawn(writer(
+                write,
+                queued,
+                1,
+                shared.clone(),
+                Arc::new(global()),
+                limits,
+                log,
+            ));
             let mut buf = [0u8; 104];
             for n in 0..10 {
                 assert!(send(&shared, &[b' '; 100], false, 150), "frame {n}");
@@ -1815,6 +2072,12 @@ mod tests {
         /// Another connection of the driver, whose leases stay.
         const STAYS: u64 = 4;
 
+        /// A short request of the client itself.
+        const ONE: Ask = Ask {
+            bytes: 1,
+            acts: None,
+        };
+
         struct Kit<S: Store = MemoryStore> {
             engine: Engine<S>,
             principals: BTreeMap<u64, Caller>,
@@ -1886,6 +2149,7 @@ mod tests {
                     counts_unauthenticated: AtomicBool::new(false),
                     max_frame: AtomicU32::new(MAX_FRAME),
                     in_flight: Mutex::new(BTreeSet::new()),
+                    partial: AtomicBool::new(false),
                     preauth_pending: AtomicBool::new(false),
                     out,
                     out_bytes: AtomicUsize::new(0),
@@ -1900,7 +2164,10 @@ mod tests {
                     shared,
                     left: false,
                     pays: payer(&self.principals[&who]),
+                    since: 0,
+                    asked: false,
                 };
+                lock(&self.engine.global.places).open(conn, state.place(conn).payer);
                 self.engine.conns.insert(conn, state);
                 self.engine.authenticated = self.engine.authenticated.saturating_add(1);
                 self.received.insert(conn, received);
@@ -2584,6 +2851,11 @@ mod tests {
         impl<S: Store + FixtureStore> Kit<S> {
             /// A request arrives and waits for its turn.
             fn waits(&mut self, conn: u64, id: u64, method: &str, params: &serde_json::Value) {
+                // As the reader does it: a login has no place.
+                let state = self.engine.conns.get(&conn);
+                if state.is_some_and(|c| c.shared.authenticated.load(Ordering::Acquire)) {
+                    lock(&self.engine.global.places).take(conn, ONE);
+                }
                 self.engine.global.queued.fetch_add(1, Ordering::AcqRel);
                 let payload = request(id, method, params);
                 let Ok(Envelope::Request { method, params, .. }) = envelope::decode(&payload)
@@ -3380,6 +3652,51 @@ mod tests {
             }
         }
 
+        /// #3016: an operator has just had a request of 600 ms, as a `stop_all` of a full Swarm is,
+        /// and stops something else beside others who never pause.
+        #[test]
+        #[ignore = "a measurement"]
+        fn how_long_the_next_stop_waits() {
+            for others in [0_u64, 8, 60] {
+                let mut kit = Kit::over(one_swarm());
+                let began = Instant::now();
+                kit.engine.clock =
+                    Box::new(move || u64::try_from(began.elapsed().as_micros()).unwrap());
+                kit.engine.limits.tick_interval = Duration::from_secs(3_600);
+                let list = serde_json::json!({});
+                for n in 0..others {
+                    let conn = 100 + n;
+                    kit.connect(conn, DRIVER, 1);
+                    let who = Payer::Driver(swarm_kernel_core::ids::DriverId::from_u128(n.into()));
+                    kit.engine.conns.get_mut(&conn).unwrap().pays = (who, None);
+                    for id in 1..=2 {
+                        kit.waits(conn, id, "swarm.list", &list);
+                    }
+                }
+                let me = kit.engine.conns[&OPERATOR].place(OPERATOR);
+                kit.engine
+                    .charge(&me, |_| std::thread::sleep(Duration::from_millis(600)));
+                let stop = serde_json::json!({"swarm_id": SWARM, "member_id": "bob",
+                    "scope": "stop_all", "operation_id": "stop"});
+                kit.waits(OPERATOR, 1, "member.terminate", &stop);
+                let (mut beat, sent, mut runs) = (Beat::new(), Instant::now(), 2);
+                while kit.answer(OPERATOR).is_none() {
+                    kit.engine.round(&mut beat);
+                    runs += 1;
+                    // Whoever has been answered asks again.
+                    for conn in (0..others).map(|n| 100 + n) {
+                        if kit.answer(conn).is_some() {
+                            kit.waits(conn, runs, "swarm.list", &list);
+                        }
+                    }
+                }
+                println!(
+                    "MEASURED {others} others: {} ms",
+                    sent.elapsed().as_millis()
+                );
+            }
+        }
+
         /// The stop and the end of everybody who could send arrive together: that is an orderly
         /// stop, also with a request that still waits.
         #[test]
@@ -3509,7 +3826,6 @@ mod tests {
             let shadow = |kit: &mut Kit, id: u64| {
                 let global = &kit.engine.global;
                 global.queued.fetch_add(1, Ordering::AcqRel);
-                global.shadow_queued.fetch_add(1, Ordering::AcqRel);
                 lock(&global.shadow_frames).push_back(ShadowFrame {
                     conn: OBSERVER,
                     payload: ask(id),
@@ -3545,7 +3861,7 @@ mod tests {
             }
             assert_eq!(order[2..], [OBSERVER, OPERATOR, OBSERVER]);
             assert!(!order[..2].contains(&OBSERVER), "{order:?}");
-            assert_eq!(kit.engine.global.shadow_queued.load(Ordering::Acquire), 0);
+            assert!(lock(&kit.engine.global.shadow_frames).is_empty());
             assert_eq!(kit.engine.global.queued.load(Ordering::Acquire), 0);
         }
 
@@ -3640,6 +3956,8 @@ mod tests {
                     kit.rounds();
                     assert!(!kit.engine.conns.contains_key(&CONN), "{name}");
                     let left = format!("{:?}", kit.engine.turns);
+                    assert!(!left.contains(&CONN.to_string()), "{name}: {left}");
+                    let left = format!("{:?}", lock(&kit.engine.global.places));
                     assert!(!left.contains(&CONN.to_string()), "{name}: {left}");
                     assert!(kit.engine.parked.is_empty(), "{name}");
                     assert_eq!(
@@ -4065,6 +4383,115 @@ mod tests {
             parked
         }
 
+        /// A request of an observer that waits for the settling keeps its place among those of
+        /// observers (SPEC §13.7).
+        #[test]
+        fn a_parked_request_of_an_observer_keeps_its_place() {
+            let mut kit = Kit::over(one_swarm());
+            let ask = Ask {
+                bytes: 1,
+                acts: None,
+            };
+            let global = kit.engine.global.clone();
+            let takes = || lock(&global.places).take(OBSERVER, ask);
+            let payer = kit.engine.conns[&OBSERVER].place(OBSERVER).payer;
+            lock(&global.places).open(OBSERVER, payer);
+            let all = kit.engine.limits.shadow_queue;
+            assert_eq!((0..=all).filter(|_| takes()).count(), all);
+            kit.engine.closed(DRIVER);
+            global.queued.fetch_add(1, Ordering::AcqRel);
+            lock(&global.shadow_frames).push_back(ShadowFrame {
+                conn: OBSERVER,
+                payload: request(1, "swarm.list", &serde_json::json!({})),
+                id: Some(1),
+            });
+            kit.engine.shadow_turn();
+            assert_eq!(kit.engine.parked.len(), 1);
+            assert!(!takes(), "it has only begun to wait");
+            for _ in 0..20 {
+                kit.turn();
+            }
+            assert_eq!(kit.answer(OBSERVER).as_deref(), Some("ok"));
+            assert_eq!((0..2).filter(|_| takes()).count(), 1);
+        }
+
+        /// What the rules for connections ask the service (SPEC §8).
+        #[test]
+        fn the_service_knows_who_is_attached_and_which_swarms_it_serves() {
+            let mut kit = three_swarms();
+            let [a, b, c] = THREE.map(|s| s.parse::<SwarmId>().unwrap());
+            assert!(kit.engine.service.attached().is_empty());
+            kit.attach(10, DRIVER, THREE[0]);
+            assert_eq!(kit.answer(10).as_deref(), Some("ok"));
+            let service = &kit.engine.service;
+            assert_eq!(service.attached(), [ConnectionId(10)].into());
+            assert!(service.has_authority(&a));
+            let native = serde_json::json!({"authority": {THREE[0]: {"authority": "native",
+                "native_mode": "off", "mode_revision": 1}}});
+            let h = swarm_kernel_testkit::vectors::authority_harness::<MemoryStore>(&native);
+            assert!(
+                !h.unwrap().service.has_authority(&a),
+                "it is not under the kernel"
+            );
+            let others =
+                |but: &[SwarmId], most| service.others(&but.iter().copied().collect(), most);
+            assert_eq!(others(&[], 8), 3);
+            assert_eq!(others(&[a], 8), 2);
+            assert_eq!(others(&[], 1), 1);
+            assert_eq!(others(&[a, b, c], 8), 0);
+            // Eight connections of the driver beside the attached one, and no more.
+            let who = kit.principals[&DRIVER].principal;
+            for conn in 11..18 {
+                assert_eq!(kit.engine.seat(DRIVER, who), Ok(()), "{conn}");
+                kit.connect(conn, DRIVER, 1);
+            }
+            assert_eq!(kit.engine.seat(DRIVER, who), Err("driver connection"));
+            kit.engine.closed(11);
+            assert_eq!(kit.engine.seat(DRIVER, who), Ok(()));
+        }
+
+        /// What the rules for connections know of the work of one: whether it has had an answer, and
+        /// since when it rests.
+        #[test]
+        fn an_answer_is_work() {
+            let mut kit = three_swarms();
+            let of = |kit: &Kit<MemoryStore>| {
+                let c = &kit.engine.conns[&10];
+                (c.asked, c.since)
+            };
+            kit.connect(10, DRIVER, 1);
+            kit.engine.clock = Box::new(|| 7_000);
+            let before = of(&kit);
+            assert!(!before.0);
+            kit.waits(10, 1, "swarm.list", &serde_json::json!({}));
+            assert_eq!(of(&kit), before, "it waits");
+            assert!(kit.engine.turn());
+            assert_eq!(of(&kit), (true, 7_000));
+        }
+
+        /// The kernel closes only a connection without work, and its place is free at once.
+        #[test]
+        fn only_a_connection_without_work_gives_way() {
+            let mut kit = Kit::new();
+            let shared = kit.engine.conns[&OPERATOR].shared.clone();
+            lock(&shared.in_flight).insert(1);
+            assert!(!kit.engine.gives_way(OPERATOR), "a request");
+            lock(&shared.in_flight).clear();
+            shared.partial.store(true, Ordering::Release);
+            assert!(!kit.engine.gives_way(OPERATOR), "a part of a frame");
+            shared.partial.store(false, Ordering::Release);
+            shared.out_bytes.store(1, Ordering::Release);
+            assert!(!kit.engine.gives_way(OPERATOR), "an answer on its way");
+            shared.out_bytes.store(0, Ordering::Release);
+            assert!(kit.take(OPERATOR).is_empty());
+            assert_eq!(kit.engine.authenticated, 3);
+            assert!(kit.engine.gives_way(OPERATOR));
+            assert_eq!(kit.take(OPERATOR), ["closed"]);
+            assert_eq!(kit.engine.authenticated, 2);
+            assert!(!kit.engine.conns.contains_key(&OPERATOR));
+            assert!(!kit.engine.gives_way(OPERATOR), "it is gone");
+        }
+
         /// What waits is counted. It gets an answer when the kernel stops, and it is carried out
         /// when its client is gone (SPEC §8); only then the connection ends.
         #[test]
@@ -4246,6 +4673,7 @@ mod tests {
                     counts_unauthenticated: AtomicBool::new(false),
                     max_frame: AtomicU32::new(MAX_FRAME),
                     in_flight: Mutex::new(BTreeSet::new()),
+                    partial: AtomicBool::new(false),
                     preauth_pending: AtomicBool::new(false),
                     out,
                     out_bytes: AtomicUsize::new(0),
@@ -4321,6 +4749,27 @@ mod tests {
             let request = br#"{"id":7,"method":"driver.lease","params":{}}"#;
             kit.engine.frame(DRIVER, request.to_vec(), Some(7));
             assert_eq!(kit.take(DRIVER), ["unauthenticated", "closed"]);
+        }
+
+        /// While a read fails for another reason than damage, nobody gets an event, and nobody loses
+        /// the connection for it.
+        #[test]
+        fn a_credential_that_cannot_be_read_just_now_gets_no_events_and_stays() {
+            let mut kit = Kit::new();
+            kit.engine.service.store_mut().set_unread(true);
+            kit.route_all(DRIVER);
+            kit.engine.tick();
+            for conn in [OPERATOR, DRIVER, OBSERVER] {
+                assert!(
+                    kit.take(conn).is_empty(),
+                    "{conn} while nothing can be read"
+                );
+            }
+            kit.engine.service.store_mut().set_unread(false);
+            kit.route_all(DRIVER);
+            for conn in [OPERATOR, DRIVER, OBSERVER] {
+                assert_eq!(kit.take(conn), events_of(conn), "{conn} afterwards");
+            }
         }
 
         /// A principal whose record cannot be read gets no event, and its idle connection

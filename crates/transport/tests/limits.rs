@@ -582,7 +582,7 @@ mod tests {
             ..Limits::default()
         };
         let k = start_with("idle", limits);
-        let mut idle: Vec<Client> = (0..10).map(|_| Client::connect(&k)).collect();
+        let mut idle: Vec<Client> = (0..8).map(|_| Client::connect(&k)).collect();
         let waited = closed_after(raw(&k)).as_millis();
         assert!((500..5_000).contains(&waited), "before auth: {waited} ms");
         std::thread::sleep(deadline);
@@ -591,7 +591,7 @@ mod tests {
             .map(|c| c.ask(json!({"id": 1, "method": "policy.get", "params": {"swarm_id": SWARM}})))
             .filter(Option::is_none)
             .count();
-        assert_eq!(closed, 0, "idle connections closed, of 10");
+        assert_eq!(closed, 0, "idle connections closed, of 8");
     }
 
     /// `max_frame` applies to the first frame after the `auth` reply (SPEC §3, P3-33).
@@ -866,6 +866,172 @@ mod tests {
             "auth failed for {role}"
         );
         c
+    }
+
+    /// SPEC §8: an operator and a driver have 8 connections each. The next one gets `busy` until
+    /// one of them has closed.
+    #[test]
+    fn the_ninth_connection_of_a_principal_is_busy() {
+        let rk = start_all_roles("ninth", Limits::default(), 1_048_576);
+        let k = &rk.kernel;
+        for (role, token) in [("operator", &k.token), ("driver", &rk.driver_token)] {
+            let mut open: Vec<Client> = (0..8)
+                .map(|_| connect_role(k, role, "0.4", token))
+                .collect();
+            let auth = json!({"id": 0, "method": "auth", "params": {"token": token}});
+            let ninth = || {
+                let mut c = Client(UnixStream::connect(&k.path).unwrap());
+                c.send(
+                    json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+                    "role": role, "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+                );
+                assert!(c.read().is_some());
+                c.ask(auth.clone()).unwrap()
+            };
+            assert_eq!(ninth()["error"]["code"], json!("busy"), "{role}");
+            drop(open.pop());
+            let began = Instant::now();
+            while ninth().get("result").is_none() {
+                assert!(began.elapsed() < Duration::from_secs(5), "{role}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let list = json!({"id": 1, "method": "swarm.list", "params": {}});
+            let answers = open.iter_mut().filter_map(|c| c.ask(list.clone()));
+            assert_eq!(answers.count(), 7, "{role}: the others stay");
+        }
+    }
+
+    /// SPEC §8: on one connection of a driver 8 messages of one session may wait. The next one is
+    /// `busy`; messages of other sessions and the driver's own requests still get in.
+    #[test]
+    fn a_driver_passes_on_only_a_few_messages_of_one_member() {
+        let rk = start_all_roles("one-member", Limits::default(), 1_048_576);
+        let k = &rk.kernel;
+        let mut operator = Client::connect(k);
+        let mut c = connect_role(k, "driver", "0.4", &rk.driver_token);
+        k.gate.set(true);
+        operator.register(1);
+        std::thread::sleep(Duration::from_millis(200));
+        let message = |id: u64, session: &str| {
+            json!({"id": id, "method": "message.send", "params": {"swarm_id": SWARM,
+                "from": {"session_id": session, "epoch": 1}, "to": "bob", "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": format!("k{id}")}})
+        };
+        let (one, other) = (
+            "sess_0123456789ABCDEFGHJKMNPQRS",
+            "sess_1123456789ABCDEFGHJKMNPQRS",
+        );
+        for id in 1..=9 {
+            c.send(message(id, one));
+        }
+        c.send(message(10, other));
+        c.send(json!({"id": 11, "method": "swarm.list", "params": {}}));
+        let refused = c.read().unwrap();
+        assert_eq!(refused["id"], json!(9));
+        assert_eq!(refused["error"]["code"], json!("busy"));
+        k.gate.set(false);
+        // They ran. What the service said to them does not matter here.
+        let answers = (0..10).map(|_| c.read().unwrap());
+        let ran: Vec<u64> = answers
+            .filter(|a| a["error"]["code"] != json!("busy"))
+            .map(|a| a["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ran, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]);
+    }
+
+    /// SPEC §8: a driver has used up its part of the shared places. Two attaches on
+    /// two other connections find a place there, wait for all that is older, and get their answers,
+    /// also when one of the full connections has closed meanwhile.
+    #[test]
+    fn an_attach_gets_its_answer_beside_a_full_share() {
+        let rk = start_all_roles("full-share", Limits::default(), 1_048_576);
+        let k = &rk.kernel;
+        let driver = || connect_role(k, "driver", "0.4", &rk.driver_token);
+        let list = |id: u64| json!({"id": id, "method": "swarm.list", "params": {}});
+        let attach = |id: u64| {
+            json!({"id": id, "method": "driver.attach", "params": {"swarm_id": SWARM,
+                "worker_generation": id, "binding_kinds": ["paseo"], "operation_id": format!("a{id}")}})
+        };
+        let mut operator = Client::connect(k);
+        let (mut full, mut new, mut later) = ([driver(), driver(), driver()], driver(), driver());
+        k.gate.set(true);
+        operator.register(1);
+        std::thread::sleep(Duration::from_millis(200));
+        // 8 places of each connection and 128 shared ones: 64, 64 and 24.
+        for (c, n) in full.iter_mut().zip([64, 64, 24]) {
+            for id in 1..=n {
+                c.send(list(id));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let [_, _, last] = &mut full;
+        let refused = last.ask(list(25)).unwrap();
+        assert_eq!(refused["error"]["code"], json!("busy"), "the share is full");
+        assert_eq!(refused["id"], json!(25));
+        new.send(attach(1));
+        std::thread::sleep(Duration::from_millis(200));
+        let [gone, second, third] = full;
+        drop(gone);
+        std::thread::sleep(Duration::from_millis(200));
+        later.send(attach(2));
+        std::thread::sleep(Duration::from_millis(200));
+        k.gate.set(false);
+        for c in [&mut new, &mut later] {
+            let answer = c.read().unwrap();
+            // It ran: this driver has the scope, and nobody has registered the Swarm.
+            assert_eq!(answer["error"]["code"], json!("not_found"), "{answer}");
+        }
+        for (mut c, n) in [(second, 64), (third, 24)] {
+            for id in 1..=n {
+                let answer = c.read().unwrap();
+                assert_eq!(answer["id"], json!(id));
+                assert!(answer.get("result").is_some());
+            }
+        }
+    }
+
+    /// SPEC §8: a client that logs in, sends 64 requests, closes and logs in again, without a
+    /// pause. Each call of an operator beside it is accepted.
+    #[test]
+    fn whoever_comes_and_goes_fills_no_queue() {
+        let k = start_all_roles("churn", Limits::default(), 1_048_576);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (path, token) = (&k.kernel.path, &k.driver_token);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let mut c = Client(UnixStream::connect(path).unwrap());
+                        // One write, so that the kernel reads the requests before it answers any.
+                        let mut frames = Vec::new();
+                        for id in 1..=64 {
+                            let v = json!({"id": id, "method": "swarm.list", "params": {}});
+                            frames.extend(u32::try_from(v.to_string().len()).unwrap().to_be_bytes());
+                            frames.extend(v.to_string().into_bytes());
+                        }
+                        c.send(json!({"id": 0, "method": "hello", "params": {"versions": ["0.4"],
+                            "role": "driver", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}));
+                        let hello = c.read();
+                        let auth = json!({"id": 0, "method": "auth", "params": {"token": token}});
+                        if hello.is_some() && c.ask(auth).is_some() {
+                            let _ = c.0.write_all(&frames);
+                        }
+                    }
+                });
+            }
+            let mut c = Client::connect(&k.kernel);
+            let began = Instant::now();
+            let mut calls = 0;
+            let mut refused = None;
+            while began.elapsed() < Duration::from_secs(3) && refused.is_none() {
+                calls += 1;
+                let r = c.ask(json!({"id": calls, "method": "swarm.list", "params": {}}));
+                refused = r.is_none_or(|r| r.get("result").is_none()).then_some(calls);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(refused, None);
+            assert!(calls > 50, "{calls}");
+        });
     }
 
     /// Pads JSON `v` with trailing ASCII spaces so its wire length equals `exact_len`.

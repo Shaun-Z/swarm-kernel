@@ -240,6 +240,7 @@ struct Principal {
 pub struct MemoryStore {
     faults: Arc<dyn FaultInjector>,
     corrupt: bool,
+    unread: bool,
     t: Tables,
     /// The tables as they were when the writes were held.
     held: Option<Box<Tables>>,
@@ -278,6 +279,7 @@ impl MemoryStore {
         Self {
             faults,
             corrupt: false,
+            unread: false,
             t: Tables::default(),
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             fence: None,
@@ -310,6 +312,11 @@ impl MemoryStore {
         self.corrupt = corrupt;
     }
 
+    /// Every read fails with [`StoreError::Unavailable`], as on a busy disk.
+    pub fn set_unread(&mut self, unread: bool) {
+        self.unread = unread;
+    }
+
     /// Audit events in commit order (`None`: not tied to a delivery).
     pub fn audit(&self) -> &[AuditRow] {
         &self.t.audit
@@ -319,6 +326,8 @@ impl MemoryStore {
         let fault = self.faults.check(swarm_kernel_store::points::INTEGRITY);
         if self.corrupt || fault.is_err() {
             Err(StoreError::corrupt())
+        } else if self.unread {
+            Err(StoreError::Unavailable)
         } else {
             Ok(&self.t)
         }

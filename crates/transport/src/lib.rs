@@ -21,6 +21,10 @@
 //! [`Connection`]: swarm_kernel_server::conn::Connection
 
 #[cfg(unix)]
+mod places;
+#[cfg(unix)]
+mod seats;
+#[cfg(unix)]
 mod turns;
 #[cfg(unix)]
 mod unix;
@@ -56,6 +60,12 @@ pub struct Limits {
     pub shadow_queue: usize,
     /// Authenticated connections per observer principal (SPEC §13.2).
     pub observer_connections: usize,
+}
+
+impl Limits {
+    /// The fewest [`Self::authenticated`] with which an operator and a driver can be connected
+    /// together: one place is kept for operators (SPEC §8).
+    pub const FEWEST_CONNECTIONS: usize = 3;
 }
 
 impl Default for Limits {
