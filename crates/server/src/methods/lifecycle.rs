@@ -2464,13 +2464,19 @@ impl<S: Store> Service<S> {
 
     /// Lifecycle timers of a Swarm (SPEC §14.4, §14.7) when it is a `kernel` one: admission
     /// deadlines (`never_bound`), proposal and intent expiry. Everything is re-derived from
-    /// the store. `None` when it did not succeed: the Swarm is in the next pass again.
-    pub(crate) fn lifecycle_over(&mut self, s: &SwarmId, now: WallMs) -> Option<Vec<Event>> {
+    /// the store. `None` when it did not succeed: the Swarm is in the next pass again. `by`
+    /// says what is over, and `now` is the time that is written.
+    pub(crate) fn lifecycle_over(
+        &mut self,
+        s: &SwarmId,
+        now: WallMs,
+        by: WallMs,
+    ) -> Option<Vec<Event>> {
         if self.is_damaged(s) {
             return Some(Vec::new());
         }
         let done = match self.store.authority(s) {
-            Ok(Some(r)) if r.is_kernel() => self.expire_lifecycle(s, now),
+            Ok(Some(r)) if r.is_kernel() => self.expire_lifecycle(s, now, by),
             Ok(_) => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         };
@@ -2501,6 +2507,7 @@ impl<S: Store> Service<S> {
         &mut self,
         swarm: &SwarmId,
         now: WallMs,
+        by: WallMs,
     ) -> Result<Vec<Event>, KernelError> {
         let record = self.kernel_record(swarm)?;
         let Some(members) = self.members(swarm)? else {
@@ -2516,7 +2523,7 @@ impl<S: Store> Service<S> {
             .values()
             .filter(|m| {
                 m.state == LineageState::Admitted
-                    && now.0 >= m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS)
+                    && by.0 >= m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS)
             })
             .map(|m| (m.member_id.clone(), TerminationReason::NeverBound));
         roots.extend(never);
@@ -2527,7 +2534,7 @@ impl<S: Store> Service<S> {
             .store
             .pending_proposals(swarm)?
             .into_iter()
-            .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
+            .filter(|p| p.state == ProposalState::Pending && by.0 >= p.expires_at.0)
             .filter(|p| !gone.contains(&p.parent))
             .collect();
         let open = self.store.open_intents(swarm)?;
@@ -2537,7 +2544,7 @@ impl<S: Store> Service<S> {
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Pending
-                    && now.0 >= i.expires_at.0
+                    && by.0 >= i.expires_at.0
                     && i.member.as_ref().is_none_or(|m| !gone.contains(m))
             })
             .collect();

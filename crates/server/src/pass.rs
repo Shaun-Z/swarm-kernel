@@ -311,7 +311,7 @@ impl<S: Store> Service<S> {
                     .map(|r| Item::Wait(Box::new(r)))
                     .collect()
             }
-            Step::Credentials => (self.credentials_over(now).into_iter())
+            Step::Credentials => (self.credentials_over(pass.began.0).into_iter())
                 .map(Item::Credential)
                 .chain([Item::CredentialPrune])
                 .collect(),
@@ -322,7 +322,7 @@ impl<S: Store> Service<S> {
                     .chain(pass.turn.iter().copied().map(Item::Revoked))
                     .collect()
             }
-            Step::IntentLeases => self.intent_leases_over(pass, mono),
+            Step::IntentLeases => self.intent_leases_over(pass, pass.began.1),
             Step::Lifecycle => (pass.turn.iter().copied())
                 .filter(|s| !pass.failed.contains(s))
                 .map(Item::Lifecycle)
@@ -388,7 +388,7 @@ impl<S: Store> Service<S> {
             Item::IntentLease(id, epoch) => {
                 pass.settled |= self.intent_lease_over(&id, epoch, now);
             }
-            Item::Lifecycle(s) => match self.lifecycle_over(&s, now) {
+            Item::Lifecycle(s) => match self.lifecycle_over(&s, now, pass.began.0) {
                 Some(more) => events.extend(more),
                 None => {
                     pass.failed.insert(s);

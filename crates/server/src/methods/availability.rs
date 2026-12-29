@@ -661,7 +661,7 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// The waits that are over.
+    /// The waits that are over at `by`.
     pub(crate) fn waits_over(&mut self, now: WallMs, by: WallMs) -> Vec<AvailabilityRecord> {
         self.correct_waits(now);
         let due = self.store.waiting(Some(by)).unwrap_or_default();
@@ -669,8 +669,8 @@ impl<S: Store> Service<S> {
         due
     }
 
-    /// Ends the wait `r`, unless something changed it since it was listed. A failed write is
-    /// or a failed read is tried again by the next pass; it returns false.
+    /// Ends the wait `r`, unless something changed it since it was listed. A failed write or
+    /// read is tried again by the next pass; it returns false.
     pub(crate) fn end_wait(&mut self, r: AvailabilityRecord, now: WallMs) -> bool {
         if self.is_damaged(&r.swarm) {
             return true;
