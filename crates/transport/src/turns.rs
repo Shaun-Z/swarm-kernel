@@ -39,8 +39,12 @@ const MEMBERS: usize = 3_072;
 /// The time that some have used, in microseconds.
 #[derive(Clone, Debug)]
 struct Used<K> {
-    times: BTreeMap<K, u64>,
+    /// With whether it waits.
+    times: BTreeMap<K, (u64, bool)>,
+    /// The same in the order of the times: those who wait, and those who do not. So nothing that
+    /// happens for each request has to look at all of them.
     waiting: BTreeSet<(u64, K)>,
+    idle: BTreeSet<(u64, K)>,
     /// Where those who wait are: the time of the last one whose turn it was.
     now: u64,
     /// The most that was forgotten for want of room. Nobody knows any more whose it was, so
@@ -53,6 +57,7 @@ impl<K> Default for Used<K> {
         Self {
             times: BTreeMap::new(),
             waiting: BTreeSet::new(),
+            idle: BTreeSet::new(),
             now: 0,
             forgotten: 0,
         }
@@ -60,24 +65,55 @@ impl<K> Default for Used<K> {
 }
 
 impl<K: Clone + Ord> Used<K> {
-    fn time(&self, k: &K) -> u64 {
-        self.times.get(k).map_or(self.forgotten, |t| *t)
+    fn get(&self, k: &K) -> (u64, bool) {
+        (self.times.get(k)).map_or((self.forgotten, false), |t| *t)
     }
 
-    fn waits(&self, k: &K) -> bool {
-        self.waiting.contains(&(self.time(k), k.clone()))
+    fn set(&mut self, k: &K, time: u64, waits: bool) {
+        let new = (time, waits);
+        let old = if let Some(t) = self.times.get_mut(k) {
+            Some(std::mem::replace(t, new))
+        } else {
+            self.times.insert(k.clone(), new);
+            None
+        };
+        if old == Some(new) {
+            return;
+        }
+        let mut entry = (time, k.clone());
+        if let Some((time, waits)) = old {
+            entry.0 = time;
+            self.order(waits).remove(&entry);
+            entry.0 = new.0;
+        }
+        self.order(waits).insert(entry);
+    }
+
+    fn remove(&mut self, k: &K) {
+        if let Some((time, waits)) = self.times.remove(k) {
+            self.order(waits).remove(&(time, k.clone()));
+        }
+    }
+
+    fn order(&mut self, waits: bool) -> &mut BTreeSet<(u64, K)> {
+        if waits {
+            &mut self.waiting
+        } else {
+            &mut self.idle
+        }
     }
 
     fn comes(&mut self, k: &K) {
-        if !self.waits(k) {
-            let from = self.time(k).max(self.now);
-            self.times.insert(k.clone(), from);
-            self.waiting.insert((from, k.clone()));
+        let (time, waits) = self.get(k);
+        if !waits {
+            self.set(k, time.max(self.now), true);
         }
     }
 
     fn goes(&mut self, k: &K) {
-        self.waiting.remove(&(self.time(k), k.clone()));
+        if let Some((time, true)) = self.times.get(k).copied() {
+            self.set(k, time, false);
+        }
     }
 
     fn next(&mut self) -> Option<K> {
@@ -87,35 +123,21 @@ impl<K: Clone + Ord> Used<K> {
     }
 
     fn pays(&mut self, k: &K, time: u64) {
-        let waits = self.waits(k);
-        let old = self.time(k);
+        let (old, waits) = self.get(k);
         // Something each time, so that turns that cost nothing go round too.
         let new = old.max(self.now).saturating_add(time.max(1));
-        self.times.insert(k.clone(), new);
-        if waits {
-            self.waiting.remove(&(old, k.clone()));
-            self.waiting.insert((new, k.clone()));
-        }
+        self.set(k, new, waits);
     }
 
-    /// Forgets whom it makes no difference to, and beyond `room` the one that has used the least.
-    fn tidy(&mut self, room: usize) {
-        if self.times.len() <= room {
-            return;
+    /// Forgets the idle one that has used the least. It makes no difference to one that the
+    /// others have caught up with.
+    fn forget(&mut self) -> Option<K> {
+        let (time, k) = self.idle.pop_first()?;
+        self.times.remove(&k);
+        if time > self.now {
+            self.forgotten = self.forgotten.max(time);
         }
-        let (now, waiting) = (self.now, &self.waiting);
-        let idle = |k: &K, t: u64| !waiting.contains(&(t, k.clone()));
-        self.times.retain(|k, t| *t > now || !idle(k, *t));
-        while self.times.len() > room {
-            let least = (self.times.iter())
-                .filter(|(k, t)| idle(k, **t))
-                .min_by_key(|(_, t)| **t);
-            let Some((k, t)) = least.map(|(k, t)| (k.clone(), *t)) else {
-                return;
-            };
-            self.times.remove(&k);
-            self.forgotten = self.forgotten.max(t);
-        }
+        Some(k)
     }
 }
 
@@ -123,7 +145,11 @@ impl<K: Clone + Ord> Used<K> {
 #[derive(Debug)]
 pub(crate) struct Turns<T> {
     payers: Used<Payer>,
+    /// Only of payers that are noted: whoever forgets one forgets its members too.
     members: BTreeMap<Payer, Used<Option<MemberId>>>,
+    /// How many members each payer has noted, in this order, and all together.
+    sizes: BTreeSet<(usize, Payer)>,
+    noted: usize,
     conns: BTreeMap<(Payer, Option<MemberId>), Used<u64>>,
     queues: BTreeMap<Place, VecDeque<T>>,
     /// Connections that go before the others of the same payer and member.
@@ -135,6 +161,8 @@ impl<T> Default for Turns<T> {
         Self {
             payers: Used::default(),
             members: BTreeMap::new(),
+            sizes: BTreeSet::new(),
+            noted: 0,
             conns: BTreeMap::new(),
             queues: BTreeMap::new(),
             first: BTreeSet::new(),
@@ -149,8 +177,7 @@ impl<T> Turns<T> {
             .or_default()
             .push_back(what);
         self.payers.comes(&place.payer);
-        let members = self.members.entry(place.payer.clone()).or_default();
-        members.comes(&place.member);
+        self.change(&place.payer, |members| members.comes(&place.member));
         let whose = (place.payer.clone(), place.member.clone());
         self.conns.entry(whose).or_default().comes(&place.conn);
         self.tidy();
@@ -179,8 +206,7 @@ impl<T> Turns<T> {
     /// `time` microseconds were spent for `place`, also when it has no connection any more.
     pub(crate) fn pays(&mut self, place: &Place, time: u64) {
         self.payers.pays(&place.payer, time);
-        let members = self.members.entry(place.payer.clone()).or_default();
-        members.pays(&place.member, time);
+        self.change(&place.payer, |members| members.pays(&place.member, time));
         let whose = (place.payer.clone(), place.member.clone());
         if let Some(conns) = self.conns.get_mut(&whose)
             && conns.times.contains_key(&place.conn)
@@ -209,9 +235,7 @@ impl<T> Turns<T> {
         self.first.insert(place.clone());
         let whose = (place.payer.clone(), place.member.clone());
         if let Some(conns) = self.conns.get_mut(&whose) {
-            conns.goes(&place.conn);
-            conns.times.insert(place.conn, 0);
-            conns.waiting.insert((0, place.conn));
+            conns.set(&place.conn, 0, true);
         }
     }
 
@@ -222,7 +246,7 @@ impl<T> Turns<T> {
         self.first.remove(place);
         let whose = (place.payer.clone(), place.member.clone());
         if let Some(conns) = self.conns.get_mut(&whose) {
-            conns.times.remove(&place.conn);
+            conns.remove(&place.conn);
             if conns.times.is_empty() {
                 self.conns.remove(&whose);
             }
@@ -250,25 +274,44 @@ impl<T> Turns<T> {
         }
     }
 
-    fn tidy(&mut self) {
-        self.payers.tidy(PAYERS);
-        if self.members.len() > PAYERS {
-            // Not while a member still has time noted that the others have not used.
-            let known = &self.payers.times;
-            (self.members)
-                .retain(|p, u| known.contains_key(p) || u.times.values().any(|t| *t > u.now));
+    /// Changes the members of `payer`, and what is counted of them.
+    fn change(&mut self, payer: &Payer, change: impl FnOnce(&mut Used<Option<MemberId>>)) {
+        let used = self.members.entry(payer.clone()).or_default();
+        let before = used.times.len();
+        change(used);
+        let after = used.times.len();
+        if before != after {
+            self.sizes.remove(&(before, payer.clone()));
+            self.sizes.insert((after, payer.clone()));
+            self.noted = self.noted.saturating_sub(before).saturating_add(after);
         }
-        let all = |m: &BTreeMap<Payer, Used<_>>| m.values().map(|u| u.times.len()).sum::<usize>();
-        if all(&self.members) <= MEMBERS {
-            return;
+    }
+
+    /// Keeps the tables at their size. A request adds one payer and one member at most, so this
+    /// has as little to do each time.
+    ///
+    /// A payer that is forgotten gains nothing: it begins again at the time that it had, or later.
+    /// Its members gain what each of them had used after its last turn, and only against the
+    /// others of the same Swarm. None of them waits then.
+    fn tidy(&mut self) {
+        while self.payers.times.len() > PAYERS
+            && let Some(payer) = self.payers.forget()
+        {
+            let members = self.members.remove(&payer).map_or(0, |u| u.times.len());
+            self.sizes.remove(&(members, payer));
+            self.noted = self.noted.saturating_sub(members);
         }
         // The Swarm with the most is the one that gives way.
-        let most = (self.members.iter()).max_by_key(|(_, u)| u.times.len());
-        let most = most.map(|(p, u)| (p.clone(), u.times.len()));
-        if let Some((payer, len)) = most
-            && let Some(used) = self.members.get_mut(&payer)
+        while self.noted > MEMBERS
+            && let Some((most, payer)) = self.sizes.last().cloned()
         {
-            used.tidy(len.saturating_sub(1));
+            self.change(&payer, |members| {
+                members.forget();
+            });
+            if self.sizes.last() == Some(&(most, payer)) {
+                // All of them wait, so each has a connection.
+                break;
+            }
         }
     }
 }
@@ -454,7 +497,7 @@ mod tests {
         turns.push(&greedy, 0);
         run(&mut turns, 10);
         run(&mut turns, 1_000_000);
-        let owes = turns.payers.time(&greedy.payer);
+        let owes = turns.payers.get(&greedy.payer).0;
         // Each of these is new and has used even more.
         for n in 0..5_000_u64 {
             let other = at(swarm(u128::from(n) + 10), Some("a"), n + 10);
@@ -466,7 +509,7 @@ mod tests {
         }
         assert!(!turns.payers.times.contains_key(&greedy.payer), "no test");
         turns.push(&greedy, 0);
-        assert!(turns.payers.time(&greedy.payer) >= owes);
+        assert!(turns.payers.get(&greedy.payer).0 >= owes);
     }
 
     /// The same for the members of a Swarm.

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECTIONS};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
+use swarm_kernel_core::ids::{MemberId, ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
 use swarm_kernel_proto::ext_paseo::shadow::{
@@ -182,29 +182,35 @@ struct ConnState {
     /// The client is gone. What the kernel had read before is still carried out, and only then
     /// the attachments end (SPEC §8).
     left: bool,
+    /// Noted at the login ([`payer`]).
+    pays: (Payer, Option<MemberId>),
 }
 
 impl ConnState {
-    /// Who pays for its requests.
+    /// Who pays for its requests. That stays the same until its end, also when the kernel has
+    /// ended it and nobody is logged in there any more.
     fn place(&self, conn: u64) -> Place {
-        let caller = self.conn.caller();
-        let payer = match caller.map(|c| c.principal) {
-            None => Payer::Unknown,
-            Some(PrincipalRef::Operator(id)) => Payer::Operator(id),
-            Some(PrincipalRef::Driver(id)) => Payer::Driver(id),
-            Some(PrincipalRef::Observer(id)) => Payer::Observer(id),
-            // A session has one Swarm.
-            Some(PrincipalRef::Session(_)) => {
-                (caller.and_then(|c| c.scopes.first())).map_or(Payer::Unknown, |s| Payer::Swarm(*s))
-            }
-        };
-        let member = caller.and_then(|c| c.member.clone());
+        let (payer, member) = self.pays.clone();
         Place {
             payer,
             member,
             conn,
         }
     }
+}
+
+/// Who pays for the requests of `caller`.
+fn payer(caller: &Caller) -> (Payer, Option<MemberId>) {
+    let payer = match caller.principal {
+        PrincipalRef::Operator(id) => Payer::Operator(id),
+        PrincipalRef::Driver(id) => Payer::Driver(id),
+        PrincipalRef::Observer(id) => Payer::Observer(id),
+        // A session has one Swarm.
+        PrincipalRef::Session(_) => {
+            (caller.scopes.first()).map_or(Payer::Unknown, |s| Payer::Swarm(*s))
+        }
+    };
+    (payer, caller.member.clone())
 }
 
 /// A request that waits for its turn.
@@ -270,6 +276,7 @@ impl<S: Store> Engine<S> {
                         conn: Connection::new(pre).with_id(ConnectionId(conn)),
                         shared,
                         left: false,
+                        pays: (Payer::Unknown, None),
                     },
                 );
             }
@@ -668,6 +675,9 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                 } else {
                     state.conn.set_credential_epoch(epoch);
+                    if let Some(caller) = state.conn.caller() {
+                        state.pays = payer(caller);
+                    }
                     *lock(&shared.observer) = observer;
                     // The post-auth frame limit applies to every frame after this
                     // reply, so it is in place before the reply can be read.
@@ -1812,6 +1822,7 @@ mod tests {
                     conn: connection,
                     shared,
                     left: false,
+                    pays: payer(&self.principals[&who]),
                 };
                 self.engine.conns.insert(conn, state);
                 self.engine.authenticated = self.engine.authenticated.saturating_add(1);
