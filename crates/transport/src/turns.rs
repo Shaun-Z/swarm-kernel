@@ -151,7 +151,9 @@ pub(crate) struct Turns<T> {
     sizes: BTreeSet<(usize, Payer)>,
     noted: usize,
     conns: BTreeMap<(Payer, Option<MemberId>), Used<u64>>,
-    queues: BTreeMap<Place, VecDeque<T>>,
+    /// With the number of each one in the order of arrival.
+    queues: BTreeMap<Place, VecDeque<(u64, T)>>,
+    arrived: u64,
     /// Connections that go before the others of the same payer and member.
     first: BTreeSet<Place>,
 }
@@ -165,6 +167,7 @@ impl<T> Default for Turns<T> {
             noted: 0,
             conns: BTreeMap::new(),
             queues: BTreeMap::new(),
+            arrived: 0,
             first: BTreeSet::new(),
         }
     }
@@ -172,10 +175,11 @@ impl<T> Default for Turns<T> {
 
 impl<T> Turns<T> {
     pub(crate) fn push(&mut self, place: &Place, what: T) {
+        self.arrived = self.arrived.saturating_add(1);
         self.queues
             .entry(place.clone())
             .or_default()
-            .push_back(what);
+            .push_back((self.arrived, what));
         self.payers.comes(&place.payer);
         self.change(&place.payer, |members| members.comes(&place.member));
         let whose = (place.payer.clone(), place.member.clone());
@@ -185,18 +189,36 @@ impl<T> Turns<T> {
 
     /// The next one. Its time has to be noted with [`Self::pays`] before the one after it.
     pub(crate) fn pop(&mut self) -> Option<(Place, T)> {
+        self.pop_after_older(|_| false)
+    }
+
+    /// The same, but a request of a driver that `waits` comes behind everything older of the same
+    /// driver, on any of its connections. An older one runs in its place, so its turn is not lost.
+    ///
+    /// What comes later does not hold it up: the oldest of them waits for none.
+    pub(crate) fn pop_after_older(&mut self, waits: impl Fn(&T) -> bool) -> Option<(Place, T)> {
         let payer = self.payers.next()?;
         let member = self.members.get_mut(&payer)?.next()?;
         let whose = (payer, member);
-        let conn = self.conns.get_mut(&whose)?.next()?;
+        let conns = self.conns.get_mut(&whose)?;
+        let conn = conns.next()?;
         let (payer, member) = whose;
-        let place = Place {
-            payer,
-            member,
+        let at = |conn| Place {
+            payer: payer.clone(),
+            member: member.clone(),
             conn,
         };
+        let mut place = at(conn);
+        if conns.waiting.len() > 1 && matches!(payer, Payer::Driver(_)) {
+            let came = |p: &Place| self.queues.get(p)?.front().map(|(n, _)| *n);
+            let oldest = (conns.waiting.iter().map(|(_, c)| at(*c)))
+                .min_by_key(|p| came(p).unwrap_or(u64::MAX))?;
+            if oldest != place && waits(&self.queues.get(&place)?.front()?.1) {
+                place = oldest;
+            }
+        }
         let queue = self.queues.get_mut(&place)?;
-        let what = queue.pop_front()?;
+        let (_, what) = queue.pop_front()?;
         if queue.is_empty() {
             self.empty(&place);
         }
@@ -252,6 +274,9 @@ impl<T> Turns<T> {
             }
         }
         left.unwrap_or_default()
+            .into_iter()
+            .map(|(_, w)| w)
+            .collect()
     }
 
     /// Nothing of `place` waits any more.
@@ -410,6 +435,51 @@ mod tests {
             }
             assert!(turns.pop().is_none());
         }
+    }
+
+    /// One that has to wait for older ones runs behind all of them, whatever each connection has
+    /// used and which of them is closed, and before most of what comes later on another one.
+    #[test]
+    fn what_waits_for_older_ones_runs_behind_them() {
+        for seed in 1..=300_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut turns = Turns::default();
+            let driver = |n| at(Payer::Driver(DriverId::from_u128(1)), None, n);
+            let mut open: BTreeMap<u64, bool> = BTreeMap::new();
+            for n in 0..400_u64 {
+                if random.below(5) < 2 {
+                    let waits = random.below(4) == 0;
+                    turns.push(&driver(random.below(4)), (n, waits));
+                    open.insert(n, waits);
+                } else if random.below(20) == 0 {
+                    turns.goes_first(&driver(random.below(4)));
+                } else if let Some((place, (n, waits))) = turns.pop_after_older(|w| w.1) {
+                    assert_eq!(open.remove(&n), Some(waits), "{seed}");
+                    let older = open.range(..n).next();
+                    assert!(!waits || older.is_none(), "{seed}: {n} before {older:?}");
+                    turns.pays(&place, 1 + random.below(100));
+                } else {
+                    assert!(open.is_empty(), "{seed}: somebody waits for ever");
+                }
+            }
+        }
+        // Another connection that never pauses does not hold it up.
+        let mut turns = Turns::default();
+        let driver = |n| at(Payer::Driver(DriverId::from_u128(1)), None, n);
+        for n in 0..8 {
+            turns.push(&driver(1), n == 100);
+        }
+        turns.push(&driver(2), true);
+        let mut before = 0;
+        while let Some((place, waits)) = turns.pop_after_older(|w| *w) {
+            turns.pays(&place, 10);
+            if waits {
+                break;
+            }
+            before += 1;
+            turns.push(&driver(1), false);
+        }
+        assert_eq!(before, 8);
     }
 
     /// What `greedy` does gets no more than the same time as a payer that always waits.

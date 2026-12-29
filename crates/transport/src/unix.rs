@@ -170,6 +170,16 @@ fn request_id(payload: &[u8]) -> Option<u64> {
     }
 }
 
+fn is_attach(payload: &[u8]) -> bool {
+    matches!(
+        envelope::decode(payload),
+        Ok(Envelope::Request {
+            method: Method::DriverAttach,
+            ..
+        })
+    )
+}
+
 fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
     envelope::encode_error(id, error).unwrap_or_default()
 }
@@ -353,7 +363,10 @@ impl<S: Store> Engine<S> {
 
     /// Runs the request whose turn it is.
     fn turn(&mut self) -> bool {
-        let Some((place, Waiting { payload, id })) = self.turns.pop() else {
+        // A new attachment ends the leases of the one before, so a report that the driver sent on
+        // its last connection has to come first, also while the kernel has not seen its end yet.
+        let next = (self.turns).pop_after_older(|w| is_attach(&w.payload));
+        let Some((place, Waiting { payload, id })) = next else {
             return false;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -459,8 +472,8 @@ impl<S: Store> Engine<S> {
     }
 
     /// Whether `params` attach to a Swarm for which a request before the place `at` has waited, or
-    /// which the timer has to reach first, or before what a closed connection of the same driver
-    /// has there: a report must not find that its lease has ended with the attachment.
+    /// which the timer has to reach first, or before what the same driver has there on another
+    /// connection: a report must not find that its lease has ended with the attachment.
     fn attaches_early(&self, conn: u64, params: &Params, at: usize) -> bool {
         let Params::DriverAttach(p) = params else {
             return false;
@@ -470,7 +483,7 @@ impl<S: Store> Engine<S> {
         awaited(self.parked.iter().take(at), &p.swarm_id.0)
             || self.service.awaits_pass(&p.swarm_id.0)
             || (self.parked.iter().take(at)).any(|(c, _)| {
-                (self.conns.get(c)).is_some_and(|s| s.left && Some(payer(c, s)) == mine)
+                *c != conn && (self.conns.get(c)).is_some_and(|s| Some(payer(c, s)) == mine)
             })
     }
 
@@ -2547,6 +2560,38 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+
+        /// The same while the report waits behind a parked request, and the end of its connection is
+        /// seen only when all of them have run.
+        #[test]
+        fn a_parked_report_comes_before_an_attach_too() {
+            use swarm_kernel_core::delivery::DeliveryState as State;
+            use swarm_kernel_core::traits::OutboxStore as _;
+            let (h, ids, leases) = four_swarms();
+            let mut kit = Kit::over(h);
+            kit.connect(STAYS, DRIVER, 1);
+            // `driver.lease` waits until the Swarm of the other connection is settled.
+            kit.engine.closed(STAYS);
+            kit.waits(DRIVER, 1, "driver.lease", &serde_json::json!({"max": 1}));
+            while kit.engine.parked.is_empty() {
+                assert!(kit.engine.turn());
+            }
+            let report = serde_json::json!({"delivery_id": leases[0].to_string(), "lease_epoch": 1,
+                "outcome": {"kind": "handed_off"}});
+            kit.waits(DRIVER, 2, "driver.report", &report);
+            kit.connect(7, DRIVER, 1);
+            let attach = serde_json::json!({"swarm_id": ids[0], "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "again"});
+            kit.waits(7, 1, "driver.attach", &attach);
+            while kit.engine.turn() {}
+            assert_eq!(kit.engine.parked.len(), 3);
+            kit.rounds();
+            kit.engine.closed(DRIVER);
+            kit.rounds();
+            assert_eq!(kit.answer(7).as_deref(), Some("ok"));
+            let d = kit.engine.service.store().delivery(&leases[0]);
+            assert_eq!(d.unwrap().unwrap().status.state, State::HandedOff);
         }
 
         /// Two drivers in turn attach to a Swarm on a new connection and close that one, all the time
