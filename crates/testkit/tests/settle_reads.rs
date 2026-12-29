@@ -5,12 +5,14 @@
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)] // small numbers of the test itself
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use swarm_kernel_core::ext_paseo::shadow::ShadowStore as _;
     use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::traits::DamageStore as _;
-    use swarm_kernel_proto::envelope::{Method, parse_params};
+    use swarm_kernel_proto::envelope::{Method, Params, parse_params};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -224,46 +226,132 @@ mod tests {
         assert!(!store.conceals(&OTHER.parse().expect("id")));
     }
 
+    /// A request that names a record of OTHER, by a caller who may see it.
+    fn naming(h: &H, what: &str) -> (Caller, &'static str, Value) {
+        let id: String = ledger(h)
+            .query_row("SELECT min(delivery_id) FROM deliveries", [], |r| r.get(0))
+            .expect("delivery");
+        let (name, method, p) = match what {
+            "delivery" => {
+                let p = json!({"delivery_id": id, "lease_epoch": 1,
+                    "outcome": {"kind": "handed_off"}});
+                ("driver", "driver.report", p)
+            }
+            "intent" => {
+                let p = json!({"intent_id": INTENT, "action": "abandon", "operation_id": "o"});
+                ("operator", "intent.resolve", p)
+            }
+            _ => {
+                let p = json!({"window_id": WINDOW, "operation_id": "o", "reason": "r"});
+                ("operator", "paseo.shadow.window.close", p)
+            }
+        };
+        (who(h, name, 8).with_extension(true), method, p)
+    }
+
+    fn parsed(method: &str, p: &Value) -> Params {
+        let method = Method::parse(method).expect("method");
+        parse_params(method, p.as_object().expect("object").clone()).expect("params")
+    }
+
     /// A read that fails at any step makes nobody wait for less: the request would then see a
     /// Swarm that is not settled.
     #[test]
     fn a_failed_read_makes_nobody_wait_for_less() {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut h = world();
-        let id: String = ledger(&h)
-            .query_row("SELECT min(delivery_id) FROM deliveries", [], |r| r.get(0))
-            .expect("delivery");
         h.service.connection_ended(ConnectionId(1));
+        let mut asked: Vec<_> = (RECORDS.iter())
+            .map(|(what, _, _)| naming(&h, what))
+            .collect();
+        asked.push((who(&h, "operator", 8), "swarm.list", json!({})));
         let left = h.service.store_mut().stop_at_step().expect("steps");
-        for (name, method, p) in [
-            (
-                "driver",
-                Method::DriverReport,
-                json!({"delivery_id": id, "lease_epoch": 1, "outcome": {"kind": "handed_off"}}),
-            ),
-            (
-                "operator",
-                Method::IntentResolve,
-                json!({"intent_id": INTENT, "action": "abandon", "operation_id": "o"}),
-            ),
-            ("operator", Method::SwarmList, json!({})),
-        ] {
-            let caller = who(&h, name, 8);
-            let params = parse_params(method, p.as_object().expect("object").clone());
-            let params = params.expect("params");
+        for (caller, method, p) in asked {
+            let params = parsed(method, &p);
             let mut step = 0;
             loop {
                 step += 1;
                 left.store(step, Relaxed);
                 let waits = h.service.waits_for(&caller, &params, true);
                 let over = left.swap(0, Relaxed) > 0;
-                assert_eq!(waits, [OTHER.parse().expect("id")], "{method:?} {step}");
+                assert_eq!(waits, [OTHER.parse().expect("id")], "{method} {step}");
                 if over {
                     break;
                 }
             }
-            assert!(step > 10, "{method:?}: {step} steps are no test");
+            assert!(step > 10, "{method}: {step} steps are no test");
         }
+    }
+
+    /// The request that names a record of an open Swarm stops at each of its steps, with the
+    /// question for whom it waits among them. It says "later", and never that there is no such
+    /// record or that the access has ended. Then nobody waits any more.
+    fn stops_at_each_step(what: &str) {
+        let mut h = world();
+        if what == "intent" {
+            // Without an approval the answer is the same as for an unknown intent.
+            let (_, method, p) = naming(&h, what);
+            h.approve("operator", method, &p).expect("approval");
+        }
+        h.service.connection_ended(ConnectionId(1));
+        let ready = h.prepared().expect("ready");
+        let mut sound = String::new();
+        let mut step = 0;
+        loop {
+            let mut h = ready.copy().expect("copy");
+            let (caller, method, p) = naming(&h, what);
+            let left = h.service.store_mut().stop_at_step().expect("steps");
+            let ask = |h: &mut H, step: u64| {
+                left.store(step, Relaxed);
+                let r = h.call(&caller, method, &p);
+                let stopped = step > 0 && left.swap(0, Relaxed) == 0;
+                let code = r.result.err().map_or("ok", |e| e.code.0.as_str());
+                (code.to_owned(), stopped)
+            };
+            let (code, stopped) = ask(&mut h, step);
+            if step == 0 {
+                sound.clone_from(&code);
+                println!("{what}: {code}");
+                assert!(
+                    ![
+                        "not_found",
+                        "forbidden",
+                        "unauthenticated",
+                        "busy",
+                        "internal"
+                    ]
+                    .contains(&code.as_str())
+                );
+            } else if !stopped {
+                assert!(step > 100, "{what}: {step} steps are no test");
+                break;
+            }
+            let later = ["busy", "internal"].contains(&code.as_str());
+            assert!(later || code == sound, "{what} {step}: {code}, not {sound}");
+            let mut turns = 0;
+            while h.service.is_settling() {
+                let _ = h.service.settle_some();
+                turns += 1;
+                assert!(turns < 10, "{what} {step}: it goes on for ever");
+            }
+            let params = parsed(method, &p);
+            assert!(h.service.waits_for(&caller, &params, false).is_empty());
+            step += 1;
+        }
+    }
+
+    #[test]
+    fn a_report_that_stops_at_a_step_comes_later() {
+        stops_at_each_step("delivery");
+    }
+
+    #[test]
+    fn an_intent_that_stops_at_a_step_comes_later() {
+        stops_at_each_step("intent");
+    }
+
+    #[test]
+    fn a_window_that_stops_at_a_step_comes_later() {
+        stops_at_each_step("window");
     }
 
     /// Whoever may see the Swarm hears of the damage, and the Swarm is not served any more.
