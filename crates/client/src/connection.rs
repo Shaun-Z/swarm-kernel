@@ -2,17 +2,19 @@
 //! waits. The caller learns whether a request may have reached the kernel.
 
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::ErrorCode;
-use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
 use swarm_kernel_proto::SUPPORTED_VERSIONS;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::frame::{FrameDecoder, FrameError, encode_frame};
 use swarm_kernel_proto::handshake::{
-    CapabilityName, ClientRole, ClientVerifyError, HelloParams, HelloResult, Version, client_verify,
+    CapabilityName, ClientRole, ClientVerifyError, HelloParams, HelloResult, PrincipalKind,
+    Version, client_verify,
 };
 use swarm_kernel_proto::strict;
 use swarm_kernel_proto::text::{Bytes32, Str};
@@ -116,6 +118,14 @@ pub enum OpenError {
     Refused(Refusal),
 }
 
+/// Why an operator could not open a connection using a token file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorOpenError {
+    /// The file could not provide a private token.
+    Credential,
+    Connection(OpenError),
+}
+
 /// Why a call has no result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallError {
@@ -157,7 +167,36 @@ struct Hello {
     proof: Bytes32,
 }
 
+#[derive(Deserialize)]
+struct OperatorIdentity {
+    kind: PrincipalKind,
+    id: Str<OperatorId>,
+}
+
 impl Connection {
+    /// Finds the kernel of this home and authenticates with an operator token read from a
+    /// private file. The identity comes from the authenticated reply.
+    pub fn open_operator(
+        home: &Path,
+        token_file: &Path,
+        deadline: Instant,
+    ) -> Result<(Self, OperatorId), OperatorOpenError> {
+        let token = Token::read(token_file).map_err(|_| OperatorOpenError::Credential)?;
+        let found = Discovery::read(home)
+            .map_err(|_| OperatorOpenError::Connection(OpenError::Unavailable))?;
+        let (connection, principal) = Self::open(&found, ClientRole::Operator, &token, deadline)
+            .map_err(OperatorOpenError::Connection)?;
+        let bad_reply = OperatorOpenError::Connection(OpenError::Unavailable);
+        // Future response fields do not affect these two facts. A different role or
+        // a malformed ID cannot give the caller an operator identity.
+        let who: OperatorIdentity =
+            serde_json::from_value(principal).map_err(|_| bad_reply.clone())?;
+        if who.kind != PrincipalKind::Operator {
+            return Err(bad_reply);
+        }
+        Ok((connection, who.id.0))
+    }
+
     /// Connects, verifies the kernel and only then shows it the token. Returns the principal
     /// that the token belongs to.
     pub fn open(

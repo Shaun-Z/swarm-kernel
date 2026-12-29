@@ -378,8 +378,22 @@ mod tests {
             PASSPHRASE,
         );
         assert!(approved.ok, "{}", approved.printed);
-        let mut client = Client::connect_at(&home, "operator", &token, "0.4").unwrap();
-        let created = client.call("swarm.create", params).unwrap();
+        use swarm_kernel_client::connection::Connection;
+        use swarm_kernel_proto::envelope::Method;
+
+        let token_file = home.root.join("operator-token");
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&token_file)
+            .unwrap();
+        file.write_all(token.as_bytes()).unwrap();
+        let deadline = Instant::now() + HANG_LIMIT;
+        let (mut client, operator) =
+            Connection::open_operator(Path::new(&home.path), &token_file, deadline).unwrap();
+        assert_eq!(operator.to_string(), op_id);
+        let created = client.call(Method::SwarmCreate, &params, deadline).unwrap();
         assert!(created["swarm_id"].is_string());
     }
 
