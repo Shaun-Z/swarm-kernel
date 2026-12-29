@@ -9,10 +9,12 @@
 #
 # Cargo builds and starts the test binaries as always, but through this script as its runner,
 # so each has the directory and the environment that it always has. The runner asks the binary
-# for its tests, numbers them on through all binaries, and runs every <parts>-th one. So a new
-# test is in exactly one part without a list that somebody keeps, and tests that stand beside
-# each other, which often take equally long, go to different parts. The doc tests go to the
-# last part.
+# for its tests and gives them to the parts. All tests of a binary go to the part that has the
+# least to do so far, so that they run beside each other there: one test alone leaves the other
+# processors idle. Only a binary that takes longer than a part is shared by all, test by test.
+# How long a binary takes is a guess from its number of tests, except for those in `seconds`.
+# That list says only where a test runs. A binary that is not in it, or that is gone, changes
+# nothing about the rule that each test is in exactly one part. The doc tests go to the last part.
 #
 # A part fails when a binary does not list its tests, when the part has no test at all, or
 # when the number of results is not the number of tests that it chose. It says how many tests
@@ -79,6 +81,31 @@ checksum() {
         END { print s + 0 }'
 }
 
+# seconds <binary> <tests>: about how long the binary takes with 4 processors, all its tests
+# together, and "shared" when the parts share it. Measured on Windows x86_64 in the CI run of
+# 2026-12-29. Only the order of size matters, so it needs a look only when the parts differ a lot.
+seconds() {
+    case $1 in
+        damaged_swarm) echo 7000 shared ;;
+        authority_change) echo 2300 ;;
+        verifier_leaked_two_damage) echo 1100 ;;
+        handed_back) echo 850 ;;
+        one_commit | verifier_switch) echo 670 ;;
+        verifier_reconcile_reads | left_over) echo 360 ;;
+        held_writes | verifier_damage | verifier_second_run | settle_reads | lost_race | downgrade | \
+            stale_index | verifier_leaked_walk | verifier_timer_wakes) echo 185 ;;
+        verifier_interleaved | one_way_in | timer_shares | verifier_session_members | \
+            verifier_credential_member | verifier_approval | verifier_one_commit | \
+            closed_connection | verifier_used_members | older_rows | session_move | \
+            timer_instants) echo 115 ;;
+        verifier_nobodys | verifier_timer_full | frame_limits | verifier_gate | visibility | \
+            lease_selection | timer_slices | removing_power | verifier_turns | \
+            verifier_open_deliveries | mode_drivers | verifier_leaked_two | vectors | \
+            verifier_handback_exposed) echo 70 ;;
+        *) echo $((1 + $2 / 2)) ;;
+    esac
+}
+
 # add <file> <n>: adds to a count of this part.
 add() {
     echo $(($(cat "$1") + $2)) >"$1"
@@ -102,12 +129,26 @@ one() {
     mapfile -t all <"$state/names"
     before=$(cat "$state/total")
     add "$state/total" "${#all[@]}"
-    local mine=()
+    # The parts, first the one with the least to do; of equal ones the first.
+    local load=() order=() mine=() weight shared p
+    mapfile -t load <"$state/load"
+    read -r weight shared <<<"$(seconds "$label" "${#all[@]}")"
+    mapfile -t order < <(for p in "${!load[@]}"; do echo "${load[p]} $p"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f2)
+    ((${#order[@]} == parts)) || die "$name: ${#order[@]} parts instead of $parts"
+    if ((${#all[@]} == 0)); then
+        order=()
+    elif [[ -n $shared ]]; then
+        weight=$((weight / parts))
+    else
+        order=("${order[0]}")
+    fi
+    for p in "${order[@]}"; do load[p]=$((load[p] + weight)); done
+    printf '%s\n' "${load[@]}" >"$state/load"
     for i in "${!all[@]}"; do
         [[ ${all[i]} =~ ^[A-Za-z0-9_:]+$ ]] || die "$name: unexpected name of a test: ${all[i]}"
         line="$((before + i)) $label ${all[i]}"
         echo "$line" >>"$state/list"
-        if (((before + i) % parts == part - 1)); then
+        if ((order[i % ${#order[@]}] == part - 1)); then
             mine+=("${all[i]}")
             echo "$line" >>"$state/mine"
         fi
@@ -157,6 +198,7 @@ run() {
     export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
     : >"$state/list" >"$state/mine" >"$state/open" >"$state/ended"
     for i in total chosen ran; do echo 0 >"$state/$i"; done
+    for ((i = 0; i < parts; i++)); do echo 0; done >"$state/load"
     host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
     [[ -n $host ]] || die "rustc names no host"
     # Windows would find its own bash first, and that one is for WSL.
