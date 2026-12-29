@@ -338,7 +338,7 @@ mod tests {
             }
             assert_eq!(
                 answers,
-                BTreeSet::from(["internal", "ok"].map(String::from))
+                BTreeSet::from(["busy", "internal", "ok"].map(String::from))
             );
         }
     }
