@@ -2232,35 +2232,52 @@ mod tests {
 
         /// A driver attaches on a new connection before it closes the last one, so that one of its
         /// Swarms is always open. A request that needs all of them settled gets its answer after a
-        /// few turns nevertheless (SPEC §7.1), also when it did not wait for these at first.
+        /// few turns nevertheless (SPEC §7.1).
         #[test]
         fn a_driver_that_comes_and_goes_holds_up_nobody() {
+            comes_and_goes(|conn| THREE[usize::try_from(conn % 2).unwrap()], 2);
+        }
+
+        /// The same with two Swarms that were not open when the request came.
+        #[test]
+        fn a_swarm_that_opens_later_holds_up_a_request_only_once() {
+            let swarm = |conn: u64| match conn {
+                100 => THREE[0],
+                _ => THREE[usize::try_from(conn % 2 + 1).unwrap()],
+            };
+            comes_and_goes(swarm, 3);
+        }
+
+        /// The driver has `first` connections, the first of them with the number 100, and
+        /// `swarm` says to which Swarm each one attaches.
+        fn comes_and_goes(swarm: impl Fn(u64) -> &'static str, first: u64) {
             let mut kit = three_swarms();
-            kit.attach(98, DRIVER, THREE[0]);
-            let one = |conn: u64| THREE[usize::try_from(conn % 2 + 1).unwrap()];
-            for conn in [99, 100, 101] {
-                kit.attach(conn, DRIVER, one(conn));
-            }
-            for conn in 98..=101 {
+            for conn in (100..).take(usize::try_from(first).unwrap()) {
+                kit.attach(conn, DRIVER, swarm(conn));
                 assert_eq!(kit.answer(conn).as_deref(), Some("ok"));
             }
-            kit.engine.closed(98);
+            kit.engine.closed(100);
             kit.ask(6, OPERATOR, "swarm.list", serde_json::json!({}));
             let mut answered = None;
             for turn in 1..=50_u64 {
-                // The connection to the other Swarm closes before this one is settled.
-                kit.engine.closed(turn.saturating_add(98));
+                // This one closes before the Swarm of the last one is settled.
+                let conn = turn.saturating_add(100);
+                if kit.engine.conns.contains_key(&conn) {
+                    kit.engine.closed(conn);
+                }
                 kit.turn();
                 if let Some(code) = kit.answer(6) {
                     assert_eq!(code, "ok");
                     answered = Some(turn);
                     break;
                 }
-                let next = turn.saturating_add(101);
-                kit.attach(next, DRIVER, one(next));
-                kit.engine.unpark();
+                // To the Swarm that is settled now.
+                let next = conn.saturating_add(1);
+                if !kit.engine.conns.contains_key(&next) {
+                    kit.attach(next, DRIVER, swarm(next));
+                }
             }
-            assert!(answered.is_some_and(|t| t <= 6), "{answered:?}");
+            assert!(answered.is_some_and(|t| t <= 4), "{answered:?}");
         }
 
         /// An attach that waits for an older request comes right behind it, whatever else is
