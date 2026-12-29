@@ -1,6 +1,6 @@
 //! H1-LIMITS: an operator's Stop All on a new connection overtakes what the same operator had
 //! asked for on a busy one, over a real Unix socket and without Paseo. What it overtakes takes no
-//! effect any more (SPEC §8 "Whose turn it is", §14.6).
+//! effect any more (SPEC §8 "Whose turn it is", §14.6). A look-up does not overtake.
 
 #![cfg(unix)]
 
@@ -61,7 +61,7 @@ mod tests {
 
     /// A Swarm in which `lead` has asked for a member, with what approves it and what turns
     /// automatic spawning on. The operator has agreed to both.
-    fn start(tag: &str) -> (Kernel, [(&'static str, Value); 2]) {
+    fn start(tag: &str, limits: Limits) -> (Kernel, [(&'static str, Value); 2]) {
         let mut h = authority_harness::<MemoryStore>(&json!({
             "clock": {"now_utc_ms": NOW},
             "policy": policy(false),
@@ -145,7 +145,6 @@ mod tests {
                 let shutdown = async {
                     let _ = stopped.await;
                 };
-                let limits = Limits::default();
                 let log = Arc::new(NoLog);
                 swarm_kernel_transport::serve(listener, service, hello, limits, uid, shutdown, log)
                     .await
@@ -215,7 +214,7 @@ mod tests {
         for which in 0..2 {
             let mut overtaken = 0;
             for round in 0..200 {
-                let (k, asked) = start(&format!("{which}-{round}"));
+                let (k, asked) = start(&format!("{which}-{round}"), Limits::default());
                 let (method, params) = &asked[which];
                 let (mut old, mut new) = (Client::open(&k), Client::open(&k));
                 let list = json!({"swarm_id": SWARM});
@@ -253,5 +252,41 @@ mod tests {
                 "{which}: the stop never comes first, so nothing is tested"
             );
         }
+    }
+
+    /// The other way round for a look-up: it runs behind what it asks about, so it never says
+    /// `absent` of a request that the kernel has read (SPEC §8, §14.2).
+    #[test]
+    fn a_look_up_waits_for_what_was_read_before() {
+        let mut proven = 0;
+        for round in 0..200 {
+            let limits = Limits {
+                in_flight: 3,
+                ..Limits::default()
+            };
+            let (k, asked) = start(&format!("look-{round}"), limits);
+            let (method, params) = &asked[0];
+            let (mut old, mut new) = (Client::open(&k), Client::open(&k));
+            // The third is the approve, and the fourth is `busy` when it is read while all three
+            // wait. So that answer says that the approve was read and not carried out.
+            let list = json!({"swarm_id": SWARM});
+            let mut all: Vec<u8> = (2..=3)
+                .flat_map(|id| frame(id, "policy.get", &list))
+                .collect();
+            all.extend(frame(4, method, params));
+            all.extend(frame(5, "policy.get", &list));
+            old.0.write_all(&all).unwrap();
+            let read = old.answer(5)["error"]["code"] == json!("busy");
+            let ask = json!({"method": method, "operation_id": params["operation_id"]});
+            let found = new.ok("operation.lookup", &ask);
+            if read {
+                assert_eq!(found["status"], json!("committed"), "round {round}");
+                proven += 1;
+            }
+            if proven == 5 {
+                return;
+            }
+        }
+        panic!("the kernel was never busy, so nothing is tested");
     }
 }

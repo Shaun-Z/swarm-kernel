@@ -112,6 +112,13 @@ enum ToService {
         payload: Vec<u8>,
         id: Option<u64>,
     },
+    /// A request that runs behind everything older of its principal (SPEC §8). The reader says so,
+    /// because it decodes the frame anyway and the time of the service belongs to all.
+    Behind {
+        conn: u64,
+        payload: Vec<u8>,
+        id: u64,
+    },
     Closed {
         conn: u64,
     },
@@ -171,10 +178,7 @@ fn request_id(payload: &[u8]) -> Option<u64> {
 }
 
 /// Whether it runs behind everything older of its principal (SPEC §8).
-fn comes_behind(payload: &[u8]) -> bool {
-    let Ok(Envelope::Request { method, params, .. }) = envelope::decode(payload) else {
-        return false;
-    };
+fn comes_behind(method: Method, params: envelope::Object) -> bool {
     match method.runs() {
         Runs::InItsTurn => false,
         Runs::BehindEarlier => true,
@@ -231,6 +235,8 @@ fn payer(caller: &Caller) -> (Payer, Option<MemberId>) {
 struct Waiting {
     payload: Vec<u8>,
     id: Option<u64>,
+    /// Whether it runs behind everything older of its principal.
+    behind: bool,
 }
 
 /// What waits until the kernel has settled the Swarms of a closed connection. It counts as
@@ -354,10 +360,35 @@ impl<S: Store> Engine<S> {
 
     /// A request has arrived.
     fn arrives(&mut self, conn: u64, payload: Vec<u8>, id: Option<u64>) {
+        let behind = false;
+        self.waits(
+            conn,
+            Waiting {
+                payload,
+                id,
+                behind,
+            },
+        );
+    }
+
+    /// One has arrived that runs behind everything older of its principal.
+    fn arrives_behind(&mut self, conn: u64, payload: Vec<u8>, id: u64) {
+        let (id, behind) = (Some(id), true);
+        self.waits(
+            conn,
+            Waiting {
+                payload,
+                id,
+                behind,
+            },
+        );
+    }
+
+    fn waits(&mut self, conn: u64, waiting: Waiting) {
         match self.conns.get(&conn) {
             Some(state) => {
                 let place = state.place(conn);
-                self.turns.push(&place, Waiting { payload, id });
+                self.turns.push(&place, waiting);
             }
             None => {
                 self.global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -369,8 +400,8 @@ impl<S: Store> Engine<S> {
     fn turn(&mut self) -> bool {
         // Whoever logs in again after a lost connection asks or attaches while the kernel may not
         // have seen the end of the old one. What it had sent there has to come first.
-        let next = (self.turns).pop_after_older(|w| comes_behind(&w.payload));
-        let Some((place, Waiting { payload, id })) = next else {
+        let next = (self.turns).pop_after_older(|w| w.behind);
+        let Some((place, Waiting { payload, id, .. })) = next else {
             return false;
         };
         self.global.queued.fetch_sub(1, Ordering::AcqRel);
@@ -1026,6 +1057,14 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
                         engine.arrives(conn, payload, id);
                     }
                 }
+                Ok(ToService::Behind { conn, payload, id }) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        global.queued.fetch_sub(1, Ordering::AcqRel);
+                        engine.refuse(conn, &payload);
+                    } else {
+                        engine.arrives_behind(conn, payload, id);
+                    }
+                }
                 Ok(ToService::QueueShareDrops {
                     observer,
                     window,
@@ -1063,7 +1102,9 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             let late = Instant::now() >= d;
             engine.refuse_waiting();
             while let Ok(msg) = rx.try_recv() {
-                if let ToService::Frame { conn, payload, .. } = msg {
+                if let ToService::Frame { conn, payload, .. }
+                | ToService::Behind { conn, payload, .. } = msg
+                {
                     global.queued.fetch_sub(1, Ordering::AcqRel);
                     engine.refuse(conn, &payload);
                 }
@@ -1456,7 +1497,11 @@ async fn reader(
                 None
             };
             global.queued.fetch_add(1, Ordering::AcqRel);
-            if tx.send(ToService::Frame { conn, payload, id }).is_err() {
+            let message = match id {
+                Some(id) if comes_behind(method, params) => ToService::Behind { conn, payload, id },
+                _ => ToService::Frame { conn, payload, id },
+            };
+            if tx.send(message).is_err() {
                 global.queued.fetch_sub(1, Ordering::AcqRel);
                 break 'conn;
             }
@@ -2540,8 +2585,16 @@ mod tests {
             /// A request arrives and waits for its turn.
             fn waits(&mut self, conn: u64, id: u64, method: &str, params: &serde_json::Value) {
                 self.engine.global.queued.fetch_add(1, Ordering::AcqRel);
-                self.engine
-                    .arrives(conn, request(id, method, params), Some(id));
+                let payload = request(id, method, params);
+                let Ok(Envelope::Request { method, params, .. }) = envelope::decode(&payload)
+                else {
+                    panic!("no request");
+                };
+                if comes_behind(method, params) {
+                    self.engine.arrives_behind(conn, payload, id);
+                } else {
+                    self.engine.arrives(conn, payload, Some(id));
+                }
             }
 
             /// Without the timer.
