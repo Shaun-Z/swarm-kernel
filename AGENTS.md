@@ -94,7 +94,7 @@ CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs
 - A passing `cross-check` job is Checked for its `--target`.
 - A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
 
-Newest run with every job passed: CI run 52559041594 on the published commit `c0c98607` (2026-12-29).
+Newest run with every job passed: CI run 52576037946 on the published commit `97a8def5` (2026-12-29), attempt 2: in attempt 1 the Bash of a Windows arm64 runner crashed and no test failed.
 
 | Target | Level or report |
 |--------|-----------------|
