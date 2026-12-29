@@ -1798,12 +1798,25 @@ mod tests {
                 });
             });
             // It has the request and waits for the lock.
-            while !shared.partial.load(Ordering::Acquire) {
-                std::thread::yield_now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let marked = loop {
+                if shared.partial.load(Ordering::Acquire) {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            if marked {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            std::thread::sleep(Duration::from_millis(100));
             close(&shared);
             drop(in_flight);
+            assert!(
+                marked,
+                "the reader did not mark the frame before waiting for the lock"
+            );
         });
         assert!(lock(&shared.in_flight).is_empty());
         assert!(!rx.iter().any(|m| matches!(m, ToService::Frame { .. })));
