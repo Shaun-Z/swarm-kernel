@@ -7,11 +7,14 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use std::path::Path;
 
-    use super::common::BIN;
+    use serde_json::{Value, json};
+    use swarm_kernel_core::ids::ProposalId;
+
     use super::common::mcp::{Every, Pair, Relay, private};
     use super::common::terminal::at_terminal;
+    use super::common::{BIN, Client};
 
     const PASS: &str = "a passphrase of the mcp test";
 
@@ -104,6 +107,31 @@ mod tests {
             &reject,
         ]);
         assert!(ok, "{answer}");
+        let missing = ProposalId::from_u128(1).to_string();
+        for (id, code, reason) in [
+            (reject.as_str(), "conflict", Some("proposal_closed")),
+            (missing.as_str(), "not_found", None),
+        ] {
+            let (ok, answer) = pair.home.cli(&[
+                "member",
+                "reject",
+                "--token-file",
+                key,
+                "--swarm",
+                &swarm,
+                "--proposal",
+                id,
+            ]);
+            assert!(!ok, "{answer}");
+            assert_eq!(answer["error"]["code"], code);
+            assert_eq!(answer["error"]["reason"].as_str(), reason);
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("approvals list")
+            );
+        }
         let mut agent = pair.agent("lead2");
         assert!(!agent.send("peer2", "private note").is_error);
         let leases = pair.driver.lease();
@@ -190,12 +218,8 @@ mod tests {
         assert!(list(&pair).is_empty());
     }
 
-    #[test]
-    fn listing_all_swarms_keeps_available_results_and_names_a_failure() {
-        let mut pair = Pair::new();
-        let file = pair.home.root.join("operator");
-        private(&file, pair.secrets[0].as_bytes());
-        let second = pair.approved(
+    fn second_kernel_swarm(pair: &mut Pair) -> Value {
+        pair.approved(
             "swarm.create",
             &json!({
                 "operation_id": "list-swarm",
@@ -204,7 +228,91 @@ mod tests {
                     "members": [{"member_id": "second", "role_id": "worker"}],
                     "concurrency": {"pools": {}, "expiry_minutes": 30}}
             }),
+        )["swarm_id"]
+            .clone()
+    }
+
+    fn listing(home: &Path, token: &Path, args: &[&str], exit: i32) -> Value {
+        let output = std::process::Command::new(BIN)
+            .arg("--home")
+            .arg(home)
+            .args(["approvals", "list", "--token-file"])
+            .arg(token)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn group<'a>(answer: &'a Value, id: &Value) -> &'a Value {
+        answer["swarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| &row["swarm_id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing in {answer}"))
+    }
+
+    #[test]
+    fn native_swarms_are_informational_and_discovered_damage_remains_an_error() {
+        let mut pair = Pair::new();
+        let token = pair.home.root.join("operator");
+        private(&token, pair.secrets[0].as_bytes());
+        let native = pair.approved(
+            "paseo.swarm.register",
+            &json!({"locator": "native", "team_id": "native", "operation_id": "register-native"}),
+        )["swarm_id"]
+            .clone();
+        let primary = json!(pair.swarm);
+        let answer = listing(&pair.home.path, &token, &[], 0);
+        assert_eq!(answer["swarms"].as_array().unwrap().len(), 2);
+        let native_row = group(&answer, &native);
+        assert_eq!(native_row["authority"], "native");
+        assert!(native_row["note"].as_str().unwrap().contains("not listed"));
+        assert_eq!(native_row.as_object().unwrap().len(), 3);
+        assert_eq!(group(&answer, &primary)["items"], json!([]));
+        let explicit = listing(
+            &pair.home.path,
+            &token,
+            &["--swarm", native.as_str().unwrap()],
+            3,
         );
+        assert_eq!(
+            group(&explicit, &native)["error"]["reason"],
+            "not_kernel_authority"
+        );
+
+        let damaged = second_kernel_swarm(&mut pair);
+        let kernel = pair.kernel.take().unwrap();
+        kernel.signal("KILL");
+        kernel.wait();
+        let db = rusqlite::Connection::open(pair.home.path.join("ledger.sqlite3")).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE policies SET policy = x'00' WHERE swarm_id = ?1",
+                [damaged.as_str().unwrap()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(db);
+        pair.kernel = Some(pair.home.serve());
+        let mut op = Client::connect_at(&pair.home, "operator", &pair.secrets[0], "0.4").unwrap();
+        let discovered = Value::Object(op.call("swarm.list", json!({})).unwrap());
+        assert_eq!(group(&discovered, &damaged)["damaged"], true);
+        let answer = listing(&pair.home.path, &token, &[], 3);
+        assert_eq!(answer["swarms"].as_array().unwrap().len(), 3);
+        assert_eq!(group(&answer, &primary)["items"], json!([]));
+        assert_eq!(group(&answer, &native), native_row);
+        assert_eq!(group(&answer, &damaged)["error"]["code"], "corrupt_store");
+    }
+
+    #[test]
+    fn listing_all_swarms_keeps_available_results_and_names_a_failure() {
+        let mut pair = Pair::new();
+        let file = pair.home.root.join("operator");
+        private(&file, pair.secrets[0].as_bytes());
+        let second = second_kernel_swarm(&mut pair);
         let (dir, listener) = pair.detour("list.sock");
         let relay = Relay::start(listener, pair.home.socket());
         relay.every(Some(Every {
@@ -213,22 +321,10 @@ mod tests {
             carry: false,
             error: json!({"code": "corrupt_store", "message": "damaged"}),
         }));
-        let output = std::process::Command::new(BIN)
-            .args([
-                "--home",
-                dir.to_str().unwrap(),
-                "approvals",
-                "list",
-                "--token-file",
-                file.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let answer = listing(&dir, &file, &[], 3);
         let groups = answer["swarms"].as_array().unwrap();
         assert_eq!(groups.len(), 2, "{answer}");
-        for expected in [json!(pair.swarm), second["swarm_id"].clone()] {
+        for expected in [json!(pair.swarm), second] {
             assert!(
                 groups.iter().any(|group| group["swarm_id"] == expected),
                 "{answer}"
@@ -236,5 +332,18 @@ mod tests {
         }
         assert!(groups[0].get("error").is_none(), "{answer}");
         assert_eq!(groups[1]["error"]["code"], "corrupt_store");
+
+        relay.every(Some(Every {
+            method: "approval.list",
+            after: 1,
+            carry: false,
+            error: json!({"code": "conflict", "data": {"reason": "not_kernel_authority"}, "message": "changed authority"}),
+        }));
+        let answer = listing(&dir, &file, &[], 0);
+        let groups = answer["swarms"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "{answer}");
+        assert_eq!(groups[0]["items"], json!([]));
+        assert_eq!(groups[1]["authority"], "native");
+        assert!(groups[1].get("error").is_none(), "{answer}");
     }
 }

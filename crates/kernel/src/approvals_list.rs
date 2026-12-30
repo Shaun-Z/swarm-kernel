@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use swarm_kernel_client::connection::{Connection, Object};
+use swarm_kernel_core::authority::Authority;
+use swarm_kernel_core::error::Reason;
 use swarm_kernel_core::ids::{DeliveryId, IntentId, ProposalId, SwarmId};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Cursor, Uint53};
@@ -21,10 +23,38 @@ pub fn run(home_path: Option<&str>, token: &Path, swarm: Option<SwarmId>, text: 
     }
 }
 
+enum Queue {
+    Read,
+    External(String),
+    Damaged,
+}
+
+fn discover_queue(row: &Value) -> Result<(SwarmId, Queue), Failure> {
+    let swarm = id(row, "swarm_id")?;
+    let queue = if row.get("damaged").and_then(Value::as_bool) == Some(true) {
+        Queue::Damaged
+    } else {
+        match row.get("authority").and_then(Value::as_str) {
+            Some(authority) if authority == Authority::Kernel.as_str() => Queue::Read,
+            Some(authority) => Queue::External(authority.to_owned()),
+            None => return Err(bad_answer()),
+        }
+    };
+    Ok((swarm, queue))
+}
+
+fn external(swarm: SwarmId, authority: &str) -> Value {
+    json!({
+        "swarm_id": swarm.to_string(),
+        "authority": authority,
+        "note": "The kernel does not decide for this Swarm. Its waiting work is not listed here."
+    })
+}
+
 fn list(
     home_path: Option<&str>,
     token: &Path,
-    swarm: Option<SwarmId>,
+    selected: Option<SwarmId>,
 ) -> Result<(Value, bool), Failure> {
     if !cfg!(unix) {
         return Err(Failure::new(
@@ -44,11 +74,11 @@ fn list(
         .checked_add(TIME_LIMIT)
         .ok_or_else(Failure::unavailable)?;
     let (mut connection, principal) = connect(&dir, token, deadline)?;
-    let mut ids = Vec::new();
+    let mut queues = Vec::new();
     let mut discovery_error = None;
     let mut incomplete = false;
-    if let Some(id) = swarm {
-        ids.push(id);
+    if let Some(id) = selected {
+        queues.push((id, Queue::Read));
     } else {
         let found = pages(
             &mut connection,
@@ -57,7 +87,7 @@ fn list(
             deadline,
             |page| {
                 for row in array(&page, "swarms")? {
-                    ids.push(id(row, "swarm_id")?);
+                    queues.push(discover_queue(row)?);
                 }
                 incomplete |= page
                     .get("incomplete")
@@ -75,34 +105,31 @@ fn list(
     let token_option = format!("--token-file {}", shell_word(&token.to_string_lossy()));
     let mut complete = !incomplete && discovery_error.is_none();
     let mut groups = Vec::new();
-    for swarm in ids {
-        let mut items = Vec::new();
-        let mut as_of = None;
-        let params = Object::from_iter([("swarm_id".into(), json!(swarm.to_string()))]);
-        let result = pages(
-            &mut connection,
-            Method::ApprovalList,
-            params,
-            deadline,
-            |page| {
-                as_of = Some(
-                    serde_json::from_value::<Uint53>(
-                        page.get("as_of_ms").ok_or_else(bad_answer)?.clone(),
-                    )
-                    .map_err(|_| bad_answer())?,
-                );
-                for row in array(&page, "items")? {
-                    items.push(shown(row, swarm, &base, &token_option)?);
-                }
-                Ok(())
-            },
-        );
-        let mut group = Object::from_iter([
-            ("swarm_id".into(), json!(swarm.to_string())),
-            ("items".into(), json!(items)),
-        ]);
-        if let Some(at) = as_of {
-            group.insert("as_of_ms".into(), json!(at));
+    for (swarm, queue) in queues {
+        match queue {
+            Queue::Read => {}
+            Queue::External(authority) => {
+                groups.push(external(swarm, &authority));
+                continue;
+            }
+            Queue::Damaged => {
+                complete = false;
+                groups.push(json!({
+                    "swarm_id": swarm.to_string(),
+                    "error": {"code": "corrupt_store", "message": "The kernel cannot read the stored record."}
+                }));
+                continue;
+            }
+        }
+        let (mut group, result) =
+            read_queue(&mut connection, swarm, deadline, &base, &token_option);
+        if selected.is_none()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.has_reason(Reason::NotKernelAuthority))
+        {
+            groups.push(external(swarm, Authority::Native.as_str()));
+            continue;
         }
         if let Err(error) = result {
             complete = false;
@@ -116,7 +143,7 @@ fn list(
                 connection = next;
             }
         }
-        groups.push(group);
+        groups.push(Value::Object(group));
     }
     let mut answer = Object::from_iter([("swarms".into(), json!(groups))]);
     if incomplete {
@@ -128,6 +155,36 @@ fn list(
         answer.insert("error".into(), error);
     }
     Ok((Value::Object(answer), complete))
+}
+
+fn read_queue(
+    connection: &mut Connection,
+    swarm: SwarmId,
+    deadline: Instant,
+    base: &str,
+    token_option: &str,
+) -> (Object, Result<(), Failure>) {
+    let mut items = Vec::new();
+    let mut as_of = None;
+    let params = Object::from_iter([("swarm_id".into(), json!(swarm.to_string()))]);
+    let result = pages(connection, Method::ApprovalList, params, deadline, |page| {
+        as_of = Some(
+            serde_json::from_value::<Uint53>(page.get("as_of_ms").ok_or_else(bad_answer)?.clone())
+                .map_err(|_| bad_answer())?,
+        );
+        for row in array(&page, "items")? {
+            items.push(shown(row, swarm, base, token_option)?);
+        }
+        Ok(())
+    });
+    let mut group = Object::from_iter([
+        ("swarm_id".into(), json!(swarm.to_string())),
+        ("items".into(), json!(items)),
+    ]);
+    if let Some(at) = as_of {
+        group.insert("as_of_ms".into(), json!(at));
+    }
+    (group, result)
 }
 
 pub(crate) fn pages(

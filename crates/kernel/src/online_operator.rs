@@ -142,6 +142,12 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
                         "outcome_unknown",
                         "The proposal may have been rejected. Run swarm-kernel approvals list.",
                     )
+                } else if error.code == ErrorCode::NotFound.as_str()
+                    || error.has_reason(Reason::ProposalClosed)
+                {
+                    error.with_message(
+                        "There is no pending proposal with that ID. Run swarm-kernel approvals list.",
+                    )
                 } else {
                     error
                 }
@@ -377,6 +383,10 @@ impl Failure {
 
     pub(crate) fn status(&self) -> u8 {
         self.exit
+    }
+
+    pub(crate) fn has_reason(&self, reason: Reason) -> bool {
+        self.reason == Some(reason.as_str())
     }
 
     pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
