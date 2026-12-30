@@ -194,6 +194,11 @@ pub(crate) fn pages(
     deadline: Instant,
     mut page_received: impl FnMut(Object) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
+    let (cursor_param, cursor_result) = if method == Method::SwarmStatus {
+        ("member_cursor", "members_next_cursor")
+    } else {
+        ("cursor", "next_cursor")
+    };
     loop {
         let mut page = ask(
             connection,
@@ -202,19 +207,19 @@ pub(crate) fn pages(
             deadline,
             false,
         )?;
-        let cursor = page.remove("next_cursor");
+        let cursor = page.remove(cursor_result);
         page_received(page)?;
         let Some(cursor) = cursor else { return Ok(()) };
-        if params.get("cursor") == Some(&cursor)
+        if params.get(cursor_param) == Some(&cursor)
             || serde_json::from_value::<Cursor>(cursor.clone()).is_err()
         {
             return Err(bad_answer());
         }
-        params.insert("cursor".into(), cursor);
+        params.insert(cursor_param.into(), cursor);
     }
 }
 
-fn array<'a>(object: &'a Object, key: &str) -> Result<&'a [Value], Failure> {
+pub(crate) fn array<'a>(object: &'a Object, key: &str) -> Result<&'a [Value], Failure> {
     object
         .get(key)
         .and_then(Value::as_array)

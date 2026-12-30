@@ -13,8 +13,8 @@ use swarm_kernel_proto::SUPPORTED_VERSIONS;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::frame::{FrameDecoder, FrameError, encode_frame};
 use swarm_kernel_proto::handshake::{
-    CapabilityName, ClientRole, ClientVerifyError, HelloParams, HelloResult, PrincipalKind,
-    Version, client_verify,
+    AVAILABILITY, CapabilityName, ClientRole, ClientVerifyError, HelloParams, HelloResult,
+    PrincipalKind, Version, client_verify,
 };
 use swarm_kernel_proto::strict;
 use swarm_kernel_proto::text::{Bytes32, Str};
@@ -227,7 +227,13 @@ impl Connection {
         let hello = HelloParams {
             versions: SUPPORTED_VERSIONS.map(Str).to_vec(),
             role,
-            capabilities: Vec::new(),
+            capabilities: if role == ClientRole::Operator {
+                vec![Str(AVAILABILITY
+                    .parse()
+                    .map_err(|_| OpenError::Unavailable)?)]
+            } else {
+                Vec::new()
+            },
             client_nonce: Bytes32(nonce),
         };
         let mut this = Self {

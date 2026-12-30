@@ -57,3 +57,17 @@ mv "$demo/bob/next" "$demo/bob/credential"
 old_bob='<previous credential_id>'
 swarm-kernel credential revoke --token-file "$demo/operator" --swarm "$swarm" --credential "$old_bob"
 ```
+
+## Look and stop
+
+Use your operator token file (`--token-file`) with `swarm list` to find the
+Swarm and `swarm status --swarm <id>` to see its current sessions.
+`message list --swarm <id> --limit 20` shows one page of messages. Use
+`--cursor` with its `next_cursor` and the same options to read the next page.
+`intent list --swarm <id>` shows the IDs of lifecycle work.
+
+`swarm stop --swarm <id>` stops generated members and turns off automatic
+spawn approvals. To end a pull-only session from this walkthrough, use
+`session end --swarm <id> --member <name>`. Neither command prompts for a
+passphrase. If the command cannot confirm the outcome, inspect `swarm status`
+before trying again.

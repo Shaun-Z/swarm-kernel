@@ -14,6 +14,8 @@ pub mod leaked;
 pub mod log;
 pub mod online_operator;
 pub mod operator;
+mod operator_change;
+pub mod operator_read;
 pub mod os;
 pub mod passphrase;
 pub mod prepare;

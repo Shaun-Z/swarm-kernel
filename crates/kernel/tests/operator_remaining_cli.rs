@@ -1,0 +1,312 @@
+//! Exercise operator reads and token-only operations on the real binary and socket.
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use serde_json::{Value, json};
+
+    use super::common::mcp::{Every, Pair, Relay, private};
+    use super::common::{BIN, Client};
+
+    fn token(pair: &Pair) -> std::path::PathBuf {
+        let file = pair.home.root.join("operator");
+        private(&file, pair.secrets[0].as_bytes());
+        file
+    }
+
+    fn cli(home: &Path, token: &Path, args: &[&str], status: i32) -> String {
+        let run = Command::new(BIN)
+            .arg("--home")
+            .arg(home)
+            .args(args)
+            .arg("--token-file")
+            .arg(token)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(status), "{args:?}: {run:?}");
+        String::from_utf8(run.stdout).unwrap()
+    }
+
+    fn read(home: &Path, token: &Path, args: &[&str], status: i32) -> Value {
+        serde_json::from_str(&cli(home, token, args, status)).unwrap()
+    }
+
+    fn send(pair: &mut Pair, key: &str) -> Value {
+        Value::Object(pair.driver.client.call("message.send", json!({
+            "swarm_id": pair.swarm, "from": pair.driver.sessions["alice"], "to": "bob",
+            "thread_id": "messages", "thread_title": "title\u{202e}", "summary": "summary\u{200b}",
+            "tag": "update", "body": "body\u{001b}\u{2069}\u{e0061}",
+            "idempotency_key": key,
+        })).unwrap())
+    }
+
+    #[test]
+    fn messages_are_bounded_and_the_terminal_never_gets_sender_controls() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let first = send(&mut pair, "first");
+        send(&mut pair, "next");
+        let id = &first["message_id"];
+        let key = format!(
+            "{}:{}",
+            id["origin_node"].as_str().unwrap(),
+            id["origin_seq"]
+        );
+        let home = &pair.home.path;
+        let swarm = pair.swarm.as_str();
+        let list = [
+            "message", "list", "--swarm", swarm, "--thread", "messages", "--limit", "1",
+        ];
+        let page = read(home, &token, &list, 0);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1, "{page}");
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let mut next = list.to_vec();
+        next.extend(["--cursor", cursor]);
+        let next = read(home, &token, &next, 0);
+        assert_eq!(next["messages"].as_array().unwrap().len(), 1, "{next}");
+        assert_ne!(
+            next["messages"][0]["message_id"],
+            page["messages"][0]["message_id"]
+        );
+        assert!(next.get("next_cursor").is_none(), "{next}");
+
+        let get = ["message", "get", "--swarm", swarm, "--message-id", &key];
+        let message = read(home, &token, &get, 0);
+        assert_eq!(message["message"]["body"], "body\u{001b}\u{2069}\u{e0061}");
+        assert_eq!(message["message"]["thread_title"], "title\u{202e}");
+        assert_eq!(message["message"]["summary"], "summary\u{200b}");
+        assert_eq!(message["message"]["tag"], "update");
+        for args in [&list[..], &get[..]] {
+            let mut text = args.to_vec();
+            text.push("--text");
+            for rendered in [cli(home, &token, args, 0), cli(home, &token, &text, 0)] {
+                assert!(
+                    !rendered.contains([
+                        '\u{001b}',
+                        '\u{202e}',
+                        '\u{200b}',
+                        '\u{2066}',
+                        '\u{2069}',
+                        '\u{e0061}'
+                    ]),
+                    "{rendered}"
+                );
+                assert!(
+                    rendered.contains(r"\u202e") || rendered.contains(r"\u202E"),
+                    "{rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn operator_can_list_swarms_members_and_intents_and_read_status() {
+        let pair = Pair::new();
+        let token = token(&pair);
+        let home = &pair.home.path;
+        let swarm = pair.swarm.as_str();
+        let all = read(home, &token, &["swarm", "list"], 0);
+        assert_eq!(all["swarms"][0]["swarm_id"], swarm);
+        let status = read(home, &token, &["swarm", "status", "--swarm", swarm], 0);
+        assert!(status["as_of"].is_object(), "{status}");
+        assert_eq!(status["members"].as_array().unwrap().len(), 3);
+        let lineage = read(home, &token, &["member", "list", "--swarm", swarm], 0);
+        assert_eq!(lineage["members"], json!([]));
+        let done = read(
+            home,
+            &token,
+            &["intent", "list", "--swarm", swarm, "--state", "done"],
+            0,
+        );
+        assert_eq!(done["intents"].as_array().unwrap().len(), 2, "{done}");
+        let pending = read(
+            home,
+            &token,
+            &["intent", "list", "--swarm", swarm, "--state", "pending"],
+            0,
+        );
+        assert_eq!(pending["intents"], json!([]));
+    }
+
+    #[test]
+    fn token_only_changes_replay_a_lost_answer() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let delivery = send(&mut pair, "cancel")["delivery_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (dir, listener) = pair.detour("operator.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let swarm = pair.swarm.clone();
+        let change = |method: &str, args: &[&str]| {
+            relay.lose(method, || {});
+            let mut scoped = args.to_vec();
+            scoped.extend(["--swarm", &swarm]);
+            let output = read(&dir, &token, &scoped, 0);
+            let mut asked = relay.asked.lock().unwrap();
+            assert_eq!(
+                asked.iter().filter(|call| call.as_str() == method).count(),
+                2,
+                "{asked:?}"
+            );
+            asked.clear();
+            output
+        };
+        let canceled = change(
+            "delivery.resolve",
+            &["delivery", "cancel", "--delivery", &delivery],
+        );
+        assert_eq!(canceled["state"], "expired");
+        let reset = change("member.reset", &["member", "reset", "--member", "alice"]);
+        assert!(reset["intent_id"].is_string(), "{reset}");
+
+        let mut driver = Client::connect_with(
+            &pair.home,
+            "driver",
+            &pair.secrets[1],
+            "0.4",
+            &["availability", "lifecycle"],
+        )
+        .unwrap();
+        driver.call("driver.attach", json!({
+            "swarm_id": swarm, "worker_generation": 2, "binding_kinds": ["fake"], "operation_id": "test-attach"
+        })).unwrap();
+        driver.call("driver.availability", json!({
+            "swarm_id": swarm, "session": pair.driver.sessions["bob"], "report_id": "hold-bob",
+            "state": "unavailable", "reason": "usage_limit", "retry_after_ms": 60_000,
+        })).unwrap();
+        let released = change("member.release", &["member", "release", "--member", "bob"]);
+        assert_eq!(released["released"], true);
+
+        pair.approved("session.open", &json!({
+            "swarm_id": swarm, "operation_id": "test-pull", "member_id": "carol", "expected_session": null,
+        }));
+        let ended = change("session.end", &["session", "end", "--member", "carol"]);
+        assert_eq!(ended["ended"], true, "{ended}");
+        let refused = read(
+            &pair.home.path,
+            &token,
+            &["session", "end", "--swarm", &swarm, "--member", "bob"],
+            3,
+        );
+        assert_eq!(refused["error"]["code"], "driver_session", "{refused}");
+    }
+
+    #[test]
+    fn lost_write_that_cannot_be_confirmed_points_to_the_read() {
+        let pair = Pair::new();
+        let token = token(&pair);
+        let (dir, listener) = pair.detour("unknown.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let refuse = relay.clone();
+        relay.lose("member.release", move || {
+            refuse.every(Some(Every {
+                method: "member.release",
+                after: 0,
+                carry: false,
+                error: json!({"code": "forbidden", "message": "refused"}),
+            }));
+        });
+        let answer = read(
+            &dir,
+            &token,
+            &[
+                "member",
+                "release",
+                "--swarm",
+                &pair.swarm,
+                "--member",
+                "bob",
+            ],
+            5,
+        );
+        assert_eq!(answer["error"]["code"], "outcome_unknown");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("swarm status")
+        );
+    }
+
+    #[test]
+    fn remove_cascades_and_stop_turns_off_automatic_approval_even_after_lost_answers() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let made = pair.approved("swarm.create", &json!({
+            "operation_id": "spawnable",
+            "registration": {"locator": "spawnable", "team_id": "demo"},
+            "policy": {
+                "format": 2, "roles": [{"role_id": "lead", "grants": [{"capability": "swarm.spawn"}]}],
+                "members": [{"member_id": "lead", "role_id": "lead"}],
+                "concurrency": {"pools": {"p": 8}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "out_of_policy": "propose", "max_generated_members": 8,
+                    "max_depth": 4, "allowed_pools": ["p"]}
+            },
+            "plan": [{"action": "create", "member_id": "lead", "binding_kind": "fake",
+                "launch_digest": digest, "prompt_digest": digest, "replay_key": "start-lead"}],
+        }));
+        let swarm = made["swarm_id"].as_str().unwrap();
+        pair.driver.attach(swarm).unwrap();
+        for intent in pair.driver.intents(swarm) {
+            pair.driver.start(&intent);
+        }
+        let spawn = |pair: &mut Pair, parent: &str, child: &str| {
+            let got = pair.driver.client.call("member.spawn", json!({
+                "swarm_id": swarm, "parent": pair.driver.sessions[parent], "member_id": child,
+                "binding_kind": "fake", "pool": "p", "grants": [{"capability": "swarm.spawn"}],
+                "replay_key": format!("spawn-{child}"), "operation_id": format!("spawn-{child}"),
+                "request_digest": digest, "launch_digest": digest, "prompt_digest": digest,
+            })).unwrap();
+            assert!(got["intent_id"].is_string(), "{got:?}");
+            for intent in pair.driver.intents(swarm) {
+                pair.driver.start(&intent);
+            }
+        };
+        spawn(&mut pair, "lead", "child");
+        spawn(&mut pair, "child", "grandchild");
+        spawn(&mut pair, "lead", "another");
+        let (dir, listener) = pair.detour("stop.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        relay.lose("member.terminate", || {});
+        let removed = read(
+            &dir,
+            &token,
+            &["member", "remove", "--swarm", swarm, "--member", "child"],
+            0,
+        );
+        let ended = removed["terminated"].as_array().unwrap();
+        assert_eq!(ended.len(), 2, "{removed}");
+        assert!(ended.iter().any(|row| row["member_id"] == "grandchild"));
+        relay.lose("member.terminate", || {});
+        let stopped = read(&dir, &token, &["swarm", "stop", "--swarm", swarm], 0);
+        assert_eq!(stopped["terminated"][0]["member_id"], "another");
+        assert_eq!(stopped["auto_approve"], false);
+        assert!(stopped["note"].as_str().unwrap().contains("policy commit"));
+        let policy = Value::Object(
+            pair.op
+                .call("policy.get", json!({"swarm_id": swarm}))
+                .unwrap(),
+        );
+        assert_eq!(policy["policy"]["spawn_policy"]["auto_approve"], false);
+        assert_eq!(
+            relay
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "member.terminate")
+                .count(),
+            4
+        );
+    }
+}

@@ -65,6 +65,10 @@ fn main() -> ExitCode {
         } => return swarm_kernel::online_operator::run(home.as_deref(), call),
         Invocation {
             home,
+            command: Command::OperatorRead(call),
+        } => return swarm_kernel::operator_read::run(home.as_deref(), call),
+        Invocation {
+            home,
             command:
                 Command::ApprovalsList {
                     token_file,
@@ -137,6 +141,7 @@ fn run(inv: Invocation) -> Result<(), String> {
         }
         Command::GatedOperator(_)
         | Command::OnlineOperator(_)
+        | Command::OperatorRead(_)
         | Command::Agent(_)
         | Command::ApprovalsList { .. } => Err("this command runs elsewhere".into()),
         Command::AgentKey => agent::new_key(),

@@ -115,14 +115,15 @@ fn execute(
                 .ok_or_else(|| input("The --out path is not UTF-8."))?;
             let output = home::PrivateOutput::reserve(&path)
                 .map_err(|message| Failure::new(1, "output_failed", message))?;
-            let (session, _) = member_session(&mut connection, *swarm, member, deadline)?
-                .ok_or_else(|| {
+            let found =
+                member_session(&mut connection, *swarm, member, deadline)?.ok_or_else(|| {
                     Failure::new(
                         3,
                         "not_found",
                         "The Swarm has no such member. Run swarm-kernel policy get.",
                     )
                 })?;
+            let session = found.session;
             let operation = operation_id()?;
             let params = if matches!(call.target, GatedTarget::Open(..)) {
                 json!({"swarm_id": swarm.to_string(), "member_id": member.as_str(), "expected_session": session,
@@ -590,7 +591,7 @@ fn validate_target(
     Ok(())
 }
 
-fn method(target: &GatedTarget) -> Method {
+pub(crate) fn method(target: &GatedTarget) -> Method {
     match target {
         GatedTarget::Create => Method::SwarmCreate,
         GatedTarget::Commit(_) => Method::PolicyCommit,
@@ -723,7 +724,7 @@ fn gated_refusal(call: &GatedCall, refusal: &Refusal) -> Failure {
             };
             format!("{unchanged} {next}")
         }
-        (_, Some(Reason::MemberBusy), _) => format!("{unchanged} Wait for the open lifecycle work to finish, or run swarm-kernel intent abandon if you know the intent ID. Then make and approve a new request."),
+                (_, Some(Reason::MemberBusy), _) => format!("{unchanged} Run swarm-kernel intent list to find the open work. Wait for it to finish or run swarm-kernel intent abandon with its ID. Then make and approve a new request."),
         (_, Some(Reason::SwarmExists), GatedTarget::Create) => format!("A Swarm already has that identity. {unchanged} {inspect}"),
         (_, Some(Reason::TransitionInProgress), _) => format!("{unchanged} Wait for the authority change to finish. Run swarm-kernel status before making and approving a new request."),
         (_, Some(Reason::NotKernelAuthority), _) => format!("{unchanged} Use the tool that manages this Swarm's external authority."),

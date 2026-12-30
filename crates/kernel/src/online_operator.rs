@@ -1,6 +1,7 @@
 //! Operator commands over the socket. Only the kernel reads or changes the ledger.
 
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -60,7 +61,7 @@ pub(crate) fn emit(answer: Value, exit: u8, text: bool, changes: bool) -> ExitCo
     ExitCode::from(exit)
 }
 
-fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failure> {
+pub(crate) fn socket_target(home_path: Option<&str>) -> Result<(PathBuf, Instant), Failure> {
     if !cfg!(unix) {
         return Err(Failure::new(
             1,
@@ -79,7 +80,12 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
     let deadline = start
         .checked_add(TIME_LIMIT)
         .ok_or_else(Failure::unavailable)?;
-    let (mut connection, _) = connect(&dir, &call.token_file, deadline)?;
+    Ok((dir, deadline))
+}
+
+fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failure> {
+    let (dir, deadline) = socket_target(home_path)?;
+    let (mut connection, principal) = connect(&dir, &call.token_file, deadline)?;
     let swarm = call.swarm;
     let scope = json!({"swarm_id": swarm.to_string()});
     match &call.action {
@@ -107,13 +113,13 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             Ok(revocation(swarm, origin, result))
         }
         OperatorAction::RevokeMember(member) => {
-            let (session, origin) =
+            let found =
                 member_session(&mut connection, swarm, member, deadline)?.ok_or_else(no_session)?;
-            let session = session.ok_or_else(no_session)?;
+            let session = found.session.ok_or_else(no_session)?;
             let params = json!({"swarm_id": swarm.to_string(), "session": session});
             let result = revoke(&mut connection, &params, deadline)?;
             let empty = result.is_empty();
-            let mut reply = revocation(swarm, origin, result);
+            let mut reply = revocation(swarm, found.origin, result);
             if empty && let Some(fields) = reply.as_object_mut() {
                 fields.insert(
                     "note".into(),
@@ -154,6 +160,15 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             })?;
             Ok(Value::Object(result))
         }
+        OperatorAction::Change(change) => crate::operator_change::execute(
+            &dir,
+            &call.token_file,
+            principal,
+            connection,
+            deadline,
+            swarm,
+            change,
+        ),
     }
 }
 
@@ -256,12 +271,18 @@ fn origin_of(connection: &mut Connection, params: &Value, deadline: Instant) -> 
     }
 }
 
+pub(crate) struct MemberSession {
+    pub session: Option<SessionRef>,
+    pub origin: &'static str,
+    pub pull_only: bool,
+}
+
 pub(crate) fn member_session(
     connection: &mut Connection,
     swarm: SwarmId,
     member: &MemberId,
     deadline: Instant,
-) -> Result<Option<(Option<SessionRef>, &'static str)>, Failure> {
+) -> Result<Option<MemberSession>, Failure> {
     let mut params = json!({"swarm_id": swarm.to_string()});
     loop {
         let page = ask(connection, Method::SwarmStatus, &params, deadline, false)?;
@@ -281,7 +302,11 @@ pub(crate) fn member_session(
                     .map(|session| serde_json::from_value::<SessionRef>(session.clone()))
                     .transpose()
                     .map_err(|_| Failure::bad_answer(false))?;
-                return Ok(Some((session, known_origin(&page))));
+                return Ok(Some(MemberSession {
+                    session,
+                    origin: known_origin(&page),
+                    pull_only: row.get("pull_only").and_then(Value::as_bool) == Some(true),
+                }));
             }
         }
         let Some(next) = page.get("members_next_cursor") else {
@@ -391,6 +416,11 @@ impl Failure {
 
     pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = message.into();
+        self
+    }
+
+    pub(crate) fn with_context(mut self, unchanged: &str, inspect: &str) -> Self {
+        self.message = format!("{unchanged} {} {inspect}", self.message);
         self
     }
 

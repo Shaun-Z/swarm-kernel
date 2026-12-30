@@ -8,9 +8,12 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
-use swarm_kernel_core::ids::{CredentialId, DeliveryId, IntentId, MemberId, ProposalId, SwarmId};
+use swarm_kernel_core::ids::{
+    CredentialId, DeliveryId, IntentId, MemberId, ProposalId, SwarmId, ThreadId,
+};
+use swarm_kernel_core::lineage::IntentState;
 use swarm_kernel_proto::handshake::PrincipalKind;
-use swarm_kernel_proto::text::Digest;
+use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str};
 use swarm_kernel_proto::{lifecycle, wire};
 
 /// Whether a command opens the ledger itself, without a running kernel.
@@ -22,7 +25,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 41] = [
+pub const COMMANDS: [(&str, Ledger); 53] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -45,13 +48,25 @@ pub const COMMANDS: [(&str, Ledger); 41] = [
     ("member reject", Ledger::No),
     ("delivery abandon", Ledger::Opens),
     ("delivery requeue", Ledger::Opens),
+    ("delivery cancel", Ledger::No),
     ("intent abandon", Ledger::Opens),
     ("intent retry", Ledger::Opens),
     ("policy get", Ledger::No),
     ("policy commit", Ledger::Opens),
     ("swarm create", Ledger::Opens),
+    ("swarm list", Ledger::No),
+    ("swarm status", Ledger::No),
+    ("swarm stop", Ledger::No),
+    ("message list", Ledger::No),
+    ("message get", Ledger::No),
+    ("member list", Ledger::No),
+    ("member remove", Ledger::No),
+    ("member reset", Ledger::No),
+    ("member release", Ledger::No),
+    ("intent list", Ledger::No),
     ("session list", Ledger::Opens),
     ("session open", Ledger::Opens),
+    ("session end", Ledger::No),
     ("session accept", Ledger::Opens),
     ("operator passphrase set", Ledger::Opens),
     ("operator passphrase change", Ledger::Opens),
@@ -93,6 +108,7 @@ pub enum Command {
     /// One call of an agent (SPEC §12.8).
     Agent(AgentCall),
     OnlineOperator(OperatorCall),
+    OperatorRead(OperatorReadCall),
     GatedOperator(GatedCall),
     ApprovalsList {
         token_file: PathBuf,
@@ -201,6 +217,34 @@ pub enum OperatorAction {
     RevokeCredential(CredentialId),
     RevokeMember(MemberId),
     RejectProposal(ProposalId),
+    Change(OperatorChange),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperatorChange {
+    Cancel(DeliveryId),
+    Remove(MemberId),
+    Stop,
+    Reset(MemberId),
+    Release(MemberId),
+    End(MemberId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OperatorReadCall {
+    pub token_file: PathBuf,
+    pub text: bool,
+    pub read: OperatorRead,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperatorRead {
+    Swarms,
+    SwarmStatus(SwarmId),
+    Members(SwarmId),
+    Intents(SwarmId, Option<IntentState>),
+    Messages(wire::MessageListParams),
+    Message(wire::MessageIdWire),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,7 +335,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
-        "credential" | "policy" | "approvals" | "member" | "delivery" | "intent" => {
+        "credential" | "policy" | "approvals" | "member" | "delivery" | "intent" | "message" => {
             let (sub, opts) = words
                 .split_first()
                 .ok_or_else(|| format!("missing {command} subcommand"))?;
@@ -325,6 +369,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         },
         "swarm" => match words.split_first() {
             Some((&"create", opts)) => (Some("create"), opts),
+            Some((&"list", opts)) => (Some("list"), opts),
+            Some((&"status", opts)) => (Some("status"), opts),
+            Some((&"stop", opts)) => (Some("stop"), opts),
             Some((&"downgrade", opts)) => match opts.split_first() {
                 Some((&"prepare", opts)) => (Some("downgrade prepare"), opts),
                 _ => (Some("downgrade"), opts),
@@ -351,12 +398,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 | ("credential", Some("list"), "--all")
                 | ("credential", Some("revoke" | "issue"), "--text")
                 | ("approvals", Some("list"), "--text")
-                | ("member", Some("approve" | "reject"), "--text")
-                | ("delivery", Some("abandon" | "requeue"), "--text")
-                | ("intent", Some("abandon" | "retry"), "--text")
-                | ("session", Some("open"), "--text")
+                | (
+                    "member",
+                    Some("approve" | "reject" | "list" | "remove" | "reset" | "release"),
+                    "--text"
+                )
+                | ("delivery", Some("abandon" | "requeue" | "cancel"), "--text")
+                | ("intent", Some("abandon" | "retry" | "list"), "--text")
+                | ("session", Some("open" | "end"), "--text")
                 | ("policy", Some("get" | "commit"), "--text")
-                | ("swarm", Some("create"), "--text")
+                | (
+                    "swarm",
+                    Some("create" | "list" | "status" | "stop"),
+                    "--text"
+                )
+                | ("message", Some("get" | "list"), "--text")
                 | ("session", Some("accept"), "--all")
                 | (
                     "agent",
@@ -679,6 +735,31 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 text: flags.contains(&"--text"),
             }
         }
+        ("swarm", Some("list" | "status"))
+        | ("member" | "intent", Some("list"))
+        | ("message", Some("list" | "get")) => {
+            let read = operator_read(command, sub, get, allow)?;
+            Command::OperatorRead(OperatorReadCall {
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                read,
+            })
+        }
+        ("swarm", Some("stop"))
+        | ("delivery", Some("cancel"))
+        | ("member", Some("remove" | "reset" | "release"))
+        | ("session", Some("end")) => {
+            let change = operator_change(sub, get, allow)?;
+            Command::OnlineOperator(OperatorCall {
+                token_file: operator_token_file(get("--token-file"))?,
+                swarm: get("--swarm")
+                    .ok_or("--swarm is required")?
+                    .parse()
+                    .map_err(|_| "invalid --swarm ID")?,
+                text: flags.contains(&"--text"),
+                action: OperatorAction::Change(change),
+            })
+        }
         ("session", Some("open")) | ("credential", Some("issue")) => {
             if get("--prepare").is_some() || get("--request").is_some() {
                 return Err("Commands that issue a token require one terminal command with --out; --prepare and --request cannot safely deliver a credential.".into());
@@ -859,6 +940,117 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         return Err(format!("unknown command {name}"));
     }
     Ok(Invocation { home, command })
+}
+
+fn operator_change(
+    sub: Option<&str>,
+    get: impl Fn(&str) -> Option<String>,
+    allow: impl Fn(&[&str]) -> Result<(), String>,
+) -> Result<OperatorChange, String> {
+    let member = || -> Result<MemberId, String> {
+        allow(&["--token-file", "--swarm", "--member"])?;
+        get("--member")
+            .ok_or("--member is required")?
+            .parse()
+            .map_err(|_| "invalid --member ID".into())
+    };
+    Ok(match sub {
+        Some("stop") => {
+            allow(&["--token-file", "--swarm"])?;
+            OperatorChange::Stop
+        }
+        Some("cancel") => {
+            allow(&["--token-file", "--swarm", "--delivery"])?;
+            OperatorChange::Cancel(
+                get("--delivery")
+                    .ok_or("--delivery is required")?
+                    .parse()
+                    .map_err(|_| "invalid --delivery ID")?,
+            )
+        }
+        Some("remove") => OperatorChange::Remove(member()?),
+        Some("reset") => OperatorChange::Reset(member()?),
+        Some("release") => OperatorChange::Release(member()?),
+        Some("end") => OperatorChange::End(member()?),
+        _ => return Err("unknown operator change".into()),
+    })
+}
+
+fn operator_read(
+    command: &str,
+    sub: Option<&str>,
+    get: impl Fn(&str) -> Option<String>,
+    allow: impl Fn(&[&str]) -> Result<(), String>,
+) -> Result<OperatorRead, String> {
+    if (command, sub) == ("swarm", Some("list")) {
+        allow(&["--token-file"])?;
+        return Ok(OperatorRead::Swarms);
+    }
+    let swarm = get("--swarm")
+        .ok_or("--swarm is required")?
+        .parse()
+        .map_err(|_| "invalid --swarm ID")?;
+    let read = match (command, sub) {
+        ("message", Some("get")) => {
+            allow(&["--token-file", "--swarm", "--message-id"])?;
+            let key = get("--message-id").ok_or("--message-id is required")?;
+            let invalid = "give --message-id as <origin_node>:<origin_seq>";
+            let (node, seq) = key.split_once(':').ok_or(invalid)?;
+            let number = seq.parse::<u64>().map_err(|_| invalid)?;
+            if number.to_string() != seq {
+                return Err(invalid.into());
+            }
+            OperatorRead::Message(wire::MessageIdWire {
+                swarm_id: Str(swarm),
+                origin_node: Str(node.parse().map_err(|_| invalid)?),
+                origin_seq: Positive::try_from(number).map_err(|_| invalid)?,
+            })
+        }
+        ("message", Some("list")) => {
+            allow(&["--token-file", "--swarm", "--thread", "--limit", "--cursor"])?;
+            let limit = get("--limit")
+                .map(|value| value.parse::<u8>())
+                .transpose()
+                .map_err(|_| "give --limit from 1 to 200")?;
+            let thread = get("--thread")
+                .map(|value| value.parse::<ThreadId>().map(Str))
+                .transpose()
+                .map_err(|_| "invalid --thread ID")?;
+            let cursor = get("--cursor")
+                .map(Cursor::try_from)
+                .transpose()
+                .map_err(|_| "invalid --cursor")?;
+            let params = wire::MessageListParams {
+                swarm_id: Str(swarm),
+                viewer: None,
+                thread_id: thread,
+                cursor,
+                limit,
+            };
+            if !params.limit_valid() {
+                return Err("give --limit from 1 to 200".into());
+            }
+            OperatorRead::Messages(params)
+        }
+        ("intent", Some("list")) => {
+            allow(&["--token-file", "--swarm", "--state"])?;
+            let state = get("--state")
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(|()| "invalid --state")?;
+            OperatorRead::Intents(swarm, state)
+        }
+        ("member", Some("list")) => {
+            allow(&["--token-file", "--swarm"])?;
+            OperatorRead::Members(swarm)
+        }
+        ("swarm", Some("status")) => {
+            allow(&["--token-file", "--swarm"])?;
+            OperatorRead::SwarmStatus(swarm)
+        }
+        _ => return Err("unknown operator read".into()),
+    };
+    Ok(read)
 }
 
 fn operator_token_file(path: Option<String>) -> Result<PathBuf, String> {
