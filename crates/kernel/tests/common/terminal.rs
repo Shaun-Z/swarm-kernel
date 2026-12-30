@@ -20,6 +20,7 @@ const OUT: &str = "SWARM_KERNEL_TEST_OUT";
 /// What a command at the terminal left.
 pub struct Done {
     pub ok: bool,
+    pub code: Option<i32>,
     /// The JSON on stdout.
     pub out: Value,
     /// Everything on stdout and stderr.
@@ -119,6 +120,7 @@ pub fn at_prompt(
     let json = printed.lines().rev().find(|l| l.starts_with('{'));
     Done {
         ok: status.success(),
+        code: status.code(),
         out: json.map_or(Value::Null, |l| serde_json::from_str(l).unwrap()),
         printed,
         seen,

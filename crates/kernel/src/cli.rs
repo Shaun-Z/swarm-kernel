@@ -21,7 +21,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 32] = [
+pub const COMMANDS: [(&str, Ledger); 34] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -38,10 +38,12 @@ pub const COMMANDS: [(&str, Ledger); 32] = [
     ("principal list", Ledger::Opens),
     ("credential list", Ledger::Opens),
     ("credential revoke", Ledger::No),
+    ("credential issue", Ledger::Opens),
     ("policy get", Ledger::No),
     ("policy commit", Ledger::Opens),
     ("swarm create", Ledger::Opens),
     ("session list", Ledger::Opens),
+    ("session open", Ledger::Opens),
     ("session accept", Ledger::Opens),
     ("operator passphrase set", Ledger::Opens),
     ("operator passphrase change", Ledger::Opens),
@@ -199,6 +201,8 @@ pub struct GatedCall {
 pub enum GatedTarget {
     Create,
     Commit(Option<SwarmId>),
+    Open(SwarmId, MemberId),
+    Issue(SwarmId, MemberId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,6 +212,7 @@ pub enum GatedInput {
         prepare: Option<PathBuf>,
     },
     Request(PathBuf),
+    CredentialOutput(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,7 +329,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             ("operator", _, "--new-recovery-code")
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
-                | ("credential", Some("revoke"), "--text")
+                | ("credential", Some("revoke" | "issue"), "--text")
+                | ("session", Some("open"), "--text")
                 | ("policy", Some("get" | "commit"), "--text")
                 | ("swarm", Some("create"), "--text")
                 | ("session", Some("accept"), "--all")
@@ -543,6 +549,33 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 token_file: operator_token_file(get("--token-file"))?,
                 text: flags.contains(&"--text"),
                 input,
+            })
+        }
+        ("session", Some("open")) | ("credential", Some("issue")) => {
+            if get("--prepare").is_some() || get("--request").is_some() {
+                return Err("Commands that issue a token require one terminal command with --out; --prepare and --request cannot safely deliver a credential.".into());
+            }
+            allow(&["--swarm", "--member", "--token-file", "--out"])?;
+            let swarm = get("--swarm")
+                .ok_or("--swarm is required")?
+                .parse()
+                .map_err(|_| "invalid --swarm ID")?;
+            let member = get("--member")
+                .ok_or("--member is required")?
+                .parse()
+                .map_err(|_| "invalid --member ID")?;
+            let target = if command == "session" {
+                GatedTarget::Open(swarm, member)
+            } else {
+                GatedTarget::Issue(swarm, member)
+            };
+            Command::GatedOperator(GatedCall {
+                target,
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                input: GatedInput::CredentialOutput(
+                    get("--out").ok_or("--out is required")?.into(),
+                ),
             })
         }
         ("policy", Some("get")) | ("credential", Some("revoke")) => {

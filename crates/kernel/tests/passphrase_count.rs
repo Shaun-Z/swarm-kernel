@@ -346,7 +346,7 @@ mod tests {
             _: &GrantId,
             _: AuditEvent,
             _: WallMs,
-        ) -> Result<(), StoreError> {
+        ) -> Result<swarm_kernel_core::operator::GrantWithdrawal, StoreError> {
             unreachable!()
         }
 

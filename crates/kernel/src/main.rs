@@ -546,7 +546,7 @@ impl LocalApproval for LocalLedger {
             .ok_or_else(|| "the stored approval has no readable grant ID".to_owned())
     }
 
-    fn withdraw(&self, home: &Path, grant: &GrantId) -> Result<(), String> {
+    fn withdraw(&self, home: &Path, grant: &GrantId) -> Result<bool, String> {
         let (mut store, _lock) = open_beside_damage(home)?.map_err(opening)?;
         store
             .withdraw_unused_grant(grant, os::now())

@@ -40,6 +40,8 @@ cargo build --release --locked -p swarm-kernel      # target/release/swarm-kerne
 
 `swarm-kernel version` prints the version and the protocol versions it speaks; `swarm-kernel serve` runs the kernel on its home directory (`--home` or `SWARM_KERNEL_HOME`). A newer binary migrates the ledger for good; read `docs/phase3-activation.md` §8 before pointing a new binary at a home that is in use.
 
+See [Two agents using the kernel CLI](docs/two-agents-cli.md) for a standalone example.
+
 The `principal` commands also run while `serve` holds the home: they write to the same ledger in their own transactions. The running kernel notices a revocation at its next timer pass and ends the revoked principal's connections, attachments and leases. A known limitation until H2: when `principal revoke` ends a driver's sessions while `serve` runs, the running kernel sends no `message.state` events for the deliveries that the revocation stranded. Subscribers see those states on their next read (`message.get`, `message.list`). Once a write of a request has committed, the request keeps that write: a request refused later, for example because its principal was revoked or rotated while it ran (SPEC §12.2), still sends the events of its committed writes, and a store read that fails while an event is built costs only that event, never the reply. A missing event is named in the operator's log; the state is in the ledger, and readers see it on their next `message.get`, `message.list` or `swarm.status` (events are best-effort, SPEC §9).
 
 ## Contributing

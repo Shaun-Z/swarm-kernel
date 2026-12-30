@@ -11,7 +11,7 @@ mod tests {
     use swarm_kernel::operator::{self, Kernel, VERIFICATION_FAILED};
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
     use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
-    use swarm_kernel_core::operator::OperatorStore;
+    use swarm_kernel_core::operator::{GrantId, OperatorStore};
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
@@ -263,6 +263,47 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("withdrawn"), "{err}");
         assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_receipt_keeps_an_already_used_grant() {
+        let (mut s, home) = store("receipt-used");
+        set(&mut s);
+        let r = request(commit_params());
+        let mut t = Script::new(&[PASS]);
+        let mut other = SqliteStore::open(&home.0, Arc::new(NoFaults)).unwrap();
+        let err = operator::approve(
+            &mut s,
+            &mut t,
+            &random(),
+            &r,
+            &shown(),
+            Some(Path::new("/receipt")),
+            300_000,
+            kernel(),
+            &|| WallMs(NOW),
+            &mut |_, body| {
+                let receipt: Value = serde_json::from_str(body).unwrap();
+                let id = GrantId::parse(receipt["grantId"].as_str().unwrap()).unwrap();
+                other
+                    .consume_grant(
+                        &id,
+                        AuditEvent {
+                            kind: "operator.grant.consumed",
+                            detail: format!("grant_id {id} outcome used"),
+                        },
+                        WallMs(NOW),
+                    )
+                    .unwrap();
+                Err("cannot create the receipt".into())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("approval was used already"), "{err}");
+        assert!(!err.contains("withdrawn"), "{err}");
+        let grants = s.all_grants().unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].consumed_at, Some(WallMs(NOW)));
     }
 
     /// A long commit takes long to read. The approval lasts from the moment the passphrase is

@@ -6,8 +6,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
-    Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
-    Secret, SeenSession, StoredHash, Verified,
+    Acceptance, Attempts, Booking, Grant, GrantId, GrantKind, GrantWithdrawal, OperatorStore,
+    PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
 
@@ -341,13 +341,27 @@ pub struct NobodysLeft {
 }
 
 impl SqliteStore {
-    /// Withdraws a CLI grant unless the kernel already consumed it.
-    pub fn withdraw_unused_grant(&mut self, id: &GrantId, at: WallMs) -> Result<(), StoreError> {
+    /// Withdraws a CLI grant unless the kernel already consumed it. Returns true
+    /// only when it removed an unused grant and no other approval could have
+    /// authorized the same request.
+    pub fn withdraw_unused_grant(&mut self, id: &GrantId, at: WallMs) -> Result<bool, StoreError> {
         self.write(
             points::GRANT,
             points::GRANT_COMMIT,
             Of::Nobody("approval"),
             |tx, _| {
+                let other: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (
+                        SELECT 1 FROM operator_grants AS ours
+                        JOIN operator_grants AS other ON other.request_digest = ours.request_digest
+                        WHERE ours.grant_id = ?1 AND ours.used = 0
+                          AND other.grant_id <> ours.grant_id
+                    )",
+                        [&id.as_bytes()[..]],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
                 let removed = tx
                     .execute(
                         "DELETE FROM operator_grants WHERE grant_id = ?1 AND used = 0",
@@ -364,7 +378,7 @@ impl SqliteStore {
                         },
                     )?;
                 }
-                Ok(())
+                Ok(removed != 0 && !other)
             },
         )
     }
@@ -752,18 +766,34 @@ impl OperatorStore for SqliteStore {
         id: &GrantId,
         event: AuditEvent,
         at: WallMs,
-    ) -> Result<(), StoreError> {
+    ) -> Result<GrantWithdrawal, StoreError> {
         self.write(
             points::GRANT,
             points::GRANT_COMMIT,
             Of::Nobody("approval"),
             |tx, _| {
-                tx.execute(
-                    "DELETE FROM operator_grants WHERE grant_id = ?1",
-                    [&id.as_bytes()[..]],
-                )
-                .map_err(|e| sql_err(&e))?;
-                audit(tx, at, &event)
+                let removed = tx
+                    .execute(
+                        "DELETE FROM operator_grants WHERE grant_id = ?1 AND used = 0",
+                        [&id.as_bytes()[..]],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if removed != 0 {
+                    audit(tx, at, &event)?;
+                    return Ok(GrantWithdrawal::Withdrawn);
+                }
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM operator_grants WHERE grant_id = ?1)",
+                        [&id.as_bytes()[..]],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                Ok(if exists {
+                    GrantWithdrawal::Used
+                } else {
+                    GrantWithdrawal::Missing
+                })
             },
         )
     }

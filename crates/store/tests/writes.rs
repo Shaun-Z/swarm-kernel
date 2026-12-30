@@ -149,7 +149,7 @@ mod tests {
             "the epoch of the operator and its secret",
             Compared,
         ),
-        ("delete_grant", "nothing: it takes an approval away", Free),
+        ("delete_grant", "that nobody used it", Compared),
         ("withdraw_unused_grant", "that nobody used it", Compared),
         ("purge_grants", "nothing: it takes approvals away", Free),
         ("consume_grant", "that nobody used it", Compared),

@@ -1,4 +1,4 @@
-//! Part B uses the real program, controlling terminal and socket.
+//! The gated operator commands use the real program, controlling terminal and socket.
 
 #![cfg(unix)]
 
@@ -7,16 +7,16 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::CommandExt as _;
+    use std::os::unix::{fs::PermissionsExt as _, process::CommandExt as _};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
     use serde_json::{Value, json};
     use swarm_kernel::operator::{MAX_REQUEST_BYTES, parse_request};
 
-    use super::common::mcp::{Every, Pair, Relay, private};
+    use super::common::mcp::{Every, Mcp, Pair, Relay, private};
     use super::common::terminal::{at_prompt, at_terminal};
-    use super::common::{BIN, Home};
+    use super::common::{BIN, Client, Home};
 
     const AS_SHELL: &str = "SWARM_KERNEL_P4_HEADLESS_ARGS";
     const PASS: &str = "a passphrase of the mcp test";
@@ -55,6 +55,451 @@ mod tests {
     fn answer(output: Output, code: i32) -> Value {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    }
+
+    fn credential_args<'a>(
+        command: (&'a str, &'a str),
+        key: &'a Path,
+        swarm: &'a str,
+        member: &'a str,
+        file: &'a Path,
+    ) -> [&'a str; 10] {
+        [
+            command.0,
+            command.1,
+            "--token-file",
+            path(key),
+            "--swarm",
+            swarm,
+            "--member",
+            member,
+            "--out",
+            path(file),
+        ]
+    }
+
+    #[test]
+    fn two_agents_exchange_messages_from_an_empty_home_using_only_commands() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let key = home.root.join("operator-token");
+        let operator = answer(
+            command(
+                &home.path,
+                &[
+                    "principal",
+                    "create",
+                    "--kind",
+                    "operator",
+                    "--token-file",
+                    path(&key),
+                ],
+            ),
+            0,
+        );
+        let operator = operator["principal_id"].as_str().unwrap();
+        let set = at_terminal(
+            &home,
+            &["operator", "passphrase", "set", "--id", operator],
+            PASS,
+        );
+        assert!(set.ok, "{}", set.printed);
+        let mut swarm = definition("two agents by commands");
+        swarm["policy"]["roles"][0]["grants"] = json!([{"capability":"team.message", "scope":"*"}]);
+        swarm["policy"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"member_id":"bob", "role_id":"worker"}));
+        let source = home.root.join("definition");
+        private(&source, swarm.to_string().as_bytes());
+        let made = at_terminal(
+            &home,
+            &[
+                "swarm",
+                "create",
+                "--token-file",
+                path(&key),
+                "--file",
+                path(&source),
+            ],
+            PASS,
+        );
+        assert!(made.ok, "{}", made.printed);
+        let swarm = made.out["swarm_id"].as_str().unwrap();
+
+        let open = |member, file: &Path| {
+            let done = at_terminal(
+                &home,
+                &credential_args(("session", "open"), &key, swarm, member, file),
+                PASS,
+            );
+            assert!(done.ok, "{}", done.printed);
+            assert_eq!(done.out["credential_file"], path(file));
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let secret = std::fs::read_to_string(file).unwrap();
+            assert!(!done.printed.contains(secret.trim()));
+            assert!(!done.seen.contains(secret.trim()));
+            done.out["credential_id"].as_str().unwrap().to_owned()
+        };
+        let alice = home.root.join("alice");
+        let bob = home.root.join("bob");
+        open("alice", &alice);
+        let old_bob = open("bob", &bob);
+        let mut listener = Mcp::start(&home.path, &bob, &[]);
+        let info = listener.tool("swarm_info", json!({}));
+        assert_eq!(info.v["you"], "bob");
+
+        let fresh = home.root.join("bob.new");
+        let done = at_terminal(
+            &home,
+            &credential_args(("credential", "issue"), &key, swarm, "bob", &fresh),
+            PASS,
+        );
+        assert!(done.ok, "{}", done.printed);
+        let secret = std::fs::read_to_string(&fresh).unwrap();
+        assert!(!done.printed.contains(secret.trim()));
+        assert!(!done.seen.contains(secret.trim()));
+        answer(
+            command(
+                &home.path,
+                &[
+                    "credential",
+                    "revoke",
+                    "--token-file",
+                    path(&key),
+                    "--swarm",
+                    swarm,
+                    "--credential",
+                    &old_bob,
+                ],
+            ),
+            0,
+        );
+        std::fs::rename(fresh, &bob).unwrap();
+
+        let note = home.root.join("note");
+        private(
+            &note,
+            br#"{"to":"bob","summary":"question","body":"Ready?"}"#,
+        );
+        let sent = answer(
+            command(
+                &home.path,
+                &[
+                    "agent",
+                    "send",
+                    "--credential-file",
+                    path(&alice),
+                    "--file",
+                    path(&note),
+                ],
+            ),
+            0,
+        );
+        let inbox = listener.tool("swarm_inbox", json!({}));
+        assert_eq!(inbox.v["items"][0]["message_id"], sent["message_id"]);
+        assert_eq!(inbox.v["items"][0]["from_member"]["body"], "Ready?");
+        assert!(!listener.send("alice", "Yes.").is_error);
+        let reply = answer(
+            command(
+                &home.path,
+                &["agent", "inbox", "--credential-file", path(&alice)],
+            ),
+            0,
+        );
+        assert_eq!(reply["items"][0]["from_member"]["body"], "Yes.");
+        assert!(!listener.end().contains(secret.trim()));
+    }
+
+    #[test]
+    fn token_output_is_preflighted_and_prepared_calls_are_refused() {
+        let pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        for command_name in [("session", "open"), ("credential", "issue")] {
+            let args = credential_args(command_name, &key, &pair.swarm, "alice", &out);
+            for option in ["--prepare", "--request"] {
+                let mut prepared = args.to_vec();
+                prepared.extend([option, path(&out)]);
+                let got = command(&pair.home.path, &prepared);
+                assert_eq!(got.status.code(), Some(2), "{got:?}");
+                assert!(
+                    String::from_utf8_lossy(&got.stderr).contains("safely deliver a credential")
+                );
+            }
+            let got = headless(&pair.home, &args);
+            assert_eq!(got.status.code(), Some(3), "{got:?}");
+            assert!(String::from_utf8_lossy(&got.stdout).contains("no_terminal"));
+            assert!(!out.exists());
+        }
+        std::os::unix::fs::symlink(&key, &out).unwrap();
+        let args = credential_args(("session", "open"), &key, &pair.swarm, "alice", &out);
+        let denied = at_terminal(&pair.home, &args, PASS);
+        assert_eq!(denied.code, Some(1), "{}", denied.printed);
+        assert!(denied.seen.is_empty());
+        assert_eq!(std::fs::read_link(&out).unwrap(), key);
+    }
+
+    #[test]
+    fn issue_never_follows_a_replacement_session_after_the_summary() {
+        let mut pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        let status = pair
+            .op
+            .call("swarm.status", json!({"swarm_id": pair.swarm}))
+            .unwrap();
+        let previous = &status["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["member_id"] == "alice")
+            .unwrap()["session"];
+        let params = json!({"swarm_id": pair.swarm, "member_id": "alice",
+            "expected_session": previous, "operation_id": "replace-after-summary"});
+        let request = pair.home.root.join("replace-request");
+        private(
+            &request,
+            json!({
+                "format": 1, "operator": pair.op_id, "kind": "operation",
+                "method": "session.open", "params": params,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert!(approve(&pair.home, &request).ok);
+        let mut other = Client::connect(&pair.home, "operator", &pair.secrets[0]).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let args = credential_args(("credential", "issue"), &key, &pair.swarm, "alice", &out);
+        let denied = at_prompt(&pair.home, &args, PASS, move |_| {
+            let new = other.call("session.open", params).unwrap();
+            send.send(new["session"].clone()).unwrap();
+            true
+        });
+        let new = receive.try_recv().unwrap();
+        assert_ne!(&new, previous);
+        assert!(!denied.ok, "{}", denied.printed);
+        assert!(!out.exists());
+        let list = answer(
+            command(
+                &pair.home.path,
+                &["credential", "list", "--swarm", &pair.swarm],
+            ),
+            0,
+        );
+        assert_eq!(list["credentials"], json!([]));
+    }
+
+    #[test]
+    fn a_credential_that_another_process_obtained_first_is_ended_by_id() {
+        for (command_name, method) in [
+            (("session", "open"), "session.open"),
+            (("credential", "issue"), "session.credential.issue"),
+        ] {
+            let pair = Pair::new();
+            let key = token(&pair);
+            let out = pair.home.root.join("credential");
+            let mut other = Client::connect(&pair.home, "operator", &pair.secrets[0]).unwrap();
+            let (detour, listener) = pair.detour("withheld.sock");
+            let relay = Relay::start(listener, pair.home.socket());
+            let (send, receive) = std::sync::mpsc::channel();
+            relay.drop_before(method, move |call| {
+                let got = other.call(method, call["params"].clone()).unwrap();
+                send.send((got["credential_id"].clone(), got["token"].clone()))
+                    .unwrap();
+            });
+            private(
+                &pair.home.path.join("discovery.json"),
+                &std::fs::read(detour.join("discovery.json")).unwrap(),
+            );
+            let args = credential_args(command_name, &key, &pair.swarm, "alice", &out);
+            let done = at_terminal(&pair.home, &args, PASS);
+            let (id, secret) = receive.try_recv().unwrap();
+            let secret = secret.as_str().unwrap();
+            assert_eq!(done.code, Some(7), "{}", done.printed);
+            assert_eq!(done.out["error"]["code"], "approval_required");
+            let message = done.out["error"]["message"].as_str().unwrap();
+            for part in [
+                id.as_str().unwrap(),
+                "a reply was lost",
+                "another process",
+                "has ended",
+                "credential issue",
+            ] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert!(!done.printed.contains(secret));
+            assert!(!done.seen.contains(secret));
+            assert!(!out.exists());
+            assert!(Client::connect(&pair.home, "session", secret).is_err());
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_revocation_names_the_credential_without_printing_the_token() {
+        let pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        let mut other = Client::connect(&pair.home, "operator", &pair.secrets[0]).unwrap();
+        let (detour, listener) = pair.detour("unconfirmed.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let (send, receive) = std::sync::mpsc::channel();
+        relay.drop_before("session.credential.issue", move |call| {
+            let got = other
+                .call("session.credential.issue", call["params"].clone())
+                .unwrap();
+            send.send((got["credential_id"].clone(), got["token"].clone()))
+                .unwrap();
+        });
+        relay.refuse("session.credential.revoke");
+        private(
+            &pair.home.path.join("discovery.json"),
+            &std::fs::read(detour.join("discovery.json")).unwrap(),
+        );
+        let args = credential_args(("credential", "issue"), &key, &pair.swarm, "alice", &out);
+        let done = at_terminal(&pair.home, &args, PASS);
+        let (id, secret) = receive.try_recv().unwrap();
+        let secret = secret.as_str().unwrap();
+        assert_eq!(done.code, Some(5), "{}", done.printed);
+        let message = done.out["error"]["message"].as_str().unwrap();
+        assert!(message.contains(id.as_str().unwrap()), "{message}");
+        assert!(message.contains("credential revoke"), "{message}");
+        assert!(!done.printed.contains(secret));
+        assert!(!done.seen.contains(secret));
+        assert!(!out.exists());
+        assert!(Client::connect(&pair.home, "session", secret).is_ok());
+    }
+
+    #[test]
+    fn a_late_output_collision_leaves_the_other_file_and_ends_the_new_credential() {
+        let pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        let other = out.clone();
+        let args = credential_args(("credential", "issue"), &key, &pair.swarm, "alice", &out);
+        let done = at_prompt(&pair.home, &args, PASS, move |_| {
+            private(&other, b"other file");
+            true
+        });
+        assert_eq!(done.code, Some(7), "{}", done.printed);
+        assert!(done.printed.contains("has ended"), "{}", done.printed);
+        assert_eq!(std::fs::read(&out).unwrap(), b"other file");
+        assert!(std::fs::read_dir(&pair.home.root).unwrap().all(|file| {
+            !file
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".swarm-output-")
+        }));
+    }
+
+    #[test]
+    fn a_kill_after_issuance_leaves_only_the_private_temporary_output() {
+        let pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        let (detour, listener) = pair.detour("kill-issue.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        private(
+            &pair.home.path.join("discovery.json"),
+            &std::fs::read(detour.join("discovery.json")).unwrap(),
+        );
+        let args = credential_args(("credential", "issue"), &key, &pair.swarm, "alice", &out);
+        let killed = at_prompt(&pair.home, &args, PASS, move |pid| {
+            relay.lose("session.credential.issue", move || kill(pid));
+            true
+        });
+        assert_eq!(killed.code, None, "{}", killed.printed);
+        assert!(!out.exists());
+        let temps: Vec<_> = std::fs::read_dir(&pair.home.root)
+            .unwrap()
+            .filter_map(|file| {
+                let file = file.unwrap();
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with(".swarm-output-")
+                    .then_some(file)
+            })
+            .collect();
+        assert_eq!(temps.len(), 1);
+        let metadata = temps[0].metadata().unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 0);
+    }
+
+    #[test]
+    fn withdrawal_settles_an_uncertain_attempt_only_without_another_grant() {
+        for (duplicate, ran, exit) in [
+            (true, true, 5),
+            (true, false, 5),
+            (false, false, 7),
+            (false, true, 5),
+        ] {
+            let pair = Pair::new();
+            let key = token(&pair);
+            let source = pair.home.root.join("definition");
+            private(
+                &source,
+                definition("withdrawal proof").to_string().as_bytes(),
+            );
+            let (detour, listener) = pair.detour("withdraw.sock");
+            let relay = Relay::start(listener, pair.home.socket());
+            let home = std::mem::ManuallyDrop::new(Home {
+                path: pair.home.path.clone(),
+                root: pair.home.root.clone(),
+            });
+            let op_id = pair.op_id.clone();
+            let mut other = Client::connect(&pair.home, "operator", &pair.secrets[0]).unwrap();
+            relay.drop_before("swarm.create", move |call| {
+                if duplicate {
+                    let request = home.root.join("second-approval");
+                    let params = &call["params"];
+                    let document = json!({"format": 1, "operator": op_id, "kind": "operation",
+                        "method": "swarm.create", "params": params});
+                    private(&request, document.to_string().as_bytes());
+                    assert!(approve(&home, &request).ok);
+                    // Give the duplicate the earlier timestamp so the gate consumes
+                    // it and leaves the inline grant untouched.
+                    let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
+                    assert_eq!(db.execute("UPDATE operator_grants SET issued_at = issued_at - 1000, expires_at = expires_at - 1000 WHERE used = 0 AND expires_at - issued_at <> 30000", []).unwrap(), 1);
+                }
+                if ran {
+                    other.call("swarm.create", call["params"].clone()).unwrap();
+                }
+            });
+            relay.every(Some(Every {
+                method: "swarm.create",
+                after: 0,
+                carry: false,
+                error: json!({"code": "conflict", "message": "replay answer unavailable"}),
+            }));
+            private(
+                &pair.home.path.join("discovery.json"),
+                &std::fs::read(detour.join("discovery.json")).unwrap(),
+            );
+            let done = at_terminal(
+                &pair.home,
+                &[
+                    "swarm",
+                    "create",
+                    "--token-file",
+                    path(&key),
+                    "--file",
+                    path(&source),
+                ],
+                PASS,
+            );
+            assert_eq!(
+                done.code,
+                Some(exit),
+                "duplicate={duplicate}, ran={ran}: {}",
+                done.printed
+            );
+            assert_eq!(unused(&pair).len(), usize::from(duplicate && !ran));
+        }
     }
 
     fn approve(home: &Home, file: &Path) -> super::common::terminal::Done {

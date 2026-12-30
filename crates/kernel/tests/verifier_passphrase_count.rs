@@ -170,7 +170,7 @@ mod tests {
             g: &GrantId,
             a: AuditEvent,
             t: WallMs,
-        ) -> Result<(), StoreError> {
+        ) -> Result<swarm_kernel_core::operator::GrantWithdrawal, StoreError> {
             self.store.delete_grant(g, a, t)
         }
         fn purge_grants(&mut self, i: KernelInstanceId, at: WallMs) -> Result<u64, StoreError> {

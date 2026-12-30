@@ -421,6 +421,14 @@ impl SeenSession {
     }
 }
 
+/// The outcome of withdrawing an approval whose receipt could not be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantWithdrawal {
+    Withdrawn,
+    Used,
+    Missing,
+}
+
 /// Operator passphrases, the attempt counter and grants. Each write is one
 /// transaction with its audit event; nothing here is reachable from the wire except
 /// the grant lookups and consumption of the kernel's gate.
@@ -486,13 +494,13 @@ pub trait OperatorStore {
         by: Verified,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
-    /// Deletes a grant whose receipt could not be written.
+    /// Deletes an unused grant whose receipt could not be written.
     fn delete_grant(
         &mut self,
         grant: &GrantId,
         audit: AuditEvent,
         at: WallMs,
-    ) -> Result<(), StoreError>;
+    ) -> Result<GrantWithdrawal, StoreError>;
     /// Deletes every grant not issued for `instance`; returns how many (`serve`
     /// start, with one `operator.grant.purged` event carrying the count, even 0).
     fn purge_grants(&mut self, instance: KernelInstanceId, at: WallMs) -> Result<u64, StoreError>;

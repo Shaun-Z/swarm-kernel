@@ -9,8 +9,8 @@ use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperationId, OperatorId, 
 /// Which stored secret a verification checks.
 pub use swarm_kernel_core::operator::Secret;
 use swarm_kernel_core::operator::{
-    Attempts, Booking, DEFAULT_GRANT_TTL_MS, GateKind, Grant, GrantId, GrantKind, MAX_GRANT_TTL_MS,
-    OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord, Verified, gate_kind,
+    Attempts, Booking, DEFAULT_GRANT_TTL_MS, GateKind, Grant, GrantId, GrantKind, GrantWithdrawal,
+    MAX_GRANT_TTL_MS, OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord, Verified, gate_kind,
 };
 use swarm_kernel_core::traits::{
     AuditEvent, PrincipalRef, PrincipalStore, RandomSource, StoreError, WallMs,
@@ -550,9 +550,13 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
                 detail: format!("grant_id {grant_id} reason receipt_not_written"),
             };
             return match store.delete_grant(&grant_id, deleted, now()) {
-                Ok(()) => Err(format!("{e}; the grant was withdrawn")),
+                Ok(GrantWithdrawal::Withdrawn) => Err(format!("{e}; the grant was withdrawn")),
+                Ok(GrantWithdrawal::Used) => Err(format!("{e}; the approval was used already")),
+                Ok(GrantWithdrawal::Missing) => {
+                    Err(format!("{e}; the approval is no longer in the ledger"))
+                }
                 Err(_) => Err(format!(
-                    "{e}; the grant could not be withdrawn and expires unused"
+                    "{e}; withdrawal could not be confirmed; any unused grant keeps its original expiry"
                 )),
             };
         }

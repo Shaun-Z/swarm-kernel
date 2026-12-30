@@ -103,7 +103,9 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             Ok(revocation(swarm, origin, result))
         }
         OperatorAction::RevokeMember(member) => {
-            let (session, origin) = member_session(&mut connection, swarm, member, deadline)?;
+            let (session, origin) =
+                member_session(&mut connection, swarm, member, deadline)?.ok_or_else(no_session)?;
+            let session = session.ok_or_else(no_session)?;
             let params = json!({"swarm_id": swarm.to_string(), "session": session});
             let result = revoke(&mut connection, &params, deadline)?;
             let empty = result.is_empty();
@@ -171,7 +173,7 @@ fn policy_answer(view: &Object) -> bool {
         })
 }
 
-fn revoke(
+pub(crate) fn revoke(
     connection: &mut Connection,
     params: &Value,
     deadline: Instant,
@@ -218,12 +220,12 @@ fn origin_of(connection: &mut Connection, params: &Value, deadline: Instant) -> 
     }
 }
 
-fn member_session(
+pub(crate) fn member_session(
     connection: &mut Connection,
     swarm: SwarmId,
     member: &MemberId,
     deadline: Instant,
-) -> Result<(SessionRef, &'static str), Failure> {
+) -> Result<Option<(Option<SessionRef>, &'static str)>, Failure> {
     let mut params = json!({"swarm_id": swarm.to_string()});
     loop {
         let page = ask(connection, Method::SwarmStatus, &params, deadline, false)?;
@@ -238,14 +240,16 @@ fn member_session(
                 .and_then(|id| id.parse::<MemberId>().ok())
                 .ok_or_else(|| Failure::bad_answer(false))?;
             if &id == member {
-                let session = row.get("session").ok_or_else(no_session)?;
-                let session = serde_json::from_value::<SessionRef>(session.clone())
+                let session = row
+                    .get("session")
+                    .map(|session| serde_json::from_value::<SessionRef>(session.clone()))
+                    .transpose()
                     .map_err(|_| Failure::bad_answer(false))?;
-                return Ok((session, known_origin(&page)));
+                return Ok(Some((session, known_origin(&page))));
             }
         }
         let Some(next) = page.get("members_next_cursor") else {
-            return Err(no_session());
+            return Ok(None);
         };
         let next = serde_json::from_value::<Cursor>(next.clone())
             .map_err(|_| Failure::bad_answer(false))?;
@@ -339,6 +343,10 @@ impl Failure {
 
     pub(crate) fn retryable(&self) -> bool {
         self.exit == 4
+    }
+
+    pub(crate) fn uncertain(&self) -> bool {
+        self.exit == 5
     }
 
     fn version() -> Self {

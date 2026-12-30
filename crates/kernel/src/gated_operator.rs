@@ -7,19 +7,23 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use swarm_kernel_client::connection::{CallError, Connection};
+use swarm_kernel_client::connection::{CallError, Connection, Object};
 use swarm_kernel_client::escape;
+use swarm_kernel_client::token::Token;
 use swarm_kernel_core::error::{ErrorCode, Reason};
-use swarm_kernel_core::ids::{KernelInstanceId, MemberId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, KernelInstanceId, MemberId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::RandomSource as _;
 use swarm_kernel_proto::authority::OwnerWire;
+use swarm_kernel_proto::credential::{SessionCredentialIssueResult, SessionOpenResult};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Cursor, Digest};
 use swarm_kernel_proto::wire::{PolicyWire, SessionRef};
 
 use crate::cli::{GatedCall, GatedInput, GatedTarget};
-use crate::online_operator::{Failure, TIME_LIMIT, ask, connect, report, wait_for_busy};
+use crate::online_operator::{
+    Failure, TIME_LIMIT, ask, connect, member_session, report, revoke, wait_for_busy,
+};
 use crate::operator::{MAX_REQUEST_BYTES, Request, parse_request};
 use crate::{home, os};
 
@@ -34,7 +38,7 @@ pub trait LocalApproval {
         instance: KernelInstanceId,
     ) -> Result<GrantId, String>;
 
-    fn withdraw(&self, home: &Path, grant: &GrantId) -> Result<(), String>;
+    fn withdraw(&self, home: &Path, grant: &GrantId) -> Result<bool, String>;
 }
 
 pub fn run(home_path: Option<&str>, call: GatedCall, local: &dyn LocalApproval) -> ExitCode {
@@ -108,31 +112,180 @@ fn execute(
                     "next": next,
                 }));
             }
-            let grant = local
-                .issue(&dir, &request, instance)
-                .map_err(approval_error)?;
-            let attempt = (|| {
-                let deadline = new_deadline()?;
-                let (connection, principal) = connect(&dir, &call.token_file, deadline)?;
-                validate_target(&request, &call.target, principal)?;
-                if connection.kernel_instance() != instance {
-                    return Err(Failure::new(
-                        7,
-                        "approval_required",
-                        "The kernel has restarted. Run the command again for a new approval.",
-                    ));
-                }
-                submit(&dir, call, &request, connection, deadline)
-            })();
-            if local.withdraw(&dir, &grant).is_err() {
-                // If cleanup is unavailable, the grant expires within its original lifetime.
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "swarm-kernel: an unused approval may remain until its original expiry"
-                );
-            }
+            approve_and_submit(&dir, call, &request, instance, local)
+        }
+        GatedInput::CredentialOutput(path) => {
+            let (GatedTarget::Open(swarm, member) | GatedTarget::Issue(swarm, member)) =
+                &call.target
+            else {
+                return Err(input("This command does not issue a credential."));
+            };
+            let path = std::path::absolute(path).map_err(|_| input("Cannot resolve --out."))?;
+            let file = path
+                .to_str()
+                .ok_or_else(|| input("The --out path is not UTF-8."))?;
+            let output = home::PrivateOutput::reserve(&path)
+                .map_err(|message| Failure::new(1, "output_failed", message))?;
+            let (session, _) = member_session(&mut connection, *swarm, member, deadline)?
+                .ok_or_else(|| {
+                    Failure::new(
+                        3,
+                        "not_found",
+                        "The Swarm has no such member. Run swarm-kernel policy get.",
+                    )
+                })?;
+            let operation = operation_id()?;
+            let params = if matches!(call.target, GatedTarget::Open(..)) {
+                json!({"swarm_id": swarm.to_string(), "member_id": member.as_str(), "expected_session": session,
+                    "operation_id": operation, "credential": {}})
+            } else {
+                let session = session.ok_or_else(|| {
+                    Failure::new(
+                        3,
+                        "no_session",
+                        "The member has no current session. Run swarm-kernel session open.",
+                    )
+                })?;
+                json!({"swarm_id": swarm.to_string(), "session": session, "operation_id": operation})
+            };
+            let (request, _) = encode_request(&call.target, principal, &params)?;
+            fits_call(&connection, &request)?;
+            let instance = connection.kernel_instance();
+            drop(connection);
+            let result = approve_and_submit(&dir, call, &request, instance, local)?;
+            write_credential(&dir, call, principal, *swarm, file, output, result)
+        }
+    }
+}
+
+fn approve_and_submit(
+    dir: &Path,
+    call: &GatedCall,
+    request: &Request,
+    instance: KernelInstanceId,
+    local: &dyn LocalApproval,
+) -> Result<Value, Failure> {
+    let grant = local
+        .issue(dir, request, instance)
+        .map_err(|message| approval_error(call, message))?;
+    let attempt = (|| {
+        let deadline = new_deadline()?;
+        let (connection, principal) = connect(dir, &call.token_file, deadline)?;
+        validate_target(request, &call.target, principal)?;
+        if connection.kernel_instance() != instance {
+            return Err(Failure::new(
+                7,
+                "approval_required",
+                "The kernel has restarted. Run the command again for a new approval.",
+            ));
+        }
+        submit(dir, call, request, connection, deadline)
+    })();
+    match local.withdraw(dir, &grant) {
+        Ok(true) if attempt.as_ref().is_err_and(Failure::uncertain) => Err(Failure::new(
+            7,
+            "approval_required",
+            "The request did not run; its unused approval was withdrawn. Run the command again for a new approval.",
+        )),
+        Ok(_) => attempt,
+        Err(_) => {
+            // If cleanup is unavailable, the grant expires within its original lifetime.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "swarm-kernel: an unused approval may remain until its original expiry"
+            );
             attempt
         }
+    }
+}
+
+fn write_credential(
+    dir: &Path,
+    call: &GatedCall,
+    operator: OperatorId,
+    swarm: SwarmId,
+    path: &str,
+    output: home::PrivateOutput,
+    result: Value,
+) -> Result<Value, Failure> {
+    let bad_answer = || unknown(call);
+    let (id, token, withheld, mut answer) = if matches!(call.target, GatedTarget::Open(..)) {
+        let open: SessionOpenResult = serde_json::from_value(result).map_err(|_| bad_answer())?;
+        let id = open.credential_id.ok_or_else(bad_answer)?.0;
+        let expiry = open.expires_at_ms.ok_or_else(bad_answer)?;
+        let mut answer = Object::from_iter([
+            ("session".into(), json!(open.session)),
+            ("expires_at_ms".into(), json!(expiry)),
+        ]);
+        if let Some(revoked) = open.revoked {
+            answer.insert("revoked".into(), json!(revoked));
+        }
+        (id, open.token, open.credential_withheld.is_some(), answer)
+    } else {
+        let issue: SessionCredentialIssueResult =
+            serde_json::from_value(result).map_err(|_| bad_answer())?;
+        (
+            issue.credential_id.0,
+            issue.token,
+            issue.credential_withheld.is_some(),
+            Object::from_iter([("expires_at_ms".into(), json!(issue.expires_at_ms))]),
+        )
+    };
+    if !withheld
+        && let Some(token) = token.filter(|token| Token::parse(token).is_ok())
+        && output.publish(&token).is_ok()
+    {
+        answer.insert("credential_id".into(), json!(id.to_string()));
+        answer.insert("credential_file".into(), json!(path));
+        answer.insert("swarm_id".into(), json!(swarm.to_string()));
+        return Ok(Value::Object(answer));
+    }
+    let cause = if withheld {
+        "The kernel withheld the token: a reply was lost or another process obtained the token first and may have acted as the member."
+    } else {
+        "The kernel issued a credential but the CLI could not save its token."
+    };
+    Err(end_credential(dir, call, operator, swarm, id, cause))
+}
+
+fn end_credential(
+    dir: &Path,
+    call: &GatedCall,
+    operator: OperatorId,
+    swarm: SwarmId,
+    id: CredentialId,
+    cause: &str,
+) -> Failure {
+    let ended = (|| {
+        let deadline = new_deadline()?;
+        let (mut connection, principal) = connect(dir, &call.token_file, deadline)?;
+        if principal != operator {
+            return Err(unknown(call));
+        }
+        // An empty list confirms the exact credential was already revoked or expired.
+        let params = json!({"swarm_id": swarm.to_string(), "credential_id": id.to_string()});
+        let revoked = revoke(&mut connection, &params, deadline)?;
+        if revoked.iter().any(|revoked| revoked.0 != id) {
+            return Err(unknown(call));
+        }
+        Ok(())
+    })();
+    if ended.is_ok() {
+        Failure::new(
+            7,
+            "approval_required",
+            format!(
+                "{cause} Credential {id} has ended. Run swarm-kernel credential issue for a new approval."
+            ),
+        )
+    } else {
+        Failure::new(
+            5,
+            "outcome_unknown",
+            format!(
+                "{cause} Credential {id} may still be live. Run swarm-kernel credential revoke --swarm {swarm} --credential {id} with --token-file."
+            ),
+        )
     }
 }
 
@@ -181,7 +334,18 @@ fn build(
                 "digest": digest, "operation_id": operation, "plan": plan})
         }
         GatedTarget::Commit(None) => return Err(input("Give --swarm with policy commit --file.")),
+        GatedTarget::Open(..) | GatedTarget::Issue(..) => {
+            return Err(input("Use --out to issue a credential."));
+        }
     };
+    encode_request(target, principal, &params)
+}
+
+fn encode_request(
+    target: &GatedTarget,
+    principal: OperatorId,
+    params: &Value,
+) -> Result<(Request, String), Failure> {
     let encoded = json!({
         "format": 1, "operator": principal.to_string(), "kind": "operation",
         "method": method(target).as_str(), "params": params,
@@ -328,6 +492,8 @@ fn method(target: &GatedTarget) -> Method {
     match target {
         GatedTarget::Create => Method::SwarmCreate,
         GatedTarget::Commit(_) => Method::PolicyCommit,
+        GatedTarget::Open(..) => Method::SessionOpen,
+        GatedTarget::Issue(..) => Method::SessionCredentialIssue,
     }
 }
 
@@ -362,8 +528,17 @@ fn submit(
             Err(CallError::Refused(r)) if wait_for_busy(&r, deadline) => continue,
             Err(CallError::Refused(r)) if r.is(ErrorCode::Unauthenticated) => {}
             Err(CallError::Refused(r)) => {
-                if uncertain && r.reason.as_deref() != Some(Reason::ApprovalRequired.as_str()) {
+                let approval_required =
+                    r.reason.as_deref() == Some(Reason::ApprovalRequired.as_str());
+                if uncertain && !approval_required {
                     return Err(unknown(call));
+                }
+                if approval_required && matches!(call.input, GatedInput::CredentialOutput(_)) {
+                    return Err(Failure::new(
+                        7,
+                        "approval_required",
+                        "The approval no longer covers this request. Run the command again at a terminal for a new approval.",
+                    ));
                 }
                 if r.is(ErrorCode::Conflict) && r.reason.is_none() {
                     let message = match &call.target {
@@ -372,6 +547,9 @@ fn submit(
                         }
                         GatedTarget::Commit(_) => {
                             "The policy changed after the request was made. Nothing was committed. Run swarm-kernel policy get --out, then make and approve a new request."
+                        }
+                        GatedTarget::Open(..) | GatedTarget::Issue(..) => {
+                            "The kernel refused the request. Check the member with swarm-kernel session list."
                         }
                     };
                     return Err(Failure::new(3, "conflict", message));
@@ -438,6 +616,9 @@ fn unknown(call: &GatedCall) -> Failure {
         (_, GatedTarget::Commit(_)) => {
             "Run swarm-kernel policy get before starting another policy change."
         }
+        (_, GatedTarget::Open(..) | GatedTarget::Issue(..)) => {
+            "Run swarm-kernel session list and swarm-kernel credential list before issuing another credential."
+        }
     };
     Failure::new(
         5,
@@ -446,15 +627,14 @@ fn unknown(call: &GatedCall) -> Failure {
     )
 }
 
-fn approval_error(message: String) -> Failure {
+fn approval_error(call: &GatedCall, message: String) -> Failure {
     if message.starts_with("no_terminal:") {
-        Failure::new(
-            3,
-            "no_terminal",
-            format!(
-                "{message}. Run this at a terminal or use --prepare followed by swarm-kernel operator approve --request."
-            ),
-        )
+        let next = if matches!(call.input, GatedInput::CredentialOutput(_)) {
+            "Run this at a terminal with --out to keep the token private."
+        } else {
+            "Run this at a terminal or use --prepare followed by swarm-kernel operator approve --request."
+        };
+        Failure::new(3, "no_terminal", format!("{message}. {next}"))
     } else if message.starts_with("kernel_not_running:") {
         Failure::unavailable()
     } else {

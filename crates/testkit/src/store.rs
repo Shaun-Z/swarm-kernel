@@ -42,7 +42,7 @@ use swarm_kernel_core::lineage::{
     TerminationReason, is_stop_all, proposed_in,
 };
 use swarm_kernel_core::operator::{
-    Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, OperatorStore,
+    Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, GrantWithdrawal, OperatorStore,
     PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
 use swarm_kernel_core::traits::{
@@ -2655,8 +2655,13 @@ impl OperatorStore for MemoryStore {
         grant: &GrantId,
         audit: AuditEvent,
         at: WallMs,
-    ) -> Result<(), StoreError> {
+    ) -> Result<GrantWithdrawal, StoreError> {
         self.write(points::GRANT, |t| {
+            match t.operator_grants.get(grant) {
+                None => return Ok(GrantWithdrawal::Missing),
+                Some(grant) if grant.consumed_at.is_some() => return Ok(GrantWithdrawal::Used),
+                Some(_) => {}
+            }
             t.operator_grants.remove(grant);
             t.noted.push(Noted {
                 at,
@@ -2665,7 +2670,7 @@ impl OperatorStore for MemoryStore {
                 event: audit,
                 found: false,
             });
-            Ok(())
+            Ok(GrantWithdrawal::Withdrawn)
         })
     }
 

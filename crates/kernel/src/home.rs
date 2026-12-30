@@ -446,8 +446,35 @@ pub fn write_request_file(path: &Path, body: &str) -> Result<PathBuf, String> {
 /// Publishes a complete owner-only output under a new name. The temporary name
 /// is never the name a later command opens, even if this process is killed.
 pub fn publish_private(path: &Path, body: &str) -> Result<(), String> {
+    PrivateOutput::reserve(path)?.publish(body)
+}
+
+/// The checked directory and the private temporary file stay open until publication.
+#[derive(Debug)]
+pub struct PrivateOutput {
     #[cfg(unix)]
-    {
+    path: PathBuf,
+    #[cfg(unix)]
+    dir: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    pending: String,
+    #[cfg(unix)]
+    file: File,
+}
+
+impl PrivateOutput {
+    pub fn reserve(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        return Self::reserve_unix(path);
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err("publishing private output requires Unix".into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn reserve_unix(path: &Path) -> Result<Self, String> {
         use rustix::fs::{self, AtFlags, Mode, OFlags};
         use swarm_kernel_core::traits::RandomSource as _;
 
@@ -470,11 +497,15 @@ pub fn publish_private(path: &Path, body: &str) -> Result<(), String> {
         if metadata.st_mode & 0o077 != 0 || metadata.st_uid != rustix::process::geteuid().as_raw() {
             return Err("the output directory must be owner-only".into());
         }
+        match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {}
+            _ => return Err(fail()),
+        }
         let mut nonce = [0; 16];
         crate::os::OsRandom.fill(&mut nonce).map_err(|_| fail())?;
         let hex: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
         let pending = format!(".swarm-output-{hex}.tmp");
-        let mut file = File::from(
+        let file = File::from(
             fs::openat(
                 &dir,
                 pending.as_str(),
@@ -483,23 +514,64 @@ pub fn publish_private(path: &Path, body: &str) -> Result<(), String> {
             )
             .map_err(|_| fail())?,
         );
-        let result = file
-            .write_all(body.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all());
-        drop(file);
-        // Pin both names to the checked directory. A hard link fails if the
-        // destination exists, including when it is a symlink.
-        let result = result.map_err(|_| fail()).and_then(|()| {
-            fs::linkat(&dir, pending.as_str(), &dir, name, AtFlags::empty()).map_err(|_| fail())
-        });
-        let _ = fs::unlinkat(&dir, pending.as_str(), AtFlags::empty());
-        result
+        Ok(Self {
+            path,
+            dir,
+            pending,
+            file,
+        })
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, body);
-        Err("publishing private output requires Unix".into())
+
+    pub fn publish(self, body: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let mut output = self;
+            output.publish_unix(body)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (self, body);
+            Err("publishing private output requires Unix".into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn publish_unix(&mut self, body: &str) -> Result<(), String> {
+        use rustix::fs::{self, AtFlags};
+
+        let fail = || {
+            format!(
+                "cannot publish new output {}",
+                crate::operator::shown_path(&self.path)
+            )
+        };
+        let name = self.path.file_name().ok_or_else(fail)?;
+        self.file
+            .write_all(body.as_bytes())
+            .and_then(|()| self.file.write_all(b"\n"))
+            .and_then(|()| self.file.sync_all())
+            .map_err(|_| fail())?;
+        // Both names are pinned to the checked directory. The hard link refuses
+        // a destination created after the reservation, including a symlink.
+        fs::linkat(
+            &self.dir,
+            self.pending.as_str(),
+            &self.dir,
+            name,
+            AtFlags::empty(),
+        )
+        .map_err(|_| fail())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateOutput {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(
+            &self.dir,
+            self.pending.as_str(),
+            rustix::fs::AtFlags::empty(),
+        );
     }
 }
 
@@ -542,6 +614,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_publisher_never_leaves_a_partial_output_at_the_final_name() {
+        use rustix::process::{Signal, getpid, kill_process};
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const CHILD: &str = "SWARM_TEST_KILL_PRIVATE_OUTPUT";
+        const PHASE: &str = "SWARM_TEST_KILL_PRIVATE_OUTPUT_PHASE";
+        const BODY: &str = "a token fixture";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let mut output = PrivateOutput::reserve(Path::new(&path)).unwrap();
+            match std::env::var(PHASE).unwrap().as_str() {
+                "reserve" => {}
+                "body" => output.file.write_all(BODY.as_bytes()).unwrap(),
+                phase @ ("newline" | "sync") => {
+                    output.file.write_all(BODY.as_bytes()).unwrap();
+                    output.file.write_all(b"\n").unwrap();
+                    if phase == "sync" {
+                        output.file.sync_all().unwrap();
+                    }
+                }
+                "publish" => output.publish_unix(BODY).unwrap(),
+                phase => panic!("{phase}"),
+            }
+            kill_process(getpid(), Signal::KILL).unwrap();
+            unreachable!("SIGKILL must end the child");
+        }
+
+        let root = temp("kill-private-output");
+        for (phase, expected) in [
+            ("reserve", ""),
+            ("body", BODY),
+            ("newline", "a token fixture\n"),
+            ("sync", "a token fixture\n"),
+            ("publish", "a token fixture\n"),
+        ] {
+            let dir = root.join(phase);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let final_path = dir.join("credential");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "home::tests::a_killed_publisher_never_leaves_a_partial_output_at_the_final_name"])
+                .env(CHILD, &final_path)
+                .env(PHASE, phase)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+            let mut pending = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path != &final_path);
+            let scratch = pending.next().unwrap();
+            assert!(pending.next().is_none());
+            assert_eq!(std::fs::read_to_string(&scratch).unwrap(), expected);
+            assert_eq!(
+                std::fs::metadata(scratch).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            if phase == "publish" {
+                assert_eq!(std::fs::read_to_string(&final_path).unwrap(), expected);
+                assert_eq!(
+                    std::fs::metadata(final_path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            } else {
+                assert!(!final_path.exists());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Draws 0, 1, 2, … as big-endian nonces: the first collides with a planted file.
