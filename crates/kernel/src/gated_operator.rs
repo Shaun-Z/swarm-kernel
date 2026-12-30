@@ -365,6 +365,17 @@ fn submit(
                 if uncertain && r.reason.as_deref() != Some(Reason::ApprovalRequired.as_str()) {
                     return Err(unknown(call));
                 }
+                if r.is(ErrorCode::Conflict) && r.reason.is_none() {
+                    let message = match &call.target {
+                        GatedTarget::Create => {
+                            "The kernel refused to create the Swarm. Check the Swarm definition before making a new request."
+                        }
+                        GatedTarget::Commit(_) => {
+                            "The policy changed after the request was made. Nothing was committed. Run swarm-kernel policy get --out, then make and approve a new request."
+                        }
+                    };
+                    return Err(Failure::new(3, "conflict", message));
+                }
                 return Err(Failure::refused(&r, true));
             }
             Err(CallError::Lost) => {}

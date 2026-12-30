@@ -65,11 +65,18 @@ mod tests {
         request("session.open", &p)
     }
 
-    /// The facts between the fixed head and the digest.
+    /// The facts after the fixed head and digest.
     fn facts(h: &Harness<SqliteStore>, r: &operator::Request) -> Vec<String> {
         let shown = operator::summary_of(&h.service, r).unwrap();
         let mut lines: Vec<&str> = shown.lines().collect();
-        let digest = lines.pop().unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  request digest:"))
+                .count(),
+            1
+        );
+        let digest = lines.remove(4);
         assert!(digest.starts_with("  request digest: sha256:"), "{digest}");
         let issues = r.method.as_str() != "session.open" || r.params.contains_key("credential");
         let (head, facts) = lines.split_at(if issues { 6 } else { 5 });

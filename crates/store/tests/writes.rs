@@ -150,6 +150,7 @@ mod tests {
             Compared,
         ),
         ("delete_grant", "nothing: it takes an approval away", Free),
+        ("withdraw_unused_grant", "that nobody used it", Compared),
         ("purge_grants", "nothing: it takes approvals away", Free),
         ("consume_grant", "that nobody used it", Compared),
         ("operator_audit", "nothing: it says what happened", Free),

@@ -768,7 +768,14 @@ mod tests {
                 path(&request),
             ],
         );
-        assert!(!stale.status.success(), "{stale:?}");
+        let stale = answer(stale, 3);
+        assert!(
+            stale["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("policy get"),
+            "{stale}"
+        );
         let live = pair
             .op
             .call("policy.get", json!({"swarm_id": pair.swarm}))
