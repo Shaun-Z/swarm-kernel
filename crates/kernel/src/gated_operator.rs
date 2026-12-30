@@ -724,7 +724,10 @@ fn gated_refusal(call: &GatedCall, refusal: &Refusal) -> Failure {
             };
             format!("{unchanged} {next}")
         }
-                (_, Some(Reason::MemberBusy), _) => format!("{unchanged} Run swarm-kernel intent list to find the open work. Wait for it to finish or run swarm-kernel intent abandon with its ID. Then make and approve a new request."),
+        (_, Some(Reason::MemberBusy), _) => format!(
+            "{unchanged} Run swarm-kernel intent list to find the open work. Wait for it to finish \
+             or run swarm-kernel intent abandon with its ID. Then make and approve a new request."
+        ),
         (_, Some(Reason::SwarmExists), GatedTarget::Create) => format!("A Swarm already has that identity. {unchanged} {inspect}"),
         (_, Some(Reason::TransitionInProgress), _) => format!("{unchanged} Wait for the authority change to finish. Run swarm-kernel status before making and approving a new request."),
         (_, Some(Reason::NotKernelAuthority), _) => format!("{unchanged} Use the tool that manages this Swarm's external authority."),

@@ -209,33 +209,3 @@ fn known(value: &mut Value, accepts: impl FnOnce(&str) -> bool) {
         *value = json!("unknown");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn proposals_keep_known_decisions_and_digests_without_showing_unknown_material() {
-        let operator = OperatorId::from_u128(1).to_string();
-        let row = json!({
-            "proposal_id": "proposal",
-            "decided_by": operator,
-            "decision_auth_method": "future",
-            "state": "approved",
-            "launch_digest": "digest",
-            "replay_key": "private",
-            "launch": {"path": "private"}
-        });
-        let result = proposal(&row).unwrap();
-        assert_eq!(
-            result,
-            json!({
-                "proposal_id": "proposal",
-                "decided_by": operator,
-                "decision_auth_method": "unknown",
-                "state": "approved",
-                "launch_digest": "digest"
-            })
-        );
-    }
-}

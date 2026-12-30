@@ -146,6 +146,29 @@ mod tests {
             (reject.as_str(), "conflict", Some("proposal_closed")),
             (missing.as_str(), "not_found", None),
         ] {
+            let refused = at_terminal(
+                &pair.home,
+                &[
+                    "member",
+                    "approve",
+                    "--token-file",
+                    key,
+                    "--swarm",
+                    &swarm,
+                    "--proposal",
+                    id,
+                ],
+                PASS,
+            );
+            assert_eq!(refused.code, Some(3), "{}", refused.printed);
+            assert!(refused.before.is_empty(), "{}", refused.seen);
+            assert_eq!(refused.out["error"]["code"], "not_found");
+            assert!(
+                refused.out["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("approvals list")
+            );
             let (ok, answer) = pair.home.cli(&[
                 "member",
                 "reject",

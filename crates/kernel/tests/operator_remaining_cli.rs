@@ -147,6 +147,39 @@ mod tests {
     }
 
     #[test]
+    fn proposal_listing_labels_unknown_decisions_and_omits_launch_material() {
+        let pair = Pair::new();
+        let token = token(&pair);
+        let (dir, listener) = pair.detour("proposals.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let id = ProposalId::from_u128(1).to_string();
+        let digest = format!("sha256:{}", "b".repeat(64));
+        relay.every(Some(Every {
+            method: "member.proposals",
+            after: 0,
+            carry: false,
+            error: json!({"result": {"proposals": [{
+                "proposal_id": id, "state": "future_state", "decision_auth_method": "future_auth",
+                "decided_by": pair.op_id, "launch_digest": digest,
+                "replay_key": "private", "launch": {"path": "private"}
+            }]}}),
+        }));
+        let answer = read(
+            &dir,
+            &token,
+            &["member", "proposals", "--swarm", &pair.swarm],
+            0,
+        );
+        assert_eq!(
+            answer["proposals"],
+            json!([{
+                "proposal_id": id, "decision_auth_method": "unknown", "state": "unknown",
+                "decided_by": pair.op_id, "launch_digest": digest
+            }])
+        );
+    }
+
+    #[test]
     fn status_pages_members_and_preserves_the_first_page_if_a_later_read_fails() {
         let mut pair = Pair::new();
         let token = token(&pair);
@@ -326,8 +359,23 @@ mod tests {
         let mut pair = Pair::new();
         let token = token(&pair);
         let queued = send(&mut pair, "queued", None);
+        let settled = queued["delivery_id"].as_str().unwrap();
         let home = &pair.home.path;
         let swarm = pair.swarm.as_str();
+        let canceled = read(
+            home,
+            &token,
+            &[
+                "delivery",
+                "cancel",
+                "--swarm",
+                swarm,
+                "--delivery",
+                settled,
+            ],
+            0,
+        );
+        assert_eq!(canceled["state"], "expired");
         let intents = read(
             home,
             &token,
@@ -337,7 +385,6 @@ mod tests {
         let done = intents["intents"][0]["intent_id"].as_str().unwrap();
         let missing_intent = IntentId::from_u128(1).to_string();
         let missing_delivery = DeliveryId::from_u128(1).to_string();
-        let missing_proposal = ProposalId::from_u128(1).to_string();
         let preflight = |args: &[&str]| {
             let mut command = args.to_vec();
             command.extend(["--token-file", token.to_str().unwrap()]);
@@ -358,7 +405,7 @@ mod tests {
             }
         }
         for verb in ["abandon", "requeue"] {
-            for id in [&missing_delivery, queued["delivery_id"].as_str().unwrap()] {
+            for id in [&missing_delivery, settled] {
                 let answer = preflight(&["delivery", verb, "--swarm", swarm, "--delivery", id]);
                 assert_eq!(answer["error"]["code"], "approval_failed");
                 assert!(
@@ -369,21 +416,6 @@ mod tests {
                 );
             }
         }
-        let answer = preflight(&[
-            "member",
-            "approve",
-            "--swarm",
-            swarm,
-            "--proposal",
-            &missing_proposal,
-        ]);
-        assert_eq!(answer["error"]["code"], "not_found");
-        assert!(
-            answer["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("approvals list")
-        );
     }
 
     #[test]
