@@ -1762,11 +1762,19 @@ mod tests {
                 Method::MessageGet,
             ),
         ];
+        // `/name` is not an absolute path on Windows.
+        let absolute = |word: &str| match word.strip_prefix('/') {
+            Some(name) if cfg!(windows) => format!(r"C:\{name}"),
+            _ => word.to_owned(),
+        };
         let mut commands = BTreeSet::new();
         for (name, options, expected) in cases {
-            let mut args: Vec<_> = name.split_whitespace().collect();
-            args.extend_from_slice(options);
-            args.extend(["--token-file", "/operator", "--text"]);
+            let words = name.split_whitespace().chain(options.iter().copied());
+            let args: Vec<_> = words
+                .chain(["--token-file", "/operator", "--text"])
+                .map(absolute)
+                .collect();
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
             let actual = match p(&args).unwrap_or_else(|e| panic!("{name}: {e}")).command {
                 Command::OperatorRead(call) => call.read.method(),
                 Command::OnlineOperator(call) => match call.action {
