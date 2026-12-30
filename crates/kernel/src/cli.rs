@@ -1794,7 +1794,7 @@ mod tests {
         let schema_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/schema");
         for file in std::fs::read_dir(schema_dir).unwrap() {
             let path = file.unwrap().path();
-            if path.ends_with("events.json")
+            if path.file_stem().is_some_and(|name| name == "events")
                 || path.extension().is_none_or(|suffix| suffix != "json")
             {
                 continue;
