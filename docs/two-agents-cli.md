@@ -67,7 +67,10 @@ Swarm and `swarm status --swarm <id>` to see its current sessions.
 `intent list --swarm <id>` shows the IDs of lifecycle work.
 
 `swarm stop --swarm <id>` stops generated members and turns off automatic
-spawn approvals. To end a pull-only session from this walkthrough, use
+spawn approvals when the policy can be updated. The command reads the policy
+afterwards to confirm the setting; if ledger damage prevents confirmation,
+repair it as described in SPEC §15.11 and repeat the stop. To end a pull-only
+session from this walkthrough, use
 `session end --swarm <id> --member <name>`. Neither command prompts for a
 passphrase. If the command cannot confirm the outcome, inspect `swarm status`
 before trying again.

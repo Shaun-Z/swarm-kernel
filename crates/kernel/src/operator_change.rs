@@ -4,10 +4,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use swarm_kernel_client::connection::Connection;
+use swarm_kernel_client::connection::{CallError, Connection, Object};
 use swarm_kernel_core::error::{ErrorCode, Reason};
 use swarm_kernel_core::ids::{OperatorId, SwarmId};
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::text::Digest;
+use swarm_kernel_proto::wire::PolicyWire;
 
 use crate::cli::OperatorChange;
 use crate::gated_operator::operation_id;
@@ -136,7 +138,7 @@ pub(crate) fn execute(
     deadline: Instant,
     swarm: SwarmId,
     change: &OperatorChange,
-) -> Result<Value, Failure> {
+) -> Result<(Value, u8), Failure> {
     let method = change.method();
     let params = change
         .params(&mut connection, swarm, deadline)
@@ -150,13 +152,97 @@ pub(crate) fn execute(
             if principal != same || replay.kernel_instance() != instance {
                 return Err(change.unknown());
             }
-            ask(&mut replay, method, &params, deadline, true).map_err(|_| change.unknown())?
+            let result =
+                ask(&mut replay, method, &params, deadline, true).map_err(|_| change.unknown())?;
+            connection = replay;
+            result
         }
         Err(error) => return Err(change.refusal(error)),
     };
-    if matches!(change, OperatorChange::Stop) {
-        result.insert("auto_approve".into(), json!(false));
-        result.insert("note".into(), json!("Automatic spawn approvals are off. Run swarm-kernel policy get --out, enable spawn_policy.auto_approve, then use swarm-kernel policy commit."));
+    if matches!(change, OperatorChange::Stop | OperatorChange::Remove(_))
+        && result
+            .get("unarchived_members")
+            .and_then(Value::as_array)
+            .is_some_and(|members| !members.is_empty())
+    {
+        result.insert("unarchived_note".into(), json!("Native sessions for the listed unarchived members may still be running and must be ended in their harness."));
     }
-    Ok(Value::Object(result))
+    let status = if matches!(change, OperatorChange::Stop) {
+        report_stop_policy(&mut connection, swarm, deadline, &mut result)
+    } else {
+        0
+    };
+    Ok((Value::Object(result), status))
+}
+
+fn report_stop_policy(
+    connection: &mut Connection,
+    swarm: SwarmId,
+    deadline: Instant,
+    result: &mut Object,
+) -> u8 {
+    const REPAIR: &str =
+        "Repair the ledger as described in SPEC §15.11, then run swarm-kernel swarm stop again.";
+    const UNREAD: &str = "The stop completed, but the state of automatic spawn approvals could not be read. Run swarm-kernel policy get.";
+    let params = json!({"swarm_id": swarm.to_string()});
+    let note = match connection.call(Method::PolicyGet, &params, deadline) {
+        Ok(mut read) => {
+            let checked = (|| {
+                let expected =
+                    serde_json::from_value::<Digest>(read.remove("policy_digest")?).ok()?;
+                let policy = serde_json::from_value::<PolicyWire>(read.remove("policy")?).ok()?;
+                Some((policy.digest().ok()? == expected, policy.spawn_policy))
+            })();
+            match checked {
+                Some((true, Some(spawn))) if spawn.auto_approve => {
+                    result.insert("auto_approve".into(), json!(true));
+                    return stop_warning(
+                        result,
+                        "conflict",
+                        "The stop completed, but the policy read afterwards enables automatic spawn approvals again. Run swarm-kernel policy get.",
+                    );
+                }
+                Some((true, Some(_))) => {
+                    "Automatic spawn approvals are off. Run swarm-kernel policy get --out, enable spawn_policy.auto_approve, then use swarm-kernel policy commit."
+                }
+                Some((true, None)) => {
+                    "Automatic spawn approvals are off. The policy has no spawn policy."
+                }
+                Some((false, _)) => {
+                    return stop_warning(
+                        result,
+                        "policy_digest_mismatch",
+                        format!(
+                            "The stop completed, but the damaged policy stayed as it is. {REPAIR}"
+                        ),
+                    );
+                }
+                None => return stop_warning(result, "unexpected_answer", UNREAD),
+            }
+        }
+        Err(CallError::Refused(r)) if r.is(ErrorCode::NotFound) => {
+            "Automatic spawn approvals are off. No policy was found."
+        }
+        Err(CallError::Refused(r)) if r.is(ErrorCode::CorruptStore) => {
+            return stop_warning(
+                result,
+                "corrupt_store",
+                format!(
+                    "The stop completed, but ledger damage prevented reading the state of automatic spawn approvals. {REPAIR}"
+                ),
+            );
+        }
+        _ => return stop_warning(result, "policy_unconfirmed", UNREAD),
+    };
+    result.insert("auto_approve".into(), json!(false));
+    result.insert("note".into(), json!(note));
+    0
+}
+
+fn stop_warning(result: &mut Object, code: &str, message: impl Into<String>) -> u8 {
+    result.insert(
+        "error".into(),
+        json!({"code": code, "message": message.into()}),
+    );
+    3
 }

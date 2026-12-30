@@ -16,7 +16,7 @@ use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::SessionRef;
 
-use crate::cli::{OperatorAction, OperatorCall};
+use crate::cli::{OperatorAction, OperatorCall, OperatorChange};
 use crate::home;
 
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -26,8 +26,16 @@ pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(30);
 const ORIGIN_TIME: Duration = Duration::from_secs(1);
 
 pub fn run(home_path: Option<&str>, call: OperatorCall) -> ExitCode {
-    let changes = !matches!(call.action, OperatorAction::PolicyGet { .. });
-    report(execute(home_path, &call), call.text, changes)
+    match execute(home_path, &call) {
+        Ok((answer, status)) => {
+            let changes = !matches!(
+                call.action,
+                OperatorAction::PolicyGet { .. } | OperatorAction::Change(OperatorChange::Stop)
+            );
+            emit(answer, status, call.text, changes)
+        }
+        Err(error) => report(Err(error), call.text, false),
+    }
 }
 
 pub(crate) fn report(result: Result<Value, Failure>, text: bool, changes: bool) -> ExitCode {
@@ -83,7 +91,7 @@ pub(crate) fn socket_target(home_path: Option<&str>) -> Result<(PathBuf, Instant
     Ok((dir, deadline))
 }
 
-fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failure> {
+fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<(Value, u8), Failure> {
     let refusal = |error| match &call.action {
         OperatorAction::Change(change) => change.refusal(error),
         _ => error,
@@ -107,14 +115,14 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             view.retain(|key, _| POLICY_FIELDS.contains(&key.as_str()));
             view.insert("swarm_id".into(), json!(swarm.to_string()));
             view.insert("swarm_origin".into(), json!(origin));
-            Ok(Value::Object(view))
+            Ok((Value::Object(view), 0))
         }
         OperatorAction::RevokeCredential(credential) => {
             let params =
                 json!({"swarm_id": swarm.to_string(), "credential_id": credential.to_string()});
             let result = revoke(&mut connection, &params, deadline)?;
             let origin = origin_of(&mut connection, &scope, deadline);
-            Ok(revocation(swarm, origin, result))
+            Ok((revocation(swarm, origin, result), 0))
         }
         OperatorAction::RevokeMember(member) => {
             let found =
@@ -130,7 +138,7 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
                     json!("No credentials were revoked. The member may have a newer session."),
                 );
             }
-            Ok(reply)
+            Ok((reply, 0))
         }
         OperatorAction::RejectProposal(id) => {
             let params = json!({
@@ -162,7 +170,7 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
                     error
                 }
             })?;
-            Ok(Value::Object(result))
+            Ok((Value::Object(result), 0))
         }
         OperatorAction::Change(change) => crate::operator_change::execute(
             &dir,

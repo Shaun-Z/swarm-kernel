@@ -12,6 +12,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::{DeliveryId, IntentId, ProposalId};
+    use swarm_kernel_proto::wire::PolicyWire;
 
     use super::common::mcp::{Every, Pair, Relay, private};
     use super::common::terminal::at_terminal;
@@ -489,5 +490,214 @@ mod tests {
                 .count(),
             4
         );
+        assert_eq!(
+            relay
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "policy.get")
+                .count(),
+            1,
+            "only the confirmed stop reads the policy, even after replay"
+        );
+    }
+
+    #[test]
+    fn stop_on_a_damaged_policy_does_not_claim_auto_approve_is_off() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let mut swarms = Vec::new();
+        for stored_on in [true, false] {
+            let made = pair.approved("swarm.create", &json!({
+                "operation_id": format!("damaged-{stored_on}"),
+                "registration": {"locator": "damage-stop", "team_id": format!("test-{stored_on}")},
+                "policy": {
+                    "format": 2, "roles": [{"role_id": "r"}], "members": [{"member_id": "m", "role_id": "r"}],
+                    "concurrency": {"pools": {}, "expiry_minutes": 30},
+                    "spawn_policy": {"auto_approve": true, "out_of_policy": "refuse", "max_generated_members": 4,
+                        "max_depth": 2, "allowed_pools": []}
+                }
+            }));
+            swarms.push((made["swarm_id"].as_str().unwrap().to_owned(), stored_on));
+        }
+        let kernel = pair.kernel.take().unwrap();
+        kernel.signal("KILL");
+        kernel.wait();
+        let db = rusqlite::Connection::open(pair.home.path.join("ledger.sqlite3")).unwrap();
+        for (swarm, on) in &swarms {
+            let policy: Vec<u8> = db
+                .query_row(
+                    "SELECT policy FROM policies WHERE swarm_id = ?1",
+                    [swarm],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut policy: Value = serde_json::from_slice(&policy).unwrap();
+            policy["concurrency"]["expiry_minutes"] = json!(31);
+            policy["spawn_policy"]["auto_approve"] = json!(on);
+            assert_eq!(
+                db.execute(
+                    "UPDATE policies SET policy = ?1 WHERE swarm_id = ?2",
+                    rusqlite::params![serde_json::to_vec(&policy).unwrap(), swarm]
+                )
+                .unwrap(),
+                1
+            );
+        }
+        pair.kernel = Some(pair.home.serve());
+        for (swarm, on) in &swarms {
+            let answer = read(
+                &pair.home.path,
+                &token,
+                &["swarm", "stop", "--swarm", swarm],
+                3,
+            );
+            assert!(answer.get("auto_approve").is_none(), "{answer}");
+            assert_eq!(answer["policy_revision"], 1);
+            assert_eq!(answer["terminated"], json!([]));
+            assert_eq!(answer["error"]["code"], "corrupt_store", "{answer}");
+            let text = answer["error"]["message"].as_str().unwrap();
+            assert!(
+                text.contains("damage prevented reading")
+                    && text.contains("§15.11")
+                    && text.contains("swarm stop"),
+                "{text}"
+            );
+            let stored: bool = db.query_row(
+                "SELECT json_extract(CAST(policy AS TEXT), '$.spawn_policy.auto_approve') FROM policies WHERE swarm_id = ?1",
+                [swarm], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(stored, *on);
+        }
+    }
+
+    #[test]
+    fn a_confirmed_stop_retains_its_rows_for_every_policy_read_outcome() {
+        let pair = Pair::new();
+        let token = token(&pair);
+        let (dir, listener) = pair.detour("stop-policy.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let args = ["swarm", "stop", "--swarm", &pair.swarm];
+        let normal = read(&pair.home.path, &token, &args, 0);
+        assert_eq!(normal["auto_approve"], false);
+        assert!(!normal["note"].as_str().unwrap().contains("policy commit"));
+
+        let policy: PolicyWire = serde_json::from_value(json!({
+            "format": 2, "roles": [{"role_id": "r"}], "members": [{"member_id": "m", "role_id": "r"}],
+            "concurrency": {"pools": {}, "expiry_minutes": 30},
+            "spawn_policy": {"auto_approve": true, "out_of_policy": "refuse", "max_generated_members": 4,
+                "max_depth": 2, "allowed_pools": []}
+        })).unwrap();
+        let digest = policy.digest().unwrap();
+        let mut revision = normal["policy_revision"].as_u64().unwrap();
+        for (reply, status, on, code, message) in [
+            (
+                json!({"result": {"policy": policy, "policy_digest": digest}}),
+                3,
+                Some(true),
+                Some("conflict"),
+                "policy get",
+            ),
+            (
+                json!({"code": "not_found", "message": "none"}),
+                0,
+                Some(false),
+                None,
+                "No policy was found",
+            ),
+            (
+                json!({"code": "corrupt_store", "message": "broken row"}),
+                3,
+                None,
+                Some("corrupt_store"),
+                "§15.11",
+            ),
+            (
+                json!({"result": {"policy": policy, "policy_digest": format!("sha256:{}", "1".repeat(64))}}),
+                3,
+                None,
+                Some("policy_digest_mismatch"),
+                "stayed as it is",
+            ),
+            (
+                json!({"code": "busy", "message": "busy"}),
+                3,
+                None,
+                Some("policy_unconfirmed"),
+                "policy get",
+            ),
+            (
+                json!({"code": "unauthenticated", "message": "ended"}),
+                3,
+                None,
+                Some("policy_unconfirmed"),
+                "policy get",
+            ),
+        ] {
+            relay.asked.lock().unwrap().clear();
+            relay.every(Some(Every {
+                method: "policy.get",
+                after: 0,
+                carry: false,
+                error: reply,
+            }));
+            let answer = read(&dir, &token, &args, status);
+            for key in ["terminated", "intents", "lineage_revision"] {
+                assert_eq!(answer.get(key), normal.get(key), "{answer}");
+            }
+            revision = revision.saturating_add(1);
+            assert_eq!(answer["policy_revision"], revision, "{answer}");
+            assert_eq!(
+                answer.get("auto_approve").and_then(Value::as_bool),
+                on,
+                "{answer}"
+            );
+            assert_eq!(answer["error"]["code"].as_str(), code, "{answer}");
+            let text = if code.is_some() {
+                &answer["error"]["message"]
+            } else {
+                &answer["note"]
+            };
+            let text = text.as_str().unwrap();
+            assert!(text.contains(message), "{text}");
+            if code == Some("corrupt_store") {
+                assert!(!text.contains("stayed as it is"), "{text}");
+            }
+            assert_eq!(
+                relay
+                    .asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|name| *name == "policy.get")
+                    .count(),
+                1
+            );
+        }
+
+        relay.every(Some(Every { method: "member.terminate", after: 0, carry: false, error: json!({
+            "result": {"terminated": [], "intents": [], "policy_revision": 1, "lineage_revision": 1, "unarchived_members": ["alice"]}
+        }) }));
+        for args in [
+            &args[..],
+            &[
+                "member",
+                "remove",
+                "--swarm",
+                &pair.swarm,
+                "--member",
+                "alice",
+            ][..],
+        ] {
+            let answer = read(&dir, &token, args, 0);
+            assert_eq!(answer["unarchived_members"], json!(["alice"]));
+            let note = answer["unarchived_note"].as_str().unwrap();
+            assert!(
+                note.contains("may still be running")
+                    && note.contains("must be ended in their harness"),
+                "{note}"
+            );
+        }
     }
 }
