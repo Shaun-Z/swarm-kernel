@@ -543,13 +543,13 @@ fn submit(
                 if r.is(ErrorCode::Conflict) && r.reason.is_none() {
                     let message = match &call.target {
                         GatedTarget::Create => {
-                            "The kernel refused to create the Swarm. Check the Swarm definition before making a new request."
+                            "The kernel refused to create the Swarm. Correct its definition before making a new request."
                         }
                         GatedTarget::Commit(_) => {
                             "The policy changed after the request was made. Nothing was committed. Run swarm-kernel policy get --out, then make and approve a new request."
                         }
                         GatedTarget::Open(..) | GatedTarget::Issue(..) => {
-                            "The kernel refused the request. Check the member with swarm-kernel session list."
+                            "The kernel refused the request. Run swarm-kernel session list to see the member."
                         }
                     };
                     return Err(Failure::new(3, "conflict", message));

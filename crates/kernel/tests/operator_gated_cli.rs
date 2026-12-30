@@ -294,6 +294,63 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_replacement_ends_the_old_session_and_its_live_credential() {
+        let mut pair = Pair::new();
+        let key = token(&pair);
+        let old = pair.token("alice").0;
+        let status = pair
+            .op
+            .call("swarm.status", json!({"swarm_id": pair.swarm}))
+            .unwrap();
+        let previous = &status["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["member_id"] == "alice")
+            .unwrap()["session"];
+        assert!(Client::connect(&pair.home, "session", &old).is_ok());
+
+        let out = pair.home.root.join("credential");
+        let args = credential_args(("session", "open"), &key, &pair.swarm, "alice", &out);
+        let done = at_terminal(&pair.home, &args, PASS);
+        assert!(done.ok, "{}", done.printed);
+        assert_eq!(&done.out["revoked"], previous);
+        assert_ne!(&done.out["session"]["session_id"], &previous["session_id"]);
+        assert!(Client::connect(&pair.home, "session", &old).is_err());
+        let new = std::fs::read_to_string(out).unwrap();
+        assert!(Client::connect(&pair.home, "session", new.trim()).is_ok());
+    }
+
+    #[test]
+    fn issue_refuses_a_missing_session_and_an_unknown_member_before_approval() {
+        let pair = Pair::new();
+        let key = token(&pair);
+        let out = pair.home.root.join("credential");
+        for (member, code) in [("carol", "no_session"), ("unknown", "not_found")] {
+            let args = credential_args(("credential", "issue"), &key, &pair.swarm, member, &out);
+            let denied = at_terminal(&pair.home, &args, PASS);
+            assert_eq!(denied.code, Some(3), "{}", denied.printed);
+            assert_eq!(denied.out["error"]["code"], code);
+            assert!(denied.seen.is_empty());
+            if member == "carol" {
+                assert!(
+                    denied.printed.contains("session open"),
+                    "{}",
+                    denied.printed
+                );
+            }
+            assert!(!out.exists());
+            assert!(std::fs::read_dir(&pair.home.root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".swarm-output-")
+            }));
+        }
+    }
+
+    #[test]
     fn a_credential_that_another_process_obtained_first_is_ended_by_id() {
         for (command_name, method) in [
             (("session", "open"), "session.open"),
