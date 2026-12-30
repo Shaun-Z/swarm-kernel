@@ -10,7 +10,7 @@ use swarm_kernel_client::connection::{
 };
 use swarm_kernel_client::{escape, plain};
 use swarm_kernel_core::error::{ErrorCode, Reason};
-use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, MemberId, OperatorId, SwarmId};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::SessionRef;
@@ -18,7 +18,7 @@ use swarm_kernel_proto::wire::SessionRef;
 use crate::cli::{OperatorAction, OperatorCall};
 use crate::home;
 
-const TIME_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(30);
 
 // After a useful answer, origin is supplementary information. A damaged authority
 // record must not prevent direct revocation, or turn a documented success into failure.
@@ -26,12 +26,16 @@ const ORIGIN_TIME: Duration = Duration::from_secs(1);
 
 pub fn run(home_path: Option<&str>, call: OperatorCall) -> ExitCode {
     let changes = !matches!(call.action, OperatorAction::PolicyGet { .. });
-    let (answer, exit) = match execute(home_path, &call) {
+    report(execute(home_path, &call), call.text, changes)
+}
+
+pub(crate) fn report(result: Result<Value, Failure>, text: bool, changes: bool) -> ExitCode {
+    let (answer, exit) = match result {
         Ok(result) => (result, 0),
         Err(error) => (error.output(), error.exit),
     };
     let json = answer.to_string();
-    let text = if call.text {
+    let text = if text {
         plain::lines(&json)
     } else {
         format!("{}\n", escape::json(&json))
@@ -71,29 +75,7 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
     let deadline = start
         .checked_add(TIME_LIMIT)
         .ok_or_else(Failure::unavailable)?;
-    let mut connection = loop {
-        match Connection::open_operator(&dir, &call.token_file, deadline) {
-            Ok((connection, _)) => break connection,
-            Err(OperatorOpenError::Credential) => {
-                return Err(Failure::new(
-                    6,
-                    "no_credential",
-                    "Give a readable private operator token file with --token-file.",
-                ));
-            }
-            Err(OperatorOpenError::Connection(OpenError::Unavailable)) => {
-                return Err(Failure::unavailable());
-            }
-            Err(OperatorOpenError::Connection(OpenError::NoCommonVersion)) => {
-                return Err(Failure::version());
-            }
-            Err(OperatorOpenError::Connection(OpenError::Refused(refusal))) => {
-                if !wait_for_busy(&refusal, deadline) {
-                    return Err(Failure::refused(&refusal, false));
-                }
-            }
-        }
-    };
+    let (mut connection, _) = connect(&dir, &call.token_file, deadline)?;
     let swarm = call.swarm;
     let scope = json!({"swarm_id": swarm.to_string()});
     match &call.action {
@@ -104,7 +86,7 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             }
             if let Some(path) = out {
                 let body = json!({"revision": view.get("revision"), "policy": view.get("policy")});
-                home::publish_private(path, &body.to_string())
+                home::publish_private(path, &escape::json(&body.to_string()))
                     .map_err(|message| Failure::new(1, "output_failed", message))?;
             }
             let origin = origin_of(&mut connection, &scope, deadline);
@@ -124,7 +106,45 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
             let (session, origin) = member_session(&mut connection, swarm, member, deadline)?;
             let params = json!({"swarm_id": swarm.to_string(), "session": session});
             let result = revoke(&mut connection, &params, deadline)?;
-            Ok(revocation(swarm, origin, result))
+            let empty = result.is_empty();
+            let mut reply = revocation(swarm, origin, result);
+            if empty && let Some(fields) = reply.as_object_mut() {
+                fields.insert(
+                    "note".into(),
+                    json!("No credentials were revoked. The member may have a newer session."),
+                );
+            }
+            Ok(reply)
+        }
+    }
+}
+
+pub(crate) fn connect(
+    dir: &std::path::Path,
+    token: &std::path::Path,
+    deadline: Instant,
+) -> Result<(Connection, OperatorId), Failure> {
+    loop {
+        match Connection::open_operator(dir, token, deadline) {
+            Ok(connected) => return Ok(connected),
+            Err(OperatorOpenError::Credential) => {
+                return Err(Failure::new(
+                    6,
+                    "no_credential",
+                    "Give a readable private operator token file with --token-file.",
+                ));
+            }
+            Err(OperatorOpenError::Connection(OpenError::Unavailable)) => {
+                return Err(Failure::unavailable());
+            }
+            Err(OperatorOpenError::Connection(OpenError::NoCommonVersion)) => {
+                return Err(Failure::version());
+            }
+            Err(OperatorOpenError::Connection(OpenError::Refused(refusal))) => {
+                if !wait_for_busy(&refusal, deadline) {
+                    return Err(Failure::refused(&refusal, false));
+                }
+            }
         }
     }
 }
@@ -248,7 +268,7 @@ fn no_session() -> Failure {
     )
 }
 
-fn ask(
+pub(crate) fn ask(
     connection: &mut Connection,
     method: Method,
     params: &Value,
@@ -273,7 +293,7 @@ fn ask(
     }
 }
 
-fn wait_for_busy(refusal: &Refusal, deadline: Instant) -> bool {
+pub(crate) fn wait_for_busy(refusal: &Refusal, deadline: Instant) -> bool {
     if !refusal.is(ErrorCode::Busy) {
         return false;
     }
@@ -288,7 +308,8 @@ fn wait_for_busy(refusal: &Refusal, deadline: Instant) -> bool {
     true
 }
 
-struct Failure {
+#[derive(Debug)]
+pub(crate) struct Failure {
     exit: u8,
     code: &'static str,
     reason: Option<&'static str>,
@@ -296,7 +317,7 @@ struct Failure {
 }
 
 impl Failure {
-    fn new(exit: u8, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(exit: u8, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             exit,
             code,
@@ -305,7 +326,7 @@ impl Failure {
         }
     }
 
-    fn output(&self) -> Value {
+    pub(crate) fn output(&self) -> Value {
         let mut error = Object::from_iter([
             ("code".into(), json!(self.code)),
             ("message".into(), json!(self.message)),
@@ -316,6 +337,10 @@ impl Failure {
         json!({"error": error})
     }
 
+    pub(crate) fn retryable(&self) -> bool {
+        self.exit == 4
+    }
+
     fn version() -> Self {
         Self::new(
             3,
@@ -324,7 +349,7 @@ impl Failure {
         )
     }
 
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self::new(
             4,
             "kernel_unavailable",
@@ -332,7 +357,7 @@ impl Failure {
         )
     }
 
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self::new(
             5,
             "outcome_unknown",
@@ -352,7 +377,7 @@ impl Failure {
         }
     }
 
-    fn refused(refusal: &Refusal, changes: bool) -> Self {
+    pub(crate) fn refused(refusal: &Refusal, changes: bool) -> Self {
         use ErrorCode::*;
         let reason = refusal.reason.as_deref().and_then(Reason::parse);
         let (exit, message) = match (refusal.code, reason) {

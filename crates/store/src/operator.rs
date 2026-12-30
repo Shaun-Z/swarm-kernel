@@ -341,6 +341,34 @@ pub struct NobodysLeft {
 }
 
 impl SqliteStore {
+    /// Withdraws a CLI grant unless the kernel already consumed it.
+    pub fn withdraw_unused_grant(&mut self, id: &GrantId, at: WallMs) -> Result<(), StoreError> {
+        self.write(
+            points::GRANT,
+            points::GRANT_COMMIT,
+            Of::Nobody("approval"),
+            |tx, _| {
+                let removed = tx
+                    .execute(
+                        "DELETE FROM operator_grants WHERE grant_id = ?1 AND used = 0",
+                        [&id.as_bytes()[..]],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if removed != 0 {
+                    audit(
+                        tx,
+                        at,
+                        &AuditEvent {
+                            kind: "operator.grant.deleted",
+                            detail: format!("grant_id {id} reason request_finished"),
+                        },
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Whether a passphrase of nobody is left after `operator` was rotated or revoked.
     pub fn nobodys_left(&self, operator: &OperatorId) -> Result<Option<NobodysLeft>, StoreError> {
         self.read(Of::Nobody("passphrase"), |c| {

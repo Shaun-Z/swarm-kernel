@@ -20,6 +20,7 @@ use swarm_kernel_client::{mcp, tools::Tools};
 
 use swarm_kernel::agent;
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
+use swarm_kernel::gated_operator::{self, LocalApproval};
 use swarm_kernel::home::{self, LockState};
 #[cfg(unix)]
 use swarm_kernel::{config, log};
@@ -27,10 +28,12 @@ use swarm_kernel::{leaked, operator, sessions, summary, terminal};
 use swarm_kernel::{os, reading};
 use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{NodeId, OperatorId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
+use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::PrincipalStore;
 use swarm_kernel_proto::SUPPORTED_VERSIONS;
 use swarm_kernel_proto::envelope::parse_params;
+use swarm_kernel_proto::text::Digest;
 
 /// The protocol versions this kernel offers (SPEC §5).
 fn protocol_versions() -> Vec<String> {
@@ -60,6 +63,10 @@ fn main() -> ExitCode {
             home,
             command: Command::OnlineOperator(call),
         } => return swarm_kernel::online_operator::run(home.as_deref(), call),
+        Invocation {
+            home,
+            command: Command::GatedOperator(call),
+        } => return gated_operator::run(home.as_deref(), call, &LocalLedger),
         other => other,
     };
     match run(invocation) {
@@ -119,7 +126,9 @@ fn run(inv: Invocation) -> Result<(), String> {
             mcp::serve(input, &mut std::io::stdout().lock(), tools)
                 .map_err(|_| "cannot answer on stdout".to_owned())
         }
-        Command::OnlineOperator(_) | Command::Agent(_) => Err("this command runs elsewhere".into()),
+        Command::GatedOperator(_) | Command::OnlineOperator(_) | Command::Agent(_) => {
+            Err("this command runs elsewhere".into())
+        }
         Command::AgentKey => agent::new_key(),
         Command::AgentHelp(command) => agent::help(command.as_deref()),
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),
@@ -296,11 +305,13 @@ fn run(inv: Invocation) -> Result<(), String> {
         }
         Command::Approve {
             request,
+            expect_digest,
             receipt,
             ttl_seconds,
         } => approve(
             &home::resolve(inv.home.as_deref())?,
             &request,
+            expect_digest,
             receipt,
             ttl_seconds,
         ),
@@ -483,12 +494,19 @@ fn end_leaked(home: &Path, id: &PrincipalRef) -> Result<Leaked, String> {
 fn approve(
     home: &Path,
     request_path: &Path,
+    expect_digest: Option<Digest>,
     receipt: Option<std::path::PathBuf>,
     ttl_seconds: Option<String>,
 ) -> Result<(), String> {
     home::check_home(home)?;
     let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
     let request = operator::parse_request(&bytes)?;
+    if expect_digest.is_some_and(|expected| expected != Digest::sha256(&request.digest)) {
+        return Err(
+            "request_digest_mismatch: the file does not match the digest printed by --prepare"
+                .into(),
+        );
+    }
     let receipt = match (receipt, &request.receipt) {
         (Some(flag), Some(file)) if flag != *file => {
             return Err("--receipt differs from the request file's receipt".into());
@@ -501,6 +519,49 @@ fn approve(
         .transpose()
         .map_err(|_| "cannot resolve the receipt path")?;
     let ttl = operator::ttl_ms(ttl_seconds.as_deref())?;
+    let out = issue_approval(home, &request, receipt.as_deref(), ttl, None)?;
+    emit(&out)
+}
+
+struct LocalLedger;
+
+impl LocalApproval for LocalLedger {
+    fn issue(
+        &self,
+        home: &Path,
+        request: &operator::Request,
+        instance: KernelInstanceId,
+    ) -> Result<GrantId, String> {
+        let reply = issue_approval(
+            home,
+            request,
+            None,
+            gated_operator::INLINE_GRANT_TTL_MS,
+            Some(instance),
+        )?;
+        reply
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .and_then(GrantId::parse)
+            .ok_or_else(|| "the stored approval has no readable grant ID".to_owned())
+    }
+
+    fn withdraw(&self, home: &Path, grant: &GrantId) -> Result<(), String> {
+        let (mut store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+        store
+            .withdraw_unused_grant(grant, os::now())
+            .map_err(|_| "the unused approval could not be withdrawn".to_owned())
+    }
+}
+
+fn issue_approval(
+    home: &Path,
+    request: &operator::Request,
+    receipt: Option<&Path>,
+    ttl: u64,
+    expected: Option<KernelInstanceId>,
+) -> Result<Value, String> {
+    home::check_home(home)?;
     // Step 2: a running kernel, whose instance the grant is bound to.
     if !home::running(home)? {
         return Err("kernel_not_running: start `swarm-kernel serve` first".into());
@@ -513,6 +574,9 @@ fn approve(
                 .and_then(|s| s.parse().ok())
         })
         .ok_or("kernel_not_running: no valid discovery file")?;
+    if expected.is_some_and(|id| id != instance) {
+        return Err("kernel_not_running: the kernel instance changed before approval".into());
+    }
     let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
     let mut service = local_service(store);
     let params = parse_params(request.method, request.params.clone())
@@ -533,7 +597,7 @@ fn approve(
     service.store_mut().take_damage();
     let shown = service
         .store()
-        .at_one_commit(|| operator::approval(&service, &request))
+        .at_one_commit(|| operator::approval(&service, request))
         .unwrap_or_else(|e| Err(format!("the ledger cannot be read: {e}")));
     let store = service.store_mut();
     let with_tables = |store: &SqliteStore, e: String| match damaged_rows(store) {
@@ -550,16 +614,15 @@ fn approve(
         store,
         &mut tty,
         &os::OsRandom,
-        &request,
+        request,
         &shown,
-        receipt.as_deref(),
+        receipt,
         ttl,
         kernel,
         &os::now,
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
     );
-    let out = approved.map_err(|e| with_tables(store, e))?;
-    emit(&out)
+    approved.map_err(|e| with_tables(store, e))
 }
 
 /// Names the tables of the damaged rows that a command met (SPEC §12.3).

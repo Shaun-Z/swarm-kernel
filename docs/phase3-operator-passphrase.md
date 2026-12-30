@@ -162,7 +162,7 @@ swarm-kernel [--home H] operator approve --request <path> [--receipt <path>] [--
 
 Steps:
 
-1. **Read the request file.** Read it without following a symlink. It must be owner-only and at most 64 KiB of I-JSON:
+1. **Read the request file.** Read it without following a symlink. It must be owner-only and at most 1 MiB of I-JSON:
    - `format: 1`
    - `operator` (`op_…`)
    - `kind`: `operation` or `read`

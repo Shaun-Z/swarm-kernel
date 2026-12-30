@@ -7,6 +7,7 @@ pub mod agent;
 pub mod cli;
 pub mod config;
 pub mod downgrade;
+pub mod gated_operator;
 pub mod home;
 pub mod leaked;
 pub mod log;

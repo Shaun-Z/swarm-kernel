@@ -695,6 +695,7 @@ mod create_summary {
             "  operator:       op_0123456789ABCDEFGHJKMNPQRS",
             "  kind:           operation",
             "  method:         swarm.create",
+            "  request digest: sha256:943d6d8368cf334c95ba1b6e11a6d81c9c3475476ed11b85510044fa0da012ae",
             "  operation_id:   \"op-create\"",
             "  The new Swarm is kernel from its start and never switches (SPEC §15.5).",
             "  natural key:    locator \"loc-1\" team_id \"team-a\"",
@@ -716,7 +717,6 @@ mod create_summary {
                 digest("bb"),
                 digest("cc")
             ),
-            "  request digest: sha256:943d6d8368cf334c95ba1b6e11a6d81c9c3475476ed11b85510044fa0da012ae",
             "",
         ]
         .join("\n");

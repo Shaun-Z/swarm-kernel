@@ -24,7 +24,7 @@ pub(crate) use crate::summary::{fitted, quoted, shown};
 use crate::terminal::{Terminal, TerminalError};
 
 /// The largest request file (SPEC §12.4).
-pub const MAX_REQUEST_BYTES: u64 = 65_536;
+pub const MAX_REQUEST_BYTES: u64 = swarm_kernel_proto::frame::MAX_FRAME as u64;
 
 /// The one message for every failed verification: wrong secret, missing or corrupt
 /// record (SPEC §12.4).

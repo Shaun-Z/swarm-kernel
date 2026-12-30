@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
 use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
 use swarm_kernel_proto::handshake::PrincipalKind;
+use swarm_kernel_proto::text::Digest;
 
 /// Whether a command opens the ledger itself, without a running kernel.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -20,7 +21,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 30] = [
+pub const COMMANDS: [(&str, Ledger); 32] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -38,6 +39,8 @@ pub const COMMANDS: [(&str, Ledger); 30] = [
     ("credential list", Ledger::Opens),
     ("credential revoke", Ledger::No),
     ("policy get", Ledger::No),
+    ("policy commit", Ledger::Opens),
+    ("swarm create", Ledger::Opens),
     ("session list", Ledger::Opens),
     ("session accept", Ledger::Opens),
     ("operator passphrase set", Ledger::Opens),
@@ -80,6 +83,7 @@ pub enum Command {
     /// One call of an agent (SPEC §12.8).
     Agent(AgentCall),
     OnlineOperator(OperatorCall),
+    GatedOperator(GatedCall),
     AgentKey,
     /// The help of one agent command, or of all.
     AgentHelp(Option<String>),
@@ -129,6 +133,7 @@ pub enum Command {
     /// `operator approve` (SPEC §12.4).
     Approve {
         request: PathBuf,
+        expect_digest: Option<Digest>,
         receipt: Option<PathBuf>,
         ttl_seconds: Option<String>,
     },
@@ -180,6 +185,29 @@ pub enum OperatorAction {
     PolicyGet { out: Option<PathBuf> },
     RevokeCredential(CredentialId),
     RevokeMember(MemberId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GatedCall {
+    pub target: GatedTarget,
+    pub token_file: PathBuf,
+    pub text: bool,
+    pub input: GatedInput,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GatedTarget {
+    Create,
+    Commit(Option<SwarmId>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GatedInput {
+    File {
+        path: PathBuf,
+        prepare: Option<PathBuf>,
+    },
+    Request(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,7 +267,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             (Some(*sub), opts)
         }
         "credential" | "policy" => {
-            let (sub, opts) = words.split_first().ok_or("missing command subcommand")?;
+            let (sub, opts) = words
+                .split_first()
+                .ok_or_else(|| format!("missing {command} subcommand"))?;
             (Some(*sub), opts)
         }
         "session" => {
@@ -269,6 +299,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             None => return Err("missing operator subcommand".into()),
         },
         "swarm" => match words.split_first() {
+            Some((&"create", opts)) => (Some("create"), opts),
             Some((&"downgrade", opts)) => match opts.split_first() {
                 Some((&"prepare", opts)) => (Some("downgrade prepare"), opts),
                 _ => (Some("downgrade"), opts),
@@ -294,7 +325,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
                 | ("credential", Some("revoke"), "--text")
-                | ("policy", Some("get"), "--text")
+                | ("policy", Some("get" | "commit"), "--text")
+                | ("swarm", Some("create"), "--text")
                 | ("session", Some("accept"), "--all")
                 | (
                     "agent",
@@ -475,6 +507,44 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::List
         }
         ("principal", Some(other)) => return Err(format!("unknown principal subcommand {other}")),
+        ("swarm", Some("create")) | ("policy", Some("commit")) => {
+            allow(&[
+                "--swarm",
+                "--token-file",
+                "--file",
+                "--prepare",
+                "--request",
+            ])?;
+            let input = match (get("--file"), get("--prepare"), get("--request")) {
+                (Some(path), prepare, None) => GatedInput::File {
+                    path: path.into(),
+                    prepare: prepare.map(PathBuf::from),
+                },
+                (None, None, Some(path)) => GatedInput::Request(path.into()),
+                _ => return Err("give --file with optional --prepare, or give --request".into()),
+            };
+            let swarm = get("--swarm")
+                .map(|id| id.parse())
+                .transpose()
+                .map_err(|_| "invalid --swarm ID")?;
+            let target = if command == "swarm" {
+                if swarm.is_some() {
+                    return Err("swarm create does not take --swarm".into());
+                }
+                GatedTarget::Create
+            } else {
+                if swarm.is_none() && matches!(input, GatedInput::File { .. }) {
+                    return Err("--swarm is required with policy commit --file".into());
+                }
+                GatedTarget::Commit(swarm)
+            };
+            Command::GatedOperator(GatedCall {
+                target,
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                input,
+            })
+        }
         ("policy", Some("get")) | ("credential", Some("revoke")) => {
             let action = if command == "policy" {
                 allow(&["--swarm", "--token-file", "--out"])?;
@@ -493,10 +563,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     _ => return Err("give exactly one of --credential and --member".into()),
                 }
             };
-            let token_file = PathBuf::from(get("--token-file").ok_or("--token-file is required")?);
-            if !token_file.is_absolute() {
-                return Err("--token-file needs an absolute path".into());
-            }
+            let token_file = operator_token_file(get("--token-file"))?;
             Command::OnlineOperator(OperatorCall {
                 token_file,
                 swarm: get("--swarm")
@@ -554,12 +621,16 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             }
         }
         ("operator", Some("approve")) => {
-            allow(&["--request", "--receipt", "--ttl-seconds"])?;
+            allow(&["--request", "--expect-digest", "--receipt", "--ttl-seconds"])?;
             if !flags.is_empty() {
                 return Err("--new-recovery-code is only for passphrase change".into());
             }
             Command::Approve {
                 request: get("--request").ok_or("--request is required")?.into(),
+                expect_digest: get("--expect-digest")
+                    .map(Digest::try_from)
+                    .transpose()
+                    .map_err(|_| "--expect-digest needs sha256: and 64 lowercase hex digits")?,
                 receipt: get("--receipt").map(PathBuf::from),
                 ttl_seconds: get("--ttl-seconds"),
             }
@@ -627,6 +698,14 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         return Err(format!("unknown command {name}"));
     }
     Ok(Invocation { home, command })
+}
+
+fn operator_token_file(path: Option<String>) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path.ok_or("--token-file is required")?);
+    if !path.is_absolute() {
+        return Err("--token-file needs an absolute path".into());
+    }
+    Ok(path)
 }
 
 fn result_bytes(option: Option<String>) -> Result<usize, String> {
@@ -897,6 +976,7 @@ mod tests {
             .unwrap()
             .command,
             Command::Approve {
+                expect_digest: None,
                 request: "/r".into(),
                 receipt: None,
                 ttl_seconds: Some("60".into())

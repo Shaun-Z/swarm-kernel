@@ -139,6 +139,7 @@ pub enum CallError {
 }
 
 pub struct Connection {
+    instance: KernelInstanceId,
     stream: Box<dyn Stream>,
     decoder: FrameDecoder,
     next: u64,
@@ -171,6 +172,10 @@ struct Hello {
 struct OperatorIdentity {
     kind: PrincipalKind,
     id: Str<OperatorId>,
+}
+
+fn call_json(id: u64, method: Method, params: &Value) -> String {
+    json!({"id": id, "method": method.as_str(), "params": params}).to_string()
 }
 
 impl Connection {
@@ -226,6 +231,7 @@ impl Connection {
             client_nonce: Bytes32(nonce),
         };
         let mut this = Self {
+            instance: found.kernel_instance_id.0,
             stream,
             decoder: FrameDecoder::new(),
             next: 1,
@@ -296,10 +302,23 @@ impl Connection {
         deadline: Instant,
     ) -> Result<Object, CallError> {
         let id = self.id();
-        let request = json!({"id": id, "method": method.as_str(), "params": params}).to_string();
+        let request = call_json(id, method, params);
         let frame = encode_frame(request.as_bytes(), self.decoder.limit())
             .map_err(|_: FrameError| CallError::TooLarge)?;
         self.exchange(id, &frame, deadline)
+    }
+
+    /// Payload bytes of the next call and the negotiated maximum, without sending it.
+    pub fn call_size(&self, method: Method, params: &Value) -> (usize, u32) {
+        (
+            call_json(self.next, method, params).len(),
+            self.decoder.limit(),
+        )
+    }
+
+    /// The instance authenticated by the handshake.
+    pub fn kernel_instance(&self) -> KernelInstanceId {
+        self.instance
     }
 
     /// Whether another call can be made.

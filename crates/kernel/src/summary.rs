@@ -249,15 +249,15 @@ pub fn approval<S: Store>(service: &Service<S>, r: &Request) -> Result<Approval,
         field("kind", r.kind.as_str()),
         field("method", r.method.as_str()),
     ];
+    lines.push(field(
+        "request digest",
+        format!("sha256:{}", hex(&r.digest)),
+    ));
     if r.kind == GrantKind::Operation {
         let op = r.params.get("operation_id").and_then(Value::as_str);
         lines.push(field("operation_id", op.map_or("-".to_owned(), quoted)));
     }
     lines.extend(body.lines);
-    lines.push(field(
-        "request digest",
-        format!("sha256:{}", hex(&r.digest)),
-    ));
     lines.extend(body.last);
     lines.push(String::new());
     Ok(Approval {

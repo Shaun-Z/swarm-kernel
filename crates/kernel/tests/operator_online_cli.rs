@@ -173,6 +173,12 @@ mod tests {
         );
         let result = answer(output, 0);
         assert_eq!(result["revoked"], json!([]));
+        assert!(
+            result["note"]
+                .as_str()
+                .unwrap()
+                .contains("may have a newer session")
+        );
         assert!(Client::connect(&pair.home, "session", opened["token"].as_str().unwrap()).is_ok());
         let asked = relay.asked.lock().unwrap();
         assert_eq!(
@@ -333,6 +339,27 @@ mod tests {
             carry: false,
             error: json!({"result": policy}),
         }));
+        let file = pair.home.root.join("policy-out");
+        answer(
+            command(
+                &detour,
+                &operator,
+                ["policy", "get"],
+                &pair.swarm,
+                &["--out", file.to_str().unwrap()],
+            ),
+            0,
+        );
+        let raw = std::fs::read_to_string(file).unwrap();
+        assert!(
+            raw.trim_end()
+                .chars()
+                .all(|c| !swarm_kernel_client::escape::is_invisible(c))
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["policy"]["later\u{202e}"],
+            hostile
+        );
         for args in [&[][..], &["--text"][..]] {
             let out = command(&detour, &operator, ["policy", "get"], &pair.swarm, args);
             assert!(out.status.success(), "{out:?}");
