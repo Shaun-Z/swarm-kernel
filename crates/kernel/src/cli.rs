@@ -11,7 +11,7 @@ use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTE
 use swarm_kernel_core::ids::{
     CredentialId, DeliveryId, IntentId, MemberId, ProposalId, SwarmId, ThreadId,
 };
-use swarm_kernel_core::lineage::IntentState;
+use swarm_kernel_core::lineage::{IntentState, ProposalState};
 use swarm_kernel_proto::handshake::PrincipalKind;
 use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str};
 use swarm_kernel_proto::{lifecycle, wire};
@@ -25,7 +25,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 53] = [
+pub const COMMANDS: [(&str, Ledger); 54] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -60,6 +60,7 @@ pub const COMMANDS: [(&str, Ledger); 53] = [
     ("message list", Ledger::No),
     ("message get", Ledger::No),
     ("member list", Ledger::No),
+    ("member proposals", Ledger::No),
     ("member remove", Ledger::No),
     ("member reset", Ledger::No),
     ("member release", Ledger::No),
@@ -242,6 +243,7 @@ pub enum OperatorRead {
     Swarms,
     SwarmStatus(SwarmId),
     Members(SwarmId),
+    Proposals(SwarmId, Option<ProposalState>),
     Intents(SwarmId, Option<IntentState>),
     Messages(wire::MessageListParams),
     Message(wire::MessageIdWire),
@@ -400,7 +402,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 | ("approvals", Some("list"), "--text")
                 | (
                     "member",
-                    Some("approve" | "reject" | "list" | "remove" | "reset" | "release"),
+                    Some(
+                        "approve"
+                            | "reject"
+                            | "list"
+                            | "proposals"
+                            | "remove"
+                            | "reset"
+                            | "release"
+                    ),
                     "--text"
                 )
                 | ("delivery", Some("abandon" | "requeue" | "cancel"), "--text")
@@ -736,7 +746,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             }
         }
         ("swarm", Some("list" | "status"))
-        | ("member" | "intent", Some("list"))
+        | ("member", Some("list" | "proposals"))
+        | ("intent", Some("list"))
         | ("message", Some("list" | "get")) => {
             let read = operator_read(command, sub, get, allow)?;
             Command::OperatorRead(OperatorReadCall {
@@ -1039,6 +1050,14 @@ fn operator_read(
                 .transpose()
                 .map_err(|()| "invalid --state")?;
             OperatorRead::Intents(swarm, state)
+        }
+        ("member", Some("proposals")) => {
+            allow(&["--token-file", "--swarm", "--state"])?;
+            let state = get("--state")
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(|()| "invalid --state")?;
+            OperatorRead::Proposals(swarm, state)
         }
         ("member", Some("list")) => {
             allow(&["--token-file", "--swarm"])?;
@@ -1618,5 +1637,191 @@ mod tests {
         ] {
             assert!(p(&name.split(' ').collect::<Vec<_>>()).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn operator_commands_cover_the_methods_in_the_schemas() {
+        use std::collections::BTreeSet;
+
+        use swarm_kernel_proto::envelope::Method;
+
+        let swarm = "swarm_0123456789ABCDEFGHJKMNPQRS";
+        let member = "worker";
+        let cases: &[(&str, &[&str], Method)] = &[
+            ("approvals list", &[], Method::ApprovalList),
+            (
+                "swarm create",
+                &["--file", "/definition"],
+                Method::SwarmCreate,
+            ),
+            ("swarm list", &[], Method::SwarmList),
+            ("swarm status", &["--swarm", swarm], Method::SwarmStatus),
+            ("swarm stop", &["--swarm", swarm], Method::MemberTerminate),
+            ("policy get", &["--swarm", swarm], Method::PolicyGet),
+            (
+                "policy commit",
+                &["--swarm", swarm, "--file", "/policy"],
+                Method::PolicyCommit,
+            ),
+            (
+                "credential issue",
+                &["--swarm", swarm, "--member", member, "--out", "/key"],
+                Method::SessionCredentialIssue,
+            ),
+            (
+                "credential revoke",
+                &["--swarm", swarm, "--member", member],
+                Method::SessionCredentialRevoke,
+            ),
+            (
+                "session open",
+                &["--swarm", swarm, "--member", member, "--out", "/key"],
+                Method::SessionOpen,
+            ),
+            (
+                "session end",
+                &["--swarm", swarm, "--member", member],
+                Method::SessionEnd,
+            ),
+            ("member list", &["--swarm", swarm], Method::LineageGet),
+            (
+                "member proposals",
+                &["--swarm", swarm],
+                Method::MemberProposals,
+            ),
+            (
+                "member approve",
+                &["--request", "/request"],
+                Method::MemberApprove,
+            ),
+            (
+                "member reject",
+                &[
+                    "--swarm",
+                    swarm,
+                    "--proposal",
+                    "prop_0123456789ABCDEFGHJKMNPQRS",
+                ],
+                Method::MemberReject,
+            ),
+            (
+                "member remove",
+                &["--swarm", swarm, "--member", member],
+                Method::MemberTerminate,
+            ),
+            (
+                "member reset",
+                &["--swarm", swarm, "--member", member],
+                Method::MemberReset,
+            ),
+            (
+                "member release",
+                &["--swarm", swarm, "--member", member],
+                Method::MemberRelease,
+            ),
+            ("intent list", &["--swarm", swarm], Method::IntentList),
+            (
+                "intent retry",
+                &["--request", "/request"],
+                Method::IntentResolve,
+            ),
+            (
+                "intent abandon",
+                &["--request", "/request"],
+                Method::IntentResolve,
+            ),
+            (
+                "delivery cancel",
+                &[
+                    "--swarm",
+                    swarm,
+                    "--delivery",
+                    "dlv_0123456789ABCDEFGHJKMNPQRS",
+                ],
+                Method::DeliveryResolve,
+            ),
+            (
+                "delivery requeue",
+                &["--request", "/request"],
+                Method::DeliveryResolve,
+            ),
+            (
+                "delivery abandon",
+                &["--request", "/request"],
+                Method::DeliveryResolve,
+            ),
+            ("message list", &["--swarm", swarm], Method::MessageList),
+            (
+                "message get",
+                &[
+                    "--swarm",
+                    swarm,
+                    "--message-id",
+                    "node_0123456789ABCDEFGHJKMNPQRS:1",
+                ],
+                Method::MessageGet,
+            ),
+        ];
+        let mut commands = BTreeSet::new();
+        for (name, options, expected) in cases {
+            let mut args: Vec<_> = name.split_whitespace().collect();
+            args.extend_from_slice(options);
+            args.extend(["--token-file", "/operator", "--text"]);
+            let actual = match p(&args).unwrap_or_else(|e| panic!("{name}: {e}")).command {
+                Command::OperatorRead(call) => call.read.method(),
+                Command::OnlineOperator(call) => match call.action {
+                    OperatorAction::Change(change) => change.method(),
+                    OperatorAction::PolicyGet { .. } => Method::PolicyGet,
+                    OperatorAction::RevokeCredential(_) | OperatorAction::RevokeMember(_) => {
+                        Method::SessionCredentialRevoke
+                    }
+                    OperatorAction::RejectProposal(_) => Method::MemberReject,
+                },
+                Command::GatedOperator(call) => crate::gated_operator::method(&call.target),
+                Command::ApprovalsList { .. } => Method::ApprovalList,
+                other => panic!("{name} does not call an operator method: {other:?}"),
+            };
+            assert_eq!(actual, *expected, "{name}");
+            commands.insert(actual.as_str().to_owned());
+        }
+
+        // The connection handles hello/auth. Operation lookup is a recovery primitive.
+        // The extension manages its own operator surface, outside the core CLI.
+        let internal = ["hello", "auth", "operation.lookup"];
+        let can_call =
+            |method: Method| method.allowed(swarm_kernel_proto::handshake::ClientRole::Operator);
+        let mut schema_methods = BTreeSet::new();
+        let schema_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/schema");
+        for file in std::fs::read_dir(schema_dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.ends_with("events.json")
+                || path.extension().is_none_or(|suffix| suffix != "json")
+            {
+                continue;
+            }
+            let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let Some(definitions) = schema["$defs"].as_object() else {
+                continue;
+            };
+            for name in definitions
+                .keys()
+                .filter_map(|name| name.strip_suffix(".params"))
+            {
+                let method = Method::ALL
+                    .iter()
+                    .copied()
+                    .find(|m| m.as_str() == name)
+                    .unwrap_or_else(|| panic!("schema method {name} has no runtime method"));
+                // Earlier schemas define params without x-methods role metadata.
+                let operator = can_call(method);
+                if let Some(roles) = schema["x-methods"][name]["roles"].as_array() {
+                    assert_eq!(roles.contains(&json!("operator")), operator, "{name}");
+                }
+                if operator && !method.is_extension() && !internal.contains(&name) {
+                    schema_methods.insert(name.to_owned());
+                }
+            }
+        }
+        assert_eq!(commands, schema_methods);
     }
 }

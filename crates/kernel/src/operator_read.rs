@@ -24,6 +24,7 @@ impl OperatorRead {
             Self::Swarms => Method::SwarmList,
             Self::SwarmStatus(_) => Method::SwarmStatus,
             Self::Members(_) => Method::LineageGet,
+            Self::Proposals(..) => Method::MemberProposals,
             Self::Intents(..) => Method::IntentList,
             Self::Messages(_) => Method::MessageList,
             Self::Message(_) => Method::MessageGet,
@@ -35,19 +36,26 @@ fn execute(home: Option<&str>, call: &OperatorReadCall) -> Result<(Value, u8), F
     let (dir, deadline) = socket_target(home)?;
     let (mut connection, _) = connect(&dir, &call.token_file, deadline)?;
     let method = call.read.method();
-    let scope = |swarm| Object::from_iter([("swarm_id".into(), json!(swarm))]);
+    let filtered = |swarm, state| {
+        let mut params = Object::from_iter([("swarm_id".into(), json!(swarm))]);
+        if let Some(state) = state {
+            params.insert("state".into(), json!(state));
+        }
+        Value::Object(params)
+    };
     let (params, rows) = match &call.read {
         OperatorRead::Swarms => (json!({}), Some("swarms")),
         OperatorRead::SwarmStatus(swarm) => {
             (json!({"swarm_id": swarm.to_string()}), Some("members"))
         }
-        OperatorRead::Intents(swarm, state) => {
-            let mut params = scope(swarm.to_string());
-            if let Some(state) = state {
-                params.insert("state".into(), json!(state.as_str()));
-            }
-            (Value::Object(params), Some("intents"))
-        }
+        OperatorRead::Intents(swarm, state) => (
+            filtered(swarm.to_string(), state.map(|state| state.as_str())),
+            Some("intents"),
+        ),
+        OperatorRead::Proposals(swarm, state) => (
+            filtered(swarm.to_string(), state.map(|state| state.as_str())),
+            Some("proposals"),
+        ),
         OperatorRead::Members(swarm) => (json!({"swarm_id": swarm.to_string()}), None),
         OperatorRead::Message(id) => (json!({"message_id": id}), None),
         OperatorRead::Messages(params) => (json!(params), None),
@@ -91,7 +99,10 @@ fn collect_pages(
     if incomplete {
         output.insert("incomplete".into(), json!(true));
     }
-    let damaged = method == Method::SwarmList && rows.iter().any(|row| row["damaged"] == true);
+    let damaged = method == Method::SwarmList
+        && rows
+            .iter()
+            .any(|row| row.get("damaged").and_then(Value::as_bool) == Some(true));
     output.insert(field.into(), json!(rows));
     let status = match result {
         Err(error) => {

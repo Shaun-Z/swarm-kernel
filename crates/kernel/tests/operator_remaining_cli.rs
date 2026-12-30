@@ -136,6 +136,79 @@ mod tests {
     }
 
     #[test]
+    fn status_pages_members_and_preserves_the_first_page_if_a_later_read_fails() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let members: Vec<_> = (0..200)
+            .map(|n| json!({"member_id": format!("worker-{n:03}"), "role_id": "worker"}))
+            .collect();
+        let many = pair.approved(
+            "swarm.create",
+            &json!({
+                "operation_id": "many",
+                "registration": {"locator": "many", "team_id": "many"},
+                "policy": {"format": 2, "roles": [{"role_id": "worker"}],
+                    "members": members, "concurrency": {"pools": {}, "expiry_minutes": 30}}
+            }),
+        );
+        let swarm = many["swarm_id"].as_str().unwrap();
+        let kernel = pair.kernel.take().unwrap();
+        kernel.signal("KILL");
+        kernel.wait();
+        private(
+            &pair.home.path.join("config.json"),
+            br#"{"format":1,"max_frame":16384}"#,
+        );
+        pair.kernel = Some(pair.home.serve());
+        let mut op = Client::connect_with(
+            &pair.home,
+            "operator",
+            &pair.secrets[0],
+            "0.4",
+            &["availability"],
+        )
+        .unwrap();
+        let first = Value::Object(op.call("swarm.status", json!({"swarm_id": swarm})).unwrap());
+        assert!(first["members_next_cursor"].is_string());
+        let args = ["swarm", "status", "--swarm", swarm];
+        let status = read(&pair.home.path, &token, &args, 0);
+        assert_eq!(status["members"].as_array().unwrap().len(), members.len());
+        assert!(status["as_of"]["read_at_ms"].is_u64());
+        assert_eq!(
+            status["as_of"]["policy_revision"],
+            first["as_of"]["policy_revision"]
+        );
+        assert!(status.get("members_next_cursor").is_none());
+
+        let (dir, listener) = pair.detour("pages.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        relay.every(Some(Every {
+            method: "swarm.status",
+            after: 1,
+            carry: false,
+            error: json!({"code": "corrupt_store", "message": "unreadable"}),
+        }));
+        let partial = read(&dir, &token, &args, 3);
+        assert!(partial["as_of"]["read_at_ms"].is_u64());
+        assert_eq!(
+            partial["as_of"]["policy_revision"],
+            first["as_of"]["policy_revision"]
+        );
+        assert_eq!(partial["members"], first["members"]);
+        assert_eq!(partial["error"]["code"], "corrupt_store");
+
+        let broken = json!({"swarm_id": swarm, "damaged": true});
+        relay.every(Some(Every {
+            method: "swarm.list",
+            after: 0,
+            carry: false,
+            error: json!({"result": {"swarms": [&broken], "incomplete": true}}),
+        }));
+        let partial = read(&dir, &token, &["swarm", "list"], 3);
+        assert_eq!(partial, json!({"swarms": [broken], "incomplete": true}));
+    }
+
+    #[test]
     fn token_only_changes_replay_a_lost_answer() {
         let mut pair = Pair::new();
         let token = token(&pair);

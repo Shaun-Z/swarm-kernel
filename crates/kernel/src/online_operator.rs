@@ -84,8 +84,12 @@ pub(crate) fn socket_target(home_path: Option<&str>) -> Result<(PathBuf, Instant
 }
 
 fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failure> {
-    let (dir, deadline) = socket_target(home_path)?;
-    let (mut connection, principal) = connect(&dir, &call.token_file, deadline)?;
+    let refusal = |error| match &call.action {
+        OperatorAction::Change(change) => change.refusal(error),
+        _ => error,
+    };
+    let (dir, deadline) = socket_target(home_path).map_err(refusal)?;
+    let (mut connection, principal) = connect(&dir, &call.token_file, deadline).map_err(refusal)?;
     let swarm = call.swarm;
     let scope = json!({"swarm_id": swarm.to_string()});
     match &call.action {
@@ -412,6 +416,10 @@ impl Failure {
 
     pub(crate) fn has_reason(&self, reason: Reason) -> bool {
         self.reason == Some(reason.as_str())
+    }
+
+    pub(crate) fn is_reasonless(&self, code: ErrorCode) -> bool {
+        self.code == code.as_str() && self.reason.is_none()
     }
 
     pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {

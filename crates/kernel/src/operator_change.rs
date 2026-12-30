@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use swarm_kernel_client::connection::Connection;
-use swarm_kernel_core::error::Reason;
+use swarm_kernel_core::error::{ErrorCode, Reason};
 use swarm_kernel_core::ids::{OperatorId, SwarmId};
 use swarm_kernel_proto::envelope::Method;
 
@@ -39,7 +39,7 @@ impl OperatorChange {
             Self::Stop => (
                 "The Swarm was not stopped.",
                 "The Swarm may have been stopped.",
-                "Run swarm-kernel swarm status and policy get to inspect its state and spawn policy.",
+                "Run swarm-kernel swarm status and swarm-kernel policy get to inspect its state and spawn policy.",
             ),
             Self::Reset(_) => (
                 "No member reset was issued.",
@@ -59,9 +59,18 @@ impl OperatorChange {
         }
     }
 
-    fn refusal(&self, error: Failure) -> Failure {
+    pub(crate) fn refusal(&self, error: Failure) -> Failure {
         let (unchanged, _, inspect) = self.guidance();
-        let next = if error.has_reason(Reason::MemberBusy) {
+        if matches!(self, Self::Cancel(_)) && error.is_reasonless(ErrorCode::Conflict) {
+            return Failure::new(
+                3,
+                "conflict",
+                format!("{unchanged} Only a waiting delivery can be canceled. {inspect}"),
+            );
+        }
+        let next = if error.has_reason(Reason::NotKernelAuthority) {
+            "Run swarm-kernel swarm list to see who decides for the Swarm."
+        } else if error.has_reason(Reason::MemberBusy) {
             "Run swarm-kernel intent list to find the open work. Wait for it to finish or run swarm-kernel intent abandon with its ID."
         } else {
             inspect

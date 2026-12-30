@@ -107,6 +107,20 @@ mod tests {
             &reject,
         ]);
         assert!(ok, "{answer}");
+        let (ok, proposals) = pair.home.cli(&[
+            "member",
+            "proposals",
+            "--token-file",
+            key,
+            "--swarm",
+            &swarm,
+            "--state",
+            "rejected",
+        ]);
+        assert!(ok, "{proposals}");
+        let rows = proposals["proposals"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{proposals}");
+        assert_eq!(rows[0]["proposal_id"], reject);
         let missing = ProposalId::from_u128(1).to_string();
         for (id, code, reason) in [
             (reject.as_str(), "conflict", Some("proposal_closed")),
