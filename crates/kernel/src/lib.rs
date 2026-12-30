@@ -10,6 +10,7 @@ pub mod downgrade;
 pub mod home;
 pub mod leaked;
 pub mod log;
+pub mod online_operator;
 pub mod operator;
 pub mod os;
 pub mod passphrase;

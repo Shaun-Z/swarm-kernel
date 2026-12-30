@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
+use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
 use swarm_kernel_proto::handshake::PrincipalKind;
 
 /// Whether a command opens the ledger itself, without a running kernel.
@@ -19,7 +20,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 28] = [
+pub const COMMANDS: [(&str, Ledger); 30] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -35,6 +36,8 @@ pub const COMMANDS: [(&str, Ledger); 28] = [
     ("principal revoke", Ledger::Opens),
     ("principal list", Ledger::Opens),
     ("credential list", Ledger::Opens),
+    ("credential revoke", Ledger::No),
+    ("policy get", Ledger::No),
     ("session list", Ledger::Opens),
     ("session accept", Ledger::Opens),
     ("operator passphrase set", Ledger::Opens),
@@ -76,6 +79,7 @@ pub enum Command {
     },
     /// One call of an agent (SPEC §12.8).
     Agent(AgentCall),
+    OnlineOperator(OperatorCall),
     AgentKey,
     /// The help of one agent command, or of all.
     AgentHelp(Option<String>),
@@ -164,6 +168,21 @@ pub enum Command {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct OperatorCall {
+    pub token_file: PathBuf,
+    pub swarm: SwarmId,
+    pub text: bool,
+    pub action: OperatorAction,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperatorAction {
+    PolicyGet { out: Option<PathBuf> },
+    RevokeCredential(CredentialId),
+    RevokeMember(MemberId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct AgentCall {
     /// Without it, a variable names the file.
     pub credential_file: Option<String>,
@@ -219,8 +238,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
-        "credential" => {
-            let (sub, opts) = words.split_first().ok_or("missing credential subcommand")?;
+        "credential" | "policy" => {
+            let (sub, opts) = words.split_first().ok_or("missing command subcommand")?;
             (Some(*sub), opts)
         }
         "session" => {
@@ -274,6 +293,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             ("operator", _, "--new-recovery-code")
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
+                | ("credential", Some("revoke"), "--text")
+                | ("policy", Some("get"), "--text")
                 | ("session", Some("accept"), "--all")
                 | (
                     "agent",
@@ -454,6 +475,38 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::List
         }
         ("principal", Some(other)) => return Err(format!("unknown principal subcommand {other}")),
+        ("policy", Some("get")) | ("credential", Some("revoke")) => {
+            let action = if command == "policy" {
+                allow(&["--swarm", "--token-file", "--out"])?;
+                OperatorAction::PolicyGet {
+                    out: get("--out").map(PathBuf::from),
+                }
+            } else {
+                allow(&["--swarm", "--token-file", "--credential", "--member"])?;
+                match (get("--credential"), get("--member")) {
+                    (Some(id), None) => OperatorAction::RevokeCredential(
+                        id.parse().map_err(|_| "invalid --credential ID")?,
+                    ),
+                    (None, Some(id)) => {
+                        OperatorAction::RevokeMember(id.parse().map_err(|_| "invalid --member ID")?)
+                    }
+                    _ => return Err("give exactly one of --credential and --member".into()),
+                }
+            };
+            let token_file = PathBuf::from(get("--token-file").ok_or("--token-file is required")?);
+            if !token_file.is_absolute() {
+                return Err("--token-file needs an absolute path".into());
+            }
+            Command::OnlineOperator(OperatorCall {
+                token_file,
+                swarm: get("--swarm")
+                    .ok_or("--swarm is required")?
+                    .parse()
+                    .map_err(|_| "invalid --swarm ID")?,
+                text: flags.contains(&"--text"),
+                action,
+            })
+        }
         ("credential", Some("list")) => {
             allow(&["--swarm", "--issuer"])?;
             Command::Credentials {

@@ -56,6 +56,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             });
         }
+        Invocation {
+            home,
+            command: Command::OnlineOperator(call),
+        } => return swarm_kernel::online_operator::run(home.as_deref(), call),
         other => other,
     };
     match run(invocation) {
@@ -115,7 +119,7 @@ fn run(inv: Invocation) -> Result<(), String> {
             mcp::serve(input, &mut std::io::stdout().lock(), tools)
                 .map_err(|_| "cannot answer on stdout".to_owned())
         }
-        Command::Agent(_) => Err("this command runs elsewhere".into()),
+        Command::OnlineOperator(_) | Command::Agent(_) => Err("this command runs elsewhere".into()),
         Command::AgentKey => agent::new_key(),
         Command::AgentHelp(command) => agent::help(command.as_deref()),
         Command::Serve => serve(&home::resolve(inv.home.as_deref())?),

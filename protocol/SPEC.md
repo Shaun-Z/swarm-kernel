@@ -38,6 +38,7 @@ A section keeps its number for ever, so the numbers do not say in which order to
 - §15.3 Session credentials
 - §12.7 The MCP server of an agent
 - §12.8 The commands of an agent
+- §12.9 Online operator commands
 - §15.7 Ceilings
 - §15.9 Consumed, inbox and acknowledgement
 
@@ -753,7 +754,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
 
 ### 12.3 Commands
 
-The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [options]`: `--home` is a global option and comes before the command; command options come after it. Each option takes its value as the next argument (`--home /path`, not `--home=/path`), except `--new-recovery-code`, `--leaked`, `--all`, `--text` and `--help`, which take none. An unknown option, a repeated option (apart from `--member` and `--message-id` of `agent ack`) or a missing value is an error. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. Only the `agent` commands also print text for a human, and only they give each non-zero status a meaning (§12.8). No command prints a token except those that create one.
+The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [options]`: `--home` is a global option and comes before the command; command options come after it. Each option takes its value as the next argument (`--home /path`, not `--home=/path`), except `--new-recovery-code`, `--leaked`, `--all`, `--text` and `--help`, which take none. An unknown option, a repeated option (apart from `--member` and `--message-id` of `agent ack`) or a missing value is an error. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. The `agent` and online operator commands also print text for a human and give each non-zero status a meaning (§12.8 and §12.9). No command prints a token except those that create one.
 
 | Command | Effect |
 |---------|--------|
@@ -772,6 +773,8 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel version` | Prints `{"version", "protocol_versions"}`, with `protocol_versions: ["0.4"]` |
 | `swarm-kernel mcp --credential-file <absolute path> [--result-bytes <n>]` | The MCP server of one agent on stdin and stdout, until its input ends (§12.7). Opens no ledger |
 | `swarm-kernel agent send\|inbox\|read\|ack\|info\|key` | What an agent does in its Swarm, one call for each command (§12.8) |
+| `swarm-kernel policy get --token-file <absolute path> --swarm <swarm_id> [--out <new path>] [--text]` | Reads policy through the socket (§12.9) |
+| `swarm-kernel credential revoke --token-file <absolute path> --swarm <swarm_id> (--credential <credential_id> \| --member <member_id>) [--text]` | Revokes a credential or the credentials of a member's current session (§12.9) |
 | `swarm-kernel operator passphrase set --id <op_id>` | (§12.4) Only when the operator has no passphrase. Reads the new passphrase twice, shows a new recovery code once on the terminal, writes both hashes and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id> [--new-recovery-code]` | Reads the current passphrase (subject to backoff), then the new one twice. Keeps the recovery code unless `--new-recovery-code`. Deletes the operator's unconsumed grants, which were approved with the old passphrase. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
@@ -1122,6 +1125,18 @@ The exit code for each error code of the kernel, when the call itself gets it:
 - `send` with a `retry_key` ends with 5 for every code, and also when the kernel is not reachable or no credential file can be used. There are two exceptions: `conflict` without a reason is 3, because the key belongs to a message with other content, and `conflict` with the reason `already_committed` is 0.
 
 The commands are Unix-only so far, as the MCP server is, except `agent key` and the help.
+
+### 12.9 Online operator commands
+
+These Unix commands use the running kernel's socket. They open no ledger and need no terminal or passphrase. They take the operator token only from the private, owner-only file named by the absolute `--token-file` path in an owner-only directory. The operator's ID is the authenticated ID returned by the kernel. The commands put no token in their output.
+
+- **`policy get`** reads `policy.get` and prints its result with `swarm_id` and `swarm_origin`. Use `--out` to write `{"revision", "policy"}` for editing. The file is written completely under an owner-only temporary name beside the final path and then published in a single step. The parent directory must be owner-only. An existing final path, including a symlink, is refused.
+- **`credential revoke --credential`** sends that credential ID to `session.credential.revoke`. **`--member`** finds the member in the pages of `swarm.status`, takes its current session ID and epoch, and sends that exact reference. A missing session is a refusal. A later attempt due to `busy` keeps the same reference. The command never follows a replacement session. The answer contains `swarm_id`, `swarm_origin` and `revoked`, the IDs that the kernel revoked.
+- **Origin.** `swarm_origin` is `created` or `registered`, as reported by `swarm.status`. If it cannot be determined it is `unknown`. A policy owned by an external authority is refused with `not_kernel_authority`. A failed origin lookup does not change a confirmed revocation.
+
+Each invocation prints one JSON result or an object with `error`, containing `code`, `message` and, when supplied, a recognized `reason` or `unknown`. With `--text` it prints those values as lines for a person. Both formats escape invisible terminal characters. A wrong invocation gives exit status 2 with a diagnostic on stderr.
+
+Exit status follows §12.8. Status 1 includes inability to publish an output file. Status 3 includes a denied request or a missing record. Status 4 includes an unavailable kernel or persistent `busy`. A `busy` answer can be retried within the command's time limit. If a revocation answer is lost or is replaced by `unauthenticated` after the request was sent, status 5 means the revocation may have happened. Check with `swarm-kernel credential list`. Status 6 includes an unreadable token file or a refused login. Status 7 means that a new approval is needed.
 
 ## 13. Shadow comparison
 

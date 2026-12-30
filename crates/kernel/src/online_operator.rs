@@ -1,0 +1,402 @@
+//! Operator commands over the socket. Only the kernel reads or changes the ledger.
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use swarm_kernel_client::connection::{
+    CallError, Connection, Object, OpenError, OperatorOpenError, Refusal,
+};
+use swarm_kernel_client::{escape, plain};
+use swarm_kernel_core::error::{ErrorCode, Reason};
+use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
+use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str, Uint53};
+use swarm_kernel_proto::wire::SessionRef;
+
+use crate::cli::{OperatorAction, OperatorCall};
+use crate::home;
+
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+// After a useful answer, origin is supplementary information. A damaged authority
+// record must not prevent direct revocation, or turn a documented success into failure.
+const ORIGIN_TIME: Duration = Duration::from_secs(1);
+
+pub fn run(home_path: Option<&str>, call: OperatorCall) -> ExitCode {
+    let changes = !matches!(call.action, OperatorAction::PolicyGet { .. });
+    let (answer, exit) = match execute(home_path, &call) {
+        Ok(result) => (result, 0),
+        Err(error) => (error.output(), error.exit),
+    };
+    let json = answer.to_string();
+    let text = if call.text {
+        plain::lines(&json)
+    } else {
+        format!("{}\n", escape::json(&json))
+    };
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        let _ = writeln!(std::io::stderr(), "swarm-kernel: cannot write to stdout");
+        return ExitCode::from(match (exit, changes) {
+            (0, true) => 5,
+            (0, false) => 1,
+            (code, _) => code,
+        });
+    }
+    ExitCode::from(exit)
+}
+
+fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failure> {
+    if !cfg!(unix) {
+        return Err(Failure::new(
+            1,
+            "unsupported_platform",
+            "This command requires Unix.",
+        ));
+    }
+    let dir = home::resolve(home_path).map_err(|_| {
+        Failure::new(
+            2,
+            "invalid_home",
+            "Give an absolute kernel home with --home.",
+        )
+    })?;
+    let start = Instant::now();
+    let deadline = start
+        .checked_add(TIME_LIMIT)
+        .ok_or_else(Failure::unavailable)?;
+    let mut connection = loop {
+        match Connection::open_operator(&dir, &call.token_file, deadline) {
+            Ok((connection, _)) => break connection,
+            Err(OperatorOpenError::Credential) => {
+                return Err(Failure::new(
+                    6,
+                    "no_credential",
+                    "Give a readable private operator token file with --token-file.",
+                ));
+            }
+            Err(OperatorOpenError::Connection(OpenError::Unavailable)) => {
+                return Err(Failure::unavailable());
+            }
+            Err(OperatorOpenError::Connection(OpenError::NoCommonVersion)) => {
+                return Err(Failure::version());
+            }
+            Err(OperatorOpenError::Connection(OpenError::Refused(refusal))) => {
+                if !wait_for_busy(&refusal, deadline) {
+                    return Err(Failure::refused(&refusal, false));
+                }
+            }
+        }
+    };
+    let swarm = call.swarm;
+    let scope = json!({"swarm_id": swarm.to_string()});
+    match &call.action {
+        OperatorAction::PolicyGet { out } => {
+            let mut view = ask(&mut connection, Method::PolicyGet, &scope, deadline, false)?;
+            if !policy_answer(&view) {
+                return Err(Failure::bad_answer(false));
+            }
+            if let Some(path) = out {
+                let body = json!({"revision": view.get("revision"), "policy": view.get("policy")});
+                home::publish_private(path, &body.to_string())
+                    .map_err(|message| Failure::new(1, "output_failed", message))?;
+            }
+            let origin = origin_of(&mut connection, &scope, deadline);
+            view.retain(|key, _| POLICY_FIELDS.contains(&key.as_str()));
+            view.insert("swarm_id".into(), json!(swarm.to_string()));
+            view.insert("swarm_origin".into(), json!(origin));
+            Ok(Value::Object(view))
+        }
+        OperatorAction::RevokeCredential(credential) => {
+            let params =
+                json!({"swarm_id": swarm.to_string(), "credential_id": credential.to_string()});
+            let result = revoke(&mut connection, &params, deadline)?;
+            let origin = origin_of(&mut connection, &scope, deadline);
+            Ok(revocation(swarm, origin, result))
+        }
+        OperatorAction::RevokeMember(member) => {
+            let (session, origin) = member_session(&mut connection, swarm, member, deadline)?;
+            let params = json!({"swarm_id": swarm.to_string(), "session": session});
+            let result = revoke(&mut connection, &params, deadline)?;
+            Ok(revocation(swarm, origin, result))
+        }
+    }
+}
+
+const POLICY_FIELDS: [&str; 5] = [
+    "revision",
+    "digest",
+    "policy_digest",
+    "policy",
+    "committed_at_ms",
+];
+
+fn policy_answer(view: &Object) -> bool {
+    view.get("policy").is_some_and(Value::is_object)
+        && view
+            .get("revision")
+            .is_some_and(|n| serde_json::from_value::<Positive>(n.clone()).is_ok())
+        && view
+            .get("committed_at_ms")
+            .is_some_and(|n| serde_json::from_value::<Uint53>(n.clone()).is_ok())
+        && ["digest", "policy_digest"].iter().all(|key| {
+            view.get(*key)
+                .is_some_and(|n| serde_json::from_value::<Digest>(n.clone()).is_ok())
+        })
+}
+
+fn revoke(
+    connection: &mut Connection,
+    params: &Value,
+    deadline: Instant,
+) -> Result<Vec<Str<CredentialId>>, Failure> {
+    let mut result = ask(
+        connection,
+        Method::SessionCredentialRevoke,
+        params,
+        deadline,
+        true,
+    )?;
+    result
+        .remove("revoked")
+        .and_then(|ids| serde_json::from_value(ids).ok())
+        .ok_or_else(Failure::unknown)
+}
+
+fn revocation(swarm: SwarmId, origin: &'static str, revoked: Vec<Str<CredentialId>>) -> Value {
+    json!({"swarm_id": swarm.to_string(), "swarm_origin": origin, "revoked": revoked})
+}
+
+fn known_origin(page: &Object) -> &'static str {
+    match page.get("origin").and_then(Value::as_str) {
+        Some("created") => "created",
+        Some("registered") => "registered",
+        _ => "unknown",
+    }
+}
+
+fn origin_of(connection: &mut Connection, params: &Value, deadline: Instant) -> &'static str {
+    let start = Instant::now();
+    let limit = deadline.min(start.checked_add(ORIGIN_TIME).unwrap_or(start));
+    if limit <= start {
+        return "unknown";
+    }
+    match connection.call(Method::SwarmStatus, params, limit) {
+        Ok(page) => known_origin(&page),
+        Err(CallError::Refused(refusal))
+            if refusal.reason.as_deref() == Some(Reason::NotKernelAuthority.as_str()) =>
+        {
+            "registered"
+        }
+        Err(_) => "unknown",
+    }
+}
+
+fn member_session(
+    connection: &mut Connection,
+    swarm: SwarmId,
+    member: &MemberId,
+    deadline: Instant,
+) -> Result<(SessionRef, &'static str), Failure> {
+    let mut params = json!({"swarm_id": swarm.to_string()});
+    loop {
+        let page = ask(connection, Method::SwarmStatus, &params, deadline, false)?;
+        let rows = page
+            .get("members")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Failure::bad_answer(false))?;
+        for row in rows {
+            let id = row
+                .get("member_id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<MemberId>().ok())
+                .ok_or_else(|| Failure::bad_answer(false))?;
+            if &id == member {
+                let session = row.get("session").ok_or_else(no_session)?;
+                let session = serde_json::from_value::<SessionRef>(session.clone())
+                    .map_err(|_| Failure::bad_answer(false))?;
+                return Ok((session, known_origin(&page)));
+            }
+        }
+        let Some(next) = page.get("members_next_cursor") else {
+            return Err(no_session());
+        };
+        let next = serde_json::from_value::<Cursor>(next.clone())
+            .map_err(|_| Failure::bad_answer(false))?;
+        let next = json!(next);
+        if params.get("member_cursor") == Some(&next) {
+            return Err(Failure::bad_answer(false));
+        }
+        let fields = params
+            .as_object_mut()
+            .ok_or_else(|| Failure::bad_answer(false))?;
+        fields.insert("member_cursor".into(), next);
+    }
+}
+
+fn no_session() -> Failure {
+    Failure::new(
+        3,
+        "no_session",
+        "The member has no current session. Use credential revoke --credential to name a specific credential.",
+    )
+}
+
+fn ask(
+    connection: &mut Connection,
+    method: Method,
+    params: &Value,
+    deadline: Instant,
+    changes: bool,
+) -> Result<Object, Failure> {
+    loop {
+        match connection.call(method, params, deadline) {
+            Ok(answer) => return Ok(answer),
+            Err(CallError::Refused(refusal)) if wait_for_busy(&refusal, deadline) => {}
+            Err(CallError::Refused(refusal)) => return Err(Failure::refused(&refusal, changes)),
+            Err(CallError::Lost) if changes => return Err(Failure::unknown()),
+            Err(CallError::Lost | CallError::NotSent) => return Err(Failure::unavailable()),
+            Err(CallError::TooLarge) => {
+                return Err(Failure::new(
+                    2,
+                    "request_too_large",
+                    "The request is larger than the kernel accepts.",
+                ));
+            }
+        }
+    }
+}
+
+fn wait_for_busy(refusal: &Refusal, deadline: Instant) -> bool {
+    if !refusal.is(ErrorCode::Busy) {
+        return false;
+    }
+    let time = refusal
+        .retry_after
+        .unwrap_or(Duration::from_millis(100))
+        .max(Duration::from_millis(10));
+    if time >= deadline.saturating_duration_since(Instant::now()) {
+        return false;
+    }
+    std::thread::sleep(time);
+    true
+}
+
+struct Failure {
+    exit: u8,
+    code: &'static str,
+    reason: Option<&'static str>,
+    message: String,
+}
+
+impl Failure {
+    fn new(exit: u8, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            exit,
+            code,
+            message: message.into(),
+            reason: None,
+        }
+    }
+
+    fn output(&self) -> Value {
+        let mut error = Object::from_iter([
+            ("code".into(), json!(self.code)),
+            ("message".into(), json!(self.message)),
+        ]);
+        if let Some(reason) = self.reason {
+            error.insert("reason".into(), json!(reason));
+        }
+        json!({"error": error})
+    }
+
+    fn version() -> Self {
+        Self::new(
+            3,
+            "unsupported_version",
+            "Use a CLI version supported by the running kernel.",
+        )
+    }
+
+    fn unavailable() -> Self {
+        Self::new(
+            4,
+            "kernel_unavailable",
+            "Run swarm-kernel status, then try again.",
+        )
+    }
+
+    fn unknown() -> Self {
+        Self::new(
+            5,
+            "outcome_unknown",
+            "The kernel may have revoked the credentials. Run swarm-kernel credential list.",
+        )
+    }
+
+    fn bad_answer(changes: bool) -> Self {
+        if changes {
+            Self::unknown()
+        } else {
+            Self::new(
+                3,
+                "unexpected_answer",
+                "The kernel returned an answer this CLI cannot read.",
+            )
+        }
+    }
+
+    fn refused(refusal: &Refusal, changes: bool) -> Self {
+        use ErrorCode::*;
+        let reason = refusal.reason.as_deref().and_then(Reason::parse);
+        let (exit, message) = match (refusal.code, reason) {
+            (Some(Forbidden), Some(Reason::ApprovalRequired)) => (
+                7,
+                "Obtain a new approval with swarm-kernel operator approve.",
+            ),
+            (_, Some(Reason::NotKernelAuthority)) => (
+                3,
+                "The Swarm is under external authority. Use the tool that manages its policy.",
+            ),
+            (_, Some(Reason::EpochAdvanced)) => (
+                3,
+                "The session changed. Run swarm-kernel session list before retrying.",
+            ),
+            (Some(Conflict), Some(Reason::TransitionInProgress)) => {
+                (4, "Wait for the authority change to finish and try again.")
+            }
+            (Some(UnsupportedVersion), _) => return Self::version(),
+            (Some(Unauthenticated), _) if changes => return Self::unknown(),
+            (Some(Unauthenticated | UnsupportedCredential), _) => (
+                6,
+                "The kernel refused this operator token. Verify the file named by --token-file.",
+            ),
+            (Some(InvalidParams), _) => (2, "The kernel refused the request parameters."),
+            (Some(Forbidden), _) => (3, "The operator does not have permission for this request."),
+            (Some(NotFound), _) => (3, "The kernel cannot find the requested record."),
+            (Some(Busy), _) => (4, "The kernel is busy. Try again later."),
+            (Some(Conflict), _) if refusal.reason.is_none() => {
+                (4, "The kernel is changing. Try again later.")
+            }
+            (Some(Internal), _) if changes => return Self::unknown(),
+            (Some(Internal), _) => (4, "The kernel could not answer. Try again later."),
+            (Some(CorruptStore), _) => (3, "The kernel cannot read the stored record."),
+            (Some(ProtocolError | Conflict | StaleLease) | None, _) => {
+                (3, "The kernel refused the request.")
+            }
+        };
+        let code = refusal.code.map_or("unknown_error", ErrorCode::as_str);
+        let mut result = Self::new(exit, code, message);
+        result.reason = refusal
+            .reason
+            .as_ref()
+            .map(|_| reason.map_or("unknown", Reason::as_str));
+        result
+    }
+}

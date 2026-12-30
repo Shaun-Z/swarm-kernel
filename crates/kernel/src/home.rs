@@ -443,6 +443,66 @@ pub fn write_request_file(path: &Path, body: &str) -> Result<PathBuf, String> {
     create_private(path, body, "request file")
 }
 
+/// Publishes a complete owner-only output under a new name. The temporary name
+/// is never the name a later command opens, even if this process is killed.
+pub fn publish_private(path: &Path, body: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{self, AtFlags, Mode, OFlags};
+        use swarm_kernel_core::traits::RandomSource as _;
+
+        let fail = || {
+            format!(
+                "cannot publish new output {}",
+                crate::operator::shown_path(path)
+            )
+        };
+        let path = std::path::absolute(path).map_err(|_| fail())?;
+        let name = path.file_name().ok_or_else(fail)?;
+        let dir = path.parent().ok_or_else(fail)?;
+        let dir = fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| fail())?;
+        let metadata = fs::fstat(&dir).map_err(|_| fail())?;
+        if metadata.st_mode & 0o077 != 0 || metadata.st_uid != rustix::process::geteuid().as_raw() {
+            return Err("the output directory must be owner-only".into());
+        }
+        let mut nonce = [0; 16];
+        crate::os::OsRandom.fill(&mut nonce).map_err(|_| fail())?;
+        let hex: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let pending = format!(".swarm-output-{hex}.tmp");
+        let mut file = File::from(
+            fs::openat(
+                &dir,
+                pending.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|_| fail())?,
+        );
+        let result = file
+            .write_all(body.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        // Pin both names to the checked directory. A hard link fails if the
+        // destination exists, including when it is a symlink.
+        let result = result.map_err(|_| fail()).and_then(|()| {
+            fs::linkat(&dir, pending.as_str(), &dir, name, AtFlags::empty()).map_err(|_| fail())
+        });
+        let _ = fs::unlinkat(&dir, pending.as_str(), AtFlags::empty());
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, body);
+        Err("publishing private output requires Unix".into())
+    }
+}
+
 /// Creates `path` exclusively (`O_CREAT | O_EXCL`: an existing path, including a
 /// symlink, fails), owner-only, writes `body` and a newline and syncs it; a failed
 /// write removes the file.
