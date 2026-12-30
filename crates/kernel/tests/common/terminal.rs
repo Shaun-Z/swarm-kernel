@@ -32,6 +32,17 @@ pub struct Done {
 
 /// Runs the program with `args`. The person types `secret` whenever it asks for a passphrase.
 pub fn at_terminal(home: &Home, args: &[&str], secret: &str) -> Done {
+    at_prompt(home, args, secret, |_| true)
+}
+
+/// Call `before` at the first prompt, before sending the passphrase. Returning
+/// false leaves the command without a typed passphrase.
+pub fn at_prompt(
+    home: &Home,
+    args: &[&str],
+    secret: &str,
+    before: impl FnOnce(u32) -> bool + Send + 'static,
+) -> Done {
     let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     rustix::io::fcntl_setfd(&person, rustix::io::FdFlags::CLOEXEC).unwrap();
     grantpt(&person).unwrap();
@@ -64,23 +75,30 @@ pub fn at_terminal(home: &Home, args: &[&str], secret: &str) -> Done {
         .spawn()
         .unwrap();
 
+    let pid = child.id();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (shown, typed) = (seen.clone(), format!("{secret}\n"));
     let mut person = std::fs::File::from(person);
     let printing = out.clone();
     let reader = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        let mut before = None;
+        let mut printed = None;
+        let mut before = Some(before);
         // The program shows the prompt when it is ready to read.
         while let Ok(n @ 1..) = person.read(&mut buf) {
             let mut shown = shown.lock().unwrap();
             shown.extend_from_slice(&buf[..n]);
             if shown.ends_with(b"assphrase: ") {
-                before.get_or_insert_with(|| std::fs::read_to_string(&printing).unwrap());
+                printed.get_or_insert_with(|| std::fs::read_to_string(&printing).unwrap());
+                if let Some(hook) = before.take()
+                    && !hook(pid)
+                {
+                    break;
+                }
                 person.write_all(typed.as_bytes()).unwrap();
             }
         }
-        before.unwrap_or_default()
+        printed.unwrap_or_default()
     });
     let started = Instant::now();
     let status = loop {

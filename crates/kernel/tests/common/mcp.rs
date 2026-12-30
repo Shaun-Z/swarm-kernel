@@ -330,6 +330,7 @@ impl Drop for Mcp {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type RequestHook = Box<dyn FnOnce(Value) + Send>;
 
 /// What happens to every call of one method.
 #[derive(Clone)]
@@ -357,6 +358,7 @@ pub struct Relay {
     lose: Arc<Mutex<Option<(String, bool, Hook)>>>,
     refuse: Arc<Mutex<Option<String>>>,
     every: Arc<Mutex<Option<Every>>>,
+    before: Arc<Mutex<Option<(String, RequestHook)>>>,
     /// The connections that were opened and those that ended.
     pub opened: Arc<[AtomicU32; 2]>,
     /// After so many connections every new one gets no answer.
@@ -410,6 +412,11 @@ impl Relay {
         *self.refuse.lock().unwrap() = Some(method.to_owned());
     }
 
+    /// Ends the next connection that asks for `method`, before the kernel receives it.
+    pub fn drop_before(&self, method: &str, hook: impl FnOnce(Value) + Send + 'static) {
+        *self.before.lock().unwrap() = Some((method.to_owned(), Box::new(hook)));
+    }
+
     /// Holds until the next call of this function.
     pub fn every(&self, every: Option<Every>) {
         *self.every.lock().unwrap() = every;
@@ -428,6 +435,15 @@ impl Relay {
             let asked: Value = serde_json::from_slice(&bytes)?;
             let method = text(&asked["method"]).to_owned();
             self.asked.lock().unwrap().push(method.clone());
+            let before = self
+                .before
+                .lock()
+                .unwrap()
+                .take_if(|(name, _)| *name == method);
+            if let Some((_, hook)) = before {
+                hook(asked);
+                return Ok(());
+            }
             let error = json!({"code": "unauthenticated", "message": "ended"});
             let ended = json!({"id": asked["id"], "error": error}).to_string();
             let refused = self.refuse.lock().unwrap().take_if(|m| *m == method);

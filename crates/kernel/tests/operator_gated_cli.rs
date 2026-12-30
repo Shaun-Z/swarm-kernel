@@ -15,7 +15,7 @@ mod tests {
     use swarm_kernel::operator::{MAX_REQUEST_BYTES, parse_request};
 
     use super::common::mcp::{Every, Pair, Relay, private};
-    use super::common::terminal::at_terminal;
+    use super::common::terminal::{at_prompt, at_terminal};
     use super::common::{BIN, Home};
 
     const AS_SHELL: &str = "SWARM_KERNEL_P4_HEADLESS_ARGS";
@@ -538,6 +538,243 @@ mod tests {
         let done = at_terminal(&home, &expected, PASS);
         assert!(!done.ok && done.seen.is_empty(), "{}", done.printed);
         assert_eq!(done.out["error"]["code"], "call_too_large");
+    }
+
+    fn kill(pid: u32) {
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            Signal::KILL,
+        )
+        .unwrap();
+    }
+
+    fn unused(pair: &Pair) -> Vec<(i64, i64)> {
+        let db = rusqlite::Connection::open_with_flags(
+            pair.home.path.join("ledger.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.prepare("SELECT issued_at, expires_at FROM operator_grants WHERE used = 0")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_kill_before_and_after_issuance_leaves_only_the_exact_short_grant() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+            mpsc,
+        };
+        let pair = Pair::new();
+        let key = token(&pair);
+        let source = pair.home.root.join("definition");
+        private(&source, definition("before a kill").to_string().as_bytes());
+        let args = [
+            "swarm",
+            "create",
+            "--token-file",
+            path(&key),
+            "--file",
+            path(&source),
+        ];
+        let killed = at_prompt(&pair.home, &args, PASS, |pid| {
+            kill(pid);
+            false
+        });
+        assert!(!killed.ok && !killed.seen.is_empty());
+        assert!(unused(&pair).is_empty());
+
+        let (detour, listener) = pair.detour("kill.sock");
+        let relay = Relay::start(listener, pair.home.socket());
+        let (write, read) = mpsc::channel();
+        let pid = Arc::new(AtomicU32::new(0));
+        let kill_pid = pid.clone();
+        relay.drop_before("swarm.create", move |raw| {
+            write.send(raw).unwrap();
+            kill(kill_pid.load(Ordering::SeqCst));
+        });
+        private(
+            &pair.home.path.join("discovery.json"),
+            &std::fs::read(detour.join("discovery.json")).unwrap(),
+        );
+        let stopped = at_prompt(&pair.home, &args, PASS, move |from| {
+            pid.store(from, Ordering::SeqCst);
+            true
+        });
+        assert!(!stopped.ok);
+        let mut raw = read.recv().unwrap();
+        let grants = unused(&pair);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].1.saturating_sub(grants[0].0), 30_000);
+        raw["params"]["registration"]["title"] = json!("a different title");
+        let request = pair.home.root.join("different-request");
+        private(
+            &request,
+            json!({"format":1, "operator":pair.op_id, "kind":"operation",
+            "method":"swarm.create", "params":raw["params"]})
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            answer(
+                command(
+                    &pair.home.path,
+                    &[
+                        "swarm",
+                        "create",
+                        "--token-file",
+                        path(&key),
+                        "--request",
+                        path(&request)
+                    ]
+                ),
+                7
+            )["error"]["reason"],
+            "approval_required"
+        );
+    }
+
+    #[test]
+    fn a_restart_invalidates_prepared_and_inline_approvals() {
+        use std::{mem::ManuallyDrop, sync::mpsc};
+        let mut pair = Pair::new();
+        let key = token(&pair);
+        let source = pair.home.root.join("definition");
+        private(
+            &source,
+            definition("cannot survive restart").to_string().as_bytes(),
+        );
+        let (request, _) = prepare(&pair, &source, &key);
+        assert!(approve(&pair.home, &request).ok);
+        let dead = pair.kernel.take().unwrap();
+        dead.signal("KILL");
+        assert!(!dead.wait().0);
+        pair.kernel = Some(pair.home.serve());
+        assert_eq!(
+            answer(
+                command(
+                    &pair.home.path,
+                    &[
+                        "swarm",
+                        "create",
+                        "--token-file",
+                        path(&key),
+                        "--request",
+                        path(&request)
+                    ]
+                ),
+                7
+            )["error"]["reason"],
+            "approval_required"
+        );
+
+        let dead = pair.kernel.take().unwrap();
+        let handle = ManuallyDrop::new(Home {
+            root: pair.home.root.clone(),
+            path: pair.home.path.clone(),
+        });
+        let (send, receive) = mpsc::channel();
+        let done = at_prompt(
+            &pair.home,
+            &[
+                "swarm",
+                "create",
+                "--token-file",
+                path(&key),
+                "--file",
+                path(&source),
+            ],
+            PASS,
+            move |_| {
+                dead.signal("KILL");
+                assert!(!dead.wait().0);
+                send.send(handle.serve()).unwrap();
+                true
+            },
+        );
+        pair.kernel = Some(receive.recv().unwrap());
+        assert!(!done.ok, "{}", done.printed);
+        assert_eq!(done.out["error"]["code"], "approval_required");
+        let created = at_terminal(
+            &pair.home,
+            &[
+                "swarm",
+                "create",
+                "--token-file",
+                path(&key),
+                "--file",
+                path(&source),
+            ],
+            PASS,
+        );
+        assert!(created.ok, "{}", created.printed);
+    }
+
+    #[test]
+    fn an_approved_old_policy_cannot_overwrite_a_newer_commit() {
+        let mut pair = Pair::new();
+        let key = token(&pair);
+        let source = pair.home.root.join("policy");
+        let request = pair.home.root.join("stale-request");
+        let mut edit = answer(
+            command(
+                &pair.home.path,
+                &[
+                    "policy",
+                    "get",
+                    "--token-file",
+                    path(&key),
+                    "--swarm",
+                    &pair.swarm,
+                ],
+            ),
+            0,
+        );
+        let policy = json!({"revision": edit["revision"], "policy": edit["policy"]});
+        edit = policy.clone();
+        edit["policy"]["concurrency"]["expiry_minutes"] = json!(40);
+        private(&source, edit.to_string().as_bytes());
+        let write = [
+            "policy",
+            "commit",
+            "--token-file",
+            path(&key),
+            "--swarm",
+            &pair.swarm,
+            "--file",
+            path(&source),
+        ];
+        let mut prepare = write.to_vec();
+        prepare.extend(["--prepare", path(&request)]);
+        answer(command(&pair.home.path, &prepare), 0);
+        assert!(approve(&pair.home, &request).ok);
+        edit["policy"]["concurrency"]["expiry_minutes"] = json!(55);
+        private(&source, edit.to_string().as_bytes());
+        let other = at_terminal(&pair.home, &write, PASS);
+        assert!(other.ok, "{}", other.printed);
+        let stale = command(
+            &pair.home.path,
+            &[
+                "policy",
+                "commit",
+                "--token-file",
+                path(&key),
+                "--request",
+                path(&request),
+            ],
+        );
+        assert!(!stale.status.success(), "{stale:?}");
+        let live = pair
+            .op
+            .call("policy.get", json!({"swarm_id": pair.swarm}))
+            .unwrap();
+        assert_eq!(live["revision"], 2);
+        assert_eq!(live["policy"]["concurrency"]["expiry_minutes"], 55);
     }
 
     #[test]
