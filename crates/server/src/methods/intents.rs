@@ -50,6 +50,13 @@ use crate::service::{Service, Store, audit, extension_data, invalid, not_found, 
 
 // ------------------------------------------------------------------ helpers
 
+pub(super) fn visible_intents(caller: &Caller) -> IntentFilter {
+    IntentFilter {
+        kernel_only: !caller.extension,
+        ..IntentFilter::default()
+    }
+}
+
 /// The current `seq`, advancing it for the next intent.
 pub(crate) fn bump(seq: &mut u64) -> Result<u64, KernelError> {
     let current = *seq;
@@ -1027,8 +1034,7 @@ impl<S: Store> Service<S> {
                 now,
             ),
             ResolveAction::Retry => {
-                let idempotent = i.lease.is_some_and(|l| l.idempotent);
-                if !idempotent && !accept {
+                if crate::approval::intent_retry_requires_duplicate(&i) && !accept {
                     return Err(refused(Reason::AcceptDuplicateRequired));
                 }
                 let mut next = i.clone();
@@ -1220,15 +1226,13 @@ impl<S: Store> Service<S> {
             None => None,
             Some(c) => {
                 let position = cursor::decode_position(c, tag)?;
-                let last = <[u8; 16]>::try_from(position.as_slice())
-                    .ok()
-                    .map(|id| IntentId::from_u128(u128::from_be_bytes(id)))
-                    .map(|id| self.intent_for(caller, &id))
-                    .transpose()?
-                    .flatten()
-                    .filter(|i| i.swarm == swarm)
-                    .ok_or_else(cursor::invalid)?;
-                Some(last.seq)
+                let id =
+                    <[u8; 16]>::try_from(position.as_slice()).map_err(|_| cursor::invalid())?;
+                Some(self.intent_cursor_sequence(
+                    caller,
+                    swarm,
+                    IntentId::from_u128(u128::from_be_bytes(id)),
+                )?)
             }
         };
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
@@ -1237,8 +1241,8 @@ impl<S: Store> Service<S> {
         let filter = IntentFilter {
             state: p.state.as_ref().map(|s| s.0),
             member: p.member_id.as_ref().map(|m| m.0.clone()),
-            kernel_only: !caller.extension,
             before,
+            ..visible_intents(caller)
         };
         let rows: Vec<Intent> =
             self.store
@@ -1273,6 +1277,18 @@ impl<S: Store> Service<S> {
         }
         result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
         Ok((to_object(&result)?, Vec::new()))
+    }
+
+    pub(super) fn intent_cursor_sequence(
+        &self,
+        caller: &Caller,
+        swarm: SwarmId,
+        id: IntentId,
+    ) -> Result<u64, KernelError> {
+        self.intent_for(caller, &id)?
+            .filter(|i| i.swarm == swarm)
+            .map(|i| i.seq)
+            .ok_or_else(cursor::invalid)
     }
 
     // ------------------------------------------------------------ member.reset

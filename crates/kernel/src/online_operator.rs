@@ -32,8 +32,12 @@ pub fn run(home_path: Option<&str>, call: OperatorCall) -> ExitCode {
 pub(crate) fn report(result: Result<Value, Failure>, text: bool, changes: bool) -> ExitCode {
     let (answer, exit) = match result {
         Ok(result) => (result, 0),
-        Err(error) => (error.output(), error.exit),
+        Err(error) => (error.output(), error.status()),
     };
+    emit(answer, exit, text, changes)
+}
+
+pub(crate) fn emit(answer: Value, exit: u8, text: bool, changes: bool) -> ExitCode {
     let json = answer.to_string();
     let text = if text {
         plain::lines(&json)
@@ -117,6 +121,32 @@ fn execute(home_path: Option<&str>, call: &OperatorCall) -> Result<Value, Failur
                 );
             }
             Ok(reply)
+        }
+        OperatorAction::RejectProposal(id) => {
+            let params = json!({
+                "swarm_id": swarm.to_string(),
+                "proposal_id": id.to_string(),
+                "operation_id": crate::gated_operator::operation_id()?,
+            });
+            let result = ask(
+                &mut connection,
+                Method::MemberReject,
+                &params,
+                deadline,
+                true,
+            )
+            .map_err(|error| {
+                if error.uncertain() {
+                    Failure::new(
+                        5,
+                        "outcome_unknown",
+                        "The proposal may have been rejected. Run swarm-kernel approvals list.",
+                    )
+                } else {
+                    error
+                }
+            })?;
+            Ok(Value::Object(result))
         }
     }
 }
@@ -343,6 +373,15 @@ impl Failure {
 
     pub(crate) fn retryable(&self) -> bool {
         self.exit == 4
+    }
+
+    pub(crate) fn status(&self) -> u8 {
+        self.exit
+    }
+
+    pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
     }
 
     pub(crate) fn uncertain(&self) -> bool {

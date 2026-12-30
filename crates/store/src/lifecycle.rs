@@ -1338,6 +1338,7 @@ impl LifecycleStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<Intent>, StoreError> {
         let before = filter.before.map(int).transpose()?;
+        let after = filter.after.map(int).transpose()?;
         let state = filter.state.map(IntentState::as_str);
         let member = filter.member.as_ref().map(MemberId::as_str);
         let limit = i64::try_from(limit).map_err(|_| corrupt())?;
@@ -1351,6 +1352,10 @@ impl LifecycleStore for SqliteStore {
         if let Some(before) = &before {
             args.push(before);
             sql.push_str(&format!(" AND seq < ?{}", args.len()));
+        }
+        if let Some(after) = &after {
+            args.push(after);
+            sql.push_str(&format!(" AND seq > ?{}", args.len()));
         }
         if let Some(state) = &state {
             args.push(state);
@@ -1372,7 +1377,8 @@ impl LifecycleStore for SqliteStore {
             ));
         }
         args.push(&limit);
-        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+        let direction = if after.is_some() { "ASC" } else { "DESC" };
+        sql.push_str(&format!(" ORDER BY seq {direction} LIMIT ?{}", args.len()));
         self.intent_query(swarm, &sql, &args)
     }
 

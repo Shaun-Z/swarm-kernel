@@ -141,6 +141,7 @@ fn is_kernel_only(method: Method) -> bool {
             | Method::DriverIntentReport
             | Method::IntentResolve
             | Method::IntentList
+            | Method::ApprovalList
             | Method::MemberReset
             // SPEC §14.11 reads of kernel state (P3-11b: fail closed on `native`).
             | Method::CapabilityCheck

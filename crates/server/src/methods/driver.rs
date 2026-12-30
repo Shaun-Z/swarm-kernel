@@ -1155,7 +1155,15 @@ impl<S: Store> Service<S> {
         members: &Members,
     ) -> Result<(), KernelError> {
         let live = self.live_among(&d.message_id.swarm, members)?;
-        if sender_allowed(members, &live, d) != SenderCheck::Lost {
+        Self::sender_may_still_with(d, members, &live)
+    }
+
+    pub(crate) fn sender_may_still_with(
+        d: &DeliveryRecord,
+        members: &Members,
+        live: &Live,
+    ) -> Result<(), KernelError> {
+        if sender_allowed(members, live, d) != SenderCheck::Lost {
             return Ok(());
         }
         if !members.reachable(&d.recipient) {

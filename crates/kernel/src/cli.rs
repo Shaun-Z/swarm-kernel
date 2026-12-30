@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_client::tools::{MAX_RESULT_BYTES, MIN_RESULT_BYTES, RESULT_BYTES};
-use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, DeliveryId, IntentId, MemberId, ProposalId, SwarmId};
 use swarm_kernel_proto::handshake::PrincipalKind;
 use swarm_kernel_proto::text::Digest;
+use swarm_kernel_proto::{lifecycle, wire};
 
 /// Whether a command opens the ledger itself, without a running kernel.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -21,7 +22,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 34] = [
+pub const COMMANDS: [(&str, Ledger); 41] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -39,6 +40,13 @@ pub const COMMANDS: [(&str, Ledger); 34] = [
     ("credential list", Ledger::Opens),
     ("credential revoke", Ledger::No),
     ("credential issue", Ledger::Opens),
+    ("approvals list", Ledger::No),
+    ("member approve", Ledger::Opens),
+    ("member reject", Ledger::No),
+    ("delivery abandon", Ledger::Opens),
+    ("delivery requeue", Ledger::Opens),
+    ("intent abandon", Ledger::Opens),
+    ("intent retry", Ledger::Opens),
     ("policy get", Ledger::No),
     ("policy commit", Ledger::Opens),
     ("swarm create", Ledger::Opens),
@@ -86,6 +94,11 @@ pub enum Command {
     Agent(AgentCall),
     OnlineOperator(OperatorCall),
     GatedOperator(GatedCall),
+    ApprovalsList {
+        token_file: PathBuf,
+        swarm: Option<SwarmId>,
+        text: bool,
+    },
     AgentKey,
     /// The help of one agent command, or of all.
     AgentHelp(Option<String>),
@@ -187,6 +200,7 @@ pub enum OperatorAction {
     PolicyGet { out: Option<PathBuf> },
     RevokeCredential(CredentialId),
     RevokeMember(MemberId),
+    RejectProposal(ProposalId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,6 +217,9 @@ pub enum GatedTarget {
     Commit(Option<SwarmId>),
     Open(SwarmId, MemberId),
     Issue(SwarmId, MemberId),
+    Approve(Option<SwarmId>, Option<ProposalId>),
+    Delivery(Option<SwarmId>, Option<DeliveryId>, wire::ResolveAction),
+    Intent(Option<IntentId>, lifecycle::ResolveAction),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -213,6 +230,9 @@ pub enum GatedInput {
     },
     Request(PathBuf),
     CredentialOutput(PathBuf),
+    Decision {
+        prepare: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -271,7 +291,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
-        "credential" | "policy" => {
+        "credential" | "policy" | "approvals" | "member" | "delivery" | "intent" => {
             let (sub, opts) = words
                 .split_first()
                 .ok_or_else(|| format!("missing {command} subcommand"))?;
@@ -330,6 +350,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
                 | ("credential", Some("list"), "--all")
                 | ("credential", Some("revoke" | "issue"), "--text")
+                | ("approvals", Some("list"), "--text")
+                | ("member", Some("approve" | "reject"), "--text")
+                | ("delivery", Some("abandon" | "requeue"), "--text")
+                | ("intent", Some("abandon" | "retry"), "--text")
                 | ("session", Some("open"), "--text")
                 | ("policy", Some("get" | "commit"), "--text")
                 | ("swarm", Some("create"), "--text")
@@ -550,6 +574,110 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 text: flags.contains(&"--text"),
                 input,
             })
+        }
+        ("member", Some("approve"))
+        | ("delivery", Some("abandon" | "requeue"))
+        | ("intent", Some("abandon" | "retry")) => {
+            let prepare = get("--prepare").map(PathBuf::from);
+            let request = get("--request").map(PathBuf::from);
+            if prepare.is_some() && request.is_some() {
+                return Err("give at most one of --prepare and --request".into());
+            }
+            let swarm = get("--swarm")
+                .map(|id| id.parse())
+                .transpose()
+                .map_err(|_| "invalid --swarm ID")?;
+            let target = match command {
+                "member" => {
+                    allow(&[
+                        "--token-file",
+                        "--swarm",
+                        "--proposal",
+                        "--prepare",
+                        "--request",
+                    ])?;
+                    let proposal = get("--proposal")
+                        .map(|id| id.parse())
+                        .transpose()
+                        .map_err(|_| "invalid --proposal ID")?;
+                    if request.is_none() && (swarm.is_none() || proposal.is_none()) {
+                        return Err("member approve requires --swarm and --proposal".into());
+                    }
+                    GatedTarget::Approve(swarm, proposal)
+                }
+                "delivery" => {
+                    allow(&[
+                        "--token-file",
+                        "--swarm",
+                        "--delivery",
+                        "--prepare",
+                        "--request",
+                    ])?;
+                    let delivery = get("--delivery")
+                        .map(|id| id.parse())
+                        .transpose()
+                        .map_err(|_| "invalid --delivery ID")?;
+                    if request.is_none() && (swarm.is_none() || delivery.is_none()) {
+                        return Err("delivery decisions require --swarm and --delivery".into());
+                    }
+                    let action = if sub == Some("abandon") {
+                        wire::ResolveAction::Abandon
+                    } else {
+                        wire::ResolveAction::Requeue
+                    };
+                    GatedTarget::Delivery(swarm, delivery, action)
+                }
+                _ => {
+                    allow(&["--token-file", "--intent", "--prepare", "--request"])?;
+                    let intent = get("--intent")
+                        .map(|id| id.parse())
+                        .transpose()
+                        .map_err(|_| "invalid --intent ID")?;
+                    if request.is_none() && intent.is_none() {
+                        return Err("intent decisions require --intent".into());
+                    }
+                    let action = if sub == Some("abandon") {
+                        lifecycle::ResolveAction::Abandon
+                    } else {
+                        lifecycle::ResolveAction::Retry
+                    };
+                    GatedTarget::Intent(intent, action)
+                }
+            };
+            Command::GatedOperator(GatedCall {
+                target,
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                input: request.map_or(GatedInput::Decision { prepare }, GatedInput::Request),
+            })
+        }
+        ("member", Some("reject")) => {
+            allow(&["--token-file", "--swarm", "--proposal"])?;
+            Command::OnlineOperator(OperatorCall {
+                token_file: operator_token_file(get("--token-file"))?,
+                swarm: get("--swarm")
+                    .ok_or("--swarm is required")?
+                    .parse()
+                    .map_err(|_| "invalid --swarm ID")?,
+                action: OperatorAction::RejectProposal(
+                    get("--proposal")
+                        .ok_or("--proposal is required")?
+                        .parse()
+                        .map_err(|_| "invalid --proposal ID")?,
+                ),
+                text: flags.contains(&"--text"),
+            })
+        }
+        ("approvals", Some("list")) => {
+            allow(&["--token-file", "--swarm"])?;
+            Command::ApprovalsList {
+                token_file: operator_token_file(get("--token-file"))?,
+                swarm: get("--swarm")
+                    .map(|id| id.parse())
+                    .transpose()
+                    .map_err(|_| "invalid --swarm ID")?,
+                text: flags.contains(&"--text"),
+            }
         }
         ("session", Some("open")) | ("credential", Some("issue")) => {
             if get("--prepare").is_some() || get("--request").is_some() {

@@ -17,7 +17,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::authz::{Liveness, effective_grants};
-use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::binding::may_requeue;
+use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{Intent, LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy};
@@ -25,12 +26,25 @@ use swarm_kernel_core::traits::DeliveryRecord;
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::lifecycle::ResolveAction;
 
+use crate::members::Members;
 use crate::methods::lifecycle::{below_removed, refuses_proposals};
+use crate::service::Live;
 use crate::service::{Service, Store};
 
 /// Changes with every change of what [`Facts::digest`] covers, so that a kernel refuses a
 /// grant of an `operator approve` that computes the facts differently.
 const FORMAT: u8 = 1;
+
+/// Whether retrying this intent requires explicit acceptance of a possible duplicate.
+pub fn intent_retry_requires_duplicate(i: &Intent) -> bool {
+    !i.lease.is_some_and(|lease| lease.idempotent)
+}
+
+/// Whether requeuing this delivery requires explicit acceptance of a possible duplicate.
+pub fn delivery_requeue_requires_duplicate(d: &DeliveryRecord) -> bool {
+    !d.lease_holder
+        .is_some_and(|holder| holder.idempotent_deliver)
+}
 
 /// A live generated member that a new policy takes over.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,16 +179,37 @@ impl<S: Store> Service<S> {
     /// Why nobody can queue `d` again, for `operator approve`: `not_found` when its recipient is
     /// gone, otherwise what the sender lacks. A resolve compares it again.
     pub fn requeue_refusal(&self, d: &DeliveryRecord) -> Result<Option<KernelError>, KernelError> {
-        let swarm = &d.message_id.swarm;
-        let Some(policy) = self.committed_policy(swarm)? else {
-            return Err(self.missing("policy"));
-        };
-        let members = self.members_under(swarm, Arc::new(policy))?;
-        match self.sender_may_still(d, &members) {
-            Ok(()) => Ok(None),
-            Err(e @ (KernelError::NotFound | KernelError::Refused(_))) => Ok(Some(e)),
-            Err(e) => Err(e),
+        self.requeue_refusal_with(d, &mut None)
+    }
+
+    /// The list and the approval summary use the same refusal; a page can reuse
+    /// its Swarm's membership and liveness across deliveries.
+    pub(crate) fn requeue_refusal_with(
+        &self,
+        d: &DeliveryRecord,
+        context: &mut Option<(Members, Live)>,
+    ) -> Result<Option<KernelError>, KernelError> {
+        if d.domain.stranded && self.store.stranded_with_its_sender(&d.delivery_id)? {
+            return Ok(Some(KernelError::Refused(Reason::NotLive)));
         }
+        if context.is_none() {
+            let swarm = &d.message_id.swarm;
+            let policy = self
+                .committed_policy(swarm)?
+                .ok_or_else(|| self.missing("policy"))?;
+            let members = self.members_under(swarm, Arc::new(policy))?;
+            let live = self.live_among(swarm, &members)?;
+            *context = Some((members, live));
+        }
+        let (members, live) = context.as_ref().ok_or(KernelError::Internal)?;
+        match Self::sender_may_still_with(d, members, live) {
+            Ok(()) => {}
+            Err(e @ (KernelError::NotFound | KernelError::Refused(_))) => return Ok(Some(e)),
+            Err(e) => return Err(e),
+        }
+        let current = self.recipient_domain(d)?;
+        let refused = !may_requeue(&d.domain, current.as_ref());
+        Ok(refused.then_some(KernelError::Refused(Reason::OwnerChanged)))
     }
 
     /// The live generated members that a commit of `next` ends, deepest first, for the summary

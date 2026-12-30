@@ -28,7 +28,7 @@ mod tests {
     const ROLES: [&str; 4] = ["operator", "driver", "observer", "session"];
 
     /// Every method: who may call it.
-    const METHODS: [(&str, &str); 57] = [
+    const METHODS: [(&str, &str); 58] = [
         ("capability.check", "driver session"),
         ("delivery.resolve", "operator"),
         ("driver.attach", "driver"),
@@ -41,6 +41,7 @@ mod tests {
         ("driver.reconcile", "driver"),
         ("driver.report", "driver"),
         ("intent.list", "operator driver"),
+        ("approval.list", "operator"),
         ("intent.resolve", "operator"),
         ("lineage.get", "operator driver"),
         ("member.approve", "operator"),

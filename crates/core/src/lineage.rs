@@ -940,6 +940,8 @@ pub struct IntentFilter {
     pub kernel_only: bool,
     /// Only intents with a lower sequence number (the page cursor).
     pub before: Option<u64>,
+    /// Ascending walk, starting after this sequence number. Exclusive with `before`.
+    pub after: Option<u64>,
 }
 
 /// Whether `detail` of a `member.terminate` event is that of a Stop All. One that is damaged

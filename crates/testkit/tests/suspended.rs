@@ -98,6 +98,7 @@ mod tests {
             | Method::SessionCredentialRevoke
             // A `kernel` Swarm keeps no session over the end of a switch, and a `rebind` keeps
             // the mark, whoever asked for it.
+            | Method::ApprovalList
             | Method::Extension(_) => Uses::Nothing,
         }
     }

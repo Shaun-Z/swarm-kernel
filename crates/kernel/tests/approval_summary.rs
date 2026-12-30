@@ -60,6 +60,10 @@ mod tests {
 
     /// The same, where `parent` asked for `asked`.
     fn asked_by(parent: &str) -> Harness<SqliteStore> {
+        asked_by_with_recipient(parent, false)
+    }
+
+    fn asked_by_with_recipient(parent: &str, requeueable: bool) -> Harness<SqliteStore> {
         // A pool that has a cap in the next policy only.
         let in_slow = |mut m: Value| {
             m["pool"] = json!("slow");
@@ -82,6 +86,15 @@ mod tests {
                 "lease_epoch": 1, "lease_open": false, "lease_holder": "driver",
                 "expires_at_utc_ms": NOW + 1_800_000})
         };
+        let mut sessions = vec![
+            json!({"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1}),
+            json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}),
+        ];
+        if requeueable {
+            // The attempt belonged to the recipient's current driver domain.
+            sessions.push(json!({"session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+                "member_id": "bob", "driver_id": DRV, "epoch": 1}));
+        }
         authority_harness(&json!({
             "clock": {"now_utc_ms": NOW},
             "policy": committed(),
@@ -94,9 +107,7 @@ mod tests {
                     "authority": "kernel", "native_mode": "off",
                     "created_placement": "w-old"},
                 NATIVE: {"authority": "native", "native_mode": "off"}},
-            "sessions": [
-                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
-                {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
+            "sessions": sessions,
             "lineage": [in_slow(spawned("kid", "lead", "active", 1)), spawned("wait", "lead", "admitted", 1),
                 spawned("grandkid", "kid", "active", 2), spawned("old", "lead", "terminated", 1)],
             "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": parent,
@@ -363,7 +374,7 @@ mod tests {
     /// nothing to approve.
     #[test]
     fn every_field_of_every_operation_is_shown() {
-        let mut h = world();
+        let mut h = asked_by_with_recipient("lead", true);
         let requests = requests(&mut h);
         let gated: Vec<&str> = requests.iter().map(|(m, _)| *m).collect();
         for m in swarm_kernel_proto::envelope::Method::ALL {

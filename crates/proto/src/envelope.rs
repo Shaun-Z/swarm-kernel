@@ -12,7 +12,6 @@ use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 use swarm_kernel_core::lineage::SpawnReason;
 
-use crate::authority;
 use crate::availability;
 use crate::credential;
 use crate::ext_paseo::{ExtMethod, ExtParams};
@@ -22,6 +21,7 @@ use crate::lifecycle;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
 use crate::wire::{self, Limits};
+use crate::{approval, authority};
 
 pub type Object = Map<String, Value>;
 
@@ -59,6 +59,7 @@ pub enum Method {
     DriverIntentReport,
     IntentResolve,
     IntentList,
+    ApprovalList,
     MemberReset,
     MemberRelease,
     CapabilityCheck,
@@ -75,7 +76,7 @@ pub enum Method {
 }
 
 impl Method {
-    const CORE: [Method; 41] = [
+    const CORE: [Method; 42] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -104,6 +105,7 @@ impl Method {
         Method::DriverIntentReport,
         Method::IntentResolve,
         Method::IntentList,
+        Method::ApprovalList,
         Method::MemberReset,
         Method::MemberRelease,
         Method::CapabilityCheck,
@@ -120,8 +122,8 @@ impl Method {
     ];
 
     /// Every method, those of the extension last.
-    pub const ALL: [Method; 59] = {
-        let mut all = [Method::Hello; 59];
+    pub const ALL: [Method; 60] = {
+        let mut all = [Method::Hello; 60];
         let (core, mut slots) = all.split_at_mut(Self::CORE.len());
         core.copy_from_slice(&Self::CORE);
         let mut left: &[ExtMethod] = &ExtMethod::ALL;
@@ -163,6 +165,7 @@ impl Method {
             Method::DriverIntentReport => "driver.intent_report",
             Method::IntentResolve => "intent.resolve",
             Method::IntentList => "intent.list",
+            Method::ApprovalList => "approval.list",
             Method::MemberReset => "member.reset",
             Method::MemberRelease => "member.release",
             Method::DriverDetach => "driver.detach",
@@ -252,6 +255,7 @@ impl Method {
             Method::MemberApprove
             | Method::MemberReject
             | Method::IntentResolve
+            | Method::ApprovalList
             | Method::MemberReset => role == ClientRole::Operator,
             // SPEC §14.11, `authority.json` `x-methods`.
             Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
@@ -298,6 +302,7 @@ impl Method {
             | Method::DriverIntentReport
             | Method::IntentResolve
             | Method::IntentList
+            | Method::ApprovalList
             | Method::MemberReset
             | Method::MemberRelease
             | Method::CapabilityCheck
@@ -779,6 +784,7 @@ pub enum Params {
     DriverIntentReport(lifecycle::DriverIntentReportParams),
     IntentResolve(lifecycle::IntentResolveParams),
     IntentList(lifecycle::IntentListParams),
+    ApprovalList(approval::ApprovalListParams),
     MemberReset(lifecycle::MemberResetParams),
     MemberRelease(availability::MemberReleaseParams),
     DriverDetach(authority::DriverDetachParams),
@@ -842,6 +848,7 @@ impl Params {
             Params::MemberProposals(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverIntents(p) => Named::Swarm(p.swarm_id.0),
             Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
+            Params::ApprovalList(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverDetach(p) => Named::Swarm(p.swarm_id.0),
@@ -938,6 +945,7 @@ pub fn parse_params_or(
         Method::DriverIntentReport => Params::DriverIntentReport(typed_or(params, unknown)?),
         Method::IntentResolve => Params::IntentResolve(typed_or(params, unknown)?),
         Method::IntentList => Params::IntentList(checked_or(params, unknown)?),
+        Method::ApprovalList => Params::ApprovalList(checked_or(params, unknown)?),
         Method::MemberReset => Params::MemberReset(typed_or(params, unknown)?),
         Method::MemberRelease => Params::MemberRelease(typed_or(params, unknown)?),
         Method::DriverDetach => Params::DriverDetach(typed_or(params, unknown)?),

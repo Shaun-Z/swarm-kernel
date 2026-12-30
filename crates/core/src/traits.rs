@@ -541,6 +541,14 @@ pub struct Reader {
 
 /// The append-only ledger of admitted messages (ADR 034151 §5).
 pub trait LedgerStore {
+    /// Uncertain deliveries after the given admission order, oldest first.
+    /// Includes message admission time without loading its content.
+    fn uncertain_deliveries(
+        &self,
+        swarm: &SwarmId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(DeliveryRecord, WallMs)>, StoreError>;
     /// Admits a message in one transaction, in this order: idempotency lookup (keys
     /// admitted before `remember_since` no longer match), queue caps (refusal writes
     /// nothing), then `origin_seq` allocation, the next local `admission_order`, the

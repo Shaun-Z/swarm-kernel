@@ -3,6 +3,7 @@
 //! act on what [`envelope`] decodes.
 
 pub mod adopt;
+pub mod approval;
 pub mod authority;
 pub mod availability;
 pub mod b64;

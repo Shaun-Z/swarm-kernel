@@ -1416,6 +1416,48 @@ fn insert_delivery(
 // ---------------------------------------------------------------- ledger
 
 impl LedgerStore for SqliteStore {
+    fn uncertain_deliveries(
+        &self,
+        swarm: &SwarmId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(DeliveryRecord, WallMs)>, StoreError> {
+        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
+        let rows =
+            self.read_for(swarm, "delivery", |c| {
+                let deliveries = query_deliveries(
+                    c,
+                    "INDEXED BY deliveries_by_state
+                 WHERE swarm = ?1 AND state = 'uncertain' AND admission_order > ?2
+                 ORDER BY admission_order LIMIT ?3",
+                    &[&swarm.to_string(), &int(after)?, &limit],
+                )?;
+                let mut times = c.prepare(
+                "SELECT admitted_at FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3"
+            ).map_err(|e| sql_err(&e))?;
+                deliveries
+                    .into_iter()
+                    .map(|d| {
+                        let m = d.message_id;
+                        let at: i64 = times
+                            .query_row(
+                                params![
+                                    swarm.to_string(),
+                                    m.origin_node.to_string(),
+                                    int(m.origin_seq.get())?
+                                ],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| sql_err(&e))?
+                            .ok_or_else(corrupt)?;
+                        Ok((d, WallMs(uint(at)?)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
     fn admit(&mut self, a: Admission) -> Result<AdmitOutcome, StoreError> {
         self.write(points::ADMIT, points::ADMIT_COMMIT, Of::Swarm(&a.swarm, "message, session or message counter"), |tx, faults| {
             let key = (a.swarm.to_string(), a.sender.as_str().to_owned(), a.idempotency_key.as_str().to_owned());

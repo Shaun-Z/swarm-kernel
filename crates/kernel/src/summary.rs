@@ -1217,6 +1217,13 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
         .ok_or("the request names an intent that this kernel does not have")?;
     let record = authority_of(store, &i.swarm)?;
     let abandon = action == lifecycle::ResolveAction::Abandon;
+    if action == lifecycle::ResolveAction::Retry
+        && i.state == IntentState::Uncertain
+        && accept_duplicate != Some(true)
+        && swarm_kernel_server::approval::intent_retry_requires_duplicate(&i)
+    {
+        return Err("retry requires accept_duplicate because the last driver did not declare idempotence; use abandon to close the intent".to_owned());
+    }
     let cleanup = i.kind == IntentKind::Cleanup;
     let (action, effect) = match action {
         lifecycle::ResolveAction::Abandon if i.state.is_terminal() => {
@@ -1353,16 +1360,18 @@ fn delivery_lines<S: Store>(
             d.status.state.as_str()
         ));
     }
-    let removed = || store.stranded_with_its_sender(&d.delivery_id);
+    if swarm_kernel_core::binding::stranded_expiry_due(
+        d.status,
+        &d.domain,
+        d.expires_at,
+        service.wall(),
+    ) {
+        return Err("the deadline has passed for this stranded delivery".to_owned());
+    }
     let why = if !again {
         None
-    } else if d.domain.stranded && removed().map_err(unreadable)? {
-        // Somebody else can have the ID by now.
-        Some(KernelError::Refused(Reason::NotLive))
     } else {
-        let lost = service.requeue_refusal(&d).map_err(unreadable)?;
-        let moved = KernelError::Refused(Reason::OwnerChanged);
-        lost.or(d.domain.stranded.then_some(moved))
+        service.requeue_refusal(&d).map_err(unreadable)?
     };
     if let Some(why) = why {
         let (from, to) = (quoted(d.sender.as_str()), quoted(d.recipient.as_str()));
@@ -1380,6 +1389,12 @@ fn delivery_lines<S: Store>(
             "the message cannot be delivered again: {why}. To close the delivery, use the \
              action abandon"
         ));
+    }
+    if again
+        && accept_duplicate != Some(true)
+        && swarm_kernel_server::approval::delivery_requeue_requires_duplicate(&d)
+    {
+        return Err("requeue requires accept_duplicate because the last driver did not declare idempotence; use abandon to close the delivery".to_owned());
     }
     Ok(vec![
         swarm_line(&record),

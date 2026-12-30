@@ -613,6 +613,34 @@ impl swarm_kernel_core::traits::DamageStore for MemoryStore {
 }
 
 impl LedgerStore for MemoryStore {
+    fn uncertain_deliveries(
+        &self,
+        swarm: &SwarmId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(DeliveryRecord, WallMs)>, StoreError> {
+        let tables = self.read()?;
+        let mut rows: Vec<_> = tables
+            .deliveries
+            .values()
+            .filter(|d| {
+                &d.message_id.swarm == swarm
+                    && d.status.state == DeliveryState::Uncertain
+                    && d.admission_order > after
+            })
+            .collect();
+        rows.sort_by_key(|d| d.admission_order);
+        rows.into_iter()
+            .take(limit)
+            .map(|d| {
+                let (_, at, _) = tables
+                    .messages
+                    .get(&d.message_id)
+                    .ok_or_else(StoreError::corrupt)?;
+                Ok((d.clone(), *at))
+            })
+            .collect()
+    }
     fn admit(&mut self, a: Admission) -> Result<AdmitOutcome, StoreError> {
         self.write(points::ADMIT, |t| {
             let key = (a.swarm, a.sender.clone(), a.idempotency_key.clone());
@@ -3119,6 +3147,7 @@ impl LifecycleStore for MemoryStore {
             .values()
             .filter(|i| &i.swarm == swarm)
             .filter(|i| filter.before.is_none_or(|b| i.seq < b))
+            .filter(|i| filter.after.is_none_or(|a| i.seq > a))
             .filter(|i| !(filter.kernel_only && i.is_extension()))
             .filter(|i| filter.state.is_none_or(|s| s == i.state))
             .filter(|i| {
@@ -3129,7 +3158,11 @@ impl LifecycleStore for MemoryStore {
             })
             .cloned()
             .collect();
-        out.sort_by_key(|i| std::cmp::Reverse(i.seq));
+        if filter.after.is_some() {
+            out.sort_by_key(|i| i.seq);
+        } else {
+            out.sort_by_key(|i| std::cmp::Reverse(i.seq));
+        }
         out.truncate(limit);
         Ok(self.counted(out))
     }

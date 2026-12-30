@@ -4,6 +4,7 @@
 
 pub mod adopt;
 pub mod agent;
+pub mod approvals_list;
 pub mod cli;
 pub mod config;
 pub mod downgrade;

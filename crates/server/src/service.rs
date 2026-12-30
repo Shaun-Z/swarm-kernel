@@ -865,6 +865,7 @@ impl<S: Store> Service<S> {
             Params::DriverIntentReport(p) => self.driver_intent_report(caller, p),
             Params::IntentResolve(p) => self.intent_resolve(caller, p),
             Params::IntentList(p) => self.intent_list(caller, p),
+            Params::ApprovalList(p) => self.approval_list(caller, p),
             Params::MemberReset(p) => self.member_reset(caller, p),
             Params::MemberRelease(p) => self.member_release(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use swarm_kernel_client::connection::{CallError, Connection, Object};
+use swarm_kernel_client::connection::{CallError, Connection, Object, Refusal};
 use swarm_kernel_client::escape;
 use swarm_kernel_client::token::Token;
 use swarm_kernel_core::error::{ErrorCode, Reason};
@@ -47,7 +47,7 @@ pub fn run(home_path: Option<&str>, call: GatedCall, local: &dyn LocalApproval) 
         GatedInput::File {
             prepare: Some(_),
             ..
-        }
+        } | GatedInput::Decision { prepare: Some(_) }
     );
     report(execute(home_path, &call, local), call.text, changes)
 }
@@ -88,29 +88,18 @@ fn execute(
             let instance = connection.kernel_instance();
             drop(connection);
             if let Some(out) = prepare {
-                let absolute = std::path::absolute(out)
-                    .map_err(|_| input("Cannot resolve the request path."))?;
-                let file = absolute
-                    .to_str()
-                    .ok_or_else(|| input("The request path is not UTF-8."))?;
-                let home = dir
-                    .to_str()
-                    .ok_or_else(|| input("The kernel home path is not UTF-8."))?;
-                let digest = Digest::sha256(&request.digest);
-                let next = format!(
-                    "swarm-kernel --home {} operator approve --request {} --expect-digest {}",
-                    shell_word(home),
-                    shell_word(file),
-                    digest.as_str()
-                );
-                home::publish_private(&absolute, &encoded)
-                    .map_err(|message| Failure::new(1, "output_failed", message))?;
-                return Ok(json!({
-                    "request_file": file,
-                    "request_digest": digest,
-                    "operation_id": request.operation_id().map(|id| id.to_string()),
-                    "next": next,
-                }));
+                return publish_request(&dir, out, &request, &encoded);
+            }
+            approve_and_submit(&dir, call, &request, instance, local)
+        }
+        GatedInput::Decision { prepare } => {
+            let params = decision_params(&call.target, &mut connection, deadline)?;
+            let (request, encoded) = encode_request(&call.target, principal, &params)?;
+            fits_call(&connection, &request)?;
+            let instance = connection.kernel_instance();
+            drop(connection);
+            if let Some(out) = prepare {
+                return publish_request(&dir, out, &request, &encoded);
             }
             approve_and_submit(&dir, call, &request, instance, local)
         }
@@ -155,6 +144,93 @@ fn execute(
             let result = approve_and_submit(&dir, call, &request, instance, local)?;
             write_credential(&dir, call, principal, *swarm, file, output, result)
         }
+    }
+}
+
+fn publish_request(
+    dir: &Path,
+    out: &Path,
+    request: &Request,
+    encoded: &str,
+) -> Result<Value, Failure> {
+    let absolute =
+        std::path::absolute(out).map_err(|_| input("Cannot resolve the request path."))?;
+    let file = absolute
+        .to_str()
+        .ok_or_else(|| input("The request path is not UTF-8."))?;
+    let home = dir
+        .to_str()
+        .ok_or_else(|| input("The kernel home path is not UTF-8."))?;
+    let digest = Digest::sha256(&request.digest);
+    let next = format!(
+        "swarm-kernel --home {} operator approve --request {} --expect-digest {}",
+        shell_word(home),
+        shell_word(file),
+        digest.as_str()
+    );
+    home::publish_private(&absolute, encoded)
+        .map_err(|message| Failure::new(1, "output_failed", message))?;
+    Ok(json!({
+        "request_file": file,
+        "request_digest": digest,
+        "operation_id": request.operation_id().map(|id| id.to_string()),
+        "next": next,
+    }))
+}
+
+fn decision_params(
+    target: &GatedTarget,
+    connection: &mut Connection,
+    deadline: Instant,
+) -> Result<Value, Failure> {
+    let op = operation_id()?;
+    match target {
+        GatedTarget::Approve(Some(swarm), Some(proposal)) => {
+            let proposal = proposal.to_string();
+            let mut digest = None;
+            let params = Object::from_iter([
+                ("swarm_id".into(), json!(swarm.to_string())),
+                ("state".into(), json!("pending")),
+            ]);
+            crate::approvals_list::pages(
+                connection,
+                Method::MemberProposals,
+                params,
+                deadline,
+                |page| {
+                    let rows = page
+                        .get("proposals")
+                        .and_then(Value::as_array)
+                        .ok_or_else(bad_status)?;
+                    for row in rows {
+                        if row.get("proposal_id").and_then(Value::as_str) == Some(proposal.as_str())
+                        {
+                            digest = row.get("proposal_digest").cloned();
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let digest = digest.ok_or_else(|| {
+                Failure::new(
+                    3,
+                    "not_found",
+                    "There is no pending proposal with that ID. Run swarm-kernel approvals list.",
+                )
+            })?;
+            Ok(
+                json!({"swarm_id": swarm.to_string(), "proposal_id": proposal,
+                "proposal_digest": digest, "operation_id": op}),
+            )
+        }
+        GatedTarget::Delivery(Some(swarm), Some(id), action) => Ok(json!({
+            "swarm_id": swarm.to_string(), "delivery_id": id.to_string(),
+            "action": action, "operation_id": op,
+        })),
+        GatedTarget::Intent(Some(id), action) => Ok(json!({
+            "intent_id": id.to_string(), "action": action, "operation_id": op,
+        })),
+        _ => Err(input("The command must name the item to decide.")),
     }
 }
 
@@ -275,7 +351,7 @@ fn end_credential(
             7,
             "approval_required",
             format!(
-                "{cause} Credential {id} has ended. Run swarm-kernel credential issue for a new approval."
+                "{cause} Credential {id} has ended. Run swarm-kernel session list and swarm-kernel credential list to look for other sessions or credentials. Use swarm-kernel credential issue for a new approval."
             ),
         )
     } else {
@@ -334,9 +410,7 @@ fn build(
                 "digest": digest, "operation_id": operation, "plan": plan})
         }
         GatedTarget::Commit(None) => return Err(input("Give --swarm with policy commit --file.")),
-        GatedTarget::Open(..) | GatedTarget::Issue(..) => {
-            return Err(input("Use --out to issue a credential."));
-        }
+        _ => return Err(input("This command does not take a source file.")),
     };
     encode_request(target, principal, &params)
 }
@@ -480,10 +554,38 @@ fn validate_target(
             "Use the private token file of the operator named in the request.",
         ));
     }
-    if let GatedTarget::Commit(Some(swarm)) = target
+    if let GatedTarget::Commit(Some(swarm))
+    | GatedTarget::Approve(Some(swarm), _)
+    | GatedTarget::Delivery(Some(swarm), _, _) = target
         && request.swarm().map_err(input)?.as_ref() != Some(swarm)
     {
         return Err(input("The request file names a different Swarm."));
+    }
+    let field = match target {
+        GatedTarget::Approve(_, Some(id)) => Some(("proposal_id", json!(id.to_string()))),
+        GatedTarget::Delivery(_, Some(id), _) => Some(("delivery_id", json!(id.to_string()))),
+        GatedTarget::Intent(Some(id), _) => Some(("intent_id", json!(id.to_string()))),
+        _ => None,
+    };
+    if let Some((key, value)) = field
+        && request.params.get(key) != Some(&value)
+    {
+        return Err(input("The request file names a different item."));
+    }
+    let expected_action = match target {
+        GatedTarget::Delivery(_, _, action) => Some(json!(action)),
+        GatedTarget::Intent(_, action) => Some(json!(action)),
+        _ => None,
+    };
+    if let Some(action) = expected_action {
+        if request.params.get("action") != Some(&action) {
+            return Err(input("The request file names a different action."));
+        }
+        if request.params.get("accept_duplicate") == Some(&Value::Bool(true)) {
+            return Err(input(
+                "This command does not submit a request that accepts a duplicate.",
+            ));
+        }
     }
     Ok(())
 }
@@ -494,6 +596,9 @@ fn method(target: &GatedTarget) -> Method {
         GatedTarget::Commit(_) => Method::PolicyCommit,
         GatedTarget::Open(..) => Method::SessionOpen,
         GatedTarget::Issue(..) => Method::SessionCredentialIssue,
+        GatedTarget::Approve(..) => Method::MemberApprove,
+        GatedTarget::Delivery(..) => Method::DeliveryResolve,
+        GatedTarget::Intent(..) => Method::IntentResolve,
     }
 }
 
@@ -525,7 +630,12 @@ fn submit(
     loop {
         match connection.call(request.method, &params, deadline) {
             Ok(result) => return Ok(Value::Object(result)),
-            Err(CallError::Refused(r)) if wait_for_busy(&r, deadline) => continue,
+            Err(CallError::Refused(r))
+                if r.reason.as_deref() != Some(Reason::CredentialLimit.as_str())
+                    && wait_for_busy(&r, deadline) =>
+            {
+                continue;
+            }
             Err(CallError::Refused(r)) if r.is(ErrorCode::Unauthenticated) => {}
             Err(CallError::Refused(r)) => {
                 let approval_required =
@@ -533,28 +643,7 @@ fn submit(
                 if uncertain && !approval_required {
                     return Err(unknown(call));
                 }
-                if approval_required && matches!(call.input, GatedInput::CredentialOutput(_)) {
-                    return Err(Failure::new(
-                        7,
-                        "approval_required",
-                        "The approval no longer covers this request. Run the command again at a terminal for a new approval.",
-                    ));
-                }
-                if r.is(ErrorCode::Conflict) && r.reason.is_none() {
-                    let message = match &call.target {
-                        GatedTarget::Create => {
-                            "The kernel refused to create the Swarm. Correct its definition before making a new request."
-                        }
-                        GatedTarget::Commit(_) => {
-                            "The policy changed after the request was made. Nothing was committed. Run swarm-kernel policy get --out, then make and approve a new request."
-                        }
-                        GatedTarget::Open(..) | GatedTarget::Issue(..) => {
-                            "The kernel refused the request. Run swarm-kernel session list to see the member."
-                        }
-                    };
-                    return Err(Failure::new(3, "conflict", message));
-                }
-                return Err(Failure::refused(&r, true));
+                return Err(gated_refusal(call, &r));
             }
             Err(CallError::Lost) => {}
             Err(CallError::NotSent) if !uncertain => return Err(Failure::unavailable()),
@@ -583,11 +672,87 @@ fn submit(
     }
 }
 
-fn shell_word(word: &str) -> String {
+fn gated_refusal(call: &GatedCall, refusal: &Refusal) -> Failure {
+    let base = Failure::refused(refusal, true);
+    if base.uncertain() {
+        return unknown(call);
+    }
+    let reason = refusal.reason.as_deref().and_then(Reason::parse);
+    let target = &call.target;
+    let (unchanged, inspect) = match target {
+        GatedTarget::Create => (
+            "No Swarm was created.",
+            "Run swarm-kernel principal list to find the operator's Swarms.",
+        ),
+        GatedTarget::Commit(_) => (
+            "Nothing was committed.",
+            "Run swarm-kernel policy get --out, then make and approve a new request.",
+        ),
+        GatedTarget::Open(..) => (
+            "No session was opened.",
+            "Run swarm-kernel session list, then run this command again for a new approval.",
+        ),
+        GatedTarget::Issue(..) => (
+            "No credential was issued.",
+            "Run swarm-kernel session list, then run this command again for a new approval.",
+        ),
+        _ => (
+            "The decision was not made.",
+            "Run swarm-kernel approvals list to see what still waits for a decision.",
+        ),
+    };
+    let message = match (refusal.code, reason, target) {
+        (Some(ErrorCode::Conflict), None, _) if refusal.reason.is_none() => {
+            let next = match target {
+                GatedTarget::Create => "Correct the Swarm definition and run swarm-kernel swarm create again for a new approval.",
+                GatedTarget::Commit(_) => return Failure::new(3, "conflict",
+                    format!("The policy changed after the request was made. {unchanged} {inspect}")),
+                GatedTarget::Issue(..) => return Failure::new(3, "conflict",
+                    format!("The member's session is no longer current. {unchanged} {inspect}")),
+                _ => inspect,
+            };
+            return Failure::new(3, "conflict", format!("{unchanged} {next}"));
+        }
+        (_, Some(Reason::RevisionMismatch | Reason::EpochAdvanced), GatedTarget::Open(..) | GatedTarget::Issue(..)) =>
+            format!("The member's session changed after the summary. {unchanged} {inspect}"),
+        (_, Some(Reason::ApprovalRequired), _) => {
+            let next = if matches!(call.input, GatedInput::Request(_)) {
+                "Run swarm-kernel operator approve --request for a new approval. If the request is stale, prepare it again first."
+            } else {
+                "Run this command again at a terminal for a new approval."
+            };
+            format!("{unchanged} {next}")
+        }
+        (_, Some(Reason::MemberBusy), _) => format!("{unchanged} Wait for the open lifecycle work to finish, or run swarm-kernel intent abandon if you know the intent ID. Then make and approve a new request."),
+        (_, Some(Reason::SwarmExists), GatedTarget::Create) => format!("A Swarm already has that identity. {unchanged} {inspect}"),
+        (_, Some(Reason::TransitionInProgress), _) => format!("{unchanged} Wait for the authority change to finish. Run swarm-kernel status before making and approving a new request."),
+        (_, Some(Reason::NotKernelAuthority), _) => format!("{unchanged} Use the tool that manages this Swarm's external authority."),
+        (_, Some(Reason::CredentialLimit), _) => format!("{unchanged} Run swarm-kernel credential list and use credential revoke on a credential no longer needed, then run the command again for a new approval."),
+        (_, Some(Reason::NotLive | Reason::CeilingExceeds | Reason::BindingKindUndeclared), GatedTarget::Open(..) | GatedTarget::Issue(..)) =>
+            format!("{unchanged} {inspect}"),
+        (_, Some(Reason::PlanInvalid | Reason::PlanIncomplete | Reason::GeneratedMemberInPolicy | Reason::ReplayKeyInUse | Reason::MemberExists), GatedTarget::Create) =>
+            format!("{unchanged} Correct the Swarm definition or its create plan, then run swarm-kernel swarm create again for a new approval."),
+        (_, Some(Reason::PlanInvalid | Reason::PlanIncomplete | Reason::GeneratedMemberInPolicy | Reason::ReplayKeyInUse | Reason::MemberExists | Reason::RevisionMismatch), GatedTarget::Commit(_)) =>
+            format!("{unchanged} {inspect}"),
+        (_, Some(Reason::OperationConflict), _) => format!("{unchanged} {inspect}"),
+        (Some(ErrorCode::NotFound), _, _) => format!("The operator cannot find the requested record. {unchanged} {inspect}"),
+        (Some(ErrorCode::InvalidParams), _, GatedTarget::Create) =>
+            format!("{unchanged} Correct the Swarm definition and run swarm-kernel swarm create again for a new approval."),
+        (Some(ErrorCode::InvalidParams), _, _) => format!("{unchanged} {inspect}"),
+        (Some(ErrorCode::Forbidden), _, _) => format!("{unchanged} Run swarm-kernel principal list to verify the operator's access."),
+        (Some(ErrorCode::Conflict), _, _) => format!("{unchanged} {inspect}"),
+        (Some(ErrorCode::Busy), _, _) => format!("{unchanged} Run swarm-kernel status, then try again."),
+        (Some(ErrorCode::CorruptStore), _, _) => "The kernel could not read the stored record. Run swarm-kernel status and inspect the ledger diagnostics before retrying.".to_owned(),
+        _ => return base,
+    };
+    base.with_message(message)
+}
+
+pub(crate) fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn operation_id() -> Result<String, Failure> {
+pub(crate) fn operation_id() -> Result<String, Failure> {
     let mut nonce = [0; 16];
     os::OsRandom
         .fill(&mut nonce)
@@ -619,6 +784,7 @@ fn unknown(call: &GatedCall) -> Failure {
         (_, GatedTarget::Open(..) | GatedTarget::Issue(..)) => {
             "Run swarm-kernel session list and swarm-kernel credential list before issuing another credential."
         }
+        _ => "Run swarm-kernel approvals list to see what still waits for a decision.",
     };
     Failure::new(
         5,
@@ -645,6 +811,174 @@ fn approval_error(call: &GatedCall, message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusals_name_what_did_not_happen_and_a_working_next_step() {
+        use ErrorCode::*;
+        use Reason::*;
+        let swarm = SwarmId::from_u128(1);
+        let mut cases = Vec::new();
+        for reason in [GeneratedMemberInPolicy, PlanInvalid, ReplayKeyInUse] {
+            cases.push((
+                GatedTarget::Create,
+                reason.code(),
+                Some(reason),
+                reason.code() == InvalidParams,
+                "No Swarm was created",
+                "swarm create",
+            ));
+        }
+        cases.push((
+            GatedTarget::Create,
+            Conflict,
+            Some(SwarmExists),
+            false,
+            "No Swarm was created",
+            "principal list",
+        ));
+        cases.push((
+            GatedTarget::Create,
+            Conflict,
+            None,
+            false,
+            "No Swarm was created",
+            "swarm create",
+        ));
+        for reason in [
+            RevisionMismatch,
+            PlanInvalid,
+            PlanIncomplete,
+            GeneratedMemberInPolicy,
+            ReplayKeyInUse,
+            MemberExists,
+            OperationConflict,
+        ] {
+            cases.push((
+                GatedTarget::Commit(Some(swarm)),
+                reason.code(),
+                Some(reason),
+                reason.code() == InvalidParams,
+                "Nothing was committed",
+                "policy get --out",
+            ));
+        }
+        cases.push((
+            GatedTarget::Commit(Some(swarm)),
+            Conflict,
+            None,
+            false,
+            "Nothing was committed",
+            "policy get --out",
+        ));
+        let member = || "worker".parse::<MemberId>().unwrap();
+        cases.extend([
+            (
+                GatedTarget::Open(swarm, member()),
+                Conflict,
+                Some(RevisionMismatch),
+                false,
+                "No session was opened",
+                "session list, then run this command again",
+            ),
+            (
+                GatedTarget::Open(swarm, member()),
+                Conflict,
+                Some(MemberBusy),
+                false,
+                "No session was opened",
+                "intent abandon",
+            ),
+            (
+                GatedTarget::Open(swarm, member()),
+                Forbidden,
+                Some(NotLive),
+                false,
+                "No session was opened",
+                "session list",
+            ),
+            (
+                GatedTarget::Issue(swarm, member()),
+                Conflict,
+                None,
+                false,
+                "No credential was issued",
+                "session list, then run this command again",
+            ),
+            (
+                GatedTarget::Issue(swarm, member()),
+                Forbidden,
+                Some(CeilingExceeds),
+                false,
+                "No credential was issued",
+                "session list",
+            ),
+            (
+                GatedTarget::Issue(swarm, member()),
+                NotFound,
+                None,
+                false,
+                "No credential was issued",
+                "session list",
+            ),
+        ]);
+        for (target, code, reason, invalid, unchanged, next) in cases {
+            let call = GatedCall {
+                target,
+                token_file: "/token".into(),
+                text: false,
+                input: GatedInput::Request("/request".into()),
+            };
+            let failure = gated_refusal(
+                &call,
+                &Refusal {
+                    code: Some(code),
+                    reason: reason.map(|r| r.as_str().to_owned()),
+                    retry_after: None,
+                },
+            );
+            assert_eq!(failure.status(), if invalid { 2 } else { 3 }, "{failure:?}");
+            let output = failure.output();
+            assert_eq!(
+                output["error"]["reason"].as_str(),
+                reason.map(Reason::as_str)
+            );
+            let message = output["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(unchanged) && message.contains(next),
+                "{message}"
+            );
+        }
+        let call = GatedCall {
+            target: GatedTarget::Issue(swarm, member()),
+            token_file: "/token".into(),
+            text: false,
+            input: GatedInput::CredentialOutput("/credential".into()),
+        };
+        for (reason, status, next) in [
+            (ApprovalRequired, 7, "run this command again"),
+            (TransitionInProgress, 4, "swarm-kernel status"),
+            (NotKernelAuthority, 3, "external authority"),
+            (CredentialLimit, 4, "swarm-kernel credential list"),
+        ] {
+            let failure = gated_refusal(
+                &call,
+                &Refusal {
+                    code: Some(reason.code()),
+                    reason: Some(reason.as_str().to_owned()),
+                    retry_after: None,
+                },
+            );
+            assert_eq!(failure.status(), status, "{failure:?}");
+            let message = failure.output()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                message.contains("no credential was issued") && message.contains(next),
+                "{message}"
+            );
+        }
+    }
 
     const REQUEST: &str = r#"{"format":1,"operator":"op_0123456789ABCDEFGHJKMNPQRS","kind":"operation","method":"swarm.create","params":{"registration":{"locator":"fixture","team_id":"fixture"},"policy":{"format":2,"roles":[{"role_id":"worker"}],"members":[{"member_id":"alice","role_id":"worker"}],"concurrency":{"pools":{},"expiry_minutes":30}},"operation_id":"limit-fixture"}}"#;
 
