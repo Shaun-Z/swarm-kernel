@@ -31,7 +31,7 @@ mod tests {
             ("observer", ClientRole::Observer),
         ];
         let mut said = BTreeMap::new();
-        for row in table("| Method | Caller | Purpose | Schema family | Rules |", 32) {
+        for row in table("| Method | Caller | Purpose | Schema family | Rules |", 33) {
             let callers = outside(row[1]);
             let callers: BTreeSet<&str> = (ROLES.iter().map(|r| r.0))
                 .filter(|r| callers.split([' ', ',', ';']).any(|w| w == *r))

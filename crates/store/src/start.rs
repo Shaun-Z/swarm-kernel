@@ -168,7 +168,7 @@ const WORDS: &[Word] = &[
 ];
 
 /// The methods of the core protocol.
-const METHODS: [&str; 41] = [
+const METHODS: [&str; 42] = [
     "hello",
     "auth",
     "policy.commit",
@@ -197,6 +197,7 @@ const METHODS: [&str; 41] = [
     "driver.intent_report",
     "intent.resolve",
     "intent.list",
+    "approval.list",
     "member.reset",
     "member.release",
     "driver.detach",

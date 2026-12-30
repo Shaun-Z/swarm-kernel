@@ -310,7 +310,7 @@ mod tests {
             "kind": "intent",
             "intent_id": IntentId::from_u128(2).to_string(),
             "decisions": [
-                {"method": "future.resolve", "action": "retry", "approval": true},
+                {"method": "future_method", "action": "retry", "approval": true},
                 {"method": "intent.resolve", "action": "future", "approval": true},
                 {"method": "intent.resolve", "action": "abandon", "approval": true}
             ]

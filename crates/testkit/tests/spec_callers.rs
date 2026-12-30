@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn the_conditions_are_the_ones_with_a_call() {
-        let rows = table("| Method | Caller | Purpose | Schema family | Rules |", 32);
+        let rows = table("| Method | Caller | Purpose | Schema family | Rules |", 33);
         let found: BTreeSet<(String, &str)> = (rows.iter())
             .filter(|r| r[1].contains('(') || r[1].contains(" for "))
             .map(|r| (codes(r[0]).join(", "), r[1]))
@@ -290,7 +290,7 @@ mod tests {
                         "concurrency": {"pools": {}, "expiry_minutes": 30}}})),
                 "swarm.list" => one(json!({})),
                 "swarm.status" | "policy.get" | "lineage.get" | "member.proposals"
-                | "intent.list" | "message.list" => one(sw),
+                | "intent.list" | "approval.list" | "message.list" => one(sw),
                 "policy.commit" => one(json!({"swarm_id": SWARM, "expected_revision": 2,
                     "digest": digest(), "plan": [{"action": "archive", "member_id": "bob", "replay_key": "k-3",
  "expected_session": pin(BOB)}],
@@ -387,6 +387,7 @@ mod tests {
                         | "lineage.get"
                         | "member.proposals"
                         | "intent.list"
+                        | "approval.list"
                         | "message.list"
                         | "message.get"
                         | "operation.lookup"

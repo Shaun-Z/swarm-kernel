@@ -855,6 +855,7 @@ mod tests {
         let p = w.kid("kid3", "p2", "rk-kid3");
         w.done("driver", "member.spawn", &p);
         w.done("operator", "intent.list", &swarm);
+        w.done("operator", "approval.list", &swarm);
 
         // Sessions end, and one is opened for a member that only pulls.
         let p = json!({"swarm_id": ON, "session": w.session("bob"), "reason": "exited",
