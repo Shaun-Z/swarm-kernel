@@ -3221,6 +3221,7 @@ mod tests {
             "paseo.shadow.windows",
             "lineage.get",
             "intent.list",
+            "approval.list",
             "member.proposals",
         ] {
             all.push(("operator", method, of.clone()));
@@ -5030,6 +5031,7 @@ mod tests {
             for method in [
                 "policy.get",
                 "message.list",
+                "approval.list",
                 "paseo.shadow.windows",
                 "paseo.shadow.report",
                 "paseo.shadow.stages",

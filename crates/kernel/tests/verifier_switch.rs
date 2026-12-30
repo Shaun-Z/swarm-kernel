@@ -555,6 +555,7 @@ mod tests {
                 |w| json!({"intent_id": intent(w), "action": "abandon", "operation_id": w.op()}),
             ),
             ("operator", "intent.list", of),
+            ("operator", "approval.list", of),
             ("operator", "member.reset", |w| {
                 json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": w.session("kid"),
                     "replay_key": w.op(), "operation_id": w.op()})
@@ -1321,7 +1322,8 @@ mod tests {
     ];
 
     /// What answers and changes nothing.
-    const ONLY_ANSWERS: [&str; 21] = [
+    const ONLY_ANSWERS: [&str; 22] = [
+        "approval.list",
         "driver.intents",
         "driver.lease",
         "driver.occupancy",
