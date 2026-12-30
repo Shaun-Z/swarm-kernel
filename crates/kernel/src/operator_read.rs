@@ -5,9 +5,14 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use swarm_kernel_client::connection::{Connection, Object};
+use swarm_kernel_client::tools::message_key;
+use swarm_kernel_core::authority::AuthMethod;
+use swarm_kernel_core::ids::OperatorId;
+use swarm_kernel_core::lineage::{ProposalState, SpawnReason};
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::wire::MessageIdWire;
 
-use crate::approvals_list::{array, pages};
+use crate::approvals_list::{array, bad_answer, pages};
 use crate::cli::{OperatorRead, OperatorReadCall};
 use crate::online_operator::{Failure, ask, connect, emit, report, socket_target};
 
@@ -66,7 +71,20 @@ fn execute(home: Option<&str>, call: &OperatorReadCall) -> Result<(Value, u8), F
         };
         collect_pages(&mut connection, method, params, deadline, rows)
     } else {
-        let result = ask(&mut connection, method, &params, deadline, false)?;
+        let mut result = ask(&mut connection, method, &params, deadline, false)?;
+        match method {
+            Method::MessageGet => message_keys(result.get_mut("message").ok_or_else(bad_answer)?)?,
+            Method::MessageList => {
+                let messages = result
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(bad_answer)?;
+                for message in messages {
+                    message_keys(message)?;
+                }
+            }
+            _ => {}
+        }
         Ok((Value::Object(result), 0))
     }
 }
@@ -82,7 +100,13 @@ fn collect_pages(
     let mut rows = Vec::new();
     let mut incomplete = false;
     let result = pages(connection, method, params, deadline, |mut page| {
-        rows.extend_from_slice(array(&page, field)?);
+        for row in array(&page, field)? {
+            rows.push(if method == Method::MemberProposals {
+                proposal(row)?
+            } else {
+                row.clone()
+            });
+        }
         incomplete |= page
             .remove("incomplete")
             .and_then(|v| v.as_bool())
@@ -115,4 +139,103 @@ fn collect_pages(
         Ok(()) => 0,
     };
     Ok((Value::Object(output), status))
+}
+
+fn message_keys(message: &mut Value) -> Result<(), Failure> {
+    let fields = message.as_object_mut().ok_or_else(bad_answer)?;
+    for key in ["message_id", "reply_to"] {
+        let Some(value) = fields.get_mut(key) else {
+            if key == "message_id" {
+                return Err(bad_answer());
+            }
+            continue;
+        };
+        let id = serde_json::from_value::<MessageIdWire>(std::mem::take(value))
+            .map_err(|_| bad_answer())?;
+        *value = json!(message_key(&id));
+    }
+    Ok(())
+}
+
+fn proposal(row: &Value) -> Result<Value, Failure> {
+    const FIELDS: [&str; 14] = [
+        "proposal_id",
+        "parent_member_id",
+        "member_id",
+        "reasons",
+        "state",
+        "request_digest",
+        "proposal_digest",
+        "launch_digest",
+        "prompt_digest",
+        "created_at_ms",
+        "expires_at_ms",
+        "decided_at_ms",
+        "decided_by",
+        "decision_auth_method",
+    ];
+    let original = row.as_object().ok_or_else(bad_answer)?;
+    let mut shown: Object = FIELDS
+        .into_iter()
+        .filter_map(|key| {
+            original
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect();
+    if let Some(state) = shown.get_mut("state") {
+        known(state, |text| ProposalState::parse(text).is_some());
+    }
+    if let Some(operator) = shown.get_mut("decided_by") {
+        known(operator, |text| text.parse::<OperatorId>().is_ok());
+        // A recorded decision need not include how the operator authenticated.
+        shown
+            .entry("decision_auth_method".to_owned())
+            .or_insert_with(|| json!("unknown"));
+    }
+    if let Some(auth) = shown.get_mut("decision_auth_method") {
+        known(auth, |text| AuthMethod::parse(text).is_some());
+    }
+    if let Some(reasons) = shown.get_mut("reasons").and_then(Value::as_array_mut) {
+        for reason in reasons {
+            known(reason, |text| SpawnReason::parse(text).is_some());
+        }
+    }
+    Ok(Value::Object(shown))
+}
+
+fn known(value: &mut Value, accepts: impl FnOnce(&str) -> bool) {
+    if !value.as_str().is_some_and(accepts) {
+        *value = json!("unknown");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposals_keep_known_decisions_and_digests_without_showing_unknown_material() {
+        let operator = OperatorId::from_u128(1).to_string();
+        let row = json!({
+            "proposal_id": "proposal",
+            "decided_by": operator,
+            "decision_auth_method": "future",
+            "state": "approved",
+            "launch_digest": "digest",
+            "replay_key": "private",
+            "launch": {"path": "private"}
+        });
+        let result = proposal(&row).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "proposal_id": "proposal",
+                "decided_by": operator,
+                "decision_auth_method": "unknown",
+                "state": "approved",
+                "launch_digest": "digest"
+            })
+        );
+    }
 }

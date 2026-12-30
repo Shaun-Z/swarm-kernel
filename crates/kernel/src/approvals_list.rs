@@ -347,7 +347,7 @@ fn shown_decision(
     Value::Object(output)
 }
 
-fn bad_answer() -> Failure {
+pub(crate) fn bad_answer() -> Failure {
     Failure::new(
         3,
         "unexpected_answer",

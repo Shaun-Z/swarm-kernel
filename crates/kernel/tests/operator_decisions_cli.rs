@@ -121,6 +121,26 @@ mod tests {
         let rows = proposals["proposals"].as_array().unwrap();
         assert_eq!(rows.len(), 1, "{proposals}");
         assert_eq!(rows[0]["proposal_id"], reject);
+        assert_eq!(rows[0]["decided_by"], pair.op_id);
+        assert_eq!(rows[0]["decision_auth_method"], "unknown");
+        assert!(rows[0]["launch_digest"].is_string());
+        assert!(rows[0].get("replay_key").is_none());
+        let (ok, proposals) = pair.home.cli(&[
+            "member",
+            "proposals",
+            "--token-file",
+            key,
+            "--swarm",
+            &swarm,
+            "--state",
+            "approved",
+        ]);
+        assert!(ok, "{proposals}");
+        assert_eq!(proposals["proposals"][0]["decided_by"], pair.op_id);
+        assert_eq!(
+            proposals["proposals"][0]["decision_auth_method"],
+            "token+passphrase"
+        );
         let missing = ProposalId::from_u128(1).to_string();
         for (id, code, reason) in [
             (reject.as_str(), "conflict", Some("proposal_closed")),

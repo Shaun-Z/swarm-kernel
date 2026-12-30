@@ -11,8 +11,10 @@ mod tests {
     use std::process::Command;
 
     use serde_json::{Value, json};
+    use swarm_kernel_core::ids::{DeliveryId, IntentId, ProposalId};
 
     use super::common::mcp::{Every, Pair, Relay, private};
+    use super::common::terminal::at_terminal;
     use super::common::{BIN, Client};
 
     fn token(pair: &Pair) -> std::path::PathBuf {
@@ -38,23 +40,27 @@ mod tests {
         serde_json::from_str(&cli(home, token, args, status)).unwrap()
     }
 
-    fn send(pair: &mut Pair, key: &str) -> Value {
-        Value::Object(pair.driver.client.call("message.send", json!({
+    fn send(pair: &mut Pair, key: &str, reply: Option<&Value>) -> Value {
+        let mut params = json!({
             "swarm_id": pair.swarm, "from": pair.driver.sessions["alice"], "to": "bob",
             "thread_id": "messages", "thread_title": "title\u{202e}", "summary": "summary\u{200b}",
             "tag": "update", "body": "body\u{001b}\u{2069}\u{e0061}",
             "idempotency_key": key,
-        })).unwrap())
+        });
+        if let Some(reply) = reply {
+            params["reply_to"] = reply.clone();
+        }
+        Value::Object(pair.driver.client.call("message.send", params).unwrap())
     }
 
     #[test]
     fn messages_are_bounded_and_the_terminal_never_gets_sender_controls() {
         let mut pair = Pair::new();
         let token = token(&pair);
-        let first = send(&mut pair, "first");
-        send(&mut pair, "next");
+        let first = send(&mut pair, "first", None);
+        send(&mut pair, "next", Some(&first["message_id"]));
         let id = &first["message_id"];
-        let key = format!(
+        let first_key = format!(
             "{}:{}",
             id["origin_node"].as_str().unwrap(),
             id["origin_seq"]
@@ -77,8 +83,13 @@ mod tests {
         );
         assert!(next.get("next_cursor").is_none(), "{next}");
 
-        let get = ["message", "get", "--swarm", swarm, "--message-id", &key];
+        let key = next["messages"][0]["message_id"].as_str().unwrap();
+        let get = ["message", "get", "--swarm", swarm, "--message-id", key];
         let message = read(home, &token, &get, 0);
+        assert_eq!(message["message"]["message_id"], key);
+        assert_eq!(message["message"]["reply_to"], first_key);
+        assert_eq!(next["messages"][0]["reply_to"], first_key);
+        assert_eq!(page["messages"][0]["message_id"], first_key);
         assert_eq!(message["message"]["body"], "body\u{001b}\u{2069}\u{e0061}");
         assert_eq!(message["message"]["thread_title"], "title\u{202e}");
         assert_eq!(message["message"]["summary"], "summary\u{200b}");
@@ -212,7 +223,7 @@ mod tests {
     fn token_only_changes_replay_a_lost_answer() {
         let mut pair = Pair::new();
         let token = token(&pair);
-        let delivery = send(&mut pair, "cancel")["delivery_id"]
+        let delivery = send(&mut pair, "cancel", None)["delivery_id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -307,6 +318,71 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("swarm status")
+        );
+    }
+
+    #[test]
+    fn refused_decision_preflight_names_the_appropriate_read() {
+        let mut pair = Pair::new();
+        let token = token(&pair);
+        let queued = send(&mut pair, "queued", None);
+        let home = &pair.home.path;
+        let swarm = pair.swarm.as_str();
+        let intents = read(
+            home,
+            &token,
+            &["intent", "list", "--swarm", swarm, "--state", "done"],
+            0,
+        );
+        let done = intents["intents"][0]["intent_id"].as_str().unwrap();
+        let missing_intent = IntentId::from_u128(1).to_string();
+        let missing_delivery = DeliveryId::from_u128(1).to_string();
+        let missing_proposal = ProposalId::from_u128(1).to_string();
+        let preflight = |args: &[&str]| {
+            let mut command = args.to_vec();
+            command.extend(["--token-file", token.to_str().unwrap()]);
+            let done = at_terminal(&pair.home, &command, "a passphrase of the mcp test");
+            assert_eq!(done.code, Some(3), "{}", done.printed);
+            assert!(done.before.is_empty(), "{}", done.seen);
+            done.out
+        };
+        for verb in ["abandon", "retry"] {
+            for id in [&missing_intent, done] {
+                let answer = preflight(&["intent", verb, "--intent", id]);
+                assert_eq!(answer["error"]["code"], "approval_failed");
+                let message = answer["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("approvals list") && message.contains("intent list"),
+                    "{message}"
+                );
+            }
+        }
+        for verb in ["abandon", "requeue"] {
+            for id in [&missing_delivery, queued["delivery_id"].as_str().unwrap()] {
+                let answer = preflight(&["delivery", verb, "--swarm", swarm, "--delivery", id]);
+                assert_eq!(answer["error"]["code"], "approval_failed");
+                assert!(
+                    answer["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("approvals list")
+                );
+            }
+        }
+        let answer = preflight(&[
+            "member",
+            "approve",
+            "--swarm",
+            swarm,
+            "--proposal",
+            &missing_proposal,
+        ]);
+        assert_eq!(answer["error"]["code"], "not_found");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("approvals list")
         );
     }
 

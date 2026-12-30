@@ -805,6 +805,19 @@ fn approval_error(call: &GatedCall, message: String) -> Failure {
     } else if message.starts_with("kernel_not_running:") {
         Failure::unavailable()
     } else {
+        let next = match call.target {
+            GatedTarget::Intent(..) => Some(
+                "Run swarm-kernel approvals list for pending decisions or swarm-kernel intent list to inspect the intent.",
+            ),
+            GatedTarget::Delivery(..) | GatedTarget::Approve(..) => {
+                Some("Run swarm-kernel approvals list to see what still waits for a decision.")
+            }
+            _ => None,
+        };
+        let message = match next {
+            Some(next) => format!("{}. {next}", message.trim_end_matches('.')),
+            None => message,
+        };
         Failure::new(3, "approval_failed", message)
     }
 }
@@ -812,6 +825,26 @@ fn approval_error(call: &GatedCall, message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_member_approval_summary_points_to_the_queue() {
+        let call = GatedCall {
+            target: GatedTarget::Approve(None, None),
+            token_file: "/operator".into(),
+            text: false,
+            input: GatedInput::Decision { prepare: None },
+        };
+        let failure = approval_error(&call, "the proposal is no longer pending".to_owned());
+        assert_eq!(failure.status(), 3);
+        let answer = failure.output();
+        assert_eq!(answer["error"]["code"], "approval_failed");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("approvals list")
+        );
+    }
 
     #[test]
     fn refusals_name_what_did_not_happen_and_a_working_next_step() {

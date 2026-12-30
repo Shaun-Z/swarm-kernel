@@ -290,7 +290,7 @@ impl ShortId {
 /// The message that a send with these params answers.
 fn answered(params: &Value) -> Option<String> {
     let id = MessageIdWire::deserialize(params.get("reply_to")?).ok()?;
-    Some(short(&id))
+    Some(message_key(&id))
 }
 
 fn content_of(params: &Value) -> Content {
@@ -300,7 +300,8 @@ fn content_of(params: &Value) -> Content {
     content(to, thread, &reply_to, part("summary"), part("body"))
 }
 
-fn short(id: &MessageIdWire) -> String {
+/// The message identifier accepted by the agent and operator commands within a Swarm.
+pub fn message_key(id: &MessageIdWire) -> String {
     format!("{}:{}", id.origin_node.0, id.origin_seq.get())
 }
 
@@ -667,7 +668,7 @@ impl Tools {
         }
         let answer = Result::deserialize(Value::Object(done.result.clone()))
             .map_err(|_| Stop::say((texts::STORED_SOMEHOW, End::Done)))?;
-        let id = short(&answer.message_id);
+        let id = message_key(&answer.message_id);
         let fate = Fate::Stored(id.clone());
         self.sends.key_is_of(key, &same);
         self.sends.note(same, fate, Instant::now());
@@ -847,7 +848,7 @@ impl Tools {
     fn list(&mut self, items: &[Item], listed: &mut Vec<String>, used: &mut usize) {
         let with = |item: &Item, body: bool| {
             let m = &item.message;
-            let id = short(&m.message_id);
+            let id = message_key(&m.message_id);
             render(&Listed {
                 message_id: &id,
                 from: &m.from_member_id,
@@ -858,7 +859,7 @@ impl Tools {
                         .iter()
                         .any(|s| *s != "queued"),
                 body_bytes: m.body.len(),
-                reply_to: m.reply_to.as_ref().map(short),
+                reply_to: m.reply_to.as_ref().map(message_key),
                 from_member: FromMember::of(m, body.then_some(m.body.as_str())),
             })
         };
@@ -870,7 +871,10 @@ impl Tools {
             let full = with(item, true);
             let total = used.saturating_add(size(&full)).saturating_add(later);
             let text = if total <= self.result_bytes {
-                let (id, len) = (short(&item.message.message_id), item.message.body.len());
+                let (id, len) = (
+                    message_key(&item.message.message_id),
+                    item.message.body.len(),
+                );
                 self.bodies.gave(&id, 0, len, len);
                 full
             } else {
@@ -897,7 +901,7 @@ impl Tools {
             .agent
             .identity()
             .is_some_and(|i| i.member_id.0.to_string() == m.from_member_id);
-        let short = short(&id);
+        let short = message_key(&id);
         let part = |body: &str, next_offset| {
             render(&ReadResult {
                 status: texts::MESSAGE,
@@ -910,7 +914,7 @@ impl Tools {
                 } else {
                     m.delivery.received()
                 },
-                reply_to: m.reply_to.as_ref().map(self::short),
+                reply_to: m.reply_to.as_ref().map(message_key),
                 body_bytes: m.body.len(),
                 offset,
                 next_offset,
@@ -958,7 +962,7 @@ impl Tools {
         let mut asked: Vec<MessageIdWire> = Vec::new();
         for id in ids {
             let id = id.wire(swarm);
-            let name = short(&id);
+            let name = message_key(&id);
             if results.iter().any(|(known, _)| *known == name) {
                 continue;
             }
@@ -1001,7 +1005,7 @@ impl Tools {
                     "not_found" => "not_found",
                     _ => "unknown",
                 };
-                let name = short(&one.message_id);
+                let name = message_key(&one.message_id);
                 for (_, result) in results.iter_mut().filter(|(id, _)| *id == name) {
                     *result = word;
                 }
